@@ -4,7 +4,6 @@ pub mod activity_lease;
 pub mod api_catalog;
 pub mod apns;
 pub use ferryx_foundation::attach_identity;
-pub use ferryx_remote_core::approval_receipts;
 pub use ferryx_remote_core::attach_client;
 pub use ferryx_remote_core::attach_crypto;
 pub use ferryx_remote_core::auth;

@@ -116,6 +116,12 @@ $$
     expect(container.textContent).toContain("Bad:");
   });
 
+  it("keeps a price literal in a message that also has a formula", async () => {
+    const { container } = await renderWithMath({ content: "It costs $5, and $x^2$ grows." });
+    expect(container.querySelectorAll(".katex")).toHaveLength(1);
+    expect(container.textContent).toContain("It costs $5, and ");
+  });
+
   it("leaves escaped delimiters literal", () => {
     const { container } = render(<MobileChatMessage id="escaped" role="assistant" content={String.raw`Cost: \$x\$`} />);
     expect(container.querySelector(".katex")).toBeNull();

@@ -25,6 +25,7 @@ import { SidebarHoverCardProvider } from "./sidebar/SidebarHoverCard";
 import { worktreeLabel, worktreeRowHost } from "./sidebar/sidebarLabels";
 import { worktreeSortableId } from "./sidebar/sidebarRows";
 import { isSameWorktreePath, normalizeWorktreePath, supervisorTypingIn } from "./sidebar/sidebarSupervisor";
+import { buildWorktreeRowActions, laneActionForRowActionId } from "./sidebar/worktreeRowActions";
 import { WorktreeActionsButton } from "./sidebar/WorktreeActionsButton";
 import { IconButton } from "./ui/IconButton";
 import { SessionPreviewLine } from "./SessionPreviewLine";
@@ -228,41 +229,32 @@ export const WorktreeRow = memo(function WorktreeRow({
       ? "Local reveal unavailable over SSH"
       : fileManagerActionLabel();
   const openWorktreeMenu = (position: NativeMenuPoint) => {
-    const items: NativeMenuEntry[] = [
-      { kind: "item", id: "reveal", label: revealLabel, enabled: !isRemote && !isDisabled, icon: "reveal" },
-      { kind: "item", id: "copy-path", label: isRemote ? "Copy Remote Path" : "Copy Worktree Path" },
-    ];
-    if (worktree.branch) {
-      items.push({ kind: "item", id: "copy-branch", label: "Copy Branch Name" });
-    }
-    if (onResetAgentState) {
-      items.push({ kind: "item", id: "reset-agent-state", label: "Reset Agent State", enabled: !isDisabled, icon: "refresh" });
-    }
-    // The server-owned lifecycle. Offered on every row the server can key (all of them: a row's
-    // worktree identity is its key), so a snoozed or settled row is reachable from the row itself.
-    if (onLaneAction) {
-      items.push({ kind: "separator" });
+    const actionEntries = buildWorktreeRowActions({
+      isRemote,
+      isPaired,
+      isDisabled,
+      hasBranch: Boolean(worktree.branch),
+      canResetAgentState: Boolean(onResetAgentState),
+      canLaneAction: Boolean(onLaneAction),
+      laneState,
+      canDelete,
+      deleteLabel: deleteActionLabel,
+      includeReveal: true,
+      revealLabel,
+    });
+    const items: NativeMenuEntry[] = [];
+    for (const entry of actionEntries) {
+      if (entry.separatorBefore && items.length > 0) {
+        items.push({ kind: "separator" });
+      }
       items.push({
         kind: "item",
-        id: "lane-pin-toggle",
-        label: laneState === "pinned" ? "Unpin Row" : "Pin Row",
-        enabled: !isDisabled,
+        id: entry.id,
+        label: entry.label,
+        enabled: entry.enabled,
+        ...(entry.icon ? { icon: entry.icon } : {}),
+        ...(entry.destructive ? { destructive: true } : {}),
       });
-      if (laneState === "settled" || laneState === "snoozed" || laneState === "archived") {
-        items.push({
-          kind: "item",
-          id: "lane-activate",
-          label: laneState === "settled" ? "Unsettle Row" : laneState === "snoozed" ? "Wake Row" : "Unarchive Row",
-          enabled: !isDisabled,
-        });
-      }
-      items.push({ kind: "item", id: "lane-settle", label: "Settle Row", enabled: !isDisabled && laneState !== "settled" });
-      items.push({ kind: "item", id: "lane-snooze", label: "Snooze Row for 24h", enabled: !isDisabled && laneState !== "snoozed" });
-      items.push({ kind: "item", id: "lane-archive", label: "Archive Row", enabled: !isDisabled && laneState !== "archived" });
-    }
-    if (!isPaired) {
-      items.push({ kind: "separator" });
-      items.push({ kind: "item", id: "delete", label: deleteActionLabel, enabled: canDelete && !isDisabled, icon: "trash", destructive: true });
     }
     menuUnlistenRef.current?.();
     const controller = new AbortController();
@@ -286,17 +278,12 @@ export const WorktreeRow = memo(function WorktreeRow({
           }
         } else if (id === "reset-agent-state") {
           onResetAgentState?.(worktree);
-        } else if (id === "lane-pin-toggle") {
-          onLaneAction?.(worktree, laneState === "pinned" ? "activate" : "pin");
-        } else if (id === "lane-activate") {
-          onLaneAction?.(worktree, "activate");
-        } else if (id === "lane-settle") {
-          onLaneAction?.(worktree, "settle");
-        } else if (id === "lane-snooze") {
-          onLaneAction?.(worktree, "snooze");
-        } else if (id === "lane-archive") {
-          onLaneAction?.(worktree, "archive");
-        } else if (id === "delete") onDelete(worktree);
+        } else if (id === "delete") {
+          onDelete(worktree);
+        } else {
+          const laneAction = laneActionForRowActionId(id as Parameters<typeof laneActionForRowActionId>[0], laneState);
+          if (laneAction) onLaneAction?.(worktree, laneAction);
+        }
       },
       { signal: controller.signal, ariaLabel: `Worktree actions for ${displayName}` },
     ).catch((error: unknown) => console.warn("Could not open native worktree menu", error));

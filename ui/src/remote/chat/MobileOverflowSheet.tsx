@@ -1,13 +1,9 @@
 import { useState } from "react";
 import {
   ArrowLeftRight,
-  ArrowUpFromLine,
   Bell,
   Eye,
   GitBranch,
-  GitCommitHorizontal,
-  GitMerge,
-  GitPullRequest,
   Globe,
   LogOut,
   Mail,
@@ -18,17 +14,8 @@ import {
   Server,
   SquareTerminal,
 } from "lucide-react";
-import { GIT_ACTION_LABEL, type GitLandingAction } from "../../lib/gitWriteTypes";
 import { MobileSheet, MobileSheetItem } from "./MobileSheet";
 import { formatMailUnread, remoteMailLabels } from "../RemoteMailSurface";
-
-const GIT_ACTIONS: readonly { action: GitLandingAction; icon: typeof GitMerge }[] = [
-  { action: "commit", icon: GitCommitHorizontal },
-  { action: "push", icon: ArrowUpFromLine },
-  { action: "prCreate", icon: GitPullRequest },
-  { action: "prMergeSquash", icon: GitMerge },
-  { action: "land", icon: GitMerge },
-];
 
 /**
  * Phone overflow action sheet (plan todo 7f): exposes secondary actions like new terminal,
@@ -63,8 +50,6 @@ export interface MobileOverflowSheetProps {
   onOpenAppearance?: () => void;
   /** Opens the chat preferences sheet. */
   onOpenChatPreferences?: () => void;
-  /** Starts a confirmed git write (commit, push, PR create, squash merge, Land) on the current worktree. */
-  onGitAction?: (action: GitLandingAction) => void;
   onSignOut?: () => void;
   connectionLabel?: string;
   buildStamp?: string;
@@ -92,7 +77,6 @@ export function MobileOverflowSheet({
   onOpenPreview,
   onOpenAppearance,
   onOpenChatPreferences,
-  onGitAction,
   onSignOut,
   connectionLabel,
   buildStamp,
@@ -303,22 +287,6 @@ export function MobileOverflowSheet({
           testId="overflow-action-chat-preferences"
         />
       ) : null}
-
-      {onGitAction
-        ? GIT_ACTIONS.map(({ action, icon }) => (
-            <MobileSheetItem
-              key={action}
-              icon={icon}
-              label={GIT_ACTION_LABEL[action]}
-              disabled={disabled}
-              onSelect={() => {
-                onGitAction(action);
-                changeOpen(false);
-              }}
-              testId={`overflow-action-git-${action}`}
-            />
-          ))
-        : null}
 
       {onSignOut ? (
         <div className="mt-1 border-t border-chat-border pt-1">

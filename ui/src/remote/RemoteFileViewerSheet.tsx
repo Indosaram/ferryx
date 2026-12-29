@@ -1,12 +1,40 @@
 // The phone's read-only file viewer: a chat or terminal file link opens one file of the session's
 // worktree, read through POST /api/v1/workspace/worktree-file-read, scrolled to the linked line.
 // It shows a single file only; there is no tree and no editing.
-import { Check, Copy, RotateCw } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Check, ChevronDown, ChevronUp, Code2, Copy, Eye, List, RotateCw, Search, X } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { copyTextToClipboard } from "../lib/clipboard";
 import { cn } from "../lib/cn";
-import { splitPreviewLines } from "../lib/previewMarkdown";
+import { findPreviewMatches, splitPreviewLines } from "../lib/previewMarkdown";
+import { extractMarkdownHeadingIndex } from "../lib/markdownToc";
+import { resolveMarkdownDocumentPath } from "../lib/markdownDocLink";
+import type { FilePreviewKind, FilePreviewPayload } from "../lib/filePreviewTypes";
+import {
+  DocumentImage,
+  DocumentLink,
+  documentHeadings,
+  keepDocumentUrl,
+  scrollToAnchor,
+  useAssetLoader,
+} from "../components/preview/documentAssets";
+import {
+  readWholeFile,
+  remoteAssetReader,
+  errorCode,
+  type FileRead,
+  type FileReadResponse,
+  type FileReadSend,
+  type FileReadSendOptions,
+} from "./remoteFileRead";
+import { FilePreviewAudio } from "../components/FilePreviewAudio";
+import { FilePreviewCsv } from "../components/FilePreviewCsv";
+import { FilePreviewHtml } from "../components/FilePreviewHtml";
+import { FilePreviewImage } from "../components/FilePreviewImage";
+import { FilePreviewNotebook } from "../components/FilePreviewNotebook";
+import { FilePreviewPdf } from "../components/FilePreviewPdf";
+import { FilePreviewVideo } from "../components/FilePreviewVideo";
+import { MarkdownDocument } from "../components/markdown/MarkdownDocument";
 import {
   highlighterLanguageOf,
   highlightLinesSync,
@@ -32,6 +60,8 @@ export type FileViewerTarget =
       readonly path: string;
       readonly line?: number;
       readonly machineId?: string | null;
+      /** The chat's agent, so the computer can read that session's transcript. */
+      readonly registryId?: string;
     }
   | {
       readonly sessionId?: undefined;
@@ -39,35 +69,26 @@ export type FileViewerTarget =
       readonly path: string;
       readonly line?: number;
       readonly machineId?: string | null;
+      readonly registryId?: undefined;
     };
 
-export type FileReadResponse = { readonly status: number; readonly body: string };
+export type { FileReadResponse, FileReadSend, FileReadSendOptions };
 
-export type FileReadSendOptions = {
-  readonly signal?: AbortSignal;
-  readonly machineId?: string | null;
-};
-
-/** One POST to the file-read route of the computer the session runs on; null when unreachable. */
-export type FileReadSend = (body: string, options?: FileReadSendOptions) => Promise<FileReadResponse | null>;
-
-type FileRead = {
-  readonly relPath: string;
-  readonly text: string;
-  readonly language: string | null;
-  readonly line: number | null;
-};
+/** A read file, with the Blob URL of a binary kind; the sheet revokes it. */
+type ViewerFile = FileRead & { readonly mediaUrl: string | null };
 
 type ViewState =
-  | { readonly kind: "loading" }
-  | { readonly kind: "ready"; readonly file: FileRead }
+  | { readonly kind: "loading"; readonly progress?: number }
+  | { readonly kind: "ready"; readonly file: ViewerFile }
   | { readonly kind: "error"; readonly code: string | null; readonly message: string; readonly retryable: boolean };
 
 export const FILE_READ_ERROR_COPY: Readonly<Record<string, string>> = {
   FILE_OUTSIDE_WORKTREE: "This file is outside the worktree, so it can't be opened from the phone.",
+  FILE_NOT_SHOWN_IN_SESSION: "This file is outside the worktree and wasn't shown in this session's chat or terminal output.",
   FILE_NOT_FOUND: "This file doesn't exist in the worktree anymore.",
   FILE_BINARY: "This is a binary file, so there is no text to show.",
-  FILE_TOO_LARGE: "This file is too large to show on the phone.",
+  FILE_TOO_LARGE: "This file is too large to show on the phone. Images open up to 32 MB, audio, video and PDF up to 8 MB, text up to 2 MB.",
+  FILE_CHANGED: "This file changed while it was being loaded.",
   PAYLOAD_TOO_LARGE: "This file is too large to show on the phone.",
   UNSUPPORTED_REMOTE_FILE: "This session runs on another machine, so its files can't be opened from the phone.",
   SESSION_NOT_FOUND: "That session has closed, so its files can't be opened.",
@@ -82,6 +103,7 @@ const UNREACHABLE_COPY = "Couldn't reach that computer. Check that Ferryx is run
 const RELAY_E2E_FORBIDDEN_COPY = "Opening files over a relay requires an encrypted connection, or that computer's Ferryx needs an update.";
 
 const RETRYABLE_ERROR_CODES = new Set([
+  "FILE_CHANGED",
   "TIMEOUT",
   "REQUEST_TIMEOUT",
   "RELAY_TIMEOUT",
@@ -104,42 +126,67 @@ function isAbortError(reason: unknown): boolean {
   return record.name === "AbortError" || record.code === "HTTP_ABORTED";
 }
 
-function errorCode(body: string): string | null {
-  try {
-    const parsed = JSON.parse(body) as { error?: { code?: unknown }; code?: unknown } | null;
-    const code = parsed?.error?.code ?? parsed?.code;
-    return typeof code === "string" && code ? code : null;
-  } catch (error) {
-    if (error instanceof SyntaxError) return null;
-    throw error;
-  }
-}
-
 function isRetryableFailure(status: number, code: string | null): boolean {
   if (code !== null && RETRYABLE_ERROR_CODES.has(code)) return true;
   if (code !== null && code in FILE_READ_ERROR_COPY) return false;
   return status === 408 || status === 429 || status >= 500;
 }
 
-function parseFile(body: string): FileRead | null {
-  try {
-    const value = JSON.parse(body) as Record<string, unknown> | null;
-    if (!value || typeof value.relPath !== "string" || typeof value.text !== "string") return null;
-    return {
-      relPath: value.relPath,
-      text: value.text,
-      language: typeof value.language === "string" ? value.language : null,
-      line: typeof value.line === "number" && value.line > 0 ? value.line : null,
-    };
-  } catch (error) {
-    if (error instanceof SyntaxError) return null;
-    throw error;
-  }
+function isMarkdownPath(path: string, language: string | null): boolean {
+  const lower = path.toLowerCase();
+  return language === "markdown" || lower.endsWith(".md") || lower.endsWith(".markdown");
+}
+
+function isHtmlPath(path: string, language: string | null): boolean {
+  const lower = path.toLowerCase();
+  return language === "html" || lower.endsWith(".html") || lower.endsWith(".htm") || lower.endsWith(".xhtml");
+}
+
+function isCsvPath(path: string): boolean {
+  const lower = path.toLowerCase();
+  return lower.endsWith(".csv") || lower.endsWith(".tsv");
+}
+
+function isNotebookPath(path: string): boolean {
+  return path.toLowerCase().endsWith(".ipynb");
 }
 
 function baseName(path: string): string {
   const parts = path.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] ?? path;
+}
+
+/** The request fields that name the session or worktree and the file. */
+function documentRequest(target: FileViewerTarget) {
+  return target.sessionId !== undefined
+    ? {
+        sessionId: target.sessionId,
+        path: target.path,
+        ...(target.registryId ? { registryId: target.registryId } : {}),
+      }
+    : { worktreeId: target.worktreeId, path: target.path };
+}
+
+/** A document link as a path the host can read: relative ones start from the document's folder. */
+function linkedDocumentPath(documentPath: string, reference: string): string {
+  let path = reference.split(/[?#]/)[0]!.replace(/^file:\/\/(localhost)?/i, "");
+  if (/^(?:[^%]|%[0-9a-f]{2})*$/i.test(path)) path = decodeURIComponent(path);
+  return /^(?:[\\/]|[a-z]:|~)/i.test(path) ? path : resolveMarkdownDocumentPath(documentPath, path);
+}
+
+function openExternal(url: string): void {
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
+function revokeAfterPaint(url: string): void {
+  requestAnimationFrame(() => requestAnimationFrame(() => URL.revokeObjectURL(url)));
+}
+
+function downloadFile(url: string, name: string): void {
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = name;
+  anchor.click();
 }
 
 function validRequestLine(line: number | undefined): number | undefined {
@@ -156,7 +203,7 @@ function documentLines(text: string): string[] {
   return lines;
 }
 
-function useHighlightedLines(file: FileRead | null, lineCount: number): readonly string[] | null {
+function useHighlightedLines(file: ViewerFile | null, lineCount: number): readonly string[] | null {
   const [loaded, setLoaded] = useState(isHighlightLoaded);
   const tooLarge = file !== null && isCodeBlockTooLarge(file.text);
   useEffect(() => {
@@ -179,7 +226,7 @@ function useHighlightedLines(file: FileRead | null, lineCount: number): readonly
   }, [file, tooLarge, loaded, lineCount]);
 }
 
-function FileLines({ file }: { file: FileRead }) {
+function FileLines({ file, focusLine }: { file: ViewerFile; focusLine: number | null }) {
   const lines = useMemo(() => documentLines(file.text), [file.text]);
   const highlighted = useHighlightedLines(file, lines.length);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
@@ -198,7 +245,7 @@ function FileLines({ file }: { file: FileRead }) {
       const sheetBody = (scroller ?? emptyRef.current)?.closest('[data-testid="file-viewer-sheet-body"]');
       if (sheetBody instanceof HTMLElement) sheetBody.scrollTop = 0;
     }
-  }, [file]);
+  }, [file, focusLine]);
 
   if (lines.length === 0) {
     return (
@@ -225,7 +272,7 @@ function FileLines({ file }: { file: FileRead }) {
       <div className={cn("min-w-full w-max py-1 font-mono text-[13px] leading-[19px] text-chat-foreground", highlighted && "hljs")}>
         {lines.map((text, index) => {
           const number = index + 1;
-          const current = number === file.line;
+          const current = number === focusLine;
           return (
             <div
               key={index}
@@ -265,10 +312,60 @@ function FileLines({ file }: { file: FileRead }) {
   );
 }
 
+function viewerPayload(file: ViewerFile, kind: FilePreviewKind, byteLength: number): FilePreviewPayload {
+  return {
+    // Only an identity for the viewers' load tracking; no desktop capability exists here.
+    handle: file.mediaUrl ?? file.relPath,
+    displayName: baseName(file.relPath),
+    kind,
+    byteLength,
+    encoding: null,
+    mediaType: file.mediaType,
+    mediaUrl: file.mediaUrl,
+    text: kind === "html" ? file.text : null,
+    lineCount: null,
+    target: null,
+    resolvedPath: null,
+  };
+}
+
+function BinaryViewer({ file, generation, onReload }: { file: ViewerFile; generation: number; onReload: () => void }) {
+  const [failure, setFailure] = useState<{ file: ViewerFile; message: string } | null>(null);
+  const props = {
+    payload: viewerPayload(file, file.kind as FilePreviewKind, file.size ?? file.bytes?.length ?? 0),
+    generation,
+    onReload,
+    onExternalOpen: () => {
+      if (file.mediaUrl) downloadFile(file.mediaUrl, baseName(file.relPath));
+    },
+    onFailure: (next: { message: string }) => setFailure({ file, message: next.message }),
+  };
+  return (
+    <>
+      {failure?.file === file ? (
+        <p role="alert" data-testid="file-viewer-media-error" className="px-4 py-3 text-sm">
+          {failure.message}
+        </p>
+      ) : null}
+      {file.kind === "image" ? (
+        <FilePreviewImage {...props} />
+      ) : file.kind === "audio" ? (
+        <FilePreviewAudio {...props} />
+      ) : file.kind === "video" ? (
+        <FilePreviewVideo {...props} />
+      ) : (
+        <FilePreviewPdf {...props} />
+      )}
+    </>
+  );
+}
+
 export type RemoteFileViewerSheetProps = {
   readonly target: FileViewerTarget | null;
   readonly send: FileReadSend;
   readonly onClose: () => void;
+  /** Opens a file a document links to, under the same session or worktree. */
+  readonly onOpenFile?: (path: string) => void;
   /** Install the left-edge back swipe (only where the app owns that edge). */
   readonly edgeSwipe: boolean;
 };
@@ -286,15 +383,23 @@ type OpenSnapshot = {
   readonly line: number | null;
 };
 
-export function RemoteFileViewerSheet({ target, send, onClose, edgeSwipe }: RemoteFileViewerSheetProps) {
+export function RemoteFileViewerSheet({ target, send, onClose, onOpenFile, edgeSwipe }: RemoteFileViewerSheetProps) {
   const [prevTarget, setPrevTarget] = useState<FileViewerTarget | null>(target);
   const [openCycle, setOpenCycle] = useState(() => (target ? 1 : 0));
   const [attempt, setAttempt] = useState(0);
   const [settled, setSettled] = useState<SettledView>({ target: null, openCycle: 0, attempt: 0, view: { kind: "loading" } });
   const [copied, setCopied] = useState(false);
+  const [sourceMode, setSourceMode] = useState(false);
+  const [tocOpen, setTocOpen] = useState(false);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
   if (target !== prevTarget) {
     setPrevTarget(target);
     setCopied(false);
+    setSourceMode(Boolean(validRequestLine(target?.line)));
+    setTocOpen(false);
+    setFindOpen(false);
+    setFindQuery("");
     if (target !== null) {
       setOpenCycle((cycle) => cycle + 1);
       setAttempt(0);
@@ -304,6 +409,8 @@ export function RemoteFileViewerSheet({ target, send, onClose, edgeSwipe }: Remo
   sendRef.current = send;
   const targetRef = useRef(target);
   targetRef.current = target;
+  const lastOpenTargetRef = useRef(target);
+  if (target !== null) lastOpenTargetRef.current = target;
   const lastOpenRef = useRef<OpenSnapshot>({ view: { kind: "loading" }, path: "", line: null });
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const open = target !== null;
@@ -327,17 +434,31 @@ export function RemoteFileViewerSheet({ target, send, onClose, edgeSwipe }: Remo
     let alive = true;
     const controller = new AbortController();
     const line = validRequestLine(target.line);
-    const body = JSON.stringify(
-      target.sessionId !== undefined
-        ? { sessionId: target.sessionId, path: target.path, ...(line ? { line } : {}) }
-        : { worktreeId: target.worktreeId, path: target.path, ...(line ? { line } : {}) },
-    );
+    const request = {
+      ...documentRequest(target),
+      ...(line ? { line } : {}),
+    };
     const currentCycle = openCycle;
     const currentAttempt = attempt;
-    sendRef.current(body, { signal: controller.signal, machineId: target.machineId })
-      .then((response) => {
+    let mediaUrl: string | null = null;
+    readWholeFile(sendRef.current, request, {
+      signal: controller.signal,
+      machineId: target.machineId,
+      onProgress: (loaded, total) => {
+        if (alive) {
+          setSettled({
+            target,
+            openCycle: currentCycle,
+            attempt: currentAttempt,
+            view: { kind: "loading", progress: Math.floor((loaded / total) * 100) },
+          });
+        }
+      },
+    })
+      .then((outcome) => {
         if (!alive) return;
-        if (!response) {
+        const response = outcome && !outcome.ok ? outcome.response : null;
+        if (outcome && !outcome.ok && !response) {
           setSettled({
             target,
             openCycle: currentCycle,
@@ -346,10 +467,18 @@ export function RemoteFileViewerSheet({ target, send, onClose, edgeSwipe }: Remo
           });
           return;
         }
-        if (response.status === 200) {
-          const file = parseFile(response.body);
-          if (file) {
-            setSettled({ target, openCycle: currentCycle, attempt: currentAttempt, view: { kind: "ready", file } });
+        if (!response) {
+          if (outcome?.ok) {
+            const { bytes, mediaType } = outcome.file;
+            mediaUrl = bytes && mediaType
+              ? URL.createObjectURL(new Blob([bytes as BlobPart], { type: mediaType }))
+              : null;
+            setSettled({
+              target,
+              openCycle: currentCycle,
+              attempt: currentAttempt,
+              view: { kind: "ready", file: { ...outcome.file, mediaUrl } },
+            });
             return;
           }
           console.warn("Worktree file read returned an unreadable payload");
@@ -417,6 +546,8 @@ export function RemoteFileViewerSheet({ target, send, onClose, edgeSwipe }: Remo
     return () => {
       alive = false;
       controller.abort();
+      // The closing sheet still shows this file; the URL is released after its exit paint.
+      if (mediaUrl) revokeAfterPaint(mediaUrl);
     };
   }, [target, openCycle, attempt, clearCopyTimer]);
 
@@ -448,6 +579,75 @@ export function RemoteFileViewerSheet({ target, send, onClose, edgeSwipe }: Remo
 
   const { view, path: shownPath, line: shownLine } = snapshot;
   const file = view.kind === "ready" ? view.file : null;
+  const isMarkdown = file !== null && !file.kind && isMarkdownPath(file.relPath, file.language);
+  const isHtml = file !== null && !file.kind && isHtmlPath(file.relPath, file.language);
+  const isCsv = file !== null && !file.kind && isCsvPath(file.relPath);
+  const isNotebook = file !== null && !file.kind && isNotebookPath(file.relPath);
+  const headings = useMemo(
+    () => (isMarkdown && file ? extractMarkdownHeadingIndex(file.text) : null),
+    [isMarkdown, file],
+  );
+  const toc = headings?.headings ?? [];
+  const matchLines = useMemo(() => {
+    if (!file || file.kind) return [];
+    const matches = findPreviewMatches(documentLines(file.text), findQuery);
+    return Array.from(new Set(matches.map((match) => match.line + 1)));
+  }, [file, findQuery]);
+  const matchCount = useMemo(
+    () => (file && !file.kind ? findPreviewMatches(documentLines(file.text), findQuery).length : 0),
+    [file, findQuery],
+  );
+  // A match or a heading picked while reading; it outranks the linked line.
+  const [jump, setJump] = useState<{ file: ViewerFile; line: number } | null>(null);
+  const focusLine = file ? (jump?.file === file ? jump.line : file.line) : null;
+  const jumpTo = (line: number) => {
+    if (!file) return;
+    setSourceMode(true);
+    setJump({ file, line });
+  };
+  const findStep = (step: 1 | -1) => {
+    if (matchLines.length === 0) return;
+    const at = jump?.file === file ? matchLines.indexOf(jump.line) : -1;
+    const next = at < 0 ? (step === 1 ? 0 : matchLines.length - 1) : (at + step + matchLines.length) % matchLines.length;
+    jumpTo(matchLines[next]!);
+  };
+
+  const documentRef = useRef<HTMLDivElement | null>(null);
+  const relPath = file && !file.kind ? file.relPath : null;
+  const openTarget = target ?? lastOpenTargetRef.current;
+  const readAsset = useMemo(
+    () =>
+      relPath && openTarget
+        ? remoteAssetReader(
+            (body, options) => sendRef.current(body, options),
+            { ...documentRequest(openTarget), path: relPath },
+            openTarget.machineId,
+          )
+        : null,
+    [relPath, openTarget],
+  );
+  const assets = useAssetLoader(isMarkdown ? readAsset : null);
+  const markdownComponents = useMemo(
+    () => ({
+      ...documentHeadings(headings?.slugByLine ?? new Map<number, string>()),
+      img: ({ src, alt, width }: { src?: unknown; alt?: string; width?: number | string }) => (
+        <DocumentImage src={typeof src === "string" ? src : ""} alt={alt ?? ""} width={width} loader={assets} />
+      ),
+      a: ({ href, children }: { href?: string; children?: ReactNode }) => (
+        <DocumentLink
+          href={href ?? ""}
+          onFragment={(id) => scrollToAnchor(documentRef.current, id)}
+          onOpenExternal={openExternal}
+          onOpenDocument={(reference) => {
+            if (relPath) onOpenFile?.(linkedDocumentPath(relPath, reference));
+          }}
+        >
+          {children}
+        </DocumentLink>
+      ),
+    }),
+    [headings, assets, relPath, onOpenFile],
+  );
 
   const copyPath = async () => {
     if (!shownPath) return;
@@ -484,6 +684,44 @@ export function RemoteFileViewerSheet({ target, send, onClose, edgeSwipe }: Remo
             {shownPath}
             {shownLine ? <span className="text-chat-foreground-tertiary">:{shownLine}</span> : null}
           </p>
+          {isMarkdown || isHtml ? (
+            <>
+              <button
+                type="button"
+                data-testid="file-viewer-toggle-source"
+                aria-label={sourceMode ? "Rendered view" : "Source view"}
+                title={sourceMode ? "Rendered view" : "Source view"}
+                onClick={() => setSourceMode((v) => !v)}
+                className="flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                {sourceMode ? <Eye className="size-4" aria-hidden="true" /> : <Code2 className="size-4" aria-hidden="true" />}
+              </button>
+              {toc.length > 0 ? (
+                <button
+                  type="button"
+                  data-testid="file-viewer-toc-toggle"
+                  aria-label="Table of contents"
+                  title="Table of contents"
+                  onClick={() => setTocOpen((v) => !v)}
+                  className="flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <List className="size-4" aria-hidden="true" />
+                </button>
+              ) : null}
+            </>
+          ) : null}
+          {file && !file.kind ? (
+            <button
+              type="button"
+              data-testid="file-viewer-find-toggle"
+              aria-label="Find in file"
+              title="Find in file"
+              onClick={() => setFindOpen((v) => !v)}
+              className="flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <Search className="size-4" aria-hidden="true" />
+            </button>
+          ) : null}
           <button
             type="button"
             data-testid="file-viewer-copy-path"
@@ -496,7 +734,9 @@ export function RemoteFileViewerSheet({ target, send, onClose, edgeSwipe }: Remo
           </button>
         </div>
         {view.kind === "loading" ? (
-          <p role="status" className="px-4 py-3 text-sm text-chat-foreground-secondary">Opening file…</p>
+          <p role="status" className="px-4 py-3 text-sm text-chat-foreground-secondary">
+            Opening file…{view.progress !== undefined ? ` ${view.progress}%` : null}
+          </p>
         ) : null}
         {view.kind === "error" ? (
           <div
@@ -511,7 +751,7 @@ export function RemoteFileViewerSheet({ target, send, onClose, edgeSwipe }: Remo
                 type="button"
                 data-testid="file-viewer-retry"
                 onClick={() => setAttempt((count) => count + 1)}
-                className="inline-flex min-h-10 items-center gap-1.5 rounded-md border border-chat-border bg-chat-surface px-3 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-md border border-chat-border bg-chat-surface px-3 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
                 <RotateCw className="size-3.5" aria-hidden="true" />
                 Try again
@@ -519,7 +759,123 @@ export function RemoteFileViewerSheet({ target, send, onClose, edgeSwipe }: Remo
             ) : null}
           </div>
         ) : null}
-        {file ? <FileLines file={file} /> : null}
+        {findOpen && file && !file.kind ? (
+          <div data-testid="file-viewer-find-bar" className="border-b border-chat-border bg-chat-surface px-3 py-2">
+            <div className="flex items-center gap-2">
+              <input
+                type="search"
+                value={findQuery}
+                onChange={(e) => setFindQuery(e.target.value)}
+                placeholder="Find in file…"
+                aria-label="Find in file"
+                className="min-h-11 flex-1 rounded-md border border-chat-border bg-chat-background px-2.5 text-sm text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              />
+              <button
+                type="button"
+                aria-label="Previous match"
+                onClick={() => findStep(-1)}
+                className="flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary hover:bg-chat-surface-hover"
+              >
+                <ChevronUp className="size-4" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                aria-label="Next match"
+                onClick={() => findStep(1)}
+                className="flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary hover:bg-chat-surface-hover"
+              >
+                <ChevronDown className="size-4" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                aria-label="Close find"
+                onClick={() => {
+                  setFindOpen(false);
+                  setFindQuery("");
+                }}
+                className="flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary hover:bg-chat-surface-hover"
+              >
+                <X className="size-4" aria-hidden="true" />
+              </button>
+            </div>
+            {findQuery.trim() ? (
+              <p className="mt-1 text-xs text-chat-foreground-secondary">
+                {matchCount} {matchCount === 1 ? "match" : "matches"}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+        {tocOpen && isMarkdown && toc.length > 0 ? (
+          <nav
+            aria-label="Table of contents"
+            data-testid="file-viewer-toc"
+            className="max-h-52 overflow-y-auto border-b border-chat-border bg-chat-surface px-3 py-2 text-sm"
+          >
+            {toc.map((entry, idx) => (
+              <button
+                type="button"
+                key={`${entry.slug}-${idx}`}
+                style={{ paddingLeft: `${(entry.level - 1) * 12}px` }}
+                className="block min-h-11 w-full text-left text-chat-foreground-secondary"
+                onClick={() => {
+                  setTocOpen(false);
+                  if (!sourceMode) {
+                    scrollToAnchor(documentRef.current, entry.slug);
+                    return;
+                  }
+                  const line = Array.from(headings!.slugByLine).find(([, slug]) => slug === entry.slug)?.[0];
+                  if (line) jumpTo(line);
+                }}
+              >
+                {entry.text}
+              </button>
+            ))}
+          </nav>
+        ) : null}
+        {file ? (
+          // The desktop viewers' controls are pointer sized; here they are touch targets.
+          <div className={cn("flex min-h-0 flex-1 flex-col [&_button]:min-h-11 [&_button]:min-w-11", isHtml && !sourceMode && "[&>*]:flex-1")}>
+            {file.kind ? (
+              <BinaryViewer file={file} generation={openCycle} onReload={() => setAttempt((count) => count + 1)} />
+            ) : isHtml && !sourceMode ? (
+              <FilePreviewHtml
+                payload={viewerPayload(file, "html", file.text.length)}
+                generation={openCycle}
+                onReload={() => setAttempt((count) => count + 1)}
+                onExternalOpen={() => {}}
+                onFailure={() => {}}
+                sourceMode={false}
+                onSourceModeChange={setSourceMode}
+                readAsset={readAsset ?? undefined}
+              />
+            ) : isCsv && !findOpen && focusLine === null ? (
+              <FilePreviewCsv text={file.text} displayName={baseName(file.relPath)} />
+            ) : isNotebook && !findOpen && focusLine === null ? (
+              // Its links would call the desktop's browser command, which the phone lacks.
+              <div
+                onClickCapture={(event) => {
+                  const link = (event.target as Element).closest('[data-testid="notebook-link"]');
+                  if (!link) return;
+                  event.stopPropagation();
+                  openExternal(link.getAttribute("title")!.replace(/^Open (.*) in your browser$/, "$1"));
+                }}
+              >
+                <FilePreviewNotebook text={file.text} />
+              </div>
+            ) : isMarkdown && !sourceMode ? (
+              <div ref={documentRef} data-testid="file-viewer-markdown" className="px-4 py-3">
+                <MarkdownDocument
+                  text={file.text}
+                  variant="document"
+                  components={markdownComponents}
+                  urlTransform={keepDocumentUrl}
+                />
+              </div>
+            ) : (
+              <FileLines file={file} focusLine={focusLine} />
+            )}
+          </div>
+        ) : null}
       </div>
     </MobileSheet>
   );

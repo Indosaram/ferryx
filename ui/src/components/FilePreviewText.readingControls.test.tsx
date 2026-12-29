@@ -3,7 +3,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { FilePreviewText } from "./FilePreviewText";
 import type {
-  FilePreviewChildAsset,
   FilePreviewMarkdownCapability,
   FilePreviewPayload,
   FilePreviewTextProps,
@@ -39,25 +38,12 @@ function payloadOf(over: Partial<FilePreviewPayload> = {}): FilePreviewPayload {
 
 function capabilityOf(over: Partial<FilePreviewMarkdownCapability> = {}): FilePreviewMarkdownCapability {
   return {
-    requestImage: vi.fn(async () => childAsset()),
     requestDocument: vi.fn(),
     openExternalUrl: vi.fn(),
-    remainingChildHandles: 32,
     ...over,
   };
 }
 
-function childAsset(over: Partial<FilePreviewChildAsset> = {}): FilePreviewChildAsset {
-  return {
-    handle: "child-1",
-    displayName: "logo.png",
-    kind: "image",
-    byteLength: 1024,
-    mediaType: "image/png",
-    mediaUrl: "http://127.0.0.1:53211/asset/child-1",
-    ...over,
-  };
-}
 
 function propsOf(over: Partial<FilePreviewTextProps> = {}): FilePreviewTextProps {
   return {

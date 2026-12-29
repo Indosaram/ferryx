@@ -125,6 +125,12 @@ pub trait SupervisorGatewayBridge: Send + Sync + 'static {
     ) -> BoxFuture<'a, Option<Result<(), CardError>>>;
 
     fn lane_lifecycle_read<'a>(&'a self) -> BoxFuture<'a, Result<(u16, Value), String>>;
+    /// One lifecycle `apply`, routed like the desktop's: to the supervisor holder when this
+    /// machine is a standby.
+    fn lane_lifecycle_apply<'a>(
+        &'a self,
+        request: Value,
+    ) -> BoxFuture<'a, Result<(u16, Value), String>>;
 }
 
 fn unix_ms() -> i64 {
@@ -239,6 +245,13 @@ impl SupervisorGatewayBridge for DisabledSupervisorBridge {
     }
 
     fn lane_lifecycle_read<'a>(&'a self) -> BoxFuture<'a, Result<(u16, Value), String>> {
+        Box::pin(async { Err("HUB_FEATURE_NOT_COMPILED".to_string()) })
+    }
+
+    fn lane_lifecycle_apply<'a>(
+        &'a self,
+        _request: Value,
+    ) -> BoxFuture<'a, Result<(u16, Value), String>> {
         Box::pin(async { Err("HUB_FEATURE_NOT_COMPILED".to_string()) })
     }
 }

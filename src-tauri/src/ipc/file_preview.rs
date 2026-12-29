@@ -5,7 +5,7 @@
 use crate::ipc::error::IpcError;
 use crate::ipc::file_preview_contract::{
     admit_session_cwd, app_remote_files_root, preview_error, resolve_local_session_cwd,
-    FilePreviewChildAsset, FilePreviewErrorReason, FilePreviewPayload, FilePreviewResolved,
+    FilePreviewErrorReason, FilePreviewPayload, FilePreviewResolved,
 };
 pub use ferryx_file_preview::file_preview::*;
 use std::path::PathBuf;
@@ -86,15 +86,15 @@ async fn admitted_session_cwd<R: tauri::Runtime>(
     .map_err(map_session_error)
 }
 
-/// Markdown child image capability under the open document's directory.
+/// Bytes of an asset referenced by the open Markdown or HTML document.
 #[tauri::command]
-pub async fn cmd_file_preview_open_child<R: tauri::Runtime>(
+pub async fn cmd_file_preview_open_asset<R: tauri::Runtime>(
     webview: tauri::Webview<R>,
     parent_handle: String,
-    relative_path: String,
-) -> Result<FilePreviewChildAsset, IpcError> {
+    chain: Vec<String>,
+) -> Result<ferryx_foundation::preview_assets::AssetBody, IpcError> {
     managed_preview_service(&webview)?
-        .open_child_image(webview.label(), &parent_handle, &relative_path)
+        .open_asset(webview.label(), &parent_handle, chain)
         .await
 }
 

@@ -1354,6 +1354,35 @@ pub(crate) fn wire_worktree(
     }
 }
 
+impl DaemonSessionService {
+    /// Releases a terminal's observed agent state, on the legacy peer that still owns it when
+    /// there is one. Returns whether the terminal is this daemon's own.
+    pub(super) async fn reset_agent_state(&self, session_id: &str) -> Result<bool, String> {
+        let local = self.session_router.is_local_session(session_id)
+            || self.agent_states.current(session_id).is_some();
+        if !local {
+            if let Some(peer) = self.session_router.find_legacy_peer_for_session(session_id) {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    peer.reset_agent_state(session_id),
+                )
+                .await
+                {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        tracing::warn!(
+                            session_id,
+                            "peer reset_agent_state timed out; releasing locally"
+                        )
+                    }
+                }
+            }
+        }
+        self.agent_states.release_manual(session_id);
+        Ok(local)
+    }
+}
+
 /// Thin `Arc<DaemonSessionService>` adapter implementing `ferryx_remote_gateway::machine_backend::MachineDaemonBackend`.
 pub struct DaemonSessionBackend(pub Arc<DaemonSessionService>);
 
@@ -1505,6 +1534,13 @@ impl crate::remote::backend::RemoteSessionBackend for DaemonSessionBackend {
 }
 
 impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSessionBackend {
+    fn reset_agent_state<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<bool, String>> {
+        Box::pin(self.0.reset_agent_state(session_id))
+    }
+
     fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
         self
     }
@@ -1669,6 +1705,23 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
 
     fn held_pane_workspace(&self, session_id: &str) -> Option<String> {
         self.0.held_pane_workspace(session_id)
+    }
+
+    fn workspace_panes<'a>(
+        &'a self,
+        workspace_id: &'a str,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<Vec<ferryx_remote_gateway::machine_backend::WorkspacePane>, String>,
+    > {
+        Box::pin(self.0.workspace_panes(workspace_id))
+    }
+
+    fn end_pane<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+        Box::pin(self.0.end_pane(session_id))
     }
 
     fn replaced_session(&self, session_id: &str) -> Option<String> {
@@ -6223,6 +6276,70 @@ impl DaemonSessionService {
     pub async fn handle_close_workspace_sessions(&self, workspace_id: &str) -> Result<(), String> {
         let _spawn_guard = Arc::clone(&self.spawn_lock).lock_owned().await;
         self.forget_workspace_panes(workspace_id).await
+    }
+
+    async fn workspace_panes(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<ferryx_remote_gateway::machine_backend::WorkspacePane>, String> {
+        let mut cwds: std::collections::BTreeMap<String, Option<PathBuf>> = self
+            .session_metadata
+            .read()
+            .iter()
+            .filter(|(_, meta)| meta.workspace_id == workspace_id)
+            .map(|(id, meta)| (id.clone(), Some(meta.cwd.clone())))
+            .collect();
+        for id in self.pane_records.open_ids_of(workspace_id) {
+            if let Some(record) = self.pane_records.get(&id) {
+                cwds.entry(id).or_insert(Some(PathBuf::from(record.cwd)));
+            }
+        }
+        if crate::ssh::projects::is_remote(workspace_id) {
+            // After a restart only the durable record still ties an SSH pane to its project.
+            let panes = self.paired_ssh_panes_path();
+            let durable = ferryx_foundation::blocking::run_blocking(move || {
+                super::paired_ssh_panes::load(&panes)
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+            })
+            .await
+            .map_err(|error| error.message)?;
+            for (id, project) in durable {
+                if project == workspace_id {
+                    cwds.entry(id).or_insert(None);
+                }
+            }
+        }
+        Ok(cwds
+            .into_iter()
+            .map(
+                |(id, cwd)| ferryx_remote_gateway::machine_backend::WorkspacePane {
+                    owner_session_id: self
+                        .terminal_service
+                        .paired()
+                        .descriptor(&id)
+                        .map(|descriptor| descriptor.target.session_id),
+                    id,
+                    cwd,
+                },
+            )
+            .collect())
+    }
+
+    /// Ends a pane of this daemon for a user and removes it from every layout.
+    async fn end_pane(&self, id: &str) -> Result<(), String> {
+        let current = self.close_pane_id(id).await;
+        let closed = match self.close_with(&current, true).await {
+            // No process: the close still has to be recorded.
+            Err(crate::terminal::PtyError::SessionNotFound(_)) => {
+                self.close_absent_pane(&current, true).await
+            }
+            closed => closed.map_err(|error| error.to_string()),
+        };
+        // A paired session's leaves go once its owner has answered.
+        if closed.is_ok() && !crate::terminal::paired_runtime::Runtime::owns(&current) {
+            self.remove_panes_of(vec![id.to_owned(), current]).await;
+        }
+        closed
     }
 
     /// The session half of a workspace removal. The caller holds `spawn_lock`, or a removal record

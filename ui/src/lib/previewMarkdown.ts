@@ -24,10 +24,6 @@ export type PreviewLink =
   | { kind: "fragment"; id: string }
   | { kind: "rejected"; reason: PreviewRejectionReason; raw: string };
 
-export type PreviewImage =
-  | { kind: "local"; relativePath: string }
-  | { kind: "rejected"; reason: PreviewRejectionReason; raw: string };
-
 /**
  * Whitespace and C0/C1 controls are stripped before scheme sniffing because
  * WebViews ignore them too: `java\tscript:` navigates, so it must be refused.
@@ -60,8 +56,8 @@ type RelativeVerdict =
   | { ok: true; relativePath: string }
   | { ok: false; reason: PreviewRejectionReason };
 
-/** Shared refusal ladder for anchors and images; order is significant. */
-function classifyRelativeTarget(raw: string, remoteSchemeIsRemote: boolean): RelativeVerdict | "external" {
+/** Shared refusal ladder for anchors; order is significant. */
+function classifyRelativeTarget(raw: string): RelativeVerdict | "external" {
   const cleaned = schemeCandidate(raw);
   if (cleaned.length === 0) return { ok: false, reason: "empty" };
   if (WINDOWS_DRIVE_PATTERN.test(cleaned)) return { ok: false, reason: "absolute-path" };
@@ -70,7 +66,7 @@ function classifyRelativeTarget(raw: string, remoteSchemeIsRemote: boolean): Rel
   if (scheme) {
     const protocol = scheme[1].toLowerCase();
     if (protocol === "http" || protocol === "https") {
-      return remoteSchemeIsRemote ? { ok: false, reason: "remote" } : "external";
+      return "external";
     }
     return { ok: false, reason: "unsafe-scheme" };
   }
@@ -93,18 +89,10 @@ export function classifyPreviewLink(href: string): PreviewLink {
     return { kind: "fragment", id: previewAnchorId(decodeLoosely(trimmed.slice(1))) };
   }
 
-  const verdict = classifyRelativeTarget(href, false);
+  const verdict = classifyRelativeTarget(href);
   if (verdict === "external") return { kind: "external", url: href.trim() };
   if (!verdict.ok) return { kind: "rejected", reason: verdict.reason, raw: href };
   return { kind: "document", relativePath: verdict.relativePath };
-}
-
-/** Images may only come from the parent capability: remote loads are disabled. */
-export function classifyPreviewImage(src: string): PreviewImage {
-  const verdict = classifyRelativeTarget(src, true);
-  if (verdict === "external") return { kind: "rejected", reason: "remote", raw: src };
-  if (!verdict.ok) return { kind: "rejected", reason: verdict.reason, raw: src };
-  return { kind: "local", relativePath: verdict.relativePath };
 }
 
 /** Splits on LF, CRLF and lone CR; a trailing break yields a final empty line. */
@@ -194,9 +182,42 @@ export type MdastNode = { type: string; value?: string; children?: MdastNode[] }
 
 const BLOCK_PARENTS = new Set(["root", "blockquote", "listItem", "footnoteDefinition"]);
 
+const LINE_BREAK_TAG = /^<br\s*\/?>$/i;
+const IMAGE_TAG = /<img\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
+/** The layout wrappers a README puts around a logo; they carry no content of their own. */
+const IMAGE_WRAPPER_TAG = /<\/?(?:p|div|center)\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
+
+function imageAttribute(tag: string, name: string): string | null {
+  const match = new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, "i").exec(tag);
+  const value = match?.[1] ?? match?.[2] ?? match?.[3];
+  return value === undefined
+    ? null
+    : value.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").trim();
+}
+
+/** Markdown images for HTML that holds nothing but `<img>` tags; null for any other HTML. */
+function htmlImages(value: string): MdastNode[] | null {
+  const tags = value.match(IMAGE_TAG);
+  // A tag that carries a handler is shown as text, like any other active HTML.
+  if (!tags || tags.some((tag) => /[\s"'/]on\w+\s*=/i.test(tag))) return null;
+  if (value.replace(IMAGE_TAG, "").replace(IMAGE_WRAPPER_TAG, "").trim()) return null;
+  const images = tags.map((tag) => {
+    const width = imageAttribute(tag, "width");
+    return {
+      type: "image",
+      url: imageAttribute(tag, "src") ?? "",
+      alt: imageAttribute(tag, "alt") ?? "",
+      ...(width && /^\d+(?:px)?$/.test(width) ? { data: { hProperties: { width: Number.parseInt(width, 10) } } } : {}),
+    } as MdastNode;
+  });
+  return images.every((image) => (image as { url?: string }).url) ? images : null;
+}
+
 /**
  * remark plugin body: rewrites every `html` node into literal text so raw HTML
- * is shown, never mounted. Combined with react-markdown's default (no
+ * is shown, never mounted. A bare `<br>` (the only way to break a table cell)
+ * becomes a Markdown line break, and an `<img>` becomes a Markdown image, which
+ * takes the same path as `![]()`. Combined with react-markdown's default (no
  * `rehype-raw`), no author-supplied element or script can ever reach the DOM.
  */
 export function literalizeHtmlNodes(tree: unknown): void {
@@ -204,9 +225,12 @@ export function literalizeHtmlNodes(tree: unknown): void {
   if (!node || typeof node !== "object" || !Array.isArray(node.children)) return;
 
   const inBlockContext = BLOCK_PARENTS.has(node.type);
-  node.children = node.children.map((child) => {
+  node.children = node.children.flatMap((child) => {
     if (child && child.type === "html") {
-      const text: MdastNode = { type: "text", value: child.value ?? "" };
+      const value = child.value ?? "";
+      const images = htmlImages(value);
+      if (images) return inBlockContext ? [{ type: "paragraph", children: images }] : images;
+      const text: MdastNode = LINE_BREAK_TAG.test(value.trim()) ? { type: "break" } : { type: "text", value };
       return inBlockContext ? { type: "paragraph", children: [text] } : text;
     }
     literalizeHtmlNodes(child);

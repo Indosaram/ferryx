@@ -299,7 +299,6 @@ describe("RemoteApp phone home", () => {
     expect(within(sheet).getByTestId("overflow-action-find-in-thread")).toBeInTheDocument();
     expect(within(sheet).getByTestId("overflow-action-open-terminal")).toBeInTheDocument();
     expect(within(sheet).getByTestId("overflow-action-chat-preferences")).toBeInTheDocument();
-    expect(within(sheet).getByTestId("overflow-action-git-commit")).toBeInTheDocument();
     expect(within(sheet).getByText("Studio")).toBeInTheDocument();
     expect(within(sheet).queryByTestId("overflow-action-preview")).toBeNull();
     expect(within(sheet).queryByTestId("overflow-action-appearance")).toBeNull();

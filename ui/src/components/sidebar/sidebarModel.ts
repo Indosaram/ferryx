@@ -64,6 +64,8 @@ export type SidebarWorktreeNode = {
   /** The per-worktree pin set folded from `SET_TAB_PINNED`; empty when nothing is pinned. */
   pinnedTabs: string[];
   label: string;
+  /** The checked-out branch without `refs/heads/`; absent when detached, unknown or an older snapshot. */
+  branch?: string;
   hostLabel: string | null;
   hostPlatform?: HostPlatform | null;
   hostConnectivity?: HostConnectivity | null;
@@ -209,6 +211,7 @@ function worktreeNode(groupId: string, row: Worktree, input: SidebarModelInput, 
     ...(lifecycle?.pullRequest ? { pullRequest: lifecycle.pullRequest } : {}),
     pinnedTabs: [...(lifecycle?.pinnedTabs ?? [])],
     label,
+    ...(row.branch ? { branch: row.branch.replace(/^refs\/heads\//, "") } : {}),
     hostLabel: worktreeRowHost(row) ?? null,
     hostPlatform: row.hostPlatform ?? null,
     hostConnectivity: row.hostConnectivity ?? null,

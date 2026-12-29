@@ -6,11 +6,19 @@
  * HTTP. Matches are rendered as React `<mark>` runs from the host's byte offsets, and no host
  * path is ever shown.
  */
-import { ChevronDown, Search } from "lucide-react";
+import { ArrowLeft, ChevronDown, Play, Search } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Switch } from "../components/ui/switch";
 import { cn } from "../lib/cn";
+import { MobileChatMessage } from "./chat/MobileChatMessage";
 import { MobileSheet } from "./chat/MobileSheet";
+import {
+  formatHistoryCoverageSummary,
+  formatHistoryTimestamp,
+  isValidHistoryTag,
+  normalizeHistoryQuery,
+  normalizeHistoryTag,
+} from "../lib/historySearchShared";
 import {
   AGENT_HISTORY_PROVIDERS,
   agentHistoryProviderLabel,
@@ -20,11 +28,20 @@ import {
 import { remoteFetchE2E } from "./relayE2E";
 
 export const HISTORY_SEARCH_CAPABILITY = "historySearchV1";
+export const HISTORY_READ_CAPABILITY = "historyReadV1";
 export const REMOTE_HISTORY_SEARCH_PATH = "/api/v1/agent-history/search";
+export const REMOTE_HISTORY_READ_PATH = "/api/v1/agent-history/read";
+
+export class HistorySearchError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
 const PAGE_LIMIT = 30;
 const FIELD =
   "h-11 w-full rounded-lg border border-chat-border bg-chat-surface-raised text-phone-input text-chat-foreground placeholder:text-chat-foreground-secondary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
-const TAG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
 export interface RemoteHistorySearchRequest {
   readonly query: string;
@@ -37,6 +54,7 @@ export interface RemoteHistorySearchRequest {
 
 export interface RemoteHistoryHit {
   readonly key: string;
+  readonly entryKey: string | null;
   readonly provider: string;
   readonly providerSessionId: string;
   readonly messageId: string;
@@ -87,6 +105,7 @@ function parseHit(raw: unknown): RemoteHistoryHit | null {
     : [];
   return {
     key: `${provider}\u0000${session}\u0000${messageId}`,
+    entryKey: text(row.entryKey),
     provider,
     providerSessionId: session,
     messageId,
@@ -129,6 +148,96 @@ export async function searchRemoteHistory(args: {
   return page;
 }
 
+export interface RemoteHistoryReadPage {
+  readonly items: readonly RemoteHistoryConversationMessage[];
+  readonly nextCursor: string | null;
+}
+
+/** Reads one paginated past conversation by `entryKey` inside the paired E2E channel. */
+export async function readRemoteHistoryByEntryKey(args: {
+  readonly baseUrl: string;
+  readonly token: string;
+  readonly entryKey: string;
+  readonly cursor?: string | null;
+  readonly limit?: number;
+  readonly signal?: AbortSignal;
+}): Promise<RemoteHistoryReadPage> {
+  const params = new URLSearchParams();
+  params.set("entryKey", args.entryKey);
+  params.set("limit", String(args.limit ?? 20));
+  if (args.cursor) params.set("cursor", args.cursor);
+  const response = await remoteFetchE2E(
+    args.baseUrl,
+    `${REMOTE_HISTORY_READ_PATH}?${params.toString()}`,
+    {
+      headers: { Authorization: `Bearer ${args.token}` },
+      signal: args.signal,
+    },
+  );
+  if (!response.ok) {
+    throw new HistorySearchError(`HTTP_${response.status}`, `Failed to load conversation (HTTP ${response.status}).`);
+  }
+  const body = (await response.json()) as unknown;
+  if (!body || typeof body !== "object" || !Array.isArray((body as { items?: unknown }).items)) {
+    throw new HistorySearchError("INVALID_RESPONSE", "Server returned an invalid conversation page.");
+  }
+  const rawItems = (body as { items: unknown[] }).items;
+  const items: RemoteHistoryConversationMessage[] = [];
+  for (let index = 0; index < rawItems.length; index += 1) {
+    const raw = rawItems[index];
+    if (!raw || typeof raw !== "object") {
+      throw new HistorySearchError("INVALID_RESPONSE", "Server returned a malformed message row.");
+    }
+    const row = raw as Record<string, unknown>;
+    const content = typeof row.text === "string" ? row.text : typeof row.content === "string" ? row.content : null;
+    if (content === null) {
+      throw new HistorySearchError("INVALID_RESPONSE", "Server returned a message without text.");
+    }
+    const rawRole = text(row.role);
+    const role: "user" | "assistant" | "system" =
+      rawRole === "user" || rawRole === "assistant" || rawRole === "system" ? rawRole : "assistant";
+    const id = text(row.id) ?? text(row.messageId) ?? (typeof row.ordinal === "number" ? String(row.ordinal) : `msg-${index}`);
+    items.push({ id, role, content });
+  }
+  return {
+    items,
+    nextCursor: text((body as Record<string, unknown>).nextCursor),
+  };
+}
+
+/** Reads one live session's conversation inside the paired end-to-end channel. */
+export async function readRemoteHistoryConversation(args: {
+  readonly baseUrl: string;
+  readonly token: string;
+  readonly sessionId: string;
+  readonly signal?: AbortSignal;
+}): Promise<readonly RemoteHistoryConversationMessage[]> {
+  const response = await remoteFetchE2E(
+    args.baseUrl,
+    `/api/v1/agent-history/${encodeURIComponent(args.sessionId)}`,
+    {
+      headers: { Authorization: `Bearer ${args.token}` },
+      signal: args.signal,
+    },
+  );
+  if (!response.ok) throw new Error(`HISTORY_READ_FAILED: HTTP ${response.status}`);
+  const body = (await response.json()) as { items?: unknown[] };
+  const items = Array.isArray(body?.items) ? body.items : [];
+  return items
+    .map((raw, index): RemoteHistoryConversationMessage | null => {
+      if (!raw || typeof raw !== "object") return null;
+      const row = raw as Record<string, unknown>;
+      const content = typeof row.text === "string" ? row.text : typeof row.content === "string" ? row.content : null;
+      if (content === null) return null;
+      const rawRole = text(row.role);
+      const role: "user" | "assistant" | "system" =
+        rawRole === "user" || rawRole === "assistant" || rawRole === "system" ? rawRole : "assistant";
+      const id = text(row.id) ?? text(row.messageId) ?? `msg-${index}`;
+      return { id, role, content };
+    })
+    .filter((msg): msg is RemoteHistoryConversationMessage => msg !== null);
+}
+
 /** The one Ferryx session whose rows publish `providerSessionId`; ambiguous or absent is `null`. */
 export function sessionIdForProviderSession(rows: readonly unknown[], providerSessionId: string): string | null {
   const found = new Set<string>();
@@ -146,11 +255,20 @@ export function sessionIdForProviderSession(rows: readonly unknown[], providerSe
   return found.size === 1 ? [...found][0] : null;
 }
 
+export interface RemoteHistoryConversationMessage {
+  readonly id: string;
+  readonly role: "user" | "assistant" | "system";
+  readonly content: string;
+}
+
 export interface RemoteSearchSheetProps {
   readonly open: boolean;
   /** False when the host lacks `historySearchV1` or no end-to-end channel is up. */
   readonly available: boolean;
   readonly search: (request: RemoteHistorySearchRequest, signal: AbortSignal) => Promise<RemoteHistorySearchPage>;
+  readonly resolveSessionId?: (hit: RemoteHistoryHit) => string | null;
+  readonly readByEntryKey?: (entryKey: string, cursor: string | null, signal: AbortSignal) => Promise<RemoteHistoryReadPage>;
+  readonly readConversation?: (sessionId: string, signal: AbortSignal) => Promise<readonly RemoteHistoryConversationMessage[]>;
   readonly onOpenHit: (hit: RemoteHistoryHit) => void;
   readonly onClose: () => void;
 }
@@ -175,7 +293,16 @@ function Snippet({ hit }: { readonly hit: RemoteHistoryHit }) {
   );
 }
 
-export function RemoteSearchSheet({ open, available, search, onOpenHit, onClose }: RemoteSearchSheetProps) {
+export function RemoteSearchSheet({
+  open,
+  available,
+  search,
+  resolveSessionId,
+  readByEntryKey,
+  readConversation,
+  onOpenHit,
+  onClose,
+}: RemoteSearchSheetProps) {
   const onOpenChange = useCallback((next: boolean) => {
     if (!next) onClose();
   }, [onClose]);
@@ -184,15 +311,38 @@ export function RemoteSearchSheet({ open, available, search, onOpenHit, onClose 
   const [humanOnly, setHumanOnly] = useState(false);
   const [tag, setTag] = useState("");
   const [state, setState] = useState<SearchState>({ kind: "idle" });
+  const [selectedHit, setSelectedHit] = useState<RemoteHistoryHit | null>(null);
+  const [detailState, setDetailState] = useState<
+    | { readonly kind: "idle" }
+    | { readonly kind: "loading" }
+    | { readonly kind: "unavailable" }
+    | { readonly kind: "failed"; readonly code: string; readonly message: string }
+    | {
+        readonly kind: "ready";
+        readonly messages: readonly RemoteHistoryConversationMessage[];
+        readonly nextCursor: string | null;
+        readonly loadingMore: boolean;
+      }
+  >({ kind: "idle" });
   const abortRef = useRef<AbortController | null>(null);
+  const detailAbortRef = useRef<AbortController | null>(null);
+  const detailMessagesRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => () => abortRef.current?.abort(), []);
+  useEffect(() => () => {
+    abortRef.current?.abort();
+    detailAbortRef.current?.abort();
+  }, []);
   useEffect(() => {
-    if (!open) abortRef.current?.abort();
+    if (!open) {
+      abortRef.current?.abort();
+      detailAbortRef.current?.abort();
+      setSelectedHit(null);
+      setDetailState({ kind: "idle" });
+    }
   }, [open]);
 
-  const trimmedTag = tag.trim();
-  const tagValid = trimmedTag === "" || TAG_PATTERN.test(trimmedTag);
+  const trimmedTag = normalizeHistoryTag(tag);
+  const tagValid = isValidHistoryTag(tag);
 
   const [loadingMore, setLoadingMore] = useState(false);
 
@@ -205,7 +355,7 @@ export function RemoteSearchSheet({ open, available, search, onOpenHit, onClose 
     setState({ kind: "loading" });
     try {
       const page = await search({
-        query: query.trim(),
+        query: normalizeHistoryQuery(query),
         provider,
         humanOnly,
         tags: trimmedTag ? [trimmedTag] : [],
@@ -225,7 +375,7 @@ export function RemoteSearchSheet({ open, available, search, onOpenHit, onClose 
     setLoadingMore(true);
     try {
       const nextPage = await search({
-        query: query.trim(),
+        query: normalizeHistoryQuery(query),
         provider,
         humanOnly,
         tags: trimmedTag ? [trimmedTag] : [],
@@ -252,12 +402,176 @@ export function RemoteSearchSheet({ open, available, search, onOpenHit, onClose 
     }
   }, [available, humanOnly, loadingMore, provider, query, search, state, tagValid, trimmedTag]);
 
+  useEffect(() => {
+    if (!selectedHit || detailState.kind !== "ready") return;
+    const container = detailMessagesRef.current;
+    if (!container) return;
+    const target = Array.from(container.querySelectorAll<HTMLElement>("[data-message-id]")).find(
+      (el) => el.getAttribute("data-message-id") === selectedHit.messageId,
+    );
+    if (target && typeof target.scrollIntoView === "function") {
+      target.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
+  }, [detailState, selectedHit]);
+
+  const openHit = useCallback(async (hit: RemoteHistoryHit) => {
+    if (!readByEntryKey && (!readConversation || !resolveSessionId)) {
+      onOpenHit(hit);
+      return;
+    }
+    setSelectedHit(hit);
+    detailAbortRef.current?.abort();
+    const controller = new AbortController();
+    detailAbortRef.current = controller;
+
+    if (readByEntryKey && hit.entryKey) {
+      setDetailState({ kind: "loading" });
+      try {
+        const page = await readByEntryKey(hit.entryKey, null, controller.signal);
+        if (!controller.signal.aborted) {
+          setDetailState({ kind: "ready", messages: page.items, nextCursor: page.nextCursor, loadingMore: false });
+        }
+      } catch (err: unknown) {
+        if (!controller.signal.aborted) {
+          const code = err instanceof HistorySearchError ? err.code : "HISTORY_READ_FAILED";
+          const message = err instanceof Error ? err.message : "Couldn't load that conversation.";
+          setDetailState({ kind: "failed", code, message });
+        }
+      }
+      return;
+    }
+
+    const sessionId = resolveSessionId?.(hit) ?? null;
+    if (!sessionId || !readConversation) {
+      setDetailState({ kind: "unavailable" });
+      return;
+    }
+    setDetailState({ kind: "loading" });
+    try {
+      const messages = await readConversation(sessionId, controller.signal);
+      if (!controller.signal.aborted) {
+        setDetailState({ kind: "ready", messages, nextCursor: null, loadingMore: false });
+      }
+    } catch (err: unknown) {
+      if (!controller.signal.aborted) {
+        const code = err instanceof HistorySearchError ? err.code : "HISTORY_READ_FAILED";
+        const message = err instanceof Error ? err.message : "Couldn't load that conversation.";
+        setDetailState({ kind: "failed", code, message });
+      }
+    }
+  }, [onOpenHit, readByEntryKey, readConversation, resolveSessionId]);
+
+  const loadMoreDetail = useCallback(async () => {
+    if (!selectedHit?.entryKey || !readByEntryKey || detailState.kind !== "ready" || !detailState.nextCursor || detailState.loadingMore) {
+      return;
+    }
+    const controller = new AbortController();
+    detailAbortRef.current = controller;
+    setDetailState({ ...detailState, loadingMore: true });
+    try {
+      const page = await readByEntryKey(selectedHit.entryKey, detailState.nextCursor, controller.signal);
+      if (!controller.signal.aborted) {
+        setDetailState((prev) =>
+          prev.kind !== "ready"
+            ? prev
+            : { kind: "ready", messages: [...prev.messages, ...page.items], nextCursor: page.nextCursor, loadingMore: false },
+        );
+      }
+    } catch (err: unknown) {
+      if (!controller.signal.aborted) {
+        const code = err instanceof HistorySearchError ? err.code : "HISTORY_READ_FAILED";
+        const message = err instanceof Error ? err.message : "Couldn't load more messages.";
+        setDetailState({ kind: "failed", code, message });
+      }
+    }
+  }, [detailState, readByEntryKey, selectedHit]);
+
+  const closeDetail = useCallback(() => {
+    detailAbortRef.current?.abort();
+    setSelectedHit(null);
+    setDetailState({ kind: "idle" });
+  }, []);
+
   return (
     <MobileSheet open={open} onOpenChange={onOpenChange} title="Search history" ariaLabel="Search history" testId="remote-search-sheet">
       {!available ? (
         <p role="status" data-testid="remote-search-unavailable" className="px-2 pb-3 text-sm text-chat-foreground-secondary">
           History search needs an end-to-end encrypted connection to a computer whose Ferryx supports it.
         </p>
+      ) : selectedHit ? (
+        <div className="flex flex-col gap-2 px-2 pb-3" data-testid="remote-search-detail">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              data-testid="remote-search-back"
+              onClick={closeDetail}
+              className="flex min-h-11 items-center gap-1.5 rounded-lg px-2 text-sm font-medium text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <ArrowLeft aria-hidden="true" className="size-4" />
+              Back
+            </button>
+            {resolveSessionId?.(selectedHit) ? (
+              <button
+                type="button"
+                data-testid="remote-search-open-session"
+                onClick={() => onOpenHit(selectedHit)}
+                className="flex min-h-11 items-center gap-1.5 rounded-lg bg-chat-foreground px-3 text-sm font-medium text-chat-screen hover:opacity-90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                <Play aria-hidden="true" className="size-4" />
+                Open session
+              </button>
+            ) : null}
+          </div>
+          {!resolveSessionId?.(selectedHit) ? (
+            <p className="text-xs text-chat-foreground-secondary" data-testid="remote-search-resume-unavailable">
+              Resuming a closed past conversation from the phone is not available yet (no remote resume route).
+            </p>
+          ) : null}
+          {detailState.kind === "loading" ? (
+            <p role="status" className="py-4 text-sm text-chat-foreground-secondary">Loading conversation…</p>
+          ) : null}
+          {detailState.kind === "unavailable" ? (
+            <p role="status" data-testid="remote-search-detail-unavailable" className="py-4 text-sm text-chat-foreground-secondary">
+              This past conversation isn&apos;t open in a session on this computer, and this host doesn&apos;t support reading closed conversations yet.
+            </p>
+          ) : null}
+          {detailState.kind === "failed" ? (
+            <p role="alert" data-testid="remote-search-detail-error" data-error-code={detailState.code} className="py-4 text-sm text-chat-foreground">
+              {detailState.message} ({detailState.code})
+            </p>
+          ) : null}
+          {detailState.kind === "ready" ? (
+            <div ref={detailMessagesRef} className="space-y-2">
+              {detailState.messages.length === 0 ? (
+                <p className="py-4 text-sm text-chat-foreground-secondary">No messages in this conversation.</p>
+              ) : (
+                detailState.messages.map((msg) => (
+                  <div
+                    key={msg.id}
+                    data-message-id={msg.id}
+                    className={cn(
+                      "rounded-lg",
+                      msg.id === selectedHit.messageId && "ring-2 ring-chat-primary",
+                    )}
+                  >
+                    <MobileChatMessage id={msg.id} role={msg.role} content={msg.content} />
+                  </div>
+                ))
+              )}
+              {detailState.nextCursor ? (
+                <button
+                  type="button"
+                  data-testid="remote-search-detail-load-more"
+                  disabled={detailState.loadingMore}
+                  onClick={() => void loadMoreDetail()}
+                  className="flex min-h-11 w-full items-center justify-center rounded-lg border border-chat-border bg-chat-surface-raised px-3 text-sm font-medium text-chat-foreground hover:bg-chat-surface-hover disabled:opacity-50"
+                >
+                  {detailState.loadingMore ? "Loading…" : "Load more"}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
       ) : (
         <>
           <form
@@ -329,30 +643,31 @@ export function RemoteSearchSheet({ open, available, search, onOpenHit, onClose 
             {state.kind === "ready" ? (
               <>
                 <p data-testid="remote-search-coverage" className="px-2 py-1 text-xs text-chat-foreground-secondary">
-                  {`Searched ${state.page.coverage.indexedSources} conversations.`}
-                  {state.page.coverage.capReached ? " The index is full, so the oldest conversations may be missing." : ""}
-                  {state.page.coverage.excludedRootCount > 0 ? ` ${state.page.coverage.excludedRootCount} history folders were not indexed.` : ""}
+                  {formatHistoryCoverageSummary(state.page.coverage)}
                 </p>
                 {state.page.items.length === 0 ? (
                   <p className="px-2 py-6 text-center text-sm text-chat-foreground-secondary">No matching messages.</p>
                 ) : (
                   <ul className="space-y-1">
-                    {state.page.items.map((hit) => (
-                      <li key={hit.key}>
-                        <button
-                          type="button"
-                          data-testid="remote-search-hit"
-                          data-message-id={hit.messageId}
-                          onClick={() => onOpenHit(hit)}
-                          className="flex min-h-11 w-full flex-col items-start gap-1 rounded-lg px-2 py-2 text-left hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                        >
-                          <span className="text-xs text-chat-foreground-secondary">
-                            {`${agentHistoryProviderLabel(hit.provider)} · ${hit.role}`}
-                          </span>
-                          <Snippet hit={hit} />
-                        </button>
-                      </li>
-                    ))}
+                    {state.page.items.map((hit) => {
+                      const timestampLabel = formatHistoryTimestamp(hit.timestampMs);
+                      return (
+                        <li key={hit.key}>
+                          <button
+                            type="button"
+                            data-testid="remote-search-hit"
+                            data-message-id={hit.messageId}
+                            onClick={() => void openHit(hit)}
+                            className="flex min-h-11 w-full flex-col items-start gap-1 rounded-lg px-2 py-2 text-left hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                          >
+                            <span className="text-xs text-chat-foreground-secondary">
+                              {`${agentHistoryProviderLabel(hit.provider)} · ${hit.role}${timestampLabel ? ` · ${timestampLabel}` : ""}`}
+                            </span>
+                            <Snippet hit={hit} />
+                          </button>
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
                 {state.page.nextCursor ? (

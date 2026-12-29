@@ -4,6 +4,7 @@ import { isExternalWorktreePromptMuted, setExternalWorktreePromptMuted } from ".
 import { copyTextToClipboard } from "../lib/clipboard";
 import { openContextMenu, type NativeMenuEntry } from "../lib/contextMenu";
 import { revealPath, type RegisteredProject } from "../lib/tauri";
+import { buildProjectRowActions } from "./sidebar/projectRowActions";
 import { fileManagerActionLabel } from "./WorktreeList";
 
 export type ProjectMenuActions = {
@@ -23,8 +24,9 @@ export function openProjectMenu(
   const paired = project.target?.kind === "pairedDaemon";
   const remote = Boolean(project.target && project.target.kind !== "local");
   const promptMuted = !remote && isExternalWorktreePromptMuted(project.workspaceId);
+  const shared = buildProjectRowActions({ copyPath: true, addWorktree: project.gitRoot !== null, remove: Boolean(actions.onRemoveProject) });
   const items: NativeMenuEntry[] = [
-    { kind: "item", id: "add-worktree", label: "Add Worktree", enabled: project.gitRoot !== null, icon: "add" },
+    { kind: "item", ...shared["add-worktree"], icon: "add" },
     { kind: "item", id: "manage-disk", label: "Manage Worktree Disk…", enabled: !remote && project.gitRoot !== null, icon: "disk" },
     {
       kind: "item",
@@ -40,9 +42,9 @@ export function openProjectMenu(
       enabled: !remote,
       icon: "reveal",
     },
-    { kind: "item", id: "copy-path", label: "Copy Project Path" },
+    { kind: "item", ...shared["copy-path"] },
     { kind: "separator" },
-    { kind: "item", id: "remove", label: "Remove Project", enabled: Boolean(actions.onRemoveProject), icon: "trash", destructive: true },
+    { kind: "item", ...shared.remove, icon: "trash" },
   ];
   void openContextMenu(
     "cmd_native_sidebar_context_menu",

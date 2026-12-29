@@ -496,7 +496,10 @@ mod tests {
                         attrs: 0,
                         cells: u16::try_from(self.text.len()).unwrap_or(u16::MAX),
                     }],
+                    wrapped: false,
                 }],
+                bracketed_paste: None,
+                search: None,
             }
         }
     }

@@ -90,7 +90,14 @@ import { machineDisplayLabel } from "../lib/machineLabel";
 import { MobileOverflowSheet } from "./chat/MobileOverflowSheet";
 import { MobileSheet } from "./chat/MobileSheet";
 import { PhoneVaultApprovals } from "./vault/PhoneVaultApprovals";
-import { RemoteWorktreeDeleteSheet, WORKTREES_ROUTE, type WorktreeDeleteTarget, type WorktreeResponse } from "./RemoteWorktreeDeleteSheet";
+import {
+  RemoteWorktreeDeleteSheet,
+  WORKTREES_ROUTE,
+  type WorktreeDeleteTarget,
+  type WorktreeResponse,
+  type WorktreeRetirementReceipt,
+} from "./RemoteWorktreeDeleteSheet";
+import { useRemoteWorktreeActions } from "./useRemoteWorktreeActions";
 import {
   RemoteFileViewerSheet,
   WORKTREE_FILE_READ_ROUTE,
@@ -161,6 +168,7 @@ import {
   referenceMentionPathOf,
   stageReferenceChatFile,
   type ReferenceFileStagingTransport,
+  referenceFileLimitMessage,
 } from "./chat/referenceFiles";
 import {
   referenceAnswerFromText,
@@ -245,7 +253,10 @@ import {
 } from "./useAccountWorktrees";
 import { useBoundedRead } from "./useBoundedRead";
 import {
+  HISTORY_READ_CAPABILITY,
   HISTORY_SEARCH_CAPABILITY,
+  readRemoteHistoryByEntryKey,
+  readRemoteHistoryConversation,
   RemoteSearchSheet,
   searchRemoteHistory,
   sessionIdForProviderSession,
@@ -378,6 +389,7 @@ import {
   readReferenceHostId,
   SEVERAL_HUB_HOSTS_MESSAGE,
 } from "./supervisorPanel/panelHost";
+import { PhoneSupervisorSettings } from "./supervisorPanel/PhoneSupervisorSettings";
 import { WidePanel } from "./supervisorPanel/WidePanel";
 import type { PhoneChatInputs } from "./supervisorChat/PhoneChatPanel";
 import { supervisorLeaseCards } from "./supervisorPanel/leaseCards";
@@ -393,10 +405,7 @@ import {
 import {
   createSessionTriagePort,
   mintPreviewSocketTicket,
-  PhoneGitActionSheet,
 } from "./phoneMachineTools";
-import { COMMIT_STAGE_ALL_CAPABILITY } from "./RemoteGitConfirmSheet";
-import type { GitLandingAction } from "../lib/gitWriteTypes";
 import { raceNativeDirectRoute, type TunnelTransport, type TunnelWebSocket } from "./attachTunnel";
 import { getOrCreateAttachKey } from "./accountAttach";
 import {
@@ -414,6 +423,11 @@ import {
   REPAIR_REQUIRED,
 } from "./relayE2E";
 import { userFacingError } from "./userFacingError";
+import { CHAT_ALLOW_RESEND_LABEL } from "../lib/desktopChat";
+import { checkoutBadges } from "./chat/checkoutBadges";
+import { uploadTerminalImage } from "./terminalImagePaste";
+import { tunnelSupervisorFetch } from "./home/machineSupervisorSources";
+import type { SupervisorFetch } from "./remoteSupervisor";
 import { collapseAgentFailures, collapseAgentFailureTurns } from "./chat/agentFailure";
 import { remoteVoicePort, type VoiceFetch } from "../lib/voiceCallPort";
 import {
@@ -447,9 +461,6 @@ type SelectionFailureCode =
   | "AGENT_LAUNCH_UNSUPPORTED"
   | "AGENT_LAUNCH_CAPABILITY_MISSING"
   | "OUTCOME_UNKNOWN";
-
-/** Host capability: git writes may target the repository root checkout (no slug). */
-export const GIT_ROOT_CHECKOUT_CAPABILITY = "gitRootCheckout";
 
 /** Restore outcomes the phone home answers by itself (the list is the choice), so no notice is shown. */
 const SILENT_RESTORE_OUTCOMES: ReadonlySet<string> = new Set(["session-gone", "worktree-gone", "machine-unknown"]);
@@ -1613,9 +1624,7 @@ const CHAT_HELD_UNDO_MS = 5000;
 /** A file refusal as one plain sentence: the limit codes name the limit, nothing else leaks. */
 function chatAttachErrorMessage(error: unknown): string {
   const code = error && typeof error === "object" && "code" in error ? (error as { code?: unknown }).code : undefined;
-  if (code === "PAYLOAD_TOO_LARGE") return "That file is over the size limit for one message, so it wasn't attached.";
-  if (code === "UNSUPPORTED_MEDIA_TYPE") return "That kind of file can't be attached here.";
-  return userFacingError(error, { action: "attach that file" });
+  return referenceFileLimitMessage(code) ?? userFacingError(error, { action: "attach that file" });
 }
 
 /** The reference-chat page size for the newest read and for an older page. */
@@ -6065,6 +6074,18 @@ export const RemoteHostConnection: React.FC<{
     if (identity !== null) setChatGatewayAnswer({ scope: chatGatewayScope(bearer, baseUrl), identity });
   }, []);
 
+  /** A pasted terminal image is staged on the host this connection shows, over its own transport. */
+  const uploadPastedTerminalImage = useMemo(() => {
+    if (!token) return undefined;
+    const fetchLike: SupervisorFetch = activeTunnelConnection
+      ? tunnelSupervisorFetch(activeTunnelConnection.transport, activeTunnelConnection.deviceToken)
+      : async (path, init) => {
+          const response = await remoteFetch(transportBaseUrl, path, { ...init, headers: { ...init?.headers, Authorization: `Bearer ${token}` } });
+          return { status: response.status, body: await response.text() };
+        };
+    return (image: Blob) => uploadTerminalImage(fetchLike, image);
+  }, [activeTunnelConnection, token, transportBaseUrl]);
+
   const terminalCreateWebSocket = useMemo(() => {
     if (!activeTunnelConnection) {
       // A relay-paired host reached through its encrypted transport: the gateway terminal route
@@ -7156,7 +7177,7 @@ export const RemoteHostConnection: React.FC<{
         else if (!current.startsWith(text)) referenceDrafts.set(target, `${text}\n${current}`);
       };
       if (!stillCurrent) {
-        if (!unknown) endHeldSend();
+        endHeldSend();
         if (heldId === undefined) {
           restoreUnsentDraft();
           if (!unknown) referenceDrafts.end(target, text);
@@ -7177,7 +7198,8 @@ export const RemoteHostConnection: React.FC<{
         restoreUnsentDraft();
         if (!unknown) referenceDrafts.end(target, text);
         setChatDraftText(referenceDrafts.read(target).text);
-      } else if (!unknown) {
+      } else {
+        // Unknown too: the row waits for the person to send it again or remove it.
         endHeldSend();
       }
       // The send that held the queued rows is over, unless its outcome is still open.
@@ -7459,6 +7481,15 @@ export const RemoteHostConnection: React.FC<{
     },
     [chatFileTransport, chatStagedFiles, chatTargetIsCurrent, stagedPreviews.revokePreview],
   );
+
+  /** The person's own release of a send with no confirmed outcome; nothing is sent by it. */
+  const releaseChatUnknown = useCallback(() => {
+    const target = chatTargetRef.current;
+    if (!target) return;
+    referenceDrafts.end(target);
+    setChatComposerNotice(null);
+    setChatWarnings((prev) => prev.filter((warning) => warning !== CHAT_OUTCOME_UNKNOWN_WARNING && warning !== CHAT_QUEUE_BUSY_WARNING));
+  }, []);
 
   /** Hold a message the prompt's menu cannot take, for the user to send later. */
   const holdChatMessage = useCallback((text: string) => {
@@ -8420,6 +8451,8 @@ export const RemoteHostConnection: React.FC<{
     path: string,
     init: { readonly method: "GET" | "POST" | "DELETE"; readonly body?: string; readonly signal?: AbortSignal },
   ): Promise<WorktreeResponse | null> => {
+    // A limited or suspended account opens no new session on any computer.
+    if (planLimitSuspendedRef.current) return null;
     const headers = (bearer: string) => ({
       Authorization: `Bearer ${bearer}`,
       ...(init.body === undefined ? {} : { "Content-Type": "application/json" }),
@@ -8524,6 +8557,7 @@ export const RemoteHostConnection: React.FC<{
         path,
         machineId: activeMachineId,
         ...(line ? { line } : {}),
+        ...(chatAgentTypeRef.current ? { registryId: canonicalReferenceRegistryId(chatAgentTypeRef.current) } : {}),
       });
       return;
     }
@@ -8573,15 +8607,32 @@ export const RemoteHostConnection: React.FC<{
     });
   }, [isAccountMode]);
   const retryAccountMachine = accountDiscovery.retryMachine;
-  const onWorktreeDeleted = useCallback((target: WorktreeDeleteTarget, note: string | null) => {
-    setDeleteWorktreeTarget(null);
+  const onSidebarChanged = useCallback((machineId: string | null) => {
     setSidebarRefreshKey((key) => key + 1);
     // An account computer's rows come from discovery, which the sidebar refresh alone does not
-    // re-read: without an open tunnel the deleted row stayed until a reload. Re-probe it the way
+    // re-read: without an open tunnel a deleted row stayed until a reload. Re-probe it the way
     // pull to refresh does.
-    if (target.machineId) void retryAccountMachine(target.machineId);
-    toast.success(`Deleted ${target.label}`, note ? { description: note } : undefined);
+    if (machineId) void retryAccountMachine(machineId);
   }, [retryAccountMachine]);
+  const worktreeParity = useRemoteWorktreeActions({
+    sections: sidebarSections,
+    send: worktreeRequest,
+    onChanged: onSidebarChanged,
+    onAddWorktree: openWorktreeDialogFor,
+  });
+  const onWorktreeDeleted = useCallback((
+    target: WorktreeDeleteTarget,
+    note: string | null,
+    receipt?: WorktreeRetirementReceipt | null,
+  ) => {
+    setDeleteWorktreeTarget(null);
+    onSidebarChanged(target.machineId);
+    toast.success(`Deleted ${target.label}`, {
+      ...(note ? { description: note } : {}),
+      // Restore has no other surface, so its toast stays until dismissed.
+      ...(receipt ? { action: worktreeParity.restoreAction(target, receipt), duration: Infinity, closeButton: true } : {}),
+    });
+  }, [onSidebarChanged, worktreeParity.restoreAction]);
 
   /* Phone alerts and session mute/panel presence speak to the paired gateway with this device's bearer. */
   const phonePushRequest = useCallback<PushRequest>((path, init = {}) => {
@@ -8688,6 +8739,7 @@ export const RemoteHostConnection: React.FC<{
   );
   // A chat push opens its thread in the chat panel of whichever surface is in use.
   const chatThreadId = decisionFocus.focus?.panel === "chat" ? (decisionFocus.focus.threadId ?? null) : null;
+  const supervisorSettings = panelFetch ? <PhoneSupervisorSettings key={servingKey} fetchLike={panelFetch} /> : null;
   const panelBody = (
     <WidePanel
       // Keyed by the shown bot: nothing typed or read for another one survives a switch.
@@ -8702,6 +8754,7 @@ export const RemoteHostConnection: React.FC<{
       chat={phoneChat}
       chatThreadId={chatThreadId}
       orchestration={phoneOrchestration}
+      settings={supervisorSettings}
     />
   );
   // The wide remote's Supervisor tab is the same panel the phone home shows: the pinned host's
@@ -8775,9 +8828,8 @@ export const RemoteHostConnection: React.FC<{
     setPendingJumpMessageId(null);
   }, [chatMessages, chatOlderMessages, pendingJumpMessageId, viewMode]);
 
-  /* The paired computer's tools on the phone: the dev-server preview sheet (native companion only;
-     the web app shows the companion-required card) and the git confirmation sheet, which asks the
-     computer for an approval receipt before a PR write, merge or Land. */
+  /* The paired computer's dev-server preview sheet on the phone (native companion only; the web
+     app shows the companion-required card). */
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewMachine, setPreviewMachine] = useState<PreviewMachine | null>(null);
   const previewRelayOrigin = activeTunnelConnection
@@ -8849,19 +8901,6 @@ export const RemoteHostConnection: React.FC<{
     return mintPreviewSocketTicket(transportBaseUrl, token);
   }, [token, transportBaseUrl]);
   const previewAccessScope: PreviewAccessScope = activeTunnelConnection ? "machine" : activeHost?.grantScope ?? "machine";
-  const [gitAction, setGitAction] = useState<GitLandingAction | null>(null);
-  // A managed worktree is addressed by its slug; the repository root checkout (no slug, no external
-  // path) only on a host that advertises root-checkout git writes, so an older host never offers
-  // a button it would refuse.
-  const gitRootCheckoutSupported = chatGateway?.capabilities.includes(GIT_ROOT_CHECKOUT_CAPABILITY) === true;
-  const gitWorktree: { workspaceId: string; slug: string | null } | null = !model.context.workspaceId
-    ? null
-    : model.context.worktreeSlug
-      ? { workspaceId: model.context.workspaceId, slug: model.context.worktreeSlug }
-      : gitRootCheckoutSupported && !model.context.worktreePath && !model.context.workspaceId.startsWith("ssh:")
-        ? { workspaceId: model.context.workspaceId, slug: null }
-        : null;
-  const canRunGitActions = e2eChannelUp && gitWorktree !== null;
   const routeViaRelay = Boolean(activeTunnelConnection) || Boolean(activeHost?.relayOrigin);
   const mailRequiresE2E = routeViaRelay || transportBaseUrl.includes("/host/");
   /* Mail is offered whenever the host advertises it. A dropped secure channel is transient: an open
@@ -9906,9 +9945,10 @@ export const RemoteHostConnection: React.FC<{
         selectorOpen
         onSelectorOpenChange={() => {}}
         activeMachineId={activeMachineId}
-        sidebarSections={sidebarSections}
+        sidebarSections={worktreeParity.sections}
         onRetrySection={isAccountMode ? (id) => void accountDiscovery.retryMachine(id) : undefined}
         onDeleteWorktree={openDeleteWorktree}
+        worktreeActions={worktreeParity.actions}
         onSelectedMachineChange={setWorktreeFilterMachineId}
         externalFilter={{ query: worktreeSearchQuery, selectedMachineId: worktreeFilterMachineId }}
         canCreateTerminal={Boolean(phoneWorktreeTarget)}
@@ -10026,6 +10066,7 @@ export const RemoteHostConnection: React.FC<{
             orchestration: phoneOrchestration,
             chat: phoneChat,
             chatThreadId,
+            settings: supervisorSettings,
           }}
           destination={phoneNav.destination}
           onSelectTab={phoneNav.selectTab}
@@ -10559,6 +10600,7 @@ export const RemoteHostConnection: React.FC<{
                 return (
               <MobileChatWorkspace
                 showHeader={desktopSidebar}
+                {...checkoutBadges(sidebarSections.find((section) => section.machineId === (isAccountMode ? activeMachineId : DIRECT_SIDEBAR_MACHINE))?.model, model.context)}
                 headerTitle={
                   model.context.terminalTabs?.find((t) => t.id === model.context.activeTabId)?.label ??
                   model.context.activeTerminal?.title ??
@@ -10662,7 +10704,11 @@ export const RemoteHostConnection: React.FC<{
                     ? CHAT_OUTCOME_UNKNOWN_WARNING
                     : chatComposerNotice
                 }
-                composerWarningAction={chatComposerNotice === CHAT_HELD_REMOVED_NOTICE ? chatComposerNoticeAction : null}
+                composerWarningAction={
+                  chatReferenceTarget !== null && referenceDrafts.isUnknownHeld(chatReferenceTarget)
+                    ? { label: CHAT_ALLOW_RESEND_LABEL, onAction: releaseChatUnknown }
+                    : chatComposerNotice === CHAT_HELD_REMOVED_NOTICE ? chatComposerNoticeAction : null
+                }
                 composerPlaceholder={
                   canLaunchChatOnPlainShell
                     ? `Message ${activeHarness.label}...`
@@ -10796,6 +10842,7 @@ export const RemoteHostConnection: React.FC<{
               onOptionsClose={() => setMenuOpen(false)}
               pendingQuestionCount={terminalPendingQuestionCount}
               onJumpToPendingQuestions={handleJumpToPendingQuestions}
+              uploadPastedImage={uploadPastedTerminalImage}
             />
           ) : null}
       </RemoteWorkspaceMirror>
@@ -10854,7 +10901,6 @@ export const RemoteHostConnection: React.FC<{
         onOpenPreview={phoneHome ? undefined : (token ? () => setPreviewOpen(true) : undefined)}
         onOpenAppearance={phoneHome ? undefined : () => setAppearanceOpen(true)}
         onOpenChatPreferences={() => setChatPreferencesOpen(true)}
-        onGitAction={canRunGitActions ? setGitAction : undefined}
         onSignOut={phoneHome ? undefined : (isAccountMode ? handleSignOut : undefined)}
         connectionLabel={
           accountPreselection
@@ -10867,7 +10913,7 @@ export const RemoteHostConnection: React.FC<{
         disabled={pending !== null || !model.context.workspaceId}
       />
 
-      <RemoteAppearanceSheet open={appearanceOpen} onOpenChange={setAppearanceOpen} compact={phoneHome} />
+      <RemoteAppearanceSheet open={appearanceOpen} onOpenChange={setAppearanceOpen} />
 
       <MobileDevPreviewSheet
         open={previewOpen}
@@ -10877,23 +10923,23 @@ export const RemoteHostConnection: React.FC<{
         mintPreviewTicket={mintPreviewTicket}
       />
 
-      {gitAction && token && gitWorktree ? (
-        <PhoneGitActionSheet
-          key={`${gitAction}:${gitWorktree.workspaceId}:${gitWorktree.slug}`}
-          baseUrl={transportBaseUrl}
-          token={token}
-          workspaceId={gitWorktree.workspaceId}
-          slug={gitWorktree.slug}
-          action={gitAction}
-          commitStageAllSupported={chatGateway?.capabilities.includes(COMMIT_STAGE_ALL_CAPABILITY) === true}
-          onClose={() => setGitAction(null)}
-        />
-      ) : null}
-
       <RemoteSearchSheet
         open={searchOpen}
         available={historySearchAvailable}
         search={searchHistory}
+        resolveSessionId={(hit) => sessionIdForProviderSession(chatSessionRows, hit.providerSessionId)}
+        readByEntryKey={
+          chatGateway?.capabilities.includes(HISTORY_READ_CAPABILITY)
+            ? (entryKey, cursor, signal) => {
+                if (!token) return Promise.reject(new Error("NOT_CONNECTED"));
+                return readRemoteHistoryByEntryKey({ baseUrl: transportBaseUrl, token, entryKey, cursor, signal });
+              }
+            : undefined
+        }
+        readConversation={(sessionId, signal) => {
+          if (!token) return Promise.reject(new Error("NOT_CONNECTED"));
+          return readRemoteHistoryConversation({ baseUrl: transportBaseUrl, token, sessionId, signal });
+        }}
         onOpenHit={(hit) => {
           if (openSearchHitSession(hit)) setPendingJumpMessageId(hit.messageId);
         }}
@@ -11202,15 +11248,19 @@ export const RemoteHostConnection: React.FC<{
       <RemoteWorktreeDeleteSheet
         target={deleteWorktreeTarget}
         send={worktreeRequest}
+        retireCapable={worktreeParity.capabilitiesOf(deleteWorktreeTarget?.machineId ?? null).includes("worktreeRetireV1")}
         onClose={() => setDeleteWorktreeTarget(null)}
         onDeleted={onWorktreeDeleted}
         onListStale={() => setSidebarRefreshKey((key) => key + 1)}
       />
 
+      {worktreeParity.element}
+
       <RemoteFileViewerSheet
         target={fileViewerTarget}
         send={readWorktreeFile}
         onClose={closeFileViewer}
+        onOpenFile={openChatFile}
         edgeSwipe={!desktopSidebar && edgeSwipeHost}
       />
 

@@ -29,7 +29,8 @@ function nodeMachineId(machineKey: string | undefined): string | null {
  * machine, the legacy key otherwise.
  */
 export function applyLaneLifecycleModel(sidebar: SidebarModel, model: LaneLifecycleModel): SidebarModel {
-  const rows = new Map(model.sections.flatMap((section) => section.rows.map((row) => [row.worktreeKey, row] as const)));
+  const rows = new Map([...model.sections.flatMap((section) => section.rows), ...(model.archived ?? [])]
+    .map((row) => [row.worktreeKey, row] as const));
   const qualified = model.keyFormat === QUALIFIED_LANE_KEY_FORMAT;
   return {
     ...sidebar,

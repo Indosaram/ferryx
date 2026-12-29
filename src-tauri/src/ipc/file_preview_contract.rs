@@ -6,9 +6,9 @@
 use crate::ipc::error::IpcError;
 pub use ferryx_file_preview::contract::{
     admit_session_cwd, admit_session_cwd_admission, ensure_remote_cache_launchable,
-    is_fetched_remote_file, is_passive_document, limits, preview_error, FilePreviewChildAsset,
-    FilePreviewEncoding, FilePreviewErrorReason, FilePreviewKind, FilePreviewPayload,
-    FilePreviewResolved, FilePreviewTarget, SessionCwdAdmission,
+    is_fetched_remote_file, is_passive_document, limits, preview_error, FilePreviewEncoding,
+    FilePreviewErrorReason, FilePreviewKind, FilePreviewPayload, FilePreviewResolved,
+    FilePreviewTarget, SessionCwdAdmission,
 };
 use std::path::PathBuf;
 use std::sync::Arc;

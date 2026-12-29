@@ -4773,206 +4773,9 @@ async fn prepare_and_replace_relay_preserves_listener_continuity() {
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
-fn merge_confirmation() -> crate::ipc::github_pr_write::WriteConfirmation {
-    let mut confirmation = crate::ipc::github_pr_write::WriteConfirmation {
-        repo_id: "ws1/ws1/feat".into(),
-        head_branch: "ferryx/ws1/feat".into(),
-        base_branch: "main".into(),
-        expected_head_sha: "0123456789abcdef0123456789abcdef01234567".into(),
-        action: crate::ipc::github_pr_write::WriteAction::PrMergeSquash,
-        request_id: "req-1".into(),
-        pr_number: Some(12),
-        confirmation_digest: String::new(),
-    };
-    confirmation.confirmation_digest = confirmation.canonical_digest();
-    confirmation
-}
-
-/// Checks one phone merge against the gateway's approval ledger, as `github_pr_merge_route`
-/// does, and answers the HTTP status a refusal would carry.
-fn phone_merge_status(
-    state: &RemoteGatewayState,
-    device: &DeviceInfo,
-    op: super::super::approval_receipts::ApprovalOp,
-    receipt_id: &str,
-) -> StatusCode {
-    let approvals = phone_approvals(state, device.clone(), op)
-        .ok()
-        .expect("approval ledger");
-    match crate::ipc::github_pr_write::authorize_write(
-        &crate::ipc::github_pr_write::CallerOrigin::PhoneE2e {
-            approval_receipt_id: receipt_id.into(),
-        },
-        Some(approvals.as_ref()),
-        &merge_confirmation(),
-        crate::ipc::github_pr_write::WriteAction::PrMergeSquash,
-        "ws1/ws1/feat",
-    ) {
-        Ok(()) => StatusCode::OK,
-        Err(error) => {
-            assert_eq!(
-                error.code,
-                crate::ipc::IpcErrorCode::Custom(
-                    crate::ipc::github_pr_write::APPROVAL_RECEIPT_INVALID.into()
-                )
-            );
-            ipc_refusal(error).status()
-        }
-    }
-}
-
-/// IS-19: a phone protected write needs a receipt from `POST /api/v1/approvals/issue` bound to
-/// its device, op and confirmation digest; a missing, forged, replayed or mismatched receipt is
-/// a 403 `APPROVAL_RECEIPT_INVALID`.
-#[tokio::test]
-async fn approval_receipts_are_issued_bound_and_single_use() {
-    use super::super::approval_receipts::ApprovalOp;
-    let dir = tempfile::tempdir().unwrap();
-    let state = Arc::new(RemoteGatewayState::new_with_paths(
-        Arc::new(TerminalService::default()),
-        WorkspaceRegistry::new(),
-        Some(dir.path().join("remote-config.json")),
-        Some(dir.path().join("remote-auth.json")),
-    ));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let router = create_remote_router(Arc::clone(&state));
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap();
-    });
-    let pin = state
-        .auth_manager
-        .issue_mirror_test_grant(DevicePermission::Control);
-    let (token, device) = state
-        .auth_manager
-        .exchange_pairing_code(&pin, "Phone")
-        .unwrap();
-    let pin = state
-        .auth_manager
-        .issue_mirror_test_grant(DevicePermission::Control);
-    let (_, other_device) = state
-        .auth_manager
-        .exchange_pairing_code(&pin, "Other")
-        .unwrap();
-    let digest = merge_confirmation().confirmation_digest;
-
-    // No receipt and a forged one are refused before anything is issued.
-    for receipt in ["", "forged-receipt"] {
-        assert_eq!(
-            phone_merge_status(&state, &device, ApprovalOp::PrMerge, receipt),
-            StatusCode::FORBIDDEN
-        );
-    }
-
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let issue = |bearer: Option<&str>, op: &str, target: &str| {
-        let request = client
-            .post(format!("http://{addr}/api/v1/approvals/issue"))
-            .json(&serde_json::json!({ "op": op, "targetDigest": target, "worktreePath": "ws1/feat" }));
-        let request = match bearer {
-            Some(bearer) => request.header("Authorization", format!("Bearer {bearer}")),
-            None => request,
-        };
-        request.send()
-    };
-    assert_eq!(
-        issue(None, "pr_merge", &digest).await.unwrap().status(),
-        reqwest::StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        issue(Some(token.as_str()), "pr_merge", "not-a-digest")
-            .await
-            .unwrap()
-            .status(),
-        reqwest::StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        issue(Some(token.as_str()), "commit", &digest)
-            .await
-            .unwrap()
-            .status(),
-        reqwest::StatusCode::BAD_REQUEST
-    );
-    let receipt = |response: reqwest::Response| async move {
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
-        let body: serde_json::Value = response.json().await.unwrap();
-        assert!(body["expiresAtMs"].as_u64().is_some_and(|at| at > 0));
-        assert_eq!(body["op"], "pr_merge");
-        body["receiptId"].as_str().expect("receipt id").to_owned()
-    };
-
-    // A fresh receipt approves its write once; the replay fails closed.
-    let issued = receipt(
-        issue(Some(token.as_str()), "pr_merge", &digest)
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(
-        phone_merge_status(&state, &device, ApprovalOp::PrMerge, &issued),
-        StatusCode::OK
-    );
-    assert_eq!(
-        phone_merge_status(&state, &device, ApprovalOp::PrMerge, &issued),
-        StatusCode::FORBIDDEN
-    );
-
-    // The confirmation's own action name is accepted as the op.
-    let aliased = receipt(
-        issue(Some(token.as_str()), "prMergeSquash", &digest)
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(
-        phone_merge_status(&state, &device, ApprovalOp::PrMerge, &aliased),
-        StatusCode::OK
-    );
-
-    // Another device, another op or another digest never redeems the receipt.
-    let stolen = receipt(
-        issue(Some(token.as_str()), "pr_merge", &digest)
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(
-        phone_merge_status(&state, &other_device, ApprovalOp::PrMerge, &stolen),
-        StatusCode::FORBIDDEN
-    );
-    let wrong_op = receipt(
-        issue(Some(token.as_str()), "pr_merge", &digest)
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(
-        phone_merge_status(&state, &device, ApprovalOp::Land, &wrong_op),
-        StatusCode::FORBIDDEN
-    );
-    let other_digest = "f".repeat(64);
-    let wrong_digest = receipt(
-        issue(Some(token.as_str()), "pr_merge", &other_digest)
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(
-        phone_merge_status(&state, &device, ApprovalOp::PrMerge, &wrong_digest),
-        StatusCode::FORBIDDEN
-    );
-
-    server.abort();
-}
-
 /// IS-21: a device bearer mints a socket ticket that every machine socket route redeems as the
-/// live device, exactly once, and an approval receipt with the same bearer; a revoked
-/// device's ticket fails closed.
+/// live device, exactly once; the removed git write routes answer 410 to the same bearer;
+/// a revoked device's ticket fails closed.
 #[tokio::test]
 async fn socket_tickets_redeem_on_machine_sockets_as_the_live_device() {
     let dir = tempfile::tempdir().unwrap();
@@ -5032,23 +4835,30 @@ async fn socket_tickets_redeem_on_machine_sockets_as_the_live_device() {
         }
     };
 
-    // An approval receipt needs the bearer like any other write.
-    let digest = "a".repeat(64);
-    let approval = serde_json::json!({ "op": "land", "targetDigest": digest });
-    assert_eq!(
-        post("/api/v1/approvals/issue", approval.clone(), false)
-            .await
-            .unwrap()
-            .status(),
-        reqwest::StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        post("/api/v1/approvals/issue", approval, true)
-            .await
-            .unwrap()
-            .status(),
-        reqwest::StatusCode::OK
-    );
+    for path in [
+        "/api/v1/worktrees/commit",
+        "/api/v1/worktrees/push",
+        "/api/v1/worktrees/land",
+        "/api/v1/github/pr/create",
+        "/api/v1/github/pr/merge",
+        "/api/v1/approvals/issue",
+    ] {
+        let unauth = post(path, serde_json::json!({}), false).await.unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED, "{path}");
+        let resp = post(path, serde_json::json!({}), true).await.unwrap();
+        // This device has no machine grant, so the machine-only routes still refuse it first.
+        if path != "/api/v1/approvals/issue" {
+            assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN, "{path}");
+            continue;
+        }
+        assert_eq!(resp.status(), reqwest::StatusCode::GONE, "{path}");
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["code"], "ROUTE_REMOVED", "{path}");
+        assert!(
+            body["message"].as_str().is_some_and(|m| !m.is_empty()),
+            "{path}"
+        );
+    }
 
     for target in [
         crate::remote::dag_api::DAG_SOCKET_TARGET,

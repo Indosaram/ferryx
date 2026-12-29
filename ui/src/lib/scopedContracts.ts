@@ -119,11 +119,11 @@ export const TEAM_MACHINE_CAPABILITIES = [
   "schemaGateV1",
   "deviceLogsV1",
   "historySearchV1",
+  "historyReadV1",
   "commitAttributionV1",
   "accountProfilesV1",
   "resourcePressureV1",
   "worktreeCustodyV1",
-  "worktreeLandV1",
   "previewLoopbackV1",
 ] as const;
 export type TeamMachineCapability = (typeof TEAM_MACHINE_CAPABILITIES)[number];
@@ -144,20 +144,6 @@ export interface MutationFailedEvent {
   readonly code: string;
   readonly message: string;
   readonly rollbackRevision?: number;
-}
-
-export type GitWriteOp = "commit" | "push" | "land";
-export type GitWriteStatus = "applied" | "rejected" | "unknown";
-export interface GitWriteReceipt {
-  readonly requestId: string;
-  readonly op: GitWriteOp;
-  readonly repoId: string;
-  readonly branch: string;
-  readonly expectedHead?: string;
-  readonly resultingHead?: string;
-  readonly remoteRef?: string;
-  readonly status: GitWriteStatus;
-  readonly recordedAtMs: number;
 }
 
 /** Mirrors `CanonicalDeliveryState` in `src-tauri/src/agent_control/outcome.rs`. */

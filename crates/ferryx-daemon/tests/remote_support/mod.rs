@@ -240,7 +240,6 @@ pub mod ipc {
     pub use ferryx_foundation::blocking::run_blocking;
     pub use ferryx_foundation::file_preview_text;
     pub use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
-    pub use ferryx_remote_gateway::remote_ipc::github_pr_write;
 
     pub mod ssh {
         pub use ferryx_ssh::ipc_ssh::*;

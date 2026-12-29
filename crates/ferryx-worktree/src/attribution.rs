@@ -239,10 +239,6 @@ fn is_agent_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
 }
 
-fn is_model_char(c: char) -> bool {
-    is_agent_char(c) || matches!(c, ':' | '/' | '@' | '+')
-}
-
 /// `text` when it is short and made only of characters that are safe in a commit trailer, a note
 /// and the hook's line parser; anything else is withheld rather than guessed at.
 fn public_label(text: &str, allowed: fn(char) -> bool) -> Option<String> {
@@ -324,11 +320,6 @@ impl CommitOwnerLookup for CompanionCommitOwnerLookup {
             })
             .map_err(|error| error.to_string())
     }
-}
-
-/// A model name is published only when it passes the same character set the hook accepts.
-pub fn public_model(model: &str) -> Option<String> {
-    public_label(model, is_model_char)
 }
 
 pub fn companion_state_path(data_dir: &Path) -> PathBuf {
@@ -741,21 +732,5 @@ mod tests {
             CompanionState::default()
         );
         assert!(!path.exists());
-    }
-
-    #[test]
-    fn public_labels_withhold_anything_unsafe_for_a_trailer() {
-        assert_eq!(
-            public_model("claude-opus-4.5"),
-            Some("claude-opus-4.5".into())
-        );
-        assert_eq!(
-            public_model("vendor/model@v2"),
-            Some("vendor/model@v2".into())
-        );
-        assert_eq!(public_model(""), None);
-        assert_eq!(public_model("two words"), None);
-        assert_eq!(public_model("x\nFerryx-Attribution: forged"), None);
-        assert_eq!(public_model(&"m".repeat(65)), None);
     }
 }

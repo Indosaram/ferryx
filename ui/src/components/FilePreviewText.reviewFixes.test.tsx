@@ -20,7 +20,6 @@ vi.mock("../lib/clipboard", () => clipboardMock);
 
 import { FilePreviewText } from "./FilePreviewText";
 import type {
-  FilePreviewChildAsset,
   FilePreviewMarkdownCapability,
   FilePreviewPayload,
   FilePreviewTextProps,
@@ -49,23 +48,11 @@ function payloadOf(over: Partial<FilePreviewPayload> = {}): FilePreviewPayload {
   };
 }
 
-function childAsset(): FilePreviewChildAsset {
-  return {
-    handle: "child-1",
-    displayName: "logo.png",
-    kind: "image",
-    byteLength: 1024,
-    mediaType: "image/png",
-    mediaUrl: "http://127.0.0.1:53211/asset/child-1",
-  };
-}
 
 function capabilityOf(over: Partial<FilePreviewMarkdownCapability> = {}): FilePreviewMarkdownCapability {
   return {
-    requestImage: vi.fn(async () => childAsset()),
     requestDocument: vi.fn(),
     openExternalUrl: vi.fn(),
-    remainingChildHandles: 32,
     ...over,
   };
 }
@@ -166,48 +153,6 @@ describe("FilePreviewText review fixes", () => {
     expect(container.querySelector(".hljs-line")).not.toBeNull();
     expect(container.querySelectorAll("img")).toHaveLength(0);
     expect(screen.getByTestId("file-preview-line-1")).toHaveTextContent("<img src=x onerror=alert(1)>");
-  });
-
-  it("acquires a local image once under StrictMode and still paints it", async () => {
-    const requestImage = vi.fn(async () => childAsset());
-    render(
-      <StrictMode>
-        <FilePreviewText {...markdownProps("![logo](./img/logo.png)\n", { markdown: capabilityOf({ requestImage }) })} />
-      </StrictMode>,
-    );
-    expect(await screen.findByAltText("logo")).toHaveAttribute("src", childAsset().mediaUrl);
-    expect(requestImage).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps an already-loaded image when the child-handle budget reaches zero", async () => {
-    const requestImage = vi.fn(async () => childAsset());
-    const md = "![logo](./img/logo.png)\n";
-    // Like the controller's capability, one object per generation whose budget
-    // is a live getter that drops as children are granted.
-    let remaining = 32;
-    const capability = capabilityOf({ requestImage });
-    Object.defineProperty(capability, "remainingChildHandles", { get: () => remaining });
-    const { rerender } = render(<FilePreviewText {...markdownProps(md, { markdown: capability })} />);
-    expect(await screen.findByAltText("logo")).toHaveAttribute("src", childAsset().mediaUrl);
-
-    remaining = 0;
-    rerender(<FilePreviewText {...markdownProps(md, { markdown: capability })} />);
-    expect(await screen.findByAltText("logo")).toHaveAttribute("src", childAsset().mediaUrl);
-    expect(screen.queryByTestId("file-preview-rejected-image")).toBeNull();
-    expect(requestImage).toHaveBeenCalledTimes(1);
-  });
-
-  it("still blocks an image that never requested a handle once the budget is spent", () => {
-    const requestImage = vi.fn(async () => childAsset());
-    render(
-      <FilePreviewText
-        {...markdownProps("![logo](./img/logo.png)\n", {
-          markdown: capabilityOf({ requestImage, remainingChildHandles: 0 }),
-        })}
-      />,
-    );
-    expect(screen.getByTestId("file-preview-rejected-image")).toHaveAttribute("data-reason", "child-handle-limit");
-    expect(requestImage).not.toHaveBeenCalled();
   });
 
   it("scrolls the TOC target inside its own document, not a same-id element elsewhere", () => {

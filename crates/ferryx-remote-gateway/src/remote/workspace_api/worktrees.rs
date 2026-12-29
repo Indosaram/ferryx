@@ -10,6 +10,11 @@ struct Mutation {
     worktree: WorktreeIdentity,
     base_ref: Option<String>,
     delete_branch: Option<bool>,
+    #[serde(default)]
+    destructive: Option<bool>,
+    /// Answer a delete with the retirement receipt (200) instead of 204.
+    #[serde(default)]
+    receipt: Option<bool>,
     expected_revision: Option<crate::scoped_contracts::Epoch>,
 }
 #[derive(Deserialize)]
@@ -386,6 +391,25 @@ pub fn sessions(state: &RemoteGatewayState, path: &std::path::Path) -> Result<Ve
         Ok(live)
     })
 }
+
+/// Ends the panes a deleted checkout leaves behind. None of them runs, since a running one refuses
+/// the deletion, but one waiting for its restore would come back in a folder that is gone.
+async fn end_left_panes(services: Arc<MachineServices>, workspace: String, path: PathBuf) {
+    let sessions = &services.sessions;
+    let ended = async {
+        for pane in sessions.workspace_panes(&workspace).await? {
+            let cwd = pane.cwd.as_deref();
+            if cwd.is_some_and(|cwd| path_is_within_worktree(cwd, &path)) {
+                sessions.end_pane(&pane.id).await?;
+            }
+        }
+        Ok::<_, String>(())
+    };
+    if let Err(error) = ended.await {
+        tracing::warn!(%error, "panes of a deleted worktree are left open");
+    }
+}
+
 pub async fn read(
     state: Arc<RemoteGatewayState>,
     headers: HeaderMap,
@@ -810,6 +834,7 @@ pub async fn mutate_worktree(
         fallback.clone(),
         move |state, headers, context| {
             let mut request_id = fallback.clone();
+            let mut retired = None;
             let result = crate::worktree::git::with_git_budget(budget(context), || {
                 let device = authorize(state, headers)?;
                 let payload: Mutation =
@@ -836,6 +861,8 @@ pub async fn mutate_worktree(
                             &payload.worktree,
                             &payload.base_ref,
                             payload.delete_branch,
+                            payload.destructive,
+                            payload.receipt,
                             payload.expected_revision
                         ))
                         .expect("digest")
@@ -893,17 +920,20 @@ pub async fn mutate_worktree(
                         if !sessions(state, &path)?.is_empty() {
                             return Err("WORKTREE_BUSY".into());
                         }
-                        let dirty = manager.check_dirty(&path).map_err(domain)?;
-                        if dirty.is_dirty {
-                            return Err("DIRTY_WORKTREE".into());
-                        }
-                        if payload.delete_branch == Some(true)
-                            && !manager
-                                .branch_deletion_preview(&path)
-                                .map_err(domain)?
-                                .merged
-                        {
-                            return Err("UNMERGED_BRANCH".into());
+                        let destructive = payload.destructive == Some(true);
+                        if !destructive {
+                            let dirty = manager.check_dirty(&path).map_err(domain)?;
+                            if dirty.is_dirty {
+                                return Err("DIRTY_WORKTREE".into());
+                            }
+                            if payload.delete_branch == Some(true)
+                                && !manager
+                                    .branch_deletion_preview(&path)
+                                    .map_err(domain)?
+                                    .merged
+                            {
+                                return Err("UNMERGED_BRANCH".into());
+                            }
                         }
                         context.check()?;
                         authorize(state, headers)?;
@@ -911,7 +941,36 @@ pub async fn mutate_worktree(
                         // Retirement keeps the branch checked out; the manager detaches it
                         // before deleting the branch.
                         let delete_branch = payload.delete_branch == Some(true);
-                        let removal = manager.delete_worktree_and_branch(&path, delete_branch);
+                        let started_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE")?
+                            .as_millis() as u64;
+                        let removal = manager
+                            .delete_worktree_and_branch_with_prune_status(
+                                &path,
+                                delete_branch,
+                                destructive,
+                            )
+                            .map(|_| ());
+                        if removal.is_ok() || !path.exists() {
+                            tokio::runtime::Handle::current().spawn(end_left_panes(
+                                state.machine_services.clone().expect("services"),
+                                payload.workspace_id.clone(),
+                                path.clone(),
+                            ));
+                        }
+                        // These are refused before anything is touched (the checkout turned
+                        // dirty after the check above, for one): answer them, not "unknown".
+                        if matches!(
+                            removal,
+                            Err(WorktreeError::DirtyWorktree { .. }
+                                | WorktreeError::UnmergedBranch { .. }
+                                | WorktreeError::WriterAlreadyActive { .. }
+                                | WorktreeError::WorktreeLocked { .. })
+                        ) && path.exists()
+                        {
+                            side_effect_started = false;
+                        }
                         if matches!(
                             removal,
                             Err(WorktreeError::WorktreeRemovedPruneFailed { .. })
@@ -952,6 +1011,31 @@ pub async fn mutate_worktree(
                             OperationOutcome::Error { error: partial }
                         } else {
                             removal.map_err(domain)?;
+                            if payload.receipt == Some(true) {
+                                // The removal already happened: an unreadable receipt store only
+                                // costs the Restore offer, never the delete's answer.
+                                match manager.retired_worktrees() {
+                                    Ok(receipts) => {
+                                        retired = receipts
+                                            .into_iter()
+                                            .filter(|row| {
+                                                row.original_path == path
+                                                    && row.retired_at_ms >= started_ms
+                                            })
+                                            .max_by_key(|row| row.retired_at_ms)
+                                            .map(|row| {
+                                                serde_json::json!({
+                                                    "id": row.id,
+                                                    "tier": row.tier,
+                                                    "autoPurgeAtMs": row.auto_purge_at_ms,
+                                                })
+                                            });
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(%error, "retirement receipt read failed")
+                                    }
+                                }
+                            }
                             OperationOutcome::NoContent
                         }
                     } else {
@@ -1077,13 +1161,146 @@ pub async fn mutate_worktree(
                     .journal
                     .complete(&device, &request_id, status, outcome)
             });
-            match result {
-                Ok(record) => replay(record),
-                Err(code) => failure(&code, &request_id),
+            match (result, retired) {
+                (Ok(_), Some(receipt)) => response(200, serde_json::json!({ "receipt": receipt })),
+                (Ok(record), None) => replay(record),
+                (Err(code), _) => failure(&code, &request_id),
             }
         },
     )
     .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestoreWorktreeRequest {
+    workspace_id: String,
+    receipt_id: String,
+}
+
+/// Moves a retired worktree back. The receipt id only selects a row of the owner's custody store;
+/// every path comes from that row.
+pub async fn restore_worktree(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    execute(
+        state,
+        headers,
+        true,
+        id.clone(),
+        move |state, headers, context| {
+            let result = crate::worktree::git::with_git_budget(budget(context), || {
+                authorize(state, headers)?;
+                let payload: RestoreWorktreeRequest =
+                    serde_json::from_slice(&body).map_err(|_| "INVALID_REQUEST")?;
+                let workspace = payload.workspace_id;
+                let service = &state
+                    .machine_services
+                    .as_ref()
+                    .expect("services")
+                    .workspaces;
+                let gate = service.worktree_gate(&workspace);
+                let _gate = gate.try_lock_until(context.deadline).ok_or("TIMEOUT")?;
+                context.check()?;
+                let manager = service.worktree_manager(&workspace, false)?;
+                let receipt = manager
+                    .retired_worktrees()
+                    .map_err(domain)?
+                    .into_iter()
+                    .find(|row| row.id == payload.receipt_id)
+                    .ok_or("WORKTREE_NOT_FOUND")?;
+                authorize(state, headers)?;
+                manager
+                    .restore_retired_worktree(&receipt.id)
+                    .map_err(domain)?;
+                let row = rows(&workspace, &manager)?
+                    .into_iter()
+                    .find(|row| std::path::Path::new(&row.path) == receipt.original_path)
+                    .ok_or("OPERATION_OUTCOME_UNKNOWN")?;
+                commit_legacy_revision(service, &workspace, false, context.deadline, &row)
+            });
+            match result {
+                Ok(()) => response(200, serde_json::json!({ "restored": true })),
+                Err(code) => failure(&code, &id),
+            }
+        },
+    )
+    .await
+}
+
+/// The fields of the hub's lifecycle `apply` body; nothing else (no supervisor id) passes through.
+#[derive(Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LaneActionRequest {
+    worktree_key: String,
+    workspace_id: String,
+    path: String,
+    action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pinned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_revision: Option<i64>,
+}
+
+pub async fn lane_action(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    // The same Machine Control admission as worktree create and delete.
+    let _admission = match admit(state, headers, true, &id).await {
+        Ok(admission) => admission,
+        Err(refusal) => return refusal.into(),
+    };
+    let payload = match serde_json::from_slice::<LaneActionRequest>(&body) {
+        Ok(payload) => serde_json::to_value(payload).expect("lane action serializes"),
+        Err(_) => return failure("INVALID_REQUEST", &id),
+    };
+    match crate::supervisor_bridge::supervisor_gateway_bridge()
+        .lane_lifecycle_apply(payload)
+        .await
+    {
+        Ok((status, value)) => response(status, value),
+        Err(cause) => {
+            tracing::warn!(%cause, "lane lifecycle write failed");
+            failure("CAPABILITY_UNAVAILABLE", &id)
+        }
+    }
+}
+
+/// Desktop's Reset Agent State for one terminal on this computer.
+pub async fn reset_agent_state(
+    State(state): State<Arc<RemoteGatewayState>>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    let _admission = match admit(state.clone(), headers, true, &id).await {
+        Ok(admission) => admission,
+        Err(refusal) => return refusal.into(),
+    };
+    let sessions = &state.machine_services.as_ref().expect("admitted").sessions;
+    match sessions.reset_agent_state(&session_id).await {
+        Ok(local) => {
+            state.agent_events.acknowledge(&session_id);
+            if local {
+                state
+                    .agent_events
+                    .set_provider_session_id(&session_id, None);
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(cause) => {
+            tracing::warn!(%cause, "agent state reset failed");
+            failure("MACHINE_SERVICE_UNAVAILABLE", &id)
+        }
+    }
 }
 
 #[cfg(test)]

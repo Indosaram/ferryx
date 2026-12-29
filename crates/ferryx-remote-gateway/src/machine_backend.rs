@@ -5,7 +5,7 @@
 //! `DaemonSessionService` implements without creating a cycle back into `ferryx_lib`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -235,6 +235,15 @@ pub struct MachineClose<'a> {
     pub check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
 }
 
+/// A pane of one project, with or without a process.
+pub struct WorkspacePane {
+    pub id: String,
+    /// Where the pane was opened; unknown for an SSH pane that only its durable record names.
+    pub cwd: Option<PathBuf>,
+    /// The session of an SSH target's own daemon behind the pane, when it is known.
+    pub owner_session_id: Option<String>,
+}
+
 /// Entries share disconnect state only with their own socket generation.
 pub struct MachineController {
     pub device: String,
@@ -434,6 +443,10 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
 
     fn agent_state_hub(&self) -> Arc<AgentStateHub>;
 
+    /// Releases the daemon's observed agent state for a terminal, as the desktop's reset does.
+    /// `true` when the terminal is this daemon's own, whose provider session id is cleared too.
+    fn reset_agent_state<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<bool, String>>;
+
     fn subscribe_agent_states(&self, session_id: &str) -> AgentStateSubscription;
 
     fn agent_control_report(&self, session_id: &str) -> Option<ProviderReport>;
@@ -493,6 +506,15 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
     fn held_pane_workspace(&self, _session_id: &str) -> Option<String> {
         None
     }
+
+    /// Every pane this daemon holds for a project, those waiting for a restore included.
+    fn workspace_panes<'a>(
+        &'a self,
+        workspace_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<WorkspacePane>, String>>;
+
+    /// A user close: ends the pane and removes it from every layout.
+    fn end_pane<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), String>>;
 
     /// The id that replaced a lost session.
     fn replaced_session(&self, session_id: &str) -> Option<String>;

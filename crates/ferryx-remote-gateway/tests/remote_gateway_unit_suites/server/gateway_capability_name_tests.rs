@@ -4,6 +4,7 @@ use crate::remote::reference_chat::types::{
     REFERENCE_HISTORY_DELTA_V1, REFERENCE_IMAGE_V1_CAPABILITY, REFERENCE_PAYLOAD_V1,
     REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
 };
+use crate::remote::worktree_file_read::WORKTREE_FILE_READ_V2_CAPABILITY;
 
 #[test]
 fn mirror_control_sees_reference_chat_and_not_machine_powers() {
@@ -15,6 +16,7 @@ fn mirror_control_sees_reference_chat_and_not_machine_powers() {
             REFERENCE_PAYLOAD_V1,
             REFERENCE_IMAGE_V1_CAPABILITY,
             REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
+            WORKTREE_FILE_READ_V2_CAPABILITY,
             REFERENCE_COMPOSER_CONTROL_CAPABILITY,
         ]
     );
@@ -32,6 +34,7 @@ fn a_view_device_sees_the_two_read_caps_when_the_terminal_is_ready() {
         REFERENCE_PAYLOAD_V1,
         REFERENCE_IMAGE_V1_CAPABILITY,
         REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
+        WORKTREE_FILE_READ_V2_CAPABILITY,
     ];
     assert_eq!(
         gateway_capability_names(true, false, false, true, true, true),
@@ -215,4 +218,18 @@ async fn retry_pane_restore_capability_refuses_an_unauthorized_device_like_sessi
         assert_eq!(answers, vec![expected.clone(), expected]);
     }
     server.abort();
+}
+
+#[test]
+fn worktree_retirement_and_agent_reset_are_advertised_only_for_machine_control() {
+    for cap in [
+        "worktreeRetireV1",
+        "agentStateResetV1",
+        "sshWorktreeDeleteV1",
+    ] {
+        assert!(gateway_capability_names(true, true, true, false, false, false).contains(&cap));
+        assert!(!gateway_capability_names(true, true, false, true, true, true).contains(&cap));
+        assert!(!gateway_capability_names(true, false, true, true, true, true).contains(&cap));
+        assert!(!gateway_capability_names(false, true, true, true, true, true).contains(&cap));
+    }
 }

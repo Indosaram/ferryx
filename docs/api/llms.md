@@ -88,8 +88,8 @@ same-origin only.
 | Discovery | `/llms.txt`, `/api/help`, `/api/v1/health`, `/api/v1/capabilities` |
 | Pairing and devices | `/api/v1/pair/exchange`, `/api/v1/devices...`, `/api/v1/socket-ticket` |
 | Terminals and sessions | `/api/v1/sessions...`, `/api/v1/terminal/{sessionId}`, `/api/v1/terminal/preferences`, `/api/v1/events` |
-| Workspaces and worktrees | `/api/v1/workspace/...`, `/api/v1/worktrees/...`, `/api/v1/fs/...`, `/api/v1/github/pr/...` |
-| Agents | `/api/v1/agent-control/...`, `/api/v1/agent-history/...`, `/api/v1/agent-accounts...`, `/api/v1/approvals/issue` |
+| Workspaces and worktrees | `/api/v1/workspace/...`, `/api/v1/fs/...` |
+| Agents | `/api/v1/agent-control/...`, `/api/v1/agent-history/...`, `/api/v1/agent-accounts...` |
 | Supervisor | `/api/v1/supervisor...`, `/api/v1/fleet/sessions` |
 | Chat | `/api/v1/reference-chat/{sessionId}/{history,payload,image,workspace-files,screen,acknowledge-outcome,prompt,prompt/resolve,submit,stop,answer,control,files}` |
 | Browser | `/api/v1/browser/...` |
