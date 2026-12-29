@@ -910,7 +910,7 @@ pub async fn send_turn(
     pool: &SqlitePool,
     memory: &MemoryStore,
     thread_id: &str,
-    input: SendTurnInput,
+    mut input: SendTurnInput,
     origin_machine_id: &str,
 ) -> std::result::Result<SendTurnResult, RequestFailure> {
     ops::require_holder()?;

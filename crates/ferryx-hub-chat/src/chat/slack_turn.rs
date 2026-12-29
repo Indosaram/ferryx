@@ -16,8 +16,6 @@ use sqlx::SqlitePool;
 
 use super::intake::{intake, Incoming, Intake};
 use super::session::{SessionKey, SessionState};
-use super::turn_outcome;
-use crate::error::Result;
 use crate::running_bot::BotSlot;
 
 pub const PLATFORM: &str = "slack";
@@ -376,17 +374,6 @@ pub fn omo_timestamp() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, false)
 }
 
-/// omo-gateway's egress filters before rendering: report-claim markers, reasoning tags, then
-/// agent scaffolding (banners, handoff block, `[SILENT]` tags).
-pub fn outgoing_text(text: &str) -> String {
-    let stripped = if super::claims::report_claims_enabled() {
-        super::claims::strip_and_extract_claims(text).0
-    } else {
-        text.to_owned()
-    };
-    crate::outbound_redact::strip_scaffolding(&turn_outcome::filter_reasoning(&stripped))
-}
-
 pub async fn react(channel: &str, ts: &str, name: &str, add: bool) {
     let method = if add {
         "reactions.add"
@@ -403,52 +390,6 @@ pub async fn react(channel: &str, ts: &str, name: &str, add: bool) {
     }
 }
 
-/// One omo turn for a session, from Slack or the dashboard.
-#[derive(Debug, Clone)]
-pub struct SessionTurn {
-    pub key: SessionKey,
-    /// Slack channel the replies go to; `None` for a dashboard-only (web) session.
-    pub reply_channel: Option<String>,
-    pub reply_thread: Option<String>,
-    /// Slack message that gets the 👀/✅/❌ status reactions.
-    pub status_ts: Option<String>,
-    pub text: String,
-}
-
-/// What the commitment ledger did with a reply before it is gated.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Commitments {
-    /// The reply delivered or abandoned an open promise.
-    pub fulfils: bool,
-    /// The reply opened a promise the ledger now follows up.
-    pub opens: bool,
-}
-
-impl From<&crate::commitments::Tracked> for Commitments {
-    fn from(tracked: &crate::commitments::Tracked) -> Self {
-        Self {
-            fulfils: !tracked.fulfilled.is_empty() || !tracked.abandoned.is_empty(),
-            opens: tracked.recorded.is_some(),
-        }
-    }
-}
-
-/// Binds the ledger's verdict to the report the gate will judge: a delivered promise is a
-/// result, and a reply that opens a promise is marked so that promise-only text stays internal.
-pub fn apply_commitments(report: &mut crate::report_gate::Report, commitments: Commitments) {
-    // A lane report keeps its event identity (inbox item, open-items state): fulfilling a promise
-    // must not hide that the same event was already reported.
-    if commitments.fulfils && report.source == "slack_turn" {
-        report.source = "slack_turn".into();
-        report.topic_key = format!("commitment-result:{}", report.id);
-        report.salience = crate::report_gate::Salience::Result;
-        // The commitment judge already found the promised result in this text.
-        report.turn = None;
-    } else if let Some(context) = report.turn.as_mut() {
-        context.opens_commitment = commitments.opens;
-    }
-}
-
 /// Where the answer to a Slack message goes: its channel, in its thread.
 pub fn reply_session(channel: &str, thread: Option<&str>) -> SessionKey {
     SessionKey::new(PLATFORM, None::<String>, channel, thread, "owner")
@@ -461,98 +402,6 @@ pub async fn say(pool: &SqlitePool, channel: &str, thread: Option<&str>, text: &
         tracing::error!(%error, channel, "a Slack line was not queued");
     }
 }
-
-pub async fn delivery_report(
-    pool: &SqlitePool,
-    turn: &SessionTurn,
-    text: &str,
-    final_answer: bool,
-) -> crate::Result<crate::report_gate::Report> {
-    let mut report = turn_report(turn, text);
-    // Routing identity: only the final message answers the owner's message. Its importance is
-    // judged later from the content, with the phase and the request as inputs.
-    report.reply_to_owner &= final_answer;
-    report.turn = Some(crate::report_gate::TurnContext {
-        final_answer,
-        request: turn.text.clone(),
-        salience_judged: false,
-        delivered_in_turn: false,
-        opens_commitment: false,
-    });
-    if report.source == "inbox" {
-        if let Some(item) = report.topic_key.strip_prefix("inbox:") {
-            let source: Option<(String, Option<String>)> =
-                sqlx::query_as("SELECT source,author FROM inbox_items WHERE id=?")
-                    .bind(item)
-                    .fetch_optional(pool)
-                    .await?;
-            if let Some((source, author)) = source {
-                report.source = source;
-                report.sender = author;
-            } else {
-                return Err(crate::HubError::message(
-                    "urgent inbox report has no source item",
-                ));
-            }
-        }
-    }
-    Ok(report)
-}
-
-pub fn turn_report(turn: &SessionTurn, text: &str) -> crate::report_gate::Report {
-    use crate::report_gate::{Report, Salience};
-    let id = uuid::Uuid::new_v4().to_string();
-    let mut report = Report::new(
-        id,
-        "slack_turn",
-        format!(
-            "turn:{}:{}",
-            turn.key.storage_key(),
-            turn.status_ts.as_deref().unwrap_or(&turn.text)
-        ),
-        Salience::Result,
-        text,
-    );
-    // The hub's resume of an owner turn is a lane event that answers the owner's own message.
-    if !turn.text.starts_with("[LANE_EVENT]") || turn.text.contains(RESUME_MARKER) {
-        // Any turn that is not a hub-started lane event is the owner's own message (Slack or the
-        // dashboard), so its answer is a reply the owner is waiting for.
-        report.reply_to_owner = true;
-        return report;
-    }
-    // Event identity, not model phrasing, shares a topic with the original inbox alert.
-    if let Some((_, event)) = turn.text.split_once("inbox_urgent: inbox:") {
-        if let Some(item) = event.split_whitespace().next() {
-            report.source = "inbox".into();
-            report.topic_key = format!("inbox:{item}");
-            report = report.with_state(&format!("open:{item}"));
-        }
-    } else if let Some((_, event)) = turn.text.split_once("- kibitzer: ") {
-        // Every kibitzer wake reminds the owner of the same open items: one topic per lead, so a
-        // reminder is compared with the last one delivered. The factual open-items state, when
-        // the lane supplies it, decides an unchanged repeat without a judgment.
-        report.source = "kibitzer".into();
-        report.topic_key = format!("kibitzer:open-items:{}", turn.key.storage_key());
-        if let Some((state, _)) = event
-            .strip_prefix("[report_state=")
-            .and_then(|rest| rest.split_once(']'))
-        {
-            report = report.with_state(state);
-        }
-    } else if turn.text.contains("action_loop:") {
-        report.source = "action_loop".into();
-        report.salience = Salience::Action;
-    }
-    report
-}
-
-
-/// Sentinel of the hub's resume of a failed turn: a failing turn that carries it is the next
-/// rung of its owner turn's resume ladder.
-pub const RESUME_MARKER: &str = "[hub resume]";
-
-const THREAD_CONTEXT_LINES: usize = 12;
-
 
 /// How often overdue owner commitments are swept (docs/design/hub-owner-reporting.md section 5).
 const COMMITMENT_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
@@ -571,36 +420,6 @@ fn split_commitment_thread_ref(thread_ref: &str) -> (&str, Option<&str>) {
         Some((channel, thread)) => (channel, Some(thread)),
         None => (thread_ref, None),
     }
-}
-
-/// The commitment ledger step of an owner-conversation reply, shared by the live turn and the
-/// report replay so both gate the same verdict.
-pub async fn track_reply_commitments(
-    pool: &SqlitePool,
-    judge: &crate::judge::Judge,
-    owner: &str,
-    turn: &SessionTurn,
-    text: &str,
-    at: chrono::DateTime<chrono::Utc>,
-) -> crate::Result<Commitments> {
-    let Some(channel) = turn.reply_channel.as_deref() else {
-        return Ok(Commitments::default());
-    };
-    // A reply to a person's own message is owed wherever it was asked (`status_ts` names that
-    // admitted message); unprompted turns are tracked only in the owner's lead conversations.
-    if turn.status_ts.is_none() && !super::turn_status::is_owner_lead(&turn.key, owner) {
-        return Ok(Commitments::default());
-    }
-    let thread_ref = commitment_thread_ref(channel, turn.reply_thread.as_deref());
-    // The post path returns no ts: the answered owner message names the reply, else a fresh id.
-    let message_ref = match &turn.status_ts {
-        Some(ts) => format!("{channel}:{ts}:reply"),
-        None => format!("{channel}:{}", uuid::Uuid::new_v4()),
-    };
-    let tracked =
-        crate::commitments::track(pool, judge, channel, &thread_ref, &message_ref, text, at)
-            .await?;
-    Ok(Commitments::from(&tracked))
 }
 
 /// Report lessons injected into reports nobody objected to for a week count as helped.
@@ -1064,8 +883,7 @@ async fn owner_commitment_reply(config: &SlackTurnConfig, pool: &SqlitePool, adm
     let Some(owner) = owner_id(config) else {
         return;
     };
-    // Every thread where the bot can owe the owner an answer is covered, matching where
-    // [`track_reply_commitments`] records promises.
+    // Every thread where the bot can owe the owner an answer is covered.
     if admitted.user != owner {
         return;
     }
@@ -1415,299 +1233,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn direct_owner_answer_is_not_filtered_as_background_narration() {
-        use crate::report_gate::{queue, Decision};
-        let pool = crate::storage::memory().await.unwrap();
-        let mut turn = SessionTurn {
-            key: SessionKey::new("slack", None::<String>, "D1", None::<String>, "U1"),
-            reply_channel: Some("D1".into()),
-            reply_thread: None,
-            status_ts: Some("1.0".into()),
-            text: "Why did the build fail?".into(),
-        };
-        let text = "The build failed because the runner was offline.";
-        let mut interim = delivery_report(
-            &pool,
-            &turn,
-            &"중간 처리 내용을 확인하고 있습니다. ".repeat(30),
-            false,
-        )
-        .await
-        .unwrap();
-        assert!(!interim.reply_to_owner);
-        crate::report_gate::consolidate_turn_report(&pool, "owner", &mut interim)
-            .await
-            .unwrap();
-        assert_eq!(
-            queue(&pool, "owner", &interim, false).await.unwrap().0,
-            Decision::Internal
-        );
-        let report = delivery_report(&pool, &turn, text, true).await.unwrap();
-        assert_eq!(
-            queue(&pool, "owner", &report, false).await.unwrap().0,
-            Decision::Sent
-        );
-        assert_eq!(
-            queue(&pool, "owner", &report, false).await.unwrap().0,
-            Decision::Duplicate
-        );
-        let scope = crate::report_rules::scope_from_alert(
-            "slack_turn",
-            None,
-            None,
-            Some(&report.topic_key),
-        );
-        crate::report_rules::record(
-            &pool,
-            &scope,
-            crate::report_rules::Effect::Mute,
-            "stop",
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            queue(&pool, "owner", &report, false).await.unwrap().0,
-            Decision::Muted
-        );
-        turn.status_ts = None;
-        turn.text = "[LANE_EVENT] build finished".into();
-        assert_eq!(
-            queue(&pool, "owner", &turn_report(&turn, text), false)
-                .await
-                .unwrap()
-                .0,
-            Decision::Internal
-        );
-    }
-
-    fn owner_turn() -> SessionTurn {
-        SessionTurn {
-            key: SessionKey::new("slack", None::<String>, "D1", None::<String>, "U1"),
-            reply_channel: Some("D1".into()),
-            reply_thread: None,
-            status_ts: Some("1.0".into()),
-            text: "배포가 왜 실패했는지 알려줘".into(),
-        }
-    }
-
-    /// The report `emit_result` hands to the gate: built, classified by code, then queued.
-    async fn gated(
-        pool: &SqlitePool,
-        expected_salience: &'static str,
-        text: &str,
-        final_answer: bool,
-    ) -> (crate::report_gate::Decision, Option<i64>) {
-        let mut report = delivery_report(pool, &owner_turn(), text, final_answer)
-            .await
-            .unwrap();
-        crate::report_gate::consolidate_turn_report(pool, "owner", &mut report)
-            .await
-            .unwrap();
-        assert_eq!(report.salience.as_str(), expected_salience);
-        crate::report_gate::queue(pool, "owner", &report, false)
-            .await
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn a_progress_only_final_is_suppressed_only_after_the_turn_was_received() {
-        use crate::report_gate::Decision;
-        let pool = crate::storage::memory().await.unwrap();
-        let progress = "원인 분석을 계속 진행하고 있고, 정리되는 대로 다시 공유드리려고 합니다. 로그와 배포 기록을 차례로 살펴보는 중이며 관련 설정도 함께 비교하고 있습니다.";
-        // An interim message carrying a failure/action is delivered immediately.
-        let (decision, id) = gated(
-            &pool,
-            "action",
-            "배포는 서명 인증서 만료로 실패했습니다.",
-            false,
-        )
-        .await;
-        assert_eq!(decision, Decision::Sent);
-        // Admitted but not yet posted: the owner has received nothing, so the final reply is sent.
-        assert_eq!(
-            gated(&pool, "internal", progress, true).await.0,
-            Decision::Sent
-        );
-        // Once the answer has a transport receipt, a final that adds only progress is suppressed
-        // although it is final and replies to the owner.
-        crate::chat::reply::mark_delivered(&pool, id.unwrap())
-            .await
-            .unwrap();
-        let progress = "근거 자료를 더 모으는 작업을 이어서 진행하고 있고, 확인되는 대로 다시 공유드리려고 합니다. 추가 로그와 설정 비교도 함께 살펴보고 있습니다.";
-        assert_eq!(
-            gated(&pool, "internal", progress, true).await.0,
-            Decision::Internal
-        );
-
-        // Without any delivered message in the turn, the owner still gets the real final reply.
-        let pool = crate::storage::memory().await.unwrap();
-        assert_eq!(
-            gated(&pool, "internal", progress, true).await.0,
-            Decision::Sent
-        );
-    }
-
-    #[tokio::test]
-    async fn an_action_bearing_interim_message_reaches_the_owner() {
-        use crate::report_gate::Decision;
-        let pool = crate::storage::memory().await.unwrap();
-        let text = "배포를 계속하려면 Apple 개발자 계정에서 새 인증서를 승인해 주세요.";
-        assert_eq!(gated(&pool, "action", text, false).await.0, Decision::Sent);
-        // Tool wording trips the leak heuristic, but it never overrides the judged verdict.
-        let tooled = "Bash(cargo test) 결과 서명 단계에서 막혔습니다. 키체인 접근을 허용해 주세요.";
-        assert!(crate::report_gate::is_leak(tooled));
-        let (decision, outbox) = gated(&pool, "action", tooled, false).await;
-        assert_eq!(decision, Decision::Sent);
-        assert!(crate::report_gate::prepare_delivery_at(
-            &pool,
-            outbox.unwrap(),
-            chrono::Utc::now()
-        )
-        .await
-        .unwrap()
-        .is_some());
-        // A pure-progress interim message is still kept internal by the same judgment.
-        let progress = "인증서 상태를 확인하고 배포 로그를 다시 살펴보는 작업을 이어서 진행하고 있으며, 끝나면 정리해서 공유드리려고 합니다. 조금 더 시간이 걸릴 수 있습니다.";
-        assert_eq!(
-            gated(&pool, "internal", progress, false).await.0,
-            Decision::Internal
-        );
-        // Judged tool chatter stays internal too.
-        assert_eq!(
-            gated(&pool, "internal", "Running Bash(cargo test) now", false)
-                .await
-                .0,
-            Decision::Internal
-        );
-    }
-
-    #[tokio::test]
-    async fn the_requested_final_answer_is_sent_and_never_deferred_to_the_digest() {
-        use crate::report_gate::{Decision, Salience};
-        let pool = crate::storage::memory().await.unwrap();
-        let text = "배포는 서명 인증서가 어제 만료되어 실패했습니다.";
-        let mut report = delivery_report(&pool, &owner_turn(), text, true)
-            .await
-            .unwrap();
-        crate::report_gate::consolidate_turn_report(&pool, "owner", &mut report)
-            .await
-            .unwrap();
-        assert_eq!(report.salience, Salience::Result);
-        assert_eq!(
-            crate::report_gate::queue(&pool, "owner", &report, false)
-                .await
-                .unwrap()
-                .0,
-            Decision::Sent
-        );
-    }
-
-    #[tokio::test]
-    async fn deterministic_salience_classifies_turn_reports_without_a_judge() {
-        use crate::report_gate::{Decision, Salience};
-        let pool = crate::storage::memory().await.unwrap();
-        for (text, final_answer, expected) in [
-            (
-                "배포를 계속하려면 새 인증서를 승인해 주세요.",
-                false,
-                Salience::Action,
-            ),
-            (
-                "배포는 서명 인증서 만료로 실패했습니다.",
-                true,
-                Salience::Result,
-            ),
-        ] {
-            let mut report = delivery_report(&pool, &owner_turn(), text, final_answer)
-                .await
-                .unwrap();
-            crate::report_gate::consolidate_turn_report(&pool, "owner", &mut report)
-                .await
-                .unwrap();
-            assert_eq!(report.salience, expected);
-            assert_eq!(
-                crate::report_gate::queue(&pool, "owner", &report, false)
-                    .await
-                    .unwrap()
-                    .0,
-                Decision::Sent
-            );
-        }
-    }
-
-    #[test]
-    fn lane_reports_share_inbox_identity_and_do_not_leak_bot_work() {
-        use crate::report_gate::{decide, Decision, Salience, TopicRow};
-        let mut turn = SessionTurn {
-            key: SessionKey::new("slack", None::<String>, "D1", None::<String>, "U1"),
-            reply_channel: Some("D1".into()),
-            reply_thread: None,
-            status_ts: None,
-            text: "[LANE_EVENT]\n- inbox_urgent: inbox:mail:1 due 2026-10-30".into(),
-        };
-        let report = turn_report(&turn, "인증을 갱신해 주세요.");
-        assert_eq!(report.topic_key, "inbox:mail:1");
-        let prior = TopicRow {
-            topic_key: report.topic_key.clone(),
-            last_state_hash: crate::report_gate::state_hash("open:mail:1"),
-            last_sent_at: String::new(),
-            salience: "action".into(),
-        };
-        assert_eq!(
-            decide(&report, Some(&prior), None, false),
-            Decision::Duplicate
-        );
-        turn.text = "[LANE_EVENT]\n- action_loop: [GitHub] CI failed".into();
-        assert_eq!(
-            turn_report(&turn, "검사가 실패했습니다.").source,
-            "action_loop"
-        );
-        turn.text = "[LANE_EVENT]\n- action_loop: [카톡 · 봇 처리] 요청".into();
-        assert_eq!(
-            turn_report(&turn, "요청을 처리했습니다.").source,
-            "action_loop"
-        );
-        turn.text = "결과를 알려줘".into();
-        assert_eq!(
-            turn_report(&turn, "검사를 마쳤습니다.").salience,
-            Salience::Result
-        );
-        turn.text = "[LANE_EVENT]\n- kibitzer: [report_state=abc] {}".into();
-        let first = turn_report(&turn, "서류를 제출해 주세요.");
-        let prior = TopicRow {
-            topic_key: first.topic_key,
-            last_state_hash: first.state_hash,
-            last_sent_at: String::new(),
-            salience: "action".into(),
-        };
-        let reworded = turn_report(&turn, "신청 서류를 보내 주세요.");
-        assert_eq!(
-            decide(&reworded, Some(&prior), None, false),
-            Decision::Duplicate
-        );
-        turn.text = "[LANE_EVENT]\n- kibitzer: [report_state=changed] {}".into();
-        assert_eq!(
-            decide(
-                &turn_report(&turn, "새 신청을 확인해 주세요."),
-                Some(&prior),
-                None,
-                false
-            ),
-            Decision::Sent
-        );
-        // A wake without the state marker still shares the lead's open-items topic, so its
-        // repeat is compared with the last delivered reminder instead of passing as new.
-        turn.text = "[LANE_EVENT]\n- kibitzer: {\"wake\":true}".into();
-        let unmarked = turn_report(&turn, "서류를 제출해 주세요.");
-        assert_eq!(
-            (unmarked.source.as_str(), unmarked.topic_key.as_str()),
-            ("kibitzer", prior.topic_key.as_str())
-        );
-    }
-
-    fn config() -> SlackTurnConfig {
         SlackTurnConfig {
             owner: Some("UOWNER".into()),
             allowed_users: vec!["UOWNER".into()],
@@ -1835,10 +1360,6 @@ mod tests {
         assert_eq!(
             super::super::mrkdwn::render("**done** see [docs](https://x.y)"),
             ["*done* see <https://x.y|docs>"]
-        );
-        assert_eq!(
-            outgoing_text("<think>plan</think>Ok. [[measure [\"uptime\"] expect~\"up\"]]"),
-            "Ok."
         );
     }
 

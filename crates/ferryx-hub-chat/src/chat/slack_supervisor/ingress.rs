@@ -1,14 +1,8 @@
 use super::*;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use async_trait::async_trait;
-
-use crate::chat::owner_turn::{Ended, Exchange, Failure, OwnerMessage, Reply, TurnContext};
-use crate::chat::report_claims::{self, ExtractedClaim};
-use crate::chat::slack_turn::{reply_session, say};
-use crate::chat::turns::CommandReply;
-use crate::supervisor::app_work::{OwnerChannel, TurnOrigin, APP_TURNS};
-use crate::supervisor::obligations::{self, OpenRequest, OwnerRequest, Resume, TurnEnd};
+use crate::chat::slack_turn::reply_session;
+use crate::supervisor::app_work::OwnerChannel;
+use crate::supervisor::obligations::{self, OwnerRequest, TurnEnd};
 use crate::supervisor::{owner_commands, questions};
 
 /// Swaps the read receipt of the owner's message for how its turn ended.
@@ -178,7 +172,7 @@ pub async fn run_dashboard(
             client: key.storage_key(),
         }
     };
-    let submitted = match super::intake::supervisor_route() {
+    let submitted = match crate::chat::intake::supervisor_route() {
         Ok(route) => {
             route
                 .submit(Submission {
@@ -200,7 +194,7 @@ pub async fn run_dashboard(
     crate::runtime_signals::notify_messages_changed();
     match submitted {
         Ok(_) => String::new(),
-        Err(error) => super::intake::refusal_text(&error),
+        Err(error) => crate::chat::intake::refusal_text(&error),
     }
 }
 

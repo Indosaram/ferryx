@@ -30,8 +30,6 @@ mod chat_turns_tests;
 mod discord_supervisor_tests;
 #[path = "chat_adapters/id_literal_tests.rs"]
 mod id_literal_tests;
-#[path = "chat_adapters/slack_turn_inbox_tests.rs"]
-mod slack_turn_inbox_tests;
 #[path = "chat_adapters/slash_schedule_tests.rs"]
 mod slash_schedule_tests;
 
