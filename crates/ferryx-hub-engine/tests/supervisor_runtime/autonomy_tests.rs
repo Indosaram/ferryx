@@ -1748,29 +1748,80 @@ async fn the_engine_prose_instead_of_json_of_a_verdict_escalates() {
     assert_eq!(open.len(), 1);
 }
 
-/// P6: a pane that offers to spend money is refused and recorded before any card or answer, as
-/// origin/main's runs were, even for a question the owner already answered yes three times.
-#[tokio::test]
-async fn a_spend_offer_is_refused_and_recorded_never_answered_or_carded() {
-    let fixture = fixture().await;
-    let offer = |id: &str| PendingPrompt {
+/// Marks `mac:s1` as a pane the hub opened for one of its own sessions.
+async fn hub_opened(pool: &SqlitePool) {
+    sqlx::query(
+        "INSERT INTO supervisor_pane_credentials(session, credential_sha256, pane)
+         VALUES('channel-session', X'01', 'mac:s1')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn spend_offer(id: &str) -> PendingPrompt {
+    PendingPrompt {
         options: vec!["Yes, purchase credits".to_owned(), "No".to_owned()],
         ..question(id, "Your quota is used up. Purchase credits to continue?", None)
-    };
-    for n in 0..3 {
-        let prompt = offer(&format!("t{n}"));
-        fixture.autonomy.observe(&session(Some(prompt.clone()))).await;
-        fixture.autonomy.owner_answered("s1", &prompt.prompt_id, 0).await;
     }
-    fixture.autonomy.observe(&session(Some(offer("p4")))).await;
+}
 
-    let calls = fixture.control.calls();
-    assert!(calls.iter().all(|call| !call.starts_with("answer")), "{calls:?}");
-    assert!(calls.contains(&format!("stop {}", SessionRef::new("mac", "s1"))), "{calls:?}");
-    assert_eq!(fixture.frames.count("decision mac:s1 open"), 0, "{:?}", fixture.frames.events());
-    let offers: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spend_guard_offers")
-        .fetch_one(&fixture.pool)
+async fn spend_offers(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM spend_guard_offers")
+        .fetch_one(pool)
         .await
-        .unwrap();
-    assert!(offers >= 4, "every offer is recorded: {offers}");
+        .unwrap()
+}
+
+/// A spend offer in a pane the hub opened is refused and recorded before any card or answer, as
+/// origin/main's runs were, even for a question the owner already answered yes three times, and
+/// even while the supervisor is paused.
+#[tokio::test]
+async fn a_spend_offer_in_a_hub_pane_is_refused_and_recorded_never_answered_or_carded() {
+    for paused in [false, true] {
+        let fixture = fixture().await;
+        hub_opened(&fixture.pool).await;
+        for n in 0..3 {
+            let prompt = spend_offer(&format!("t{n}"));
+            fixture.autonomy.observe(&session(Some(prompt.clone()))).await;
+            fixture.autonomy.owner_answered("s1", &prompt.prompt_id, 0).await;
+        }
+        ferryx_hub_engine::control::set_paused(&fixture.pool, paused)
+            .await
+            .unwrap();
+        fixture.autonomy.observe(&session(Some(spend_offer("p4")))).await;
+
+        let calls = fixture.control.calls();
+        assert!(calls.iter().all(|call| !call.starts_with("answer")), "{calls:?}");
+        assert!(calls.contains(&format!("stop {}", SessionRef::new("mac", "s1"))), "{calls:?}");
+        assert_eq!(fixture.frames.count("decision mac:s1 open"), 0, "{:?}", fixture.frames.events());
+        assert!(spend_offers(&fixture.pool).await >= 4, "every offer is recorded");
+    }
+}
+
+/// The same offer in the owner's own pane is his decision: never stopped, never answered yes by
+/// his learned answers, a rule or the judge, paused or not; the card recommends declining.
+#[tokio::test]
+async fn a_spend_offer_in_the_owners_own_pane_is_his_decision_never_stopped_or_answered() {
+    for paused in [false, true] {
+        let fixture = fixture().await;
+        for n in 0..3 {
+            let prompt = spend_offer(&format!("t{n}"));
+            fixture.autonomy.observe(&session(Some(prompt.clone()))).await;
+            fixture.autonomy.owner_answered("s1", &prompt.prompt_id, 0).await;
+        }
+        ferryx_hub_engine::control::set_paused(&fixture.pool, paused)
+            .await
+            .unwrap();
+        fixture.autonomy.observe(&session(Some(spend_offer("p4")))).await;
+
+        let calls = fixture.control.calls();
+        assert!(calls.iter().all(|call| !call.starts_with("answer")), "{calls:?}");
+        assert!(calls.iter().all(|call| !call.starts_with("stop")), "{calls:?}");
+        let open = fixture.autonomy.escalation_source().pending().await.unwrap();
+        assert_eq!(open.len(), 1, "{open:?}");
+        assert_eq!(open[0].prompt.prompt_id, "p4");
+        assert_eq!(open[0].recommended_index, 1, "the card recommends No");
+        assert_eq!(spend_offers(&fixture.pool).await, 0, "his own pane is not fenced");
+    }
 }

@@ -2,7 +2,9 @@
 //! agent. origin/main ran its chats on such a harness with its model and its own API key; a pane
 //! session runs it as the pane agent of its kind, with the registered default model and the key
 //! named by `byok_env_var` read on this computer at launch and handed only to that pane's
-//! environment (never stored, logged or typed). A profile that runs the owner's own command
+//! environment (never stored, logged or typed). Its registered arguments are appended to the
+//! pane agent's command line, except those that make the agent answer once and exit, which a
+//! pane cannot run. A profile that runs the owner's own command
 //! reports no turns, so it cannot be a supervisor session: choosing it is refused by name.
 
 use std::collections::BTreeMap;
@@ -24,21 +26,53 @@ pub struct Resolved {
     pub model: Option<String>,
     /// The registered key, by its variable name.
     pub env: BTreeMap<String, String>,
+    /// The registered arguments the pane agent's command line takes.
+    pub args: Vec<String>,
+}
+
+/// Arguments that make an agent answer one prompt and exit (origin/main's one-shot thread
+/// runs), each with whether it takes the next argument as its value. A pane runs the agent
+/// interactively, so these are left out.
+const ONE_SHOT_ARGS: [(&str, bool); 6] = [
+    ("-p", false),
+    ("--print", false),
+    ("--json", false),
+    ("--output-format", true),
+    ("--input-format", true),
+    ("exec", false),
+];
+
+/// `args` without the one-shot arguments (and their values).
+fn pane_args(args: &[String]) -> Vec<String> {
+    let mut kept = Vec::with_capacity(args.len());
+    let mut skip_value = false;
+    for arg in args {
+        if std::mem::take(&mut skip_value) {
+            continue;
+        }
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+        match ONE_SHOT_ARGS.iter().find(|(name, _)| *name == flag) {
+            Some((_, takes_value)) => skip_value = *takes_value && !arg.contains('='),
+            None => kept.push(arg.clone()),
+        }
+    }
+    kept
 }
 
 struct Profile {
     name: String,
     kind: String,
     command: String,
+    args: Vec<String>,
     default_model: Option<String>,
     byok_env_var: Option<String>,
     enabled: bool,
 }
 
 async fn profile(pool: &SqlitePool, id: &str) -> Result<Option<Profile>, SessionError> {
-    let row: Option<(String, String, String, Option<String>, Option<String>, bool)> =
+    let row: Option<(String, String, String, String, Option<String>, Option<String>, bool)> =
         sqlx::query_as(
-            "SELECT name, kind, command, default_model, byok_env_var, enabled
+            "SELECT name, kind, command, args_json, default_model, byok_env_var, enabled
                FROM supervisor_harnesses WHERE id = ?",
         )
         .bind(id)
@@ -46,10 +80,11 @@ async fn profile(pool: &SqlitePool, id: &str) -> Result<Option<Profile>, Session
         .await
         .map_err(|error| SessionError::new(super::pane_session::SESSION_STORE, error.to_string()))?;
     Ok(row.map(
-        |(name, kind, command, default_model, byok_env_var, enabled)| Profile {
+        |(name, kind, command, args_json, default_model, byok_env_var, enabled)| Profile {
             name,
             kind,
             command,
+            args: serde_json::from_str(&args_json).unwrap_or_default(),
             default_model,
             byok_env_var,
             enabled,
@@ -78,6 +113,7 @@ async fn resolve_with(
             agent: choice.agent.clone(),
             model: choice.model.clone(),
             env: BTreeMap::new(),
+            args: Vec::new(),
         });
     };
     if !profile.enabled {
@@ -114,6 +150,7 @@ async fn resolve_with(
         agent: ferryx_hub_proto::harness::pane_agent(&profile.kind),
         model: choice.model.clone().or(profile.default_model),
         env,
+        args: pane_args(&profile.args),
     })
 }
 
@@ -122,15 +159,28 @@ mod tests {
     use super::*;
 
     async fn register(pool: &SqlitePool, id: &str, kind: &str, command: &str, model: Option<&str>, key: Option<&str>) {
+        register_with(pool, id, kind, command, "[]", model, key).await;
+    }
+
+    async fn register_with(
+        pool: &SqlitePool,
+        id: &str,
+        kind: &str,
+        command: &str,
+        args: &str,
+        model: Option<&str>,
+        key: Option<&str>,
+    ) {
         sqlx::query(
             "INSERT INTO supervisor_harnesses
                 (id, name, kind, command, args_json, default_model, byok_env_var, enabled, created_at, updated_at)
-             VALUES (?, ?, ?, ?, '[]', ?, ?, 1, '2026-12-29T00:00:00Z', '2026-12-29T00:00:00Z')",
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1, '2026-12-29T00:00:00Z', '2026-12-29T00:00:00Z')",
         )
         .bind(id)
         .bind(format!("{id} profile"))
         .bind(kind)
         .bind(command)
+        .bind(args)
         .bind(model)
         .bind(key)
         .execute(pool)
@@ -170,5 +220,19 @@ mod tests {
         let plain = resolve(&pool, &SessionChoice::agent("codex")).await.unwrap();
         assert_eq!(plain.agent, "codex");
         assert!(plain.env.is_empty());
+        assert!(plain.args.is_empty());
+    }
+
+    /// The registered arguments reach the pane agent's command line, except those that would make
+    /// it answer once and exit.
+    #[tokio::test]
+    async fn a_registered_harness_keeps_its_arguments_but_not_the_one_shot_ones() {
+        let pool = crate::storage::memory().await.unwrap();
+        let args = r#"["--add-dir","/srv/shared","-p","--output-format","stream-json","--verbose","--input-format=text"]"#;
+        register_with(&pool, "work-claude", "claude_code", "claude", args, None, None).await;
+        let resolved = resolve_with(&pool, &SessionChoice::agent("work-claude"), |_| None)
+            .await
+            .unwrap();
+        assert_eq!(resolved.args, ["--add-dir", "/srv/shared", "--verbose"]);
     }
 }

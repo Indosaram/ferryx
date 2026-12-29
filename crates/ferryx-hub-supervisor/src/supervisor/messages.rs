@@ -734,7 +734,8 @@ impl Messages {
         .fetch_all(&self.pool)
         .await?;
         let mut messages = Vec::with_capacity(rows.len());
-        for row in &rows {
+        // A fallback's row is shown inside the message it answers.
+        for row in rows.iter().filter(|row| !parity::is_fallback(&row.request_id)) {
             messages.push(self.view(row).await?);
         }
         Ok(messages)
@@ -807,6 +808,9 @@ impl Messages {
     }
 
     async fn view(&self, row: &Row) -> Result<Message, MessageError> {
+        if let Some(message) = self.passed_on_view(row).await? {
+            return Ok(message);
+        }
         let state = row.state();
         let leader = match &row.joined {
             Some(leader) => self.row(leader).await?,
@@ -1678,6 +1682,10 @@ impl Messages {
     pub async fn tick(&self) -> Result<(), MessageError> {
         if let Err(error) = self.release_resumes().await {
             tracing::warn!(%error, "the due resumes of failed messages were not released; tried again");
+        }
+        self.settle_fallbacks().await;
+        if let Err(error) = self.open_missing_obligations().await {
+            tracing::warn!(%error, "missing owner answer obligations were not opened; tried again");
         }
         let sessions: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT session FROM supervisor_messages
@@ -2558,7 +2566,17 @@ impl Messages {
         .execute(&mut *tx)
         .await?;
         let mut seen = HashSet::new();
-        let posted = post(&mut tx, &row, MessageState::Uncertain, None, Some(detail), &mut seen).await?;
+        let asked = parity::asked_again(&mut tx, &row, MessageState::Uncertain).await?;
+        let posted = post(
+            &mut tx,
+            &row,
+            MessageState::Uncertain,
+            None,
+            Some(detail),
+            asked.as_deref(),
+            &mut seen,
+        )
+        .await?;
         tx.commit().await?;
         self.after_commit(&row.session, posted.into_iter().collect()).await
     }
@@ -2595,7 +2613,17 @@ impl Messages {
             return Ok(false);
         }
         let mut seen = HashSet::new();
-        let posted = post(&mut tx, &row, MessageState::Failed, None, Some(detail), &mut seen).await?;
+        let asked = parity::asked_again(&mut tx, &row, MessageState::Failed).await?;
+        let posted = post(
+            &mut tx,
+            &row,
+            MessageState::Failed,
+            None,
+            Some(detail),
+            asked.as_deref(),
+            &mut seen,
+        )
+        .await?;
         tx.commit().await?;
         self.after_commit(&row.session, posted.into_iter().collect()).await?;
         Ok(true)
@@ -2781,7 +2809,6 @@ impl Messages {
         }
         if fallback.is_none() {
             self.answer_obligations(&rows).await;
-            self.end_fallback(leader, &checked).await;
         }
         self.pass_claims(&outcome, &posted, session_row.as_ref());
         // The next waiting message is handed over now, not at the next tick.
@@ -2870,6 +2897,7 @@ impl Messages {
             self.track_commitments(outbox_id, &key).await;
         }
         self.deliver_pending(session).await?;
+        self.settle_fallbacks().await;
         self.settled.send_modify(|count| *count = count.wrapping_add(1));
         self.wake.notify_one();
         Ok(())

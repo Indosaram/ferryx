@@ -303,7 +303,7 @@ async fn only_owner_sessions_carry_the_owners_memory() {
     for (session, kind) in [
         ("default", SessionKind::Owner),
         ("slack:desk", SessionKind::Channel),
-        ("slack:person", SessionKind::OtherPerson),
+        ("slack:person", SessionKind::Person),
     ] {
         rig.sessions.open(new_session(session, kind)).await.unwrap();
         rig.sessions.ensure(session, wanted()).await.unwrap();

@@ -2,7 +2,7 @@
 //! audit), through the real route over the fake daemon.
 
 use super::*;
-use super::super::parity::kept_line;
+use super::super::parity::{insert_fallback, kept_line, read_fallback, Fallback};
 use crate::supervisor::core_agent::{save_settings, CoreChoice, CoreSettings};
 use crate::supervisor::turns::TurnRecord;
 
@@ -168,6 +168,52 @@ async fn an_owner_messenger_message_holds_an_obligation_answered_once() {
     assert_eq!(obligation(&rig.pool, "m1").await, None, "another person's message holds none");
 }
 
+async fn drop_obligation(pool: &SqlitePool, source: &str) {
+    sqlx::query("DELETE FROM owner_answer_obligations WHERE source_message_id = ?")
+        .bind(source)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// P4: a message another task already ran and answered before its obligation opened gets an
+/// answered obligation, so no holding line follows its answer.
+#[tokio::test]
+async fn an_obligation_opened_after_its_answer_is_answered_at_once() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route
+        .submit(in_thread_from(OWNER, "o1", "check the deploy"))
+        .await
+        .unwrap();
+    drop_obligation(&rig.pool, "o1").await;
+    route.tick().await.unwrap();
+    settle(&route, &rig.host, "o1", finished("the deploy is green")).await;
+    let row = route.row("o1").await.unwrap().unwrap();
+    route.open_obligation(&row).await;
+    assert_eq!(obligation(&rig.pool, "o1").await.map(|(answered, _)| answered), Some(true));
+}
+
+/// P4: a crash between a message's store and its obligation does not lose the obligation.
+#[tokio::test]
+async fn an_obligation_a_crash_left_unopened_is_opened_by_the_next_pass() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route
+        .submit(in_thread_from(OWNER, "o1", "check the deploy"))
+        .await
+        .unwrap();
+    drop_obligation(&rig.pool, "o1").await;
+    sqlx::query("UPDATE supervisor_messages SET accepted_at = '2000-01-01T00:00:00.000Z' WHERE request_id = 'o1'")
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(obligation(&rig.pool, "o1").await.map(|(answered, _)| answered), Some(false));
+    settle(&route, &rig.host, "o1", finished("the deploy is green")).await;
+    assert_eq!(obligation(&rig.pool, "o1").await.map(|(answered, _)| answered), Some(true));
+}
+
 /// P5: each conversation turn is one model call, which role health reads.
 #[tokio::test]
 async fn each_conversation_turn_is_logged_as_one_model_call() {
@@ -257,6 +303,178 @@ async fn the_owners_fallback_answers_a_failed_message_and_says_so() {
     let session = route.message("o1").await.unwrap().unwrap().session;
     let row = rig.sessions.load(&session).await.unwrap();
     assert_eq!(row.wanted.model, None, "the session's own choice is back");
+
+    // The app and the phone show one message answered by the other agent, not a failure and a
+    // second copy.
+    let shown = route.recent(&session, 20).await.unwrap();
+    let ids: Vec<&str> = shown.iter().map(|message| message.request_id.as_str()).collect();
+    assert_eq!(ids, ["o1"], "{ids:?}");
+    assert_eq!(shown[0].state, MessageState::Finished);
+    let reply = shown[0].reply.clone().unwrap_or_default();
+    assert!(reply.contains("here is the summary") && reply.contains("backup-model"), "{reply}");
+    assert!(!reply.contains("upstream 500"), "{reply}");
+    assert_eq!(route.message("o1").await.unwrap().unwrap().reply.as_deref(), Some(reply.as_str()));
+}
+
+fn backup_choice() -> SessionChoice {
+    SessionChoice {
+        agent: ferryx_hub_proto::harness::pane_agent("mhc"),
+        model: Some("backup-model".to_owned()),
+        effort: None,
+    }
+}
+
+/// Submits the owner's `id` and runs it to its turn; the message's row and its session's row.
+async fn typed(rig: &Rig, route: &Messages, id: &str) -> (Row, SessionRow) {
+    route
+        .submit(in_thread_from(OWNER, id, "summarize the day"))
+        .await
+        .unwrap();
+    route.tick().await.unwrap();
+    let row = route.row(id).await.unwrap().unwrap();
+    let session = rig.sessions.load(&row.session).await.unwrap();
+    (row, session)
+}
+
+async fn copies(pool: &SqlitePool, id: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_messages WHERE request_id LIKE ?")
+        .bind(format!("{id}:fallback%"))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn ladder(pool: &SqlitePool, id: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM owner_turn_attempts WHERE owner_turn = ?")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// P7: a restart after the fallback was handed over but before the failed message's settle
+/// committed reuses that fallback: one answer, no resume, and the owner's own choice kept.
+#[tokio::test]
+async fn a_crash_after_the_fallback_was_handed_over_reuses_it() {
+    let rig = rig(true).await;
+    set_fallback(&rig.pool, "backup-model").await;
+    let route = route_of(&rig);
+    let (leader, session) = typed(&rig, &route, "o1").await;
+    let original = session.wanted.clone();
+    assert!(route.fall_back(&leader, &agent_failed(), None, Some(&session)).await.is_some());
+    // The settle that handed it over never committed; the hub settles the turn again.
+    settle(&route, &rig.host, "o1", agent_failed()).await;
+
+    assert_eq!(copies(&rig.pool, "o1").await, 1);
+    assert_eq!(ladder(&rig.pool, "o1").await, 0, "no resume besides the fallback");
+    let kept = read_fallback(&rig.pool, "o1:fallback").await.unwrap().unwrap();
+    assert_eq!(kept.original, original, "the owner's choice is not replaced by the fallback's");
+    route.tick().await.unwrap();
+    settle(&route, &rig.host, "o1:fallback", finished("here is the summary")).await;
+    let told = outbox(&rig.pool).await;
+    assert!(!told.iter().any(|(_, text)| text.contains("upstream 500")), "{told:?}");
+    assert_eq!(
+        told.iter().filter(|(_, text)| text.contains("here is the summary")).count(),
+        1,
+        "{told:?}"
+    );
+    assert_eq!(rig.sessions.load(&leader.session).await.unwrap().wanted, original);
+}
+
+/// P7: a restart right after the fallback was recorded hands that record over and never writes
+/// a new one, so the owner's choice it kept comes back.
+#[tokio::test]
+async fn a_crash_after_the_fallback_was_recorded_keeps_its_owners_choice() {
+    let rig = rig(true).await;
+    set_fallback(&rig.pool, "backup-model").await;
+    let route = route_of(&rig);
+    let (leader, session) = typed(&rig, &route, "o1").await;
+    let his = SessionChoice {
+        model: Some("owner-model".to_owned()),
+        ..session.wanted.clone()
+    };
+    let recorded = Fallback {
+        session: session.session.clone(),
+        from: "maho".to_owned(),
+        to: "maho (backup-model)".to_owned(),
+        choice: backup_choice(),
+        original: his.clone(),
+    };
+    insert_fallback(&rig.pool, "o1:fallback", &recorded).await.unwrap();
+    settle(&route, &rig.host, "o1", agent_failed()).await;
+
+    assert_eq!(copies(&rig.pool, "o1").await, 1);
+    let kept = read_fallback(&rig.pool, "o1:fallback").await.unwrap().unwrap();
+    assert_eq!(kept.original, his);
+    assert_eq!(rig.sessions.load(&leader.session).await.unwrap().wanted, backup_choice());
+    route.tick().await.unwrap();
+    settle(&route, &rig.host, "o1:fallback", finished("here is the summary")).await;
+    assert_eq!(rig.sessions.load(&leader.session).await.unwrap().wanted, his);
+}
+
+/// P7: a fallback cancelled before it ran puts the owner's choice back too.
+#[tokio::test]
+async fn a_fallback_cancelled_while_it_waits_puts_the_owners_choice_back() {
+    let rig = rig(true).await;
+    set_fallback(&rig.pool, "backup-model").await;
+    let route = route_of(&rig);
+    let (leader, session) = typed(&rig, &route, "o1").await;
+    // A message queued behind o1 runs first, so the fallback waits.
+    route
+        .submit(in_thread_from(OWNER, "o2", "and tomorrow"))
+        .await
+        .unwrap();
+    settle(&route, &rig.host, "o1", agent_failed()).await;
+    assert_eq!(state_of(&route, "o1:fallback").await, MessageState::Accepted);
+    assert_eq!(rig.sessions.load(&leader.session).await.unwrap().wanted, backup_choice());
+    route
+        .cancel("o1:fallback", &SenderIn::Person(OWNER.to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(rig.sessions.load(&leader.session).await.unwrap().wanted, session.wanted);
+    assert!(read_fallback(&rig.pool, "o1:fallback").await.unwrap().is_none());
+}
+
+/// P7: when the owner picks another agent while the fallback runs, his pick stays.
+#[tokio::test]
+async fn the_owners_own_change_during_a_fallback_wins() {
+    let rig = rig(true).await;
+    set_fallback(&rig.pool, "backup-model").await;
+    let route = route_of(&rig);
+    let (leader, session) = typed(&rig, &route, "o1").await;
+    settle(&route, &rig.host, "o1", agent_failed()).await;
+    let his = SessionChoice {
+        model: Some("his-new-model".to_owned()),
+        ..session.wanted.clone()
+    };
+    rig.sessions.choose(&leader.session, &his).await.unwrap();
+    route.tick().await.unwrap();
+    settle(&route, &rig.host, "o1:fallback", finished("here is the summary")).await;
+    assert_eq!(rig.sessions.load(&leader.session).await.unwrap().wanted, his);
+}
+
+/// P7: a second message failing while the first one's fallback runs keeps the owner's own
+/// choice as the one to put back, never the fallback agent.
+#[tokio::test]
+async fn a_second_fallback_keeps_the_owners_choice_not_the_first_fallbacks() {
+    let rig = rig(true).await;
+    set_fallback(&rig.pool, "backup-model").await;
+    let route = route_of(&rig);
+    let (_, session) = typed(&rig, &route, "o1").await;
+    let original = session.wanted.clone();
+    settle(&route, &rig.host, "o1", agent_failed()).await;
+    route
+        .submit(in_thread_from(OWNER, "o2", "and tomorrow"))
+        .await
+        .unwrap();
+    let second = route.row("o2").await.unwrap().unwrap();
+    // o2's turn ran on the owner's agent before the switch took effect.
+    let mut ran = rig.sessions.load(&second.session).await.unwrap();
+    assert_eq!(ran.wanted, backup_choice());
+    ran.current = original.clone();
+    assert!(route.fall_back(&second, &agent_failed(), None, Some(&ran)).await.is_some());
+    let kept = read_fallback(&rig.pool, "o2:fallback").await.unwrap().unwrap();
+    assert_eq!(kept.original, original);
 }
 
 /// P7: no fallback for a turn whose outcome is unknown, and none when the owner set none: the

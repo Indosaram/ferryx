@@ -40,6 +40,23 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// The option of a spend offer that declines it, recommended on the owner's card; the first one
+/// when none reads as a refusal.
+fn decline_index(options: &[String]) -> usize {
+    options
+        .iter()
+        .position(|option| {
+            let option = option.trim().to_lowercase();
+            option == "no"
+                || option.starts_with("no,")
+                || option.starts_with("no ")
+                || ["cancel", "decline", "don't", "do not", "not now", "skip", "stop", "아니", "취소"]
+                    .iter()
+                    .any(|word| option.contains(word))
+        })
+        .unwrap_or(0)
+}
+
 /// Undo-handle kind of an autonomous answer: the undo restores the decision card.
 pub const RESTORE_DECISION: &str = "restoreDecision";
 
@@ -800,26 +817,44 @@ impl Autonomy {
     }
 
     /// A prompt offering to spend (credits, overage, a quota reset, another account, provider or
-    /// model) in any pane, the supervisor's, a channel's, a person's, a worker's or a job's, is
-    /// recorded and refused before any card or answer, as origin/main's runs were: it is never
-    /// answered yes, and the session is stopped so it does not wait on the offer. A prompt that
-    /// cannot be checked is refused too. True when it was refused.
-    async fn refused_spend(&self, session: &FleetSession, prompt: &PendingPrompt) -> bool {
+    /// model) is never answered yes by a rule, a learned answer, the judge or yolo. In a pane the
+    /// hub opened (the supervisor's, a channel's, a person's, a worker's or a job's) it is
+    /// recorded and refused, as origin/main's runs were, and the session is stopped so it does
+    /// not wait on the offer. In the owner's own pane it is his decision: it is shown to him as
+    /// one and the pane is never stopped. True when the prompt was such an offer.
+    async fn held_spend(&self, session: &FleetSession, prompt: &PendingPrompt) -> bool {
         let asked = serde_json::json!({
             "request_kind": prompt.kind,
             "title": prompt.question,
             "options": prompt.options,
         });
-        let offered = crate::spend_guard::observe_question(
-            self.pool(),
-            &session.agent,
-            &format!("{}:{}", session.session_ref, prompt.prompt_id),
-            &asked,
-        );
-        let why = match offered.await {
+        if crate::spend_guard::spend_offer(&asked).is_none() {
+            return false;
+        }
+        let hub = super::pane_session::is_hub_pane(self.pool(), &session.session_ref).await;
+        if !matches!(hub, Ok(true)) {
+            if let Err(error) = hub {
+                tracing::warn!(%error, session = %session.session_ref, "whether the hub opened a pane was not read; its spend offer goes to the owner");
+            }
+            self.escalate(
+                session,
+                prompt,
+                decline_index(&prompt.options),
+                crate::locale::text(
+                    "이 질문은 비용을 쓰자고 제안합니다(크레딧, 초과 사용, 다른 계정이나 모델). 수퍼바이저는 답하지 않으니 직접 결정해 주세요.",
+                    "This offers to spend (credits, overage, another account or model). The supervisor never answers it; it is yours to decide.",
+                ),
+            );
+            return true;
+        }
+        let request_id = format!("{}:{}", session.session_ref, prompt.prompt_id);
+        let offered =
+            crate::spend_guard::observe_question(self.pool(), &session.agent, &request_id, &asked)
+                .await;
+        let why = match offered {
             Ok(Some(refusal)) => refusal.message().to_owned(),
-            Ok(None) => return false,
-            Err(error) => format!("a question was not checked for a spend offer: {error}"),
+            Ok(None) => "a spend offer".to_owned(),
+            Err(error) => format!("a spend offer was not recorded: {error}"),
         };
         tracing::warn!(session = %session.session_ref, %why, "a spend offer was refused");
         if let Some(tracked) = self.tracked().get_mut(&session.session_ref) {
@@ -889,7 +924,7 @@ impl Autonomy {
         if replaced && self.escalations.remove(&session.session_ref).is_some() {
             self.publisher.decision(&session.session_ref, None);
         }
-        if self.refused_spend(session, &prompt).await {
+        if self.held_spend(session, &prompt).await {
             return;
         }
         let paused = self.gate.session_paused(&session.session_ref).await;

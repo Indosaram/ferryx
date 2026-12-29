@@ -103,6 +103,22 @@ pub async fn is_supervisor_pane(pool: &SqlitePool, pane: &SessionRef) -> Result<
     Ok(supervisor_panes(pool).await?.contains(pane.as_str()))
 }
 
+/// Whether the hub opened `pane`: one of its own sessions (the supervisor's, a channel's, a
+/// person's or a webhook's), a worker's run or a scheduled job's run. Every other pane is the
+/// owner's own.
+pub async fn is_hub_pane(pool: &SqlitePool, pane: &SessionRef) -> Result<bool, sqlx::Error> {
+    if is_supervisor_pane(pool, pane).await? {
+        return Ok(true);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs WHERE fap_thread = ?1)
+             OR EXISTS(SELECT 1 FROM cron_runs WHERE pane_session = ?1)",
+    )
+    .bind(pane.backend_session_id())
+    .fetch_one(pool)
+    .await
+}
+
 /// Who a session serves. Stored at creation, never changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1022,7 +1038,7 @@ impl PaneSessions {
             env,
             vault: row.kind.vault(),
             memory: row.kind.memory(&row.session),
-            args: Vec::new(),
+            args: harness.args.clone(),
             model: harness.model.clone().or(profile.model),
             effort: choice.effort.clone(),
             resume: None,

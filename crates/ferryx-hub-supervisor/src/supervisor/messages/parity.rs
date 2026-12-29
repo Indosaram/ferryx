@@ -44,13 +44,15 @@ fn owner_messenger(row: &Row) -> Option<(String, ChannelProvider, SessionKey)> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Fallback {
-    session: String,
+    pub(super) session: String,
     /// The agent that failed.
-    from: String,
+    pub(super) from: String,
     /// The fallback agent.
-    to: String,
-    /// What the session ran before, restored once the fallback answered.
-    original: SessionChoice,
+    pub(super) to: String,
+    /// What the fallback switched the session to.
+    pub(super) choice: SessionChoice,
+    /// The owner's own choice for the session, put back once no fallback of it runs any more.
+    pub(super) original: SessionChoice,
 }
 
 impl Fallback {
@@ -134,21 +136,61 @@ impl Messages {
             .await;
             tracing::debug!(request = %row.request_id, %receipt, "owner words queued for learning");
         }
-        // The app shows its pane while the turn runs; a messenger gets holding and progress lines.
-        if let Reply::Messenger { session } = &origin.reply {
-            let conversation = session.storage_key();
-            let request = obligations::OwnerRequest {
-                adapter: origin.surface.as_str(),
-                conversation_id: &conversation,
-                source_message_id: &row.request_id,
-                channel_id: Some(&session.channel_id),
-                thread_id: session.thread_id.as_deref(),
-                text: &row.text,
-                resume: None,
-            };
-            // The route settles the obligation itself ([`Self::answer_obligations`]).
-            drop(obligations::open_and_arm(&self.pool, &request).await);
+        self.open_obligation(row).await;
+    }
+
+    /// Opens the answer obligation of the owner's own messenger message `row`: holding and
+    /// progress lines until the route answers it ([`Self::answer_obligations`]). The app needs
+    /// none, it shows the pane. A message whose turn already settled (another task took it
+    /// between its store and here) had its answer posted before the obligation existed: it is
+    /// answered at once, so no holding line follows an answer.
+    pub(super) async fn open_obligation(&self, row: &Row) {
+        let Some((_, surface, session)) = owner_messenger(row) else {
+            return;
+        };
+        if source_of(&row.request_id) != row.request_id {
+            return;
         }
+        let conversation = session.storage_key();
+        let request = obligations::OwnerRequest {
+            adapter: surface.as_str(),
+            conversation_id: &conversation,
+            source_message_id: &row.request_id,
+            channel_id: Some(&session.channel_id),
+            thread_id: session.thread_id.as_deref(),
+            text: &row.text,
+            resume: None,
+        };
+        drop(obligations::open_and_arm(&self.pool, &request).await);
+        match self.row(&row.request_id).await {
+            Ok(Some(now)) if now.state().is_final() => {
+                self.answer_obligations(std::slice::from_ref(&now)).await;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, request = %row.request_id, "a message was not read back after its obligation opened");
+            }
+        }
+    }
+
+    /// Opens the obligations a crash between a message's store and [`Self::after_store`] left
+    /// unopened: the owner's messenger messages still waiting or running, stored over a minute
+    /// ago, with none.
+    pub(super) async fn open_missing_obligations(&self) -> Result<(), MessageError> {
+        let rows: Vec<Row> = sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM supervisor_messages
+              WHERE sender_kind = 'owner' AND state IN ('accepted', 'handed', 'typed')
+                AND accepted_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-60 seconds')
+                AND request_id NOT LIKE '%:resume:%' AND request_id NOT LIKE '%:fallback'
+                AND request_id NOT IN (SELECT source_message_id FROM owner_answer_obligations)
+              ORDER BY seq"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        for row in rows {
+            self.open_obligation(&row).await;
+        }
+        Ok(())
     }
 
     /// The owner's messenger message `row` was typed: its holding lines say it runs.
@@ -287,7 +329,10 @@ impl Messages {
     /// what was steered into it) is stored again under `<id>:fallback`, answered by its turn.
     /// Nothing falls back for a turn that did something (it could repeat it), whose outcome is
     /// unknown, that a limit or fence refused, that was itself a fallback, or that is not a
-    /// person's message. `None` leaves the failure to the resume ladder.
+    /// person's message. A fallback already handed over before a restart cut this settle short
+    /// is the one the message keeps, whatever the outcome read now: it is never handed twice and
+    /// its record (with the owner's own choice) is never rewritten. `None` leaves the failure
+    /// to the resume ladder.
     pub(super) async fn fall_back(
         &self,
         leader: &Row,
@@ -295,22 +340,30 @@ impl Messages {
         record: Option<&TurnRecord>,
         session: Option<&SessionRow>,
     ) -> Option<Fallback> {
+        let request_id = format!("{}{FALLBACK_SUFFIX}", leader.request_id);
+        match read_fallback(&self.pool, &request_id).await {
+            Ok(Some(existing)) => return self.hand_over(leader, &request_id, existing).await,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, request = %leader.request_id, "a fallback record was not read");
+                return None;
+            }
+        }
         let TurnOutcome::Failed { code, message } = outcome else {
             return None;
         };
         if code == MESSAGE_HELD
             || message.contains(turn_outcome::DENIAL_LIMIT)
-            || leader.request_id.contains(FALLBACK_SUFFIX)
+            || is_fallback(&leader.request_id)
             || record.is_some_and(|record| {
                 record.acted || record.queued || record.submit_attempted() || !record.corrected.is_empty()
             })
         {
             return None;
         }
-        let principal = match leader.sender() {
-            Sender::Owner(principal) | Sender::Person(principal) => principal,
-            Sender::Webhook(_) | Sender::Internal(_) => return None,
-        };
+        if matches!(leader.sender(), Sender::Webhook(_) | Sender::Internal(_)) {
+            return None;
+        }
         let session = session?;
         let settings = match crate::supervisor::core_agent::load_settings(&self.pool).await {
             Ok(settings) => settings?,
@@ -325,9 +378,22 @@ impl Messages {
             model: chosen.model,
             effort: None,
         };
-        if choice.agent == session.current.agent && choice.model == session.current.model {
+        if same_agent(&choice, &session.current) {
             return None;
         }
+        // While another message's fallback runs in the session, the owner's own choice is the
+        // one that fallback keeps, never the fallback agent it switched to.
+        let original = match active_fallbacks(&self.pool).await {
+            Ok(active) => active
+                .into_iter()
+                .find(|(_, running)| running.session == session.session)
+                .map(|(_, running)| running.original)
+                .unwrap_or_else(|| session.wanted.clone()),
+            Err(error) => {
+                tracing::warn!(%error, "the running fallbacks were not read");
+                return None;
+            }
+        };
         let label = |choice: &SessionChoice| match &choice.model {
             Some(model) => format!("{} ({model})", choice.agent),
             None => choice.agent.clone(),
@@ -336,12 +402,38 @@ impl Messages {
             session: session.session.clone(),
             from: label(&session.current),
             to: label(&choice),
-            original: session.wanted.clone(),
+            choice,
+            original,
         };
-        let request_id = format!("{}{FALLBACK_SUFFIX}", leader.request_id);
+        if let Err(error) = insert_fallback(&self.pool, &request_id, &fallback).await {
+            tracing::warn!(%error, request = %leader.request_id, "a fallback was not recorded");
+            return None;
+        }
+        // A record another settle wrote first is the one kept.
+        let kept = match read_fallback(&self.pool, &request_id).await {
+            Ok(Some(kept)) => kept,
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!(%error, "a fallback record was not read back");
+                return None;
+            }
+        };
+        self.hand_over(leader, &request_id, kept).await
+    }
+
+    /// Switches the session to `fallback`'s agent (unless it runs it already) and stores
+    /// `leader`'s message again as `request_id`; storing it again is the same message. When
+    /// that fails the fallback is ended, which puts the owner's choice back.
+    async fn hand_over(&self, leader: &Row, request_id: &str, fallback: Fallback) -> Option<Fallback> {
+        let principal = match leader.sender() {
+            Sender::Owner(principal) | Sender::Person(principal) => principal,
+            Sender::Webhook(_) | Sender::Internal(_) => return None,
+        };
         let handed = async {
-            write_fallback(&self.pool, &request_id, &fallback).await?;
-            self.sessions.choose(&session.session, &choice).await?;
+            let row = self.sessions.load(&fallback.session).await?;
+            if row.wanted != fallback.choice {
+                self.sessions.choose(&fallback.session, &fallback.choice).await?;
+            }
             let steered: Vec<String> = sqlx::query_scalar(
                 "SELECT text FROM supervisor_messages
                   WHERE joined = ? AND sender_kind != 'internal' ORDER BY seq",
@@ -355,7 +447,7 @@ impl Messages {
                 text.push_str(&added);
             }
             let submission = Submission {
-                request_id: request_id.clone(),
+                request_id: request_id.to_owned(),
                 sender: SenderIn::Person(principal),
                 origin: leader.origin()?,
                 text,
@@ -369,33 +461,116 @@ impl Messages {
             }
         };
         match handed.await {
-            Ok(_) => Some(fallback),
+            Ok(_) => {
+                // The app shows the failed message answered by the other agent; the fallback's
+                // row keeps why until its own turn says otherwise.
+                let noted = sqlx::query(
+                    "UPDATE supervisor_messages SET detail = ? WHERE request_id = ? AND detail IS NULL",
+                )
+                .bind(fallback.note())
+                .bind(request_id)
+                .execute(&self.pool)
+                .await;
+                if let Err(error) = noted {
+                    tracing::warn!(%error, "a fallback's note was not stored");
+                }
+                Some(fallback)
+            }
             Err(error) => {
                 tracing::warn!(%error, request = %leader.request_id, "the fallback agent was not given the message");
-                if let Err(error) = self.sessions.choose(&session.session, &fallback.original).await {
-                    tracing::warn!(%error, "the session's agent was not put back after a failed fallback");
-                }
-                if let Err(error) = clear_fallback(&self.pool, &request_id).await {
-                    tracing::warn!(%error, "a fallback record was not removed");
+                if let Err(error) = self.end_fallback(request_id, &fallback).await {
+                    tracing::warn!(%error, "a failed fallback was not ended");
                 }
                 None
             }
         }
     }
 
-    /// The fallback `checked` ran as answered: its session gets its own agent back.
-    pub(super) async fn end_fallback(&self, leader: &Row, checked: &Checked) {
-        let Some(fallback) = &checked.fallback else {
-            return;
+    /// Ends every fallback whose message no longer runs, however it ended: answered, failed,
+    /// cancelled while it waited, held, refused at launch, expired or stopped with everything
+    /// else, or never stored because the failed message settled without passing it on.
+    pub(super) async fn settle_fallbacks(&self) {
+        let active = match active_fallbacks(&self.pool).await {
+            Ok(active) => active,
+            Err(error) => {
+                tracing::warn!(%error, "the running fallbacks were not read");
+                return;
+            }
         };
-        if let Err(error) = self.sessions.choose(&fallback.session, &fallback.original).await {
-            tracing::warn!(%error, session = %fallback.session, "the session's agent was not put back after its fallback");
-            return;
-        }
-        if let Err(error) = clear_fallback(&self.pool, &leader.request_id).await {
-            tracing::warn!(%error, "a fallback record was not removed");
+        for (request_id, fallback) in active {
+            match fallback_ended(&self.pool, &request_id).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    if let Err(error) = self.end_fallback(&request_id, &fallback).await {
+                        tracing::warn!(%error, session = %fallback.session, "a fallback was not ended");
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "a fallback's message was not read"),
+            }
         }
     }
+
+    /// Ends the fallback `request_id`: the session gets the owner's own choice back unless he
+    /// chose another agent meanwhile (his choice wins) or another fallback of it still runs.
+    async fn end_fallback(&self, request_id: &str, fallback: &Fallback) -> Result<(), MessageError> {
+        let others = active_fallbacks(&self.pool)
+            .await?
+            .into_iter()
+            .any(|(id, running)| id != request_id && running.session == fallback.session);
+        if !others {
+            let row = self.sessions.load(&fallback.session).await?;
+            if row.wanted == fallback.choice {
+                self.sessions.choose(&fallback.session, &fallback.original).await?;
+            }
+        }
+        clear_fallback(&self.pool, request_id).await
+    }
+
+    /// How the app shows `row`: a message whose failed agent passed it to the owner's fallback
+    /// is one message, running and then answered by the other agent with a line saying so, not
+    /// a failure followed by a second copy. `None` for any other message.
+    pub(super) async fn passed_on_view(&self, row: &Row) -> Result<Option<Message>, MessageError> {
+        if is_fallback(&row.request_id) {
+            return Ok(None);
+        }
+        let Some(answer) = self.row(&format!("{}{FALLBACK_SUFFIX}", row.request_id)).await? else {
+            return Ok(None);
+        };
+        let state = answer.state();
+        let result = answer.outcome();
+        let reply = state.is_final().then(|| {
+            let reply = reply_text(state, result.as_ref(), answer.detail.as_deref());
+            match (state, answer.detail.as_deref()) {
+                (MessageState::Finished, Some(note)) if !turn_outcome::is_explicit_silence(&reply) => {
+                    format!("{note}\n\n{reply}")
+                }
+                _ => reply,
+            }
+        });
+        Ok(Some(Message {
+            request_id: row.request_id.clone(),
+            session: row.session.clone(),
+            sender: row.sender(),
+            origin: row.origin()?,
+            text: row.text.clone(),
+            state,
+            joined: row.joined.clone(),
+            detail: answer.detail.clone(),
+            result,
+            reply,
+            accepted_at: row.accepted_at.clone(),
+        }))
+    }
+}
+
+/// Whether `request_id` is a fallback's: its row is shown inside its failed message's.
+pub(super) fn is_fallback(request_id: &str) -> bool {
+    request_id.ends_with(FALLBACK_SUFFIX)
+}
+
+/// Whether `choice` runs what `current` runs: the same agent and model.
+fn same_agent(choice: &SessionChoice, current: &SessionChoice) -> bool {
+    choice.agent == current.agent && choice.model == current.model
 }
 
 /// What the owner is told after a failed turn that had set something going, as origin/main's
@@ -479,7 +654,7 @@ pub(super) async fn transcribe(
     Ok(())
 }
 
-async fn read_fallback(pool: &SqlitePool, request_id: &str) -> Result<Option<Fallback>, MessageError> {
+pub(super) async fn read_fallback(pool: &SqlitePool, request_id: &str) -> Result<Option<Fallback>, MessageError> {
     let stored: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
         .bind(format!("{FALLBACK_KEY}{request_id}"))
         .fetch_optional(pool)
@@ -490,19 +665,59 @@ async fn read_fallback(pool: &SqlitePool, request_id: &str) -> Result<Option<Fal
         .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))
 }
 
-async fn write_fallback(
+/// Records `fallback` unless one is recorded for `request_id` already: that one is kept.
+pub(super) async fn insert_fallback(
     pool: &SqlitePool,
     request_id: &str,
     fallback: &Fallback,
 ) -> Result<(), MessageError> {
     let json = serde_json::to_string(fallback)
         .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
-    sqlx::query("INSERT OR REPLACE INTO hub_meta(key, value) VALUES(?, ?)")
+    sqlx::query("INSERT OR IGNORE INTO hub_meta(key, value) VALUES(?, ?)")
         .bind(format!("{FALLBACK_KEY}{request_id}"))
         .bind(json)
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// Every recorded fallback, by the fallback's request id, oldest first.
+async fn active_fallbacks(pool: &SqlitePool) -> Result<Vec<(String, Fallback)>, MessageError> {
+    let stored: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, value FROM hub_meta WHERE key LIKE ? ORDER BY rowid")
+            .bind(format!("{FALLBACK_KEY}%"))
+            .fetch_all(pool)
+            .await?;
+    let mut active = Vec::with_capacity(stored.len());
+    for (key, json) in stored {
+        let Some(request_id) = key.strip_prefix(FALLBACK_KEY) else {
+            continue;
+        };
+        match serde_json::from_str(&json) {
+            Ok(fallback) => active.push((request_id.to_owned(), fallback)),
+            Err(error) => tracing::warn!(%error, key, "a fallback record was not read"),
+        }
+    }
+    Ok(active)
+}
+
+/// Whether the fallback `request_id` no longer runs: its message settled, or it was never
+/// stored and the failed message it was for settled without it.
+async fn fallback_ended(pool: &SqlitePool, request_id: &str) -> Result<bool, MessageError> {
+    let state = |id: String| async move {
+        sqlx::query_scalar::<_, String>("SELECT state FROM supervisor_messages WHERE request_id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+    };
+    let running = |state: &str| matches!(state, "accepted" | "handed" | "typed");
+    if let Some(own) = state(request_id.to_owned()).await? {
+        return Ok(!running(&own));
+    }
+    let failed = request_id.strip_suffix(FALLBACK_SUFFIX).unwrap_or(request_id);
+    Ok(state(failed.to_owned())
+        .await?
+        .is_none_or(|leader| !running(&leader)))
 }
 
 async fn clear_fallback(pool: &SqlitePool, request_id: &str) -> Result<(), MessageError> {
