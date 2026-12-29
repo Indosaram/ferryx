@@ -290,7 +290,7 @@ import { findSessionByBackendId, localBackendSessionId } from "./components/supe
 import { extractNormalizedProviderSession, getAgentReconnectAffordance, getContinuationAffordance, getInPlaceRestartStartup, isExitedContinuationSource } from "./lib/agentResumeAffordance";
 import { persistActiveProjectId, persistProjects, persistSidebarOpen } from "./lib/appShellPersistence";
 import { createAppReconnectDependencies } from "./lib/appReconnectDependencies";
-import { pairedRecoveryStatus, SSH_PAUSED_PROBE_INTERVAL_MS, startSshRecovery } from "./lib/sshRecovery";
+import { endedForGood, pairedRecoveryStatus, SSH_PAUSED_PROBE_INTERVAL_MS, startSshRecovery } from "./lib/sshRecovery";
 import { startParkedRemoteRecovery } from "./lib/parkedRemoteRecovery";
 import {
   isRemoteSessionGoneCode,
@@ -3121,7 +3121,7 @@ function WorkspaceApp({
       if (observed?.state === "disconnected" && observed.failure?.message === "CONTROL_CONFLICT") refuse("CONTROL_CONFLICT");
       if (takeover && observed?.state === "expired") {
         const paired = current?.paired;
-        if (paired?.endedOnTarget) {
+        if (paired && endedForGood(paired)) {
           dispatchWorkspaceAction({ type: "REMOTE_SESSION_GONE", sessionId, backendSessionId: captured.backendSessionId, endRecorded: true });
         } else if (!paired?.replacement && !observed.failure) {
           dispatchWorkspaceAction({ type: "REMOTE_SESSION_EXITED", sessionId, backendSessionId: captured.backendSessionId });

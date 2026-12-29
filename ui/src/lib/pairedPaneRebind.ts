@@ -11,6 +11,7 @@ import {
   isPaneUnrecorded,
   isRemoteSessionGoneCode,
   OWNER_ENDED_REASON,
+  recordedEnd,
   paneContinuitySupport,
 } from "./paneContinuity";
 import { createPairedDaemonProjectAdapter, type PairedDaemonProjectAdapter } from "./pairedDaemonProject";
@@ -109,21 +110,28 @@ export async function followOwnerSession(
   return true;
 }
 
-/** What the owner says about a pane its session list does not show. */
+/**
+ * What the owner says about a pane its session list does not show. `crashed` is an exit after which
+ * the owner may still offer the pane again, or an older owner cannot say: only a person closes its tab.
+ */
 export async function ownerPaneState(
   owner: Pick<PairedOwnerAdapter, "session">,
   lostSessionId: string,
   daemonEpoch: string | null | undefined,
-): Promise<{ replacement: string } | "present" | "exited" | "closed" | "gone"> {
+): Promise<{ replacement: string } | "present" | "exited" | "crashed" | "closed" | "gone"> {
   try {
     // `running` also covers a pane the owner keeps without a process, such as one being restored.
-    const { status } = await owner.session(lostSessionId, daemonEpoch ?? "0"); // "0": the owner's current epoch
-    return status === "exited" ? "exited" : status === "expired" ? "gone" : "present";
+    const answer = await owner.session(lostSessionId, daemonEpoch ?? "0"); // "0": the owner's current epoch
+    if (answer.status === "exited") {
+      const mayReturn = answer.session.continuity?.mayReturn ?? (answer.exit.code !== 0);
+      return mayReturn ? "crashed" : "exited";
+    }
+    return answer.status === "expired" ? "gone" : "present";
   } catch (error) {
     const replacement = replacementSessionId(error);
     if (replacement) return { replacement };
-    const ended = toIpcError(error).details?.paneEnded;
-    if (ended === "closed" || ended === "exited") return ended;
+    const ended = recordedEnd(toIpcError(error).details);
+    if (ended) return ended;
     if (isRemoteSessionGoneCode(toIpcError(error).code)) return "gone";
     throw error;
   }
@@ -328,7 +336,7 @@ async function readHeldPanes(
       if (!row || (!row.running && row.continuity?.state !== "restoring" && !isPaneEnded(row.continuity))) {
         const state = await ownerPaneState(owner, ownerId, current()?.daemonEpoch);
         if (!current()) continue;
-        if (state === "exited" || state === "closed") {
+        if (state === "exited" || state === "crashed" || state === "closed") {
           context.dispatch(workspaceId, { type: "REMOTE_SESSION_GONE", ...pane, endRecorded: true });
           continue;
         }
@@ -400,10 +408,11 @@ export function settleLostPairedPane(
       const { sessions: rows, completeness } = await owner.sessions(remoteWorkspaceId);
       if (!stillBound()) return "waiting";
       let row = findReplacementRow(rows, lostId) ?? rows.find((candidate) => candidate.target.sessionId === lostId);
-      if (!row) {
+      // A row without a process or a reason does not say that the pane ended.
+      if (!row || (!row.running && !row.continuity)) {
         const held = await ownerPaneState(owner, lostId, epoch);
         // A recorded exit is proof by itself; any other absence needs a complete list.
-        if (held === "exited" || held === "closed") return stillBound() ? lose(true) : "waiting";
+        if (held === "exited" || held === "crashed" || held === "closed") return stillBound() ? lose(true) : "waiting";
         if (held === "present" || (held === "gone" && completeness !== "complete")) {
           return wait(session?.continuity ?? null);
         }

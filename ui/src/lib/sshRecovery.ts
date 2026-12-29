@@ -1,5 +1,6 @@
 import { getTerminalRemoteStatus, isStructuredIpcError, listTerminalSessions, onPairedHostPanesChanged, onTerminalRemoteStatus, retryTerminalRemoteSession } from "./tauri";
-import type { PairedSessionStatus, RemoteSessionStatusResponse, SshRecoveryStatus, TerminalRemoteStatus, TerminalSession } from "./types";
+import { OWNER_ENDED_REASON } from "./paneContinuity";
+import type { PairedSessionStatus, PaneContinuity, RemoteSessionStatusResponse, SshRecoveryStatus, TerminalRemoteStatus, TerminalSession } from "./types";
 import type { WorkspaceAction } from "../state/workspaceStore";
 import {
   RecoveryScheduler,
@@ -12,14 +13,23 @@ import {
 } from "./sessionRecovery";
 import { noteRecovery } from "./recoveryPerf";
 
+/** Whether the pane is over for good: closed on its target, or ended in a way its target never takes back. */
+export function endedForGood(paired: PairedSessionStatus): boolean {
+  return paired.endedOnTarget === "closed" || (paired.endedOnTarget === "ended" && paired.continuity?.mayReturn === false);
+}
+
 /** The status of a paired proxy pane, with why its owner could not restore it. */
 export function pairedRecoveryStatus(sessionId: string, paired: PairedSessionStatus): SshRecoveryStatus {
   // Only an owner that restores its panes answers `expired` with a `disconnected` failure. Without
   // a recorded end the restore failed, and an older daemon does not say why.
-  const restoreFailed = paired.state === "expired" && paired.failure?.kind === "disconnected" && !paired.endedOnTarget;
+  const restoreFailed = paired.state === "expired" && paired.failure?.kind === "disconnected" && !endedForGood(paired);
+  // Shown as ended, but still listened to: the target's next start can offer it again.
+  const crashed: PaneContinuity | null = paired.endedOnTarget
+    ? { state: "interrupted", owned: true, reason: OWNER_ENDED_REASON, mayReturn: true }
+    : null;
   return {
     sessionId, state: paired.state, generation: paired.generation, failure: paired.failure, replayGap: null,
-    ...(restoreFailed ? { continuity: paired.continuity ?? { state: "failed", owned: true } } : {}),
+    ...(restoreFailed ? { continuity: crashed ?? paired.continuity ?? { state: "failed", owned: true } } : {}),
   };
 }
 
@@ -112,7 +122,7 @@ export function startSshRecovery(options: {
       followReplacement(sessionId, replacement);
     }
     const session = sessionMap.get(sessionId);
-    if (result.paired?.endedOnTarget && session && !stopped && ids.has(sessionId) && !terminalFences.has(sessionId)) {
+    if (result.paired && endedForGood(result.paired) && session && !stopped && ids.has(sessionId) && !terminalFences.has(sessionId)) {
       // Fenced first: the expired state that carries this must not reach the resume path.
       terminalFences.add(sessionId);
       clearSlowProbe(sessionId);
@@ -198,7 +208,7 @@ export function startSshRecovery(options: {
     if (stopped) return;
     if (status.state === "connected") {
       rearms.delete(status.sessionId);
-    } else if (status.state === "expired" || status.state === "legacyLost") {
+    } else if (isOver(status)) {
       terminalFences.add(status.sessionId);
     }
     options.dispatch({ type: "SESSION_REMOTE_STATUS", status, daemonEpoch });
@@ -225,7 +235,7 @@ export function startSshRecovery(options: {
   const paused = new Set<string>();
   const slowProbing = new Set<string>();
   const slowProbeTimers = new Map<string, unknown>();
-  /** Panes another device controls, with their paired host once an event named it. */
+  /** Panes another device controls or that ended on their target, with their paired host once an event named it. */
   const held = new Map<string, string | null>();
   /** Checks of held panes in flight; true asks for one more. */
   const heldChecks = new Map<string, boolean>();
@@ -254,7 +264,7 @@ export function startSshRecovery(options: {
         return;
       }
       let probedStatus = toStatus(backendId, result);
-      if (probedStatus.state === "expired" || probedStatus.state === "legacyLost") {
+      if (isOver(probedStatus)) {
         terminalFences.add(backendId);
         paused.delete(backendId);
         clearSlowProbe(backendId);
@@ -263,7 +273,7 @@ export function startSshRecovery(options: {
         await reconcile(probedStatus, undefined, probedStatus);
         return;
       }
-      if (isControlConflict(probedStatus)) {
+      if (isOnlyAsked(probedStatus)) {
         applyHeld(probedStatus);
         scheduleSlowProbe(backendId);
         return;
@@ -309,7 +319,7 @@ export function startSshRecovery(options: {
           return;
         }
         probedStatus = toStatus(backendId, result);
-        if (isControlConflict(probedStatus)) {
+        if (isOnlyAsked(probedStatus)) {
           applyHeld(probedStatus);
           scheduleSlowProbe(backendId);
           return;
@@ -334,7 +344,7 @@ export function startSshRecovery(options: {
         await reconcile(probedStatus, undefined, probedStatus);
         return;
       }
-      if (probedStatus.state === "expired" || probedStatus.state === "legacyLost") {
+      if (isOver(probedStatus)) {
         terminalFences.add(backendId);
         paused.delete(backendId);
         clearSlowProbe(backendId);
@@ -402,8 +412,8 @@ export function startSshRecovery(options: {
   };
 
   /**
-   * Another device controls the pane: nothing here dials it again until the user takes it over.
-   * It stays paused, and each check only reads whether it ended, was replaced or changed holder.
+   * Another device controls the pane, or it ended and may be offered again: nothing here dials it
+   * until the user does. It stays paused, and each check only reads whether it ended, was replaced or changed holder.
    */
   const applyHeld = (status: SshRecoveryStatus, hostId?: string) => {
     const backendId = status.sessionId;
@@ -480,7 +490,7 @@ export function startSshRecovery(options: {
           }
 
           const observationBefore = latest.get(backendId);
-          if (observationBefore && (observationBefore.state === "expired" || observationBefore.state === "legacyLost")) {
+          if (observationBefore && isOver(observationBefore)) {
             terminalFences.add(backendId);
             return { kind: "exited" };
           }
@@ -530,7 +540,7 @@ export function startSshRecovery(options: {
           }
 
           // Classify probed failures BEFORE any rearm decision
-          if (probedStatus.state === "expired" || probedStatus.state === "legacyLost") {
+          if (isOver(probedStatus)) {
             terminalFences.add(backendId);
             setLatest(backendId, probedStatus);
             apply(probedStatus);
@@ -538,7 +548,7 @@ export function startSshRecovery(options: {
             return { kind: "exited" };
           }
 
-          if (isControlConflict(probedStatus)) {
+          if (isOnlyAsked(probedStatus)) {
             applyHeld(probedStatus);
             return { kind: "cancelled" };
           }
@@ -598,7 +608,7 @@ export function startSshRecovery(options: {
           }
 
           // All freshness checks passed; apply probed status safely
-          if (isControlConflict(probedStatus)) {
+          if (isOnlyAsked(probedStatus)) {
             applyHeld(probedStatus);
             return { kind: "cancelled" };
           }
@@ -614,7 +624,7 @@ export function startSshRecovery(options: {
             return { kind: "ready", value: result };
           }
 
-          if (probedStatus.state === "expired" || probedStatus.state === "legacyLost") {
+          if (isOver(probedStatus)) {
             terminalFences.add(backendId);
             return { kind: "exited" };
           }
@@ -811,7 +821,9 @@ export function startSshRecovery(options: {
             : probeRes.legacyDirectSsh === true);
 
       // Verify that describe authority confirms affirmative exit for this exact identity and generation
-      if (authorityMatches && (probed.state === "expired" || probed.state === "legacyLost")) {
+      if (authorityMatches && isOnlyAsked(probed)) {
+        applyHeld(probed);
+      } else if (authorityMatches && isOver(probed)) {
         terminalFences.add(status.sessionId);
         setLatest(status.sessionId, probed);
         apply(probed);
@@ -1008,6 +1020,19 @@ export function startSshRecovery(options: {
 }
 
 /** Another device controls the pane, so its machine refused this attach. */
+/** A pane that ended on its target but may be offered again there: read, never dialed. */
+function isCrashed(status: SshRecoveryStatus): boolean {
+  return status.state === "expired" && status.continuity?.mayReturn === true;
+}
+
+function isOver(status: SshRecoveryStatus): boolean {
+  return (status.state === "expired" || status.state === "legacyLost") && !isCrashed(status);
+}
+
+function isOnlyAsked(status: SshRecoveryStatus): boolean {
+  return isControlConflict(status) || isCrashed(status);
+}
+
 function isControlConflict(status: SshRecoveryStatus): boolean {
   return status.state === "disconnected" && status.failure?.message === "CONTROL_CONFLICT";
 }

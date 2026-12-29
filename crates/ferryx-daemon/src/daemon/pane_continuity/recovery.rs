@@ -191,6 +191,7 @@ impl RecoveryPlan {
                 recovered_from: None,
                 awaits_tab_in: None,
                 background: false,
+                may_return: None,
                 reason: Some(REASON_NO_RECORD.into()),
             })
     }
@@ -361,6 +362,13 @@ fn restore_ended_agent(record: &mut PaneRecord, evidence: &Evidence) -> bool {
     ended
 }
 
+/// Whether a start can offer a pane that exited with `code` again, because its process may have
+/// ended with the machine. Both the plan and the answer to clients follow it: only an end that
+/// nothing takes back makes a client drop the pane's tab.
+pub(super) fn exit_may_return(code: Option<i32>) -> bool {
+    code != Some(0)
+}
+
 fn parked_as_missing(record: &PaneRecord) -> bool {
     record.continuity.state == PaneContinuityState::Failed
         && matches!(
@@ -519,7 +527,7 @@ fn classify(
         PaneState::Closed => return Verdict::Keep,
         PaneState::Exited => {
             if !evidence.handover
-                && record.exit_code != Some(0)
+                && exit_may_return(record.exit_code)
                 && evidence.ended_at_shutdown(record.updated_at_ms)
             {
                 restore_ended_agent(record, evidence);
@@ -774,24 +782,32 @@ fn plan_records(
         queued.extend(file_restore(file, &id, reuse_id, evidence.now_ms));
     }
     // The ids of a pane that ended are settled with it, so they age out together.
-    let settled: Vec<String> = file
+    let settled: Vec<(String, PaneState, Option<i32>)> = file
         .records
         .iter()
-        .filter(|(id, record)| {
-            record.replacement_id.is_some()
-                && record.state != PaneState::Closed
-                && file
-                    .records
-                    .get(&current_id_in(&file.records, id))
-                    .is_some_and(|current| {
-                        matches!(current.state, PaneState::Closed | PaneState::Exited)
-                    })
+        .filter(|(_, record)| {
+            record.replacement_id.is_some() && record.state != PaneState::Closed
         })
-        .map(|(id, _)| id.clone())
+        .filter_map(|(id, record)| {
+            let current = file.records.get(&current_id_in(&file.records, id))?;
+            let state = match current.state {
+                // Asked by its old id, the pane must not read as closed by a person.
+                PaneState::Exited if exit_may_return(current.exit_code) => PaneState::Exited,
+                PaneState::Exited | PaneState::Closed => PaneState::Closed,
+                _ => return None,
+            };
+            if state == record.state {
+                return None;
+            }
+            Some((id.clone(), state, current.exit_code))
+        })
         .collect();
-    for id in settled {
+    for (id, state, exit_code) in settled {
         if let Some(record) = file.records.get_mut(&id) {
-            record.state = PaneState::Closed;
+            record.state = state;
+            if state == PaneState::Exited {
+                record.exit_code = exit_code;
+            }
             record.updated_at_ms = evidence.now_ms;
         }
     }

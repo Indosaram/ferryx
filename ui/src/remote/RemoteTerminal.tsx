@@ -779,6 +779,8 @@ const REFUSAL_REASONS = new Set([
  */
 const RE_ADMIT_REASONS = new Set([
   "STALE_GENERATION",
+  // The computer cannot say yet what became of the session, as while it stops or has just started.
+  "MACHINE_SERVICE_UNAVAILABLE",
 ]);
 
 /** Plain sentence for a terminal outcome banner; wire states and reasons never reach the screen. */

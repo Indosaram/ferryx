@@ -42,7 +42,7 @@ function ownerMachine({ refusals = 0, restoresPanes = true, running = [] as stri
   let stored = { workspaceId: "project-a", worktreeKey: "main", revision: tabs.length > 0 ? 1 : 0, tabs };
   let refusing = refusals;
   const owner = {
-    restoresPanes, running, complete: true, closed: new Set<string>(), exited: new Set<string>(),
+    restoresPanes, running, complete: true, closed: new Set<string>(), exited: new Set<string>(), crashed: new Set<string>(),
     /** Panes a phone opened that no document named yet. */
     tabless: new Set<string>(),
   };
@@ -76,9 +76,10 @@ function ownerMachine({ refusals = 0, restoresPanes = true, running = [] as stri
             requestId: "00000000-0000-4000-8000-000000000001", details: { paneEnded: "closed" },
           } };
         }
-        if (owner.exited.has(operation.sessionId)) {
+        if (owner.exited.has(operation.sessionId) || owner.crashed.has(operation.sessionId)) {
           return { kind: "session", data: {
-            status: "exited", session: rowOf(operation.sessionId, false), exit: { code: 0, signal: null },
+            status: "exited", session: rowOf(operation.sessionId, false),
+            exit: { code: owner.crashed.has(operation.sessionId) ? 1 : 0, signal: null },
           } };
         }
         return { kind: "session", data: {
@@ -306,4 +307,55 @@ it.each(["closed", "exited"] as const)("closes a saved pane that was %s on its o
   await settle(60_000);
   expect(one.tabs()).toEqual(["near"]);
   expect(sessionsIn(owner.stored().tabs)).toEqual(["pty-1"]);
+});
+
+/** The app's answer to the report that the pane's process is gone. */
+const settleLoss = async (window: ReturnType<typeof desktop>, sessionId: string) => {
+  await act(async () => {
+    await settleLostPairedPane({
+      getState: () => window.state(),
+      dispatch: (_workspaceId, action) => window.update((state) => workspaceReducer(state, action)),
+    }, project, { sessionId: `local-${sessionId}`, backendSessionId: proxyOf(sessionId), ownerSessionId: sessionId });
+  });
+};
+
+it("keeps a crashed pane as ended on its own desktop only, until it is closed", async () => {
+  const owner = ownerMachine({ running: ["pty-1"], tabs: [sharedTab("near", "pty-1")] });
+  owner.crashed.add("pty-crashed");
+  const one = desktop({ near: paneOf("pty-1"), work: paneOf("pty-crashed") });
+  const two = desktop({ near: paneOf("pty-1") });
+  await settle();
+  await settleLoss(one, "pty-crashed");
+  expect(one.state().sessions["local-pty-crashed"]).toMatchObject({
+    lifecycle: "exited", continuity: { reason: "endedByOwner" },
+  });
+  await settle(60_000);
+  expect(one.tabs().sort()).toEqual(["near", "work"]);
+  expect(two.tabs()).toEqual(["near"]);
+  expect(sessionsIn(owner.stored().tabs)).toEqual(["pty-1"]);
+
+  owner.crashed.delete("pty-crashed");
+  owner.closed.add("pty-crashed");
+  await settle(60_000);
+  expect(one.tabs()).toEqual(["near"]);
+});
+
+it("keeps a shared pane that crashed on every desktop until one of them closes it", async () => {
+  const owner = ownerMachine({ running: ["pty-1", "pty-2"], tabs: [sharedTab("near", "pty-1"), sharedTab("work", "pty-2")] });
+  const windows = [0, 1].map(() => desktop({ near: paneOf("pty-1"), work: paneOf("pty-2") }));
+  await settle();
+  owner.running.pop();
+  owner.crashed.add("pty-2");
+  owner.restart();
+  for (const window of windows) await settleLoss(window, "pty-2");
+  await settle(60_000);
+  for (const window of windows) {
+    expect(window.tabs().sort()).toEqual(["near", "work"]);
+    expect(window.state().sessions["local-pty-2"].lifecycle).toBe("exited");
+  }
+
+  windows[0].update((state) => ({ ...state, layout: layoutReducer(state.layout, { type: "CLOSE_TAB", tabId: "work" }) }));
+  await settle();
+  expect(sessionsIn(owner.stored().tabs)).toEqual(["pty-1"]);
+  for (const window of windows) expect(window.tabs()).toEqual(["near"]);
 });

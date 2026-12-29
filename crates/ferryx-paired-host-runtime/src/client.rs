@@ -228,6 +228,14 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
             .filter(|end| matches!(*end, "closed" | "exited"))
         {
             details.insert("paneEnded".into(), end.into());
+            // Whether its next start can offer the pane again.
+            if let Some(mark) = error
+                .details
+                .get("paneMayReturn")
+                .and_then(serde_json::Value::as_bool)
+            {
+                details.insert("paneMayReturn".into(), mark.into());
+            }
         }
     }
     // What still runs a conversation without a session, so the user can find and end it.

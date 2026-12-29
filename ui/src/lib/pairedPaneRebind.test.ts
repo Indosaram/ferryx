@@ -3,7 +3,7 @@ import { remoteHostStore } from "../state/remoteHostStore";
 import { workspaceReducer, type WorkspaceAction, type WorkspaceState } from "../state/workspaceStore";
 import { clearPendingAutoResumes, collectAutoResumeCandidates, startAgentAutoResumeWatcher } from "./agentAutoResume";
 import { notePaneContinuitySupport, resetPaneContinuitySupport } from "./paneContinuity";
-import { followOwnerSession, followUnattachedPanes, isAwaitingOwner, settleLostPairedPane, type PairedOwnerAdapter, type PairedPaneContext } from "./pairedPaneRebind";
+import { followOwnerSession, followUnattachedPanes, isAwaitingOwner, ownerPaneState, settleLostPairedPane, type PairedOwnerAdapter, type PairedPaneContext } from "./pairedPaneRebind";
 import type { PaneContinuity, TerminalSession } from "./types";
 
 vi.mock("./tauri", async (importOriginal) => ({
@@ -127,6 +127,7 @@ describe("paired pane loss and rebind", () => {
   it.each([
     ["running, a pane being restored", { status: "running", session: held }, "complete", "waiting"],
     ["exited", { status: "exited", session: held, exit: { code: 0, signal: null } }, "partial", "lost"],
+    ["crashed", { status: "exited", session: held, exit: { code: 1, signal: null } }, "partial", "lost"],
     ["expired", { status: "expired", target }, "complete", "lost"],
     ["expired", { status: "expired", target }, "partial", "waiting"],
     ["not found", null, "complete", "lost"],
@@ -145,7 +146,31 @@ describe("paired pane loss and rebind", () => {
     await expect(settleLostPairedPane(context, project, binding)).resolves.toBe(outcome);
 
     // Only a recorded end stops a resume; a pane the owner does not know is left to be resumed.
-    expect(context.session().continuity?.reason === "endedByOwner").toBe(kind === "exited" || kind === "closed");
+    expect(context.session().continuity?.reason === "endedByOwner").toBe(["exited", "crashed", "closed"].includes(kind));
+  });
+
+  it("asks what became of a pane whose row only says that nothing runs", async () => {
+    notePaneContinuitySupport(HOST, ["paneContinuityV1"]);
+    const row = { target, cwd: "/srv/repo", running: false };
+    const owner = { capabilities: async () => ({}), sessions: async () => ({ sessions: [row], completeness: "complete" }),
+      session: async () => ({ status: "exited", session: row, exit: { code: 1, signal: null } }) } as unknown as PairedOwnerAdapter;
+    const context = { ...workspace(lost()), ownerFor: () => owner };
+
+    await expect(settleLostPairedPane(context, project, binding)).resolves.toBe("lost");
+    expect(context.session().continuity?.reason).toBe("endedByOwner");
+  });
+
+  it.each([
+    ["a clean exit", 0, undefined, "exited"],
+    ["a crash of an older owner", 1, undefined, "crashed"],
+    ["a signal of an older owner", null, undefined, "crashed"],
+    ["an exit its owner may offer again", 0, true, "crashed"],
+    ["an exit its owner never offers again", 1, false, "exited"],
+  ] as const)("reads %s", async (_, code, mayReturn, expected) => {
+    const session = { target, cwd: "/srv/repo", running: false,
+      ...(mayReturn === undefined ? {} : { continuity: { state: "none", owned: true, mayReturn } }) };
+    const owner = { session: async () => ({ status: "exited", session, exit: { code, signal: null } }) } as unknown as PairedOwnerAdapter;
+    await expect(ownerPaneState(owner, "remote-1", "7")).resolves.toBe(expected);
   });
 
   it("corrects an ended pane only from a complete list that names its replacement", async () => {

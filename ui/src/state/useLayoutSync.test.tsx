@@ -1461,7 +1461,7 @@ describe("useLayoutSync panes this computer does not list", () => {
       }));
       return seen[seen.length - 1];
     };
-    return { calls, tabs, stored: () => stored.tabs.map((tab) => tab.id).sort() };
+    return { calls, handle, tabs, stored: () => stored.tabs.map((tab) => tab.id).sort() };
   }
 
   it.each([
@@ -1494,9 +1494,34 @@ describe("useLayoutSync panes this computer does not list", () => {
     expect(tabs()).toEqual(stored());
   });
 
-  it.each(["closed", "exited"])("drops a pane once the daemon has it recorded as %s", async (paneEnded) => {
-    mocks.describeTerminal.mockImplementation(missing({ paneEnded }));
+  it.each([
+    ["closed", { paneEnded: "closed" }],
+    ["cleanly exited", { paneEnded: "exited", paneMayReturn: false }],
+  ])("drops a pane once the daemon has it recorded as %s", async (_, details) => {
+    mocks.describeTerminal.mockImplementation(missing(details));
     const { tabs } = windowWith([shellPane("shell")]);
+    await wait();
+    expect(tabs()).toEqual(["near"]);
+  });
+
+  it.each([
+    ["a daemon that may offer it again", { paneEnded: "exited", paneMayReturn: true }],
+    ["an older daemon that cannot say", { paneEnded: "exited" }],
+  ])("shows a pane that exited on %s as ended, unpublished, until it is closed", async (_, details) => {
+    mocks.describeTerminal.mockImplementation(missing(details));
+    const { calls, handle, tabs, stored } = windowWith([shellPane("shell")]);
+    await wait();
+    const continuity = { state: "none" as const, owned: true, reason: "endedByOwner", mayReturn: true };
+    expect(calls).toContainEqual(expect.objectContaining({ type: "PANE_CONTINUITY", sessionId: "shell", ended: true, continuity }));
+    // As the app's store does with it.
+    act(() => handle.setState((state) => ({
+      ...state, sessions: { ...state.sessions, shell: { ...state.sessions.shell, lifecycle: "exited", continuity } },
+    })));
+    await wait();
+    expect(tabs()).toEqual(["near", "tab-shell"]);
+    expect(stored()).toEqual(["near"]);
+
+    mocks.describeTerminal.mockImplementation(missing({ paneEnded: "closed" }));
     await wait();
     expect(tabs()).toEqual(["near"]);
   });

@@ -380,6 +380,23 @@ pub fn acquire_machine_controller_with(
 }
 
 /// Headless daemon session authority trait implemented by `src-tauri`'s `DaemonSessionService`.
+/// The end the pane records hold for a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndedPane {
+    /// `closed` or `exited`.
+    pub end: &'static str,
+    /// A later start of the daemon can offer the pane again.
+    pub may_return: bool,
+}
+
+impl EndedPane {
+    /// Adds the end to the details of a not-found answer.
+    pub fn describe(self, details: &mut serde_json::Map<String, serde_json::Value>) {
+        details.insert("paneEnded".into(), self.end.into());
+        details.insert("paneMayReturn".into(), self.may_return.into());
+    }
+}
+
 pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
     /// Downcast escape hatch for `src-tauri`-only callers and integration tests.
     fn as_any(&self) -> &(dyn std::any::Any + Send + Sync);
@@ -468,8 +485,8 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
     /// The id that replaced a lost session.
     fn replaced_session(&self, session_id: &str) -> Option<String>;
 
-    /// `closed` or `exited` when the pane records hold that end for `session_id`.
-    fn ended_pane(&self, session_id: &str) -> Option<&'static str>;
+    /// The end the pane records hold for `session_id`.
+    fn ended_pane(&self, session_id: &str) -> Option<EndedPane>;
 
     fn machine_detail_routed<'a>(
         &'a self,

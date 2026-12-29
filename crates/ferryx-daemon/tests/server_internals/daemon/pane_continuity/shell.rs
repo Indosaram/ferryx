@@ -1,7 +1,7 @@
 //! Reopening interrupted shells and `RetryPaneRestore`. Every wait is on the restore itself or on
 //! the pane's output, never on timing.
 use super::single_resumer::{Gateway, EPOCH};
-use ferryx_daemon::daemon::pane_continuity::records::{now_ms, SpawnedPane};
+use ferryx_daemon::daemon::pane_continuity::records::SpawnedPane;
 use ferryx_daemon::daemon::pane_continuity::shell::{REASON_CWD_MISSING, REASON_SPAWN_FAILED};
 use ferryx_daemon::daemon::pane_continuity::store::{
     PaneKind, PaneProcess, PaneRecord, PaneRecordsHeader, PaneState, PANE_RECORDS_FILE_NAME,
@@ -411,7 +411,8 @@ async fn only_a_recorded_end_is_named_for_a_missing_pane() {
         ("parked", None),
         ("unknown", None),
     ] {
-        assert_eq!(daemon.service.ended_pane(id), end, "{id}");
+        let named = daemon.service.ended_pane(id).map(|ended| ended.end);
+        assert_eq!(named, end, "{id}");
     }
 }
 
@@ -479,7 +480,8 @@ async fn an_exit_is_named_only_once_recovery_is_planned() {
                 .await
                 .expect("planned in time");
         }
-        assert_eq!(daemon.service.ended_pane(id), ended, "{id}, {planned}");
+        let named = daemon.service.ended_pane(id).map(|ended| ended.end);
+        assert_eq!(named, ended, "{id}, {planned}");
         match daemon.server.describe_session_identity(id).await {
             DaemonResponse::Error { details, .. } => {
                 let details = details.unwrap();
@@ -500,7 +502,7 @@ async fn an_exit_is_named_only_once_recovery_is_planned() {
 }
 
 /// A session of another machine's desktop whose exit the machine journal holds.
-fn journal_exit(daemon: &Daemon, session_id: &str) {
+fn journal_exit(daemon: &Daemon, session_id: &str, code: Option<i32>) {
     let session = Session {
         title: None,
         agent_type: None,
@@ -532,7 +534,7 @@ fn journal_exit(daemon: &Daemon, session_id: &str) {
             creator_device: "device".into(),
             session,
             exit: Some(ExitMetadata {
-                code: Some(1),
+                code,
                 signal: None,
             }),
             agent_stamps: None,
@@ -549,7 +551,7 @@ async fn a_journaled_exit_is_named_only_once_recovery_is_planned() {
         let mut record = shell(id, daemon.repo.path());
         record.state = state;
         daemon.seed(record).await;
-        journal_exit(&daemon, id);
+        journal_exit(&daemon, id, Some(1));
     }
     let gateway = Gateway::start(&daemon.server).await;
     let path = daemon.root.path().join(PANE_RECORDS_FILE_NAME);
@@ -560,7 +562,7 @@ async fn a_journaled_exit_is_named_only_once_recovery_is_planned() {
     let recorder = &daemon.service.pane_records;
     recorder.stage(shell("now", daemon.repo.path()));
     recorder.process_ended("now", Some(1), false).await;
-    journal_exit(&daemon, "now");
+    journal_exit(&daemon, "now", Some(1));
 
     for planned in [false, true] {
         if planned {
@@ -603,57 +605,56 @@ async fn a_journaled_exit_is_named_only_once_recovery_is_planned() {
     }
 }
 
-/// A machine going down can end an agent before this daemon knows that it stops too, so a crash of
-/// an agent is named as an end only a little later, and then without another event.
+/// The answer about an ended pane says whether a later start can offer it again, by the rule the
+/// plan follows, and it says so at once.
 #[tokio::test]
-async fn an_agents_crash_is_named_as_an_end_only_after_a_while() {
+async fn an_ended_pane_says_whether_it_may_return() {
     let daemon = Daemon::new();
     daemon.plan().await;
     let gateway = Gateway::start(&daemon.server).await;
     let recorder = &daemon.service.pane_records;
-    for (id, kind, code, settles) in [
+    for (id, kind, code, may_return) in [
         ("crashed", PaneKind::Agent, Some(1), true),
         ("signalled", PaneKind::Agent, None, true),
         ("quit", PaneKind::Agent, Some(0), false),
-        ("shell", PaneKind::Shell, Some(1), false),
+        ("shell-crashed", PaneKind::Shell, Some(1), true),
+        ("shell-quit", PaneKind::Shell, Some(0), false),
     ] {
         let mut record = shell(id, daemon.repo.path());
         record.kind = kind;
         recorder.stage(record);
         recorder.process_ended(id, code, false).await;
-        journal_exit(&daemon, id);
 
-        for ago_ms in [0, 60_000] {
-            let named = !settles || ago_ms > 0;
-            // Noted again before each answer, so that a slow machine does not age it.
-            let ended = || recorder.note_end(id, code, now_ms() - ago_ms, false);
+        let ended = daemon.service.ended_pane(id).expect("a recorded end");
+        assert_eq!((ended.end, ended.may_return), ("exited", may_return), "{id}");
 
-            ended();
-            let end = daemon.service.ended_pane(id);
-            assert_eq!(end, named.then_some("exited"), "{id}, {ago_ms}");
-
-            ended();
-            let (status, body) = gateway.get(&format!("/api/v1/sessions/{id}")).await;
-            let expected = if named { 200 } else { 503 };
-            assert_eq!(status, expected, "{id}, {ago_ms}: {body}");
-
-            ended();
-            let (_, refusal) = gateway.refused_attach(id, EPOCH, false).await;
-            let expected = if named {
-                "SESSION_EXPIRED"
-            } else {
-                "MACHINE_SERVICE_UNAVAILABLE"
-            };
-            assert_eq!(refusal, expected, "{id}, {ago_ms}");
-
-            // The list shows at once that nothing runs.
-            ended();
-            let list = daemon.service.machine_sessions_routed(Epoch(EPOCH)).await;
-            let list = list.unwrap().sessions;
-            let row = list.iter().find(|row| row.target.session_id == id);
-            assert!(!row.expect("a listed pane").running, "{id}, {ago_ms}");
+        // This computer's own desktop, then another machine's without and with a journaled exit.
+        match daemon.server.describe_session_identity(id).await {
+            DaemonResponse::Error { details, .. } => {
+                assert_eq!(details.unwrap()["paneMayReturn"], may_return, "{id}");
+            }
+            other => panic!("unexpected answer for {id}: {other:?}"),
         }
+        let path = format!("/api/v1/sessions/{id}");
+        let (_, body) = gateway.get(&path).await;
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let details = &body["error"]["details"];
+        assert_eq!(details["paneMayReturn"], may_return, "{id}: {body}");
+
+        journal_exit(&daemon, id, code);
+        let (status, body) = gateway.get(&path).await;
+        assert_eq!(status, 200, "{id}: {body}");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["status"], "exited", "{id}");
+        let continuity = &body["session"]["continuity"];
+        assert_eq!(continuity["mayReturn"], may_return, "{id}: {body}");
     }
+
+    let mut closed = shell("closed", daemon.repo.path());
+    closed.state = PaneState::Closed;
+    daemon.seed(closed).await;
+    let ended = daemon.service.ended_pane("closed").unwrap();
+    assert_eq!((ended.end, ended.may_return), ("closed", false));
 }
 
 /// An exit during the shutdown is not recorded: the pane still reads as running, and the next

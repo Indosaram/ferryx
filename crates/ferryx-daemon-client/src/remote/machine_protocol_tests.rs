@@ -590,6 +590,7 @@ fn details_and_summaries_carry_continuity_only_when_present() {
         reason: None,
         awaits_tab_in: None,
         background: false,
+        may_return: None,
     };
 
     let older = json!({

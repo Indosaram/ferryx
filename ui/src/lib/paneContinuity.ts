@@ -39,7 +39,7 @@ export function isPaneUnrecorded(continuity: PaneContinuity | null | undefined):
 
 /** Whether an ended pane has a Retry the owner may accept. */
 export function canRetryPane(continuity: PaneContinuity | null | undefined): boolean {
-  return isPaneEnded(continuity) && continuity?.reason !== AGENT_NOT_RESUMABLE_REASON;
+  return isPaneEnded(continuity) && continuity?.reason !== AGENT_NOT_RESUMABLE_REASON && continuity?.reason !== OWNER_ENDED_REASON;
 }
 
 /** Every reason the daemon gives (its `pane_continuity` module), in plain words. */
@@ -62,12 +62,22 @@ const REASON_NOTICES = new Map<string, string>([
   ["worktreeMissing", "The worktree of this terminal no longer exists."],
 ]);
 
+/**
+ * The end a not-found answer names. After `crashed` the owner may offer the pane again when it
+ * starts next, or it is too old to say; only a person closes such a pane's tab.
+ */
+export function recordedEnd(details: Record<string, unknown> | null | undefined): "closed" | "exited" | "crashed" | null {
+  if (details?.paneEnded === "closed") return "closed";
+  if (details?.paneEnded !== "exited") return null;
+  return details.paneMayReturn === false ? "exited" : "crashed";
+}
+
 /** The owner keeps the pane but could not bring its process back. */
 export function isPaneEnded(continuity: PaneContinuity | null | undefined): boolean {
   return continuity?.state === "failed" || continuity?.state === "interrupted";
 }
 
-/** The owner recorded that the process ended, and nothing brings it back. */
+/** The owner recorded that the process ended. */
 export function isPaneEndedByOwner(session: Pick<TerminalSession, "continuity" | "lifecycle">): boolean {
   return session.lifecycle === "exited" && session.continuity?.reason === OWNER_ENDED_REASON;
 }

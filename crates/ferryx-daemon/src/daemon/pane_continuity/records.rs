@@ -16,7 +16,7 @@ use crate::worktree::WorktreeIdentity;
 use ferryx_foundation::agent_session::AgentProviderSession;
 use parking_lot::Mutex;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     convert::Infallible,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -39,7 +39,7 @@ const SYNC_FALLBACK: Duration = Duration::from_secs(60);
 const FIRST_RETRY: Duration = Duration::from_millis(200);
 const MAX_RETRY: Duration = Duration::from_secs(30);
 
-pub fn now_ms() -> u64 {
+fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
@@ -454,13 +454,6 @@ pub fn endable(processes: Vec<PaneProcess>, live: &[PaneProcess]) -> Vec<PanePro
         .collect()
 }
 
-/// An end this daemon saw itself.
-#[derive(Clone, Copy)]
-pub(super) struct SeenEnd {
-    pub code: Option<i32>,
-    pub at_ms: u64,
-}
-
 /// Applies the pane transitions to the store.
 pub struct PaneRecorder {
     bare_shells: Mutex<BareShells>,
@@ -468,7 +461,7 @@ pub struct PaneRecorder {
     /// Records, or newer versions of records, that are not on disk yet. Never held across I/O.
     unsaved: Mutex<BTreeMap<String, PaneRecord>>,
     /// Panes whose process this daemon saw end, so no plan brings them back.
-    ended_here: Mutex<HashMap<String, SeenEnd>>,
+    ended_here: Mutex<HashSet<String>>,
     stopping: AtomicBool,
     retry: Mutex<Retry>,
     /// Process listings taken by the record sync.
@@ -756,18 +749,16 @@ impl PaneRecorder {
         self.stopping.load(Ordering::Acquire)
     }
 
-    /// Remembers an end that no plan of this daemon can take back. One during a shutdown is left
-    /// to the next start.
-    pub fn note_end(&self, session_id: &str, code: Option<i32>, at_ms: u64, relinquished: bool) {
+    /// Remembers an end that is final although recovery may not be planned yet. One during a
+    /// shutdown is left to the next start.
+    pub fn note_end(&self, session_id: &str, relinquished: bool) {
         if !relinquished && !self.is_stopping() {
-            self.ended_here
-                .lock()
-                .insert(session_id.to_owned(), SeenEnd { code, at_ms });
+            self.ended_here.lock().insert(session_id.to_owned());
         }
     }
 
-    pub(super) fn ended_here(&self, session_id: &str) -> Option<SeenEnd> {
-        self.ended_here.lock().get(session_id).copied()
+    pub(super) fn ended_here(&self, session_id: &str) -> bool {
+        self.ended_here.lock().contains(session_id)
     }
 
     /// The pane's PTY output ended. A relinquished PTY still runs under a successor daemon.
@@ -777,11 +768,11 @@ impl PaneRecorder {
         code: Option<i32>,
         relinquished: bool,
     ) {
-        let now = now_ms();
-        self.note_end(session_id, code, now, relinquished);
+        self.note_end(session_id, relinquished);
         if !relinquished && !self.stopping.load(Ordering::Acquire) {
             let recorder = Arc::clone(self);
             let id = session_id.to_string();
+            let now = now_ms();
             self.record(move |file| {
                 // Read under the store's writer: a shutdown that started meanwhile wins.
                 if recorder.stopping.load(Ordering::Acquire) {
@@ -1148,6 +1139,7 @@ impl DaemonSessionService {
             recovered_from: record.recovered_from,
             awaits_tab_in: (awaited && !background).then_some(record.workspace_id),
             background,
+            may_return: None,
             reason: if saved {
                 record.continuity.reason
             } else {

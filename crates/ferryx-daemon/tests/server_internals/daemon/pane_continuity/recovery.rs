@@ -1303,7 +1303,8 @@ async fn a_closed_pane_stays_closed_when_it_points_at_a_live_one() {
     closed.replacement_id = Some("live".into());
     daemon.seed(vec![closed, host.pane("live")]).await;
 
-    assert_eq!(daemon.service.ended_pane("a"), Some("closed"));
+    let ended = daemon.service.ended_pane("a").expect("a recorded end");
+    assert_eq!((ended.end, ended.may_return), ("closed", false));
 }
 
 #[tokio::test]

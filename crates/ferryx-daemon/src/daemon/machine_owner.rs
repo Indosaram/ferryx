@@ -76,7 +76,8 @@ impl DaemonSessionService {
             }
             Ok(service
                 .machine_detail(&id, epoch)
-                .and_then(|detail| service.judged_exit(detail)))
+                .and_then(|detail| service.judged_exit(detail))
+                .map(Self::tell_may_return))
         })
         .await
         .map_err(machine_service_join_failed)?
@@ -296,7 +297,7 @@ impl DaemonSessionService {
                     {
                         let detail = service.machine_detail(&session.target.session_id, epoch)?;
                         // Not an end yet; a pane recovery has taken over is listed below.
-                        let Ok(detail) = service.listed_exit(detail) else {
+                        let Ok(detail) = service.judged_exit(detail) else {
                             continue;
                         };
                         match detail {

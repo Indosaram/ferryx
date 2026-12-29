@@ -825,6 +825,8 @@ pub async fn locate_lost_session(
     };
     use ferryx_daemon_client::terminal::paired_runtime::TargetPaneEnd;
     let mut ended = None;
+    // Whether the target's next start can offer the pane again; one that does not say may.
+    let mut may_return = true;
     match execute(Operation::Session {
         session_id: lost.session_id.clone(),
         daemon_epoch: lost.daemon_epoch,
@@ -832,7 +834,11 @@ pub async fn locate_lost_session(
     .await
     {
         Ok(described) => match described.result {
-            OperationResult::Session(m::SessionDetail::Exited { .. }) => {
+            OperationResult::Session(m::SessionDetail::Exited { session, exit }) => {
+                may_return = session
+                    .continuity
+                    .and_then(|continuity| continuity.may_return)
+                    .unwrap_or(exit.code != Some(0));
                 ended = Some(TargetPaneEnd::Ended)
             }
             OperationResult::Session(m::SessionDetail::Expired { .. }) => {}
@@ -852,12 +858,16 @@ pub async fn locate_lost_session(
             if !close_answer_means_gone(&error.code) {
                 return LostSession::Pending;
             }
-            ended = match error
-                .machine_error
-                .as_ref()
-                .and_then(|refusal| refusal.details.get("paneEnded"))
-                .and_then(serde_json::Value::as_str)
-            {
+            let detail = |name: &str| {
+                error
+                    .machine_error
+                    .as_ref()
+                    .and_then(|refusal| refusal.details.get(name))
+            };
+            may_return = detail("paneMayReturn")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            ended = match detail("paneEnded").and_then(serde_json::Value::as_str) {
                 Some("closed") => Some(TargetPaneEnd::Closed),
                 Some("exited") => Some(TargetPaneEnd::Ended),
                 _ => None,
@@ -874,7 +884,24 @@ pub async fn locate_lost_session(
     let OperationResult::Capabilities(capabilities) = answered.result else {
         return LostSession::Pending;
     };
-    gone_session(&capabilities.capabilities, ended)
+    let mut gone = gone_session(&capabilities.capabilities, ended);
+    if let LostSession::Gone {
+        ended: Some(TargetPaneEnd::Ended),
+        continuity,
+        ..
+    } = &mut gone
+    {
+        *continuity = Some(ferryx_daemon_client::daemon::protocol::PaneContinuity {
+            state: ferryx_daemon_client::daemon::protocol::PaneContinuityState::None,
+            owned: true,
+            recovered_from: None,
+            reason: None,
+            awaits_tab_in: None,
+            background: false,
+            may_return: Some(may_return),
+        });
+    }
+    gone
 }
 
 /// A UUID the host journal accepts, stable for one client request and purpose.

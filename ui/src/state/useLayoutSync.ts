@@ -8,13 +8,13 @@ import {
 import { extractBrowserErrorCode, navigateBrowser } from "../lib/browserTauri";
 import { releaseFilePreview } from "../lib/filePreviewTabRegistry";
 import { mapLimit } from "../lib/mapLimit";
-import { isPaneEnded, NO_RECORD_REASON, onPaneContinuityGained, OWNER_ENDED_REASON, paneContinuitySupport } from "../lib/paneContinuity";
+import { isPaneEnded, NO_RECORD_REASON, onPaneContinuityGained, OWNER_ENDED_REASON, paneContinuitySupport, recordedEnd } from "../lib/paneContinuity";
 import { localPaneSessionId } from "../lib/localPaneRebind";
 import { followOwnerSession, ownerPaneState, ownerSessionIdOf } from "../lib/pairedPaneRebind";
 import { owningBackendSessionId, pairedSessionOwnersVersion, subscribePairedSessionOwners } from "../lib/pairedSessionOwners";
 import { isPairedProxySessionId } from "../lib/remoteProject";
 import { describeTerminal, layoutGet, layoutPut, listTerminalInventory, pairedTerminalReattach, toIpcError } from "../lib/tauri";
-import type { AgentProviderSession, RegisteredProject, TerminalSession } from "../lib/types";
+import type { AgentProviderSession, PaneContinuity, RegisteredProject, TerminalSession } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import {
   applySharedLayout,
@@ -205,8 +205,11 @@ const PANE_QUESTION_WAIT_MS = 3_000;
 /** After this the list is used as it is; the sync loop drops one that takes longer than 15 s. */
 const PANE_QUESTIONS_END_MS = 10_000;
 
-/** What an owner says about a pane its list misses. `lost`: it has no trace of the pane. */
-type MissingPane = "ended" | "kept" | "lost" | "unknown";
+/**
+ * What an owner says about a pane its list misses. `crashed`: it ended, but its tab stays until a
+ * person closes it. `lost`: it has no trace of the pane.
+ */
+type MissingPane = "ended" | "crashed" | "kept" | "lost" | "unknown";
 
 /** Asks the local daemon; one that records no ends leaves a missing pane unknown. */
 async function missingLocalPane(sessionId: string): Promise<MissingPane> {
@@ -216,7 +219,8 @@ async function missingLocalPane(sessionId: string): Promise<MissingPane> {
   } catch (error) {
     const { code, details } = toIpcError(error);
     if (code !== "SESSION_NOT_FOUND") return "unknown";
-    if (details?.paneEnded === "closed" || details?.paneEnded === "exited") return "ended";
+    const end = recordedEnd(details);
+    if (end) return end === "crashed" ? "crashed" : "ended";
     return details?.paneRecord === "hibernated" ? "kept" : details?.paneRecord === "none" ? "lost" : "unknown";
   }
 }
@@ -226,6 +230,7 @@ async function missingPairedPane(
 ): Promise<MissingPane> {
   const state = await ownerPaneState(owner, sessionId, daemonEpoch);
   if (state === "exited" || state === "closed") return "ended";
+  if (state === "crashed") return "crashed";
   return state === "gone" ? "lost" : "unknown";
 }
 
@@ -561,7 +566,7 @@ export function useLayoutSync({
     const judgeMissing = async (
       rows: OwnerSessionList["rows"], complete: boolean, asked: ReadonlySet<string>, started: number,
       ask: (sessionId: string) => Promise<MissingPane>,
-    ): Promise<OwnerSessionList> => {
+    ): Promise<OwnerSessionList & { crashed: ReadonlySet<string> }> => {
       const there = new Set(rows.flatMap((row) => (row.running || row.held ? [row.sessionId, row.recoveredFrom] : [])));
       const answers = await askAbout([...asked].filter((id) => !there.has(id)), started + PANE_QUESTIONS_END_MS, ask);
       const named = (state: MissingPane) => [...answers].flatMap(([id, answer]) => (answer === state ? [id] : []));
@@ -577,18 +582,19 @@ export function useLayoutSync({
         ],
         complete,
         ended: new Set(named("ended")),
+        crashed: new Set(named("crashed")),
         lost,
       };
     };
-    /** A plain shell nothing can bring back says so, and can be closed. An agent can still be resumed. */
-    const showLost = (lost: ReadonlySet<string>) => {
+    /** A plain shell without a process says why, and can be closed. An agent can still be resumed. */
+    const showEnded = (gone: ReadonlySet<string>, continuity: PaneContinuity) => {
       if (!stillCurrent()) return;
       for (const [sessionId, session] of Object.entries(stateRef.current.sessions)) {
-        if (!lost.has(localPaneSessionId(session) ?? "") || session.lifecycle === "exited"
+        if (!gone.has(localPaneSessionId(session) ?? "") || session.lifecycle === "exited"
           || session.agentType || session.providerSession) continue;
         dispatchRef.current({
           type: "PANE_CONTINUITY", sessionId, backendSessionId: session.backendSessionId,
-          continuity: { state: "interrupted", owned: false, reason: NO_RECORD_REASON }, reconnecting: false, ended: true,
+          continuity, reconnecting: false, ended: true,
         });
       }
     };
@@ -611,7 +617,8 @@ export function useLayoutSync({
           isLocal && listed.completeness !== "partial",
           asked, started, missingLocalPane,
         );
-        if (list.lost?.size) showLost(list.lost);
+        if (list.lost?.size) showEnded(list.lost, { state: "interrupted", owned: false, reason: NO_RECORD_REASON });
+        if (list.crashed.size) showEnded(list.crashed, { state: "none", owned: true, reason: OWNER_ENDED_REASON, mayReturn: true });
         return list;
       }
       if (!adapter || !remoteWorkspaceId) return null;
@@ -753,7 +760,7 @@ export function useLayoutSync({
       ownerSessions,
       // An SSH target records the end of its pane, which no list of the local daemon shows.
       hasEnded: (backendSessionId) => !isPaired && Object.values(stateRef.current.sessions).some((session) =>
-        session.lifecycle === "exited" && session.continuity?.reason === OWNER_ENDED_REASON
+        session.lifecycle === "exited" && session.continuity?.reason === OWNER_ENDED_REASON && !session.continuity.mayReturn
         && localPaneSessionId(session) === backendSessionId),
       ...(isPaired ? { canSeed } : {}),
       placesTabless: () => wireKey !== undefined && (isPaired ? canSeed() === true : isLocal),

@@ -248,6 +248,8 @@ export type PaneContinuity = {
   awaitsTabIn?: string | null;
   /** A supervisor started this pane for its own work. */
   background?: boolean;
+  /** For a session that exited: a later start of its owner can offer the pane again. */
+  mayReturn?: boolean;
 };
 
 export type TerminalSessionSummary = {
@@ -362,7 +364,10 @@ export type RemoteSessionStatusResponse = {
 };
 /** Connection of a paired proxy; generation 0 means it holds no controller right now. */
 export type PairedSessionStatus = Pick<TerminalRemoteStatus, "state" | "generation" | "failure"> & {
-  /** Set when the target owns the pane and runs nothing for it: it ended there, so nothing resumes it. */
+  /**
+   * Set when the target owns the pane and runs nothing for it: it ended there, so nothing here
+   * resumes it. `continuity.mayReturn` then says whether the target's next start can offer it again.
+   */
   endedOnTarget?: "ended" | "closed";
   /** Set when the target still lists the pane but could not restore it, with the reason. */
   continuity?: PaneContinuity | null;

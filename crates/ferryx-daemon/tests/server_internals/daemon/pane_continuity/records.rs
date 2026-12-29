@@ -607,7 +607,7 @@ mod spawned {
 
         // A lane on this machine that a supervisor elsewhere asked for.
         let mut lane = pane("lane");
-        lane.worktree = Some(ferryx_daemon::worktree::WorktreeIdentity {
+        lane.worktree = Some(ferryx_worktree::WorktreeIdentity {
             ws_id: "ws".into(),
             slug: "lane-7".into(),
         });

@@ -1673,7 +1673,10 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         self.0.known_replacement(session_id)
     }
 
-    fn ended_pane(&self, session_id: &str) -> Option<&'static str> {
+    fn ended_pane(
+        &self,
+        session_id: &str,
+    ) -> Option<ferryx_remote_gateway::machine_backend::EndedPane> {
         self.0.ended_pane(session_id)
     }
 
@@ -4085,9 +4088,9 @@ impl DaemonSessionService {
         if let Some(pty) = self.machine_pty(id) {
             let state = pty.state();
             // The next start brings back what ends with this daemon.
-            let provisional = matches!(state, PtySessionState::Exited { code }
-                if self.pane_records.is_stopping() || self.crash_settles(id, code));
-            return (!provisional).then_some(state);
+            let ends_with_daemon =
+                matches!(state, PtySessionState::Exited { .. }) && self.pane_records.is_stopping();
+            return (!ends_with_daemon).then_some(state);
         }
         if let Some(outcome) = self.terminal_service.paired().recovery_outcome(id) {
             // Only these two states prove a process fact; `blocked` and
@@ -7562,8 +7565,7 @@ impl DaemonSessionService {
                     let exit_recorded = {
                         let session_id = cleanup_session_id.clone();
                         // Before the journal says so, which asks whether the exit is final.
-                        let ended_at_ms = super::pane_continuity::records::now_ms();
-                        exit_records.note_end(&session_id, exit_code, ended_at_ms, handed_over);
+                        exit_records.note_end(&session_id, handed_over);
                         ferryx_foundation::task::spawn(async move {
                             exit_records
                                 .process_ended(&session_id, exit_code, handed_over)

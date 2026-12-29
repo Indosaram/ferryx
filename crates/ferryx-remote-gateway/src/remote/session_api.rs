@@ -28,9 +28,9 @@ pub(crate) fn replaced_failure(replacement: String, request: &str) -> Response {
 
 /// The not-found answer for a pane whose end is on record. Readers without `paneEnded` see the
 /// plain refusal.
-fn ended_failure(end: &str, request: &str) -> Response {
+fn ended_failure(end: crate::machine_backend::EndedPane, request: &str) -> Response {
     let mut details = serde_json::Map::new();
-    details.insert("paneEnded".into(), end.into());
+    end.describe(&mut details);
     failure_with("SESSION_NOT_FOUND", request, details)
 }
 

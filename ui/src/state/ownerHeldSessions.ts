@@ -11,7 +11,7 @@ import { remoteHostStore } from "./remoteHostStore";
 type SessionRow = { running?: boolean; processState?: SessionProcessState; continuity?: PaneContinuity | null };
 
 const endedByOwner = (continuity: PaneContinuity | null | undefined): boolean =>
-  isPaneEnded(continuity) && continuity?.reason === OWNER_ENDED_REASON;
+  isPaneEnded(continuity) && continuity?.reason === OWNER_ENDED_REASON && !continuity.mayReturn;
 
 /** Without a process, but its owner keeps it for a Retry, which may resume an agent's conversation. */
 const isKeptForRetry = (continuity: PaneContinuity | null | undefined): boolean =>

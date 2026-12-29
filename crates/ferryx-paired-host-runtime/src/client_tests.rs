@@ -1085,6 +1085,26 @@ fn a_recorded_pane_end_survives_the_projection_only_on_not_found() {
             json!({ "paneEnded": end })
         );
     }
+    for (mark, kept) in [
+        (json!(true), json!({"paneEnded": "exited", "paneMayReturn": true})),
+        (
+            json!(false),
+            json!({"paneEnded": "exited", "paneMayReturn": false}),
+        ),
+        (json!("fixture-secret"), json!({"paneEnded": "exited"})),
+    ] {
+        let error = project_remote_error(m::MachineError {
+            code: "SESSION_NOT_FOUND".into(),
+            message: "gone".into(),
+            retryable: false,
+            request_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into(),
+            details: json!({"paneEnded": "exited", "paneMayReturn": mark})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        });
+        assert_eq!(serde_json::to_value(error.details).unwrap(), kept);
+    }
     for malformed in [json!("fixture-secret"), json!(7), json!(null)] {
         assert!(project("SESSION_NOT_FOUND", malformed).details.is_empty());
     }

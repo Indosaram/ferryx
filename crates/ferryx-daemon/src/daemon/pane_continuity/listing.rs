@@ -2,8 +2,10 @@
 //! rows of panes being restored, interrupted or failed, including layout leaves without a record.
 
 use super::generation::OLDER_VERSION_RAN;
-use super::records::{awaits_exit, client_view, endable, now_ms};
-use super::recovery::{living_agent, process_alive, Unlisted, REASON_PROCESS_SURVIVED};
+use super::records::{awaits_exit, client_view, endable};
+use super::recovery::{
+    exit_may_return, living_agent, process_alive, Unlisted, REASON_PROCESS_SURVIVED,
+};
 use super::shell::unrecorded_pane;
 use super::store::{PaneKind, PaneProcess, PaneRecord, PaneState};
 use crate::daemon::protocol::{
@@ -19,17 +21,13 @@ use crate::scoped_contracts::Epoch;
 use crate::terminal::foreground::same_agent_family;
 use crate::worktree::WorktreeIdentity;
 use ferryx_foundation::util::process_exit::{ExitObservation, ExitWatch};
+use ferryx_remote_gateway::machine_backend::EndedPane;
 use futures_util::StreamExt as _;
 use std::{collections::BTreeSet, path::Path, time::Duration};
 use tokio::time::Instant;
 
 /// How long a start waits for the agent of a pane closed just before to exit.
 const CLOSING_AGENT_EXIT_BOUND: Duration = Duration::from_secs(5);
-
-/// How long the exit of an agent that did not end cleanly is not named as an end. A machine going
-/// down signals the agents and the daemon together, and the agent can be gone before the daemon
-/// knows that it is stopping; the next start then offers to bring the pane back.
-const CRASH_SETTLES_MS: u64 = 5_000;
 
 /// How a restore is told that the conversation's agent is still running.
 pub(super) const AGENT_PROCESS_SURVIVED: &str = "AGENT_PROCESS_SURVIVED";
@@ -137,7 +135,7 @@ impl DaemonSessionService {
 
     /// The end the pane records hold for the pane that now stands for `session_id`, restored
     /// from it or pointed at; `None` for a pane they do not know.
-    pub fn ended_pane(&self, session_id: &str) -> Option<&'static str> {
+    pub fn ended_pane(&self, session_id: &str) -> Option<EndedPane> {
         let mut current = self.pane_records.current_id(session_id);
         // A closed pane stays closed, whatever it had been pointed at.
         if self.pane_is_closed(session_id) {
@@ -145,59 +143,49 @@ impl DaemonSessionService {
         }
         let record = self.pane_records.get(&current)?;
         match record.state {
-            PaneState::Closed => Some("closed"),
-            PaneState::Exited if !self.exit_is_provisional(&current, record.exit_code) => {
-                Some("exited")
-            }
+            PaneState::Closed => Some(EndedPane {
+                end: "closed",
+                may_return: false,
+            }),
+            PaneState::Exited if !self.exit_is_provisional(&current) => Some(EndedPane {
+                end: "exited",
+                may_return: exit_may_return(record.exit_code),
+            }),
             _ => None,
         }
     }
 
-    /// Whether an exit with `code` must not be named as an end yet. Clients ask again, so it needs
-    /// no event once it is final.
-    pub(crate) fn exit_is_provisional(&self, session_id: &str, code: Option<i32>) -> bool {
-        self.recovery_may_take(session_id) || self.crash_settles(session_id, code)
-    }
-
     /// Whether a session without a process may come back; a phone shows an expired one as ended.
     pub(crate) fn expiry_is_provisional(&self, session_id: &str) -> bool {
-        let Some(record) = self.pane_records.get(session_id) else {
-            return false;
-        };
-        match record.state {
-            PaneState::Exited => self.exit_is_provisional(session_id, record.exit_code),
+        match self.pane_records.get(session_id).map(|record| record.state) {
+            Some(PaneState::Exited) => self.exit_is_provisional(session_id),
             // An exit during the shutdown is not recorded.
-            PaneState::Running => {
-                self.pane_records.is_stopping() || self.crash_settles(session_id, None)
-            }
+            Some(PaneState::Running) => self.pane_records.is_stopping(),
             _ => false,
         }
     }
 
-    /// Whether the machine may be going down with this agent; see [`CRASH_SETTLES_MS`].
-    pub(crate) fn crash_settles(&self, session_id: &str, code: Option<i32>) -> bool {
-        let agent = self.pane_records.get(session_id).is_some_and(|record| {
-            record.kind == PaneKind::Agent
-                && matches!(record.state, PaneState::Running | PaneState::Exited)
-        });
-        if !agent {
-            return false;
+    /// Says in the answer about one session whether its end is final.
+    pub(crate) fn tell_may_return(mut detail: SessionDetail) -> SessionDetail {
+        if let SessionDetail::Exited { session, exit } = &mut detail {
+            let continuity = session.continuity.get_or_insert(PaneContinuity {
+                state: PaneContinuityState::None,
+                owned: true,
+                recovered_from: None,
+                reason: None,
+                awaits_tab_in: None,
+                background: false,
+                may_return: None,
+            });
+            continuity.may_return = Some(exit_may_return(exit.code));
         }
-        match self.pane_records.ended_here(session_id) {
-            Some(end) => {
-                end.code != Some(0)
-                    // Not only earlier: a clock set back must not keep it open for long.
-                    && now_ms().abs_diff(end.at_ms) < CRASH_SETTLES_MS
-            }
-            // Its output ended just now, and the end is about to be noted.
-            None => code != Some(0) && self.terminal_service.get_session(session_id).is_some(),
-        }
+        detail
     }
 
     /// Whether recovery may still take over a pane that has an exit on record: the plan, or the
     /// next start while this daemon stops, can turn one that ended with the machine into a
-    /// retryable one. No plan takes back an exit this daemon saw itself.
-    fn recovery_may_take(&self, session_id: &str) -> bool {
+    /// retryable one. An exit this daemon saw itself is final.
+    pub(crate) fn exit_is_provisional(&self, session_id: &str) -> bool {
         // Read before the record: a plan that is written meanwhile shows in its state.
         let stopping = self.pane_records.is_stopping();
         let undecided = stopping || self.recovery_unplanned();
@@ -208,31 +196,19 @@ impl DaemonSessionService {
             Some(PaneState::Restoring | PaneState::NotRunning) => true,
             // A layout can still name a pane that has no record.
             Some(PaneState::Running | PaneState::Exited | PaneState::Hibernated) | None => {
-                undecided && (stopping || self.pane_records.ended_here(session_id).is_none())
+                undecided && (stopping || !self.pane_records.ended_here(session_id))
             }
         }
     }
 
     /// What another machine is told of a session with an exit in the machine journal, which does
-    /// not know what recovery makes of it.
+    /// not know what recovery makes of it. A sleeping pane has no process but did not end.
     pub(crate) fn judged_exit(&self, detail: SessionDetail) -> Result<SessionDetail, String> {
-        if let SessionDetail::Exited { session, exit } = &detail {
-            if self.crash_settles(&session.target.session_id, exit.code) {
-                return Err("MACHINE_SERVICE_UNAVAILABLE".into());
-            }
-        }
-        self.listed_exit(detail)
-    }
-
-    /// [`Self::judged_exit`] for a list, whose row only says that nothing runs: a crashed agent is
-    /// shown so at once, because no later event would have a phone read the list again. A sleeping
-    /// pane has no process but did not end.
-    pub(crate) fn listed_exit(&self, detail: SessionDetail) -> Result<SessionDetail, String> {
         let SessionDetail::Exited { session, .. } = &detail else {
             return Ok(detail);
         };
         let id = &session.target.session_id;
-        if self.recovery_may_take(id) {
+        if self.exit_is_provisional(id) {
             return Err("MACHINE_SERVICE_UNAVAILABLE".into());
         }
         let asleep = self
@@ -749,7 +725,7 @@ impl DaemonSessionService {
         {
             // A recorded end outranks a replacement: no list names an ended pane.
             if let Some(end) = self.ended_pane(session_id) {
-                details.insert("paneEnded".into(), end.into());
+                end.describe(details);
             } else if let Some(replacement) = self.replaced_session(session_id) {
                 details.insert("replacementSessionId".into(), replacement.into());
             } else {

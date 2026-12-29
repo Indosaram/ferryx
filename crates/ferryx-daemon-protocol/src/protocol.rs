@@ -124,6 +124,10 @@ pub struct PaneContinuity {
     /// A supervisor started this pane for its own work.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub background: bool,
+    /// In the answer about a session that exited: whether a later start of the daemon can offer the
+    /// pane again, so that no client drops its tab. Absent from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub may_return: Option<bool>,
 }
 
 /// `deserialize_with` of every `continuity` field. A malformed value, or a state added by a newer

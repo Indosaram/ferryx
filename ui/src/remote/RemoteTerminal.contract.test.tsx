@@ -1056,6 +1056,22 @@ describe("remote terminal grid contract", () => {
     expect(paths.slice(1).every((path) => !path.includes("takeover=1"))).toBe(true);
   });
 
+  it("redials with the usual backoff while the machine cannot say what became of the session", async () => {
+    vi.useFakeTimers();
+    const dial = deferredDials();
+    render(<RemoteTerminal sessionId="stopping" token="token" daemonEpoch="7"
+      isAccountSession createWebSocket={dial.createWebSocket} />);
+    let expected = 1;
+    for (const delay of [1000, 2000]) {
+      await act(async () => { dial.fail(new TunnelError("MACHINE_SERVICE_UNAVAILABLE", "refused", 503)); });
+      expect(outcomeBannerText()).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(delay - 1); });
+      expect(dial.dialed).toBe(expected);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(dial.dialed).toBe(++expected);
+    }
+  });
+
   it("spends the takeover flag on the dial it arms and never repeats it", () => {
     vi.useFakeTimers();
     const onTakeoverConsumed = vi.fn();
