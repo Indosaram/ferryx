@@ -383,7 +383,14 @@ async fn end_live_work(pool: &SqlitePool) -> Result<Stopped> {
     }
     // The supervisor sessions' turns get the same stop as the single Stop.
     if let Some(messages) = super::messages::installed() {
-        let (stopped, failed) = messages.stop_every_turn().await;
+        // Boxed as a `dyn Future + Send`: every messenger loop awaits owner commands, and the
+        // sessions' stop (interrupt, restart, the owner's alert through the report gate and its
+        // judge's model process) inlined into their types nests past the compiler's Send check
+        // (E0275). It never calls back into owner commands: depth, not recursion.
+        let stopping: std::pin::Pin<
+            Box<dyn std::future::Future<Output = (usize, Vec<String>)> + Send + '_>,
+        > = Box::pin(messages.stop_every_turn());
+        let (stopped, failed) = stopping.await;
         outcome.stopped += stopped;
         outcome.failed.extend(failed);
     }
