@@ -1,5 +1,5 @@
 import { cleanup, renderHook, waitFor } from "@testing-library/react";
-import { useReducer } from "react";
+import { useReducer, useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const native = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -20,14 +20,17 @@ import { persistProjects } from "../lib/appShellPersistence";
 import { canRetryPane, resetPaneContinuitySupport } from "../lib/paneContinuity";
 import type { PairedHostOperationRequest } from "../lib/pairedDaemonProject";
 import { followUnattachedPanes, pairedPaneRetry } from "../lib/pairedPaneRebind";
+import { startPairedRemoteWatcher } from "../lib/pairedRemoteWatcher";
 import { resetPairedSessionOwnersForTest } from "../lib/pairedSessionOwners";
-import type { PaneContinuity, RegisteredProject, TerminalSession } from "../lib/types";
+import { paneHolder } from "../lib/recoveryReasonCopy";
+import type { PaneContinuity, RegisteredProject, TerminalRemoteStatus, TerminalSession } from "../lib/types";
 import type { PaneMark } from "../lib/workspaceView";
 import { createLayoutState } from "./layout";
 import { ownerHeldSessions } from "./ownerHeldSessions";
 import { listPairedProjectWorktrees } from "./pairedProjectWorktrees";
 import { remoteHostKey, remoteHostStore } from "./remoteHostStore";
-import { usePairedLayoutAdapter } from "./useLayoutSync";
+import type { SharedLayout } from "./layoutSync";
+import { useLayoutSync, usePairedLayoutAdapter } from "./useLayoutSync";
 import { useUnsavedPanes } from "./useUnsavedPanes";
 import { workspaceReducer, type WorkspaceAction, type WorkspaceState } from "./workspaceStore";
 import { createWorkspaceViewStore, viewOwnersOf } from "./workspaceViewSync";
@@ -50,6 +53,9 @@ function ownerMachine(rows: OwnerRow[] = []) {
   const owner = {
     rows, gate: Promise.resolve(), kinds: [] as string[], restored: [] as string[],
     view: { workspaceId: "project-a", revision: 1, worktreeOrder: ["main", "wt:a"], marks: [] as PaneMark[] },
+    layout: { workspaceId: "project-a", worktreeKey: "main", revision: 1, tabs: [] } as SharedLayout,
+    /** What this computer's daemon answers the next adoption with, instead of a proxy. */
+    refusal: null as { code: string } | null,
   };
   const target = (sessionId: string) => ({ machineId: MACHINE, daemonEpoch: "7", sessionId });
   const rowOf = ({ sessionId, running, continuity }: OwnerRow) => ({
@@ -79,6 +85,13 @@ function ownerMachine(rows: OwnerRow[] = []) {
         return { kind: "session", data: {
           status: "exited", session: rowOf({ sessionId: operation.sessionId, running: false }), exit: { code: 1, signal: null },
         } };
+      case "layoutGet":
+        // Nothing changes the document again, so the poll for a newer one stays parked.
+        if (operation.afterRevision === owner.layout.revision) await new Promise<never>(() => {});
+        return { kind: "layout", data: owner.layout };
+      case "layoutPut":
+        owner.layout = { ...owner.layout, revision: owner.layout.revision + 1, tabs: operation.tabs as SharedLayout["tabs"] };
+        return { kind: "layout", data: owner.layout };
       case "restorePane":
         owner.restored.push(operation.sessionId);
         return { kind: "restorePane", data: null };
@@ -105,14 +118,22 @@ function ownerMachine(rows: OwnerRow[] = []) {
     }
   };
   native.invoke.mockImplementation(async (command: string, args: {
-    request: PairedHostOperationRequest; descriptor: { target: { sessionId: string } };
+    request: PairedHostOperationRequest; descriptor: { target: { sessionId: string } }; sessionId: string;
   }) => {
     if (command === "paired_host_operation") {
       owner.kinds.push(args.request.operation.kind);
       await owner.gate;
       return { hostId: HOST, generation: GENERATION, result: structuredClone(await answer(args.request)) };
     }
-    if (command === "cmd_paired_terminal_reattach") return `${PROXY_PREFIX}${args.descriptor.target.sessionId}`;
+    if (command === "cmd_paired_terminal_reattach") {
+      const { refusal } = owner;
+      owner.refusal = null;
+      if (refusal) throw refusal;
+      return `${PROXY_PREFIX}${args.descriptor.target.sessionId}`;
+    }
+    if (command === "cmd_terminal_describe") {
+      return { sessionId: args.sessionId, incarnation: "life-1", isPairedProxy: true, running: true };
+    }
     throw new Error(`unexpected command ${command}`);
   });
   return owner;
@@ -225,6 +246,69 @@ it("offers Retry for a crashed agent once its owner's next start can resume it, 
   await pairedPaneRetry(desktop.pane("agent"))!();
 
   expect(owner.restored).toEqual(["agent"]);
+});
+
+/** A desktop that has never shown the owner's one pane and takes it from the shared layout. */
+function desktopTakingSharedPane() {
+  let state: WorkspaceState = {
+    workspaceId: project.workspaceId, worktrees: [], activeWorktreePath: project.repoRoot, layout: createLayoutState([]), sessions: {},
+  };
+  let announce: (status: TerminalRemoteStatus) => void = () => undefined;
+  const errors: unknown[] = [];
+  let render = () => {};
+  const context = {
+    getState: () => state,
+    dispatch: (_workspaceId: string, action: WorkspaceAction) => { state = workspaceReducer(state, action); render(); },
+  };
+  const stop = startPairedRemoteWatcher({
+    ...context, listProjects: () => [project], refreshPaired: () => () => undefined, retryIntervalMs: 0,
+    subscribeStatus: async (handler) => { announce = handler; return () => undefined; },
+  });
+  const { unmount } = renderHook(() => {
+    const [, setTurn] = useState(0);
+    render = () => setTurn((turn) => turn + 1);
+    useLayoutSync({
+      project, state, getState: () => state, enabled: true, adapter: usePairedLayoutAdapter(project),
+      dispatch: (action) => context.dispatch(project.workspaceId, action), onError: (error) => errors.push(error),
+    });
+  });
+  return { context, errors, announce: (status: TerminalRemoteStatus) => announce(status), pane: () => state.sessions["layout-sync:pty-1"],
+    close: () => { unmount(); stop(); } };
+}
+
+const sharedPane: SharedLayout["tabs"] = [{
+  id: "tab-1", kind: "terminal", label: "main", pinned: false,
+  paneTree: { type: "leaf", leafId: "leaf-1", backendSessionId: "pty-1" },
+}];
+
+it("binds a pane of the shared layout to its proxy and offers to take it from the desktop that holds it", async () => {
+  const owner = ownerMachine([{ sessionId: "pty-1", running: true }]);
+  owner.layout.tabs = sharedPane;
+  const desktop = desktopTakingSharedPane();
+  const proxy = `${PROXY_PREFIX}pty-1`;
+  await waitFor(() => expect(desktop.pane()).toMatchObject({ backendSessionId: proxy, incarnation: "life-1", daemonEpoch: "7" }));
+
+  desktop.announce({
+    sessionId: proxy, state: "disconnected", generation: 0, replayGap: null,
+    failure: { kind: "disconnected", message: "CONTROL_CONFLICT", holder: "Studio", takeover: true },
+    descriptor: { backendSessionId: proxy, hostId: HOST, incarnation: "life-1", daemonEpoch: "7",
+      target: { machineId: MACHINE, daemonEpoch: "7", sessionId: "pty-1" } },
+  });
+  expect(paneHolder(desktop.pane())).toBe("Studio");
+  desktop.close();
+});
+
+it("adopts a pane of the shared layout later when this computer's daemon refused it first", async () => {
+  const owner = ownerMachine([{ sessionId: "pty-1", running: true }]);
+  owner.layout.tabs = sharedPane;
+  owner.refusal = { code: "PAIRED_PROXY_BUSY" };
+  const desktop = desktopTakingSharedPane();
+  await waitFor(() => expect(desktop.errors).toHaveLength(1));
+  expect(desktop.pane()).toMatchObject({ backendSessionId: "pty-1", remoteConnectionState: "disconnected" });
+
+  await followUnattachedPanes(desktop.context, HOST, () => [project]);
+  expect(desktop.pane()).toMatchObject({ backendSessionId: `${PROXY_PREFIX}pty-1`, ownerSessionId: "pty-1" });
+  desktop.close();
 });
 
 it("shows the owner's not saved mark on a paired pane", async () => {

@@ -70,6 +70,8 @@ import {
 } from "../lib/tauri";
 import { getNativeWindowFocused } from "../lib/nativeWindowFocus";
 import { findListedProject } from "../lib/effectiveProjects";
+import { isUnadoptedPane } from "../lib/pairedPaneRebind";
+import { recoveryReasonCopy } from "../lib/recoveryReasonCopy";
 import { owningBackendSessionId } from "../lib/pairedSessionOwners";
 import { currentWindowLabel } from "../lib/windowIdentity";
 import { decodeBase64 } from "../lib/terminalOutput";
@@ -842,7 +844,7 @@ export function NativeTerminalPane({
   const isExited = session ? session.backendSessionId === null || session.lifecycle === "exited" ||
     Boolean(session.spawnIntent && !session.spawnIntent.bindingPersisted && !session.spawnIntent.ready) : false;
   const visible = interactive && !isExited && !suspended;
-  const targetSessionId = isExited || suspended
+  const targetSessionId = isExited || suspended || (session && isUnadoptedPane(session))
     ? null
     : session
       ? (session.backendSessionId ?? null)
@@ -3673,7 +3675,8 @@ export function NativeTerminalPane({
                 ? (result.reason === "identity_conflict" ? "identity_conflict" : "blocked")
                 : "exited";
             setError(result.kind === "blocked"
-              ? (result.reason === "identity_conflict" ? "Native terminal identity conflict" : result.reason)
+              ? (result.reason === "identity_conflict" ? "Native terminal identity conflict"
+                : result.reason === "CONTROL_CONFLICT" ? recoveryReasonCopy(result.reason) : result.reason)
               : "Terminal session ended. Click to reconnect.");
             return false;
           }
