@@ -436,7 +436,7 @@ async fn add_reply_context(
     let parent_files = files_of(&root);
     // The root is quoted like the thread context block quotes it: redacted, then capped.
     let mut quoted =
-        super::slack_turn::thread_context::quote_text(str_field(&root, "text").unwrap_or_default());
+        quote_text(str_field(&root, "text").unwrap_or_default());
     if let Some(summary) = attachment_summary(&parent_files) {
         quoted = if quoted.is_empty() {
             summary
@@ -925,6 +925,19 @@ pub fn render_prompt(
     } else {
         format!("{body}\n\n{attachments}")
     }
+}
+
+/// Each quoted message is capped to this many characters after redaction.
+const QUOTE_CHARS: usize = 400;
+
+/// Slack text as a turn quotes it (the thread-root quote): one line, redacted before it is
+/// capped at [`QUOTE_CHARS`] so a cut never exposes a secret.
+pub fn quote_text(text: &str) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    crate::outbound_redact::redact(&text)
+        .chars()
+        .take(QUOTE_CHARS)
+        .collect()
 }
 
 #[cfg(test)]

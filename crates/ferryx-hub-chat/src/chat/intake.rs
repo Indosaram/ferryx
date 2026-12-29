@@ -362,3 +362,61 @@ pub async fn keep(pool: &SqlitePool, platform: &str, chat: &str, message_id: &st
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One message id seen on two surfaces is two messages; the same delivery again is the same
+    /// request, which the message route stores once.
+    #[test]
+    fn request_ids_are_per_surface_and_stable_across_deliveries() {
+        let slack = message_request_id("slack", "C1", "1700.1");
+        let telegram = message_request_id("telegram", "C1", "1700.1");
+        let discord = message_request_id("discord", "C1", "1700.1");
+        assert_eq!(slack, "chat:C1/1700.1");
+        assert_ne!(slack, telegram);
+        assert_ne!(telegram, discord);
+        assert_eq!(telegram, message_request_id("telegram", "C1", "1700.1"));
+    }
+
+    /// A channel's threads share the channel's session; two channels never share one.
+    #[test]
+    fn a_channel_address_names_the_channel_not_the_thread() {
+        let home = channel_address("slack", Some("T1"), "CHOME");
+        assert_eq!(home, channel_address("slack", Some("T1"), "CHOME"));
+        assert_ne!(home, channel_address("slack", Some("T1"), "COTHER"));
+        assert_ne!(home, channel_address("discord", Some("T1"), "CHOME"));
+    }
+
+    #[test]
+    fn only_an_admitted_slack_person_is_admitted_by_principal() {
+        assert!(!admits_principal("telegram:42"));
+        assert!(!admits_principal("no-platform"));
+    }
+
+    /// Without the supervisor's message route nothing answers a messenger message: the surface
+    /// gets the refusal to post.
+    #[tokio::test]
+    async fn without_the_message_route_a_message_is_refused_with_the_reason() {
+        let refused = to_supervisor(ToSupervisor {
+            surface: crate::chat::telegram::PROVIDER,
+            request_id: message_request_id("telegram", "42", "42:7"),
+            principal: "telegram:42".into(),
+            channel: None,
+            reply: super::super::session::SessionKey::new(
+                "telegram",
+                None::<String>,
+                "42",
+                None::<String>,
+                "42",
+            ),
+            text: "hello".into(),
+            cwd: None,
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code, SUPERVISOR_UNAVAILABLE);
+        assert!(refusal_text(&refused).contains("the supervisor is not running"));
+    }
+}

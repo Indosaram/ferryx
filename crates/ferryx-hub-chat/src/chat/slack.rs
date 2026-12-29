@@ -321,17 +321,6 @@ pub async fn apply_frame_routed(
                 return Ok(SlackFrame::Ignore);
             }
         }
-        #[cfg(feature = "hub-slack")]
-        if let (Some(turns), Some(payload)) = (turns, frame_value.get("payload")) {
-            // The owner's retry of a turn the hub would not replay is answered from its stored row.
-            if let Some(pool) = pool {
-                if super::turn_approval::handle_retry_click(pool, payload, &turns.allowed_users)
-                    .await
-                {
-                    return Ok(SlackFrame::Ignore);
-                }
-            }
-        }
         return apply_interactive(&frame_value, owner_id, control).await;
     }
     let (_ack, frame) = handle_frame(text, owner_id)?;

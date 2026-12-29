@@ -1032,37 +1032,6 @@ mod slack {
             0
         );
     }
-
-    #[tokio::test]
-    async fn s19_three_undeliverable_notices_in_a_minute_are_one_row() {
-        use ferryx_hub::chat::session::SessionKey;
-        use ferryx_hub::chat::slack_turn::{notify_ack_failure, AckNotice, SessionTurn};
-        let pool = ferryx_hub::storage::memory().await.unwrap();
-        let turn = |ts: &str| SessionTurn {
-            key: SessionKey::new("slack", None::<String>, "DBHV19", None::<String>, "UOWNER"),
-            reply_channel: Some("DBHV19".into()),
-            reply_thread: None,
-            status_ts: Some(ts.into()),
-            text: "deploy it".into(),
-        };
-        let never_acknowledged =
-            || -> ferryx_hub::Result<ferryx_hub::chat::turn_outcome::TurnOutcome> {
-                Err(ferryx_hub::HubError::message(
-                    ferryx_hub::chat::turn_outcome::TURN_START_ACK_TIMEOUT,
-                ))
-            };
-        assert!(matches!(
-            notify_ack_failure(&pool, &turn("1.0"), &never_acknowledged()).await,
-            Some(AckNotice::Queued(_))
-        ));
-        for ts in ["2.0", "3.0"] {
-            assert_eq!(
-                notify_ack_failure(&pool, &turn(ts), &never_acknowledged()).await,
-                Some(AckNotice::Duplicate)
-            );
-        }
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox").await, 1);
-    }
 }
 
 /// An app request run again is answered under its own request id, and the stored reply is
