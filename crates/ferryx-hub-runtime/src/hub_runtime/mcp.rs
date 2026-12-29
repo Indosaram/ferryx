@@ -546,7 +546,9 @@ pub fn run_mcp(args: &[String]) -> i32 {
         return 2;
     }
     if let Some(credential) = crate::cli::core_tools::credential() {
-        return run_core_mcp(crate::cli::core_tools::CredentialSource::Environment(credential));
+        return run_core_mcp(crate::cli::core_tools::CredentialSource::Environment(
+            credential,
+        ));
     }
     let requested = crate::cli::supervisor_bots::named_bot();
     let runtime = match tokio::runtime::Builder::new_current_thread()

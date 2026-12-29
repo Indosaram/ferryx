@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
+use crate::supervisor::request::RequestFailure;
 use crate::supervisor::work_router::{WorkScopeKind, WorkToolRouter};
 use crate::supervisor::{bind_project_host, create_project, ensure_identity};
 
@@ -61,10 +62,9 @@ async fn hub_on(pool: &SqlitePool, root: &Path) -> Hub {
     registry.install(Arc::new(router));
     let member = Arc::new(AtomicBool::new(true));
     let admitted = Arc::clone(&member);
-    let tools = PaneTools::new(pool.clone(), runtime, registry, root.to_path_buf())
-        .with_admission(Arc::new(move |principal| {
-            principal == MEMBER && admitted.load(Ordering::SeqCst)
-        }));
+    let tools = PaneTools::new(pool.clone(), runtime, registry, root.to_path_buf()).with_admission(
+        Arc::new(move |principal| principal == MEMBER && admitted.load(Ordering::SeqCst)),
+    );
     let (tools, reconciled) = install(tools).await.unwrap();
     Hub {
         pool: pool.clone(),
@@ -197,7 +197,11 @@ async fn a_call_between_turns_is_refused_and_a_turn_closes_once() {
         .await
         .unwrap_err();
     assert_eq!(second.code, PANE_TURN_OPEN);
-    let closed = hub.tools.close_turn("req-1", TurnEnd::Failed).await.unwrap();
+    let closed = hub
+        .tools
+        .close_turn("req-1", TurnEnd::Failed)
+        .await
+        .unwrap();
     assert_eq!(closed.map(|closed| closed.end), Some(TurnEnd::Failed));
     let again = hub
         .tools
@@ -205,11 +209,12 @@ async fn a_call_between_turns_is_refused_and_a_turn_closes_once() {
         .await
         .unwrap();
     assert!(again.is_none());
-    let closed_by: String =
-        sqlx::query_scalar("SELECT closed_by FROM supervisor_pane_turns WHERE request_id = 'req-1'")
-            .fetch_one(&hub.pool)
-            .await
-            .unwrap();
+    let closed_by: String = sqlx::query_scalar(
+        "SELECT closed_by FROM supervisor_pane_turns WHERE request_id = 'req-1'",
+    )
+    .fetch_one(&hub.pool)
+    .await
+    .unwrap();
     assert_eq!(closed_by, "failed");
     let after = call(&hub, &secret, None, Value::Null).await.unwrap_err();
     assert_eq!(after.code, "UNAUTHORIZED");
@@ -269,7 +274,10 @@ async fn a_credential_stays_valid_after_a_hub_restart() {
         .await
         .unwrap();
     let listed = call(&restarted, &secret, None, Value::Null).await.unwrap();
-    assert_eq!(listed["tools"].as_array().unwrap().len(), core_tools::TOOLS.len());
+    assert_eq!(
+        listed["tools"].as_array().unwrap().len(),
+        core_tools::TOOLS.len()
+    );
 }
 
 #[tokio::test]
@@ -309,11 +317,12 @@ async fn the_end_of_a_generation_ends_its_turns_and_credentials() {
         .await
         .unwrap();
     hub.tools.end().await;
-    let closed_by: String =
-        sqlx::query_scalar("SELECT closed_by FROM supervisor_pane_turns WHERE request_id = 'req-1'")
-            .fetch_one(&hub.pool)
-            .await
-            .unwrap();
+    let closed_by: String = sqlx::query_scalar(
+        "SELECT closed_by FROM supervisor_pane_turns WHERE request_id = 'req-1'",
+    )
+    .fetch_one(&hub.pool)
+    .await
+    .unwrap();
     assert_eq!(closed_by, "unknown");
     hub.tools
         .open_turn(opened("default", "req-2", owner()))
@@ -322,7 +331,9 @@ async fn the_end_of_a_generation_ends_its_turns_and_credentials() {
     let refused = call(&hub, &old, None, Value::Null).await.unwrap_err();
     assert_eq!(refused.code, "UNAUTHORIZED");
     // The same file now holds the new credential: the running agent keeps working.
-    assert!(call(&hub, &credential(&issued), None, Value::Null).await.is_ok());
+    assert!(call(&hub, &credential(&issued), None, Value::Null)
+        .await
+        .is_ok());
 }
 
 #[tokio::test]
@@ -402,9 +413,7 @@ async fn webhook_text_gets_no_tools() {
     let tools = call(&hub, &secret, None, Value::Null).await.unwrap();
     assert!(listed(&tools).is_empty());
     for tool in ["supervisor_submit", "supervisor_status"] {
-        let refused = call(&hub, &secret, Some(tool), submit())
-            .await
-            .unwrap_err();
+        let refused = call(&hub, &secret, Some(tool), submit()).await.unwrap_err();
         assert_eq!(refused.code, "FORBIDDEN", "{tool}");
     }
 }
@@ -450,7 +459,10 @@ async fn work_of_another_session_is_refused() {
         .unwrap();
     for (tool, arguments) in [
         ("supervisor_cancel", json!({"goalId": goal})),
-        ("supervisor_correct", json!({"goalId": goal, "text": "faster"})),
+        (
+            "supervisor_correct",
+            json!({"goalId": goal, "text": "faster"}),
+        ),
         ("supervisor_status", json!({"goalId": goal})),
     ] {
         let refused = call(&hub, &channel, Some(tool), arguments)
@@ -488,11 +500,12 @@ async fn a_lost_lease_ends_the_turn() {
     .await;
     assert_eq!(refused.code, PANE_LEASE_LOST);
     assert_eq!(reopened.code, PANE_LEASE_LOST);
-    let closed_by: String =
-        sqlx::query_scalar("SELECT closed_by FROM supervisor_pane_turns WHERE request_id = 'req-1'")
-            .fetch_one(&hub.pool)
-            .await
-            .unwrap();
+    let closed_by: String = sqlx::query_scalar(
+        "SELECT closed_by FROM supervisor_pane_turns WHERE request_id = 'req-1'",
+    )
+    .fetch_one(&hub.pool)
+    .await
+    .unwrap();
     assert_eq!(closed_by, "lease_lost");
     let after = call(&hub, &secret, None, Value::Null).await.unwrap_err();
     assert_eq!(after.code, "UNAUTHORIZED");

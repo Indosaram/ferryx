@@ -413,7 +413,9 @@ impl Registry {
 
     /// Ends every credential whose scope is `ended`.
     pub(crate) fn unbind(&self, ended: impl Fn(&ConversationScope) -> bool) {
-        self.state().bound.retain(|_, binding| !ended(&binding.scope));
+        self.state()
+            .bound
+            .retain(|_, binding| !ended(&binding.scope));
     }
 
     /// Whether some credential of `scope` is bound.
@@ -475,7 +477,10 @@ impl Registry {
                         "the pane session tools are not installed",
                     )
                 })?;
-                panes.grants(&binding.scope, live.turn).await?
+                panes
+                    .grants(&binding.scope, live.turn)
+                    .await
+                    .map_err(refused)?
             }
             grants => grants,
         };

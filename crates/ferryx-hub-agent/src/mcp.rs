@@ -155,7 +155,10 @@ pub trait CoreCredential: Send + Sync {
 /// The stdio server of one core turn: the supervisor tools its `credential` grants and nothing
 /// else. It holds no database; the running hub answers every call over `route`. The credential
 /// is read again for each call, so one replaced meanwhile is used from the next call on.
-pub async fn serve_core(route: Arc<dyn OwnerRoute>, credential: Arc<dyn CoreCredential>) -> Result<()> {
+pub async fn serve_core(
+    route: Arc<dyn OwnerRoute>,
+    credential: Arc<dyn CoreCredential>,
+) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
     while let Some(line) = lines.next_line().await? {

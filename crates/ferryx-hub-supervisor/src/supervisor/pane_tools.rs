@@ -36,7 +36,6 @@ use super::admission::{self, AdmissionError};
 use super::app_work::{live_turn_channel, AppTurnGuard, AppWorkTools, OpenGoal, OwnerChannel};
 use super::core_tools::{self, Grants, IssuedTools, Registry};
 use super::panel_contract::SessionRef;
-use super::request::RequestFailure;
 use super::turns::{Requester, TurnRecord};
 use super::{ChannelProvider, SupervisorRuntime};
 use crate::secretary::SecretaryCall;
@@ -192,23 +191,19 @@ pub struct PaneTools {
     open: Mutex<HashMap<String, Live>>,
 }
 
-fn store(error: sqlx::Error) -> RequestFailure {
-    RequestFailure::new("SUPERVISOR_STORE", error.to_string())
+fn store(error: sqlx::Error) -> WorkToolRejection {
+    WorkToolRejection::new("SUPERVISOR_STORE", &error.to_string())
 }
 
-fn lease_lost() -> RequestFailure {
-    RequestFailure::new(
+fn lease_lost() -> WorkToolRejection {
+    WorkToolRejection::new(
         PANE_LEASE_LOST,
         "this computer does not hold the supervisor lease",
     )
 }
 
-fn no_turn() -> RequestFailure {
-    RequestFailure::new(PANE_NO_TURN, "no running turn of this pane session")
-}
-
-fn rejection(failure: RequestFailure) -> WorkToolRejection {
-    WorkToolRejection::new(&failure.code, &failure.message)
+fn no_turn() -> WorkToolRejection {
+    WorkToolRejection::new(PANE_NO_TURN, "no running turn of this pane session")
 }
 
 fn requester_of(kind: &str, principal: String) -> Requester {
@@ -218,9 +213,9 @@ fn requester_of(kind: &str, principal: String) -> Requester {
     }
 }
 
-fn valid_session(session: &str) -> Result<(), RequestFailure> {
+fn valid_session(session: &str) -> Result<(), WorkToolRejection> {
     if session.trim().is_empty() || session.chars().any(char::is_control) {
-        return Err(RequestFailure::new(
+        return Err(WorkToolRejection::new(
             "INVALID_REQUEST",
             "a pane session needs a name without control characters",
         ));
@@ -257,7 +252,7 @@ impl PaneTools {
     }
 
     /// Binds every stored credential and closes, as unknown, every turn a previous hub left open.
-    async fn start(&self) -> Result<Vec<ReconciledTurn>, RequestFailure> {
+    async fn start(&self) -> Result<Vec<ReconciledTurn>, WorkToolRejection> {
         let stored: Vec<(String, Vec<u8>)> =
             sqlx::query_as("SELECT session, credential_sha256 FROM supervisor_pane_credentials")
                 .fetch_all(&self.pool)
@@ -291,7 +286,7 @@ impl PaneTools {
     /// handed it: the MCP entry of its launch profile, or the CLI form where MCP is unavailable.
     /// If the file cannot be written the old credential is ended all the same and this fails:
     /// the pane can call nothing until a later issue succeeds.
-    pub async fn issue(&self, session: &str) -> Result<IssuedTools, RequestFailure> {
+    pub async fn issue(&self, session: &str) -> Result<IssuedTools, WorkToolRejection> {
         valid_session(session)?;
         let scope = session_scope(session);
         let credential = core_tools::new_credential();
@@ -315,22 +310,22 @@ impl PaneTools {
         let target = file.clone();
         crate::running_bot::spawn_blocking(move || write_credential(&target, &credential))
             .await
-            .map_err(|error| RequestFailure::new(PANE_CREDENTIAL_WRITE, error.to_string()))?
-            .map_err(|error| RequestFailure::new(PANE_CREDENTIAL_WRITE, error.to_string()))?;
+            .map_err(|error| WorkToolRejection::new(PANE_CREDENTIAL_WRITE, &error.to_string()))?
+            .map_err(|error| WorkToolRejection::new(PANE_CREDENTIAL_WRITE, &error.to_string()))?;
         Ok(core_tools::file_tools(&file))
     }
 
     /// Records the pane `session` runs in, so its supervisor never answers its own prompts.
-    pub async fn set_pane(&self, session: &str, pane: &SessionRef) -> Result<(), RequestFailure> {
+    pub async fn set_pane(&self, session: &str, pane: &SessionRef) -> Result<(), WorkToolRejection> {
         let updated =
             sqlx::query("UPDATE supervisor_pane_credentials SET pane = ? WHERE session = ?")
                 .bind(pane.as_str())
                 .bind(session)
-        .execute(&self.pool)
-        .await
-        .map_err(store)?;
+                .execute(&self.pool)
+                .await
+                .map_err(store)?;
         if updated.rows_affected() == 0 {
-            return Err(RequestFailure::new(
+            return Err(WorkToolRejection::new(
                 PANE_SESSION_UNKNOWN,
                 "this pane session has no credential",
             ));
@@ -341,20 +336,20 @@ impl PaneTools {
     /// Opens the turn of a message the pane reported typed and returns its turn token. Refused
     /// on standby, for a session without a credential, while the session has an open turn, and
     /// for a message that already had one (unless [`OpenTurn::resumes`] may reopen it).
-    pub async fn open_turn(&self, turn: OpenTurn<'_>) -> Result<u64, RequestFailure> {
+    pub async fn open_turn(&self, turn: OpenTurn<'_>) -> Result<u64, WorkToolRejection> {
         valid_session(turn.session)?;
         if !crate::holder::is_holder_now() {
             return Err(lease_lost());
         }
         let scope = session_scope(turn.session);
         if !self.registry.is_bound(&scope) {
-            return Err(RequestFailure::new(
+            return Err(WorkToolRejection::new(
                 PANE_SESSION_UNKNOWN,
                 "this pane session has no credential",
             ));
         }
         if self.open().contains_key(turn.session) {
-            return Err(RequestFailure::new(
+            return Err(WorkToolRejection::new(
                 PANE_TURN_OPEN,
                 "this pane session already has a running turn",
             ));
@@ -374,7 +369,7 @@ impl PaneTools {
             .await
             .map_err(store)?;
             if reopened.rows_affected() == 0 {
-                return Err(RequestFailure::new(
+                return Err(WorkToolRejection::new(
                     PANE_TURN_NOT_RESUMABLE,
                     "no turn of this message by this person was cut off by a hub restart",
                 ));
@@ -393,7 +388,7 @@ impl PaneTools {
             match inserted {
                 Ok(_) => {}
                 Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
-                    return Err(RequestFailure::new(
+                    return Err(WorkToolRejection::new(
                         PANE_TURN_SEEN,
                         "this message already had a turn, or the session has a running one",
                     ));
@@ -435,7 +430,7 @@ impl PaneTools {
         &self,
         request_id: &str,
         end: TurnEnd,
-    ) -> Result<Option<ClosedTurn>, RequestFailure> {
+    ) -> Result<Option<ClosedTurn>, WorkToolRejection> {
         let live = {
             let mut open = self.open();
             let session = open
@@ -465,7 +460,7 @@ impl PaneTools {
         }))
     }
 
-    async fn close_row(&self, request_id: &str, end: TurnEnd) -> Result<(), RequestFailure> {
+    async fn close_row(&self, request_id: &str, end: TurnEnd) -> Result<(), WorkToolRejection> {
         sqlx::query(&format!(
             "UPDATE supervisor_pane_turns SET closed_at = {NOW}, closed_by = ?
               WHERE request_id = ? AND closed_at IS NULL"
@@ -483,7 +478,7 @@ impl PaneTools {
         &self,
         session: &str,
         end: TurnEnd,
-    ) -> Result<Option<ClosedTurn>, RequestFailure> {
+    ) -> Result<Option<ClosedTurn>, WorkToolRejection> {
         let request_id = self.open().get(session).map(|live| live.request_id.clone());
         match request_id {
             Some(request_id) => self.close_turn(&request_id, end).await,
@@ -495,7 +490,7 @@ impl PaneTools {
     pub async fn stop(
         &self,
         session: &str,
-    ) -> Result<(Option<ClosedTurn>, IssuedTools), RequestFailure> {
+    ) -> Result<(Option<ClosedTurn>, IssuedTools), WorkToolRejection> {
         let closed = self.close_session(session, TurnEnd::Stopped).await?;
         let tools = self.issue(session).await?;
         Ok((closed, tools))
@@ -507,7 +502,7 @@ impl PaneTools {
         &self,
         scope: &ConversationScope,
         turn: u64,
-    ) -> Result<Grants, RequestFailure> {
+    ) -> Result<Grants, WorkToolRejection> {
         if !crate::holder::is_holder_now() {
             if let Some(session) = session_of(scope) {
                 self.close_session(session, TurnEnd::LeaseLost).await?;
@@ -527,7 +522,7 @@ impl PaneTools {
             Ok(owner) => Some(owner),
             // No owner, or several: nobody has the owner's rights.
             Err(AdmissionError::Unauthorized(_)) => None,
-            Err(error) => return Err(RequestFailure::new(error.code(), error.to_string())),
+            Err(error) => return Err(WorkToolRejection::new(error.code(), &error.to_string())),
         };
         if owner.as_deref() == Some(principal.as_str()) {
             return Ok(Grants::All);
@@ -535,7 +530,7 @@ impl PaneTools {
         if (self.admits)(&principal) {
             return Ok(Grants::Only(MEMBER_TOOLS.to_vec()));
         }
-        Err(RequestFailure::new(
+        Err(WorkToolRejection::new(
             PANE_NOT_ADMITTED,
             "the person this turn answers is not admitted to the supervisor",
         ))
@@ -601,7 +596,9 @@ fn write_credential(path: &Path, credential: &str) -> std::io::Result<()> {
 
 /// Makes `tools` the pane session tools of the running hub generation: binds the stored
 /// credentials and closes, as unknown, the turns a previous hub left open, which it returns.
-pub async fn install(tools: PaneTools) -> Result<(Arc<PaneTools>, Vec<ReconciledTurn>), RequestFailure> {
+pub async fn install(
+    tools: PaneTools,
+) -> Result<(Arc<PaneTools>, Vec<ReconciledTurn>), WorkToolRejection> {
     let reconciled = tools.start().await?;
     for turn in &reconciled {
         tracing::warn!(request_id = %turn.request_id, session = %turn.session, "a pane session turn a previous hub left open was closed as unknown");
@@ -640,11 +637,13 @@ pub async fn work_origin(
     .bind(goal_id)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(|(session, request_id, kind, principal)| WorkOrigin {
-        session,
-        request_id,
-        requester: requester_of(&kind, principal),
-    }))
+    Ok(
+        row.map(|(session, request_id, kind, principal)| WorkOrigin {
+            session,
+            request_id,
+            requester: requester_of(&kind, principal),
+        }),
+    )
 }
 
 /// The work tools of pane session scopes. It serves only the live turn of the scope's session,
@@ -686,14 +685,14 @@ impl PaneWorkTools {
                 .bind(session)
                 .fetch_optional(&self.pool)
                 .await
-                .map_err(|error| rejection(store(error)))?;
+                .map_err(|error| store(error))?;
         Ok(pane.flatten())
     }
 
     async fn of_this_session(&self, session: &str, goal_id: &str) -> Result<(), WorkToolRejection> {
         let origin = work_origin(&self.pool, goal_id)
             .await
-            .map_err(|error| rejection(store(error)))?;
+            .map_err(|error| store(error))?;
         match origin {
             Some(origin) if origin.session == session => Ok(()),
             _ => Err(WorkToolRejection::new(
@@ -714,7 +713,7 @@ impl PaneWorkTools {
                     .get(&token)
                     .map(|live| live.record.outcomes.clone())
             })
-            .ok_or_else(|| rejection(no_turn()))?;
+            .ok_or_else(|| no_turn())?;
         let open: Vec<OpenGoal> = sqlx::query_as(
             "SELECT g.goal_id, l.title, g.run_state, g.state_detail, g.revision
                FROM supervisor_pane_work w
@@ -726,7 +725,7 @@ impl PaneWorkTools {
         .bind(session)
         .fetch_all(&self.pool)
         .await
-        .map_err(|error| rejection(store(error)))?;
+        .map_err(|error| store(error))?;
         let mut reply = json!({ "outcomes": outcomes });
         if !open.is_empty() {
             reply["openGoals"] = json!(open);
@@ -742,17 +741,20 @@ impl PaneWorkTools {
         turn: Option<u64>,
         answer: &Value,
     ) -> Result<(), WorkToolRejection> {
-        let Some(goal_id) = answer
-            .pointer("/receipt/goal_id")
-            .and_then(Value::as_str)
-        else {
+        let Some(goal_id) = answer.pointer("/receipt/goal_id").and_then(Value::as_str) else {
             return Ok(());
         };
         let turns = self.runtime.turns();
         let request_id = turn
-            .and_then(|token| turns.lock().live.get(&token).map(|live| live.request_id.clone()))
-            .ok_or_else(|| rejection(no_turn()))?;
-        let requester = turns.requester(turn).ok_or_else(|| rejection(no_turn()))?;
+            .and_then(|token| {
+                turns
+                    .lock()
+                    .live
+                    .get(&token)
+                    .map(|live| live.request_id.clone())
+            })
+            .ok_or_else(|| no_turn())?;
+        let requester = turns.requester(turn).ok_or_else(|| no_turn())?;
         sqlx::query(
             "INSERT INTO supervisor_pane_work (goal_id, session, request_id, requester_kind, requester)
              VALUES (?, ?, ?, ?, ?) ON CONFLICT(goal_id) DO NOTHING",
@@ -764,7 +766,7 @@ impl PaneWorkTools {
         .bind(requester.principal())
         .execute(&self.pool)
         .await
-        .map_err(|error| rejection(store(error)))?;
+        .map_err(|error| store(error))?;
         Ok(())
     }
 }
@@ -773,12 +775,12 @@ impl PaneWorkTools {
 impl WorkToolHandler for PaneWorkTools {
     async fn handle(&self, request: WorkToolRequest) -> Result<Value, WorkToolRejection> {
         let session = session_of(&request.scope)
-            .ok_or_else(|| rejection(no_turn()))?
+            .ok_or_else(|| no_turn())?
             .to_owned();
         let session = session.as_str();
         let channel = live_turn_channel(self.runtime.turns(), request.turn)
             .filter(|channel| channel.channel_key == request.scope.channel_key)
-            .ok_or_else(|| rejection(no_turn()))?;
+            .ok_or_else(|| no_turn())?;
         match &request.call {
             WorkToolCall::AnswerPrompt { session_ref, .. } => {
                 if self.own_pane(session).await?.as_deref() == Some(session_ref.as_str()) {
