@@ -12,6 +12,7 @@ import { canReplaceShellSession } from "../lib/shellReplacement";
 import { SSH_AUTO_RETRY_LIMIT } from "../lib/sshRecovery";
 import { sshInstallTitle, useSshInstallPhase } from "../lib/sshInstallProgress";
 import { formatOutageDuration, isOpenElsewhere, paneHolder, recoveryReasonCode, recoveryReasonCopy, spawnFailureReason } from "../lib/recoveryReasonCopy";
+import { isMachineAwaited, subscribeMachineContact } from "../lib/machineContact";
 import { pairedHostInventory } from "../lib/pairedHostInventory";
 import { canRetryPane, isOwnerManagedPane, isPaneEnded, isPaneEndedByOwner, isPaneRestoring, isPaneUnsaved, paneContinuityNotice, paneRetryRefusal } from "../lib/paneContinuity";
 import {
@@ -256,7 +257,12 @@ export function TerminalPane({
     session.workspaceId,
     isSshSession && (isSpawning || (pendingLocal && session.recoveryState?.phase === "startFailed")),
   );
-  const remoteState = isSshSession && isPaneEndedByOwner(session) ? "expired" : session.remoteConnectionState;
+  // The local daemon answers "connected" for a restored pane until it notices that the link is gone,
+  // so until the machine itself has answered, that is not yet a live pane.
+  const isMachineAwaitedForPane = useSyncExternalStore(subscribeMachineContact, () => isMachineAwaited(session.workspaceId));
+  const reportedState = isSshSession && isPaneEndedByOwner(session) ? "expired" : session.remoteConnectionState;
+  const remoteState = isMachineAwaitedForPane && isPairedSession && !isPairedEnded && session.backendSessionId !== null &&
+    (reportedState === "connected" || reportedState === undefined) ? "reconnecting" : reportedState;
   const openElsewhere = isSshSession && isOpenElsewhere(session);
   const recoveryState = openElsewhere ? { phase: "blocked" as const, reason: "CONTROL_CONFLICT" } : session.recoveryState;
   const isStartFailed = recoveryState?.phase === "startFailed" && !isSpawning;

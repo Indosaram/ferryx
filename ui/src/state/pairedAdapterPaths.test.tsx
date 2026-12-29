@@ -25,8 +25,9 @@ import { TerminalPane } from "../components/TerminalPane";
 import { collectAutoResumeCandidates } from "../lib/agentAutoResume";
 import { persistProjects } from "../lib/appShellPersistence";
 import { canRetryPane, resetPaneContinuitySupport } from "../lib/paneContinuity";
-import type { PairedHostOperationRequest } from "../lib/pairedDaemonProject";
+import { createPairedDaemonProjectAdapter, type PairedHostOperationRequest } from "../lib/pairedDaemonProject";
 import { followUnattachedPanes, pairedPaneRetry, retryUnadoptedPane } from "../lib/pairedPaneRebind";
+import { isMachineAwaited, noteMachineAsked, pairedMachineKey, resetMachineContactForTests } from "../lib/machineContact";
 import { startPairedRemoteWatcher } from "../lib/pairedRemoteWatcher";
 import { resetPairedSessionOwnersForTest } from "../lib/pairedSessionOwners";
 import { paneHolder } from "../lib/recoveryReasonCopy";
@@ -67,7 +68,9 @@ function ownerMachine(rows: OwnerRow[] = []) {
     refusal: null as { code: string } | null,
     /** What a session list waits for, or fails with. */
     beforeListing: async (): Promise<void> => {},
-    completeness: "complete", restoresPanes: true, exitCode: 1,
+    completeness: "complete", restoresPanes: true, exitCode: 1, availability: "ready",
+    /** What Git's answer waits for, or fails with. */
+    beforeWorktrees: async (): Promise<void> => {},
     /** What the question about one session waits for, or fails with. */
     beforeRecord: async (_sessionId: string): Promise<void> => {},
     /** Stores another desktop's document and answers the polls for a newer one. */
@@ -97,9 +100,10 @@ function ownerMachine(rows: OwnerRow[] = []) {
       case "projects":
         return { kind: "projects", data: {
           revision: "1", completeness: "complete", unavailableWorkspaceIds: [],
-          projects: [{ ...fixtures.find((row) => row.kind === "project")?.value, ...project }],
+          projects: [{ ...fixtures.find((row) => row.kind === "project")?.value, ...project, availability: owner.availability }],
         } };
       case "worktrees":
+        await owner.beforeWorktrees();
         return { kind: "worktrees", data: { revision: "1", worktrees: [] } };
       case "sessions":
         await owner.beforeListing();
@@ -214,6 +218,7 @@ afterEach(() => {
   // The host stays known: the desktop's store takes back a forgotten one only with a newer pairing.
   resetPairedSessionOwnersForTest();
   resetPaneContinuitySupport();
+  resetMachineContactForTests();
 });
 
 it("keeps worktrees dragged before the owner's first answer and stores their order on it", async () => {
@@ -591,4 +596,39 @@ it("lists the worktrees of a paired project", async () => {
   const owner = ownerMachine();
   await expect(listPairedProjectWorktrees(project)).resolves.toEqual([]);
   expect(owner.kinds).toEqual(["capabilities", "projects", "worktrees"]);
+});
+
+describe("the wait for a machine that was asked", () => {
+  const isAwaited = () => isMachineAwaited(project.workspaceId);
+  beforeEach(() => { noteMachineAsked(project.workspaceId, pairedMachineKey(HOST)); });
+
+  it("ends when the machine answers that the project's folder is not there", async () => {
+    const owner = ownerMachine();
+    owner.availability = "missing";
+    await expect(listPairedProjectWorktrees(project)).resolves.toBeNull();
+    expect(isAwaited()).toBe(false);
+  });
+
+  it("ends although Git there is too slow for the listing", async () => {
+    const owner = ownerMachine();
+    owner.beforeWorktrees = () => Promise.reject({ code: "TIMEOUT", machineError: null, requestId: null, ambiguous: false });
+    await expect(listPairedProjectWorktrees(project)).rejects.toMatchObject({ code: "TIMEOUT" });
+    expect(isAwaited()).toBe(false);
+  });
+
+  it.each([
+    ["goes on while nothing answers", { code: "TIMEOUT", machineError: null, requestId: null, ambiguous: false }, true],
+    ["goes on when the way there reports that it cannot be reached",
+      { code: "HOST_UNAVAILABLE", requestId: REQUEST, ambiguous: false,
+        machineError: { code: "HOST_UNAVAILABLE", message: "Unavailable", retryable: true, requestId: REQUEST, details: {} } }, true],
+    ["ends when the machine refuses",
+      { code: "PROJECT_NOT_FOUND", requestId: REQUEST, ambiguous: false,
+        machineError: { code: "PROJECT_NOT_FOUND", message: "Not found", retryable: false, requestId: REQUEST, details: {} } }, false],
+  ])("%s", async (_case, failure, awaited) => {
+    const owner = ownerMachine();
+    owner.gate = Promise.reject(failure);
+    await expect(createPairedDaemonProjectAdapter({ hostId: HOST, generation: GENERATION }).capabilities())
+      .rejects.toMatchObject({ code: failure.code });
+    expect(isAwaited()).toBe(awaited);
+  });
 });

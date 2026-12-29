@@ -22,6 +22,7 @@ import {
   worktreeRowHost,
 } from "./sidebarLabels";
 import { deduplicateSidebarProjects, resolveSshHostToPairedHost } from "./sidebarDedup";
+import { MACHINE_STATE_LABELS } from "../../lib/machineStatus";
 import { applyOwnerOrder, ownerRowKey, type OwnerOrders } from "./ownerOrder";
 import { applyWorktreeOrder, groupWorktreesByProject, worktreeSortableId, type SidebarRowsInput } from "./sidebarRows";
 import {
@@ -229,6 +230,7 @@ function projectNode(group: ProjectGroup, rows: readonly Worktree[], input: Side
         ...pairedSlotStatus(target.hostId, input.remoteState, input.reachability(target.hostId), input.route?.(target.hostId)),
       }
     : null;
+  const isSshOffline = target?.kind === "ssh" && input.sshOffline?.(target.hostId) === true;
   const standalone = isStandaloneRemoteGroup(group);
   const root = rows.find((row) => row.path === project.repoRoot && (row.workspaceId ?? project.workspaceId) === project.workspaceId)
     ?? projectRootWorktree(project, hostLabel ?? undefined);
@@ -253,7 +255,10 @@ function projectNode(group: ProjectGroup, rows: readonly Worktree[], input: Side
       machineId: member.target?.kind === "pairedDaemon" ? (input.remoteState.hosts[member.target.hostId]?.machineId ?? null) : null,
     })),
     primaryWorkspaceId: project.workspaceId,
-    status: statusNode(projectStatus({ listingFailure: input.listingFailures[project.workspaceId], paired })),
+    // An unreachable SSH machine reads like an unreachable paired one, not like a broken listing.
+    status: statusNode(isSshOffline
+      ? projectStatus({ listingFailure: undefined, paired: { label: MACHINE_STATE_LABELS.offline, connected: false, checking: false, reason: null } })
+      : projectStatus({ listingFailure: input.listingFailures[project.workspaceId], paired })),
     filterLabels: projectFilterLabels(group, input),
     worktrees,
     worktreesEmptyHint: worktrees.length === 0 ? SIDEBAR_EMPTY_TEXT.noWorktrees : null,

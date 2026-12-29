@@ -631,8 +631,11 @@ pub async fn preview_remote_delete(
     parse_delete_preview_output(&output, &marker)
 }
 
+/// Names the operation that failed. A machine that never answered keeps its `transport` stage,
+/// which is how callers tell it from one whose Git refused.
 fn tag_error(mut err: IpcError, stage: &'static str) -> IpcError {
     match err.details.as_mut() {
+        Some(details) if details["stage"] == "transport" => {}
         Some(details) => {
             details["stage"] = stage.into();
         }
@@ -1083,6 +1086,23 @@ mod tests {
             .unwrap_err();
         // Then: it fails validation without attempting any SSH connection.
         assert_eq!(error.code, IpcErrorCode::InvalidPath);
+    }
+
+    #[test]
+    fn a_listing_that_got_no_answer_keeps_its_transport_stage() {
+        let failure = |stage: &str| {
+            IpcError::new(IpcErrorCode::IoError, "SSH operation timed out")
+                .with_details(serde_json::json!({ "stage": stage }))
+        };
+        let stage = |err: IpcError| err.details.expect("details")["stage"].clone();
+        assert_eq!(
+            stage(tag_error(failure("transport"), "worktree-list")),
+            "transport"
+        );
+        assert_eq!(
+            stage(tag_error(failure("execution"), "worktree-list")),
+            "worktree-list"
+        );
     }
 
     #[cfg(unix)]

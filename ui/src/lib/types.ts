@@ -126,6 +126,8 @@ export type Worktree = {
   stale?: boolean;
   offline?: boolean;
   disabled?: boolean;
+  /** Opening this offline row asks its machine again: nothing announces that an SSH machine is back. */
+  opensWhileOffline?: boolean;
   freshness?: WorktreeFreshness;
   path: string;
   head: string;

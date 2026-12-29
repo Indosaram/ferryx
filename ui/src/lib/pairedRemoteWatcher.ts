@@ -12,6 +12,7 @@ import {
   subscribePairedHostReachability,
   type ReachabilityState,
 } from "./pairedHostReachability";
+import { noteMachineAnswered } from "./machineContact";
 import { isPairedWorkspaceId } from "./remoteProject";
 import { isStandbyBackendSessionId } from "./sessionLifecycle";
 import { onPairedHostPanesChanged, onTerminalRemoteStatus, toIpcError } from "./tauri";
@@ -280,6 +281,8 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
   const lastReachability = new Map<string, ReachabilityState>();
   const hostsSeenOffline = new Set<string>();
   const maxObservedGeneration = new Map<string, number>();
+  /** What the local daemon last reported of a proxy: its first "connected" can be left from an earlier link. */
+  const lastReport = new Map<string, Pick<TerminalRemoteStatus, "state" | "generation">>();
 
   const disposeInFlight = (workspaceId: string, sessionId: string) => {
     const key = `${workspaceId}\u0000${sessionId}`;
@@ -395,6 +398,11 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
     if (status.state === "connected") {
       if (status.generation <= 0) return;
       if (status.generation < highWater) return;
+      const reported = lastReport.get(backendSessionId);
+      lastReport.set(backendSessionId, status);
+      if (reported && (reported.state !== "connected" || status.generation > reported.generation)) {
+        noteMachineAnswered(project.workspaceId);
+      }
       maxObservedGeneration.set(backendSessionId, status.generation);
       disposeInFlight(project.workspaceId, session.id);
       applySessionPatch(project.workspaceId, session.id, backendSessionId, (current) => {
@@ -426,6 +434,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
       return;
     }
 
+    lastReport.set(backendSessionId, status);
     // Paired proxies report generation 0 whenever they hold no active controller (e.g. disconnected
     // or reconnecting mid-session). Reject lower non-zero generations as stale without erasing the
     // observed high-water mark.

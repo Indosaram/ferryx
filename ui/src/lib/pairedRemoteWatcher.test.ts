@@ -6,6 +6,7 @@ import {
   startPairedRemoteWatcher,
   type PairedRemoteWatcherProject,
 } from "./pairedRemoteWatcher";
+import { isMachineAwaited, noteMachineAsked, resetMachineContactForTests } from "./machineContact";
 import type { ReachabilityState } from "./pairedHostReachability";
 import type { TerminalRemoteStatus, TerminalSession } from "./types";
 import { workspaceReducer, type LocalRecoveryAdmissionResult, type WorkspaceAction, type WorkspaceState } from "../state/workspaceStore";
@@ -75,6 +76,38 @@ describe("pairedRemoteWatcher", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    resetMachineContactForTests();
+  });
+
+  it.each([
+    ["attached with a newer link", [["connected", 2]]],
+    ["attached again after its link was gone", [["reconnecting", 0], ["connected", 1]]],
+  ] as const)("ends the wait for the machine by a pane that is %s, not by the link of the last run", async (_case, reports) => {
+    const state = makeState([pairedSession()]);
+    const watcher: { emit?: (status: TerminalRemoteStatus) => void } = {};
+    const stop = startPairedRemoteWatcher({
+      listProjects: () => [{ workspaceId: PAIRED_WORKSPACE_ID, target: { kind: "pairedDaemon", hostId: HOST_ID } }],
+      getState: () => state,
+      dispatch: () => undefined,
+      refreshPaired: () => () => undefined,
+      subscribeStatus: async (handler) => {
+        watcher.emit = handler;
+        return () => undefined;
+      },
+      subscribeReachability: () => () => undefined,
+      getReachability: () => ({ supported: true, entry: null }),
+    });
+    const report = (reported: TerminalRemoteStatus["state"], generation: number) => watcher.emit!({
+      sessionId: "paired-proxy-1", descriptor: matchingDescriptor(), state: reported, generation, failure: null, replayGap: null,
+    });
+    noteMachineAsked(PAIRED_WORKSPACE_ID);
+
+    report("connected", 1);
+    report("connected", 1);
+    expect(isMachineAwaited(PAIRED_WORKSPACE_ID)).toBe(true);
+    for (const [reported, generation] of reports) report(reported, generation);
+    expect(isMachineAwaited(PAIRED_WORKSPACE_ID)).toBe(false);
+    stop();
   });
 
   it("classifies reboot/expiry codes and transient vs permanent reconnect errors", () => {

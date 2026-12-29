@@ -344,7 +344,7 @@ export const WorktreeRow = memo(function WorktreeRow({
       hoverCardDisabled={hoverCardDisabled}
       onContextMenu={handleContextMenu}
       onSelect={() => {
-        if (unavailableReason) {
+        if (unavailableReason && !worktree.opensWhileOffline) {
           toast.info(unavailableReason);
           return;
         }

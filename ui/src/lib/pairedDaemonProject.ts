@@ -1,6 +1,8 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { remoteHostStore, type RemoteHostStore } from "../state/remoteHostStore";
+import { noteMachineAnswered, pairedMachineKey } from "./machineContact";
 import { notePaneContinuitySupport } from "./paneContinuity";
+import { isMachineUnreachable } from "./recoveryReasonCopy";
 import { decodeMachineJson, decodePairedProject, decodeU64, type DiscoveredRepositories } from "./pairedDaemonContracts";
 import { decodeSharedLayout, isValidSharedWorktreeKey, type SharedLayout } from "../state/layoutSync";
 import { decodeWorkspaceView, type WorkspaceView } from "./workspaceView";
@@ -155,6 +157,10 @@ function isOwnerVerdict(error: unknown): boolean {
   return error instanceof PairedOperationError && error.requestId !== undefined && !error.retryable
     && !error.ambiguous && error.code !== "UNSUPPORTED_CAPABILITY";
 }
+/** Whether the owner's daemon itself refused: a failure made on the way there names no request. */
+function isOwnerReply(error: PairedOperationError): boolean {
+  return Boolean(error.requestId) && !error.ambiguous && !isMachineUnreachable(error);
+}
 /**
  * Captured owner only. No active-host routing, credential access, retries, or UI feature enablement.
  * The adapter itself asks the owner what it supports before the first operation; callers need not.
@@ -231,10 +237,16 @@ export function createPairedDaemonProjectAdapter(
     }
     let raw: unknown;
     try { raw = await call("paired_host_operation", { request: { hostId, generation, operation } }); }
-    catch (error) { current(); throw safeError(error); }
+    catch (error) {
+      current();
+      const failure = safeError(error);
+      if (isOwnerReply(failure)) noteMachineAnswered(pairedMachineKey(hostId));
+      throw failure;
+    }
     current();
     const envelope = object(raw);
     if (envelope.hostId !== hostId || envelope.generation !== generation) return invalid("CROSS_HOST_RESULT");
+    noteMachineAnswered(pairedMachineKey(hostId));
     const result = object(envelope.result);
     if (typeof result.kind !== "string" || !acceptedKinds(operation).includes(result.kind)) return invalid();
     // Check every remote session target, including journal outcomes, before parsing/adoption.

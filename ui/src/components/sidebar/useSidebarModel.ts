@@ -6,6 +6,7 @@ import { useEffect, useMemo, useReducer, useSyncExternalStore } from "react";
 
 import { useAdvancedFeatures } from "../../lib/advancedFeatures";
 import { useSidebarShowWorktrees } from "../../lib/generalSettings";
+import { isMachineOffline, sshMachineKey, subscribeMachineContact } from "../../lib/machineContact";
 import { getPairedHostReachability, subscribePairedHostReachability } from "../../lib/pairedHostReachability";
 import { getPairedHostRoute, subscribePairedHostRoute } from "../../lib/pairedHostRoute";
 import { getPairedHostPlatforms, resolvePairedHostPlatform, subscribePairedHostPlatforms } from "../../lib/pairedHostPlatform";
@@ -24,6 +25,8 @@ import type { SidebarSyncStatus } from "./sidebarSyncStatus";
 export function agentStatesByPath(agents: Iterable<readonly [string, Pick<ActiveAgent, "state">]>): Record<string, AgentState> {
   return Object.fromEntries([...agents].map(([path, agent]) => [path, agent.state]));
 }
+
+const isSshHostOffline = (hostId: string): boolean => isMachineOffline(sshMachineKey(hostId));
 
 export type DesktopSidebarSource = {
   readonly projects: RegisteredProject[];
@@ -70,10 +73,11 @@ export function useSidebarModel(source: DesktopSidebarSource, persisted: Desktop
     const unsubReach = subscribePairedHostReachability(bumpReachability);
     const unsubRoute = subscribePairedHostRoute(bumpReachability);
     const unsubSsh = subscribeSshHosts(bumpReachability);
-    return () => { unsubReach(); unsubRoute(); unsubSsh(); };
+    const unsubContact = subscribeMachineContact(bumpReachability);
+    return () => { unsubReach(); unsubRoute(); unsubSsh(); unsubContact(); };
   }, []);
   const rowsInput = useMemo(
-    () => ({ worktrees, projects, activeProjectId, inactiveProjectWorktrees, hosts, remoteState, reachability: getPairedHostReachability, route: getPairedHostRoute,
+    () => ({ worktrees, projects, activeProjectId, inactiveProjectWorktrees, hosts, remoteState, reachability: getPairedHostReachability, sshOffline: isSshHostOffline, route: getPairedHostRoute,
       ...(protectedWorkspaceIds ? { protectedWorkspaceIds } : {}),
       hostPlatformFor: (target: ProjectTarget) => {
         if (target.kind === "ssh") return resolveSshHostPlatform(target.hostId, tailscaleTargets.get(target.hostId), hosts);

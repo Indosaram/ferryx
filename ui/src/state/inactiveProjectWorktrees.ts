@@ -5,6 +5,7 @@ import {
   onWorktreeChanged as defaultOnWorktreeChanged,
   registerProject as defaultRegisterProject,
 } from "../lib/tauri";
+import { noteMachineAnswered, noteMachineFailure, onMachineReturned, sshMachineKey } from "../lib/machineContact";
 import type { RegisteredProject, Worktree, WorktreeChangedPayload } from "../lib/types";
 import { switchDebug } from "../lib/switchDebug";
 import { projectRootWorktree as plainRootWorktree, sshProjectWorktrees } from "../lib/projectIdentity";
@@ -14,7 +15,7 @@ import { isRecordedEnded } from "./ownerHeldSessions";
 import { canonicalPath, shownPanes } from "./shownPanes";
 import { listPairedProjectWorktrees } from "./pairedProjectWorktrees";
 import { remoteHostStore } from "./remoteHostStore";
-import { updateListingFailures } from "./worktreeListingFailures";
+import { updateListingFailures, worktreeListingFailureStore } from "./worktreeListingFailures";
 import { isAccountPlaceholderWorkspaceId } from "../lib/effectiveProjects";
 
 /** The root of a project whose git state is not known stands in for a listing, never against one. */
@@ -289,11 +290,13 @@ export function useInactiveProjectWorktrees(
             }
             try {
               const listed = await services.listWorktrees(project.workspaceId);
+              noteMachineAnswered(sshMachineKey(project.target.hostId));
               listedIds.push(project.workspaceId);
               const worktrees = sshProjectWorktrees(project, listed);
               return [project.workspaceId, worktrees] as const;
             } catch (error) {
               switchDebug("inactive-worktrees.error", { workspaceId: project.workspaceId, error: String(error) });
+              noteMachineFailure(sshMachineKey(project.target.hostId), error);
               listingFailures.push({ project, error });
               return [project.workspaceId, null] as const;
             }
@@ -408,6 +411,41 @@ export function useInactiveProjectWorktrees(
       });
     };
   }, [activeProjectId, inactiveKey, pairedRefreshKey, services]);
+
+  // A failed SSH listing is asked again when its machine answers something else, or when the user
+  // comes back to the window: nothing announces that a machine or its git is back.
+  useEffect(() => {
+    let stopped = false;
+    const asking = new Set<string>();
+    const askAgain = (returnedKey: string | null) => {
+      for (const project of inactiveTargetsRef.current) {
+        const { workspaceId, target } = project;
+        if (target?.kind !== "ssh" || asking.has(workspaceId)) continue;
+        const key = sshMachineKey(target.hostId);
+        if ((returnedKey !== null && key !== returnedKey) || !worktreeListingFailureStore.getState()[workspaceId]) continue;
+        asking.add(workspaceId);
+        void servicesRef.current.listWorktrees(workspaceId).then((listed) => {
+          if (stopped) return;
+          noteMachineAnswered(key);
+          updateListingFailures((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== workspaceId)));
+          setWorktreesByProject((current) => ({ ...current, [workspaceId]: withHeldRows(workspaceId, sshProjectWorktrees(project, listed)) }));
+        }).catch((error: unknown) => {
+          if (stopped) return;
+          noteMachineFailure(key, error);
+          const message = describeListingError(error);
+          updateListingFailures((current) => current[workspaceId] === message ? current : { ...current, [workspaceId]: message });
+        }).finally(() => asking.delete(workspaceId));
+      }
+    };
+    const onFocus = () => askAgain(null);
+    const stopReturned = onMachineReturned(askAgain);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      stopped = true;
+      stopReturned();
+      window.removeEventListener("focus", onFocus);
+    };
+  }, []);
 
   return worktreesByProject;
 }
