@@ -22,6 +22,7 @@ import {
   supervisorPaneTransport,
 } from "../../lib/supervisorPaneChat";
 import type { VoiceCallPort } from "../../lib/voiceCall";
+import { setSupervisorChatLink, useSupervisorChatLink } from "../../lib/supervisorChatLink";
 import { resolveMailLanguage } from "../../mail/app/i18n/language";
 import { ChatDensityProvider } from "../../remote/chat/ChatDensityContext";
 import type { DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
@@ -99,7 +100,7 @@ const EMPTY_FEED: readonly ChatFeedEntry[] = [];
 export function SupervisorChatSurface({
   client,
   variant,
-  threadId,
+  threadId: routed,
   onThreadChange,
   onTitleChange,
   voicePort = null,
@@ -121,9 +122,11 @@ export function SupervisorChatSurface({
   const language = resolveMailLanguage();
   const labels = LABELS[language];
   const [sessions, setSessions] = useState<readonly SupervisorSession[]>([]);
+  const clicked = useSupervisorChatLink();
+  const threadId = clicked ?? routed;
   const linked = threadId?.startsWith("pane:") ? threadId.slice(5).split("/") : null;
   const [selected, setSelected] = useState(linked?.[0] ?? DEFAULT_PANE_SESSION);
-  const focusRequest = linked?.[1] ?? null;
+  const [focusRequest, setFocusRequest] = useState(linked?.[1] ?? null);
   const [records, setRecords] = useState<readonly SupervisorMessageRecord[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
@@ -135,9 +138,15 @@ export function SupervisorChatSurface({
 
   useEffect(() => {
     if (!threadId) return;
-    if (threadId.startsWith("pane:")) setSelected(threadId.slice(5).split("/")[0]!);
+    if (threadId.startsWith("pane:")) {
+      const [session, message] = threadId.slice(5).split("/");
+      setSelected(session!);
+      setFocusRequest(message ?? null);
+    }
     setHistoryOpen(!threadId.startsWith("pane:"));
-  }, [threadId]);
+    // A click is used once: the next one may name the same chat again.
+    if (threadId === clicked) queueMicrotask(() => setSupervisorChatLink(null));
+  }, [clicked, threadId]);
 
   useEffect(() => {
     if (!active) return;

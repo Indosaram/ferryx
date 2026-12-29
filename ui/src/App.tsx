@@ -154,6 +154,7 @@ import {
 } from "./lib/whatsNew";
 import { getCurrentVersion } from "./lib/updater";
 import { installCliLauncher } from "./lib/tauri";
+import { setSupervisorChatLink } from "./lib/supervisorChatLink";
 import { spawnFailureReason } from "./lib/recoveryReasonCopy";
 import { AgentValueMomentObserver } from "./components/star-nag/AgentValueMomentObserver";
 import { FeatureTipDialog } from "./components/feature-tips/FeatureTipDialog";
@@ -4615,6 +4616,10 @@ function WorkspaceApp({
   useAttentionNavigation(
     {
       onSelectActivityMode: selectActivityMode,
+      onNavigateSupervisorChat: (target) => {
+        setSupervisorChatLink(target.threadId);
+        selectActivityMode("supervisor");
+      },
       onNavigateSession: (target) => {
         const sessionRef = `${target.hostId}:${target.backendSessionId}`;
         const found = findSessionByBackendId(sessionRef, [
