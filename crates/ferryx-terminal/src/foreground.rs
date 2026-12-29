@@ -38,6 +38,12 @@ pub enum AgentProcessEdge {
 /// REPL) is released within a couple of seconds instead of never.
 const OTHER_RELEASE_LISTINGS: u8 = 2;
 
+/// How many successive listings one process whose arguments cannot be read keeps the answer
+/// unknown. An exec is over by the next listing; a process that stays unreadable (another
+/// user's) must not hold an agent that quit. The foreground observer asks for as many
+/// follow-up listings after an unknown answer, so an idle pane gets the final one too.
+pub const UNREAD_LISTINGS: u8 = 2;
+
 #[derive(Default)]
 pub struct ProcessTransition {
     /// The canonical agent observed since the last release, `None` once no agent owns the pane.
@@ -895,7 +901,9 @@ impl ProcessSnapshot {
         agent: &'a str,
     ) -> impl Iterator<Item = u32> + 'a {
         self.processes.iter().filter_map(move |process| {
-            let pid = process.pid.filter(|pid| *pid != leader)?;
+            let pid = process
+                .pid
+                .filter(|pid| *pid != leader && !process.exited)?;
             // SAFETY: getsid takes a plain pid and only reads kernel state.
             let session = unsafe { libc::getsid(pid as libc::pid_t) };
             (session == leader as libc::pid_t && runs_agent(process.command(), agent))
@@ -1292,11 +1300,6 @@ mod platform {
         Ok(observed)
     }
 
-    /// How many successive listings one process whose arguments cannot be read keeps the answer
-    /// unknown. An exec is over by the next listing; a process that stays unreadable (another
-    /// user's) must not hold an agent that quit.
-    const UNREAD_LISTINGS: u8 = 2;
-
     /// The pane's processes that may be an agent the last listing could not recognise, by pid and
     /// start time, and how many listings in a row showed each so.
     #[derive(Default)]
@@ -1372,7 +1375,11 @@ mod platform {
                 pid != Some(shell) && (parent == Some(shell) || pgid == Some(group) || on_pane);
             // A suspended/background agent is still alive: do not call shell ownership exit.
             if pgid == Some(group) || parent == Some(shell) {
-                if let Some(name) = agent_identity(process.command()) {
+                // An exited process still listed (nobody reaped it) is no longer an agent.
+                let agent = (!process.exited)
+                    .then(|| agent_identity(process.command()))
+                    .flatten();
+                if let Some(name) = agent {
                     agents.push((pid, parent, pgid == Some(group), name));
                 } else if pid != Some(shell) && process.may_hide_an_agent() {
                     unrecognised.push(process);
@@ -1529,11 +1536,28 @@ mod platform {
                 Some(Foreground::Shell)
             );
 
-            // A zombie runs nothing.
+            // A zombie runs nothing, whatever its name: neither an interpreter that may hide an
+            // agent nor an agent, under the shell or in the shell's own group.
             assert_eq!(
                 observe(&mut Unread::default(), 100, &listing(false, true)),
                 Some(Foreground::Shell)
             );
+            for (name, group) in [("claude", 300), ("claude", 100), ("codex", 100)] {
+                let mut rows = [
+                    row(100, 1, 100, pane, "-bash"),
+                    row(200, 100, group, pane, name),
+                ];
+                assert!(matches!(
+                    observe(&mut Unread::default(), 100, &rows),
+                    Some(Foreground::Agent { pid: 200, .. })
+                ));
+                rows[1].exited = true;
+                assert_eq!(
+                    observe(&mut Unread::default(), 100, &rows),
+                    Some(Foreground::Shell),
+                    "an exited {name} in group {group}"
+                );
+            }
         }
 
         #[test]
