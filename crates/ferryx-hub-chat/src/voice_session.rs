@@ -80,6 +80,7 @@ pub async fn respond(
         origin: origin.clone(),
         text: transcript.to_owned(),
         session: None,
+        cwd: None,
     };
     // Its own task: speech that interrupts this turn must not drop a half-stored message.
     let route = Arc::clone(messages);

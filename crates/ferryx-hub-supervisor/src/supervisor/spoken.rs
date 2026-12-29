@@ -12,7 +12,7 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 
 use super::messages::{
-    Accepted, Delivery, Message, MessageError, Messages, Origin, MESSAGE_UNKNOWN,
+    Accepted, Message, MessageError, MessageEvent, Messages, Origin, MESSAGE_UNKNOWN,
 };
 
 /// A settled message without a delivery (a steer whose outcome is unknown) is still noticed.
@@ -47,7 +47,7 @@ impl Drop for Claim {
 /// waits for the reply of the same turn. `results` is subscribed before the message was submitted.
 pub async fn reply(
     messages: &Messages,
-    mut results: broadcast::Receiver<Delivery>,
+    mut results: broadcast::Receiver<MessageEvent>,
     accepted: &Accepted,
     origin: &Origin,
 ) -> Result<Option<Message>, MessageError> {
@@ -152,6 +152,7 @@ mod tests {
             },
             text: text.to_owned(),
             session: None,
+            cwd: None,
         }
     }
 
