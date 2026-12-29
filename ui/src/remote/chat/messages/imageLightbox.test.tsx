@@ -101,4 +101,24 @@ describe("image lightbox", () => {
     fireEvent.click(thumbnail);
     expect(screen.getByTestId("expanded-image-dialog")).toBeInTheDocument();
   });
+
+  it("shows the preview until the original arrives and saves only the original", () => {
+    const onSaveImage = vi.fn();
+    const view = (original: string | null, request = vi.fn(() => original)) => (
+      <ImageActionsProvider actions={{ onSaveImage }}>
+        <ZoomableImage src="blob:preview" originalSrc={request} thumbnailTestId="chat-image" />
+      </ImageActionsProvider>
+    );
+    const request = vi.fn(() => null);
+    const { rerender } = render(view(null, request));
+    expect(request).not.toHaveBeenCalled();
+
+    fireEvent.contextMenu(screen.getByTestId("chat-image"));
+    expect(request).toHaveBeenCalled();
+    expect(screen.getByTestId("image-save")).toBeDisabled();
+
+    rerender(view("blob:original"));
+    fireEvent.click(screen.getByTestId("image-save"));
+    expect(onSaveImage.mock.calls[0]?.[0]).toBe("blob:original");
+  });
 });

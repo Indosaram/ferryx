@@ -24,7 +24,9 @@ pub const MACHINE_HISTORY_CHUNK_BYTES: usize = 256 * 1024;
 // 1. Wire transmission: Each serialized grid frame is bounded by 128 KiB
 //    including WebSocket frame header overhead (`WS_HEADER_BYTES = 10`). Every
 //    emitted text frame charges its wire size (`text.len() + 10`) against
-//    `MachineReceiver`'s 1 MiB semaphore budget until flushed to the wire.
+//    `MachineReceiver`'s 1 MiB semaphore budget until flushed to the wire. A frame
+//    that finds the budget full of queued output is sent uncharged: at most one is
+//    in flight per viewer, and the overflow that follows only resynchronizes it.
 // 2. Resident mirror memory: `RemoteTerminalMirror` retains baseline runs in
 //    `last_lines` for differential encoding, strictly bounded by the geometry
 //    ceiling (`REMOTE_GRID_MAX_COLS = 512` x `REMOTE_GRID_MAX_ROWS = 256`), while

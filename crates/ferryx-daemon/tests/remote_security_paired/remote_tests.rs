@@ -2745,6 +2745,53 @@ async fn test_daemon_remote_worktree_selection_then_grid_terminal_control() {
     server_task.abort();
 }
 
+/// A viewer that lagged while the ring still holds everything it missed is continued, not cleared.
+#[tokio::test]
+async fn test_legacy_terminal_socket_lag_without_a_gap_does_not_reset_the_viewer() {
+    let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+    command.arg("-c");
+    command.arg("sleep 30");
+    let harness = GridSocketTestHarness::start(command, 80, 24).await;
+    let bound = std::time::Duration::from_secs(5);
+    let hub = harness.terminal_service.output_hub();
+    hub.publish(&harness.session_id, b"BEFORE".to_vec())
+        .expect("publish history");
+    let path = format!("/api/v1/terminal/{}", harness.session_id);
+    let mut stream = tokio::time::timeout(
+        bound,
+        open_ws_stream(harness.addr, &path, Some(&harness.token)),
+    )
+    .await
+    .expect("timed out opening legacy websocket");
+
+    // No await between publishes on this single-threaded runtime, so the socket's receiver lags.
+    for index in 0..200 {
+        hub.publish(
+            &harness.session_id,
+            format!("chunk-{index:04};").into_bytes(),
+        )
+        .expect("publish output");
+    }
+    let mut received = Vec::new();
+    while !received.ends_with(b"chunk-0199;") {
+        let frame = tokio::time::timeout(bound, read_server_ws_frame(&mut stream))
+            .await
+            .expect("timed out waiting for the caught-up output");
+        let ServerWebSocketFrame::Binary(bytes) = frame else {
+            panic!("legacy terminal socket must emit Binary");
+        };
+        let metadata_end = bytes
+            .iter()
+            .position(|byte| *byte == 0x07)
+            .expect("metadata");
+        received.extend_from_slice(&bytes[metadata_end + 1..]);
+    }
+    let expected: String = (0..200).map(|index| format!("chunk-{index:04};")).collect();
+    assert_eq!(received, format!("BEFORE{expected}").into_bytes());
+
+    harness.stop().await;
+}
+
 #[tokio::test]
 async fn test_remote_terminal_forced_lag_replays_with_explicit_gap_and_sequence_metadata() {
     let pty = Arc::new(crate::terminal::PtyManager::new());

@@ -54,7 +54,7 @@ async fn timeout_message(socket: &mut Socket) -> Option<Message> {
 }
 
 #[tokio::test]
-async fn machine_socket_disconnects_when_held_output_exceeds_byte_budget() {
+async fn machine_socket_catches_up_when_held_output_exceeds_byte_budget() {
     // Given an actual authenticated gateway, owned PTYs and attached sockets.
     let (root, owner) = tokio::task::spawn_blocking(|| {
         let root = tempfile::tempdir().unwrap();
@@ -95,22 +95,26 @@ async fn machine_socket_disconnects_when_held_output_exceeds_byte_budget() {
         // When two unequal chunks queue with the real WS consumer held. No await
         // occurs between publishes, so this is independent of TCP buffer timing.
         for size in [700_000, 400_000] { backend.output_hub().publish(id, vec![b'x'; size]).unwrap(); }
-        let closed = tokio::time::timeout(DEADLINE, async {
-            let mut payload = 0;
-            while let Some(message) = timeout_message(&mut held).await {
-                match message {
-                    Message::Binary(frame) => {
-                        payload += decode_frame(&frame).unwrap().terminal_bytes.len();
-                        if payload >= 1_100_000 { return false; }
-                    }
-                    Message::Close(_) => return true,
-                    _ => {}
+        // Then this consumer keeps its socket and is caught up behind a gap within the budget.
+        let caught_up = tokio::time::timeout(DEADLINE, async {
+            loop {
+                let Some(Message::Binary(frame)) = timeout_message(&mut held).await else { continue };
+                let frame = decode_frame(&frame).unwrap();
+                if matches!(frame.metadata, ferryx_lib::remote::terminal_wire::Metadata::Output { gap: Some(_), .. }) {
+                    break frame.terminal_bytes.len();
                 }
             }
-            true
         }).await.unwrap();
-        // Then overflow disconnects this consumer, not its original process.
-        assert!(closed, "real machine socket delivered 1100000 queued payload bytes instead of disconnecting");
+        assert!(caught_up > 100_000 && caught_up < 1_100_000, "caught up with {caught_up} bytes");
+        held.send(Message::Binary(b"printf '\\nA10_%s:END\\n' HELD\r".to_vec().into())).await.unwrap();
+        tokio::time::timeout(DEADLINE, async {
+            let mut bytes = Vec::new();
+            while !String::from_utf8_lossy(&bytes).contains("A10_HELD:END") {
+                if let Some(Message::Binary(frame)) = timeout_message(&mut held).await {
+                    bytes.extend_from_slice(decode_frame(&frame).unwrap().terminal_bytes);
+                }
+            }
+        }).await.unwrap();
         assert_eq!(backend.get_session(id).unwrap().pid(), Some(original_pid));
         sibling.send(Message::Binary(b"printf '\\nA10_%s:%s:END\\n' SIBLING \"$$\"\r".to_vec().into())).await.unwrap();
         let proof = tokio::time::timeout(DEADLINE, async {
@@ -131,7 +135,7 @@ async fn machine_socket_disconnects_when_held_output_exceeds_byte_budget() {
         let replay = decode_frame(&frame).unwrap();
         assert!(matches!(replay.metadata, ferryx_lib::remote::terminal_wire::Metadata::Replay { gap: Some(_), .. }));
         assert_eq!(backend.get_session(id).unwrap().pid(), Some(original_pid));
-        eprintln!("A10_OUTPUT_SOCKET original_pid={original_pid} sibling_pid={proof} unequal_pending=1100000 overflow_closed=true reconnect_gap=true");
+        eprintln!("A10_OUTPUT_SOCKET original_pid={original_pid} sibling_pid={proof} unequal_pending=1100000 overflow_caught_up=true reconnect_gap=true");
     }).catch_unwind().await;
     state
         .auth_manager

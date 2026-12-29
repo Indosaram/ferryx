@@ -735,6 +735,8 @@ pub struct AgentEventBus {
     /// Latest observed `provider_session_id` per PTY session, populated from agent hooks and
     /// session discovery probes. Used to enforce `expected_conversation_id` preconditions.
     provider_sessions: Mutex<HashMap<String, String>>,
+    /// The permission requests each session's agent holds open, as its extension last reported.
+    permissions: Mutex<HashMap<String, Vec<ferryx_remote_chat::types::PendingPermission>>>,
     /// The agent each pane holds now, as the daemon last said, with whether it finished starting.
     agents: Mutex<HashMap<String, AgentPresence>>,
     /// Counts agent arrivals, so each one is told apart from the next in the same pane.
@@ -996,6 +998,7 @@ impl AgentEventBus {
             now_ms,
             leases: Mutex::new(HashMap::new()),
             provider_sessions: Mutex::new(HashMap::new()),
+            permissions: Mutex::new(HashMap::new()),
             agents: Mutex::new(HashMap::new()),
             arrivals: std::sync::atomic::AtomicU64::new(0),
             child_results: Mutex::new(HashMap::new()),
@@ -1020,6 +1023,24 @@ impl AgentEventBus {
     /// Subscribe to structured child result reports published from now on.
     pub fn subscribe_child_results(&self) -> broadcast::Receiver<ChildResultReport> {
         self.child_result_tx.subscribe()
+    }
+
+    /// Replaces the permission requests the session's agent says it holds open.
+    pub fn set_permissions(
+        &self,
+        session_id: &str,
+        pending: Vec<ferryx_remote_chat::types::PendingPermission>,
+    ) {
+        let mut permissions = self.permissions.lock();
+        if pending.is_empty() {
+            permissions.remove(session_id);
+        } else {
+            permissions.insert(session_id.to_string(), pending);
+        }
+    }
+
+    pub fn permissions(&self, session_id: &str) -> Vec<ferryx_remote_chat::types::PendingPermission> {
+        self.permissions.lock().get(session_id).cloned().unwrap_or_default()
     }
 
     /// Records (or clears, when `None` or empty) the latest observed `provider_session_id` for a
@@ -1052,6 +1073,7 @@ impl AgentEventBus {
         if !present {
             if self.agents.lock().remove(session_id).is_some() {
                 self.provider_sessions.lock().remove(session_id);
+                self.permissions.lock().remove(session_id);
             }
             return;
         }
@@ -1084,6 +1106,7 @@ impl AgentEventBus {
     pub fn agent_left(&self, session_id: &str) {
         self.agents.lock().remove(session_id);
         self.provider_sessions.lock().remove(session_id);
+        self.permissions.lock().remove(session_id);
     }
 
     /// Whether the agent holding `session_id` finished starting: it was read idle, with no prompt,
@@ -1452,6 +1475,7 @@ impl AgentEventBus {
         log.retained.retain(|row| row.session_id != session_id);
         drop(log);
         self.provider_sessions.lock().remove(session_id);
+        self.permissions.lock().remove(session_id);
         self.agents.lock().remove(session_id);
         self.lines.lock().newest.remove(session_id);
         let input = self.inputs.lock().sessions.remove(session_id).is_some();
@@ -2794,6 +2818,7 @@ pub fn classify_screen(
     text: &str,
     title: &str,
     quiet_elapsed: bool,
+    permissions: &[ferryx_remote_chat::types::PendingPermission],
 ) -> ObservationDraft {
     let detection = ferryx_agent_detect::default_engine().detect(
         &ferryx_agent_detect::ScreenInput {
@@ -2811,7 +2836,10 @@ pub fn classify_screen(
         ferryx_remote_chat::prompts_core::reference_open_prompt(
             agent,
             text,
-            &ferryx_remote_chat::prompts_core::ReferencePromptSession::default(),
+            &ferryx_remote_chat::prompts_core::ReferencePromptSession {
+                permissions,
+                ..Default::default()
+            },
         )
     });
     let mut status = derive_status(
@@ -2834,17 +2862,25 @@ pub fn classify_screen(
         status.source = AgentStateSource::Screen;
     }
     let revision = ferryx_remote_chat::screen::reference_screen_revision(cols, rows, text);
-    let pending = match open {
-        Some(ferryx_remote_chat::prompts_core::ReferenceOpenPrompt::Card(card)) => Some(*card),
-        Some(ferryx_remote_chat::prompts_core::ReferenceOpenPrompt::Unreadable) | None => None,
-    };
+    // A dialog only the terminal can answer is still its own prompt and episode.
+    let terminal_only = matches!(
+        open,
+        Some(ferryx_remote_chat::prompts_core::ReferenceOpenPrompt::Unreadable(_))
+    );
+    let pending = open.map(ferryx_remote_chat::prompts_core::ReferenceOpenPrompt::into_prompt);
     ObservationDraft {
         session_id: String::new(),
         state: status.state,
         state_source: status.source,
         tier: status.tier,
         prompt_id: pending.as_ref().map(|prompt| prompt.id.clone()),
-        kind: pending.map(|prompt| prompt_kind(&prompt.kind)),
+        kind: pending.map(|prompt| {
+            if terminal_only {
+                ferryx_remote_chat::prompts_core::REFERENCE_PROMPT_TERMINAL_ONLY.to_string()
+            } else {
+                prompt_kind(&prompt.kind)
+            }
+        }),
         screen_revision: Some(revision),
         workspace_id: None,
         outcome: provider.and_then(|report| report.outcome),
@@ -3236,10 +3272,10 @@ mod tests {
 
     #[test]
     fn quiet_time_makes_a_screen_only_unknown_idle_and_leaves_a_provider_alone() {
-        let quiet = classify_screen(None, 80, 24, "hello", "", true);
+        let quiet = classify_screen(None, 80, 24, "hello", "", true, &[]);
         assert_eq!(quiet.state, AgentControlState::Idle);
         assert_eq!(quiet.state_source, AgentStateSource::Screen);
-        let fresh = classify_screen(None, 80, 24, "hello", "", false);
+        let fresh = classify_screen(None, 80, 24, "hello", "", false, &[]);
         assert_eq!(fresh.state, AgentControlState::Unknown);
 
         let provider = ProviderReport {
@@ -3249,7 +3285,7 @@ mod tests {
             detail: None,
             outcome: None,
         };
-        let held = classify_screen(Some(&provider), 80, 24, "hello", "", true);
+        let held = classify_screen(Some(&provider), 80, 24, "hello", "", true, &[]);
         assert_eq!(held.state, AgentControlState::Working);
         assert_eq!(held.state_source, AgentStateSource::Provider);
         assert_eq!(held.tier, AgentTier::Native);
@@ -3260,7 +3296,7 @@ mod tests {
         let screen = include_str!(
             "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
         );
-        let reading = classify_screen(None, 100, 30, screen, "", true);
+        let reading = classify_screen(None, 100, 30, screen, "", true, &[]);
         assert_eq!(reading.state, AgentControlState::Blocked);
         assert!(reading.prompt_id.is_some(), "the approval card has an id");
         assert_eq!(reading.kind.as_deref(), Some("approval"));
@@ -3278,7 +3314,7 @@ mod tests {
         let screen = include_str!(
             "../../../crates/ferryx-remote-chat/src/fixtures/prompt-omo/maho-approval.screen"
         );
-        let reading = classify_screen(Some(&provider), 120, 32, screen, "", false);
+        let reading = classify_screen(Some(&provider), 120, 32, screen, "", false, &[]);
         assert_eq!(reading.state, AgentControlState::Blocked);
         assert_eq!(reading.kind.as_deref(), Some("approval"));
     }

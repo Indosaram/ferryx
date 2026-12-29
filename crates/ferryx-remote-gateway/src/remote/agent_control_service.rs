@@ -531,11 +531,8 @@ async fn observe_entry(
         {
             let identity = reference_chat_identity(state, &target, Some(agent)).await;
             let session = reference_chat_prompt_session(state, &identity).await;
-            let detected = reference_prompts::detect_reference_prompt_in_session(
-                agent,
-                &snapshot.text,
-                &session.borrow(),
-            );
+            let detected = reference_prompts::reference_open_prompt(agent, &snapshot.text, &session.borrow())
+            .map(reference_prompts::ReferenceOpenPrompt::into_prompt);
             // Two occurrences that both claim this pane, card and revision cannot be told apart, so
             // the read fails typed here rather than recording or settling either durable row.
             reference_prompts::reference_prompt_occurrence_after_restart(
@@ -3705,7 +3702,10 @@ pub fn prompt_view(
         options,
         kind,
         needs_confirmation,
-        answer_status: None,
+        // Only the terminal can answer it: said here so it never reads as "no prompt".
+        answer_status: (prompt.answer_status.as_deref()
+            == Some(reference_prompts::REFERENCE_PROMPT_TERMINAL_ONLY))
+        .then(|| reference_prompts::REFERENCE_PROMPT_TERMINAL_ONLY.to_string()),
     })
 }
 
@@ -3878,11 +3878,8 @@ async fn card_for_reader(
     let identity = reference_chat_identity(state, target, Some(agent)).await;
     let session =
         reference_chat_prompt_session_for_screen(state, &identity, agent, &screen.text).await;
-    let detected = reference_prompts::detect_reference_prompt_in_session(
-        agent,
-        &screen.text,
-        &session.borrow(),
-    );
+    let detected = reference_prompts::reference_open_prompt(agent, &screen.text, &session.borrow())
+        .map(reference_prompts::ReferenceOpenPrompt::into_prompt);
     reference_prompts::reference_prompt_occurrence_after_restart(
         state,
         session_id,
@@ -4287,11 +4284,8 @@ pub async fn prompt_get(
         let session =
             reference_chat_prompt_session_for_screen(state, &identity, &agent, &snapshot.text)
                 .await;
-        let prompt = reference_prompts::detect_reference_prompt_in_session(
-            &agent,
-            &snapshot.text,
-            &session.borrow(),
-        );
+        let prompt = reference_prompts::reference_open_prompt(&agent, &snapshot.text, &session.borrow())
+            .map(reference_prompts::ReferenceOpenPrompt::into_prompt);
         let prompt = reference_prompts::reference_prompt_occurrence_after_restart(
             state,
             session_id,

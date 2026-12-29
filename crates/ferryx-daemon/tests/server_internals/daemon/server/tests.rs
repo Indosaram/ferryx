@@ -4960,3 +4960,13 @@ async fn test_legacy_peer_attach_session_receiver_drop_terminates_reader() {
 
     legacy_daemon.await.unwrap();
 }
+
+#[test]
+fn an_agent_pane_never_answers_its_own_prompt_or_any_approval() {
+    use crate::daemon::server::request_dispatch::prompt_answer_refusal;
+    // (caller in an agent pane or unplaceable, the target is its own pane, the prompt is a question)
+    assert!(prompt_answer_refusal(true, true, true).is_some(), "its own question");
+    assert!(prompt_answer_refusal(true, true, false).is_some(), "its own approval");
+    assert!(prompt_answer_refusal(true, false, false).is_some(), "another pane's approval");
+    assert!(prompt_answer_refusal(true, false, true).is_none(), "a child's question");
+}

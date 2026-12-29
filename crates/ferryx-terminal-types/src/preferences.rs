@@ -15,19 +15,24 @@ pub const DEFAULT_SCROLLBACK_LINES: usize = 50_000;
 /// cannot hide inside this number.
 pub const DEFAULT_SCROLLBACK_BUDGET_BYTES: usize = 1536 * 1024 * 1024; // 1.5 GiB
 /// Smallest retained history a session may be trimmed to. Also the admission unit: the daemon
-/// admits `budget / MIN_SESSION_HISTORY_BYTES` sessions (192 at the default budget) instead of
+/// admits `budget / MIN_SESSION_HISTORY_BYTES` sessions (307 at the default budget) instead of
 /// ever admitting one with a silent zero-history allotment.
-pub const MIN_SESSION_HISTORY_BYTES: usize = 8 * 1024 * 1024;
+pub const MIN_SESSION_HISTORY_BYTES: usize = 5 * 1024 * 1024;
+/// A session's whole daemon footprint stays within 10 MiB, images included: this history, the
+/// screen mirror's scrollback (2 MiB) and decoded images (0.5 MiB for each of its two screens),
+/// the recovery ring (0.5 MiB), the output broadcast (1 MiB of 16 KiB reads) and the reads queued
+/// for the hub (0.5 MiB).
+///
 /// Largest retained history one session may hold however few sessions share the budget: the
 /// per-session ceiling is `min(budget / live_sessions, MAX_SESSION_HISTORY_BYTES)`, floored at
 /// [`MIN_SESSION_HISTORY_BYTES`]. Without it a lone busy session could pin the whole 1.5 GiB.
-pub const MAX_SESSION_HISTORY_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_SESSION_HISTORY_BYTES: usize = 5 * 1024 * 1024;
 /// libghostty-vt's own `max_scrollback_bytes` default (~10 KiB, ~300-500 lines). `lifecycle.rs`
 /// sets that option from the budget instead of unsetting it; every per-session byte ceiling the
 /// budget derives must stay above this value, or the pruning that motivated the change returns.
 pub const LIBGHOSTTY_DEFAULT_SCROLLBACK_BYTES: usize = 10_000;
 /// Sessions the default budget admits: `floor(DEFAULT_SCROLLBACK_BUDGET_BYTES /
-/// MIN_SESSION_HISTORY_BYTES)` = 192. It is derived, not configured separately, so changing the
+/// MIN_SESSION_HISTORY_BYTES)` = 307. It is derived, not configured separately, so changing the
 /// budget changes the limit coherently; a deployment with a smaller budget gets a proportionally
 /// lower limit rather than an undefined state.
 pub const MAX_CONCURRENT_SESSIONS: usize =
@@ -123,15 +128,10 @@ pub fn configured_max_session_history() -> usize {
 /// The retained-scrollback ceiling a freshly created native terminal starts with, before the
 /// output hub narrows it to its session's share. `create_native_terminal` sets the byte option to
 /// this instead of leaving it unset, so even a parser built outside a session's accounting is
-/// bounded rather than unbounded. It is the per-session cap, never the whole daemon budget: a GUI
-/// pane parser lives outside the hub's accounting and is never narrowed afterwards, and the
-/// 50,000-line preference still applies beneath it.
-pub const NATIVE_SCROLLBACK_CEILING_BYTES: usize =
-    if MAX_SESSION_HISTORY_BYTES < DEFAULT_SCROLLBACK_BUDGET_BYTES {
-        MAX_SESSION_HISTORY_BYTES
-    } else {
-        DEFAULT_SCROLLBACK_BUDGET_BYTES
-    };
+/// bounded rather than unbounded. It is not `MAX_SESSION_HISTORY_BYTES`:
+/// a GUI pane parser lives in the app, outside the daemon session's accounting, and has to hold the
+/// 50,000-line preference that applies beneath it.
+pub const NATIVE_SCROLLBACK_CEILING_BYTES: usize = 64 * 1024 * 1024;
 
 /// The hard lower bound for any per-session byte ceiling: strictly above libghostty-vt's ~10 KiB
 /// default, because `lifecycle.rs` replaces that default precisely to stop its premature pruning.
