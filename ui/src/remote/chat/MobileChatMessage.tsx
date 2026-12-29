@@ -46,6 +46,7 @@ import type {
   ReferenceTurnMeta,
   ReferenceTurnSource,
 } from "./referenceTypes";
+import { CHAT_COPY } from "./chatCopy";
 
 export interface MobileChatMessageProps {
   id: string;
@@ -309,7 +310,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
   const metaRow = <MessageActionsBar copyText={copyText} formattedTime={formattedTime} />;
 
   const turnLabel = [
-    isRuntime ? "Runtime message" : isUser ? "You" : role === "system" ? "System" : "Assistant",
+    isRuntime ? CHAT_COPY.runtimeMessage : isUser ? CHAT_COPY.you : role === "system" ? CHAT_COPY.system : CHAT_COPY.assistant,
     formattedTime,
   ]
     .filter(Boolean)
@@ -552,7 +553,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
                   workExpanded && "rotate-90",
                 )}
               />
-              <span>Worked for <WorkedDuration startedAt={durationStartedAt} fallback={settledDurationLabel} /></span>
+              <span>{CHAT_COPY.workedFor} <WorkedDuration startedAt={durationStartedAt} fallback={settledDurationLabel} /></span>
             </button>
           )}
 

@@ -16,19 +16,25 @@ import type { ActionKind } from '../../lib/supervisorPanel/contract';
 import { cn } from '../../lib/cn';
 import { SUPERVISOR_COPY } from './copy';
 import type { ActionLogLine, ActionLogProps } from './types';
+import { localized, resolveMailLanguage } from '../../mail/app/i18n/language';
 
 const LINK =
   'rounded-sm text-muted-foreground underline underline-offset-2 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
 
-const KIND_ICON: Record<ActionKind, { icon: LucideIcon; label: string; tone: string }> = {
-  answered: { icon: MessageSquare, label: 'Answered', tone: 'text-status-working' },
-  retried: { icon: RotateCw, label: 'Retried', tone: 'text-status-working' },
-  resumed: { icon: Play, label: 'Resumed', tone: 'text-status-working' },
-  cancelled: { icon: Ban, label: 'Cancelled', tone: 'text-muted-foreground' },
-  stopped: { icon: Square, label: 'Stopped', tone: 'text-muted-foreground' },
-  ruleChanged: { icon: SlidersHorizontal, label: 'Rule changed', tone: 'text-muted-foreground' },
-  finished: { icon: CircleCheck, label: 'Finished', tone: 'text-status-success' },
-  escalated: { icon: TriangleAlert, label: 'Escalated', tone: 'text-status-warning' },
+const KIND_LABEL = localized<Record<ActionKind, string>>({
+  en: { answered: 'Answered', retried: 'Retried', resumed: 'Resumed', cancelled: 'Cancelled', stopped: 'Stopped', ruleChanged: 'Rule changed', finished: 'Finished', escalated: 'Escalated' },
+  ko: { answered: '답함', retried: '재시도함', resumed: '다시 시작함', cancelled: '취소함', stopped: '중지함', ruleChanged: '규칙 바꿈', finished: '끝남', escalated: '보고함' },
+});
+
+const KIND_ICON: Record<ActionKind, { icon: LucideIcon; tone: string }> = {
+  answered: { icon: MessageSquare, tone: 'text-status-working' },
+  retried: { icon: RotateCw, tone: 'text-status-working' },
+  resumed: { icon: Play, tone: 'text-status-working' },
+  cancelled: { icon: Ban, tone: 'text-muted-foreground' },
+  stopped: { icon: Square, tone: 'text-muted-foreground' },
+  ruleChanged: { icon: SlidersHorizontal, tone: 'text-muted-foreground' },
+  finished: { icon: CircleCheck, tone: 'text-status-success' },
+  escalated: { icon: TriangleAlert, tone: 'text-status-warning' },
 };
 
 /**
@@ -55,7 +61,7 @@ export function LogLine({ line, touch, onUndo }: { line: ActionLogLine; touch?: 
       />
       <span
         role="img"
-        aria-label={kind.label}
+        aria-label={KIND_LABEL[line.kind]}
         className={cn('relative grid size-5 shrink-0 place-items-center rounded-full border border-border bg-muted', kind.tone)}
       >
         <Icon aria-hidden className="size-3" />
@@ -78,7 +84,7 @@ export function LogLine({ line, touch, onUndo }: { line: ActionLogLine; touch?: 
             type="button"
             aria-expanded={why}
             aria-controls={why ? basisId : undefined}
-            aria-label={`Why: ${line.summary}`}
+            aria-label={`${resolveMailLanguage() === 'ko' ? '이유' : 'Why'}: ${line.summary}`}
             onClick={() => setWhy((v) => !v)}
             className={cn(
               'inline-flex items-center gap-0.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
@@ -89,16 +95,16 @@ export function LogLine({ line, touch, onUndo }: { line: ActionLogLine; touch?: 
               aria-hidden
               className={cn('size-3 transition-transform motion-reduce:transition-none', why && 'rotate-90')}
             />
-            Why
+            {resolveMailLanguage() === 'ko' ? '이유' : 'Why'}
           </button>
           {line.undoable ? (
             <button
               type="button"
-              aria-label={`Undo: ${line.summary}`}
+              aria-label={`${SUPERVISOR_COPY.undo}: ${line.summary}`}
               onClick={() => onUndo(line.id)}
               className={cn(LINK, touch && 'min-h-11 min-w-11 px-2')}
             >
-              Undo
+              {SUPERVISOR_COPY.undo}
             </button>
           ) : null}
         </div>
@@ -135,7 +141,7 @@ export function ActionLog({ entries, touch, onUndo }: ActionLogProps) {
             onClick={() => setAll((v) => !v)}
             className={cn(LINK, touch ? 'min-h-11 min-w-11 px-2 text-sm' : 'text-xs')}
           >
-            {all ? 'Less' : `All ${entries.length}`}
+            {resolveMailLanguage() === 'ko' ? (all ? '접기' : `전체 ${entries.length}`) : all ? 'Less' : `All ${entries.length}`}
           </button>
         ) : null}
       </div>

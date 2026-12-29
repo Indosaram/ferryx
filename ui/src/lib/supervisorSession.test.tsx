@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { StopSupervisorDialog } from "../components/StopSupervisorDialog";
@@ -75,5 +75,27 @@ describe("the stop question in the app's own dialog (D-04)", () => {
     expect(screen.getByRole("dialog").contains(focused)).toBe(true);
     fireEvent.keyDown(focused, { key: "Escape" });
     await expect(second).resolves.toBe(false);
+  });
+
+  it("gives focus back to the control that opened it, after Escape and after Cancel", async () => {
+    render(
+      <>
+        <button type="button">Stop the supervisor</button>
+        <StopSupervisorDialog language="en" />
+      </>,
+    );
+    const opener = screen.getByRole("button", { name: "Stop the supervisor" });
+    for (const close of ["escape", "cancel"] as const) {
+      opener.focus();
+      let answer!: Promise<boolean>;
+      act(() => {
+        answer = confirmStopSupervisor(undefined, "en");
+      });
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
+      if (close === "escape") fireEvent.keyDown(document.activeElement as HTMLElement, { key: "Escape" });
+      else fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      await expect(answer).resolves.toBe(false);
+      await waitFor(() => expect(document.activeElement).toBe(opener));
+    }
   });
 });

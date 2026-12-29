@@ -25,6 +25,7 @@ import {
   type ReferencePromptAnswer,
 } from "./referenceTypes";
 import { referenceMentionPathOf, referenceMentionPathIsSafe, referenceAppendMention } from "./referenceFiles";
+import { CHAT_COPY } from "./chatCopy";
 
 /** The three mutually exclusive answer shapes, as the pinned module names them. */
 export type ReferenceTypedAnswer = ReferencePromptAnswer;
@@ -142,19 +143,19 @@ function range(prompt: ReferencePrompt): string {
 
 /** How a typed message answers this prompt: the composer's placeholder while it waits. */
 export function referenceAnswerHint(prompt: ReferencePrompt): string {
-  if (prompt.multiSelect) return "Type the numbers you choose, e.g. 1 3";
+  if (prompt.multiSelect) return CHAT_COPY.hintNumbers;
   // a free-form question (Codex's queue) has no options to number
-  if (referenceSelectableIndices(prompt).length === 0) return "Type your reply…";
+  if (referenceSelectableIndices(prompt).length === 0) return CHAT_COPY.hintReply;
   return prompt.customOptionIndex != null
-    ? `Type ${range(prompt)} or your own reply…`
-    : `Type ${range(prompt)} to choose…`;
+    ? CHAT_COPY.hintRangeOwn(range(prompt))
+    : CHAT_COPY.hintRange(range(prompt));
 }
 
 /** Why a message was not sent: the prompt takes only its options (answerFromText gave null). */
 export function referenceAnswerRefusal(prompt: ReferencePrompt): string {
   return prompt.multiSelect
-    ? "Choose with the option numbers above, e.g. 1 3."
-    : `Choose one of the options above: type ${range(prompt)}.`;
+    ? CHAT_COPY.refusalNumbers
+    : CHAT_COPY.refusalRange(range(prompt));
 }
 
 /** What pressed an answer in the card; `unknown` when the browser's click does not say. */

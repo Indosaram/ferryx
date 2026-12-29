@@ -28,7 +28,7 @@ import type { TranscriptSource } from '../../lib/supervisorPanel/useTranscript';
 import { toComposerResult } from './composerResult';
 import { SUPERVISOR_COPY, undoneNotice } from './copy';
 import { FeedbackLine, useLanePause, useSupervisorControls } from './controls';
-import { clockTime, elapsedLabel } from '../../lib/supervisorPanel/timeFormat';
+import { agoLabel, clockTime } from '../../lib/supervisorPanel/timeFormat';
 import { sessionTriageChips } from '../../lib/supervisorPanel/triageChips';
 import { needsYouCount as countNeedsYou } from '../../lib/supervisorPanel/model';
 import type { ActionLogLine, GlyphState, MentionOption } from './types';
@@ -89,7 +89,7 @@ export function logLine(entry: ActionView, nowMs: number): ActionLogLine {
     kind: entry.kind,
     summary: entry.summary,
     timeLabel: localTimeLabel(entry.createdAtMs),
-    ageLabel: age < 60_000 ? 'just now' : `${elapsedLabel(age)} ago`,
+    ageLabel: agoLabel(age),
     basis: entry.basis,
     unverified: entry.unverified,
     undoable: entry.undoable,

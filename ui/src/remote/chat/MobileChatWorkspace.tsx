@@ -64,6 +64,7 @@ import {
   snapshotViewport,
   type TimelineViewportSnapshot,
 } from "./workspace/timelineScrollAnchoring";
+import { CHAT_COPY } from "./chatCopy";
 export { FOLLOW_THRESHOLD_PX } from "./workspace/timelineScrollAnchoring";
 
 /**
@@ -839,7 +840,7 @@ const MobileChatWorkspaceBody: React.FC<
     const items: DecisionShelfItem[] = [];
     if (promptCard !== undefined && promptCard !== null) {
       const key = React.isValidElement(promptCard) && promptCard.key !== null ? String(promptCard.key) : "prompt";
-      items.push({ id: `prompt:${key}`, label: "Needs your answer", tone: "danger", content: promptCard });
+      items.push({ id: `prompt:${key}`, label: CHAT_COPY.needsYourAnswer, tone: "danger", content: promptCard });
     }
     return decisionCards === undefined ? items : [...items, ...decisionCards];
   }, [decisionCards, promptCard]);
@@ -1053,13 +1054,13 @@ const MobileChatWorkspaceBody: React.FC<
                   </>
                 ) : null}
                 <h2 className={cn("min-w-10 flex-1 truncate tracking-tight text-chat-foreground", dc.headerTitle)}>
-                  {headerTitle ?? "Chat"}
+                  {headerTitle ?? CHAT_COPY.chat}
                 </h2>
               </>
             ) : (
               <>
                 <h2 className={cn("truncate tracking-tight text-chat-foreground", dc.headerTitle)}>
-                  {headerTitle ?? "Chat"}
+                  {headerTitle ?? CHAT_COPY.chat}
                 </h2>
                 {resolvedHeaderSubtitle ? (
                   <span
@@ -1101,7 +1102,7 @@ const MobileChatWorkspaceBody: React.FC<
           {onOpenTerminal && (
             <span
               role="group"
-              aria-label="View"
+              aria-label={CHAT_COPY.view}
               className={cn(
                 "flex items-center rounded-lg bg-chat-surface-hover p-0.5",
                 dc.headerViewSwitch,
@@ -1116,13 +1117,13 @@ const MobileChatWorkspaceBody: React.FC<
               <button
                 type="button"
                 data-testid="open-terminal-button"
-                aria-label="Open the terminal for this session"
-                title="Open the terminal for this session"
+                aria-label={CHAT_COPY.openTerminal}
+                title={CHAT_COPY.openTerminal}
                 onClick={onOpenTerminal}
                 className="flex h-full items-center gap-1 rounded-md px-2.5 text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
                 <TerminalIcon className="size-3.5" aria-hidden="true" />
-                <span>Terminal</span>
+                <span>{CHAT_COPY.terminal}</span>
               </button>
             </span>
           )}

@@ -1,4 +1,10 @@
 import { groupOf, isDemandLive } from "./sessionAttention";
+import { localized } from "../../mail/app/i18n/language";
+
+const ROW_STATUS = localized({
+  en: { failed: "Failed", waiting: "Waiting", retrying: "Retrying", unknown: "status unknown" },
+  ko: { failed: "실패", waiting: "대기", retrying: "재시도 중", unknown: "상태 모름" },
+});
 import type { FleetSession, PanelSnapshot, SessionRef } from "./contract";
 import type { PanelView } from "./model";
 import { elapsedSince } from "./timeFormat";
@@ -60,7 +66,7 @@ export function buildAllSessionsList(
         title: session.title,
         hostLabel: session.hostLabel,
         detail: rowDetail(session.hostLabel, pathTail, age),
-        statusLabel: failed ? "Failed" : "Waiting",
+        statusLabel: failed ? ROW_STATUS.failed : ROW_STATUS.waiting,
         glyph: failed ? "failed" : "needs",
         bucket: "waiting",
         retrying: false,
@@ -74,7 +80,7 @@ export function buildAllSessionsList(
         title: session.title,
         hostLabel: session.hostLabel,
         detail: handling.summary,
-        statusLabel: "Retrying",
+        statusLabel: ROW_STATUS.retrying,
         glyph: "working",
         bucket: "running",
         retrying: true,
@@ -104,7 +110,7 @@ export function buildAllSessionsList(
       title: session.title,
       hostLabel: session.hostLabel,
       detail: isUnknown
-        ? `${session.hostLabel} · status unknown`
+        ? `${session.hostLabel} · ${ROW_STATUS.unknown}`
         : rowDetail(session.hostLabel, pathTail, age),
       statusLabel: null,
       glyph,

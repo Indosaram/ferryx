@@ -63,6 +63,7 @@ import {
   planPartMarkdown,
   tailLines,
 } from "./messages/partKinds";
+import { CHAT_COPY } from "./chatCopy";
 
 export type ActivityState = "thinking" | "running_tool" | "waiting_for_input" | "idle";
 
@@ -86,10 +87,10 @@ export const ActivityIndicator: React.FC<ActivityIndicatorProps> = ({
   if (state === "idle") return null;
 
   const config = {
-    thinking: { text: label || "Thinking…", textColor: "text-chat-foreground-secondary", working: true },
-    running_tool: { text: label || "Running a tool…", textColor: "text-chat-foreground-secondary", working: true },
+    thinking: { text: label || CHAT_COPY.thinking, textColor: "text-chat-foreground-secondary", working: true },
+    running_tool: { text: label || CHAT_COPY.runningTool, textColor: "text-chat-foreground-secondary", working: true },
     // the agent needs the user: the warning ink, never the "all fine" green
-    waiting_for_input: { text: label || "Waiting for you", textColor: "text-status-warning", working: false },
+    waiting_for_input: { text: label || CHAT_COPY.waitingForYou, textColor: "text-status-warning", working: false },
   }[state];
 
   // thinking, tool and waiting share one slot: a change of state or label crossfades in place,
@@ -429,10 +430,10 @@ export const ThinkingBlock: React.FC<{
   const isProse = source === "prose";
   const live = streaming && !isProse;
   const phase = live
-    ? "Thinking…"
+    ? CHAT_COPY.thinking
     : thoughtMs === null
-      ? "Thought"
-      : `Thought for ${formatDurationCompact(thoughtMs, false)}`;
+      ? CHAT_COPY.thought
+      : CHAT_COPY.thoughtFor(formatDurationCompact(thoughtMs, false));
 
   const labelNode = isProse ? (
     <>

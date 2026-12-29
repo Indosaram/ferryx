@@ -11,6 +11,7 @@ import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, fireEvent } from "@testing-library/react";
 import { MobileChatComposer } from "./MobileChatComposer";
+import { writeMailLanguageOverride } from "../../mail/app/i18n/language";
 import type { VoiceConversationProps } from "../../components/supervisor/VoiceConversationButton";
 import type { ReferenceFileReceipt } from "./referenceTypes";
 
@@ -507,6 +508,26 @@ describe("MobileChatComposer", () => {
     expect(onRetryQueued).toHaveBeenCalledWith("q2");
     fireEvent.click(screen.getByTestId("queued-follow-up-cancel-q2"));
     expect(onCancelQueued).toHaveBeenCalledWith("q2");
+  });
+
+  it("says why a queued row waits on an unrecognised screen, and never shows a code it does not know", () => {
+    const rows = [
+      { id: "q1", text: "first", state: "queued" as const, reason: "SCREEN_UNRECOGNIZED" },
+      { id: "q2", text: "second", state: "queued" as const, reason: "SOME_NEW_REASON" },
+    ];
+    const { unmount } = render(<MobileChatComposer onSend={vi.fn()} queuedMessages={rows} />);
+    expect(screen.getByTestId("queued-follow-up-q1")).toHaveTextContent("Open the pane and look");
+    expect(screen.getByTestId("queued-follow-up-q2")).not.toHaveTextContent("SOME_NEW_REASON");
+    expect(screen.getByTestId("queued-follow-up-q2")).toHaveTextContent("not sent yet");
+    unmount();
+    writeMailLanguageOverride("ko");
+    try {
+      render(<MobileChatComposer onSend={vi.fn()} queuedMessages={rows} />);
+      expect(screen.getByTestId("queued-follow-up-q1")).toHaveTextContent("패널을 열어 확인하세요");
+      expect(screen.getByTestId("queued-follow-up-q2")).toHaveTextContent("보내지 않고");
+    } finally {
+      writeMailLanguageOverride(null);
+    }
   });
 });
 

@@ -68,10 +68,35 @@ import { sessionTriageChips, type SessionTriageChips } from "./panelModel";
 import type { SupervisorNotice } from "./leaseFeed";
 import type { PanelState } from "./usePhonePanel";
 import { isHostUnknownError, userFacingError } from "../userFacingError";
+import { localized } from "../../mail/app/i18n/language";
+import { CHAT_COPY } from "../chat/chatCopy";
+
+const PHONE_COPY = localized({
+  en: {
+    unavailable: "The supervisor is not available on your computer yet.",
+    previousQuestion: "Previous question",
+    nextQuestion: "Next question",
+    questionOf: (index: number, count: number) => `Question ${index} of ${count} · swipe for more`,
+    seeAll: (count: number) => `See all ${count}`,
+    all: "All",
+    waiting: "Waiting",
+    running: "Running",
+  },
+  ko: {
+    unavailable: "아직 내 컴퓨터에서 수퍼바이저를 쓸 수 없습니다.",
+    previousQuestion: "이전 질문",
+    nextQuestion: "다음 질문",
+    questionOf: (index: number, count: number) => `질문 ${index}/${count} · 밀어서 더 보기`,
+    seeAll: (count: number) => `${count}개 모두 보기`,
+    all: "전체",
+    waiting: "대기",
+    running: "실행 중",
+  },
+});
 
 /** The panel's error sentence; a computer the relay no longer knows never shows the relay's text. */
 export function panelErrorText(state: PanelState): string {
-  if (state.kind !== "error") return "The supervisor is not available on your computer yet.";
+  if (state.kind !== "error") return PHONE_COPY.unavailable;
   return isHostUnknownError(state) ? userFacingError(state) : state.message;
 }
 
@@ -568,7 +593,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
               <div className="-my-1.5 flex items-center justify-center gap-2" data-testid="decision-pager">
                 <button
                   type="button"
-                  aria-label="Previous question"
+                  aria-label={PHONE_COPY.previousQuestion}
                   disabled={clampedDecisionIdx === 0}
                   onClick={() => setDecisionIdx(Math.max(0, clampedDecisionIdx - 1))}
                   className="grid size-11 place-items-center rounded-full text-chat-foreground-secondary transition-colors hover:text-chat-foreground disabled:opacity-30"
@@ -576,11 +601,11 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                   <ChevronLeft aria-hidden className="size-4" />
                 </button>
                 <span role="status" className="min-w-[8rem] text-center text-phone-label tabular-nums text-chat-foreground-secondary">
-                  {`Question ${clampedDecisionIdx + 1} of ${decisionCount} · swipe for more`}
+                  {PHONE_COPY.questionOf(clampedDecisionIdx + 1, decisionCount)}
                 </span>
                 <button
                   type="button"
-                  aria-label="Next question"
+                  aria-label={PHONE_COPY.nextQuestion}
                   disabled={clampedDecisionIdx >= decisionCount - 1}
                   onClick={() => setDecisionIdx(Math.min(decisionCount - 1, clampedDecisionIdx + 1))}
                   className="grid size-11 place-items-center rounded-full text-chat-foreground-secondary transition-colors hover:text-chat-foreground disabled:opacity-30"
@@ -651,7 +676,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                   onClick={() => goSessions("running")}
                   className={cn(ROW_BUTTON, PLAIN_DIVIDER, "min-h-11 text-phone-body text-chat-link")}
                 >
-                  {`See all ${runningSessions.length}`}
+                  {PHONE_COPY.seeAll(runningSessions.length)}
                 </button>
               ) : null}
             </div>
@@ -762,7 +787,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
           id: `decision:${decision.promptId}`,
           label: decision.sessionTitle
             ? `${decision.sessionTitle}${decision.hostLabel ? ` · ${decision.hostLabel}` : ""}`
-            : "Needs your answer",
+            : CHAT_COPY.needsYourAnswer,
           tone: decision.blocking ? "danger" : "warning",
           kind: decision.origin === "inboxAsk" || decision.origin === "inboxSecret" ? "question" : "approval",
           content: decisionNode(decision),
@@ -1007,9 +1032,9 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                 <div role="tablist" aria-label="Filter sessions" className="grid grid-cols-3 rounded-lg bg-chat-surface p-0.5">
                   {(
                     [
-                      ["all", `All · ${allSessions.length}`],
-                      ["waiting", `Waiting · ${waitingSessions.length}`],
-                      ["running", `Running · ${runningSessions.length}`],
+                      ["all", `${PHONE_COPY.all} · ${allSessions.length}`],
+                      ["waiting", `${PHONE_COPY.waiting} · ${waitingSessions.length}`],
+                      ["running", `${PHONE_COPY.running} · ${runningSessions.length}`],
                     ] as const
                   ).map(([key, label]) => (
                     <button
@@ -1091,7 +1116,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                           {entry.undoable ? (
                             <button
                               type="button"
-                              aria-label={`Undo: ${entry.summary}`}
+                              aria-label={`${SUPERVISOR_COPY.undo}: ${entry.summary}`}
                               onClick={() => void feedback.report(actions.undo(entry.id), undoneNotice(entry.summary))}
                               className="inline-flex min-h-11 shrink-0 items-center justify-center rounded-full bg-primary/15 px-3.5 text-sm font-semibold text-chat-link"
                             >

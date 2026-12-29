@@ -19,8 +19,9 @@ import type { HubMessenger } from "../../lib/supervisorModel";
 import { Backlog } from "./BacklogSection";
 import { Deliveries, DeliveryModes } from "./DeliveriesSection";
 import { Disclosure, FOCUS, HEADING, NumberSetting, type Refusal, type Save } from "./orchestrationParts";
+import { localized } from "../../mail/app/i18n/language";
 
-export const ORCHESTRATION_COPY = {
+const ORCHESTRATION_EN = {
   title: "Agents and parts",
   loading: "Loading agents…",
   unsupported: "The hub on this computer does not support parts yet. Update Ferryx on it.",
@@ -47,16 +48,44 @@ export const ORCHESTRATION_COPY = {
   noMessengers: "This hub has no messengers built in.",
   tryAgain: "Try again",
   offline: "The supervisor's computer cannot be reached right now.",
-} as const;
-
-const RULE_LABELS: Record<string, string> = {
-  push_branch: "Push a branch",
-  open_pr: "Open a pull request",
-  merge: "Merge",
-  deploy: "Deploy",
-  delete: "Delete",
-  spend: "Spend money",
 };
+
+export const ORCHESTRATION_COPY = localized<typeof ORCHESTRATION_EN>({
+  en: ORCHESTRATION_EN,
+  ko: {
+    title: "에이전트와 하위 작업",
+    loading: "에이전트 불러오는 중…",
+    unsupported: "이 컴퓨터의 허브는 아직 하위 작업을 지원하지 않습니다. 그 컴퓨터의 Ferryx를 업데이트하세요.",
+    empty: "아직 나뉜 명령이 없습니다. 명령 하나가 여러 하위 작업으로 나뉘면 여기에 표시됩니다.",
+    stop: "모두 중지",
+    resume: "다시 시작",
+    stopped: "모두 중지되었습니다. 다시 시작할 때까지 아무것도 시작하지 않습니다.",
+    elsewhere: "지금 연결할 수 없는 컴퓨터는 다시 연결될 때까지 이 예약 작업을 계속 실행할 수 있습니다:",
+    harnesses: "하네스",
+    noHarnesses: "허브가 알려준 하네스가 없습니다.",
+    core: "코어",
+    fallback: "대체 코어",
+    notChosen: "선택 안 함",
+    noFallback: "없음",
+    coreModel: "코어 모델",
+    fallbackModel: "대체 모델",
+    modelDefault: "하네스 기본값",
+    programDefault: "자동으로 찾음",
+    noCore: "설정된 코어 하네스가 없습니다.",
+    limits: "실행 한도",
+    rules: "자율 규칙",
+    usage: "사용량 한도",
+    messengers: "메신저",
+    noMessengers: "이 허브에는 내장된 메신저가 없습니다.",
+    tryAgain: "다시 시도",
+    offline: "지금은 수퍼바이저 컴퓨터에 연결할 수 없습니다.",
+  },
+});
+
+const RULE_LABELS = localized<Record<string, string>>({
+  en: { push_branch: "Push a branch", open_pr: "Open a pull request", merge: "Merge", deploy: "Deploy", delete: "Delete", spend: "Spend money" },
+  ko: { push_branch: "브랜치 푸시", open_pr: "풀 리퀘스트 열기", merge: "병합", deploy: "배포", delete: "삭제", spend: "돈 쓰기" },
+});
 
 function words(value: string): string {
   return value.replace(/_/g, " ");

@@ -2,6 +2,7 @@
 // two can never disagree on which worktree the hub supervisor is typing into.
 import { getHostPlatform } from "../../lib/platform";
 import { actingSessionIds, type SupervisorSnapshot } from "../../lib/supervisorModel";
+import { resolveMailLanguage } from "../../mail/app/i18n/language";
 
 function isCaseInsensitivePlatform(): boolean {
   const platform = getHostPlatform();
@@ -32,8 +33,18 @@ export const SUPERVISOR_WORKSPACE_SECTIONS: readonly {
   readonly id: SupervisorWorkspaceSection;
   readonly label: string;
 }[] = [
-  { id: "overview", label: "Overview" },
-  { id: "automations", label: "Automations" },
+  {
+    id: "overview",
+    get label() {
+      return resolveMailLanguage() === "ko" ? "개요" : "Overview";
+    },
+  },
+  {
+    id: "automations",
+    get label() {
+      return resolveMailLanguage() === "ko" ? "예약 작업" : "Automations";
+    },
+  },
 ];
 
 /** True when a supervised lane rooted at this worktree was typed into within the acting window. */

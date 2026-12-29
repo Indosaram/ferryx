@@ -27,7 +27,6 @@ import { ProjectMemorySwitches } from "../supervisor/ProjectMemorySwitches";
 import { SupervisorChatSurface, type ChatFeedEntry } from "../supervisorChat/SupervisorChatSurface";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
 import { supervisorHolderAwayText } from "../../lib/supervisorPaneChat";
-import { resolveMailLanguage } from "../../mail/app/i18n/language";
 import type { DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import { SupervisorCallButton } from "../supervisor/SupervisorCallButton";
 import type { VoiceConversationProps } from "../supervisor/VoiceConversationButton";
@@ -54,6 +53,8 @@ import { TranscriptSection } from "./TranscriptSection";
 import { OrchestrationPanel } from "./OrchestrationPanel";
 import type { HubMessenger } from "../../lib/supervisorModel";
 import type { GlyphState } from "./types";
+import { localized, resolveMailLanguage } from "../../mail/app/i18n/language";
+import { CHAT_COPY } from "../../remote/chat/chatCopy";
 
 const WORK_GLYPH: Record<SupervisorRunState, GlyphState> = {
   ready: "working",
@@ -70,7 +71,8 @@ const WORK_GLYPH: Record<SupervisorRunState, GlyphState> = {
   cancelled: "idle",
 };
 
-const WORK_STATE_LABEL: Record<SupervisorRunState, string> = {
+const WORK_STATE_LABEL = localized<Record<SupervisorRunState, string>>({
+  en: {
   ready: "Queued",
   dispatching: "Starting",
   running: "Running",
@@ -83,13 +85,27 @@ const WORK_STATE_LABEL: Record<SupervisorRunState, string> = {
   degraded: "Degraded",
   completed: "Done",
   cancelled: "Cancelled",
-};
+  },
+  ko: {
+    ready: "대기 중",
+    dispatching: "시작하는 중",
+    running: "실행 중",
+    waiting_children: "하위 목표를 기다리는 중",
+    waiting_event: "이벤트를 기다리는 중",
+    verifying: "확인하는 중",
+    awaiting_owner: "확인 필요",
+    delivery_uncertain: "전달 여부 불확실",
+    paused: "일시 중지됨",
+    degraded: "문제 있음",
+    completed: "완료",
+    cancelled: "취소됨",
+  },
+});
 
-const WORK_ORIGIN_LABEL: Record<WorkOrigin, string> = {
-  owner: "You",
-  cron: "Cron",
-  system: "Hub",
-};
+const WORK_ORIGIN_LABEL = localized<Record<WorkOrigin, string>>({
+  en: { owner: "You", cron: "Cron", system: "Hub" },
+  ko: { owner: "나", cron: "예약 작업", system: "허브" },
+});
 
 /** Below this width the right column folds under the main one. */
 const FOLD_RIGHT_PX = 1180;
@@ -240,9 +256,11 @@ function useElementWidth<T extends HTMLElement>() {
 
 function connectionLabel(connection: SupervisorConnection | undefined, nowMs: number): string | null {
   if (!connection) return null;
-  if (connection.error) return "Can't reach the supervisor";
+  const ko = resolveMailLanguage() === "ko";
+  if (connection.error) return ko ? "수퍼바이저에 연결할 수 없습니다" : "Can't reach the supervisor";
   if (connection.updatedAtMs === null) return null;
   const age = nowMs - connection.updatedAtMs;
+  if (ko) return age < 60_000 ? "방금 업데이트됨" : `${elapsedLabel(age)} 전 업데이트됨`;
   return age < 60_000 ? "Updated just now" : `Updated ${elapsedLabel(age)} ago`;
 }
 
@@ -556,7 +574,7 @@ export function DesktopSupervisorWorkspace({
       id: `decision:${decision.promptId}`,
       label: decision.sessionTitle
         ? `${decision.sessionTitle}${decision.hostLabel ? ` · ${decision.hostLabel}` : ""}`
-        : "Needs your answer",
+        : CHAT_COPY.needsYourAnswer,
       tone: decision.blocking ? "danger" : "warning",
       kind: decision.origin === "inboxAsk" || decision.origin === "inboxSecret" ? "question" : "approval",
       content: (
@@ -838,9 +856,9 @@ export function DesktopSupervisorWorkspace({
           <div className="flex gap-1 px-2.5 pb-2 pt-0.5" role="tablist" aria-label="Filter sessions">
             {(
               [
-                ["all", `All ${allSessions.length}`],
-                ["waiting", `Waiting ${waitingSessions.length}`],
-                ["running", `Running ${runningSessions.length}`],
+                ["all", `${resolveMailLanguage() === "ko" ? "전체" : "All"} ${allSessions.length}`],
+                ["waiting", `${resolveMailLanguage() === "ko" ? "대기" : "Waiting"} ${waitingSessions.length}`],
+                ["running", `${resolveMailLanguage() === "ko" ? "실행 중" : "Running"} ${runningSessions.length}`],
               ] as const
             ).map(([key, label]) => (
               <button

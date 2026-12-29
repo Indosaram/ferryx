@@ -3,6 +3,7 @@ import { AlertCircle, Check, Copy } from "lucide-react";
 import { copyTextToClipboard } from "../../../lib/clipboard";
 import { cn } from "../../../lib/cn";
 import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
+import { CHAT_COPY } from "../chatCopy";
 
 /**
  * The quiet row under a turn: its time and a copy button that morphs into a check. On a desktop
@@ -58,8 +59,8 @@ export const MessageActionsBar: React.FC<{
         type="button"
         data-testid="message-copy-button"
         onClick={handleCopy}
-        title={copyFailed ? "Copy unavailable" : "Copy message"}
-        aria-label={copyFailed ? "Copy failed" : "Copy message"}
+        title={copyFailed ? CHAT_COPY.copyUnavailable : CHAT_COPY.copyMessage}
+        aria-label={copyFailed ? CHAT_COPY.copyFailed : CHAT_COPY.copyMessage}
         className={cn(
           "flex items-center justify-center rounded text-chat-foreground-secondary hover:text-chat-foreground transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
           dc.messageCopyButton,

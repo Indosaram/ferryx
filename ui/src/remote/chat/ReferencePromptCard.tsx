@@ -65,6 +65,7 @@ import {
   type ReferencePromptAnswer,
   type ReferencePromptAnswerPayload,
 } from "./referenceTypes";
+import { CHAT_COPY } from "./chatCopy";
 
 /** The click that asked for an answer, as the card's own handlers see it. */
 export interface ReferencePromptPress {
@@ -121,15 +122,15 @@ function agentName(agent: string): string {
     case "omo":
       return "OmO";
     default:
-      return "The agent";
+      return CHAT_COPY.theAgent;
   }
 }
 
 function queuedCopy(agent: string, queued: "open" | "collapsed"): string {
   const name = agentName(agent);
   return queued === "open"
-    ? `${name} keeps working meanwhile. Answer here; the question holds the terminal's input until it is answered or closed.`
-    : `${name} keeps working meanwhile. Answer here; the message box still talks to ${name === "The agent" ? "the agent" : name}.`;
+    ? CHAT_COPY.queuedOpen(name)
+    : CHAT_COPY.queuedCollapsed(name, name === CHAT_COPY.theAgent ? CHAT_COPY.theAgent.toLowerCase() : name);
 }
 
 /** The fallback card's words, in the app's language. */
@@ -403,7 +404,7 @@ export function ReferencePromptCard({
           <span className="break-words">{text}</span>
           {recommended && (
             <span className="shrink-0 rounded border border-chat-border px-1 text-xs text-chat-foreground-secondary">
-              Recommended
+              {CHAT_COPY.recommended}
             </span>
           )}
         </span>
@@ -413,7 +414,7 @@ export function ReferencePromptCard({
           </span>
         )}
         {referenceOptionRemembers(text) && (
-          <span className="block text-xs text-status-warning">Remembered for later requests</span>
+          <span className="block text-xs text-status-warning">{CHAT_COPY.rememberedForLater}</span>
         )}
       </span>
     );
@@ -444,7 +445,7 @@ export function ReferencePromptCard({
       const rawLabel = option?.label ?? `Option ${idx + 1}`;
       const remembers = referenceOptionRemembers(rawLabel);
       const warning = remembers
-        ? (option?.description ? `${option.description} Remembered for later requests.` : "Remembered for later requests.")
+        ? (option?.description ? `${option.description} ${CHAT_COPY.rememberedForLater}.` : `${CHAT_COPY.rememberedForLater}.`)
         : option?.description ?? undefined;
       return {
         decision: String(idx),
@@ -528,7 +529,7 @@ export function ReferencePromptCard({
       }}
     >
       <header>
-        <span className="sr-only">Input needed: </span>
+        <span className="sr-only">{CHAT_COPY.inputNeeded}</span>
         <h2
           id={titleId}
           data-kind={prompt.kind}
@@ -746,8 +747,8 @@ export function ReferencePromptCard({
               )}
               <span>
                 {prompt.multiSelect && selected.length > 0
-                  ? `Send answer (${selected.length})`
-                  : "Send answer"}
+                  ? CHAT_COPY.sendAnswerCount(selected.length)
+                  : CHAT_COPY.sendAnswer}
               </span>
             </button>
           )}
@@ -755,7 +756,7 @@ export function ReferencePromptCard({
             <div className="space-y-1.5">
               {hasChoices && (
                 <span id={customLabelId} className="block text-xs text-chat-foreground-secondary">
-                  Or type your own answer
+                  {CHAT_COPY.typeOwnAnswer}
                 </span>
               )}
               <div className="flex items-center gap-2">
@@ -768,8 +769,8 @@ export function ReferencePromptCard({
                   value={custom}
                   disabled={pending || prompt.answerStatus === "outcomeUnknown"}
                   enterKeyHint="send"
-                  placeholder={prompt.options[customIndex]?.label ?? "Type an answer"}
-                  aria-label={hasChoices ? undefined : "Your answer"}
+                  placeholder={prompt.options[customIndex]?.label ?? CHAT_COPY.typeAnAnswer}
+                  aria-label={hasChoices ? undefined : CHAT_COPY.yourAnswer}
                   aria-labelledby={hasChoices ? customLabelId : undefined}
                   onChange={(event) => setCustom(event.currentTarget.value)}
                   onPaste={(event) => {

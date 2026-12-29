@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { cn } from "../../lib/cn";
 import type { PanelActionResult } from "../../lib/supervisorPanel/actions";
 import type { RuleKind, StandingRule } from "../../lib/supervisorPanel/contract";
+import { localized } from "../../mail/app/i18n/language";
 
 interface RuleToggleSpec {
   readonly kind: RuleKind;
@@ -47,10 +48,61 @@ function retryEveryMinutes(rule: StandingRule | undefined): number | null {
   return null;
 }
 
+const RULES_COPY = localized({
+  en: {
+    off: "Off",
+    every: (minutes: number) => `Every ${minutes} min`,
+    backoff: "1, 2, 5, 10 min, then every 10 min",
+    afterSilence: (minutes: number) => `After ${minutes} min with no output`,
+    retryTitle: "Retry server errors",
+    retryEvery: "Retry every",
+    stallTitle: "Restart silent sessions",
+    stallAfter: "Restart after",
+    quotaTitle: "Resume after usage limits",
+    quotaDetail: "When the limit resets",
+    irreversibleTitle: "Before anything irreversible",
+    irreversibleDetail: "Deleting, pushing, migrating a database",
+    minutesRange: "Enter a number of minutes from 1 to 1440.",
+    change: (title: string, detail: string) => `Change: ${title}, ${detail}`,
+    recovery: "When something goes wrong",
+    recoveryNote: "Every automatic action appears in Done automatically, with Undo when it can be taken back.",
+    alwaysAsk: "Always ask me",
+    ownRules: "Your own rules",
+    newRule: "New rule",
+    newRuleExample: "e.g. Never retry more than 3 times",
+    saveRule: "Save rule",
+    addRule: "Add a rule in your own words",
+  },
+  ko: {
+    off: "꺼짐",
+    every: (minutes: number) => `${minutes}분마다`,
+    backoff: "1, 2, 5, 10분 뒤, 이후 10분마다",
+    afterSilence: (minutes: number) => `출력 없이 ${minutes}분이 지나면`,
+    retryTitle: "서버 오류 재시도",
+    retryEvery: "재시도 간격",
+    stallTitle: "응답 없는 세션 다시 시작",
+    stallAfter: "다시 시작까지",
+    quotaTitle: "사용량 한도 후 이어 하기",
+    quotaDetail: "한도가 초기화되면",
+    irreversibleTitle: "되돌릴 수 없는 작업 전",
+    irreversibleDetail: "삭제, 푸시, 데이터베이스 마이그레이션",
+    minutesRange: "1에서 1440 사이의 분을 입력하세요.",
+    change: (title: string, detail: string) => `바꾸기: ${title}, ${detail}`,
+    recovery: "문제가 생기면",
+    recoveryNote: "자동으로 한 일은 모두 '오늘 자동으로 처리함'에 표시되고, 되돌릴 수 있으면 되돌리기가 있습니다.",
+    alwaysAsk: "항상 나에게 묻기",
+    ownRules: "내 규칙",
+    newRule: "새 규칙",
+    newRuleExample: "예: 3번 넘게 재시도하지 않기",
+    saveRule: "규칙 저장",
+    addRule: "내 말로 규칙 추가",
+  },
+});
+
 function formatRetryDetail(rule: StandingRule | undefined): string {
-  if (!rule) return "Off";
+  if (!rule) return RULES_COPY.off;
   const every = retryEveryMinutes(rule);
-  return every !== null ? `Every ${every} min` : "1, 2, 5, 10 min, then every 10 min";
+  return every !== null ? RULES_COPY.every(every) : RULES_COPY.backoff;
 }
 
 function stallMinutes(rule: StandingRule | undefined): number {
@@ -59,14 +111,16 @@ function stallMinutes(rule: StandingRule | undefined): number {
 }
 
 function formatStallDetail(rule: StandingRule | undefined): string {
-  if (!rule) return "Off";
-  return `After ${stallMinutes(rule)} min with no output`;
+  if (!rule) return RULES_COPY.off;
+  return RULES_COPY.afterSilence(stallMinutes(rule));
 }
 
 const RULE_SPECS: readonly RuleToggleSpec[] = [
   {
     kind: "upstreamRetry",
-    title: "Retry server errors",
+    get title() {
+      return RULES_COPY.retryTitle;
+    },
     group: "recovery",
     detail: formatRetryDetail,
     togglePrompt: (on, rule) => {
@@ -77,37 +131,47 @@ const RULE_SPECS: readonly RuleToggleSpec[] = [
         : "Enable retrying upstream server errors on backoff";
     },
     value: {
-      label: "Retry every",
+      get label() {
+        return RULES_COPY.retryEvery;
+      },
       minutes: (rule) => retryEveryMinutes(rule) ?? 10,
       prompt: (minutes) => `Retry upstream server errors every ${minutes} min`,
     },
   },
   {
     kind: "stallRestart",
-    title: "Restart silent sessions",
+    get title() {
+      return RULES_COPY.stallTitle;
+    },
     group: "recovery",
     detail: formatStallDetail,
     // Turning it back on keeps the owner's threshold instead of resetting it to five minutes.
     togglePrompt: (on, rule) =>
       on ? `Enable restarting silent sessions after ${stallMinutes(rule)} min` : "Disable restarting silent sessions",
     value: {
-      label: "Restart after",
+      get label() {
+        return RULES_COPY.stallAfter;
+      },
       minutes: stallMinutes,
       prompt: (minutes) => `Restart silent sessions after ${minutes} min with no output`,
     },
   },
   {
     kind: "quotaResume",
-    title: "Resume after usage limits",
+    get title() {
+      return RULES_COPY.quotaTitle;
+    },
     group: "recovery",
-    detail: () => "When the limit resets",
+    detail: () => RULES_COPY.quotaDetail,
     togglePrompt: (on) => (on ? "Enable resuming sessions after usage limits reset" : "Disable resuming sessions after usage limits reset"),
   },
   {
     kind: "askBeforeIrreversible",
-    title: "Before anything irreversible",
+    get title() {
+      return RULES_COPY.irreversibleTitle;
+    },
     group: "safety",
-    detail: () => "Deleting, pushing, migrating a database",
+    detail: () => RULES_COPY.irreversibleDetail,
     togglePrompt: (on) => (on ? "Always ask before anything irreversible" : "Do not ask before irreversible actions"),
   },
 ];
@@ -180,7 +244,7 @@ export function SupervisorRulesList({
     if (!editing || !spec.value || pendingKind) return;
     const minutes = Math.round(Number(editing.text));
     if (!Number.isFinite(minutes) || minutes < 1 || minutes > 1440) {
-      setError("Enter a number of minutes from 1 to 1440.");
+      setError(RULES_COPY.minutesRange);
       return;
     }
     setPendingKind(spec.kind);
@@ -233,7 +297,7 @@ export function SupervisorRulesList({
             {valueEditable && !isEditing ? (
               <button
                 type="button"
-                aria-label={`Change: ${spec.title}, ${spec.detail(rule)}`}
+                aria-label={RULES_COPY.change(spec.title, spec.detail(rule))}
                 onClick={() => setEditing({ kind: spec.kind, text: String(spec.value!.minutes(rule)) })}
                 className={cn(
                   "inline-flex items-center gap-1 rounded-sm text-left underline decoration-dotted underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
@@ -342,21 +406,21 @@ export function SupervisorRulesList({
 
   return (
     <div className={cn("flex flex-col", touch ? "gap-5" : "gap-3")} data-testid="supervisor-rules-list">
-      <section aria-label="When something goes wrong" className="flex flex-col gap-1.5">
-        <h3 className={heading}>When something goes wrong</h3>
+      <section aria-label={RULES_COPY.recovery} className="flex flex-col gap-1.5">
+        <h3 className={heading}>{RULES_COPY.recovery}</h3>
         <div className={group}>{recovery.map((spec, idx) => renderSwitchRow(spec, idx))}</div>
         <p className={cn(touch ? "px-3.5 text-phone-label text-chat-foreground-secondary" : "px-0.5 text-xs text-muted-foreground")}>
-          Every automatic action appears in Done automatically, with Undo when it can be taken back.
+          {RULES_COPY.recoveryNote}
         </p>
       </section>
 
-      <section aria-label="Always ask me" className="flex flex-col gap-1.5">
-        <h3 className={heading}>Always ask me</h3>
+      <section aria-label={RULES_COPY.alwaysAsk} className="flex flex-col gap-1.5">
+        <h3 className={heading}>{RULES_COPY.alwaysAsk}</h3>
         <div className={group}>{safety.map((spec, idx) => renderSwitchRow(spec, idx))}</div>
       </section>
 
-      <section aria-label="Your own rules" className="flex flex-col gap-1.5">
-        <h3 className={heading}>Your own rules</h3>
+      <section aria-label={RULES_COPY.ownRules} className="flex flex-col gap-1.5">
+        <h3 className={heading}>{RULES_COPY.ownRules}</h3>
         <div className={touch ? group : "flex flex-col gap-1.5"}>
           {scopedRules.map((rule, idx) => (
             <p
@@ -382,8 +446,8 @@ export function SupervisorRulesList({
                     void submitCustom();
                   }
                 }}
-                placeholder="e.g. Never retry more than 3 times"
-                aria-label="New rule"
+                placeholder={RULES_COPY.newRuleExample}
+                aria-label={RULES_COPY.newRule}
                 className={cn(
                   "w-full rounded-lg border border-input bg-background px-3 text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                   touch ? "min-h-11 text-base" : "h-8 text-xs",
@@ -399,7 +463,7 @@ export function SupervisorRulesList({
                     touch ? "min-h-11 text-sm" : "h-7 text-xs",
                   )}
                 >
-                  Save rule
+                  {RULES_COPY.saveRule}
                 </button>
                 <button
                   type="button"
@@ -428,7 +492,7 @@ export function SupervisorRulesList({
               )}
             >
               <Plus aria-hidden className="size-4 shrink-0" />
-              <span>Add a rule in your own words</span>
+              <span>{RULES_COPY.addRule}</span>
             </button>
           )}
         </div>

@@ -52,6 +52,7 @@ import { useVoiceConversation } from '../../lib/useVoiceConversation';
 import { desktopProjectMemoryActions } from '../../lib/supervisorSetup';
 import type { ProjectMemoryActions } from '../../lib/projectMemory';
 import { ProjectMemorySwitches } from '../supervisor/ProjectMemorySwitches';
+import { CHAT_COPY } from '../../remote/chat/chatCopy';
 
 export type SupervisorPanelHostProps = {
   onFocusSession: (sessionRef: SessionRef) => void;
@@ -592,7 +593,7 @@ export function SupervisorPanelHost({
       id: `decision:${decision.promptId}`,
       label: decision.sessionTitle
         ? `${decision.sessionTitle}${decision.hostLabel ? ` · ${decision.hostLabel}` : ''}`
-        : 'Needs your answer',
+        : CHAT_COPY.needsYourAnswer,
       tone: decision.blocking ? 'danger' : 'warning',
       kind: decision.origin === 'inboxAsk' || decision.origin === 'inboxSecret' ? 'question' : 'approval',
       content: (
