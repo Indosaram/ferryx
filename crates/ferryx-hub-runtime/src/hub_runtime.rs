@@ -438,6 +438,9 @@ pub struct Installed {
     pub fence_gate: Option<Arc<ferryx_hub::supervisor::fence_gate::FenceGate>>,
     /// What the messengers' connections installed; dropping it withdraws that.
     pub connections: Vec<Box<dyn std::any::Any + Send + Sync>>,
+    /// The pane launcher and message route of the supervisor's pane sessions.
+    pub launcher: Option<Arc<ferryx_hub::supervisor::pane_host::PaneLauncher>>,
+    pub messages: Option<Arc<ferryx_hub::supervisor::messages::Messages>>,
 }
 
 hub_slot! {

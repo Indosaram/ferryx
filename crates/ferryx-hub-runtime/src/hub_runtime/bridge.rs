@@ -1153,6 +1153,21 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
         Ok(())
     }
 
+    fn check_read_only(
+        &self,
+        agent: &str,
+    ) -> Result<(), ferryx_hub::supervisor::pane_host::PaneError> {
+        use crate::agent_detect::registry::{self, LaunchCapability};
+        use ferryx_hub::supervisor::pane_host::{PaneError, AGENT_UNSUPPORTED};
+        if registry::launch_capability(agent, LaunchCapability::ReadOnly) {
+            return Ok(());
+        }
+        Err(PaneError::new(
+            AGENT_UNSUPPORTED,
+            format!("webhook text runs read-only, and {agent} has no proven read-only launch"),
+        ))
+    }
+
     async fn launch(
         &self,
         launch: &ferryx_hub::supervisor::pane_host::PaneLaunch,
@@ -1247,6 +1262,13 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
             conversation: text("conversationId"),
             prompt_open: entry.get("promptId").is_some_and(|id| !id.is_null())
                 || entry.get("pending").is_some_and(|pending| !pending.is_null()),
+            prompt_id: text("promptId").or_else(|| {
+                entry
+                    .get("pending")
+                    .and_then(|pending| pending.get("promptId"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            }),
             compaction: None,
         }))
     }
@@ -1293,16 +1315,44 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
         ferryx_hub::supervisor::pane_host::PaneError,
     > {
         use ferryx_hub::supervisor::pane_host::{PaneError, PANE_HOST_FAILED};
+        use ferryx_hub::supervisor::pane_host::{PaneActivity, PaneHost as _, TurnOutcome};
         let reply = self
             .pane_control(AgentControlOp::TurnResult {
                 request_id: request_id.to_owned(),
             })
             .await?;
-        serde_json::from_value(reply.clone()).map_err(|error| {
-            PaneError::new(
-                PANE_HOST_FAILED,
-                format!("the daemon's turn result could not be read ({error}): {reply}"),
-            )
+        let event: ferryx_agent_control_proto::turn_result::TurnResultEvent =
+            serde_json::from_value(reply.clone()).map_err(|error| {
+                PaneError::new(
+                    PANE_HOST_FAILED,
+                    format!("the daemon's turn result could not be read ({error}): {reply}"),
+                )
+            })?;
+        let outcome: TurnOutcome = serde_json::from_value(
+            serde_json::to_value(&event.result)
+                .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?,
+        )
+        .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?;
+        // The daemon answers "unknown" for now while the agent is still at the turn (a busy
+        // pane without a completion, a turn not attributed yet): that is still running. Only an
+        // unknown of a pane that stopped working, or is gone, is final.
+        let TurnOutcome::Unknown { reason } = &outcome else {
+            return Ok(outcome);
+        };
+        if reason.as_deref() == Some(ferryx_agent_control::turn_result::BUSY_WITHOUT_COMPLETION) {
+            return Ok(TurnOutcome::Running);
+        }
+        let Some(session_id) = event.session_id else {
+            return Ok(outcome);
+        };
+        Ok(match self.read(&session_id).await? {
+            Some(reading)
+                if reading.agent_alive()
+                    && matches!(reading.activity, PaneActivity::Working | PaneActivity::Blocked) =>
+            {
+                TurnOutcome::Running
+            }
+            _ => outcome,
         })
     }
 
