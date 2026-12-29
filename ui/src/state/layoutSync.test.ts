@@ -1423,6 +1423,43 @@ describe("layouts that converge", () => {
     loop.stop();
   });
 
+  it("writes the first document from a list that never completes, without the panes it leaves out", async () => {
+    const owner = ownerMock();
+    let complete = false;
+    const one = windowOn(owner, [paneTab("a"), paneTab("unlisted")], undefined, {
+      ownerSessions: async () => ({ rows: [row("a"), row("b")], complete }),
+    });
+    const two = windowOn(owner);
+    void one.loop.start();
+    void two.loop.start();
+    await settle();
+    expect(owner.stored().revision).toBe(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(ids(owner.stored())).toEqual(["a", "b"]);
+    expect(idsOf(two.shown.tabs)).toEqual(["a", "b"]);
+    expect(idsOf(one.shown.tabs)).toEqual(["a", "b", "unlisted"]);
+
+    complete = true;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(ids(owner.stored())).toEqual(["a", "b"]);
+    expect(idsOf(one.shown.tabs)).toEqual(["a", "b"]);
+    one.loop.stop();
+    two.loop.stop();
+  });
+
+  it("writes no first document while the owner's list fails", async () => {
+    const owner = ownerMock();
+    const one = windowOn(owner, [paneTab("a")], undefined, {
+      onError: vi.fn(),
+      ownerSessions: async () => { throw new Error("no list"); },
+    });
+    void one.loop.start();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(owner.stored().revision).toBe(0);
+    expect(idsOf(one.shown.tabs)).toEqual(["a"]);
+    one.loop.stop();
+  });
+
   it("keeps a plain code or key parameter and strips an OAuth callback's code", () => {
     expect(sharedUrl("https://a.test/?code=42&key=k")).toBe("https://a.test/?code=42&key=k");
     expect(sharedUrl("https://a.test/cb?code=42&state=s&auth_token=x&jwt=y")).toBe("https://a.test/cb?state=s");

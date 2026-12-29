@@ -1340,6 +1340,8 @@ const MAX_UNANSWERED_PUTS = 8;
 const MAX_REBASES = 4;
 /** The longest wait before an owner that could not list its sessions is asked again. */
 const MAX_UNDECIDED_RETRY_MS = 30_000;
+/** Incomplete session lists after which a first document is written from what they do name. */
+const MAX_INCOMPLETE_LISTS = 5;
 
 /** Failures that mean the document's owner was not reached, so the edit is still worth sending. */
 const CONNECTION_LOSS_CODES: ReadonlySet<unknown> = new Set([
@@ -1792,6 +1794,8 @@ export function createLayoutSyncLoop({
   let rebases = 0;
   // Attempts in a row that the owner's answer left undecided.
   let undecided = 0;
+  // Incomplete lists that held back the first document.
+  let incompleteLists = 0;
   // Puts not answered since the last recorded document: the owner may have saved any of them.
   let unanswered: SentLayout[] = [];
   let lastMine: SharedTab[] = resume?.mine ?? [];
@@ -1822,6 +1826,7 @@ export function createLayoutSyncLoop({
   function record(doc: SharedLayout) {
     known = doc;
     unanswered = [];
+    if (doc.revision > 0) incompleteLists = 0;
   }
 
   /** This window's own earlier write: what it showed then is what its edits since differ from. */
@@ -1916,7 +1921,8 @@ export function createLayoutSyncLoop({
       return owner?.complete ? "gone" : "unknown";
     };
     const merged = mergeLayouts({ base, seen, mine, offered, theirs, isLocalId, confirm, currentId });
-    if (seed && owner?.complete) {
+    // What an incomplete list does name runs all the same.
+    if (seed && owner) {
       const tabs = withUnplacedSessions(merged.tabs, merged.tabs, owner);
       return { merged: { ...merged, tabs, view: withUnplacedSessions(merged.view, merged.tabs, owner) }, mine, owner, confirm };
     }
@@ -1985,11 +1991,16 @@ export function createLayoutSyncLoop({
     const rebased = await rebase(baseTabs, baseTabs, { check: first, seed: first });
     if (stopped || !rebased) return;
     const { merged, mine } = rebased;
-    if (first && !rebased.owner?.complete) {
-      retryUndecided();
-      return;
-    }
     const { tabs } = merged;
+    if (first && !rebased.owner?.complete) {
+      // An owner may never get to a complete list. Then the panes its list does name are published;
+      // the others stay in this window and are asked about again.
+      if (rebased.owner) incompleteLists += 1;
+      if (!rebased.owner || incompleteLists < MAX_INCOMPLETE_LISTS || tabs.length === 0) {
+        retryUndecided();
+        return;
+      }
+    }
     if (first && tabs.length === 0) return;
     // The daemon already holds exactly this document. Revision 0 is always published once: it
     // is the document a paired client waits for before it can show anything at all.
