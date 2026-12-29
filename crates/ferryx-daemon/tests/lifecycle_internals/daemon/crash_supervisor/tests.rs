@@ -1258,6 +1258,7 @@ fn stale_gui_session_owner_admits_live_gui_supervisor_past_lock() {
         supervisor_pid: None,
         supervisor_start_time: None,
         audit_session_id: Some(100_002),
+        continuity: false,
     };
     write_record_atomic(&runtime.join(OWNER_FILE), &owner).unwrap();
 
