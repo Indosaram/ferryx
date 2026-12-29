@@ -4527,7 +4527,9 @@ describe("App project workspace flow", () => {
     const list = (...projects: object[]) => localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([project("default"), project("other"), ...projects]));
     const stored = { file: closedWindowFile(panes) as ReturnType<typeof closedWindowFile> | null, closedNow: true, looks: 0, trimFails };
     list();
-    native.registerProject.mockImplementation(async ({ workspaceId, repoPath }: { workspaceId: string; repoPath: string }) => ({ workspaceId, repoRoot: repoPath }));
+    // The git root as stored: a registration that changes a project makes the app write its own list
+    // over the one below, without the machine's project.
+    native.registerProject.mockImplementation(async ({ workspaceId, repoPath }: { workspaceId: string; repoPath: string }) => ({ workspaceId, repoRoot: repoPath, gitRoot: repoPath }));
     mocks.claim.mockImplementation(async () => stored.file
       ? [{ label: "ws-gone", closedNow: stored.closedNow, askOwners: stored.looks++ > 0 }] : []);
     mocks.load.mockImplementation(async () => {
