@@ -300,15 +300,75 @@ async fn a_barred_pane_is_denied_everything_and_a_permitted_pane_is_not() {
     vault.close(&[barred, permitted, thief]).await;
 }
 
+/// Whether this test daemon can tell its own descendants after they leave: it runs in a service
+/// unit of its own (Linux) or launchd holds it responsible for itself (macOS). A child it starts
+/// now is judged by the same product check the gate uses.
+fn daemon_knows_its_own_spawns() -> bool {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("a child of the test daemon");
+    let known = ferryx_daemon::daemon::supervisor_peer::spawned_by_this_daemon(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+    known
+}
+
+impl Vault {
+    /// Waits for the owner to be asked for something and returns what is waiting.
+    async fn asked(&self) -> Vec<keyferryx_core::service::protocol::ApprovalInfo> {
+        let broker = self.server.vault.try_broker().expect("broker");
+        let mut changes = broker.subscribe_approvals();
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let pending = broker.owner_approvals_list().unwrap();
+                if !pending.is_empty() {
+                    return pending;
+                }
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the owner is asked")
+    }
+}
+
 #[tokio::test]
 async fn a_detached_descendant_of_a_barred_pane_is_never_silently_allowed() {
     let vault = Vault::start().await;
+    let known = daemon_knows_its_own_spawns();
 
     let barred = vault.pane("detacher", false, &[(DETACH, "1")]).await;
 
-    assert_eq!(
-        vault.report().await["replies"],
-        json!({"request_lease": "denied", "list_items": "denied"})
-    );
+    if known {
+        // The daemon ties the orphan to the barred pane it left: refused outright.
+        assert_eq!(
+            vault.report().await["replies"],
+            json!({"request_lease": "denied", "list_items": "denied"})
+        );
+    } else {
+        // Started from a shell, the daemon cannot tie the orphan to any pane: it is an
+        // unverified caller, so what the policy allows everyone is asked of the owner first,
+        // and nothing is released before the answer.
+        let broker = vault.server.vault.try_broker().expect("broker");
+        for _ in ["request_lease", "list_items"] {
+            let pending = vault.asked().await;
+            assert_eq!(pending.len(), 1, "{pending:?}");
+            assert!(
+                tokio::time::timeout(Duration::ZERO, vault.reports.accept())
+                    .await
+                    .is_err(),
+                "the probe was answered before the owner"
+            );
+            broker
+                .owner_decide(pending[0].id, false, None, false)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            vault.report().await["replies"],
+            json!({"request_lease": "REJECTED", "list_items": "REJECTED"})
+        );
+    }
     vault.close(&[barred]).await;
 }
