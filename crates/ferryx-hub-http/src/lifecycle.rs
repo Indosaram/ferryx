@@ -212,17 +212,16 @@ fn control_staging(parent: &Path) -> std::path::PathBuf {
 #[cfg(unix)]
 pub fn control_socket_too_long(path: &Path) -> Option<String> {
     let staged = control_staging(path.parent().unwrap_or_else(|| Path::new("."))).join("s");
-    [path, staged.as_path()].into_iter().find_map(|candidate| {
-        std::os::unix::net::SocketAddr::from_pathname(candidate)
-            .err()
-            .map(|error| {
-                format!(
-                    "{} is {} bytes, longer than this system allows a socket ({error})",
-                    candidate.display(),
-                    candidate.as_os_str().len()
-                )
-            })
-    })
+    for candidate in [path, staged.as_path()] {
+        if let Err(error) = std::os::unix::net::SocketAddr::from_pathname(candidate) {
+            return Some(format!(
+                "{} is {} bytes, longer than this system allows a socket ({error})",
+                candidate.display(),
+                candidate.as_os_str().len()
+            ));
+        }
+    }
+    None
 }
 
 /// Binds `control.sock` for the daemon that owns the hub. A live listener at the path belongs
