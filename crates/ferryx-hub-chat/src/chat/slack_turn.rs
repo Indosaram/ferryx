@@ -683,6 +683,57 @@ fn labelled(admitted: &Admitted, prepared: &str) -> String {
 /// Hands an admitted message to the supervisor's message route and acknowledges it. The same
 /// delivery again (live and backfill both saw it, or Slack redelivered it) is the same message:
 /// nothing runs twice. A refusal is told in the message's thread.
+/// The earlier messages of the thread `admitted` is in that the supervisor has not seen: those
+/// after the last message of this thread it was given (none when it was just brought in), up to
+/// this one, without its own posts. A thread Slack does not return in time is logged and the
+/// message goes on without them.
+async fn unseen_thread_context(pool: &SqlitePool, admitted: &Admitted) -> Option<String> {
+    let thread = admitted.key.thread_id.as_deref().filter(|thread| !thread.is_empty())?;
+    if thread == admitted.message_ts {
+        return None;
+    }
+    let seen = match super::slack_backfill::read_cursor(pool, &admitted.bot_user, &admitted.channel, thread).await {
+        Ok(seen) => seen,
+        Err(error) => {
+            tracing::warn!(%error, "the slack thread cursor was not read; no thread context");
+            return None;
+        }
+    };
+    let fetched = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        super::slack_web::thread_messages(&admitted.channel, thread),
+    )
+    .await;
+    let messages = match fetched {
+        Ok(Ok(messages)) => messages,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, channel = %admitted.channel, "the slack thread was not read; no thread context");
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!(channel = %admitted.channel, "the slack thread read timed out; no thread context");
+            return None;
+        }
+    };
+    super::intake::quoted_context("earlier messages in this thread", &unseen(&messages, seen.as_deref(), admitted))
+}
+
+/// The (author, text) of `messages` after `seen` and before `admitted`, not the bot's own.
+fn unseen(messages: &[Value], seen: Option<&str>, admitted: &Admitted) -> Vec<(String, String)> {
+    let ts_of = |message: &Value| message.get("ts").and_then(Value::as_str).and_then(|ts| ts.parse::<f64>().ok());
+    let after = seen.and_then(|ts| ts.parse::<f64>().ok()).unwrap_or(f64::MIN);
+    let before = admitted.message_ts.parse::<f64>().unwrap_or(f64::MAX);
+    messages
+        .iter()
+        .filter(|message| ts_of(message).is_some_and(|ts| ts > after && ts < before))
+        .filter(|message| message.get("bot_id").is_none() && str_field(message, "user") != Some(admitted.bot_user.as_str()))
+        .map(|message| {
+            let author = str_field(message, "user").map_or_else(|| "someone".to_owned(), |user| format!("<@{user}>"));
+            (author, super::slack_ingress::quote_text(str_field(message, "text").unwrap_or_default()))
+        })
+        .collect()
+}
+
 async fn submit_admitted(pool: &SqlitePool, admitted: &Admitted) {
     Box::pin(hand_over(pool, admitted, false)).await;
 }
@@ -779,7 +830,10 @@ async fn hand_over(pool: &SqlitePool, admitted: &Admitted, steer: bool) {
         principal: sender_principal(pool, admitted).await,
         channel,
         reply: reply_session(&admitted.channel, thread.as_deref()),
-        text: labelled(admitted, &prepared),
+        text: super::intake::with_context(
+            labelled(admitted, &prepared),
+            unseen_thread_context(pool, admitted).await,
+        ),
         cwd,
     };
     let submitted = if steer {
