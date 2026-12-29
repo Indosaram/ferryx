@@ -820,8 +820,40 @@ fn fence_of(key: &str) -> Option<(&str, u64)> {
     Some((computer, number.parse().ok()?))
 }
 
+/// The spend-guard session of `harness`, keyed by the pane agent it runs as: a fence raised on an
+/// earlier host id (`claude-acp`) and one raised on the agent (`claude`) are the same agent's.
 pub fn harness_session(harness: &str) -> String {
-    format!("{HARNESS_SESSION}{harness}")
+    format!(
+        "{HARNESS_SESSION}{}",
+        ferryx_hub_proto::harness::pane_agent(harness)
+    )
+}
+
+/// The fence that holds `harness`: its own session's, or one an earlier build raised under a
+/// harness id that reads as the same pane agent. A store that cannot be read holds it.
+async fn harness_guard(pool: &SqlitePool, harness: &str) -> Guard {
+    let own = guard_request(pool, &harness_session(harness)).await;
+    if !own.allow() {
+        return own;
+    }
+    let agent = ferryx_hub_proto::harness::pane_agent(harness);
+    let rows: std::result::Result<Vec<(String, String)>, _> = sqlx::query_as(
+        "SELECT session_key, reason FROM spend_guard_sessions
+          WHERE fenced = 1 AND session_key LIKE ?",
+    )
+    .bind(format!("{HARNESS_SESSION}%"))
+    .fetch_all(pool)
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(_) => return Guard::Fenced { reason: leak("unreadable") },
+    };
+    rows.into_iter()
+        .find(|(key, _)| {
+            key.strip_prefix(HARNESS_SESSION)
+                .is_some_and(|stored| ferryx_hub_proto::harness::pane_agent(stored) == agent)
+        })
+        .map_or(Guard::Allow, |(_, reason)| Guard::Fenced { reason: leak(&reason) })
 }
 
 /// Why no run on `harness` may start for `goal_id` now: a stop, a usage limit or a fence.
@@ -835,7 +867,7 @@ pub async fn hold(
     if limit.is_some() {
         return Ok(limit);
     }
-    Ok(match guard_request(pool, &harness_session(harness)).await {
+    Ok(match harness_guard(pool, harness).await {
         Guard::Allow => None,
         Guard::Fenced { reason } => Some(format!(
             "harness {harness} is fenced ({reason}); it starts nothing until the owner says resume"
@@ -966,7 +998,7 @@ pub async fn observe_failure(
 /// Fences `harness` for `reason` until the owner says "resume", unless it is fenced already.
 async fn fence_harness(pool: &SqlitePool, harness: &str, reason: &str) -> Result<()> {
     let session = harness_session(harness);
-    if guard_request(pool, &session).await.allow() {
+    if harness_guard(pool, harness).await.allow() {
         let now = chrono::Utc::now().timestamp_millis();
         fence_overage(pool, &session, reason, now).await?;
     }

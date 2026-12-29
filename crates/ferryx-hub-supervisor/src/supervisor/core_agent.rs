@@ -19,11 +19,9 @@ use sqlx::SqlitePool;
 use tokio::sync::mpsc;
 
 use super::core_tools::{self, Grants, IssuedTools};
-use super::fap_host::{
-    load_bins, save_bins, CoreHost, FapHost, FapHostConfig, ListedModel, McpServer, BUNDLED_BIN,
-    MCP_UNSUPPORTED,
-};
-use super::orchestration::{AgentAccounts, AgentHost, RunEnd, RunEvent, RunRequest};
+use super::fap_host::{CoreHost, FapHost, FapHostConfig, ListedModel, MCP_UNSUPPORTED};
+use super::harness_bins::{load_bins, save_bins, BUNDLED_BIN};
+use super::orchestration::{AgentAccounts, AgentHost, McpServer, RunEnd, RunEvent, RunRequest};
 use super::pane_context::{project_pictures, task_lines};
 use super::session_tools::FleetSource;
 use super::SupervisorRuntime;

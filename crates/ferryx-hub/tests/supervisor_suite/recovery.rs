@@ -15,8 +15,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio::time::timeout;
 
 use ferryx_hub::agent_control::{
-    pty_run_id, AgentControl, AgentOp, Delivery, FixedLauncher, RecordingControl, WorkerSend,
-    LOCAL_HOST_ID,
+    pty_run_id, AgentControl, AgentOp, Delivery, RecordingControl, WorkerSend, LOCAL_HOST_ID,
 };
 use ferryx_hub::goals::contract::RequirementSpec;
 use ferryx_hub::supervisor::admission::{
@@ -72,6 +71,8 @@ async fn admit(pool: &SqlitePool) -> (String, String) {
     (work.receipt.goal_id, work.receipt.dispatch_request_id)
 }
 
+/// Admits the goal bound to `PANE`, as an owner's pane choice binds it: what restarts here is a
+/// typed pane's dispatch; a local goal without a pane runs in the run queue (`run_queue_tests`).
 async fn admit_source(pool: &SqlitePool) -> Box<AdmittedWork> {
     let actor = ActorContext {
         principal: OWNER.into(),
@@ -106,7 +107,14 @@ async fn admit_source(pool: &SqlitePool) -> Box<AdmittedWork> {
     .await
     .unwrap()
     {
-        SubmitOutcome::Admitted(work) => work,
+        SubmitOutcome::Admitted(work) => {
+            let goal_id = &work.receipt.goal_id;
+            let binding = execution_binding_of(pool, goal_id).await.unwrap().unwrap();
+            ferryx_hub::supervisor::attach_session(pool, goal_id, binding.generation, PANE)
+                .await
+                .unwrap();
+            work
+        }
         other => panic!("expected an admitted goal, got {other:?}"),
     }
 }
@@ -116,7 +124,10 @@ fn dispatcher(pool: &SqlitePool, control: Arc<RecordingControl>) -> Dispatcher {
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         control,
-        Arc::new(FixedLauncher::new(PANE)),
+        ferryx_hub::supervisor::run_queue::RunQueue::new(
+            pool.clone(),
+            ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        ),
         HOST,
     )
 }
@@ -272,14 +283,20 @@ async fn replay_does_not_dispatch_twice_while_the_first_receipt_is_in_flight() {
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
-        Arc::new(FixedLauncher::new(PANE)),
+        ferryx_hub::supervisor::run_queue::RunQueue::new(
+            pool.clone(),
+            ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        ),
         HOST,
     );
     let contender = Dispatcher::new(
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
-        Arc::new(FixedLauncher::new(PANE)),
+        ferryx_hub::supervisor::run_queue::RunQueue::new(
+            pool.clone(),
+            ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        ),
         HOST,
     );
 
@@ -893,7 +910,10 @@ async fn started_run(pool: &SqlitePool, dispatcher_host: &str) -> (String, Strin
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         Arc::new(RecordingControl::observing()),
-        Arc::new(FixedLauncher::new(PANE)),
+        ferryx_hub::supervisor::run_queue::RunQueue::new(
+            pool.clone(),
+            ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        ),
         dispatcher_host,
     );
     first.drain().await;
@@ -962,7 +982,10 @@ async fn the_restart_census_rewatches_a_paired_run_and_records_its_settle() {
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
-        Arc::new(FixedLauncher::new(PANE)),
+        ferryx_hub::supervisor::run_queue::RunQueue::new(
+            pool.clone(),
+            ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        ),
         LOCAL_HOST_ID,
     )
     .with_settle_probe(probe_tx);
@@ -1002,7 +1025,10 @@ async fn the_restart_census_holds_a_paired_run_whose_host_observer_restarted() {
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
-        Arc::new(FixedLauncher::new(PANE)),
+        ferryx_hub::supervisor::run_queue::RunQueue::new(
+            pool.clone(),
+            ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        ),
         LOCAL_HOST_ID,
     )
     .with_census_settle_watch(SettleWatch {

@@ -521,10 +521,9 @@ async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
     };
     use std::sync::Arc;
 
-    use ferryx_hub::agent_control::{FixedLauncher, LOCAL_HOST_ID};
+    use ferryx_hub::agent_control::LOCAL_HOST_ID;
     use ferryx_hub::cron_remediate::tests::{clean_run, goal_hub, job_checkout, quiet_hub};
     use ferryx_hub::supervisor::completion::{CompletionDriver, CompletionHandler};
-    use ferryx_hub::supervisor::dispatcher::Dispatcher;
     use ferryx_hub::supervisor::receipts::{record_pty_settle, PtySettle};
     use ferryx_hub::supervisor::wakes::WakeScheduler;
 
@@ -544,15 +543,9 @@ async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
     assert_eq!(state, "ready");
 
     let control = idle_control();
-    Dispatcher::new(
-        pool.clone(),
-        ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        control.clone(),
-        Arc::new(FixedLauncher::new(PANE)),
-        LOCAL_HOST_ID,
-    )
-    .drain()
-    .await;
+    super::pane_dispatch::PaneDispatcher::new(&pool, control.clone(), LOCAL_HOST_ID, PANE)
+        .drain()
+        .await;
     // The worker fixes the script where the job runs, then its run settles.
     std::fs::write(cwd.join("run.sh"), "exit 0\n").unwrap();
     worker_reports(&pool, LOCAL_HOST_ID, PANE, &REPORT_ROWS.join("\n")).await;
@@ -755,12 +748,6 @@ mod slack {
         .await
         .unwrap();
         pool
-    }
-
-    pub(super) fn direct(channel: &str, ts: &str, text: &str) -> Value {
-        json!({"team_id": "T1", "authorizations": [{"user_id": "UBOT"}], "event": {
-            "type": "message", "channel_type": "im", "team": "T1", "user": "UOWNER",
-            "channel": channel, "ts": ts, "text": text}})
     }
 
     fn mention(channel: &str, ts: &str, text: &str) -> Value {
@@ -1100,11 +1087,24 @@ async fn a_direct_command_in_the_app_works_while_everything_is_stopped() {
 
 #[tokio::test]
 async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
+    use ferryx_hub::supervisor::scope::ConversationScope;
     use ferryx_hub::supervisor::transcript::{
-        converse, page, Converse, ConverseInput, CoreAppTurn, Flights,
+        converse, page, AppConversation, Converse, ConverseInput, Flights,
     };
     use ferryx_hub::supervisor::ChannelProvider;
-    // The scripted core answers NO_REPLY to a message that needs no answer.
+    /// The supervisor's session answering a message that needs no answer: the message route
+    /// gives an empty reply back as the silence marker.
+    struct SaysNothing;
+    #[async_trait]
+    impl AppConversation for SaysNothing {
+        async fn converse(
+            &self,
+            _scope: &ConversationScope,
+            _message: &str,
+        ) -> Result<String, ferryx_hub::supervisor::fault::SupervisorFault> {
+            Ok("[SILENT]".to_owned())
+        }
+    }
     // The app conversation stores the owner's message and no reply.
     let pool = ferryx_hub::storage::memory().await.unwrap();
     let flights = Flights::default();
@@ -1116,12 +1116,7 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
         request_id: "app-silent-1".into(),
         question_id: None,
     };
-    let (core, _, _data) = fake_core_host::core(&pool).await;
-    let app_turn = CoreAppTurn {
-        core,
-        pool: pool.clone(),
-        input: input.clone(),
-    };
+    let app_turn = SaysNothing;
     let done = converse(
         &Converse {
             pool: &pool,
@@ -1314,19 +1309,17 @@ async fn s17_a_system_submit_with_push_waits_for_the_owner() {
 async fn s18_telegram_hands_the_owner_to_the_supervisor_and_ignores_anyone_else() {
     use std::sync::Arc;
 
-    use ferryx_hub::chat::owner_turn::Engine;
     use ferryx_hub::chat::telegram::stub_tests::{
         calls_of, parsed, private, serve_stub, OWNER_ID, TOKEN,
     };
     use ferryx_hub::chat::telegram::{with_test_api, Handled, Telegram};
     let pool = owner_pool().await;
     let (base, calls) = serve_stub(Vec::new()).await;
-    let (core, host, _data) = fake_core_host::core(&pool).await;
+    let (_core, host, _data) = fake_core_host::core(&pool).await;
     let telegram = Telegram::new(
         pool.clone(),
         Arc::new(ferryx_hub::agent_control::RecordingControl::default()),
         &OWNER_ID.to_string(),
-        Engine::Fixed(core),
     );
     let (owner, stranger) = with_test_api(base, TOKEN.into(), async {
         let owner = telegram

@@ -52,7 +52,7 @@ it("names its bot on every desktop command of that bot's sources", async () => {
   const sources = desktopBotSources("work", "Work", "omarchy");
   expect(sources.chatClient.botId).toBe("work");
   expect(desktopBotSources("work", "Work", null).chatClient.botId).toBe("work");
-  await sources.chatClient.cancelTurn("thr-1", "req-1");
+  await sources.chatClient.listThreads();
   await sources.load();
   await sources.loadPrs();
   await sources.actionsFor({ openSession: () => undefined, onChanged: () => undefined }).converse("hello", []);

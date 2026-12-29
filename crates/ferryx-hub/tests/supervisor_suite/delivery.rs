@@ -11,7 +11,7 @@ use tokio::time::timeout;
 
 use super::completion::{close_claims, git, ASSESS_COMPLETE, HOST};
 use super::finish::{commit, verify_after_review, PassingReviewer, Split};
-use ferryx_hub::agent_control::{FixedLauncher, RecordingControl};
+use ferryx_hub::agent_control::RecordingControl;
 use ferryx_hub::error::Result;
 use ferryx_hub::goals::contract::contract_of;
 use ferryx_hub::goals::evidence::{unpinned_verifiers, VERIFIER_UNPINNED};
@@ -780,10 +780,9 @@ async fn fail_repair(split: &Split, repair_id: &str) {
         split.pool.clone(),
         Arc::clone(&split.rt),
         Arc::new(RecordingControl::observing()),
-        Arc::new(FixedLauncher::new("never-launched")),
+        queue,
         HOST,
-    )
-    .with_run_queue(queue);
+    );
     // One harness is tried twice.
     for _ in 0..2 {
         dispatcher.drain().await;

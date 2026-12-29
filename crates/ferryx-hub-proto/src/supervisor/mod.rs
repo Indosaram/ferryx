@@ -17,7 +17,6 @@ use crate::holder::{
     SUPERVISOR_HOLDER_UNREACHABLE, SUPERVISOR_NOT_HOSTED, SUPERVISOR_PEER_TOO_OLD,
     SUPERVISOR_STANDBY,
 };
-use crate::supervisor_chat::{CHAT_ATTACHMENTS_NOT_QUEUEABLE, CHAT_OUTBOX_FULL, TURN_IN_PROGRESS};
 use crate::supervisor_home::InvalidSupervisorId;
 use crate::ProtoError;
 
@@ -290,9 +289,6 @@ pub fn status_for_code(code: &str) -> u16 {
         | SUPERVISOR_NOT_HOSTED
         | SUPERVISOR_DAEMON_TOO_OLD
         | SUPERVISOR_PEER_TOO_OLD
-        | TURN_IN_PROGRESS
-        | CHAT_OUTBOX_FULL
-        | CHAT_ATTACHMENTS_NOT_QUEUEABLE
         | SUPERVISOR_HOLDER_OUTDATED
         | SUPERVISOR_HOLDER_REPAIR_REQUIRED
         | "REMOTE_HOST_UNMAPPED"
@@ -312,6 +308,7 @@ pub fn status_for_code(code: &str) -> u16 {
         "SUPERVISOR_FLEET_UNAVAILABLE" | "SUPERVISOR_SESSIONS_UNAVAILABLE" => 503,
         code if code.starts_with("MHC_") || code.starts_with("MEMORY_") => 503,
         "HISTORY_THREAD_NOT_FOUND" => 404,
+        crate::supervisor_chat::CHAT_TURN_RETIRED => 410,
         "HISTORY_NOT_CONTINUABLE"
         | "HISTORY_FOLDER_GONE"
         | "HISTORY_FOLDER_UNSHOWABLE"

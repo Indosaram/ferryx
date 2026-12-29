@@ -344,13 +344,8 @@ pub struct FixedLauncher {
     pub launched: Mutex<Vec<(String, Vec<String>)>>,
     /// The cwd of every agent pane this launcher opened.
     pub agents: Mutex<Vec<String>>,
-    /// When set, [`TaskLauncher::launch_agent_pane`] fails with this text instead of opening
-    /// an agent pane (a host with no installed agent).
-    pub agent_refusal: Mutex<Option<String>>,
     /// The lane context of every lane launch.
     pub lanes: Mutex<Vec<LaneLaunch>>,
-    /// When set, a lane launch opens its pane and reports this hold reason.
-    pub hold: Mutex<Option<String>>,
 }
 
 impl FixedLauncher {
@@ -359,17 +354,8 @@ impl FixedLauncher {
             session_id: Mutex::new(session_id.into()),
             launched: Mutex::new(Vec::new()),
             agents: Mutex::new(Vec::new()),
-            agent_refusal: Mutex::new(None),
             lanes: Mutex::new(Vec::new()),
-            hold: Mutex::new(None),
         }
-    }
-
-    /// A launcher whose agent pane launch is refused, as on a host with no coding agent.
-    pub fn without_agent(session_id: impl Into<String>, refusal: impl Into<String>) -> Self {
-        let launcher = Self::new(session_id);
-        *launcher.agent_refusal.lock().expect("refusal") = Some(refusal.into());
-        launcher
     }
 }
 
@@ -384,9 +370,6 @@ impl TaskLauncher for FixedLauncher {
     }
 
     async fn launch_agent_pane(&self, cwd: &str) -> Result<LaunchedAgent> {
-        if let Some(refusal) = self.agent_refusal.lock().expect("refusal").clone() {
-            return Err(HubError::message(refusal));
-        }
         self.agents.lock().expect("agents").push(cwd.to_owned());
         Ok(LaunchedAgent {
             agent: "fixed".to_owned(),
@@ -397,9 +380,7 @@ impl TaskLauncher for FixedLauncher {
 
     async fn launch_lane_agent_pane(&self, cwd: &str, lane: &LaneLaunch) -> Result<LaunchedAgent> {
         self.lanes.lock().expect("lanes").push(lane.clone());
-        let mut launched = self.launch_agent_pane(cwd).await?;
-        launched.hold = self.hold.lock().expect("hold").clone();
-        Ok(launched)
+        self.launch_agent_pane(cwd).await
     }
 }
 

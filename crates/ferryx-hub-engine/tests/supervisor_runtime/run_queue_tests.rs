@@ -8,7 +8,7 @@ use sqlx::SqlitePool;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use ferryx_hub_core::agent_control::{FixedLauncher, RecordingControl, LOCAL_HOST_ID};
+use ferryx_hub_core::agent_control::{RecordingControl, LOCAL_HOST_ID};
 use ferryx_hub_core::storage::WriteTx as _;
 use ferryx_hub_engine::goals::contract::RequirementSpec;
 use ferryx_hub_engine::supervisor::admission::{
@@ -123,6 +123,11 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_at("/work/qa/.git").await
+}
+
+/// The fixture with the owner's project checked out at `repo` (its `.git`) on this machine.
+async fn fixture_at(repo: &str) -> Fixture {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
     provision_owner(
         &pool,
@@ -130,7 +135,7 @@ async fn fixture() -> Fixture {
         "qa-supervisor",
         "qa:qa-supervisor",
         LOCAL_HOST_ID,
-        "/work/qa/.git",
+        repo,
     )
     .await
     .unwrap();
@@ -154,10 +159,9 @@ async fn fixture() -> Fixture {
         pool.clone(),
         Arc::clone(&runtime),
         Arc::new(RecordingControl::observing()),
-        Arc::new(FixedLauncher::new("never-launched")),
+        queue.clone(),
         LOCAL_HOST_ID,
-    )
-    .with_run_queue(queue.clone());
+    );
     Fixture {
         pool,
         runtime,
@@ -236,11 +240,15 @@ async fn correct(f: &Fixture, goal: &str) {
 }
 
 async fn admit(pool: &SqlitePool, message_id: &str) -> String {
+    admit_with(pool, message_id, "Create result.txt containing READY.").await
+}
+
+async fn admit_with(pool: &SqlitePool, message_id: &str, body: &str) -> String {
     let actor = ActorContext {
         principal: OWNER.into(),
         source_adapter: ChannelProvider::CLI,
         source_message_id: message_id.into(),
-        source_body: "Create result.txt containing READY.".into(),
+        source_body: body.into(),
         original_body: None,
         channel_binding_id: None,
         choices: OwnerChoices::default(),
@@ -250,7 +258,7 @@ async fn admit(pool: &SqlitePool, message_id: &str) -> String {
         host_id: None,
         kind: None,
         title: "Write result.txt".into(),
-        instruction: "Create result.txt containing READY.".into(),
+        instruction: body.into(),
         requirements: vec![RequirementSpec {
             id: "r1".into(),
             text: "result.txt contains READY".into(),
@@ -371,10 +379,9 @@ async fn with_no_agent_installed_the_goal_waits_with_the_reason_and_nothing_laun
         f.pool.clone(),
         Arc::clone(&f.runtime),
         Arc::new(RecordingControl::observing()),
-        Arc::new(FixedLauncher::new("never-launched")),
+        queue,
         LOCAL_HOST_ID,
-    )
-    .with_run_queue(queue);
+    );
     let results = dispatcher.drain().await;
     assert!(
         matches!(results.as_slice(), [DispatchResult::Skipped { code, .. }] if code == RUN_QUEUED),
@@ -803,52 +810,19 @@ async fn a_correction_is_steered_into_a_run_that_can_take_it() {
     assert_eq!(state, "settled");
 }
 
-/// Every launch waits for a second one, so launches that queue behind each other never finish.
-struct PairedLauncher(tokio::sync::Barrier);
-
-#[async_trait]
-impl ferryx_hub_core::agent_control::TaskLauncher for PairedLauncher {
-    async fn launch_pane(
-        &self,
-        _cwd: &str,
-        _command: &[String],
-    ) -> ferryx_hub_core::error::Result<String> {
-        unreachable!("a supervisor goal launches an agent pane")
-    }
-
-    async fn launch_agent_pane(
-        &self,
-        _cwd: &str,
-    ) -> ferryx_hub_core::error::Result<ferryx_hub_core::agent_control::LaunchedAgent> {
-        let session = if self.0.wait().await.is_leader() {
-            "pane-a"
-        } else {
-            "pane-b"
-        };
-        Ok(ferryx_hub_core::agent_control::LaunchedAgent {
-            agent: "fixed".into(),
-            session_id: session.into(),
-            hold: None,
-        })
-    }
-}
-
+/// Two goals start side by side: the second run is under way before the first reports a start.
 #[tokio::test]
 async fn pane_launches_start_side_by_side() {
-    let f = fixture().await;
+    let mut f = fixture().await;
     admit(&f.pool, "m-1").await;
     admit(&f.pool, "m-2").await;
-    let dispatcher = Dispatcher::new(
-        f.pool.clone(),
-        SupervisorRuntime::of_test_thread(),
-        Arc::new(RecordingControl::observing()),
-        Arc::new(PairedLauncher(tokio::sync::Barrier::new(2))),
-        LOCAL_HOST_ID,
-    );
-    let results = timeout(DEADLINE, dispatcher.drain())
+    let results = timeout(DEADLINE, f.dispatcher.drain())
         .await
-        .expect("both launches under way at once");
+        .expect("the drain does not wait for a run");
     assert_eq!(results.len(), 2, "{results:?}");
+    let (first, _first_events) = next(&mut f.runs).await;
+    let (second, _second_events) = next(&mut f.runs).await;
+    assert_ne!(first.run_id, second.run_id);
 }
 
 #[tokio::test]
@@ -1039,4 +1013,240 @@ async fn a_start_whose_handover_may_have_been_typed_holds_the_goal_and_is_never_
     assert!(f.dispatcher.drain().await.is_empty());
     assert!(f.runs.try_recv().is_err(), "nothing was handed over again");
     assert!(f.panes.closed().is_empty(), "the pane stays for the owner");
+}
+
+/// A git repository with one commit at `<tmp>/ferryx-rq-<name>-<pid>/app`. Returns the scratch
+/// directory and the repository root, both canonical (and plain on Windows).
+fn git_repo(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let base = std::env::temp_dir().join(format!("ferryx-rq-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("app");
+    std::fs::create_dir_all(&root).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "sv@example.com"],
+        &["config", "user.name", "sv"],
+    ] {
+        git(&root, args);
+    }
+    std::fs::write(root.join("a.txt"), "a").unwrap();
+    git(&root, &["add", "a.txt"]);
+    git(&root, &["-c", "commit.gpgsign=false", "commit", "-qm", "a"]);
+    let plain = |path: &std::path::Path| {
+        ferryx_hub_engine::lanes::worktree::without_verbatim_prefix(
+            std::fs::canonicalize(path).unwrap(),
+        )
+    };
+    (plain(&base), plain(&root))
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let output = ferryx_hub_core::child_env::std_command("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn lane_of(pool: &SqlitePool, goal: &str) -> String {
+    goal_of(pool, goal).await.unwrap().unwrap().lane_key
+}
+
+/// Two goals on one project run in their own task-owned worktrees, never in the owner's
+/// checkout, and each lane records its worktree.
+#[tokio::test]
+async fn two_goals_on_one_project_run_in_their_own_worktrees_not_the_checkout() {
+    ferryx_hub_engine::lanes::worktree::isolate_test_env();
+    let (base, root) = git_repo("worktrees");
+    let checkout = root.to_string_lossy().into_owned();
+    let mut f = fixture_at(&format!("{checkout}/.git")).await;
+    let first = admit(&f.pool, "m-1").await;
+    let second = admit_with(&f.pool, "m-2", "Create notes.txt containing DONE.").await;
+    let results = f.dispatcher.drain().await;
+    assert_eq!(results.len(), 2, "{results:?}");
+    let (one, _one_events) = next(&mut f.runs).await;
+    let (two, _two_events) = next(&mut f.runs).await;
+    let lanes_dir = root.parent().unwrap().join("app-lanes");
+    let mut expected = Vec::new();
+    for goal in [&first, &second] {
+        let lane = lane_of(&f.pool, goal).await;
+        let cwd: String = sqlx::query_scalar("SELECT cwd FROM lanes WHERE key = ?")
+            .bind(&lane)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::path::Path::new(&cwd),
+            lanes_dir.join(&lane),
+            "the lane records its worktree"
+        );
+        expected.push(lanes_dir.join(&lane).to_string_lossy().into_owned());
+    }
+    expected.sort();
+    let mut ran = vec![one.cwd, two.cwd];
+    ran.sort();
+    assert_eq!(ran, expected, "each goal runs in its own task-owned worktree");
+    assert!(!ran.contains(&checkout), "no worker runs in the owner's checkout");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Two build goals already work on this machine: a third is not claimed and waits with its
+/// reason on the goal and its lane, keeps its intent ready (no retry budget is spent), and
+/// starts on the first pass after a slot frees.
+#[tokio::test]
+async fn a_third_local_build_goal_waits_for_a_slot_without_spending_retries() {
+    use ferryx_hub_engine::lanes::guard::BUILD_LANES_FULL;
+    ferryx_hub_engine::lanes::worktree::isolate_test_env();
+    let (base, root) = git_repo("build-cap");
+    let f = fixture_at(&format!("{}/.git", root.to_string_lossy())).await;
+    let mut goals = Vec::new();
+    for (id, body) in [
+        ("b-1", "Run cargo build --release and fix the errors."),
+        ("b-2", "Run cargo test for the app and fix failures."),
+        ("b-3", "Run cargo clippy and fix the warnings."),
+    ] {
+        goals.push(admit_with(&f.pool, id, body).await);
+    }
+    let launched = |results: &[DispatchResult]| {
+        results
+            .iter()
+            .filter(|result| matches!(result, DispatchResult::Launched { .. }))
+            .count()
+    };
+    let results = f.dispatcher.drain().await;
+    let held = results
+        .iter()
+        .filter(|result| matches!(result, DispatchResult::Skipped { code, .. } if code == BUILD_LANES_FULL))
+        .count();
+    assert_eq!((held, launched(&results)), (1, 2), "{results:?}");
+    let (waiting_goal, waiting_lane): (String, String) =
+        sqlx::query_as("SELECT goal_id, lane_key FROM supervisor_goals WHERE run_state = 'ready'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    let detail = goal_of(&f.pool, &waiting_goal)
+        .await
+        .unwrap()
+        .unwrap()
+        .state_detail;
+    assert!(
+        detail
+            .as_deref()
+            .is_some_and(|detail| detail.starts_with(BUILD_LANES_FULL)),
+        "{detail:?}"
+    );
+    let reason: Option<String> =
+        sqlx::query_scalar("SELECT queued_reason FROM lanes WHERE key = ?")
+            .bind(&waiting_lane)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(reason, detail, "the lane shows why it is queued");
+    assert_eq!(
+        ferryx_hub_engine::supervisor::auto_retry_count(&f.pool, &waiting_goal)
+            .await
+            .unwrap(),
+        0,
+        "waiting for a slot spends no launch retry"
+    );
+    // A later pass while both still work starts nothing.
+    assert_eq!(launched(&f.dispatcher.drain().await), 0);
+    // One build goal stops: the waiting goal starts on the next pass.
+    let other = goals.iter().find(|goal| **goal != waiting_goal).unwrap();
+    let current = goal_of(&f.pool, other).await.unwrap().unwrap();
+    transition_goal(
+        &f.pool,
+        &f.runtime,
+        other,
+        current.revision,
+        current.run_state,
+        RunState::Paused,
+        Some("the owner paused it"),
+    )
+    .await
+    .unwrap();
+    let results = f.dispatcher.drain().await;
+    assert_eq!(launched(&results), 1, "{results:?}");
+    let reason: Option<String> =
+        sqlx::query_scalar("SELECT queued_reason FROM lanes WHERE key = ?")
+            .bind(&waiting_lane)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(reason, None, "a started lane has no queued reason");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The resource bar is checked before anything is claimed: a computer short of disk or memory,
+/// or whose readings are unknown, keeps the goal queued with the reason, opens no pane, and
+/// starts it by itself once that clears.
+#[tokio::test]
+async fn a_computer_short_of_resources_keeps_the_goal_queued() {
+    use ferryx_hub_engine::supervisor::lane_admission::{
+        AdmissionLimits, FixedReadings, HostReadings, LANE_RESOURCES_LOW, LANE_RESOURCES_UNKNOWN,
+    };
+    let ample = HostReadings {
+        disk_free_bytes: Some(500_000_000_000),
+        memory_total_bytes: Some(64_000_000_000),
+        memory_available_bytes: Some(32_000_000_000),
+    };
+    for (readings, code) in [
+        (
+            HostReadings {
+                disk_free_bytes: Some(10_000_000_000),
+                ..ample
+            },
+            LANE_RESOURCES_LOW,
+        ),
+        (
+            HostReadings {
+                memory_available_bytes: Some(1_000_000_000),
+                ..ample
+            },
+            LANE_RESOURCES_LOW,
+        ),
+        (
+            HostReadings {
+                memory_total_bytes: None,
+                ..ample
+            },
+            LANE_RESOURCES_UNKNOWN,
+        ),
+    ] {
+        let mut f = fixture().await;
+        let goal = admit(&f.pool, "m-1").await;
+        let probed = |readings: HostReadings| {
+            Dispatcher::new(
+                f.pool.clone(),
+                Arc::clone(&f.runtime),
+                Arc::new(RecordingControl::observing()),
+                f.queue.clone(),
+                LOCAL_HOST_ID,
+            )
+            .with_resource_probe(Arc::new(FixedReadings(readings)))
+            .with_admission_limits(AdmissionLimits::default())
+        };
+        let results = probed(readings).drain().await;
+        assert!(
+            matches!(&results[..], [DispatchResult::Skipped { code: held, .. }] if held == code),
+            "{readings:?}: {results:?}"
+        );
+        assert!(f.runs.try_recv().is_err(), "no pane opened");
+        let stored = goal_of(&f.pool, &goal).await.unwrap().unwrap();
+        assert_eq!(stored.run_state, RunState::Ready);
+        assert!(stored.state_detail.unwrap_or_default().starts_with(code));
+
+        let results = probed(ample).drain().await;
+        assert!(
+            matches!(&results[..], [DispatchResult::Launched { .. }]),
+            "{results:?}"
+        );
+        next(&mut f.runs).await;
+    }
 }

@@ -24,9 +24,9 @@ pub const MAX_PANE_MESSAGE_BYTES: u64 = MAX_PANE_FILES as u64 * MAX_PANE_FILE_BY
 pub const SUPERVISOR_PANE_BODY_MAX: usize = MAX_TURN_IMAGE_BYTES.div_ceil(3) * 4 + 1024 * 1024;
 
 pub const SUPERVISOR_STANDBY: &str = HOLDER_SUPERVISOR_STANDBY;
-pub const TURN_IN_PROGRESS: &str = "TURN_IN_PROGRESS";
-pub const CHAT_OUTBOX_FULL: &str = "CHAT_OUTBOX_FULL";
-pub const CHAT_ATTACHMENTS_NOT_QUEUEABLE: &str = "CHAT_ATTACHMENTS_NOT_QUEUEABLE";
+/// `sendTurn`, `cancelTurn`, `resumeStream`, `outboxList` and `outboxDiscard` from an app or computer older than the
+/// supervisor's pane sessions: chat goes through `supervisorPane` now, and no chat turn runs.
+pub const CHAT_TURN_RETIRED: &str = "CHAT_TURN_RETIRED";
 pub const UNLEASED_MACHINE_ID: &str = "local";
 pub const SUPERVISOR_CHAT_EVENT: &str = "supervisor_chat_event";
 pub const SUPERVISOR_CHAT_FRAME: &str = "supervisorChat";
@@ -181,18 +181,18 @@ pub enum ChatOp {
     ForgetMemory {
         memory_id: String,
     },
-    /// This daemon's queued and failed sends (the daemon answers; the hub refuses it).
+    /// An older app's queued sends; answered [`CHAT_TURN_RETIRED`], nothing is queued any more.
     OutboxList {},
-    /// Drops one queued or failed send from this daemon's outbox.
+    /// An older app dropping a queued send; answered [`CHAT_TURN_RETIRED`].
     OutboxDiscard {
         request_id: String,
     },
-    /// Cancels an in-flight turn on the holder.
+    /// An older app stopping a chat turn; answered [`CHAT_TURN_RETIRED`].
     CancelTurn {
         thread_id: String,
         request_id: String,
     },
-    /// Resumes a thread's live streaming frame buffer after `after_seq`.
+    /// An older app resuming a chat turn's stream; answered [`CHAT_TURN_RETIRED`].
     ResumeStream {
         thread_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -312,9 +312,19 @@ impl ChatOp {
         )
     }
 
-    /// Outbox ops: answered by this daemon's outbox on every role, never by a hub.
+    /// The outbox ops of an older app, refused [`CHAT_TURN_RETIRED`] on every role.
     pub fn is_outbox(&self) -> bool {
         matches!(self, Self::OutboxList {} | Self::OutboxDiscard { .. })
+    }
+
+    /// An older app's chat turn, stream or outbox op: refused [`CHAT_TURN_RETIRED`] wherever a
+    /// device or a machine sends it (a webhook's `sendTurn` goes to the hub's own HTTP instead).
+    pub fn is_retired_chat_turn(&self) -> bool {
+        self.is_outbox()
+            || matches!(
+                self,
+                Self::SendTurn { .. } | Self::CancelTurn { .. } | Self::ResumeStream { .. }
+            )
     }
 
     /// The caller's `requestId` of a `sendTurn` or `cancelTurn`, when it named one.

@@ -927,13 +927,11 @@ impl<'a> OwnerMessage<'a> {
     pub async fn command(
         &self,
         request: &OpenRequest,
-        engine: Option<&dyn Conversation>,
     ) -> Option<Outcome> {
         if !self.channel.owner_authored {
             return None;
         }
         let text = self.exchange.text;
-        let runtime = engine.map(|engine| engine.runtime());
         let thread = self
             .exchange
             .thread_id
@@ -943,7 +941,6 @@ impl<'a> OwnerMessage<'a> {
         let held = owner_commands::hold_questions(text);
         let reply = hub_command(
             self.exchange.pool,
-            runtime.as_deref(),
             thread,
             principal.as_deref(),
             text,
@@ -1366,16 +1363,16 @@ async fn thread_hold(
 
 /// Runs the owner's own words when they are a command the hub carries out itself: a thread hold
 /// or one of [`crate::supervisor::owner_commands`]. No model is called. A hold needs the
-/// `runtime` whose claimed sends it revokes.
+/// running generation's runtime, whose claimed sends it revokes; it needs no engine.
 pub async fn hub_command(
     pool: &SqlitePool,
-    runtime: Option<&crate::supervisor::SupervisorRuntime>,
     thread: Option<(&str, &str)>,
     principal: Option<&str>,
     text: &str,
 ) -> Option<String> {
-    if let (Some(runtime), Some(thread), Some(principal)) = (runtime, thread, principal) {
-        if let Some(reply) = thread_hold(pool, runtime, thread, principal, text).await {
+    if let (Some(thread), Some(principal)) = (thread, principal) {
+        let runtime = crate::supervisor::SupervisorRuntime::current();
+        if let Some(reply) = thread_hold(pool, &runtime, thread, principal, text).await {
             return Some(reply);
         }
     }

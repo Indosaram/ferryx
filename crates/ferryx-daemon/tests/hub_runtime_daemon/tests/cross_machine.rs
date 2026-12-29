@@ -1,5 +1,5 @@
 //! Two daemons end to end (plan `goat-supervisor-lease-chat-ui` rev 4, Task 13): a holder and a
-//! standby, each with its own data directory, chat outbox and memory store file, joined by an
+//! standby, each with its own data directory and memory store file, joined by an
 //! in-memory paired link. Chat runs on the holder's real hub through the production backend
 //! (`GenerationChatBackend`) and the holder's peer handler (`run_for_peer`); memory moves through
 //! the production exchange driver (`memory_sync::Driver` over `StoreLedger`); a takeover imports a
@@ -13,7 +13,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use ferryx_hub::goals::SqlitePool;
 use ferryx_hub::supervisor::request::RequestFailure;
-use ferryx_hub::supervisor_chat::ops::{self, ChatCaller, ChatEvent, ChatOp};
+use ferryx_hub::supervisor_chat::ops::{self, ChatCaller, ChatOp};
 use ferryx_hub::sync::{
     self, MemoryExchangeRequest, MemoryExchangeResponse, MemoryQuery, MemoryStore,
     PreparedExchange, SyncedMemory,
@@ -21,10 +21,7 @@ use ferryx_hub::sync::{
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 
-use crate::hub_runtime::chat_dispatch::{
-    dispatch, use_test_stores, ChatRoute, EventSink, GenerationChatBackend,
-};
-use crate::hub_runtime::chat_outbox::{drain, Delivery, Outbox};
+use crate::hub_runtime::chat_dispatch::{dispatch, use_test_stores, ChatRoute, GenerationChatBackend};
 use crate::hub_runtime::chat_seams::{ChatBackend, HolderChannel, MemoryBackend};
 use crate::hub_runtime::holder_forward::HolderCall;
 use crate::hub_runtime::holder_link::Holder;
@@ -39,13 +36,12 @@ const NOW: i64 = 1_800_000_000;
 /// Bound on every wait for the exchange driver (its link watch runs each second).
 const CONVERGE: Duration = Duration::from_secs(30);
 
-/// One machine's own files: memory store, chat outbox and (while it holds the lease) hub.
+/// One machine's own files: memory store and (while it holds the lease) hub.
 struct Machine {
     id: &'static str,
     label: &'static str,
     data: PathBuf,
     memory: MemoryStore,
-    outbox: Outbox,
     hub: Mutex<Option<SqlitePool>>,
 }
 
@@ -58,7 +54,6 @@ impl Machine {
         Arc::new(Self {
             id,
             label,
-            outbox: Outbox::at(data.join("supervisor-chat").join("chat-outbox.json")),
             data,
             memory,
             hub: Mutex::new(None),
@@ -157,8 +152,6 @@ struct PairedLink {
     from: Arc<Machine>,
     holder: Mutex<Option<Arc<Machine>>>,
     up: AtomicBool,
-    /// The holder runs the next call, and its answer never arrives.
-    lose_next_answer: AtomicBool,
 }
 
 impl PairedLink {
@@ -167,7 +160,6 @@ impl PairedLink {
             from: Arc::clone(from),
             holder: Mutex::new(None),
             up: AtomicBool::new(true),
-            lose_next_answer: AtomicBool::new(false),
         })
     }
 
@@ -213,7 +205,7 @@ impl HolderChannel for PairedLink {
         if !self.up.load(Ordering::SeqCst) {
             return Err(link_cut());
         }
-        let answer = match call {
+        match call {
             HolderCall::Chat(op) => {
                 answer_of(run_for_peer(&HubOf(holder), self.from.id.to_owned(), op).await).await
             }
@@ -225,11 +217,7 @@ impl HolderChannel for PairedLink {
                     .map(|answer| serde_json::to_value(answer).expect("exchange answer"))
             }
             other => panic!("supervisor chat and memory send no {other:?}"),
-        };
-        if self.lose_next_answer.swap(false, Ordering::SeqCst) {
-            return Err(link_cut());
         }
-        answer
     }
 }
 
@@ -239,22 +227,16 @@ struct Node {
     hub: HubOf,
     memory: MemoryOf,
     link: Arc<PairedLink>,
-    events: Arc<Mutex<Vec<ChatEvent>>>,
-    sink: Box<EventSink<'static>>,
 }
 
 impl Node {
     async fn new(root: &Path, id: &'static str, label: &'static str) -> Self {
         let machine = Machine::new(root, id, label).await;
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&events);
         Self {
             hub: HubOf(Arc::clone(&machine)),
             memory: MemoryOf(Arc::clone(&machine)),
             link: PairedLink::new(&machine),
             machine,
-            events,
-            sink: Box::new(move |event| seen.lock().unwrap().push(event)),
         }
     }
 
@@ -263,24 +245,12 @@ impl Node {
             chat: &self.hub,
             memory: &self.memory,
             holder: &*self.link,
-            outbox: &self.machine.outbox,
-            machine_id: self.machine.id.to_owned(),
-            events: &*self.sink,
         }
     }
 
     async fn op(&self, raw: Value) -> Result<Value, RequestFailure> {
         let op: ChatOp = serde_json::from_value(raw).expect("a chat op");
         dispatch(&self.route(), op, ChatCaller::Owner).await
-    }
-
-    async fn send(&self, thread_id: &str, request_id: &str) -> Result<Value, RequestFailure> {
-        self.op(json!({
-            "op": "sendTurn",
-            "threadId": thread_id,
-            "input": {"prompt": format!("prompt {request_id}"), "requestId": request_id, "timeoutSecs": 30},
-        }))
-        .await
     }
 
     async fn remember(&self, memory_id: &str, content: &str) -> Value {
@@ -292,46 +262,23 @@ impl Node {
         .expect("memory written")
     }
 
-    async fn queued(&self) -> Vec<String> {
-        self.machine
-            .outbox
-            .entries()
+    /// Whether `thread_id` is in this node's view of the holder's threads.
+    async fn has_thread(&self, thread_id: &str) -> bool {
+        let listed = self
+            .op(json!({"op": "listThreads"}))
             .await
-            .expect("outbox")
-            .into_iter()
-            .map(|entry| entry.request_id)
-            .collect()
-    }
-
-    /// `(hostId of the stamp, content)` of every assistant turn in `thread_id`, oldest first.
-    async fn assistant_turns(&self, thread_id: &str) -> Vec<(String, String)> {
-        let detail = self
-            .op(json!({"op": "threadDetail", "threadId": thread_id}))
-            .await
-            .expect("thread detail");
-        detail["turns"]
+            .expect("threads listed");
+        listed["threads"]
             .as_array()
-            .expect("turns")
+            .expect("threads")
             .iter()
-            .filter(|turn| turn["role"] == "assistant")
-            .map(|turn| {
-                (
-                    turn["stamp"]["hostId"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                    turn["content"].as_str().unwrap_or_default().to_owned(),
-                )
-            })
-            .collect()
+            .any(|thread| thread["threadId"] == thread_id)
     }
 }
 
-/// Two machines under one temp root, `a` holding the lease with a real hub, a `/bin/sh` harness
-/// that logs each run to `runs` and echoes its prompt and memory context, and one thread.
+/// Two machines under one temp root, `a` holding the lease with a real hub and one thread.
 struct Pair {
     _root: tempfile::TempDir,
-    runs: PathBuf,
     a: Node,
     b: Node,
     thread_id: String,
@@ -340,43 +287,21 @@ struct Pair {
 impl Pair {
     async fn new() -> Self {
         let root = tempfile::tempdir().expect("tempdir");
-        let runs = root.path().join("harness-runs.log");
         let a = Node::new(root.path(), A, "Desk A").await;
         let b = Node::new(root.path(), B, "Desk B").await;
         a.machine.open_hub().await;
         b.link.follow(Some(&a.machine));
-        a.op(json!({
-            "op": "upsertHarness",
-            "input": {
-                "id": "echo", "name": "Echo", "kind": "custom", "command": "/bin/sh",
-                "args": [
-                    "-c",
-                    "echo \"$FERRYX_SUPERVISOR_TURN_ID\" >> \"$0\"; cat; printf '\\n%s' \"$FERRYX_SUPERVISOR_SYSTEM_CONTEXT\"",
-                    runs.to_string_lossy(),
-                ],
-            },
-        }))
-        .await
-        .expect("harness registered on the holder");
         let thread = a
-            .op(json!({"op": "createThread", "input": {"title": "Chat", "harnessId": "echo"}}))
+            .op(json!({"op": "createThread", "input": {"title": "Chat"}}))
             .await
             .expect("thread created on the holder");
         let thread_id = thread["threadId"].as_str().expect("threadId").to_owned();
         Self {
             _root: root,
-            runs,
             a,
             b,
             thread_id,
         }
-    }
-
-    /// Harness processes started so far, on any machine.
-    fn harness_runs(&self) -> usize {
-        std::fs::read_to_string(&self.runs)
-            .map(|log| log.lines().count())
-            .unwrap_or(0)
     }
 }
 
@@ -477,109 +402,40 @@ async fn converge(completed: &Notify, stores: &[&MemoryStore], ids: &[&str]) {
 }
 
 #[tokio::test]
-async fn a_standby_send_runs_on_the_holder_and_a_queued_send_is_delivered_once() {
+async fn a_standby_reads_the_holders_threads_and_never_opens_a_hub() {
     let pair = Pair::new().await;
 
-    let sent = pair
+    assert!(pair.b.has_thread(&pair.thread_id).await);
+    let detail = pair
         .b
-        .send(&pair.thread_id, "req-live")
+        .op(json!({"op": "threadDetail", "threadId": pair.thread_id}))
         .await
-        .expect("sent");
-    assert_eq!(sent["status"], "completed", "{sent}");
-    assert_eq!(sent["replayed"], false);
-    assert_eq!(sent["stamp"]["hostId"], A, "the holder executed the turn");
-    assert_eq!(pair.harness_runs(), 1);
+        .expect("thread detail from the holder");
+    assert_eq!(detail["thread"]["threadId"], pair.thread_id.as_str(), "{detail}");
     assert!(
         !pair.b.machine.hub_dir().join("hub.sqlite").exists(),
         "the standby never opened a hub"
     );
-    let reply = sent["assistantTurn"]["content"].as_str().expect("a reply");
-    assert!(reply.contains("prompt req-live"), "{reply}");
-    assert_eq!(
-        pair.a.assistant_turns(&pair.thread_id).await,
-        vec![(A.to_owned(), reply.to_owned())]
-    );
+
+    // An older app's send is refused on the standby and never reaches the holder.
+    let refused = pair
+        .b
+        .op(json!({
+            "op": "sendTurn",
+            "threadId": pair.thread_id,
+            "input": {"prompt": "hi", "requestId": "req-old"},
+        }))
+        .await
+        .expect_err("retired");
+    assert_eq!(refused.code, ops::CHAT_TURN_RETIRED);
 
     pair.b.link.set_up(false);
-    let queued = pair
+    let cut = pair
         .b
-        .send(&pair.thread_id, "req-cut")
+        .op(json!({"op": "listThreads"}))
         .await
-        .expect("queued");
-    assert_eq!(queued["status"], "queued", "{queued}");
-    assert_eq!(queued["holderMachineId"], A);
-    assert_eq!(pair.b.queued().await, ["req-cut"]);
-    let waiting = drain(&pair.b.route()).await.expect("drain while cut");
-    assert!(
-        matches!(waiting.as_slice(), [(id, Delivery::Waiting(_))] if id == "req-cut"),
-        "{waiting:?}"
-    );
-    assert_eq!(pair.harness_runs(), 1, "nothing ran while the link was cut");
-
-    pair.b.link.set_up(true);
-    let delivered = drain(&pair.b.route()).await.expect("drain");
-    assert_eq!(delivered, vec![("req-cut".to_owned(), Delivery::Delivered)]);
-    assert!(pair.b.queued().await.is_empty());
-    assert_eq!(pair.harness_runs(), 2);
-    assert!(
-        drain(&pair.b.route()).await.expect("drain").is_empty(),
-        "a delivered send is not sent again"
-    );
-    assert_eq!(pair.harness_runs(), 2);
-    let turns = pair.a.assistant_turns(&pair.thread_id).await;
-    assert_eq!(turns.len(), 2);
-    assert!(turns.iter().all(|(host, _)| host == A), "{turns:?}");
-    assert!(
-        pair.b.events.lock().unwrap().iter().any(|event| *event
-            == ChatEvent::OutboxChanged {
-                machine_id: B.into(),
-                queued: 0,
-                failed: 0,
-            }),
-        "the standby's outbox announced it emptied"
-    );
-}
-
-#[tokio::test]
-async fn a_lost_answer_is_redelivered_and_replayed_without_running_the_harness_again() {
-    let pair = Pair::new().await;
-    pair.b.link.lose_next_answer.store(true, Ordering::SeqCst);
-
-    let answer = pair
-        .b
-        .send(&pair.thread_id, "req-lost")
-        .await
-        .expect("queued");
-    assert_eq!(
-        answer["status"], "queued",
-        "a lost answer reads as a cut link"
-    );
-    assert_eq!(
-        pair.harness_runs(),
-        1,
-        "the holder ran it before the answer was lost"
-    );
-
-    let delivered = drain(&pair.b.route()).await.expect("drain");
-    assert_eq!(
-        delivered,
-        vec![("req-lost".to_owned(), Delivery::Delivered)]
-    );
-    assert_eq!(
-        pair.harness_runs(),
-        1,
-        "the redelivery was replayed, not run"
-    );
-    assert_eq!(pair.a.assistant_turns(&pair.thread_id).await.len(), 1);
-
-    let again = pair
-        .b
-        .send(&pair.thread_id, "req-lost")
-        .await
-        .expect("replayed");
-    assert_eq!(again["status"], "completed");
-    assert_eq!(again["replayed"], true);
-    assert_eq!(pair.harness_runs(), 1);
+        .expect_err("a cut standby cannot read the holder");
+    assert_eq!(cut.code, "SUPERVISOR_UNAVAILABLE");
 }
 
 #[tokio::test]
@@ -620,26 +476,15 @@ async fn memory_written_on_a_cut_standby_converges_when_the_link_returns() {
 }
 
 #[tokio::test]
-async fn a_takeover_after_a_checkpoint_import_drains_locally_and_memory_survives_both_ways() {
+async fn a_takeover_after_a_checkpoint_import_keeps_threads_and_memory_survives_both_ways() {
     let pair = Pair::new().await;
-    let first = pair
-        .b
-        .send(&pair.thread_id, "req-before")
-        .await
-        .expect("sent");
-    assert_eq!(first["stamp"]["hostId"], A);
+    assert!(pair.b.has_thread(&pair.thread_id).await);
 
-    // The holder becomes unreachable; the standby keeps queuing and remembering.
+    // The holder becomes unreachable; the standby keeps remembering.
     pair.b.link.set_up(false);
     pair.b
         .remember("mem-standby", "prefers short answers")
         .await;
-    let queued = pair
-        .b
-        .send(&pair.thread_id, "req-queued")
-        .await
-        .expect("queued");
-    assert_eq!(queued["status"], "queued");
 
     // The holder's last checkpoint, then memory it writes after that checkpoint.
     let archive = pair.a.machine.data.join("checkpoint.tar.zst");
@@ -688,51 +533,16 @@ async fn a_takeover_after_a_checkpoint_import_drains_locally_and_memory_survives
         before_import,
         "the import and the hub open left the memory store as it was"
     );
-    assert_eq!(
-        pair.b.queued().await,
-        ["req-queued"],
-        "the outbox outlived the import"
-    );
-
-    let drained = drain(&pair.b.route()).await.expect("drain");
-    assert_eq!(
-        drained,
-        vec![("req-queued".to_owned(), Delivery::Delivered)]
-    );
-    assert!(pair.b.queued().await.is_empty());
-    let turns = pair.b.assistant_turns(&pair.thread_id).await;
-    let hosts: Vec<&str> = turns.iter().map(|(host, _)| host.as_str()).collect();
-    assert_eq!(
-        hosts,
-        [A, B],
-        "the checkpoint brought the holder's turn; the queued one ran here"
-    );
-
-    let next = pair
-        .b
-        .send(&pair.thread_id, "req-next")
-        .await
-        .expect("sent");
-    assert_eq!(next["status"], "completed", "{next}");
-    assert_eq!(next["stamp"]["hostId"], B, "the new holder executed it");
-    let recalled: Vec<&str> = next["recalledMemories"]
-        .as_array()
-        .expect("recalledMemories")
-        .iter()
-        .filter_map(|memory| memory["memoryId"].as_str())
-        .collect();
-    assert!(recalled.contains(&"mem-standby"), "{recalled:?}");
     assert!(
-        next["assistantTurn"]["content"]
-            .as_str()
-            .is_some_and(|reply| reply.contains("prefers short answers")),
-        "the harness was handed the memory: {next}"
+        pair.b.has_thread(&pair.thread_id).await,
+        "the checkpoint brought the holder's thread"
     );
-    assert_eq!(
-        pair.harness_runs(),
-        3,
-        "before, queued and next ran once each"
-    );
+    let recalled = pair
+        .b
+        .op(json!({"op": "queryMemories", "query": {"q": "short answers"}}))
+        .await
+        .expect("the new holder reads its memory");
+    assert_eq!(recalled["memories"][0]["memoryId"], "mem-standby");
 
     // The old holder comes back as a standby of the new one.
     pair.a.link.follow(Some(&pair.b.machine));

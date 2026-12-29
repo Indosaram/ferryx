@@ -12,7 +12,6 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 use ferryx_hub::agent_control::RecordingControl;
-use ferryx_hub::chat::owner_turn::{Conversation, Engine};
 use ferryx_hub::chat::telegram::{parse_update, Telegram};
 use ferryx_hub::error::HubError;
 use ferryx_hub::secretary::watch::tests::FakeProbe;
@@ -20,7 +19,6 @@ use ferryx_hub::secretary::{runner, BriefTarget, Deps, Settings};
 use ferryx_hub::supervisor::assistant::{
     self, AssistantBrief, AssistantLoop, Outcome, BRIEF_TAG, WAKE_TAG,
 };
-use ferryx_hub::supervisor::core_agent::AgentCore;
 use ferryx_hub::supervisor::fake_core_host::{self, DataDir, FakeCoreHost};
 use ferryx_hub::supervisor::panel_contract::FleetSession;
 use ferryx_hub::supervisor::pr_lane::{CheckState, PrLane, PrLaneKind, PullRequest};
@@ -93,7 +91,6 @@ struct Rig {
     pool: SqlitePool,
     project: String,
     host: Arc<FakeCoreHost>,
-    core: Arc<AgentCore>,
     /// The core's data folder, held for the rig's life.
     _data: DataDir,
     fleet: Arc<Fleet>,
@@ -137,7 +134,6 @@ async fn rig() -> Rig {
         pool,
         project,
         host,
-        core,
         _data: data,
         fleet,
         prs,
@@ -172,12 +168,10 @@ impl Rig {
 
     /// The owner's Telegram chat `chat` (also his user id) on this rig's engine.
     fn telegram(&self, chat: i64) -> Telegram {
-        let engine: Arc<dyn Conversation> = self.core.clone();
         Telegram::new(
             self.pool.clone(),
             Arc::new(RecordingControl::default()),
             &chat.to_string(),
-            Engine::Fixed(engine),
         )
     }
 }

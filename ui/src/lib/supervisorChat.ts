@@ -22,12 +22,10 @@ import {
   type ChatEvent,
   type ChatOp,
   type ChatResult,
-  type CreateThreadInput,
   type ErrorAction,
   type HarnessUpsert,
   type MemoryQuery,
   type PutMemoryInput,
-  type SendTurnInput,
   type SupervisorSessionChoice,
   type SupervisorChatTransport,
   type ThreadListQuery,
@@ -211,8 +209,6 @@ export function phoneChatRoute(op: ChatOp): PhoneRoute | null {
         method: "GET",
         path: withQuery(`${BASE}/chat/threads/${id(op.threadId)}/events`, { sinceRevision: op.sinceRevision, limit: op.limit }),
       };
-    case "sendTurn":
-      return { method: "POST", path: `${BASE}/chat/threads/${id(op.threadId)}/turns`, body: op.input };
     case "listHarnesses":
       return { method: "GET", path: `${BASE}/harnesses` };
     case "discoverHarnesses":
@@ -228,20 +224,6 @@ export function phoneChatRoute(op: ChatOp): PhoneRoute | null {
       return { method: "POST", path: `${BASE}/memories`, body: op.input };
     case "forgetMemory":
       return { method: "DELETE", path: `${BASE}/memories/${id(op.memoryId)}` };
-    case "outboxList":
-      return { method: "GET", path: `${BASE}/chat/outbox` };
-    case "outboxDiscard":
-      return { method: "DELETE", path: `${BASE}/chat/outbox/${id(op.requestId)}` };
-    case "cancelTurn":
-      return { method: "POST", path: `${BASE}/chat/threads/${id(op.threadId)}/turns/${id(op.requestId)}/cancel` };
-    case "resumeStream":
-      return {
-        method: "GET",
-        path: withQuery(`${BASE}/chat/threads/${id(op.threadId)}/stream`, {
-          afterSeq: op.afterSeq,
-          supervisorId: op.supervisorId,
-        }),
-      };
     case "listMcpServers":
       return {
         method: "GET",
@@ -388,12 +370,7 @@ export type SupervisorChatClient = {
   /** The other computer this client's bot runs on; absent for this one. */
   readonly computer?: string;
   listThreads(query?: ThreadListQuery): Promise<ChatResult<ChatAnswers["listThreads"]>>;
-  createThread(input: CreateThreadInput): Promise<ChatResult<ChatAnswers["createThread"]>>;
-  createChildThread(parentThreadId: string, input: CreateThreadInput): Promise<ChatResult<ChatAnswers["createChildThread"]>>;
   threadDetail(threadId: string): Promise<ChatResult<ChatAnswers["threadDetail"]>>;
-  threadEvents(threadId: string, sinceRevision?: number, limit?: number): Promise<ChatResult<ChatAnswers["threadEvents"]>>;
-  /** `requestId` is required: create it with `newRequestId()` once per send and reuse it on retry. */
-  sendTurn(threadId: string, input: SendTurnInput & { readonly requestId: string }): Promise<ChatResult<ChatAnswers["sendTurn"]>>;
   listHarnesses(): Promise<ChatResult<ChatAnswers["listHarnesses"]>>;
   discoverHarnesses(): Promise<ChatResult<ChatAnswers["discoverHarnesses"]>>;
   upsertHarness(input: HarnessUpsert): Promise<ChatResult<ChatAnswers["upsertHarness"]>>;
@@ -402,10 +379,6 @@ export type SupervisorChatClient = {
   queryMemories(query?: MemoryQuery): Promise<ChatResult<ChatAnswers["queryMemories"]>>;
   putMemory(input: PutMemoryInput): Promise<ChatResult<ChatAnswers["putMemory"]>>;
   forgetMemory(memoryId: string): Promise<ChatResult<ChatAnswers["forgetMemory"]>>;
-  outboxList(): Promise<ChatResult<ChatAnswers["outboxList"]>>;
-  outboxDiscard(requestId: string): Promise<ChatResult<ChatAnswers["outboxDiscard"]>>;
-  cancelTurn(threadId: string, requestId: string): Promise<ChatResult<ChatAnswers["cancelTurn"]>>;
-  resumeStream(threadId: string, afterSeq?: number, supervisorId?: string): Promise<ChatResult<ChatAnswers["resumeStream"]>>;
   listMcpServers(supervisorId?: string): Promise<ChatResult<ChatAnswers["listMcpServers"]>>;
   upsertMcpServer(input: UpsertMcpServerInput): Promise<ChatResult<ChatAnswers["upsertMcpServer"]>>;
   deleteMcpServer(id: string): Promise<ChatResult<ChatAnswers["deleteMcpServer"]>>;
@@ -423,11 +396,7 @@ export function createSupervisorChatClient(transport: SupervisorChatTransport): 
   return {
     transport,
     listThreads: (query) => transport.run({ op: "listThreads", query }),
-    createThread: (input) => transport.run({ op: "createThread", input }),
-    createChildThread: (parentThreadId, input) => transport.run({ op: "createChildThread", parentThreadId, input }),
     threadDetail: (threadId) => transport.run({ op: "threadDetail", threadId }),
-    threadEvents: (threadId, sinceRevision, limit) => transport.run({ op: "threadEvents", threadId, sinceRevision, limit }),
-    sendTurn: (threadId, input) => transport.run({ op: "sendTurn", threadId, input }),
     listHarnesses: () => transport.run({ op: "listHarnesses" }),
     discoverHarnesses: () => transport.run({ op: "discoverHarnesses" }),
     upsertHarness: (input) => transport.run({ op: "upsertHarness", input }),
@@ -436,11 +405,6 @@ export function createSupervisorChatClient(transport: SupervisorChatTransport): 
     queryMemories: (query) => transport.run({ op: "queryMemories", query }),
     putMemory: (input) => transport.run({ op: "putMemory", input }),
     forgetMemory: (memoryId) => transport.run({ op: "forgetMemory", memoryId }),
-    outboxList: () => transport.run({ op: "outboxList" }),
-    outboxDiscard: (requestId) => transport.run({ op: "outboxDiscard", requestId }),
-    cancelTurn: (threadId, requestId) => transport.run({ op: "cancelTurn", threadId, requestId }),
-    resumeStream: (threadId, afterSeq, supervisorId) =>
-      transport.run({ op: "resumeStream", threadId, ...(afterSeq !== undefined ? { afterSeq } : {}), ...(supervisorId !== undefined ? { supervisorId } : {}) }),
     listMcpServers: (supervisorId) =>
       transport.run({ op: "listMcpServers", ...(supervisorId !== undefined ? { supervisorId } : {}) }),
     upsertMcpServer: (input) => transport.run({ op: "upsertMcpServer", input }),

@@ -65,7 +65,7 @@ impl ferryx_hub_engine::lanes::kibitzer::ModelTurn for ScriptedTurns {
 /// the edit is evidence, not a refusal, and the job's verified run completes the goal and fixes
 /// the problem, even when a scheduled run succeeded before the grading.
 async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
-    use ferryx_hub_engine::agent_control::{FixedLauncher, RecordingControl, LOCAL_HOST_ID};
+    use ferryx_hub_engine::agent_control::{RecordingControl, LOCAL_HOST_ID};
     use ferryx_hub_engine::supervisor::completion::{CompletionDriver, CompletionHandler};
     let checkout = git_job_checkout(remote);
     let cwd = checkout.join("jobs");
@@ -88,11 +88,22 @@ async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
         "session": {"state": "idle", "stateSource": "provider", "tier": "provider", "pending": null,
                     "screen": {"revision": "r1", "text": "fixed run.sh"}}
     });
+    // The worker pane the job's goal is typed into (a local goal's pane is the run queue's; the
+    // queue keeps a cron goal in the live checkout, `run_queue::request_of`).
+    let generation = ferryx_hub_engine::supervisor::execution_binding_of(&pool, &goal_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .generation;
+    ferryx_hub_engine::supervisor::attach_session(&pool, &goal_id, generation, "pane-cron")
+        .await
+        .unwrap();
+    let runtime = ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread();
     ferryx_hub_engine::supervisor::dispatcher::Dispatcher::new(
         pool.clone(),
-        ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
+        std::sync::Arc::clone(&runtime),
         control.clone(),
-        Arc::new(FixedLauncher::new("pane-cron")),
+        ferryx_hub_engine::supervisor::run_queue::RunQueue::new(pool.clone(), runtime),
         LOCAL_HOST_ID,
     )
     .drain()

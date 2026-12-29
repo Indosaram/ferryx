@@ -14,104 +14,50 @@ afterEach(() => {
   resetSupervisorMoodStoreForTest();
 });
 
-describe("supervisorMoodStore", () => {
-  it("tracks per-supervisor mood transitions across live ChatEvents and decisions", () => {
-    const { result } = renderHook(() => useSupervisorMood("bot-a"));
+const AT = "2026-12-25T00:00:00Z";
+const asked: ChatEvent = { kind: "turnUser", threadId: "t1", turnId: "u1", requestId: "r1", content: "status?", createdAt: AT };
 
+describe("supervisorMoodStore", () => {
+  it("tracks per-supervisor mood across stored turns and decisions", () => {
+    const { result } = renderHook(() => useSupervisorMood("bot-a"));
     expect(result.current).toBe("idle");
 
-    act(() => {
-      observeSupervisorChatEvent("bot-a", {
-        kind: "turnDelta",
-        threadId: "t1",
-        turnId: "u1",
-        requestId: "r1",
-        delta: "Working...",
-        seq: 0,
-      });
-    });
+    act(() => observeSupervisorChatEvent("bot-a", asked));
     expect(result.current).toBe("thinking");
     expect(getSupervisorMood("bot-b")).toBe("idle");
 
-    act(() => {
-      observeSupervisorChatEvent("bot-a", {
-        kind: "toolCallUpdated",
-        threadId: "t1",
-        turnId: "u1",
-        requestId: "r1",
-        callId: "c1",
-        name: "bash",
-        status: "running",
-        seq: 1,
-      });
-    });
+    act(() => setSupervisorDecisions("bot-a", 0, 1));
     expect(result.current).toBe("working");
 
     // Pending decisions take highest precedence (`blocked`).
-    act(() => {
-      setSupervisorDecisions("bot-a", 1);
-    });
+    act(() => setSupervisorDecisions("bot-a", 1));
     expect(result.current).toBe("blocked");
 
     act(() => {
-      setSupervisorDecisions("bot-a", 0);
-      observeSupervisorChatEvent("bot-a", {
-        kind: "turnAssistant",
-        threadId: "t1",
-        turnId: "u1",
-        requestId: "r1",
-        content: "All done",
-        createdAt: "2026-12-25T00:00:00Z",
-      });
+      setSupervisorDecisions("bot-a", 0, 0);
+      observeSupervisorChatEvent("bot-a", { kind: "turnAssistant", threadId: "t1", turnId: "a1", requestId: "r1", content: "All done", createdAt: AT });
     });
     expect(result.current).toBe("done");
   });
 
-  it("clears active state back to idle on turnCancelled and turnError", () => {
-    observeSupervisorChatEvent("bot-a", {
-      kind: "activityChanged",
-      threadId: "t1",
-      turnId: "u1",
-      state: "running_tool",
-      label: "git",
-    });
-    expect(getSupervisorMood("bot-a")).toBe("working");
-
-    observeSupervisorChatEvent("bot-a", {
-      kind: "turnCancelled",
-      threadId: "t1",
-      turnId: "u1",
-      requestId: "r1",
-      createdAt: "2026-12-25T00:00:00Z",
-    });
+  it("goes back to idle when a turn fails", () => {
+    observeSupervisorChatEvent("bot-a", asked);
+    expect(getSupervisorMood("bot-a")).toBe("thinking");
+    observeSupervisorChatEvent("bot-a", { kind: "turnError", threadId: "t1", turnId: "u1", requestId: "r1", error: "boom", createdAt: AT });
     expect(getSupervisorMood("bot-a")).toBe("idle");
   });
 
-  it.each([
-    { kind: "turnAssistant", threadId: "t1", turnId: "a1", requestId: "r1", content: "hi", createdAt: "2026-12-25T00:00:00Z" },
-    { kind: "turnCancelled", threadId: "t1", turnId: "u1", assistantTurnId: "a1", requestId: "r1", createdAt: "2026-12-25T00:00:00Z" },
-    { kind: "turnError", threadId: "t1", turnId: "u1", requestId: "r1", error: "boom", createdAt: "2026-12-25T00:00:00Z" },
-  ] satisfies readonly ChatEvent[])("ignores frames of a turn after its $kind", (terminal) => {
-    const frame = (turnId: string, requestId: string): ChatEvent => ({
-      kind: "turnDelta", threadId: "t1", turnId, requestId, delta: "x", seq: 0,
+  it("stays busy when a question is shown again beside a pending reply", () => {
+    observeSupervisorChatEvent("bot-a", asked);
+    observeSupervisorChatEvent("bot-a", {
+      kind: "turnAssistant", threadId: "t1", turnId: "p1", requestId: "p1", content: "Which project?", createdAt: AT,
     });
-    observeSupervisorChatEvent("bot-a", frame("a1", "r1"));
-    observeSupervisorChatEvent("bot-a", terminal);
-    const settled = getSupervisorMood("bot-a");
-    observeSupervisorChatEvent("bot-a", frame("a1", "r1"));
-    observeSupervisorChatEvent("bot-a", { kind: "activityChanged", threadId: "t1", turnId: "a1", state: "thinking" });
-    expect(getSupervisorMood("bot-a")).toBe(settled);
-
-    observeSupervisorChatEvent("bot-a", frame("a2", "r2"));
     expect(getSupervisorMood("bot-a")).toBe("thinking");
   });
 
-  it("stays busy when a question is shown again beside a running turn", () => {
-    observeSupervisorChatEvent("bot-a", { kind: "activityChanged", threadId: "t1", turnId: "a1", state: "thinking" });
-    observeSupervisorChatEvent("bot-a", {
-      kind: "turnAssistant", threadId: "t1", turnId: "p1", requestId: "p1", content: "Which project?",
-      createdAt: "2026-12-25T00:00:00Z",
-    });
+  it("ignores a memory change", () => {
+    observeSupervisorChatEvent("bot-a", asked);
+    observeSupervisorChatEvent("bot-a", { kind: "memoryChanged", applied: 2 });
     expect(getSupervisorMood("bot-a")).toBe("thinking");
   });
 });

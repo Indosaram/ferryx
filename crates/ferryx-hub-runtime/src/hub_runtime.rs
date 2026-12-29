@@ -25,7 +25,6 @@ pub mod chat_dispatch;
 pub mod supervisor_pane_chat;
 pub mod supervisor_pane_files;
 pub mod chat_events;
-pub mod chat_outbox;
 pub mod chat_push;
 pub mod chat_seams;
 pub mod chat_tokens;
@@ -33,21 +32,16 @@ pub use chat_tokens::chat_token_request;
 pub mod group_holder;
 pub mod memory_sync;
 
-/// Daemon start, every lease role: opens this machine's memory store and starts the chat outbox
-/// and memory exchange drivers for the daemon's lifetime.
+/// Daemon start, every lease role: opens this machine's memory store and starts the memory
+/// exchange driver for the daemon's lifetime.
 pub fn spawn_chat_runtime(state: &Arc<RemoteGatewayState>) {
     // Held weakly, as every other task the daemon starts with its gateway: a dropped daemon
     // drops its gateway (and the machine services the parent-notice watcher waits on).
-    let gateway = Arc::downgrade(state);
-    memory_sync::register_gateway(gateway.clone());
+    memory_sync::register_gateway(Arc::downgrade(state));
     ferryx_foundation::task::spawn(async move {
         if let Err(failure) = memory_sync::reload_active_bot().await {
             tracing::debug!(code = %failure.code, "the supervisor memory store was not opened");
         }
-        if gateway.upgrade().is_none() {
-            return;
-        }
-        chat_outbox::spawn_driver(gateway);
     });
 }
 

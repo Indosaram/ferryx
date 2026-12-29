@@ -34,6 +34,7 @@ pub mod fence_gate;
 pub mod goal_delivery;
 pub mod goal_report;
 pub mod handover;
+pub mod harness_bins;
 pub mod history_continue;
 pub mod hold;
 pub mod instructions;

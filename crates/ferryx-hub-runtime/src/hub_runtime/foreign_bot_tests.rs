@@ -296,10 +296,14 @@ async fn a_bot_held_elsewhere_is_read_and_written_on_its_holder_by_name() {
     )
     .await
     .unwrap();
-    let Some(DaemonResponse::SupervisorChatOk { value }) = outbox else {
+    // An older app's outbox read is refused here and never reaches the holder.
+    let Some(DaemonResponse::Error { code, .. }) = outbox else {
         panic!("{outbox:?}");
     };
-    assert_eq!(value["entries"], json!([]));
+    assert_eq!(
+        code.as_deref(),
+        Some(ferryx_hub::supervisor_chat::ops::CHAT_TURN_RETIRED)
+    );
 
     ask(
         &work_link,
@@ -311,12 +315,7 @@ async fn a_bot_held_elsewhere_is_read_and_written_on_its_holder_by_name() {
     )
     .await
     .unwrap();
-    // A holder that does not know the stop says so; the owner is told the reply goes on there.
-    let mut unknown = crate::hub_runtime::holder_link::tests::service_forbidden(Default::default());
-    if let Some(machine) = unknown.machine_error.as_mut() {
-        machine.code = "INVALID_REQUEST".into();
-    }
-    hosts.hosts.replies.lock().push_back(Err(unknown));
+    // An older app's stop is refused the same way, without asking the holder.
     let stopped = ask(
         &work_link,
         &work,
@@ -330,11 +329,13 @@ async fn a_bot_held_elsewhere_is_read_and_written_on_its_holder_by_name() {
     )
     .await
     .unwrap();
-    let Some(DaemonResponse::Error { code, message, .. }) = stopped else {
+    let Some(DaemonResponse::Error { code, .. }) = stopped else {
         panic!("{stopped:?}");
     };
-    assert_eq!(code.as_deref(), Some("CHAT_STOP_UNSUPPORTED"));
-    assert!(message.contains("older Ferryx"), "{message}");
+    assert_eq!(
+        code.as_deref(),
+        Some(ferryx_hub::supervisor_chat::ops::CHAT_TURN_RETIRED)
+    );
 
     let named: Vec<Option<String>> = hosts
         .operations
@@ -347,7 +348,7 @@ async fn a_bot_held_elsewhere_is_read_and_written_on_its_holder_by_name() {
             other => panic!("unexpected {other:?}"),
         })
         .collect();
-    assert_eq!(named, vec![Some("work".to_string()); 3]);
+    assert_eq!(named, vec![Some("work".to_string()); 2]);
 
     // Another bot whose holder cannot be read shows nothing of the first.
     hosts.hosts.replies.lock().push_back(Err(

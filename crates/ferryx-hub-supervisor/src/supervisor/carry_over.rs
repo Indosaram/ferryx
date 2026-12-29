@@ -240,17 +240,6 @@ async fn backup(pool: &SqlitePool) -> Result<Option<PathBuf>, MessageError> {
     Ok(Some(target))
 }
 
-/// The pane agent a core harness id names, if any.
-fn pane_agent(harness: &str) -> Option<&'static str> {
-    match harness.trim().to_ascii_lowercase().as_str() {
-        "omo-compatible" | "mhc" | "maho" => Some("maho"),
-        "omo" => Some("omo"),
-        "claude" | "claude-code" | "claude_code" => Some("claude"),
-        "codex" => Some("codex"),
-        _ => None,
-    }
-}
-
 /// The default session's agent, model and effort: the core's saved harness and model and the
 /// effort of the owner's latest chat, when a pane can run them; else the defaults, with why.
 async fn carried_choice(
@@ -273,10 +262,8 @@ async fn carried_choice(
         }
     };
     let harness = settings.core.harness;
-    let Some(agent) = pane_agent(&harness) else {
-        let note = format!("the core ran on {harness}, which no pane agent runs");
-        return Ok((defaults.choice.clone(), Some(note)));
-    };
+    // Whether a pane can run it is the host's answer below.
+    let agent = ferryx_hub_proto::harness::pane_agent(&harness);
     let effort: Option<String> = sqlx::query_scalar(
         "SELECT effort_override FROM supervisor_chat_threads
           WHERE parent_thread_id IS NULL AND effort_override IS NOT NULL
@@ -287,7 +274,7 @@ async fn carried_choice(
     .fetch_optional(&mut *conn)
     .await?;
     let saved = SessionChoice {
-        agent: agent.to_owned(),
+        agent,
         model: settings.core.model,
         effort,
     };

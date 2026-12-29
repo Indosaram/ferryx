@@ -72,8 +72,8 @@ export function holderMenuItems(hub: SupervisorHubState, lease: StandbyLease): M
   );
 }
 
-/** How many sends wait in this machine's outbox, as the banner says it. */
-export function outboxCountText(count: number): string {
+/** How many messages the supervisor chat holds here for the holder, as the banner says it. */
+export function heldCountText(count: number): string {
   return count === 1 ? '1 message is queued here.' : `${count} messages are queued here.`;
 }
 
@@ -90,13 +90,13 @@ export type HolderBannerProps = {
   readonly variant: 'strip' | 'card';
   /** The sidebar's Adopt row; the workspace puts it in its overflow menu instead. */
   readonly row?: { readonly adoptable: readonly ArchivedGoal[] };
-  /** Sends queued in this machine's chat outbox; null while unknown. Shown while the holder is out of reach. */
-  readonly outboxCount?: number | null;
+  /** Messages the supervisor chat holds here for the holder. Shown while the holder is out of reach. */
+  readonly heldCount?: number;
   /** Replaces the sentence an unreachable holder is told with. */
   readonly awayText?: string;
 };
 
-export function HolderBanner({ holder, failure, reachedAtMs, showingLast, onRetry, lease, variant, row, outboxCount = null, awayText }: HolderBannerProps) {
+export function HolderBanner({ holder, failure, reachedAtMs, showingLast, onRetry, lease, variant, row, heldCount = 0, awayText }: HolderBannerProps) {
   const offline = failure !== null;
   const lastRead = showingLast && reachedAtMs !== null ? ` Showing what it reported at ${localTimeLabel(reachedAtMs)}, read-only.` : '';
   const button = leaseButton();
@@ -133,9 +133,9 @@ export function HolderBanner({ holder, failure, reachedAtMs, showingLast, onRetr
           </button>
         ) : null}
       </div>
-      {offline && outboxCount !== null && outboxCount > 0 ? (
-        <p data-testid="supervisor-holder-outbox" data-count={outboxCount}>
-          {outboxCountText(outboxCount)}
+      {offline && heldCount > 0 ? (
+        <p data-testid="supervisor-holder-held" data-count={heldCount}>
+          {heldCountText(heldCount)}
         </p>
       ) : null}
       {row && row.adoptable.length > 0 ? (

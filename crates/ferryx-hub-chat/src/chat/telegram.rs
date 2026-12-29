@@ -53,7 +53,7 @@ use super::adapter::{
 };
 use super::approval::{answer_op, ApprovalClick};
 use super::intake::{intake, Incoming, Intake};
-use super::owner_turn::{self, Engine};
+use super::owner_turn;
 use super::reply::PostedMessage;
 use super::session::SessionKey;
 use super::slack::SlackSend;
@@ -957,13 +957,12 @@ enum Accepted {
 }
 
 /// The connector: the hub database, the pane control approvals answer through, the owner's
-/// numeric user id and the conversation engine.
+/// numeric user id.
 #[derive(Clone)]
 pub struct Telegram {
     pool: SqlitePool,
     control: Arc<dyn AgentControl>,
     owner_id: String,
-    engine: Engine,
 }
 
 impl Telegram {
@@ -971,13 +970,11 @@ impl Telegram {
         pool: SqlitePool,
         control: Arc<dyn AgentControl>,
         owner_id: &str,
-        engine: Engine,
     ) -> Self {
         Self {
             pool,
             control,
             owner_id: owner_id.trim().to_owned(),
-            engine,
         }
     }
 
@@ -1121,7 +1118,6 @@ impl Telegram {
             return None;
         }
         let principal = owner_turn::owner_principal(&self.pool).await;
-        let runtime = self.engine.resolve().map(|engine| engine.runtime());
         let thread = message
             .reply_to
             .as_deref()
@@ -1129,7 +1125,6 @@ impl Telegram {
         let held = crate::supervisor::owner_commands::hold_questions(&message.text);
         let reply = owner_turn::hub_command(
             &self.pool,
-            runtime.as_deref(),
             thread,
             principal.as_deref(),
             &message.text,
@@ -1350,7 +1345,7 @@ fn attachments_of(message: &Value) -> Vec<Attachment> {
 
 /// Runs the owner's message again: its earlier turn failed or was cut off.
 pub async fn resume(pool: &SqlitePool, control: Arc<dyn AgentControl>, message: &OwnerText) {
-    let telegram = Telegram::new(pool.clone(), control, &message.chat, Engine::Installed);
+    let telegram = Telegram::new(pool.clone(), control, &message.chat);
     // The same message id is the same message: a request the route already has is not run again.
     if let Accepted::Unstored = telegram.submit(message).await {
         tracing::warn!("a resumed telegram message was not stored; it is resumed again later");
@@ -2019,7 +2014,6 @@ impl ChannelAdapter for TelegramAdapter {
                 context.pool.clone(),
                 Arc::clone(&context.control),
                 &owner,
-                Engine::Installed,
             );
             Some(Listener {
                 tokens: Box::new(|| vec![bot_token()]),
@@ -2892,10 +2886,9 @@ pub mod stub_tests {
             }
         }
 
-        fn connector(pool: &SqlitePool, engine: Engine) -> (Telegram, Arc<RecordingControl>) {
+        fn connector(pool: &SqlitePool) -> (Telegram, Arc<RecordingControl>) {
             let control = Arc::new(RecordingControl::default());
-            let telegram =
-                Telegram::new(pool.clone(), control.clone(), &OWNER_ID.to_string(), engine);
+            let telegram = Telegram::new(pool.clone(), control.clone(), &OWNER_ID.to_string());
             (telegram, control)
         }
 
@@ -2908,7 +2901,7 @@ pub mod stub_tests {
             let pool = owner_pool().await;
             let (base, calls) = serve_stub(Vec::new()).await;
             let conversation = scripted(&pool, "should not run");
-            let (telegram, _) = connector(&pool, Engine::Fixed(conversation.clone()));
+            let (telegram, _) = connector(&pool);
             let group = json!({"update_id": 3, "message": {"message_id": 5, "text": "hi bot",
             "chat": {"id": -100, "type": "group"}, "from": {"id": OWNER_ID, "is_bot": false}}});
             let bot = json!({"update_id": 4, "message": {"message_id": 6, "text": "hi",
@@ -2947,7 +2940,7 @@ pub mod stub_tests {
             )])
             .await;
             let conversation = scripted(&pool, "should not run");
-            let (telegram, _) = connector(&pool, Engine::Fixed(conversation.clone()));
+            let (telegram, _) = connector(&pool);
             with_test_api(base, TOKEN.into(), async {
                 let api = Api::current().unwrap();
                 let mut queued = Vec::new();
@@ -2979,7 +2972,7 @@ pub mod stub_tests {
         async fn an_approval_click_answers_the_prompt_and_is_acknowledged() {
             let pool = owner_pool().await;
             let (base, calls) = serve_stub(Vec::new()).await;
-            let (telegram, control) = connector(&pool, Engine::Fixed(scripted(&pool, "unused")));
+            let (telegram, control) = connector(&pool);
             // What the notice with the buttons remembered about them.
             with_test_api(base, TOKEN.into(), async {
                 remember_card(&mut pool.acquire().await.unwrap(), &card("prompt-7"))
@@ -3078,7 +3071,7 @@ pub mod stub_tests {
             let conflict = json!({"ok": false, "error_code": 409,
             "description": "Conflict: terminated by other getUpdates request; make sure that only one bot instance is running"});
             let (base, calls) = serve_stub(vec![("getUpdates", vec![(409, conflict)])]).await;
-            let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, "unused")));
+            let (telegram, _) = connector(&pool);
             let refused = with_test_api(base.clone(), TOKEN.into(), async {
                 telegram
                     .poll_once(&Api::current().unwrap())
@@ -3150,7 +3143,7 @@ pub mod stub_tests {
                 .await
                 .unwrap();
                 let (base, calls) = serve_stub(Vec::new()).await;
-                let (telegram, control) = connector(&pool, Engine::Fixed(scripted(&pool, "hi")));
+                let (telegram, control) = connector(&pool);
                 let mut update = private(1, OWNER_ID, 10, "yes");
                 update["message"]["reply_to_message"] = json!({"message_id": 3});
                 let handled = with_test_api(base, TOKEN.into(), async {
@@ -3224,7 +3217,7 @@ pub mod stub_tests {
                 let pool = owner_pool().await;
                 unnamed_notice(&pool, &notice).await;
                 let (base, calls) = serve_stub(Vec::new()).await;
-                let (telegram, control) = connector(&pool, Engine::Fixed(scripted(&pool, "hi")));
+                let (telegram, control) = connector(&pool);
                 let update = parse_update(&yes_to(from, later, text), bot).unwrap();
                 let handled = with_test_api(base, TOKEN.into(), telegram.handle_update(update))
                     .await
@@ -3267,7 +3260,7 @@ pub mod stub_tests {
                     vec![(200, json!({"ok": true, "result": [update]}))],
                 )])
                 .await;
-                let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, "hi")));
+                let (telegram, _) = connector(&pool);
                 let turns = with_test_api(base, TOKEN.into(), async {
                     telegram.poll_once(&Api::current().unwrap()).await.unwrap()
                 })
@@ -3380,7 +3373,7 @@ pub mod stub_tests {
         async fn a_button_of_an_earlier_screen_never_answers_the_newer_one() {
             let pool = owner_pool().await;
             let (base, calls) = serve_stub(Vec::new()).await;
-            let (telegram, control) = connector(&pool, Engine::Fixed(scripted(&pool, "unused")));
+            let (telegram, control) = connector(&pool);
             let newer = crate::sessions::watch::ApprovalCard {
                 screen_revision: "rev-2".into(),
                 ..card("prompt-7")

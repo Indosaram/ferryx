@@ -31,8 +31,6 @@ use serde_json::{json, Value};
 use sqlx::{SqliteConnection, SqliteExecutor, SqlitePool};
 use tokio::sync::watch;
 
-use super::app_work::AppTurnGuard;
-use super::core_agent::{AgentCore, TurnRequest, TURN_TIMED_OUT};
 use super::messages::{
     MessageError, MessageState, Messages, Origin, Place, Reply, SenderIn, Submission,
 };
@@ -43,7 +41,7 @@ use super::panel_contract::{
 use super::questions::{self, TurnEnded};
 use super::request::{RequestContext, RequestFailure};
 use super::{spoken, ChannelProvider};
-use crate::chat::owner_turn::{self, Conversation};
+use crate::chat::owner_turn;
 use crate::chat::turns;
 use crate::storage::WriteTx as _;
 use crate::supervisor::fault::SupervisorFault;
@@ -124,98 +122,6 @@ pub trait AppConversation: Send + Sync {
         scope: &ConversationScope,
         message: &str,
     ) -> Result<String, SupervisorFault>;
-}
-
-/// One app request on the installed core, with its owner message registered so the work tools
-/// the turn calls act for the owner.
-pub struct CoreAppTurn {
-    pub core: std::sync::Arc<AgentCore>,
-    pub pool: SqlitePool,
-    pub input: ConverseInput,
-}
-
-#[async_trait]
-impl AppConversation for CoreAppTurn {
-    async fn converse(
-        &self,
-        scope: &ConversationScope,
-        message: &str,
-    ) -> Result<String, SupervisorFault> {
-        let failed = |error: String| {
-            if error.starts_with(TURN_TIMED_OUT) {
-                SupervisorFault::timeout("the supervisor turn")
-            } else {
-                SupervisorFault::provider(&error)
-            }
-        };
-        let input = &self.input;
-        let text = input.text.trim();
-        let runtime = self.core.runtime();
-        let mentions = addressed_sessions(message);
-        // Whatever client sent it, the turn and its questions are on the app's channel.
-        let channel = super::app_work::APP_TURNS;
-        let owner = owner_turn::owner_principal(&self.pool).await;
-        let place = owner.as_deref().map(|owner| owner_turn::Place {
-            owner,
-            adapter: channel.adapter,
-            conversation_id: APP_CHANNEL,
-            channel_id: APP_CHANNEL,
-            thread_id: None,
-            reply_thread: None,
-        });
-        let answered = match &place {
-            Some(place) => {
-                let actor = channel.actor(place.owner, &input.request_id, text);
-                let reference = input.question_id.clone();
-                let reference = reference.map(questions::Reference::Question);
-                let unnamed = mentions.is_empty();
-                owner_turn::take_answer(&self.pool, place, &actor, reference.as_ref(), unnamed)
-                    .await
-            }
-            None => None,
-        };
-        let guard = match (&input.question_id, &answered) {
-            (Some(question_id), None) => AppTurnGuard::begin_for_question(
-                runtime.turns(),
-                &input.request_id,
-                text,
-                question_id,
-            ),
-            _ => AppTurnGuard::begin_with_mentions(
-                runtime.turns(),
-                &input.request_id,
-                text,
-                mentions,
-            ),
-        };
-        let request = TurnRequest {
-            request_id: Some(input.request_id.clone()),
-            ..TurnRequest::new(answered.as_deref().unwrap_or(message))
-        };
-        let core: &dyn Conversation = &*self.core;
-        let turn = core.converse_request(scope, guard.token(), request);
-        // [`converse`] registered it.
-        let turn = match turns::cancelled(&turn_key(&input.request_id)) {
-            Some(mut stop) => owner_turn::until_stopped(core, scope, &mut stop, turn).await,
-            None => turn.await,
-        };
-        let Some(place) = place else {
-            return turn.map(|reply| reply.shown()).map_err(failed);
-        };
-        let record = guard.record();
-        let concluded = match turn {
-            Ok(reply) => {
-                owner_turn::conclude(&self.pool, &place, reply, record.clone(), |text| text).await
-            }
-            Err(error) => Err(error),
-        };
-        match concluded {
-            Ok(reply) => Ok(reply.stored()),
-            Err(error) => owner_turn::started_anyway(&self.pool, &place, &error, &record)
-                .await
-                .ok_or_else(|| failed(error)),
-        }
-    }
 }
 
 /// The request id prefix of a message the owner spoke: it is steered into a running turn and

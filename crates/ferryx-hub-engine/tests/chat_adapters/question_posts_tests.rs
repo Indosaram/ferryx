@@ -72,7 +72,7 @@ impl Chat {
             data: json!({}),
         };
         let request = message.exchange.open(Some(&resume)).await;
-        let command = message.command(&request, Some(&*self.engine)).await;
+        let command = message.command(&request).await;
         if command.is_none() {
             message.answer(&request, &*self.engine, None).await;
         }

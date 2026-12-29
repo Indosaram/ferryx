@@ -1,4 +1,4 @@
-//! BYOK/BYO harness execution, Supervisor Chat, MCP server/client, tools, and browser bridge.
+//! BYOK/BYO harness registry, Supervisor Chat history, MCP server/client, tools, and browser bridge.
 #![deny(clippy::print_stdout)]
 
 #[cfg(any(test, feature = "test-support"))]
