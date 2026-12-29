@@ -1302,7 +1302,8 @@ impl Messages {
         let Some(pane) = session.pane.clone() else {
             return Ok(PromptReply::NoPrompt);
         };
-        let Some(prompt) = super::pane_prompt::read(&pane).await else {
+        let host = Arc::clone(self.sessions.launcher().host());
+        let Some(prompt) = host.read(&pane).await?.and_then(|reading| reading.prompt) else {
             return Ok(PromptReply::NoPrompt);
         };
         let origin = row.origin()?;
@@ -1336,21 +1337,23 @@ impl Messages {
             }
             return Ok(PromptReply::Unanswered);
         };
-        if let Err(error) =
-            super::pane_prompt::answer(&pane, &prompt, answer, &row.request_id).await
-        {
+        if let Err(error) = host.answer(&pane, &prompt, answer, &row.request_id).await {
             tracing::warn!(%error, request = %row.request_id, "a reply to an open prompt was not given to it; it waits as a message");
             return Ok(PromptReply::Unanswered);
         }
-        sqlx::query(
-            "UPDATE supervisor_messages SET joined = ?, state = 'handed', handed_text = ?, detail = NULL
-              WHERE request_id = ? AND state = 'accepted'",
-        )
+        // Typed, not handed: the agent took it as the prompt's answer, so it settles with the
+        // turn rather than as a steered message the pane never took. No handed text: it was
+        // never typed as a message, so the turn's result stays the leader's ([`Self::steered`]).
+        sqlx::query(&format!(
+            "UPDATE supervisor_messages
+                SET joined = ?, state = 'typed', handed_text = NULL, typed_at = {NOW}, detail = NULL
+              WHERE request_id = ? AND state = 'accepted'"
+        ))
         .bind(&leader.request_id)
-        .bind(&row.text)
         .bind(&row.request_id)
         .execute(&self.pool)
         .await?;
+        self.obligation_question(&leader, false).await;
         Ok(PromptReply::Answered)
     }
 
@@ -1453,11 +1456,13 @@ impl Messages {
         }
     }
 
-    /// The steered messages of `leader`, oldest first.
+    /// The steered messages of `leader`, oldest first. A reply that answered its open prompt
+    /// carries no handed text and is not one: the turn's result stays the leader's.
     async fn steered(&self, leader: &Row) -> Result<Vec<Row>, MessageError> {
         Ok(sqlx::query_as(&format!(
             "SELECT {COLUMNS} FROM supervisor_messages
               WHERE joined = ? AND state IN ('handed', 'typed') AND sender_kind != 'internal'
+                AND handed_text IS NOT NULL
               ORDER BY seq"
         ))
         .bind(&leader.request_id)
@@ -2493,7 +2498,7 @@ impl Messages {
         if !reading.prompt_open {
             return Ok(());
         }
-        let open = super::pane_prompt::read(pane).await;
+        let open = reading.prompt.clone();
         let card = open
             .as_ref()
             .filter(|open| session.kind == SessionKind::Owner || !open.approval)
@@ -2521,7 +2526,7 @@ impl Messages {
         .await?;
         let queued = match (&origin.reply, claimed.rows_affected()) {
             (Reply::Messenger { session }, 1) => {
-                let notice = card.unwrap_or_else(|| {
+                let notice = card.clone().unwrap_or_else(|| {
                     crate::locale::text(
                         "소유자의 확인을 기다리고 있습니다. 소유자가 답하면 이어서 진행합니다.",
                         "This is waiting for the owner. It goes on once the owner answers.",
@@ -2534,7 +2539,11 @@ impl Messages {
             }
             _ => None,
         };
+        let carded = queued.is_some() && card.is_some();
         tx.commit().await?;
+        if carded {
+            self.obligation_question(leader, true).await;
+        }
         if let Some((id, session)) = queued {
             crate::chat::reply::post_queued(&self.pool, id, &session).await;
         }

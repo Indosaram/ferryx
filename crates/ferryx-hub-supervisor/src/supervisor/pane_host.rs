@@ -197,6 +197,8 @@ pub struct PaneReading {
     pub prompt_open: bool,
     /// Its id, when the daemon names it.
     pub prompt_id: Option<String>,
+    /// The open prompt as agent control reads it (question, options), when it can be read.
+    pub prompt: Option<super::pane_prompt::OpenPrompt>,
     /// The newest compaction the agent marked, `None` when it marks none that can be read.
     pub compaction: Option<Option<String>>,
 }
@@ -353,6 +355,16 @@ pub trait PaneHost: Send + Sync {
         request_id: &str,
         timeout: std::time::Duration,
     ) -> Result<TurnOutcome, PaneError>;
+
+    /// Answers the open `prompt` of the pane with `answer` (`optionIndex` or `customText`), under
+    /// `request_id`; the daemon refuses it when the screen moved on since it was read.
+    async fn answer(
+        &self,
+        session_id: &str,
+        prompt: &super::pane_prompt::OpenPrompt,
+        answer: serde_json::Value,
+        request_id: &str,
+    ) -> Result<(), PaneError>;
 
     /// The agent's interrupt key: ends the running turn, leaves the pane.
     async fn interrupt(&self, session_id: &str, request_id: &str) -> Result<(), PaneError>;

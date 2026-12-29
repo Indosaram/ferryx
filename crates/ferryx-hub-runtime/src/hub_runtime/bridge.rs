@@ -1586,6 +1586,11 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
         };
         let entry = reply.get("session").cloned().unwrap_or(Value::Null);
         let text = |key: &str| entry.get(key).and_then(Value::as_str).map(str::to_owned);
+        // Q-1: a prompt whose shape does not fit is told, never taken for "no prompt".
+        let prompt = ferryx_hub::supervisor::pane_prompt::OpenPrompt::of(&reply)
+            .map_err(|error| tracing::error!(%error, %session_id, "a pane's open prompt could not be read; a reply to it waits as a message"))
+            .ok()
+            .flatten();
         Ok(Some(PaneReading {
             running: entry
                 .get("running")
@@ -1604,13 +1609,9 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
                 || entry
                     .get("pending")
                     .is_some_and(|pending| !pending.is_null()),
-            prompt_id: text("promptId").or_else(|| {
-                entry
-                    .get("pending")
-                    .and_then(|pending| pending.get("promptId"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            }),
+            // The pending card's id is `id` (ReferencePrompt), not `promptId`.
+            prompt_id: text("promptId").or_else(|| prompt.as_ref().map(|open| open.id.clone())),
+            prompt,
             compaction: None,
         }))
     }
@@ -1752,6 +1753,30 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
                 }
             }
         }
+    }
+
+    async fn answer(
+        &self,
+        session_id: &str,
+        prompt: &ferryx_hub::supervisor::pane_prompt::OpenPrompt,
+        answer: Value,
+        request_id: &str,
+    ) -> Result<(), ferryx_hub::supervisor::pane_host::PaneError> {
+        let answer = serde_json::from_value(answer).map_err(|error| {
+            ferryx_hub::supervisor::pane_host::PaneError::new(
+                ferryx_hub::supervisor::pane_host::PANE_HOST_FAILED,
+                format!("a prompt answer has another shape: {error}"),
+            )
+        })?;
+        self.pane_control(AgentControlOp::Answer {
+            session_id: session_id.to_owned(),
+            prompt_id: prompt.id.clone(),
+            screen_revision: prompt.screen_revision.clone(),
+            answer,
+            request_id: Some(format!("{request_id}-answer")),
+        })
+        .await
+        .map(drop)
     }
 
     async fn interrupt(

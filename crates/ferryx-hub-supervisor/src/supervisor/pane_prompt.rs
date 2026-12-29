@@ -4,14 +4,17 @@
 //! One path for every surface: a messenger (Slack, Telegram, Discord), the app, the phone and
 //! voice all submit the person's words as a message. [`answer_of`] reads them against the prompt
 //! the pane shows ("1", an option's label, "yes"/"no" for two options, free text where the prompt
-//! takes it); a match answers that prompt through agent control instead of queueing behind the
-//! turn that waits for it.
+//! takes it); a match answers that prompt through agent control ([`PaneHost::answer`]) instead of
+//! queueing behind the turn that waits for it. The pane host reads the prompt with the pane
+//! ([`PaneReading::prompt`], from [`OpenPrompt::of`]).
+//!
+//! [`PaneHost::answer`]: super::pane_host::PaneHost::answer
+//! [`PaneReading::prompt`]: super::pane_host::PaneReading::prompt
 
-use crate::agent_control::AgentOp;
 use serde_json::{json, Value};
 
 /// The prompt open in a pane, as agent control reads it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenPrompt {
     pub id: String,
     pub screen_revision: String,
@@ -106,49 +109,6 @@ pub fn answer_of(prompt: &OpenPrompt, text: &str) -> Option<Value> {
     prompt
         .custom
         .map(|_| json!({ "customText": said }))
-}
-
-/// The prompt open in `pane` now, read through agent control.
-pub async fn read(pane: &str) -> Option<OpenPrompt> {
-    let control = super::owner_commands::agent_control()?;
-    let read = control
-        .execute(
-            None,
-            AgentOp::Read {
-                session_id: pane.to_owned(),
-            },
-        )
-        .await
-        .map_err(|error| tracing::warn!(%error, %pane, "a pane's open prompt was not read"))
-        .ok()?;
-    OpenPrompt::of(&read)
-        .map_err(|error| tracing::error!(%error, %pane, "a pane's open prompt could not be read; a reply to it waits as a message"))
-        .ok()?
-}
-
-/// Answers `prompt` in `pane` with `answer` for the message `request_id`.
-pub async fn answer(
-    pane: &str,
-    prompt: &OpenPrompt,
-    answer: Value,
-    request_id: &str,
-) -> Result<(), String> {
-    let control = super::owner_commands::agent_control()
-        .ok_or_else(|| "agent control is not running".to_owned())?;
-    control
-        .execute(
-            None,
-            AgentOp::Answer {
-                session_id: pane.to_owned(),
-                prompt_id: prompt.id.clone(),
-                screen_revision: prompt.screen_revision.clone(),
-                answer,
-                request_id: request_id.to_owned(),
-            },
-        )
-        .await
-        .map(drop)
-        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
