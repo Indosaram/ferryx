@@ -1998,6 +1998,29 @@ impl AgentEventBus {
         self.mark_input(session_id, request_id, false);
     }
 
+    /// The newest input mark of `session_id` that no reading or answered turn has covered yet,
+    /// and when it went out.
+    pub fn input_awaiting(&self, session_id: &str) -> Option<(u64, tokio::time::Instant)> {
+        let ledger = self.inputs.lock();
+        let last = ledger.sessions.get(session_id)?.last?;
+        Some((last.mark, last.at))
+    }
+
+    /// The pane's own evidence (its transcript, screen and process) shows that the input `mark`
+    /// started no turn that still runs: it no longer waits for a reading. A newer input keeps
+    /// its own mark. Returns whether `mark` was still the newest.
+    pub fn settle_input(&self, session_id: &str, mark: u64) -> bool {
+        let mut ledger = self.inputs.lock();
+        let Some(session) = ledger.sessions.get_mut(session_id) else {
+            return false;
+        };
+        if session.last.is_some_and(|last| last.mark == mark) {
+            session.last = None;
+            return true;
+        }
+        false
+    }
+
     /// [`Self::note_input`] for the keys that answer a prompt open in `session_id`.
     pub fn note_answer_input(&self, session_id: &str, request_id: &str) {
         self.mark_input(session_id, Some(request_id), true);
@@ -3784,7 +3807,10 @@ mod tests {
         tokio::time::advance(horizon * 2).await;
         assert!(!bus.input_observed("pane", 0, horizon));
         bus.note_input_answered("pane", "g1-q");
-        assert!(bus.input_observed("pane", 0, horizon), "the answers continued g1-q's turn");
+        assert!(
+            bus.input_observed("pane", 0, horizon),
+            "the answers continued g1-q's turn"
+        );
 
         // Keys that are not an answer may start a turn of their own.
         bus.note_input("pane", Some("next"));

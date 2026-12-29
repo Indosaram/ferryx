@@ -2644,6 +2644,23 @@ pub struct DaemonSendDispatcher {
 }
 
 impl crate::agent_control::send_queue::SendDispatcher for DaemonSendDispatcher {
+    fn rederive_busy(
+        &self,
+        session_id: String,
+    ) -> futures_util::future::BoxFuture<'static, ferryx_agent_control::delivery::Rederived> {
+        let state = self.state.upgrade();
+        Box::pin(async move {
+            let Some(state) = state else {
+                return ferryx_agent_control::delivery::Rederived::Held;
+            };
+            let registry = state
+                .machine_services
+                .as_ref()
+                .and_then(|services| services.sessions.session_agent_type(&session_id));
+            turns::rederive_busy(&state, &session_id, registry.as_deref()).await
+        })
+    }
+
     fn deliver(
         &self,
         row: crate::agent_control::send_queue::QueuedSend,
