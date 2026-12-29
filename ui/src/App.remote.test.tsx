@@ -183,7 +183,8 @@ vi.mock("./components/TerminalSplitView", () => ({ TerminalSplitView: ({ onAddTa
 </div>; } }));
 
 import { App } from "./App";
-import { TerminalPane } from "./components/TerminalPane";
+import { OUTAGE_NOTICE_GRACE_MS, TerminalPane } from "./components/TerminalPane";
+import { resetMachineContactForTests } from "./lib/machineContact";
 import { ACTIVE_PROJECT_STORAGE_KEY, PROJECTS_STORAGE_KEY, SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY } from "./lib/storageKeys";
 import { getWorkspaceRestoreStatus, resetWorkspaceRestore, setWorkspaceRestoreStatus } from "./state/workspaceRestore";
 import { saveGeneralSettings } from "./lib/generalSettings";
@@ -220,7 +221,7 @@ async function selectProjectRoot(header: string, groupId: string, row: string) {
 }
 // 7e8fdfb7 uses detailed spawn for new tabs so their durable identity is available immediately.
 beforeEach(() => {
-  localStorage.clear(); resetWorkspaceRestore(); vi.clearAllMocks(); hosts.current = [];
+  localStorage.clear(); resetWorkspaceRestore(); vi.clearAllMocks(); hosts.current = []; resetMachineContactForTests();
   clearWorkspaceSnapshot(); clearHmrWorkspaceState(); remoteHostStore.reset();
   resetAttentionStoreForTests();
   native.listPairedProjectWorktrees.mockReset();
@@ -1034,6 +1035,27 @@ describe("App SSH project lifecycle", () => {
       for (let turn = 0; turn < 3; turn += 1) await act(async () => { await vi.advanceTimersByTimeAsync(250); });
     };
 
+    it("shows a restored pane as reconnecting until the machine answers, whatever the local proxy last said", async () => {
+      vi.useFakeTimers();
+      savePanes();
+      const silent = deferred<Worktree[] | null>();
+      native.listPairedProjectWorktrees.mockReturnValue(silent.promise);
+      setHost(true);
+      seed([paired]);
+      await mount();
+      await passTime(100);
+      const saved = Object.values(getWorkspaceSnapshot(paired.workspaceId)!.sessions)[0]!;
+      // The local daemon still holds the proxy of the last run and calls it attached.
+      const attached = { ...saved, lifecycle: "running" as const, remoteConnectionState: "connected" as const };
+      const pane = render(<TerminalPane session={attached} active />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(OUTAGE_NOTICE_GRACE_MS); });
+      expect(within(pane.container).queryAllByText(/^Reconnecting/)).not.toHaveLength(0);
+
+      await act(async () => { silent.resolve([pairedRow("/srv/paired"), pairedRow(feature)]); });
+      await passTime(100);
+      expect(within(pane.container).queryAllByText(/^Reconnecting/)).toHaveLength(0);
+    });
+
     it("explains a silent machine within 15 seconds beside the saved tabs", async () => {
       savePanes();
       // The machine is not seen online yet, so the project opens with its tabs before it is asked.
@@ -1610,6 +1632,41 @@ describe("App SSH project lifecycle", () => {
     await act(async () => { native.remoteSelection?.({ workspaceId: "local" }); });
     await act(async () => { native.remoteSelection?.({ workspaceId: remote.workspaceId }); });
     expect(native.registerRemoteProject).toHaveBeenCalledTimes(attemptsAfterFail + 1);
+  });
+
+  const noGit = { code: "IO_ERROR", message: "Git could not read the project on the SSH host: sh: 1: git: not found",
+    details: { stage: "execution", exitCode: 127, stderr: "sh: 1: git: not found" } };
+  const openRoot = () => act(async () => {
+    fireEvent.click(document.querySelector(`button[data-shortcut-worktree-path="${remote.repoRoot}"]`)!);
+  });
+
+  it("asks an SSH machine again at once when a row is opened after failed attempts", async () => {
+    seed([remote]);
+    native.registerRemoteProject.mockRejectedValue(noGit);
+    await mount();
+    await showWorktrees();
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    const failed = native.registerRemoteProject.mock.calls.length;
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(native.registerRemoteProject).toHaveBeenCalledTimes(failed);
+    expect(screen.getAllByText(/git: not found/).length).toBeGreaterThan(0);
+
+    native.registerRemoteProject.mockResolvedValue(registered);
+    await openRoot();
+    expect(native.registerRemoteProject).toHaveBeenCalledTimes(failed + 1);
+    await waitFor(() => expect(screen.queryByText(/git: not found/)).not.toBeInTheDocument());
+  });
+
+  it("asks for a failed SSH listing of an open project again when the window is focused", async () => {
+    seed([remote]);
+    native.registerRemoteProject.mockResolvedValue(registered);
+    native.listWorktrees.mockRejectedValue(noGit);
+    await mount();
+    await waitFor(() => expect(screen.getAllByText(/git: not found/).length).toBeGreaterThan(0));
+
+    native.listWorktrees.mockResolvedValue([]);
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await waitFor(() => expect(screen.queryByText(/git: not found/)).not.toBeInTheDocument());
   });
 
   it("backs off repeated focus retries after consecutive failures and ignores focus while in flight", async () => {

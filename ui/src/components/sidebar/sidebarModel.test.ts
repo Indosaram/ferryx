@@ -106,6 +106,16 @@ describe("buildSidebarModel", () => {
     expect(model.projects[0].worktrees[0]).toMatchObject({ hostPlatform: "linux", hostConnectivity: expected });
   });
 
+  it.each([[true, "Offline", "offline"], [false, null, "ssh"]] as const)("marks an SSH project and its rows by whether its host is offline: %s", (isOffline, status, connectivity) => {
+    const model = buildSidebarModel(fixture({
+      projects: [ssh], activeProjectId: ssh.workspaceId, worktrees: [row(ssh.repoRoot, "main"), row("/srv/ferryx-wt/a", "a")],
+      inactiveProjectWorktrees: {}, listingFailures: isOffline ? { [ssh.workspaceId]: "SSH operation timed out" } : {}, sshOffline: () => isOffline,
+    }));
+    expect(model.projects[0].status?.label ?? null).toBe(status);
+    expect(model.projects[0].worktrees.length).toBeGreaterThan(0);
+    for (const node of model.projects[0].worktrees) expect(node).toMatchObject({ stale: isOffline, hostConnectivity: connectivity });
+  });
+
   it("keys each row by its machine, merging an SSH host that reaches a paired machine", () => {
     const pairedSame = { ...paired, workspaceId: "daemon:ferryx", repoRoot: "/work/ferryx", gitRoot: "/work/ferryx", gitRemote: REMOTE };
     const model = buildSidebarModel(fixture({
