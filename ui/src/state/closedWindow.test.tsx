@@ -17,7 +17,7 @@ import { createLayoutState } from "./layout";
 import { clearWorkspaceSnapshot, getWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
 import { createOwnedWorkspaceAccess } from "./workspaceOwnerAccess";
 import { resetLocalRecoveryForTests, useWorkspaceStore, type WorkspaceAction, type WorkspaceState } from "./workspaceStore";
-import { readSavedWorkspace, resetWorkspaceRestore } from "./workspaceRestore";
+import { readSavedWorkspace, resetWorkspaceRestore, setWorkspaceRestoreStatus } from "./workspaceRestore";
 
 type Pane = { id: string; backend: string | null; path?: string; ended?: boolean };
 
@@ -61,7 +61,7 @@ describe("moving the panes of a closed window", () => {
         getState: () => view.result.current.state,
         dispatch: view.result.current.dispatchWorkspaceAction,
       }).dispatch(action);
-      return act(() => moveClosedWindowPanes(closed, async () => own, dispatch, { projects: ["open", "other", "ended"].map((workspaceId) => ({ workspaceId, repoRoot: "/repo" })) }));
+      return act(() => moveClosedWindowPanes(closed, async () => own, dispatch, { openWorkspaceId: () => "open", projects: ["open", "other", "ended"].map((workspaceId) => ({ workspaceId, repoRoot: "/repo" })) }));
     };
     return { move, state: () => view.result.current.state, dispatch: (action: WorkspaceAction) => view.result.current.dispatchWorkspaceAction(action) };
   }
@@ -111,11 +111,11 @@ describe("moving the panes of a closed window", () => {
       dispatch: main.dispatch,
     }).dispatch(action);
 
-    const partial = await moveClosedWindowPanes(closed, async () => null, dispatch, { projects, listTerminalSessions: answer("partial") });
+    const partial = await moveClosedWindowPanes(closed, async () => null, dispatch, { openWorkspaceId: () => "open", projects, listTerminalSessions: answer("partial") });
     expect(partial).toMatchObject({ unknown: true, changed: [] });
     expect(shown(main.state())).toEqual(["main@/repo"]);
 
-    const result = await act(() => moveClosedWindowPanes(closed, async () => null, dispatch, { projects, listTerminalSessions: answer("complete") }));
+    const result = await act(() => moveClosedWindowPanes(closed, async () => null, dispatch, { openWorkspaceId: () => "open", projects, listTerminalSessions: answer("complete") }));
     expect(result.changed).toEqual(["open"]);
     expect(shown(main.state())).toEqual(["failed@/repo", "main@/repo", "running@/repo"]);
     expect(getWorkspaceSnapshot("removed")).toBeNull();
@@ -136,7 +136,7 @@ describe("moving the panes of a closed window", () => {
     closed.workspaces["paired-local"]!.remoteWorkspaceId = "there";
     const dispatch = vi.fn();
     const move = (projects: { workspaceId: string; repoRoot: string }[]) =>
-      moveClosedWindowPanes(closed, async () => null, dispatch, { projects });
+      moveClosedWindowPanes(closed, async () => null, dispatch, { openWorkspaceId: () => "open", projects });
     expect(await move([{ workspaceId: "account:machine/there", repoRoot: "" }])).toMatchObject({ unknown: true, changed: [] });
     expect(await move([])).toMatchObject({ unknown: false, changed: [] });
     expect(dispatch).not.toHaveBeenCalled();
@@ -147,7 +147,7 @@ describe("moving the panes of a closed window", () => {
     const main = await openMain([{ id: "main", backend: "b-main" }]);
     const closed = saved({ "ssh:box": [{ id: "remote", backend: "b-remote" }] });
     closed.workspaces["ssh:box"]!.target = { kind: "ssh", hostId: "box" };
-    const result = await moveClosedWindowPanes(closed, async () => null, vi.fn(), { projects: [], duplicateOf: () => "twin" });
+    const result = await moveClosedWindowPanes(closed, async () => null, vi.fn(), { openWorkspaceId: () => "open", projects: [], duplicateOf: () => "twin" });
     expect(result).toMatchObject({ unknown: false, changed: ["ssh:box"], folded: [{ workspaceId: "ssh:box" }] });
     expect(shown(main.state())).toEqual(["main@/repo"]);
   });
@@ -163,6 +163,43 @@ describe("moving the panes of a closed window", () => {
     expect(shown(getWorkspaceSnapshot("other"))).toEqual(["ours@/repo", "theirs@/repo"]);
     expect(getWorkspaceSnapshot("ended")).toBeNull();
     expect(shown(main.state())).toEqual(["main@/repo"]);
+  });
+
+  it("adds nothing to a project the user opens meanwhile until its own tabs are restored", async () => {
+    const own = saved({ other: [{ id: "ours", backend: "b-ours" }] });
+    const closed = saved({ other: [{ id: "theirs", backend: "b-theirs" }] });
+    tauriMocks.listTerminalSessions.mockResolvedValue([]);
+    const view = renderHook(({ workspaceId }) => useWorkspaceStore({ workspaceId }), { initialProps: { workspaceId: "open" } });
+    let openId = "open";
+    const dispatch = (workspaceId: string, action: WorkspaceAction) => createOwnedWorkspaceAccess(workspaceId, {
+      isMounted: () => workspaceId === openId,
+      getState: () => view.result.current.state,
+      dispatch: view.result.current.dispatchWorkspaceAction,
+    }).dispatch(action);
+    let answer!: (session: PersistedWorkspaceSession) => void;
+    let asked!: () => void;
+    const reading = new Promise<void>((resolve) => { asked = resolve; });
+    const loadOwn = vi.fn(async () => own).mockImplementationOnce(() => {
+      asked();
+      return new Promise<PersistedWorkspaceSession>((resolve) => { answer = resolve; });
+    });
+    const options = { projects: [{ workspaceId: "other", repoRoot: "/repo" }], openWorkspaceId: () => openId };
+
+    const first = moveClosedWindowPanes(closed, loadOwn, dispatch, options);
+    await reading;
+    openId = "other";
+    view.rerender({ workspaceId: "other" });
+    await act(async () => { answer(own); await first; });
+    expect(await first).toMatchObject({ unknown: true, unread: "other", changed: [] });
+    expect(shown(view.result.current.state)).toEqual([]);
+
+    const restored = await readSavedWorkspace("other", own);
+    act(() => {
+      view.result.current.restoreWorkspace(restored!);
+      setWorkspaceRestoreStatus("other", "restored");
+    });
+    await act(async () => { await moveClosedWindowPanes(closed, loadOwn, dispatch, options); });
+    expect(shown(view.result.current.state)).toEqual(["ours@/repo", "theirs@/repo"]);
   });
 
   it("reads this window's saved panes of a project that was opened but never restored", async () => {
