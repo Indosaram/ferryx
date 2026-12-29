@@ -1,89 +1,89 @@
-# 수퍼바이저 / 앱 / 크론 표면 분리 결정 (2026-11-11)
+# Decision on Separating the Supervisor / App / Cron Surfaces (2026-11-11)
 
-## 전제
+## Premise
 
-**수퍼바이저는 Ferryx 와 별개 제품이다.** Ferryx 는 그 제품이 쓰는 클라이언트/데몬 런타임 중 하나이고,
-`/api/v1/supervisor/*` 는 그 제품의 원격 표면을 앱이 노출하는 형태다. 수퍼바이저의 존재 이유를
-Ferryx 앱의 기능으로 설명하지 않는다.
+**The supervisor is a separate product from Ferryx.** Ferryx is one of the client/daemon runtimes that product uses,
+and `/api/v1/supervisor/*` is the way the app exposes that product's remote surface. The supervisor's reason for existing
+is not explained as a feature of the Ferryx app.
 
-이 문서는 "무엇이 어디에 붙는가"만 고정한다. 구현은 별건이다.
+This document only settles "what attaches where." Implementation is a separate task.
 
-## 층 분리
+## Layer separation
 
-| 층 | 정체 | 표면 | 판정 |
+| Layer | What it is | Surface | Verdict |
 |---|---|---|---|
-| 수퍼바이저 | 별도 제품. 목표·요청·디스패치 판단 | Ferryx 앱 원격 API (`/api/v1/supervisor/*`) | 제품 경계 — 여기로 간다 |
-| 3개 앱 | instinct / vooy / pickle | 각자 자기 앱 | 슬랙에서 뗀다 |
-| 허브 크론 | 정시 리포트 19건 | 슬랙 채널 4개 | 슬랙 유지 |
+| Supervisor | A separate product. Decides on goals, requests and dispatch | Ferryx app remote API (`/api/v1/supervisor/*`) | Product boundary: it goes here |
+| 3 apps | instinct / vooy / pickle | Each in its own app | Detach from Slack |
+| Hub cron | 19 scheduled reports | 4 Slack channels | Stay on Slack |
 
-전송(창구)은 분리, 저장(기록)은 공유. 셋 다 `~/.ferryx/hub/hub.sqlite` 의 `sessions`(308행) /
-`messages`(7030행)를 거치므로 기억은 이미 한 곳에 있다.
+Transport (where you talk to it) is separate; storage (the record) is shared. All three go through `sessions` (308 rows) /
+`messages` (7030 rows) in `~/.ferryx/hub/hub.sqlite`, so memory is already in one place.
 
-## 실측 근거
+## Measured evidence
 
-- `supervisor_channel_bindings` **0행** — 수퍼바이저는 슬랙 채널에 하나도 묶여 있지 않다.
-  `chat/slack_supervisor.rs` 는 바인딩이 있을 때만 도는 잠든 경로다. 즉 분리는 이미 사실이다.
-- `chat_outbox` **496행 전부 platform=slack**.
-- `scheduled_jobs` 31건 중 19건이 슬랙 배달: `#work`(C0CATRWNX3J) 12, DM(D0C9HNVUK5M) 4,
-  `#omo-home`(C0C9XG5FP8W) 2, `#aside-ideas`(C0CA1C16N49) 1.
-- `schedule.rs` `deliver_run_output` 의 전송 분기는 `slack` / `discord` 둘뿐이고 나머지는 에러.
-  web·앱 배달 경로는 없다.
-- Ferryx 앱 푸시 `PushKind` 는 `NeedsInput` / `Finished(Duration)` **두 종류뿐**이다.
-  크론 리포트를 실어 보내는 통로가 아니므로, 리포트를 앱 푸시로 옮기는 발상 자체가 성립하지 않는다.
-- `inbox_items` 13,713행 중 `source='cron'` **156행** — 크론 리포트는 이미 인박스에 적재된다.
-- `supervisor_pending_wakes` **0행** — 수퍼바이저 웨이크는 goal 이벤트로만 발생하며 크론은 트리거하지 않는다.
+- `supervisor_channel_bindings` has **0 rows**: the supervisor is not bound to any Slack channel.
+  `chat/slack_supervisor.rs` is a dormant path that only runs when a binding exists. So the separation is already a fact.
+- `chat_outbox`: **all 496 rows are platform=slack**.
+- 19 of the 31 `scheduled_jobs` deliver to Slack: `#work` (C0CATRWNX3J) 12, DM (D0C9HNVUK5M) 4,
+  `#omo-home` (C0C9XG5FP8W) 2, `#aside-ideas` (C0CA1C16N49) 1.
+- The transport branch in `deliver_run_output` in `schedule.rs` has only `slack` / `discord`; anything else is an error.
+  There is no web or app delivery path.
+- The Ferryx app's push `PushKind` has **only two kinds**, `NeedsInput` / `Finished(Duration)`.
+  It is not a channel for carrying cron reports, so the idea of moving reports to app push does not work at all.
+- **156** of the 13,713 rows in `inbox_items` have `source='cron'`: cron reports are already stored in the inbox.
+- `supervisor_pending_wakes` has **0 rows**: supervisor wakes come only from goal events, and cron does not trigger them.
 
-## 3개 앱 처리
+## Handling the 3 apps
 
-| 앱 | 현재 배선 | 끊는 법 |
+| App | Current wiring | How to disconnect |
 |---|---|---|
-| vooy | launchd `cc.ferryx.vooy-bridge` → 슬랙 DM `D0CFK3E6S3V` | `launchctl bootout`, plist `.disabled` |
-| pickle | launchd `cc.ferryx.pickle-bridge` → 슬랙 DM `D0CFL1E3WKX` | 동일 |
-| instinct | 브리지 없음. 서드파티 Slack 앱 `A0AB2JKV29L`(봇 `U0C9XFB2G9H`)이 DM `D0CAY3MBTCY` 에 직접 게시 | 워크스페이스에서 앱 제거 |
+| vooy | launchd `cc.ferryx.vooy-bridge` → Slack DM `D0CFK3E6S3V` | `launchctl bootout`, rename plist to `.disabled` |
+| pickle | launchd `cc.ferryx.pickle-bridge` → Slack DM `D0CFL1E3WKX` | Same |
+| instinct | No bridge. Third-party Slack app `A0AB2JKV29L` (bot `U0C9XFB2G9H`) posts directly to DM `D0CAY3MBTCY` | Remove the app from the workspace |
 
-instinct 는 원래 iMessage·문자·WhatsApp 이 본체이고 자체 앱이 없다. 슬랙은 부가 채널일 뿐이라
-빼도 잃는 것이 없다. DM 최근 기록은 대부분 `New Assistant Thread` 자동 메시지다.
+instinct is primarily iMessage, SMS and WhatsApp, and has no app of its own. Slack is only an extra channel,
+so nothing is lost by removing it. The recent DM history is mostly automatic `New Assistant Thread` messages.
 
-## hark 제거 (완료)
+## hark removal (done)
 
-사용자 지시("hark는 브릿지에서 버려")로 `harkAdapter` 를 코드째 제거했다.
-`bridge.ts` 68줄, `main.ts` 의 import·env 설명·`harkSlots` 루프, `bridge.test.ts` 의 hark 테스트 3건과
-픽스처 이름을 정리. 남은 앱은 **vooy / pickle 둘**. `bun test` 60 pass / 0 fail, `tsc --noEmit` 무오류.
-`hark-login.ts`·`hark-bootstrap.ts`·`lane-hark/` 는 참조가 끊긴 채 보관하며 재도입하지 않는다.
+At the user's instruction, `hark는 브릿지에서 버려` ("drop hark from the bridge"), `harkAdapter` was removed along with its code.
+Cleaned up 68 lines of `bridge.ts`; the import, env description and `harkSlots` loop in `main.ts`; and the 3 hark tests
+and fixture names in `bridge.test.ts`. The remaining apps are **vooy and pickle**. `bun test` 60 pass / 0 fail, `tsc --noEmit` no errors.
+`hark-login.ts`, `hark-bootstrap.ts` and `lane-hark/` are kept with nothing referencing them, and hark will not be reintroduced.
 
-## 크론 리포트가 수퍼바이저에 닿는가
+## Do cron reports reach the supervisor?
 
-**지금은 닿지 않는다.** 크론은 `report_gate::queue` 로 `inbox_items` 에 넣고 슬랙으로 배달할 뿐,
-수퍼바이저 웨이크를 발행하지 않는다. 붙일 때 선택지는 둘이다.
+**Not at present.** Cron only puts them into `inbox_items` with `report_gate::queue` and delivers them to Slack;
+it does not issue a supervisor wake. There are two options for connecting them.
 
-| 방식 | 내용 | 판정 |
+| Method | Description | Verdict |
 |---|---|---|
-| A. 인박스 조회 | 수퍼바이저 턴 시작 시 `inbox_items where source='cron'` 를 읽어 문맥에 포함 | **채택** |
-| B. 웨이크 발행 | 크론 완료 시 `enqueue_wake(cause='cron_result')` | 기각 — 하루 19회 수퍼바이저를 깨워 대부분 "특이사항 없음"으로 토큰만 소모 |
+| A. Inbox query | At the start of a supervisor turn, read `inbox_items where source='cron'` and include it in the context | **Adopted** |
+| B. Issue a wake | On cron completion, `enqueue_wake(cause='cron_result')` | Rejected: it would wake the supervisor 19 times a day, mostly just spending tokens to conclude "nothing to note" |
 
-## 슬랙 대안 검토 결과 (기각)
+## Review of Slack alternatives (rejected)
 
-| 후보 | 기각 이유 |
+| Candidate | Reason for rejection |
 |---|---|
-| Buzz | Nostr 기반 초기 단계. 카톡·슬랙·라인 통합 기능 없음 |
-| Mattermost | 셀프호스팅 무겁고 메신저 통합 없음. 에이전트는 별도 봇 API |
-| Zulip | 스레드 모델은 좋으나 메신저 통합 없음 |
+| Buzz | Early stage, Nostr-based. No KakaoTalk, Slack or LINE integration |
+| Mattermost | Heavy to self-host and no messenger integration. Agents need a separate bot API |
+| Zulip | Good thread model, but no messenger integration |
 
-셋 다 "슬랙을 대체하는 팀 채팅"이지 "여러 메신저를 한 화면에 모으는 허브"가 아니다.
-후자는 이미 PirateTalk 이 하는 일이다.
+All three are "team chat that replaces Slack," not "a hub that gathers several messengers on one screen."
+The latter is what PirateTalk already does.
 
-## 방향: PirateTalk 에이전트 뷰
+## Direction: PirateTalk agent view
 
-PirateTalk 웹에 에이전트 뷰가 이미 있다. `slackView.mode === 'agent'` 분기와
-`slack/AgentParts.tsx`·`AgentPromptBar.tsx`·`AgentTaskPanel.tsx`, `AGENT_STATUS_ORDER` 기반
-상태별 그룹핑까지 동작한다. 다만 슬랙에 묶여 있다 — `ChatInput.tsx:159`:
+PirateTalk web already has an agent view. The `slackView.mode === 'agent'` branch,
+`slack/AgentParts.tsx`, `AgentPromptBar.tsx`, `AgentTaskPanel.tsx`, and even grouping by status based on
+`AGENT_STATUS_ORDER` all work. However, it is tied to Slack, at `ChatInput.tsx:159`:
 
 ```ts
 const agentComposer = Boolean(chatId?.startsWith('slack:')) && slackView.mode === 'agent'
 ```
 
-`slack:` 조건을 플랫폼 무관으로 바꾸고, `piratetalk-rs` 에 `agent` 플랫폼 방 타입을 추가하면
-슬랙 없이 에이전트 대화가 성립한다. 크론 배달도 그 방으로 옮길 수 있다.
+If the `slack:` condition is made platform-independent and an `agent` platform room type is added to `piratetalk-rs`,
+agent conversations work without Slack. Cron delivery can also be moved to that room.
 
 ## Wakes from adopted and handed-over panes
 
@@ -94,7 +94,7 @@ already runs can become a goal in two ways, and both feed the same wake path:
   a supervisor-owned lane goes to `wakes::report` keyed by the lane event id, so a re-run after a
   crash is the same wake (`lanes/dispatch.rs`, `hand_to_supervisor`).
 - **Handover.** The owner hands a running pane over instead of asking for a new one. In the app
-  chat that is one message containing "이 세션 맡아" or "take this session" and exactly one
+  chat that is one message containing `이 세션 맡아` ("take charge of this session") or "take this session" and exactly one
   `@mention` of the pane (`supervisor/app_work.rs`); zero or several addressed panes ask the owner
   which one instead of guessing. The panel has the same action as `hand_to_supervisor`
   (`src-tauri/src/hub_runtime/panel_autonomy.rs`). The goal is admitted as observed
@@ -127,10 +127,10 @@ and thread, through the ordinary origin reply path. The key `goal-report:<goalId
 a goal settling one way report exactly once, so a replay writes nothing. The body is the
 outcome, the goal title and the state detail with every credential-shaped line removed.
 
-## 결론
+## Conclusions
 
-1. 수퍼바이저는 별도 제품으로 분리된 채 Ferryx 앱 표면으로 간다. (이미 `supervisor_channel_bindings` 0행)
-2. instinct·vooy·pickle 은 슬랙에서 뗀다.
-3. 허브 크론 리포트 19건은 **슬랙에 그대로 둔다.** 앱 푸시는 "지금 봐줘" 신호이고 리포트 운반로가 아니다.
-4. 수퍼바이저가 크론 결과를 봐야 하면 A 방식(인박스 조회)으로 붙인다.
-5. 장기적으로는 PirateTalk 에이전트 뷰가 대화 표면을 흡수한다.
+1. The supervisor stays separated as its own product and goes to the Ferryx app surface. (`supervisor_channel_bindings` already has 0 rows)
+2. instinct, vooy and pickle are detached from Slack.
+3. The 19 hub cron reports **stay on Slack as they are.** App push is a "look at this now" signal, not a way to carry reports.
+4. If the supervisor needs to see cron results, connect them with method A (inbox query).
+5. In the long term, the PirateTalk agent view absorbs the conversation surface.
