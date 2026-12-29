@@ -31,9 +31,8 @@ macOS and Linux, else `%LOCALAPPDATA%\Ferryx` on Windows (`worktree/naming.rs`
 
 ### macOS
 
-* Apple silicon only. The app, CLI and FFmpeg target `aarch64-apple-darwin`; no
-  `x86_64-apple-darwin` or universal app/CLI is built. Intel Macs you connect to over SSH get the
-  `ferryx-cli-darwin-amd64` release asset.
+* Apple silicon only. The app, CLI and FFmpeg target `aarch64-apple-darwin`; Intel
+  Macs are not supported, including as SSH targets.
 * Build from source with the commands in [`AGENTS.md`](../../AGENTS.md) (`bun` for the UI,
   `cargo` for `src-tauri`; run `bun scripts/fetch-ffmpeg.mjs` once per clone for the LGPL
   FFmpeg SDK used by the default `remote-desktop` feature).
