@@ -43,7 +43,7 @@ fn now_ms() -> i64 {
 /// The option of a spend offer that declines it, recommended on the owner's card: one that
 /// starts with a refusal and does not itself offer to spend. `None` when no option reads so:
 /// the card then recommends nothing.
-fn decline_index(options: &[String]) -> Option<usize> {
+pub(crate) fn decline_index(options: &[String]) -> Option<usize> {
     const REFUSALS: [&str; 9] = [
         "no", "cancel", "decline", "don't", "do not", "not now", "stop", "아니", "취소",
     ];

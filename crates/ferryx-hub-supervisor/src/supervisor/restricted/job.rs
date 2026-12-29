@@ -303,8 +303,15 @@ pub async fn run_job(
         Ok(Ended::StartDialog(why)) => {
             // Nothing of the job ran: its pane is stopped like one past its ceiling, and the job
             // is tried again at its next time.
-            if let Err(error) =
-                stop_job_pane(pool, launcher, pane.session_id(), &request, job.run_id).await
+            if let Err(error) = stop_job_pane(
+                pool,
+                launcher,
+                pane.session_id(),
+                &request,
+                job.run_id,
+                false,
+            )
+            .await
             {
                 tracing::warn!(%error, "the pane of a job stopped on its agent's dialog was not stopped");
             }

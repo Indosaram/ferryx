@@ -497,6 +497,22 @@ enum PromptReply {
 const OWNER_CARD: &str = "owner:";
 const OWNER_CARD_DONE: &str = "owner-done:";
 
+/// D-3: whether `prompt` offers to spend (credits, overage, a quota reset, another account,
+/// provider or model), by the spend guard's one recognition. Like an approval it is the owner's
+/// alone: never answered by the supervisor or a member.
+fn offers_spend(prompt: &super::pane_prompt::OpenPrompt) -> bool {
+    crate::spend_guard::spend_offer(&serde_json::json!({
+        "title": prompt.question,
+        "options": prompt.options,
+    }))
+    .is_some()
+}
+
+/// Whether only the owner may answer `prompt`: an approval, or a spend offer.
+fn owner_decides(prompt: &super::pane_prompt::OpenPrompt) -> bool {
+    prompt.approval || offers_spend(prompt)
+}
+
 fn owner_card_mark(prompt: &str) -> String {
     format!("{OWNER_CARD}{prompt}")
 }
@@ -1374,14 +1390,14 @@ impl Messages {
         };
         // An approval is the owner's alone. Any other answer follows the rule steering uses: only
         // someone with the turn's rights speaks into it, never a webhook. The sender is told.
-        let allowed = if prompt.approval {
+        let allowed = if owner_decides(&prompt) {
             row.requester(owner.as_deref())
                 .is_some_and(|requester| rank(&requester, owner.as_deref()) == 3)
         } else {
             speaks_into(row, &leader, owner.as_deref())
         };
         if !allowed {
-            let refused = if prompt.approval {
+            let refused = if owner_decides(&prompt) {
                 crate::locale::text(
                     "이 질문은 소유자만 승인할 수 있습니다. 이 메시지는 답으로 쓰지 않았습니다.",
                     "Only the owner can approve this; your message was not taken as the answer.",
@@ -1456,7 +1472,16 @@ impl Messages {
         }
         let owner = self.owner().await?;
         let origin = leader.origin()?;
-        let notice = if owner.is_some() {
+        // D-3: a spend offer nobody owns is declined with its refusing option; the turn goes on.
+        let declined = owner.is_none()
+            && offers_spend(prompt)
+            && self.decline_spend(leader, prompt).await?;
+        let notice = if declined {
+            crate::locale::text(
+                "비용을 쓰자는 제안이 있었지만 결정할 소유자가 없어 거절했습니다. 작업은 이어집니다.",
+                "It offered to spend; with nobody as owner to decide, it was declined and the work goes on.",
+            )
+        } else if owner.is_some() {
             crate::locale::text(
                 "소유자의 확인을 기다리고 있습니다. 소유자가 답하면 이어서 진행합니다.",
                 "This is waiting for the owner. It goes on once the owner answers.",
@@ -1489,10 +1514,17 @@ impl Messages {
         let card = format!(
             "{} [{}]
 {}",
-            crate::locale::text(
-                &format!("승인 요청 - {} ({asker}):", session.title),
-                &format!("Approval asked in {} by {asker}:", session.title),
-            ),
+            if offers_spend(prompt) {
+                crate::locale::text(
+                    &format!("비용 제안 - {} ({asker}), 거절 권장:", session.title),
+                    &format!("Spend offer in {} by {asker}; No is recommended:", session.title),
+                )
+            } else {
+                crate::locale::text(
+                    &format!("승인 요청 - {} ({asker}):", session.title),
+                    &format!("Approval asked in {} by {asker}:", session.title),
+                )
+            },
             owner_card_tag(&leader.session, &prompt.id),
             prompt.card(),
         );
@@ -1511,6 +1543,33 @@ impl Messages {
             tracing::warn!(%error, request = %leader.request_id, "an approval card was not sent to the owner");
         }
         Ok(())
+    }
+
+    /// Answers the spend offer `prompt` in the pane of `leader` with its refusing option. False when
+    /// it has none or the pane did not take the answer.
+    async fn decline_spend(
+        &self,
+        leader: &Row,
+        prompt: &super::pane_prompt::OpenPrompt,
+    ) -> Result<bool, MessageError> {
+        let Some(index) = super::autonomy::decline_index(&prompt.options) else {
+            return Ok(false);
+        };
+        let Some(answer) = super::pane_prompt::answer_of(prompt, &(index + 1).to_string()) else {
+            return Ok(false);
+        };
+        let Some(pane) = self.sessions.load(&leader.session).await?.pane else {
+            return Ok(false);
+        };
+        let host = Arc::clone(self.sessions.launcher().host());
+        let request = format!("{}:decline", leader.request_id);
+        match host.answer(&pane, prompt, answer, &request).await {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                tracing::warn!(%error, request = %leader.request_id, "a spend offer nobody owns was not declined");
+                Ok(false)
+            }
+        }
     }
 
     /// Tells the owner, once, that the approval card of `leader` is done: its prompt was
@@ -1570,7 +1629,7 @@ impl Messages {
             };
             let prompt = host.read(&pane).await?.and_then(|reading| reading.prompt);
             if let Some(prompt) = prompt.filter(|prompt| {
-                prompt.approval && leader.owner_wait == Some(owner_card_mark(&prompt.id))
+                owner_decides(&prompt) && leader.owner_wait == Some(owner_card_mark(&prompt.id))
             }) {
                 open.push((leader, pane, prompt));
             }
@@ -1637,7 +1696,9 @@ impl Messages {
         let origin = row.origin()?;
         match fits.as_slice() {
             [] if named.is_none() => Ok(None),
-            [(leader, pane, prompt, answer)] if named.is_some() || !own_prompt => {
+            [(leader, pane, prompt, answer)]
+                if named.is_some() || !own_prompt || leader.session == row.session =>
+            {
                 let lock = self.step_lock(&leader.session);
                 let _held = lock.lock().await;
                 let host = Arc::clone(self.sessions.launcher().host());
@@ -2961,9 +3022,11 @@ impl Messages {
             return Ok(());
         }
         let open = reading.prompt.clone();
+        // A spend offer goes to the owner in every session, his own too (D-3): a card in the
+        // turn's conversation could be answered by a member, and an app turn shows none.
         if let Some(approval) = open
             .as_ref()
-            .filter(|open| open.approval && session.kind != SessionKind::Owner)
+            .filter(|open| offers_spend(open) || (open.approval && session.kind != SessionKind::Owner))
         {
             return self.ask_owner(leader, approval, session).await;
         }
