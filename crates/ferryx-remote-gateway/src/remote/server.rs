@@ -281,6 +281,10 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             get(agent_control_service::http_events),
         )
         .route(
+            "/api/v1/agent-control/turn-result",
+            get(agent_control_service::http_turn_result),
+        )
+        .route(
             "/api/v1/agent-control/sessions/{sessionId}",
             get(agent_control_service::http_session),
         )

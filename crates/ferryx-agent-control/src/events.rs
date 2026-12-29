@@ -628,6 +628,9 @@ struct InputLedger {
 struct SessionInputs {
     /// (mark, request id of the input; `None` when it had none).
     marks: VecDeque<(u64, Option<String>)>,
+    /// Per watched request, when the first input other than its own reached the pane, in epoch
+    /// ms. Kept apart from `marks`, so no amount of input can push the answer out.
+    watches: HashMap<String, Option<u64>>,
     /// Highest mark that fell out of `marks`.
     evicted_through: u64,
     /// The newest mark of any request, raw keys included. Never evicted.
@@ -1705,6 +1708,15 @@ impl AgentEventBus {
     /// writer calls it right before its bytes go out: the per-target input queue's writer for
     /// chat, agent-control and phone input, and each raw write path for keystrokes and pastes.
     pub fn note_input(&self, session_id: &str, request_id: Option<&str>) {
+        let at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or(0);
+        self.note_input_at(session_id, request_id, at_ms);
+    }
+
+    /// [`Self::note_input`] at the wall time `at_ms`.
+    pub fn note_input_at(&self, session_id: &str, request_id: Option<&str>, at_ms: u64) {
         let at = tokio::time::Instant::now();
         let mark = {
             let mut guard = self.inputs.lock();
@@ -1712,6 +1724,11 @@ impl AgentEventBus {
             ledger.issued = ledger.issued.saturating_add(1);
             let mark = ledger.issued;
             let session = ledger.sessions.entry(session_id.to_string()).or_default();
+            for (watched, first) in &mut session.watches {
+                if request_id != Some(watched.as_str()) {
+                    first.get_or_insert(at_ms);
+                }
+            }
             session
                 .marks
                 .push_back((mark, request_id.map(str::to_string)));
@@ -1738,6 +1755,31 @@ impl AgentEventBus {
             .filter(|last| last.mark == mark)
         {
             last.head = head;
+        }
+    }
+
+    /// Starts noting input other than `request_id`'s on `session_id`. Watching again keeps
+    /// what was noted.
+    pub fn watch_input(&self, session_id: &str, request_id: &str) {
+        self.inputs
+            .lock()
+            .sessions
+            .entry(session_id.to_string())
+            .or_default()
+            .watches
+            .entry(request_id.to_string())
+            .or_insert(None);
+    }
+
+    /// When the first foreign input since [`Self::watch_input`] reached the pane.
+    pub fn first_foreign_input_ms(&self, session_id: &str, request_id: &str) -> Option<u64> {
+        let ledger = self.inputs.lock();
+        *ledger.sessions.get(session_id)?.watches.get(request_id)?
+    }
+
+    pub fn unwatch_input(&self, session_id: &str, request_id: &str) {
+        if let Some(session) = self.inputs.lock().sessions.get_mut(session_id) {
+            session.watches.remove(request_id);
         }
     }
 

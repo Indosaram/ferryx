@@ -5000,6 +5000,36 @@ async fn spawn_on_a_draining_daemon_is_refused_as_draining_not_invalid() {
 }
 
 #[tokio::test]
+async fn spawns_first_prompt_answers_to_the_spawns_request_id() {
+    let (_root, server, cwd) = spawn_fixture().await;
+    use futures_util::FutureExt as _;
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let state = server.remote_state();
+        let mut op = spawn_op(&cwd, None, Some("spawn-ws"), "briefed");
+        if let AgentControlOp::Spawn { prompt, .. } = &mut op {
+            *prompt = Some("do the thing".into());
+        }
+        let child = spawned_id(&handle(state, op).await.expect("spawn"));
+
+        for request_id in ["briefed", "briefed:prompt"] {
+            let reply = handle(
+                state,
+                AgentControlOp::TurnResult {
+                    request_id: request_id.into(),
+                },
+            )
+            .await
+            .expect("turn result");
+            assert_eq!(reply["sessionId"], child.as_str());
+            assert_eq!(reply["result"]["status"], "running");
+        }
+    })
+    .catch_unwind()
+    .await;
+    finish(&server, outcome).await;
+}
+
+#[tokio::test]
 async fn spawn_of_an_agent_that_is_not_installed_is_refused_before_any_pane() {
     let (_root, server, cwd) = spawn_fixture().await;
     let mut op = spawn_op(&cwd, None, Some("spawn-ws"), "missing-agent");

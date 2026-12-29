@@ -1525,6 +1525,12 @@ impl DaemonServer {
         self.spawn_foreground_observer();
         // A pane spawned as another pane's child reports its block or stall to that parent.
         crate::daemon::parent_notice::spawn(&self.remote_state);
+        // Sessions are restored: turns recorded before a restart are judged and watched again,
+        // whether or not the remote gateway is on.
+        let turn_state = Arc::clone(&self.remote_state);
+        ferryx_foundation::task::spawn(async move {
+            crate::remote::server::agent_control_service::turns::start(&turn_state).await;
+        });
         #[cfg(feature = "mail")]
         crate::daemon::mail_watcher_host::spawn(&self.remote_state);
         self.spawn_paired_host_probe(crate::paired_host::client::PROBE_CADENCE);

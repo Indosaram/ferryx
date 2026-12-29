@@ -11,11 +11,17 @@ pub mod fence;
 pub mod inbox;
 pub mod policy;
 pub mod result;
+pub mod turn_result;
 
 pub use result::{
     classify_exit_without_report, ChildExitContext, ChildResultReport, ChildResultStatus,
     ExitWithoutReportReason, AGENT_CONTROL_CHILD_RESULT_CAPABILITY, MAX_CHILD_RESULT_ARTIFACTS,
     MAX_CHILD_RESULT_ARTIFACT_CHARS, MAX_CHILD_RESULT_ID_CHARS, MAX_CHILD_RESULT_SUMMARY_CHARS,
+};
+pub use turn_result::{
+    TurnResult, TurnResultEvent, TurnResultNotice, AGENT_CONTROL_TURN_RESULT_CAPABILITY,
+    MAX_TURN_RESULT_MESSAGE_CHARS, MAX_TURN_RESULT_TEXT_CHARS, TURN_RESULT_AGENT_EXITED_CODE,
+    TURN_RESULT_PROVIDER_ERROR_CODE, TURN_RESULT_QUOTA_EXCEEDED_CODE,
 };
 
 /// Inbox asks and answers (`AskPayload`, `InboxAnswerPayload`, `InboxCancelPayload`).
@@ -238,6 +244,10 @@ pub enum AgentControlOp {
         until: String,
         timeout_ms: u64,
     },
+    /// The outcome of the message delivered (or queued) under `request_id`.
+    TurnResult {
+        request_id: String,
+    },
     /// Replay observer readings after `after`. A cursor that fell out of the log is a gap.
     Events {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -335,6 +345,7 @@ impl AgentControlOp {
             | Self::Read { .. }
             | Self::Wait { .. }
             | Self::WaitMulti { .. }
+            | Self::TurnResult { .. }
             | Self::Events { .. }
             | Self::Acknowledge { .. } => false,
             Self::HostResources(_) => false,
@@ -378,6 +389,7 @@ impl AgentControlOp {
             | Self::Read { .. }
             | Self::Wait { .. }
             | Self::WaitMulti { .. }
+            | Self::TurnResult { .. }
             | Self::Events { .. }
             | Self::Acknowledge { .. }
             | Self::HostResources(_) => None,
@@ -403,6 +415,7 @@ impl AgentControlOp {
             | Self::Deliver { .. }
             | Self::Wait { .. }
             | Self::WaitMulti { .. }
+            | Self::TurnResult { .. }
             | Self::Events { .. }
             | Self::Acknowledge { .. }
             | Self::Spawn { .. } => None,
@@ -428,6 +441,7 @@ impl AgentControlOp {
             | Self::Deliver { .. }
             | Self::Wait { .. }
             | Self::WaitMulti { .. }
+            | Self::TurnResult { .. }
             | Self::Events { .. }
             | Self::Acknowledge { .. }
             | Self::Spawn { .. } => None,
@@ -708,6 +722,9 @@ pub fn required_capability(op: &AgentControlOp, host_id: Option<&str>) -> &'stat
     }
     if matches!(op, AgentControlOp::WaitMulti { .. }) {
         return AGENT_CONTROL_WAIT_MULTI_CAPABILITY;
+    }
+    if matches!(op, AgentControlOp::TurnResult { .. }) {
+        return AGENT_CONTROL_TURN_RESULT_CAPABILITY;
     }
     if matches!(
         op,

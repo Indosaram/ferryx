@@ -120,21 +120,34 @@ pub async fn reference_chat_remote_history_page(
     ),
     ScopeError,
 > {
-    let scrollback = |reason: &str| {
-        let stream = reference_history::remote_reference_scrollback_stream(
-            identity,
-            format!("{reason}; showing this pane's own output"),
-        );
-        reference_history::reference_history_page_from_window(
-            &stream,
-            identity,
-            0,
-            &[],
-            limit,
-            cursor,
-        )
-        .map(|page| (stream.clone(), page))
-    };
+    let (stream, window_start, body) =
+        match reference_chat_remote_history_bytes(state, identity).await {
+            Ok(read) => read,
+            Err(reason) => {
+                let stream = reference_history::remote_reference_scrollback_stream(
+                    identity,
+                    format!("{reason}; showing this pane's own output"),
+                );
+                (stream, 0, Vec::new())
+            }
+        };
+    let page = reference_history::reference_history_page_from_window(
+        &stream,
+        identity,
+        window_start,
+        &body,
+        limit,
+        cursor,
+    )?;
+    Ok((stream, page))
+}
+
+/// The newest bytes of a paired SSH pane's transcript and where they start in it, or why they
+/// cannot be read.
+pub async fn reference_chat_remote_history_bytes(
+    state: &Arc<RemoteGatewayState>,
+    identity: &reference_history::ReferenceHistoryIdentity,
+) -> Result<(reference_history::ReferenceHistoryStream, u64, Vec<u8>), &'static str> {
     let kind = identity.native_kind();
     #[derive(Clone, Copy)]
     enum SshReadableMode {
@@ -143,10 +156,10 @@ pub async fn reference_chat_remote_history_page(
     }
     let (read_mode, budget) = match reference_history::remote_ssh_history_read_mode(kind) {
         reference_history::RemoteSshHistoryReadMode::Unavailable => {
-            return scrollback("this agent's transcript on the paired host has no remote reader");
+            return Err("this agent's transcript on the paired host has no remote reader");
         }
         reference_history::RemoteSshHistoryReadMode::RequiresDaemonForwarding => {
-            return scrollback(
+            return Err(
                 "this agent's database/projected store on the paired host cannot be streamed over raw SSH; pair the host with ferryx-cli for full history",
             );
         }
@@ -161,7 +174,7 @@ pub async fn reference_chat_remote_history_page(
     };
     let session_id = identity.target.target.backend_session_id.clone();
     let Some(services) = state.machine_services.clone() else {
-        return scrollback("the paired host's session record is unavailable");
+        return Err("the paired host's session record is unavailable");
     };
     let store = services.sessions.remote_sessions_store_path().to_path_buf();
     let raw = ferryx_foundation::blocking::run_blocking(move || {
@@ -171,10 +184,10 @@ pub async fn reference_chat_remote_history_page(
     .await
     .unwrap_or_default();
     let Some(target) = crate::agent_transcript::remote_target_from_store(&raw, &session_id) else {
-        return scrollback("the paired host's transcript directory is unknown");
+        return Err("the paired host's transcript directory is unknown");
     };
     let Ok(host) = serde_json::from_value::<crate::ssh::SshHost>(target.host) else {
-        return scrollback("the paired host's address is unreadable");
+        return Err("the paired host's address is unreadable");
     };
     let named = identity
         .provider_transcript_path
@@ -198,7 +211,7 @@ pub async fn reference_chat_remote_history_page(
                 id = id,
             )
         }
-        _ => return scrollback("the pane's conversation on the paired host is not identified yet"),
+        _ => return Err("the pane's conversation on the paired host is not identified yet"),
     };
     let script = match read_mode {
         SshReadableMode::TailReadable => format!(
@@ -216,7 +229,7 @@ pub async fn reference_chat_remote_history_page(
     };
     let command = format!("sh -c {}", crate::ssh::direct::quote_posix(&script));
     let Ok(plan) = crate::ssh::direct::ssh_plan(&host, command, false) else {
-        return scrollback("the paired host cannot be reached over SSH");
+        return Err("the paired host cannot be reached over SSH");
     };
     let Ok(bytes) = crate::ssh::direct::bounded_output_with_limit(
         &plan,
@@ -225,16 +238,16 @@ pub async fn reference_chat_remote_history_page(
     )
     .await
     else {
-        return scrollback("the paired host did not answer the transcript read");
+        return Err("the paired host did not answer the transcript read");
     };
     let Some(split) = bytes.iter().position(|byte| *byte == b'\n') else {
-        return scrollback("the pane's conversation on the paired host has no transcript yet");
+        return Err("the pane's conversation on the paired host has no transcript yet");
     };
     let remote_path = String::from_utf8_lossy(&bytes[..split]).into_owned();
     let Some((true_bytes, body)) =
         crate::agent_transcript::split_remote_size_line(&bytes[split + 1..])
     else {
-        return scrollback("the paired host's transcript read was incomplete");
+        return Err("the paired host's transcript read was incomplete");
     };
     let window_start = match read_mode {
         SshReadableMode::BoundedFullFile => {
@@ -243,22 +256,14 @@ pub async fn reference_chat_remote_history_page(
                 body.len(),
                 budget,
             ) {
-                return scrollback(reason);
+                return Err(reason);
             }
             0
         }
         SshReadableMode::TailReadable => (true_bytes as u64).saturating_sub(body.len() as u64),
     };
     let stream = reference_history::remote_reference_history_stream(identity, &remote_path);
-    let page = reference_history::reference_history_page_from_window(
-        &stream,
-        identity,
-        window_start,
-        body,
-        limit,
-        cursor,
-    )?;
-    Ok((stream, page))
+    Ok((stream, window_start, body.to_vec()))
 }
 
 pub async fn get_agent_history(
