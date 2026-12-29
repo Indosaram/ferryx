@@ -29,6 +29,7 @@ import {
   useComposerStash,
   useQueuedEdit,
 } from "./composer/useComposerAssists";
+import { CHAT_COPY } from "./chatCopy";
 
 export type { ChatAttachment };
 export type {
@@ -83,7 +84,7 @@ export const MobileChatComposer = React.forwardRef<
   onClearDraft,
   isRunning = false,
   disabled = false,
-  placeholder = "Ask the agent…",
+  placeholder = CHAT_COPY.askAgent,
   className,
   keyboardOpen = false,
   composerCapabilities = null,
@@ -443,7 +444,7 @@ export const MobileChatComposer = React.forwardRef<
           type="file"
           accept={attachAccept}
           multiple
-          aria-label={attachTitle ?? "Attach files"}
+          aria-label={attachTitle ?? CHAT_COPY.attachFiles}
           className="hidden"
           onChange={handleFileChange}
           data-testid={fileInputTestId}
@@ -537,8 +538,8 @@ export const MobileChatComposer = React.forwardRef<
                 <button
                   type="button"
                   data-testid={attachTestId}
-                  aria-label={attachTitle ?? "Attach file"}
-                  title={attachTitle ?? "Attach file"}
+                  aria-label={attachTitle ?? CHAT_COPY.attachFile}
+                  title={attachTitle ?? CHAT_COPY.attachFile}
                   aria-busy={attaching || undefined}
                   disabled={disabled || attaching || attachDisabled}
                   onClick={() => fileInputRef.current?.click()}

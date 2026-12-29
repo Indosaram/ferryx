@@ -13,6 +13,7 @@ import { cn } from "../../../lib/cn";
 import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 import { HighlightedCodeLines } from "./codeHighlight";
 
+import { tr } from "../../../mail/app/i18n/language";
 /** How long the copy icon stays a check: long enough to see, short enough to copy again. */
 const COPIED_MS = 1400;
 
@@ -83,8 +84,8 @@ export const ChatCodeBlock: React.FC<ChatCodeBlockProps> = ({ codeText, language
           <button
             type="button"
             aria-pressed={wrap}
-            aria-label="Wrap"
-            title="Wrap long lines"
+            aria-label={tr("Wrap", "줄 바꿈")}
+            title={tr("Wrap long lines", "긴 줄 바꿈")}
             onClick={() => setWrap((prev) => !prev)}
             className={cn(control, wrap && "text-chat-foreground-secondary")}
           >
@@ -94,8 +95,8 @@ export const ChatCodeBlock: React.FC<ChatCodeBlockProps> = ({ codeText, language
             type="button"
             onClick={handleCopy}
             data-copied={copied ? "true" : undefined}
-            aria-label={copied ? "Copied" : copyFailed ? "Copy failed" : "Copy code"}
-            title={copied ? "Copied" : copyFailed ? "Copy failed" : "Copy code"}
+            aria-label={copied ? tr("Copied", "복사됨") : copyFailed ? tr("Copy failed", "복사 실패") : tr("Copy code", "코드 복사")}
+            title={copied ? tr("Copied", "복사됨") : copyFailed ? tr("Copy failed", "복사 실패") : tr("Copy code", "코드 복사")}
             className={control}
           >
             {copied ? (
@@ -108,7 +109,7 @@ export const ChatCodeBlock: React.FC<ChatCodeBlockProps> = ({ codeText, language
           </button>
         </span>
         <span role="status" className="sr-only">
-          {copied ? "Code copied" : copyFailed ? "Couldn't copy the code" : ""}
+          {copied ? tr("Code copied", "코드를 복사했습니다") : copyFailed ? tr("Couldn't copy the code", "코드를 복사하지 못했습니다") : ""}
         </span>
       </div>
       <div

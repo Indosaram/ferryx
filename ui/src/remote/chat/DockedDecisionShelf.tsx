@@ -3,7 +3,9 @@ import { ChevronLeft, ChevronRight } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { isImeConfirmingKey } from "./imeKeys";
+import { CHAT_COPY } from "./chatCopy";
 
+import { tr } from "../../mail/app/i18n/language";
 /**
  * Can a key pressed anywhere on the page be read as this card's? Only while the card is in
  * the pane the user is looking at: panes stay mounted while hidden (`DesktopChatPane`'s
@@ -164,7 +166,7 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
               dc.decisionShelfAction,
             )}
           >
-            Show
+            {tr("Show", "보기")}
           </button>
         </div>
       </div>
@@ -180,7 +182,7 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
     <section
       data-testid="decision-shelf"
       data-decision-kind={current.kind ?? "custom"}
-      aria-label="Decisions waiting"
+      aria-label={CHAT_COPY.decisionsWaiting}
       className={cn(tray, className)}
       onKeyDown={(event) => {
         if (event.key === "Escape" && !event.defaultPrevented) {
@@ -205,7 +207,7 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
             <button
               type="button"
               data-testid="decision-shelf-prev"
-              aria-label="Previous decision"
+              aria-label={CHAT_COPY.previousDecision}
               aria-keyshortcuts="ArrowLeft"
               onClick={() => setIndex((at - 1 + count) % count)}
               className={cn(
@@ -221,7 +223,7 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
             <button
               type="button"
               data-testid="decision-shelf-next"
-              aria-label="Next decision"
+              aria-label={CHAT_COPY.nextDecision}
               aria-keyshortcuts="ArrowRight"
               onClick={() => setIndex((at + 1) % count)}
               className={cn(
@@ -243,10 +245,10 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
             dc.decisionShelfAction,
           )}
         >
-          Later
+          {CHAT_COPY.later}
         </button>
       </header>
-      <div ref={bodyRef} key={current.id} data-testid="decision-shelf-body" className="max-h-[50vh] overflow-y-auto scrollbar-sleek">
+      <div ref={bodyRef} key={current.id} data-testid="decision-shelf-body" className="max-h-[50vh] overflow-y-auto scrollbar-sleek [@media(max-height:640px)]:max-h-[60vh]">
         <InDecisionShelf.Provider value={true}>{current.content}</InDecisionShelf.Provider>
       </div>
     </section>

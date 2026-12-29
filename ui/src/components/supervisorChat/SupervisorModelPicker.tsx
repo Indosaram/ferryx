@@ -34,11 +34,13 @@ const KO: Readonly<Record<string, string>> = {
   "Default": "기본",
   "Effort": "추론 강도",
   "Favorites": "즐겨찾기",
-  "Choose a harness and model": "에이전트와 모델 선택",
-  "Harnesses": "에이전트",
+  "Choose a harness and model": "하네스와 모델 선택",
+  "Harnesses": "하네스",
   "Search models": "모델 검색",
   "No models found": "모델이 없습니다",
   "No starred models yet": "즐겨찾는 모델이 없습니다",
+  "Starred": "별표",
+  "Default model": "기본 모델",
 };
 const tr = (text: string): string => (resolveMailLanguage() === "ko" ? (KO[text] ?? text) : text);
 
@@ -266,7 +268,7 @@ export function SupervisorModelPicker({
     const starred = open.models.filter((model) => favoriteSet.has(favoriteKey(open.id, model.id)));
     const others = open.models.filter((model) => !starred.includes(model));
     return [
-      ...(starred.length > 0 ? [{ key: "starred", title: "Starred", rows: starred.map((model) => ({ harness: open, model })) }] : []),
+      ...(starred.length > 0 ? [{ key: "starred", title: tr("Starred"), rows: starred.map((model) => ({ harness: open, model })) }] : []),
       ...harnessSections(open, others, false),
     ];
   }, [favoriteSet, harnesses, open, query, searching]);
@@ -323,7 +325,7 @@ export function SupervisorModelPicker({
 
   const renderRow = ({ harness, model }: Row, withLogo: boolean) => {
     const isSelected = harness.id === selectedHarnessId && (model?.id ?? null) === selectedModelId;
-    const name = model ? modelLabel(model) : "Default model";
+    const name = model ? modelLabel(model) : tr("Default model");
     const key = model ? favoriteKey(harness.id, model.id) : null;
     const starred = key !== null && favoriteSet.has(key);
     const context = contextLabel(model?.contextTokens);

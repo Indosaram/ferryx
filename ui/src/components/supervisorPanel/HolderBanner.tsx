@@ -11,6 +11,7 @@ import type { MenuItem } from './controls';
 import { leaseButton, type StandbyLease } from './LeaseStatus';
 import { localTimeLabel } from './PanelSurface';
 
+import { tr } from "../../mail/app/i18n/language";
 /** Why the holder's supervisor could not be read now. */
 export type HolderFailure = { readonly code: string; readonly message: string };
 
@@ -102,7 +103,7 @@ export function HolderBanner({ holder, failure, reachedAtMs, showingLast, onRetr
   const button = leaseButton();
   return (
     <section
-      aria-label={`Supervisor on ${holder}`}
+      aria-label={tr(`Supervisor on ${holder}`, `${holder}에서 실행 중인 수퍼바이저`)}
       data-testid="supervisor-holder-banner"
       data-state={offline ? 'offline' : 'live'}
       data-code={failure?.code}
@@ -146,7 +147,7 @@ export function HolderBanner({ holder, failure, reachedAtMs, showingLast, onRetr
               type="button"
               data-testid="supervisor-adopt-archived"
               data-goal-id={goal.goalId}
-              aria-label={`Adopt ${goal.title}`}
+              aria-label={tr(`Adopt ${goal.title}`, `${goal.title} 넘겨받기`)}
               aria-busy={lease.adopting.has(goal.goalId) || undefined}
               disabled={lease.adopting.has(goal.goalId)}
               onClick={() => void lease.adopt(goal.goalId)}

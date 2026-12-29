@@ -64,6 +64,8 @@ import {
   snapshotViewport,
   type TimelineViewportSnapshot,
 } from "./workspace/timelineScrollAnchoring";
+import { CHAT_COPY } from "./chatCopy";
+import { tr } from "../../mail/app/i18n/language";
 export { FOLLOW_THRESHOLD_PX } from "./workspace/timelineScrollAnchoring";
 
 /**
@@ -252,7 +254,7 @@ export interface MobileChatWorkspaceProps {
   readonly streamFooter?: React.ReactNode;
   /** Optional test id override for the scrollable message stream container. */
   readonly streamTestId?: string;
-  /** Optional ARIA role and label for the message stream container (e.g. role="log", aria-label="Turn feed"). */
+  /** Optional ARIA role and label for the message stream container (e.g. role="log", aria-label={tr("Turn feed", "대화 내용")}). */
   readonly streamRole?: React.AriaRole;
   readonly streamAriaLabel?: string;
   /** Optional test id / label overrides for the header back button. */
@@ -839,7 +841,7 @@ const MobileChatWorkspaceBody: React.FC<
     const items: DecisionShelfItem[] = [];
     if (promptCard !== undefined && promptCard !== null) {
       const key = React.isValidElement(promptCard) && promptCard.key !== null ? String(promptCard.key) : "prompt";
-      items.push({ id: `prompt:${key}`, label: "Needs your answer", tone: "danger", content: promptCard });
+      items.push({ id: `prompt:${key}`, label: CHAT_COPY.needsYourAnswer, tone: "danger", content: promptCard });
     }
     return decisionCards === undefined ? items : [...items, ...decisionCards];
   }, [decisionCards, promptCard]);
@@ -1053,13 +1055,13 @@ const MobileChatWorkspaceBody: React.FC<
                   </>
                 ) : null}
                 <h2 className={cn("min-w-10 flex-1 truncate tracking-tight text-chat-foreground", dc.headerTitle)}>
-                  {headerTitle ?? "Chat"}
+                  {headerTitle ?? CHAT_COPY.chat}
                 </h2>
               </>
             ) : (
               <>
                 <h2 className={cn("truncate tracking-tight text-chat-foreground", dc.headerTitle)}>
-                  {headerTitle ?? "Chat"}
+                  {headerTitle ?? CHAT_COPY.chat}
                 </h2>
                 {resolvedHeaderSubtitle ? (
                   <span
@@ -1101,7 +1103,7 @@ const MobileChatWorkspaceBody: React.FC<
           {onOpenTerminal && (
             <span
               role="group"
-              aria-label="View"
+              aria-label={CHAT_COPY.view}
               className={cn(
                 "flex items-center rounded-lg bg-chat-surface-hover p-0.5",
                 dc.headerViewSwitch,
@@ -1111,18 +1113,18 @@ const MobileChatWorkspaceBody: React.FC<
                 aria-current="page"
                 className="flex h-full items-center rounded-md bg-chat-screen px-2.5 font-medium text-chat-foreground shadow-sm"
               >
-                Chat
+                {tr("Chat", "채팅")}
               </span>
               <button
                 type="button"
                 data-testid="open-terminal-button"
-                aria-label="Open the terminal for this session"
-                title="Open the terminal for this session"
+                aria-label={CHAT_COPY.openTerminal}
+                title={CHAT_COPY.openTerminal}
                 onClick={onOpenTerminal}
                 className="flex h-full items-center gap-1 rounded-md px-2.5 text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
                 <TerminalIcon className="size-3.5" aria-hidden="true" />
-                <span>Terminal</span>
+                <span>{CHAT_COPY.terminal}</span>
               </button>
             </span>
           )}
@@ -1222,7 +1224,7 @@ const MobileChatWorkspaceBody: React.FC<
               ) : null}
               {emptyStateActions ? (
                 <p className="mx-auto mt-2 max-w-xs text-xs leading-relaxed text-chat-foreground-secondary">
-                  Type a message below to start chatting, or pick an agent.
+                  {tr("Type a message below to start chatting, or pick an agent.", "아래에 메시지를 입력해 대화를 시작하거나 에이전트를 고르세요.")}
                 </p>
               ) : warnings && warnings.some((w) => /no chat to show/i.test(w)) ? (
                 <p
@@ -1234,7 +1236,7 @@ const MobileChatWorkspaceBody: React.FC<
                 </p>
               ) : (
                 <p className="mt-2.5 text-sm text-chat-foreground-secondary">
-                  Messages go to the agent in this session's terminal.
+                  {tr("Messages go to the agent in this session's terminal.", "메시지는 이 세션 터미널의 에이전트에게 갑니다.")}
                 </p>
               )}
               {emptyStateActions ? (
@@ -1338,7 +1340,7 @@ const MobileChatWorkspaceBody: React.FC<
                 )}
               >
                 <ArrowDown aria-hidden="true" className="size-4" />
-                <span>Scroll to latest</span>
+                <span>{tr("Scroll to latest", "최신 메시지로 이동")}</span>
               </button>
             </div>
           )}

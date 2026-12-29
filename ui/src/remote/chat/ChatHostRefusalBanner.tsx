@@ -2,6 +2,7 @@ import { cn } from "../../lib/cn";
 import { chatHostRefusalRetryable, chatHostRefusalText, type ChatHostRefusal } from "../../lib/chatHostRefusal";
 import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 
+import { tr } from "../../mail/app/i18n/language";
 export interface ChatHostRefusalBannerProps {
   readonly refusal: ChatHostRefusal;
   /** Asks the host again. Not offered for an older Ferryx, which will answer the same way. */
@@ -30,7 +31,7 @@ export function ChatHostRefusalBanner({ refusal, onRetry, onShowTerminal }: Chat
             dc.trayActionButton,
           )}
         >
-          Retry
+          {tr("Retry", "다시 시도")}
         </button>
       ) : null}
       {onShowTerminal ? (
@@ -43,7 +44,7 @@ export function ChatHostRefusalBanner({ refusal, onRetry, onShowTerminal }: Chat
             dc.trayActionButton,
           )}
         >
-          View terminal
+          {tr("View terminal", "터미널 보기")}
         </button>
       ) : null}
     </div>

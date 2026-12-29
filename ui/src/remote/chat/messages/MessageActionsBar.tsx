@@ -3,7 +3,9 @@ import { AlertCircle, Check, Copy } from "lucide-react";
 import { copyTextToClipboard } from "../../../lib/clipboard";
 import { cn } from "../../../lib/cn";
 import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
+import { CHAT_COPY } from "../chatCopy";
 
+import { tr } from "../../../mail/app/i18n/language";
 /**
  * The quiet row under a turn: its time and a copy button that morphs into a check. On a desktop
  * pane it stays out of the way until the turn is hovered or focused; on a phone it is always
@@ -58,8 +60,8 @@ export const MessageActionsBar: React.FC<{
         type="button"
         data-testid="message-copy-button"
         onClick={handleCopy}
-        title={copyFailed ? "Copy unavailable" : "Copy message"}
-        aria-label={copyFailed ? "Copy failed" : "Copy message"}
+        title={copyFailed ? CHAT_COPY.copyUnavailable : CHAT_COPY.copyMessage}
+        aria-label={copyFailed ? CHAT_COPY.copyFailed : CHAT_COPY.copyMessage}
         className={cn(
           "flex items-center justify-center rounded text-chat-foreground-secondary hover:text-chat-foreground transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
           dc.messageCopyButton,
@@ -74,7 +76,7 @@ export const MessageActionsBar: React.FC<{
         )}
       </button>
       <span role="status" className="sr-only">
-        {copied ? "Message copied" : copyFailed ? "Couldn't copy the message" : ""}
+        {copied ? tr("Message copied", "메시지를 복사했습니다") : copyFailed ? tr("Couldn't copy the message", "메시지를 복사하지 못했습니다") : ""}
       </span>
     </div>
   );

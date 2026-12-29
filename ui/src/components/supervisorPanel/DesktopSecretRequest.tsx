@@ -10,6 +10,7 @@ import type { SessionTriagePort } from "../../lib/supervisorPanel/usePanelAttent
 import type { SealedSecretEnvelope } from "../../remote/secretSeal";
 import { SecretRequestCard } from "./SecretRequestCard";
 
+import { tr } from "../../mail/app/i18n/language";
 export const PHONE_APPROVAL_HINT = "Or approve it with Face ID / fingerprint in the Ferryx mobile app, where the secret is saved.";
 
 async function shareSealed(port: SessionTriagePort, askId: string, envelope: SealedSecretEnvelope): Promise<void> {
@@ -36,7 +37,7 @@ export function useDesktopSecretRequest(
         if (denied.has(decision.promptId)) {
           return (
             <p role="status" data-testid="secret-request-denied" className="px-1 text-xs text-muted-foreground">
-              Denied. Nothing was shared.
+              {tr("Denied. Nothing was shared.", "거부했습니다. 아무것도 공유하지 않았습니다.")}
             </p>
           );
         }
@@ -55,7 +56,7 @@ export function useDesktopSecretRequest(
             ) : (
               <section
                 data-testid="secret-request-card"
-                aria-label="Secret request"
+                aria-label={tr("Secret request", "시크릿 요청")}
                 className="flex flex-col gap-2 rounded-lg border border-border bg-card p-3 text-sm text-card-foreground"
               >
                 <p className="font-medium text-foreground">{`${decision.sessionTitle} asks for a secret`}</p>
@@ -65,7 +66,7 @@ export function useDesktopSecretRequest(
                   onClick={deny}
                   className="h-8 self-start rounded-md border border-border px-3 text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                 >
-                  Deny / Cancel
+                  {tr("Deny / Cancel", "거부 / 취소")}
                 </button>
               </section>
             )}

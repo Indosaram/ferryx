@@ -17,6 +17,7 @@ import {
 } from "../../lib/chatLaunchTypes";
 import { MobileSheet } from "./MobileSheet";
 
+import { tr } from "../../mail/app/i18n/language";
 export type HarnessId = LaunchableChatAgentId;
 
 export type HarnessDescriptor = {
@@ -66,19 +67,19 @@ export function harnessDescriptor(provider: string | null | undefined): HarnessD
 }
 
 export const REASONING_EFFORTS = [
-  { id: "low", label: "Low" },
-  { id: "standard", label: "Standard" },
-  { id: "high", label: "High" },
-  { id: "max", label: "Max" },
+  { id: "low", get label() { return tr("Low", "낮음"); } },
+  { id: "standard", get label() { return tr("Standard", "표준"); } },
+  { id: "high", get label() { return tr("High", "높음"); } },
+  { id: "max", get label() { return tr("Max", "최대"); } },
 ] as const;
 
 export type ReasoningEffortId = (typeof REASONING_EFFORTS)[number]["id"];
 
 const PERMISSION_OPTIONS: readonly { readonly id: ChatPermissionMode; readonly label: string }[] = [
-  { id: "full-access", label: "Full access" },
-  { id: "auto", label: "Auto" },
-  { id: "auto-accept-edits", label: "Auto-accept edits" },
-  { id: "supervised", label: "Supervised" },
+  { id: "full-access", get label() { return tr("Full access", "전체 접근"); } },
+  { id: "auto", get label() { return tr("Auto", "자동"); } },
+  { id: "auto-accept-edits", get label() { return tr("Auto-accept edits", "편집 자동 수락"); } },
+  { id: "supervised", get label() { return tr("Supervised", "직접 승인"); } },
 ];
 
 const MODEL_WINDOW_THRESHOLD = 100;
@@ -253,7 +254,7 @@ export function ModelReasoningSheet({
               max={REASONING_EFFORTS.length - 1}
               step={1}
               value={effortIndex}
-              aria-label="Reasoning effort"
+              aria-label={tr("Reasoning effort", "추론 강도")}
               onChange={(event) => {
                 const next = REASONING_EFFORTS[Number(event.target.value)];
                 if (next) onSelectEffort(next.id);
@@ -274,13 +275,13 @@ export function ModelReasoningSheet({
             <>
               <button
                 type="button"
-                aria-label="Close permission menu"
+                aria-label={tr("Close permission menu", "권한 메뉴 닫기")}
                 onClick={() => setPermissionMenuOpen(false)}
                 className="fixed inset-0 z-10 bg-transparent"
               />
               <div
                 role="menu"
-                aria-label="Permission mode"
+                aria-label={tr("Permission mode", "권한 모드")}
                 className="absolute bottom-12 right-0 z-20 w-52 rounded-2xl border border-chat-border bg-chat-surface-raised p-1.5 shadow-2xl"
               >
                 {permissionOptions.map((option) => (
@@ -331,7 +332,7 @@ export function ModelReasoningSheet({
           onClose();
         }
       }}
-      title="Model & reasoning"
+      title={tr("Model & reasoning", "모델과 추론")}
       ariaLabel="Model & reasoning"
       closeAriaLabel="Close"
       bodyPadding={false}
@@ -341,13 +342,13 @@ export function ModelReasoningSheet({
       <div className="flex min-h-0 flex-col pb-3">
         <div
           role="tablist"
-          aria-label="Harnesses"
+          aria-label={tr("Harnesses", "하네스")}
           data-testid="model-sheet-harness-tabs"
           className="flex items-center gap-1.5 overflow-x-auto px-4 pb-3 scrollbar-none"
         >
           <button
             type="button"
-            aria-label="Favorite models"
+            aria-label={tr("Favorite models", "즐겨찾는 모델")}
             aria-pressed={favoritesOnly}
             onClick={() => setFavoritesOnly((v) => !v)}
             className={cn(
@@ -393,14 +394,14 @@ export function ModelReasoningSheet({
               type="search"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
-              placeholder={`Search ${activeHarness.label} models`}
-              aria-label={`Search ${activeHarness.label} models`}
+              placeholder={tr(`Search ${activeHarness.label} models`, `${activeHarness.label} 모델 검색`)}
+              aria-label={tr(`Search ${activeHarness.label} models`, `${activeHarness.label} 모델 검색`)}
               className="min-h-10 min-w-0 flex-1 bg-transparent text-base text-chat-foreground placeholder:text-chat-foreground-tertiary focus:outline-none"
             />
             {search.length > 0 ? (
               <button
                 type="button"
-                aria-label="Clear model search"
+                aria-label={tr("Clear model search", "모델 검색 지우기")}
                 onClick={() => setSearch("")}
                 className="grid size-10 place-items-center rounded-md text-chat-foreground-tertiary hover:text-chat-foreground"
               >
@@ -420,7 +421,7 @@ export function ModelReasoningSheet({
           >
             {modelRows.length === 0 ? (
               <div className="px-4 py-6 text-center text-xs text-chat-foreground-tertiary">
-                No matching models
+                {tr("No matching models", "일치하는 모델이 없습니다")}
               </div>
             ) : (
               <div ref={modelWindow.listRef}>
@@ -496,7 +497,7 @@ export function ModelReasoningSheet({
                 {loadingModels
                   ? `Loading ${activeHarness.label} models from host…`
                   : liveHarnessId === activeHarness.id
-                    ? "The computer did not return a model list."
+                    ? tr("The computer did not return a model list.", "컴퓨터에서 모델 목록을 받지 못했습니다.")
                     : !modelSelectionSupported
                       ? `${activeHarness.label} starts with its configured default model.`
                       : `Models appear once ${activeHarness.label} is running on your computer.`}
