@@ -1,4 +1,4 @@
-import { canAskMachine, isMachineOffline, machineSuccessCount, noteMachineAnswered, noteMachineFailure, noteMachineInUse, noteMachineUnreachable, notePaneAnswered, sshMachineKey, subscribeMachineContact } from "../lib/machineContact";
+import { canAskMachine, isMachineOffline, machineLossCount, machineSuccessCount, noteLoginRefusal, noteMachineAnswered, noteMachineFailure, noteMachineInUse, notePaneAnswered, notePaneLoss, sshMachineKey, subscribeMachineContact } from "../lib/machineContact";
 import { isPaneEndedByOwner, isRemoteSessionGoneCode } from "../lib/paneContinuity";
 import type { RegisteredProject, TerminalSession } from "../lib/types";
 import { getWorkspaceSnapshot, subscribeWorkspaceSnapshots } from "./workspaceSnapshotCache";
@@ -40,7 +40,6 @@ export function watchSshPaneContact(
   const lost = new Map<string, ReadonlySet<string>>();
   /** Panes lost before the machine's last answer, until they count again. */
   const excused = new Map<string, { panes: ReadonlySet<string>; timer: ReturnType<typeof setTimeout> }>();
-  const losses = new Map<string, number>();
   /** The loss each machine was last asked about. */
   const asked = new Map<string, number>();
 
@@ -55,17 +54,18 @@ export function watchSshPaneContact(
     excused.set(key, { panes, timer: setTimeout(() => { excused.delete(key); read(); }, STILL_WAITING_MS) });
   };
   const ask = (key: string, workspaceId: string) => {
-    const loss = losses.get(key) ?? 0;
+    const loss = machineLossCount(key);
     if (asked.get(key) === loss || !canAskMachine(key)) return;
     asked.set(key, loss);
     const successCount = machineSuccessCount(key);
     // What any project of the machine learned since then is newer than this answer.
-    const isCurrent = () => !stopped && losses.get(key) === loss && machineSuccessCount(key) === successCount;
+    const isCurrent = () => !stopped && machineLossCount(key) === loss && machineSuccessCount(key) === successCount;
     listWorktrees(workspaceId).then(() => {
       if (!isCurrent()) return;
       excuseLost(key);
       noteMachineAnswered(key);
     }, (error: unknown) => {
+      noteLoginRefusal(key, error);
       if (!isCurrent()) return;
       noteMachineFailure(key, error);
       if (!isMachineOffline(key)) excuseLost(key);
@@ -101,18 +101,17 @@ export function watchSshPaneContact(
       const dropped = waiting.filter((pane) => !known?.has(pane) && !excused.get(key)?.panes.has(pane));
       if (dropped.length > 0) {
         lost.set(key, new Set([...(known ?? []), ...dropped]));
-        losses.set(key, (losses.get(key) ?? 0) + 1);
-        noteMachineUnreachable(key);
+        notePaneLoss(key);
         continue;
       }
       if (!known) continue;
-      if (panes.some(({ pane, session }) => known.has(pane) && !waiting.includes(pane) && hasMachineSpoken(session))) {
+      // Something else, such as a listing, has reached the machine since.
+      if (!isMachineOffline(key)) excuseLost(key);
+      else if (panes.some(({ pane, session }) => known.has(pane) && !waiting.includes(pane) && hasMachineSpoken(session))) {
         excuseLost(key);
         notePaneAnswered(key);
       } else if (!waiting.some((pane) => known.has(pane))) {
-        // Something else, such as a listing, has reached the machine since.
-        if (!isMachineOffline(key)) lost.delete(key);
-        else ask(key, panes.find(({ pane }) => known.has(pane))?.workspaceId ?? firstProject);
+        ask(key, panes.find(({ pane }) => known.has(pane))?.workspaceId ?? firstProject);
       }
     }
   };

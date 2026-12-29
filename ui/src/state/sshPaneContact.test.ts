@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { isMachineOffline, noteMachineAnswered, noteMachineFailure, onMachineReturned, resetMachineContactForTests, sshMachineKey } from "../lib/machineContact";
+import { isMachineOffline, machineLossCount, noteMachineAnswered, noteMachineFailure, onMachineReturned, resetMachineContactForTests, sshMachineKey } from "../lib/machineContact";
 import { OWNER_ENDED_REASON } from "../lib/paneContinuity";
 import { pairedRecoveryStatus } from "../lib/sshRecovery";
 import type { PairedSessionStatus, RegisteredProject, TerminalSession } from "../lib/types";
@@ -269,4 +269,44 @@ it("does not log in by itself after a refused login until a request of the perso
   noteMachineAnswered(key);
   closeLostPane();
   expect(listWorktrees).toHaveBeenCalledTimes(1);
+});
+
+it("remembers a refused login that is told only after a newer loss", async () => {
+  const listing = deferred<unknown>();
+  listWorktrees.mockReturnValue(listing.promise);
+  stop = watchSshPaneContact(() => [project], listWorktrees);
+  const losePane = () => { show("connected"); show("reconnecting"); };
+  losePane();
+  show();
+  expect(listWorktrees).toHaveBeenCalledTimes(1);
+  losePane();
+  listing.reject({ code: "IO_ERROR", message: "failed", details: { exitCode: 255, stderr: "Permission denied (publickey)." } });
+  await listing.promise.catch(() => undefined);
+  show();
+  expect(isMachineOffline(sshMachineKey("build"))).toBe(true);
+  expect(listWorktrees).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the sign when an ordinary listing sent before the loss answers late", () => {
+  stop = watchSshPaneContact(() => [project], listWorktrees);
+  const key = sshMachineKey("build");
+  show("connected");
+  const lossCount = machineLossCount(key);
+  show("reconnecting");
+  noteMachineAnswered(key, lossCount);
+  expect(isMachineOffline(key)).toBe(true);
+  noteMachineFailure(key, { code: "NOT_FOUND", message: "no such repository" }, lossCount);
+  expect(isMachineOffline(key)).toBe(true);
+});
+
+it("raises the sign again for a pane that still waits after an ordinary listing cleared it", () => {
+  vi.useFakeTimers();
+  stop = watchSshPaneContact(() => [project], listWorktrees);
+  const key = sshMachineKey("build");
+  show("connected");
+  show("reconnecting");
+  noteMachineAnswered(key);
+  expect(isMachineOffline(key)).toBe(false);
+  vi.advanceTimersByTime(STILL_WAITING_MS);
+  expect(isMachineOffline(key)).toBe(true);
 });

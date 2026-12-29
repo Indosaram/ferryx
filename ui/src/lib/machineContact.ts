@@ -16,6 +16,8 @@ const unreachable = new Set<string>();
 const loginRefused = new Set<string>();
 /** How often a machine did what it was asked; a refusal does not count. */
 const successes = new Map<string, number>();
+/** How often the panes of a machine lost it. */
+const paneLosses = new Map<string, number>();
 const listeners = new Set<() => void>();
 const returnListeners = new Set<(key: string) => void>();
 
@@ -35,9 +37,13 @@ export function noteMachineAsked(key: string, machineKey = key): void {
   notify();
 }
 
-export function noteMachineAnswered(key: string): void {
+/**
+ * Records that a request to the machine succeeded. One sent before the panes lost the machine
+ * (`lossCount`: `machineLossCount` when it was sent) does not prove that it is still there.
+ */
+export function noteMachineAnswered(key: string, lossCount = machineLossCount(key)): void {
   loginRefused.delete(key);
-  notePaneAnswered(key);
+  if (lossCount === machineLossCount(key)) notePaneAnswered(key);
 }
 
 /** A pane answered over a connection that may be older than a refused login, so it lifts no refusal. */
@@ -48,6 +54,9 @@ export function notePaneAnswered(key: string): void {
 
 /** Changes whenever a request to the machine succeeds, so a caller can tell whether one did since it last looked. */
 export const machineSuccessCount = (key: string): number => successes.get(key) ?? 0;
+
+/** Changes whenever the panes of a machine lose it, so a late answer can be told from a new one. */
+export const machineLossCount = (key: string): number => paneLosses.get(key) ?? 0;
 
 function noteMachineHeard(key: string): void {
   answered.add(key);
@@ -71,12 +80,22 @@ export function noteMachineUnreachable(key: string): void {
   notify();
 }
 
-/** Records how a request to the machine failed: a refusal is an answer too. */
-export function noteMachineFailure(key: string, error: unknown): void {
-  const failure = toIpcError(error);
-  if (isLoginRefused(failure)) loginRefused.add(key);
-  if (isMachineUnreachable(failure)) noteMachineUnreachable(key);
-  else noteMachineHeard(key);
+/** The panes of a machine lost it; answers to requests sent before no longer count. */
+export function notePaneLoss(key: string): void {
+  paneLosses.set(key, machineLossCount(key) + 1);
+  noteMachineUnreachable(key);
+}
+
+/** Remembers a refused login, however late its answer is. */
+export function noteLoginRefusal(key: string, error: unknown): void {
+  if (isLoginRefused(toIpcError(error))) loginRefused.add(key);
+}
+
+/** Records how a request to the machine failed: a refusal is an answer too, unless it is a late one. */
+export function noteMachineFailure(key: string, error: unknown, lossCount = machineLossCount(key)): void {
+  noteLoginRefusal(key, error);
+  if (isMachineUnreachable(toIpcError(error))) noteMachineUnreachable(key);
+  else if (lossCount === machineLossCount(key)) noteMachineHeard(key);
 }
 
 /** Whether Ferryx may log in to the machine by itself, as far as this window's own requests tell. */
@@ -104,5 +123,6 @@ export function resetMachineContactForTests(): void {
   unreachable.clear();
   loginRefused.clear();
   successes.clear();
+  paneLosses.clear();
   notify();
 }
