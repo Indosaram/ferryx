@@ -263,13 +263,19 @@ async fn memory_section(pool: &SqlitePool, block: &mut Block, message: &str) -> 
         lines = kept;
     }
     for line in relevant {
-        let new = block.offer(format!("{MEMORY_PREFIX}{}", line.memory_id), &line.memory_id);
+        let new = block.offer(
+            format!("{MEMORY_PREFIX}{}", line.memory_id),
+            &line.memory_id,
+        );
         if (new || withdrawn) && !lines.iter().any(|known| known.memory_id == line.memory_id) {
             lines.push(line);
         }
     }
     for line in &lines {
-        block.offer(format!("{MEMORY_PREFIX}{}", line.memory_id), &line.memory_id);
+        block.offer(
+            format!("{MEMORY_PREFIX}{}", line.memory_id),
+            &line.memory_id,
+        );
     }
     match (owner_memory::block(&lines), withdrawn) {
         (Some(section), false) => block.sections.push(section),
