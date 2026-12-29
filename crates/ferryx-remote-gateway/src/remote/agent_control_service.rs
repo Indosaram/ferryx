@@ -4928,6 +4928,30 @@ pub async fn http_device_async(
     authorize_http_device(state, device, mutation).map_err(|error| reference_chat_refusal(&error))
 }
 
+/// [`http_device_async`] for a read of one pane's content (its state, its turn's reply). A device
+/// that may not use agent control is told no such pane exists, as every other read of a pane it
+/// may not see tells it ([`http_sees`]): the answer must not reveal which panes exist.
+async fn http_pane_reader(
+    state: &RemoteGatewayState,
+    headers: &HeaderMap,
+) -> Result<DeviceInfo, Response> {
+    let token = extract_token(headers)
+        .ok_or_else(|| reference_chat_error(ScopeErrorCode::Unauthorized, "missing auth token"))?;
+    let device = state
+        .auth_manager
+        .validate_token_async(&token)
+        .await
+        .map_err(|_| {
+            reference_chat_error(ScopeErrorCode::Unauthorized, "invalid or revoked token")
+        })?;
+    if device.access_scope != crate::remote::auth::DeviceAccessScope::Machine {
+        return Err(reference_chat_refusal(
+            &crate::remote::server::reference_chat_unknown_session(),
+        ));
+    }
+    authorize_http_device(state, device, false).map_err(|error| reference_chat_refusal(&error))
+}
+
 fn authorize_http_device(
     state: &RemoteGatewayState,
     device: DeviceInfo,
@@ -5169,7 +5193,7 @@ pub async fn http_session(
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
 ) -> Response {
-    let device = match http_device_async(&state, &headers, false).await {
+    let device = match http_pane_reader(&state, &headers).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -5229,7 +5253,7 @@ pub async fn http_turn_result(
     headers: HeaderMap,
     query: Result<Query<TurnResultQuery>, QueryRejection>,
 ) -> Response {
-    let device = match http_device_async(&state, &headers, false).await {
+    let device = match http_pane_reader(&state, &headers).await {
         Ok(device) => device,
         Err(response) => return response,
     };
