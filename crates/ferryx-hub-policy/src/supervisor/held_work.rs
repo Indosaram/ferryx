@@ -115,6 +115,57 @@ mod tests {
             .unwrap()
     }
 
+    async fn hold_one(pool: &SqlitePool, request_id: &str) {
+        admit(pool, OWNER, work(request_id, Origin::Internal))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_limit_set_again_is_told_again() {
+        let pool = crate::storage::memory().await.unwrap();
+        use_up_today(&pool).await;
+        hold_one(&pool, "a").await;
+        set_limit(&pool, Scope::Day, Some(1)).await.unwrap();
+        hold_one(&pool, "b").await;
+        hold_one(&pool, "c").await;
+        assert_eq!(told(&pool).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_notice_the_gate_withheld_is_not_marked_as_told() {
+        let pool = crate::storage::memory().await.unwrap();
+        use_up_today(&pool).await;
+        sqlx::query(
+            "INSERT INTO owner_report_rules(id, source, effect, owner_words, created_at)
+             VALUES('quiet', 'hub', 'mute', 'quiet', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        hold_one(&pool, "a").await;
+        assert_eq!(told(&pool).await, 0);
+        sqlx::query("DELETE FROM owner_report_rules")
+            .execute(&pool)
+            .await
+            .unwrap();
+        hold_one(&pool, "b").await;
+        assert_eq!(told(&pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn two_consumers_never_both_start_one_request() {
+        let pool = crate::storage::memory().await.unwrap();
+        let first = admit(&pool, OWNER, work("m", Origin::Internal))
+            .await
+            .unwrap();
+        let second = admit(&pool, OWNER, work("m", Origin::Internal))
+            .await
+            .unwrap();
+        assert_eq!(first, Admission::Start);
+        assert_ne!(second, Admission::Start);
+    }
+
     #[tokio::test]
     async fn internal_work_is_held_over_a_restart_and_runs_after_reset() {
         let folder = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());

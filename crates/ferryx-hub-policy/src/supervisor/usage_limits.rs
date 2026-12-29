@@ -385,6 +385,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_runs_cannot_pass_a_limit_forever() {
+        let pool = pool().await;
+        set_limit(&pool, Scope::Goal, Some(10)).await.unwrap();
+        for number in 0..5 {
+            record_turn(&pool, &format!("u{number}"), Some("parent"), None)
+                .await
+                .unwrap();
+        }
+        assert!(may_start(&pool, "parent").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
     async fn usage_recorded_before_the_migration_is_kept() {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         for migration in crate::storage::migrator().iter() {

@@ -357,6 +357,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_turn_recorded_before_cleanup_is_not_counted_again() {
+        use crate::supervisor::usage_limits::{record_turn, used_today};
+        let pool = crate::storage::memory().await.unwrap();
+        record_turn(&pool, "m1", None, Some(40)).await.unwrap();
+        sqlx::query("UPDATE supervisor_run_usage SET updated_at = '2000-01-01T00:00:00Z'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        prune_older_than(&pool, 30, 14, Utc::now()).await.unwrap();
+        record_turn(&pool, "m1", None, Some(40)).await.unwrap();
+        assert_eq!(used_today(&pool, Utc::now()).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn only_finished_old_rows_are_pruned() {
         let pool = crate::storage::memory().await.unwrap();
         let now = Utc::now();
