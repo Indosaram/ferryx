@@ -586,14 +586,13 @@ fn a_successor_finds_a_vault_off_panes_job_by_its_recorded_name() {
 
     store.sweep();
 
-    let crate::daemon::supervisor_peer::PeerOrigin::Process(peer) =
-        crate::daemon::supervisor_peer::identify(Some(pid))
-    else {
-        panic!("the pane process is readable");
+    use crate::daemon::supervisor_peer::ProcTable as _;
+    let table = crate::daemon::supervisor_peer_win::sys::SystemWinProcs::snapshot().unwrap();
+    let peer = crate::daemon::supervisor_peer::PeerProcess {
+        pid,
+        start: table.info(pid).expect("the pane process is readable").start,
     };
-    let membership = crate::daemon::supervisor_peer_win::sys::SystemWinProcs::snapshot()
-        .unwrap()
-        .pane_job_of(peer);
+    let membership = table.pane_job_of(peer);
     let _ = pane.kill();
     let _ = pane.wait();
     assert_eq!(
