@@ -853,6 +853,30 @@ async fn a_run_reports_as_itself_and_its_usage_and_response_are_kept() {
         .is_err(),
         "another pane does not"
     );
+    // `lane_ask` names its asker the same way: the run's pane asks, another pane may not.
+    ferryx_hub_engine::lanes::ask::ask(
+        &f.pool,
+        &worker(&pane),
+        &GitRemote,
+        &lane,
+        "which branch should the fix go to?",
+        1_100,
+    )
+    .await
+    .expect("the pane the daemon named asks for its run");
+    assert!(
+        ferryx_hub_engine::lanes::ask::ask(
+            &f.pool,
+            &worker("another-pane"),
+            &GitRemote,
+            &lane,
+            "which branch?",
+            1_100
+        )
+        .await
+        .is_err(),
+        "another pane asks nothing"
+    );
     assert_eq!(
         request.run_id, run,
         "the request id of the work is the run id"
