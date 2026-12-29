@@ -102,7 +102,7 @@ export type SupervisorPanelHostProps = {
 
 const READ_ERROR = "Couldn't read the supervisor.";
 const SIDEBAR_CHAT_HOLDER_AWAY =
-  "The supervisor's computer is unreachable, so new threads can't start. Messages in open threads are queued and delivered when it returns.";
+  "The supervisor's computer is unreachable, so messages can't be sent until it returns.";
 
 /** `actions` with every refused write that names an out-of-reach holder reported to `onFailure`. */
 function watchHolderFailures(actions: PanelActions, onFailure: (failure: HolderFailure) => void): PanelActions {
@@ -146,36 +146,6 @@ export function watchClientHolderFailures(
     request: (envelope) => watch(client.request(envelope)),
     remember: (envelope) => watch(client.remember(envelope)),
   };
-}
-
-/**
- * Sends queued in this machine's chat outbox while `enabled` (the holder is out of reach): read
- * once, then again whenever an `outboxChanged` event says an outbox changed. Null while unknown.
- */
-function useQueuedOutboxCount(client: SupervisorChatClient, enabled: boolean): number | null {
-  const [count, setCount] = useState<number | null>(null);
-  useEffect(() => {
-    if (!enabled) {
-      setCount(null);
-      return;
-    }
-    let disposed = false;
-    const read = () =>
-      void client.outboxList().then((result) => {
-        if (!disposed && result.ok) setCount(result.value.entries.filter((entry) => entry.state === 'queued').length);
-      });
-    read();
-    // The event may name another machine's outbox (a holder's frames are relayed here), so the
-    // count always comes from this machine's own list.
-    const stop = client.subscribe((event) => {
-      if (event.kind === 'outboxChanged') read();
-    });
-    return () => {
-      disposed = true;
-      stop();
-    };
-  }, [client, enabled]);
-  return count;
 }
 
 async function adoptResult(call: Promise<SupervisorCallResult>): Promise<LeaseAdoptResult> {
@@ -503,8 +473,6 @@ export function SupervisorPanelHost({
   const standbyCard = isStandbyRole(hub.hub.role) && !holderShown;
   const adopt = (goalIds: readonly string[]) => adoptResult(adoptArchived(goalIds));
   const lease = useStandbyLease(adopt);
-  // While the holder is out of reach, sends wait in this machine's outbox; the banner counts them.
-  const outboxCount = useQueuedOutboxCount(chat.client, holderFailure !== null);
   const retry = useCallback(() => {
     void refreshHub();
     reload();
@@ -524,7 +492,6 @@ export function SupervisorPanelHost({
         lease={lease}
         variant={variant}
         row={variant === 'card' ? { adoptable: hub.hub.adoptable ?? [] } : undefined}
-        outboxCount={outboxCount}
         awayText={awayBot && holderFailure ? awayBotText(awayBot, holder, holderFailure) : undefined}
       />
     ) : null;

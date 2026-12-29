@@ -1,6 +1,5 @@
 // An in-memory SupervisorChatTransport for UI lanes' tests and the QA devtools: threads, turns,
-// harnesses, memories and an outbox, with the same codes and answers the hub gives. A send
-// replies `echo: <prompt>` and emits turnUser/turnAssistant; a repeated requestId is replayed.
+// harnesses and memories, with the same codes and answers the hub gives.
 import {
   type ChatAnswer,
   type ChatError,
@@ -9,16 +8,12 @@ import {
   type ChatResult,
   type HarnessView,
   type McpServerView,
-  type OutboxEntry,
-  type ResumeStreamSnapshot,
-  type SendTurnResult,
   type SupervisorChatTransport,
   type SupervisorThread,
   type SupervisorTurn,
   type MemorySync,
   type SyncedMemory,
   chatEventTouchesThread,
-  MAX_TURN_IMAGES,
 } from "./supervisorChatTypes";
 
 export type FakeChatState = {
@@ -30,9 +25,6 @@ export type FakeChatState = {
   memories: SyncedMemory[];
   /** Sent with `queryMemories` when set. */
   memorySync?: MemorySync;
-  outbox: OutboxEntry[];
-  sent: Map<string, SendTurnResult>;
-  streamSnapshots: Map<string, ResumeStreamSnapshot>;
 };
 
 export type FakeChatTransport = SupervisorChatTransport & {
@@ -58,9 +50,6 @@ export function createFakeChatTransport(options: { readonly kind?: "desktop" | "
     harnesses: [],
     mcpServers: [],
     memories: [],
-    outbox: [],
-    sent: new Map(),
-    streamSnapshots: new Map(),
   };
   const calls: ChatOp[] = [];
   const failures = new Map<string, ChatError>();
@@ -122,55 +111,6 @@ export function createFakeChatTransport(options: { readonly kind?: "desktop" | "
       }
       case "threadEvents":
         return { ok: true, value: { events: [] } };
-      case "sendTurn": {
-        const requestId = op.input.requestId ?? next("req");
-        const stored = state.sent.get(requestId);
-        if (stored) return { ok: true, value: { ...stored, replayed: true } };
-        if (!state.threads.some((t) => t.threadId === op.threadId)) return failure("NOT_FOUND", `thread not found: ${op.threadId}`);
-        if (op.input.coreHarness) {
-          const { coreHarness, modelOverride = null, effortOverride = null } = op.input;
-          state.threads = state.threads.map((t) => (t.threadId === op.threadId ? { ...t, coreHarness, modelOverride, effortOverride } : t));
-        }
-        const attachments = op.input.attachments ?? [];
-        if (attachments.length > MAX_TURN_IMAGES) {
-          return failure("INVALID_REQUEST", `a turn carries at most ${MAX_TURN_IMAGES} images, not ${attachments.length}`);
-        }
-        const notImage = attachments.find((attachment) => !attachment.mime.toLowerCase().startsWith("image/"));
-        if (notImage) return failure("INVALID_REQUEST", `image '${notImage.name}' is ${notImage.mime}, not an image`);
-        const turn = (role: "user" | "assistant", content: string): SupervisorTurn => ({
-          turnId: next("turn"),
-          threadId: op.threadId,
-          role,
-          content,
-          status: "completed",
-          stampId: null,
-          stamp: null,
-          recalledMemoryIds: [],
-          durationMs: role === "assistant" ? 1 : null,
-          error: null,
-          createdAt: AT,
-          requestId,
-        });
-        const userTurn = turn("user", op.input.prompt);
-        const assistantTurn = turn("assistant", `echo: ${op.input.prompt}`);
-        state.turns.push(userTurn, assistantTurn);
-        const result: SendTurnResult = {
-          threadId: op.threadId,
-          requestId,
-          status: "completed",
-          replayed: false,
-          userTurn,
-          assistantTurn,
-          stamp: null,
-          error: null,
-          recalledMemories: [],
-          sessionEventId: null,
-        };
-        state.sent.set(requestId, result);
-        emit({ kind: "turnUser", threadId: op.threadId, turnId: userTurn.turnId, requestId, content: userTurn.content, originMachineId: state.machineId, createdAt: AT });
-        emit({ kind: "turnAssistant", threadId: op.threadId, turnId: assistantTurn.turnId, requestId, content: assistantTurn.content, createdAt: AT });
-        return { ok: true, value: result };
-      }
       case "listHarnesses":
         return { ok: true, value: { harnesses: state.harnesses } };
       case "discoverHarnesses":
@@ -227,35 +167,6 @@ export function createFakeChatTransport(options: { readonly kind?: "desktop" | "
         if (!found) return failure("NOT_FOUND", `memory not found: ${op.memoryId}`);
         state.memories = state.memories.map((m) => (m.memoryId === op.memoryId ? { ...m, deleted: true } : m));
         return { ok: true, value: { forgotten: true, memoryId: op.memoryId } };
-      }
-      case "outboxList":
-        return { ok: true, value: { machineId: state.machineId, entries: state.outbox } };
-      case "outboxDiscard": {
-        const before = state.outbox.length;
-        state.outbox = state.outbox.filter((entry) => entry.requestId !== op.requestId);
-        return { ok: true, value: { discarded: state.outbox.length < before, requestId: op.requestId } };
-      }
-      case "cancelTurn":
-        return { ok: true, value: { cancelled: false, status: "not_running" } };
-      case "resumeStream": {
-        const snap = state.streamSnapshots.get(op.threadId);
-        if (snap) {
-          const afterSeq = op.afterSeq;
-          const frames = afterSeq !== undefined ? snap.frames.filter((f) => f.seq > afterSeq) : snap.frames;
-          return { ok: true, value: { ...snap, frames } };
-        }
-        return {
-          ok: true,
-          value: {
-            state: "idle",
-            streamId: null,
-            requestId: null,
-            turnId: null,
-            lastSeq: op.afterSeq ?? 0,
-            frames: [],
-            gap: false,
-          } satisfies ResumeStreamSnapshot,
-        };
       }
       case "listMcpServers":
         return { ok: true, value: { servers: state.mcpServers } };

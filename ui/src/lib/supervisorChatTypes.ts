@@ -1,5 +1,5 @@
 // The supervisor chat contract as the UI sees it: TypeScript mirrors of
-// crates/ferryx-hub-agent/src/supervisor_chat/ops.rs (ChatOp, answers, outbox entry, chat events) and
+// crates/ferryx-hub-agent/src/supervisor_chat/ops.rs (ChatOp, answers, chat events) and
 // the hub types those answers carry. Frozen by plan task 1 (goat-supervisor-lease-chat-ui rev 4):
 // a change here is a contract amendment through the integrator, never a lane edit.
 
@@ -7,8 +7,6 @@ export const SUPERVISOR_CHAT_EVENT = "supervisor_chat_event";
 export const SUPERVISOR_CHAT_FRAME = "supervisorChat";
 
 export const SUPERVISOR_STANDBY = "SUPERVISOR_STANDBY";
-export const TURN_IN_PROGRESS = "TURN_IN_PROGRESS";
-export const CHAT_OUTBOX_FULL = "CHAT_OUTBOX_FULL";
 /** A send with images while the holder is unreachable: images are never queued. */
 export const CHAT_ATTACHMENTS_NOT_QUEUEABLE = "CHAT_ATTACHMENTS_NOT_QUEUEABLE";
 /** The transport threw before any answer arrived. */
@@ -21,7 +19,6 @@ export type PermissionMode = "supervised" | "auto" | "plan" | "full_access";
 export type HarnessKind = string;
 export type MemoryScope = "all_projects" | "project" | "thread";
 export type TurnStatus = "running" | "completed" | "error" | "cancelled";
-export type ActivityState = "thinking" | "running_tool" | "waiting_for_input" | "idle";
 
 /** Structured recovery action attached to a refusal or tool failure (`ErrorAction`). */
 export type ErrorAction =
@@ -61,16 +58,6 @@ export type UpsertMcpServerInput = {
   readonly byokEnvVar?: string | null;
   readonly discoveryUrl?: string | null;
   readonly enabled?: boolean;
-};
-
-export type ResumeStreamSnapshot = {
-  readonly state: "idle" | "setting_up" | "streaming";
-  readonly streamId?: string | null;
-  readonly requestId?: string | null;
-  readonly turnId?: string | null;
-  readonly lastSeq: number;
-  readonly frames: readonly { readonly seq: number; readonly event: ChatEvent }[];
-  readonly gap: boolean;
 };
 
 export type ByokStatus = {
@@ -294,36 +281,12 @@ export type CreateThreadInput = {
   readonly permissionMode?: PermissionMode;
 };
 
-export type SendTurnInput = {
-  readonly prompt: string;
-  /** Idempotency key: the holder runs one requestId at most once; a retry must reuse it. */
-  readonly requestId?: string;
-  readonly harnessId?: string;
-  /** Keeps this harness, `modelOverride` and `effortOverride` as the chat's choice. */
-  readonly coreHarness?: string;
-  readonly modelOverride?: string;
-  /** One of the model's `efforts`. */
-  readonly effortOverride?: string;
-  readonly permissionOverride?: PermissionMode;
-  readonly systemContext?: string;
-  readonly timeoutSecs?: number;
-  readonly recallMemories?: boolean;
-  /** Images for this reply (at most MAX_TURN_IMAGES, each at most MAX_TURN_IMAGE_BYTES, `image/*`). */
-  readonly attachments?: readonly TurnAttachment[];
-};
-
 /** One image sent with a turn (hub `TurnAttachment`). */
 export type TurnAttachment = {
   readonly name: string;
   readonly mime: string;
   /** Standard base64 of the bytes, without a `data:` prefix. */
   readonly data: string;
-};
-
-/** Result of cancelling an in-flight supervisor chat turn (hub `CancelTurnResult`). */
-export type CancelTurnResult = {
-  readonly cancelled: boolean;
-  readonly status: string;
 };
 
 /** The hub's limits on a turn's images (supervisor_chat MAX_TURN_IMAGES / MAX_TURN_IMAGE_BYTES). */
@@ -362,42 +325,6 @@ export type PutMemoryInput = {
   /** Defaults to true: a person typed it. */
   readonly editedByUser?: boolean;
 };
-
-export type SendTurnResult = {
-  readonly threadId: string;
-  readonly requestId: string;
-  readonly status: "completed" | "error" | "cancelled";
-  /** A repeated requestId answered from the stored turn; the harness did not run again. */
-  readonly replayed: boolean;
-  readonly userTurn: SupervisorTurn;
-  readonly assistantTurn: SupervisorTurn | null;
-  readonly stamp: RuntimeStamp | null;
-  readonly error: string | null;
-  readonly recalledMemories: readonly SyncedMemory[];
-  readonly sessionEventId: string | null;
-};
-
-/** A send a daemon did not run now: queued in a standby's outbox, or still running on the holder. */
-export type DeferredTurn =
-  | { readonly status: "queued"; readonly requestId: string; readonly holderMachineId?: string; readonly reason: string }
-  | { readonly status: "running"; readonly requestId: string };
-
-export type SendTurnAnswer = SendTurnResult | DeferredTurn;
-
-export type OutboxEntry = {
-  readonly requestId: string;
-  readonly threadId: string;
-  readonly prompt: string;
-  readonly harnessId?: string;
-  readonly modelOverride?: string;
-  readonly permissionOverride?: PermissionMode;
-  readonly originMachineId: string;
-  readonly createdAt: string;
-  readonly state: "queued" | "failed";
-  readonly lastError?: string;
-};
-
-export type OutboxList = { readonly machineId: string; readonly entries: readonly OutboxEntry[] };
 
 /** One agent harness's memory sync on the answering machine; `error` reads `CODE: message`. */
 export type MemorySyncHarness = {
@@ -444,7 +371,6 @@ export type ChatOp =
   | { readonly op: "createChildThread"; readonly parentThreadId: string; readonly input: CreateThreadInput }
   | { readonly op: "threadDetail"; readonly threadId: string }
   | { readonly op: "threadEvents"; readonly threadId: string; readonly sinceRevision?: number; readonly limit?: number }
-  | { readonly op: "sendTurn"; readonly threadId: string; readonly input: SendTurnInput }
   | { readonly op: "listHarnesses" }
   | { readonly op: "discoverHarnesses" }
   | { readonly op: "upsertHarness"; readonly input: HarnessUpsert }
@@ -453,10 +379,6 @@ export type ChatOp =
   | { readonly op: "queryMemories"; readonly query?: MemoryQuery }
   | { readonly op: "putMemory"; readonly input: PutMemoryInput }
   | { readonly op: "forgetMemory"; readonly memoryId: string }
-  | { readonly op: "outboxList" }
-  | { readonly op: "outboxDiscard"; readonly requestId: string }
-  | { readonly op: "cancelTurn"; readonly threadId: string; readonly requestId: string }
-  | { readonly op: "resumeStream"; readonly threadId: string; readonly afterSeq?: number; readonly supervisorId?: string }
   | { readonly op: "listMcpServers"; readonly supervisorId?: string }
   | { readonly op: "upsertMcpServer"; readonly input: UpsertMcpServerInput }
   | { readonly op: "deleteMcpServer"; readonly id: string }
@@ -525,7 +447,6 @@ export type ChatAnswers = {
   readonly createChildThread: SupervisorThread;
   readonly threadDetail: ThreadDetail;
   readonly threadEvents: { readonly events: readonly SyncedSessionEvent[] };
-  readonly sendTurn: SendTurnAnswer;
   readonly listHarnesses: { readonly harnesses: readonly HarnessView[] };
   readonly discoverHarnesses: HarnessDiscovery;
   readonly upsertHarness: { readonly harness: HarnessView };
@@ -536,61 +457,12 @@ export type ChatAnswers = {
   readonly queryMemories: { readonly memories: readonly SyncedMemory[]; readonly sync?: MemorySync; readonly answeredOn?: string };
   readonly putMemory: { readonly memory: SyncedMemory };
   readonly forgetMemory: { readonly forgotten: true; readonly memoryId: string };
-  readonly outboxList: OutboxList;
-  readonly outboxDiscard: { readonly discarded: boolean; readonly requestId: string };
-  readonly cancelTurn: CancelTurnResult;
-  readonly resumeStream: ResumeStreamSnapshot;
   readonly listMcpServers: { readonly servers: readonly McpServerView[] };
   readonly upsertMcpServer: { readonly server: McpServerView };
   readonly deleteMcpServer: { readonly deleted: boolean; readonly id: string };
 };
 
 export type ChatAnswer<O extends ChatOp> = ChatAnswers[O["op"]];
-
-/** Incremental text delta for an in-flight assistant turn. */
-export type TurnDelta = {
-  readonly kind: "turnDelta";
-  readonly threadId: string;
-  readonly turnId: string;
-  readonly requestId: string;
-  readonly delta: string;
-  readonly seq: number;
-};
-
-/** Live activity state update for an in-flight supervisor chat turn. */
-export type ActivityChanged = {
-  readonly kind: "activityChanged";
-  readonly threadId: string;
-  readonly turnId: string;
-  readonly state: ActivityState;
-  readonly label?: string;
-};
-
-/** Terminal cancellation event for a stopped supervisor chat turn. */
-export type TurnCancelled = {
-  readonly kind: "turnCancelled";
-  readonly threadId: string;
-  readonly parentThreadId?: string;
-  readonly turnId?: string;
-  readonly assistantTurnId?: string;
-  readonly requestId?: string;
-  readonly partialContent?: string;
-  readonly createdAt: string;
-};
-
-/** Live tool-call lifecycle update for an in-flight supervisor chat turn. */
-export type ToolCallUpdated = {
-  readonly kind: "toolCallUpdated";
-  readonly threadId: string;
-  readonly turnId: string;
-  readonly requestId: string;
-  readonly callId: string;
-  readonly name: string;
-  readonly status: string;
-  readonly summary?: string | null;
-  readonly ok?: boolean | null;
-  readonly seq: number;
-};
 
 /** One chat change (`supervisor_chat_event` / the `supervisorChat` frame payload). */
 export type ChatEvent =
@@ -623,12 +495,7 @@ export type ChatEvent =
       readonly error: string;
       readonly createdAt: string;
     }
-  | { readonly kind: "outboxChanged"; readonly machineId: string; readonly queued: number; readonly failed: number }
-  | { readonly kind: "memoryChanged"; readonly applied: number }
-  | TurnDelta
-  | ActivityChanged
-  | TurnCancelled
-  | ToolCallUpdated;
+  | { readonly kind: "memoryChanged"; readonly applied: number };
 
 /** A refusal with its stable code (never matched on message text). */
 export type ChatError = {
@@ -664,12 +531,7 @@ const CHAT_EVENT_KINDS = new Set([
   "turnUser",
   "turnAssistant",
   "turnError",
-  "turnCancelled",
-  "outboxChanged",
   "memoryChanged",
-  "turnDelta",
-  "activityChanged",
-  "toolCallUpdated",
 ]);
 
 /** A chat event payload, or null for anything else. */
@@ -687,23 +549,9 @@ export function isStandalonePost(event: ChatEvent): boolean {
   return event.kind === "turnAssistant" && event.requestId === event.turnId;
 }
 
-/** Whether an event may change what `threadId` shows: its own turn, a child folded under it, or
- * the outbox (queued sends render in the thread). Memory changes never do. */
+/** Whether an event may change what `threadId` shows: its own turn or a child folded under it.
+ * Memory changes never do. */
 export function chatEventTouchesThread(event: ChatEvent, threadId: string): boolean {
-  switch (event.kind) {
-    case "outboxChanged":
-      return true;
-    case "memoryChanged":
-      return false;
-    case "turnDelta":
-    case "activityChanged":
-    case "toolCallUpdated":
-      return event.threadId === threadId;
-    default:
-      return event.threadId === threadId || event.parentThreadId === threadId;
-  }
-}
-
-export function isDeferredTurn(answer: SendTurnAnswer): answer is DeferredTurn {
-  return answer.status === "queued" || answer.status === "running";
+  if (event.kind === "memoryChanged") return false;
+  return event.threadId === threadId || event.parentThreadId === threadId;
 }

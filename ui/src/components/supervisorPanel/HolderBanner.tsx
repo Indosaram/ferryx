@@ -48,13 +48,13 @@ export function holderFailureText(code: string, holder: string): string {
     case 'SUPERVISOR_HOLDER_REPAIR_REQUIRED':
       return `This computer has to be paired with ${holder} again. Re-pair it in Settings, Remote, then try again.`;
     default:
-      return `${holder} is unreachable. Messages you send are queued here and delivered when it returns or when this machine takes over.`;
+      return `${holder} is unreachable. Messages can't be sent until it returns or this machine takes over.`;
   }
 }
 
 /** Why a bot held on another machine is read-only, in the backend's own words. */
 export function awayBotText(bot: string, holder: string, failure: HolderFailure): string {
-  // The standby's sentence says sends are queued here, and none are for another machine's bot.
+  // The standby's sentence names this machine taking over, which is not for another machine's bot.
   const outOfReach = failure.code === 'SUPERVISOR_UNAVAILABLE' || failure.code === 'SUPERVISOR_HOLDER_UNREACHABLE';
   const why = failure.message || (outOfReach ? `${holder} is unreachable.` : holderFailureText(failure.code, holder));
   return `${bot} on ${holder} is read-only: ${why}`;
@@ -72,11 +72,6 @@ export function holderMenuItems(hub: SupervisorHubState, lease: StandbyLease): M
   );
 }
 
-/** How many sends wait in this machine's outbox, as the banner says it. */
-export function outboxCountText(count: number): string {
-  return count === 1 ? '1 message is queued here.' : `${count} messages are queued here.`;
-}
-
 export type HolderBannerProps = {
   readonly holder: string;
   readonly failure: HolderFailure | null;
@@ -90,13 +85,11 @@ export type HolderBannerProps = {
   readonly variant: 'strip' | 'card';
   /** The sidebar's Adopt row; the workspace puts it in its overflow menu instead. */
   readonly row?: { readonly adoptable: readonly ArchivedGoal[] };
-  /** Sends queued in this machine's chat outbox; null while unknown. Shown while the holder is out of reach. */
-  readonly outboxCount?: number | null;
   /** Replaces the sentence an unreachable holder is told with. */
   readonly awayText?: string;
 };
 
-export function HolderBanner({ holder, failure, reachedAtMs, showingLast, onRetry, lease, variant, row, outboxCount = null, awayText }: HolderBannerProps) {
+export function HolderBanner({ holder, failure, reachedAtMs, showingLast, onRetry, lease, variant, row, awayText }: HolderBannerProps) {
   const offline = failure !== null;
   const lastRead = showingLast && reachedAtMs !== null ? ` Showing what it reported at ${localTimeLabel(reachedAtMs)}, read-only.` : '';
   const button = leaseButton();
@@ -133,11 +126,6 @@ export function HolderBanner({ holder, failure, reachedAtMs, showingLast, onRetr
           </button>
         ) : null}
       </div>
-      {offline && outboxCount !== null && outboxCount > 0 ? (
-        <p data-testid="supervisor-holder-outbox" data-count={outboxCount}>
-          {outboxCountText(outboxCount)}
-        </p>
-      ) : null}
       {row && row.adoptable.length > 0 ? (
         <div data-testid="supervisor-holder-actions" className="flex flex-wrap items-center gap-2">
           {row.adoptable.map((goal) => (

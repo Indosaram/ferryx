@@ -70,16 +70,11 @@ const SHEET_BUTTON =
 const WIDE_HEADER_BUTTON =
   "inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs font-medium text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50";
 
-/** The pill's sentence: where chat runs, or where sends wait while the holder is unreachable. */
+/** The pill's sentence: where chat runs, or that its computer is unreachable. */
 export function chatRouteText(route: PhoneChatRoute): string {
   const ko = resolveMailLanguage() === "ko";
   const holder = route.holder?.label ?? (ko ? "수퍼바이저 컴퓨터" : "Your supervisor's computer");
   if (route.holderReachable && route.holder) return ko ? `${holder}에서 실행 중` : `Running on ${holder}`;
-  if (route.queueMachine) {
-    return ko
-      ? `${holder} 연결 안 됨 · ${route.queueMachine.label}에 ${route.queued}개 대기`
-      : `${holder} unreachable · ${route.queued} queued on ${route.queueMachine.label}`;
-  }
   return ko ? `${holder} 연결 안 됨` : `${holder} unreachable`;
 }
 
@@ -90,8 +85,6 @@ export function PhoneChatPanel(props: PhoneChatPanelProps) {
       client: chat.direct.client,
       holder: { machineId: "direct", label: chat.direct.holderLabel },
       holderReachable: true,
-      queueMachine: null,
-      queued: 0,
     };
     return <PhoneChatView {...props} routing={routing} />;
   }
@@ -139,11 +132,10 @@ function PhoneChatView({
     }
   }, [threadId]);
 
-  // The Session screen's strip names this session and the queue after the panel is gone.
-  const queueMachineLabel = routing.queueMachine?.label ?? null;
+  // The Session screen's strip names this session after the panel is gone.
   useEffect(() => {
-    publishPhoneChatPresence({ threadTitle: sessionTitle, queued: routing.queued, queueMachineLabel });
-  }, [sessionTitle, routing.queued, queueMachineLabel]);
+    publishPhoneChatPresence({ threadTitle: sessionTitle });
+  }, [sessionTitle]);
 
   const closeSheet = (open: boolean) => {
     if (!open) setSheet(null);
@@ -182,10 +174,9 @@ function PhoneChatView({
   ) : null;
   // The phone screen is only the chat: that the holder is away is a message.
   const ko = resolveMailLanguage() === "ko";
-  const stillQueued = routing.queueMachine && routing.queued > 0 ? routing.queueMachine.label : null;
   const routeMessage = ko
-    ? `지금 ${holderLabel}에 연결할 수 없습니다. 보낸 메시지는 보관했다가 연결되면 보냅니다.${stillQueued ? ` ${stillQueued}에 ${routing.queued}개가 대기 중입니다.` : ""}`
-    : `I can't reach ${holderLabel} right now. What you send is kept and goes when it's back.${stillQueued ? ` ${routing.queued} queued on ${stillQueued} still wait.` : ""}`;
+    ? `지금 ${holderLabel}에 연결할 수 없습니다. 연결되면 다시 보낼 수 있습니다.`
+    : `I can't reach ${holderLabel} right now. You can send again once it's back.`;
   const routeText = chatRouteText(routing);
   const [routeSeen, setRouteSeen] = useState<{ text: string; atMs: number } | null>(() =>
     !wide && fill && !routing.holderReachable ? { text: routeMessage, atMs: nowMs ?? Date.now() } : null,

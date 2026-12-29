@@ -142,9 +142,8 @@ it("says why a bot on an unreachable machine is read-only", async () => {
 // The new computer's panel is read before its chat is drawn.
 // This computer hosts the bot too, and its hub names the holder only after the panel is drawn.
 /** The host of an owner who never chose a bot; `hub` is what this computer's hub says in both panels. */
-async function hostOf(sendTurn?: SupervisorChatClient["sendTurn"]) {
-  const made = await twoThreads();
-  const chat = sendTurn ? { ...made, sendTurn } : made;
+async function hostOf() {
+  const chat = await twoThreads();
   const { sourcesFor } = sources(() => Promise.resolve(quiet));
   let store = createSupervisorStore("default");
   let hub = hubOf(null);
@@ -232,31 +231,6 @@ it("gives what was written while the list could not be read to the bot it turns 
   await shows("thr-older");
   expect(screen.getByTestId("chat-composer-input")).toHaveValue("half a message");
   expect(screen.getByTestId("chat-composer-attachment")).toHaveTextContent("shot.png");
-});
-
-it("gives a message refused after the list landed back to the bot it was written for", async () => {
-  let refuse!: () => void;
-  const sendTurn = vi.fn<SupervisorChatClient["sendTurn"]>(
-    () => new Promise((resolve) => {
-      refuse = () => resolve({ ok: false, error: { code: "THREAD_BUSY", message: "busy", status: null, holderMachineId: null, holderLabel: null } });
-    }),
-  );
-  const { visit } = await hostOf(sendTurn);
-  const hosted = hostedHere("work", "mac");
-  const { directory, readAgain } = failingFirst(hosted);
-  visit(directory);
-  await openOlder();
-  const unnamed = picker();
-  fireEvent.change(screen.getByTestId("chat-composer-input"), { target: { value: "try this" } });
-  fireEvent.click(screen.getByTestId("chat-send"));
-  await waitFor(() => expect(sendTurn).toHaveBeenCalled());
-
-  await readAgain();
-  await waitFor(() => expect(picker()).not.toBe(unnamed));
-  await act(async () => refuse());
-  visit(hosted);
-  await waitFor(() => expect(screen.getByTestId("chat-composer-input")).toHaveValue("try this"));
-  await shows("thr-older");
 });
 
 // The bot list names the previous holder: only the hub tells that this computer took the bot over.

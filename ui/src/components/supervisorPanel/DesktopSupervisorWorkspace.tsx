@@ -101,7 +101,7 @@ const SECTION_HEADING = "flex items-center justify-between px-0.5 text-xs font-m
 /** One read-only group of panel controls; laid out as the column it sits in. */
 const PANEL_FIELDSET = "m-0 flex min-w-0 flex-col gap-4 border-0 p-0";
 /** Why chat cannot start a thread while the view is read-only (the holder is out of reach). */
-const CHAT_HOLDER_AWAY = "The supervisor's computer is unreachable, so new threads can't start. Messages in open threads are queued and delivered when it returns.";
+const CHAT_HOLDER_AWAY = "The supervisor's computer is unreachable, so messages can't be sent until it returns.";
 
 /** How long an answered question stays as a confirmation, then how long it takes to fade out. */
 const CONFIRM_HOLD_MS = 1600;

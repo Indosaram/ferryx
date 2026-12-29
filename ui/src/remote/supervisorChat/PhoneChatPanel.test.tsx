@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { SupervisorChatSurfaceProps } from "../../components/supervisorChat/SupervisorChatSurface";
@@ -35,20 +35,13 @@ describe("PhoneChatPanel", () => {
     expect(panel.textContent ?? "").not.toMatch(/move here/i);
   });
 
-  it("names the standby holding the queue once the holder is unreachable", async () => {
-    const holder = fakeMachine("mach-holder", "Studio", { [DETAIL]: () => "throw", "GET /api/v1/supervisor/chat/outbox": () => "throw" });
-    const standby = fakeMachine("mach-standby", "Laptop", {
-      "GET /api/v1/supervisor/chat/outbox": () =>
-        json(200, { machineId: "mach-standby", entries: [{ requestId: "r", threadId: "thr-123", prompt: "p", originMachineId: "m", createdAt: "x", state: "queued" }] }),
-    });
+  it("says the holder is unreachable once a read finds it so", async () => {
+    const holder = fakeMachine("mach-holder", "Studio", { [DETAIL]: () => "throw" });
+    const standby = fakeMachine("mach-standby", "Laptop", {});
     render(<PhoneChatPanel chat={chatInputs([holder, standby], "mach-holder")} threadId="thr-123" variant="phone" />);
 
     await waitFor(() => expect(screen.getByTestId("phone-chat-route")).toHaveTextContent("Studio unreachable"));
     expect(lastSurface().holderUnavailableReason).toMatch(/Studio is unreachable/);
-    await act(async () => {
-      await lastSurface().client.outboxList();
-    });
-    expect(screen.getByTestId("phone-chat-route")).toHaveTextContent("Studio unreachable · 1 queued on Laptop");
   });
 
   it("lists harnesses read-only", async () => {

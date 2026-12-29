@@ -78,7 +78,6 @@ fn chat_event_forwards_error_request_and_origin_and_no_cancel() {
     // A stopped turn is no chat event: panes stop their own runs.
     assert_eq!(chat_event(&stream("turn_cancelled", Some("partial"))), None);
 }
-}
 
 #[tokio::test]
 async fn a_chat_event_reaches_the_owner_channel_as_a_supervisor_chat_frame() {

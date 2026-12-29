@@ -8,7 +8,6 @@ import type { PanelEvent, PanelSnapshot, WorkItem } from "../../lib/supervisorPa
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import { createFakeChatTransport } from "../../lib/supervisorChatFake";
 import { createSupervisorChatClient } from "../../lib/supervisorChat";
-import type { OutboxEntry } from "../../lib/supervisorChatTypes";
 import { holderFailureText } from "./HolderBanner";
 import { localTimeLabel } from "./PanelSurface";
 import { SupervisorPanelHost, watchClientHolderFailures, type SupervisorPanelHostProps } from "./SupervisorPanelHost";
@@ -95,11 +94,7 @@ const banner = () => screen.getByTestId("supervisor-holder-banner");
 // The removed manual move, built by concatenation so a search for it finds only real code.
 const MOVE_LABEL = ["Move", "supervisor", "here"].join(" ");
 const MOVE_TEST_ID = ["supervisor", "move", "here"].join("-");
-const UNREACHABLE: SupervisorHubState["holderView"] = { reachedAtMs: NOW - 300_000, error: { code: "SUPERVISOR_UNAVAILABLE", message: "" } };
 
-function outboxEntry(requestId: string, state: OutboxEntry["state"] = "queued"): OutboxEntry {
-  return { requestId, threadId: "thread-1", prompt: "ship it", originMachineId: "mach-fake", createdAt: "2026-12-16T00:00:00Z", state };
-}
 const composer = () => screen.getByRole("textbox", { name: "Tell the supervisor anything" });
 const chatComposer = () => screen.getByRole("textbox", { name: "Message Supervisor" });
 
@@ -160,12 +155,11 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     expect(banner().dataset.state).toBe("offline");
     expect(banner().dataset.code).toBe("SUPERVISOR_UNAVAILABLE");
     expect(within(banner()).getByTestId("supervisor-holder-text")).toHaveTextContent(
-      `${HOLDER} is unreachable. Messages you send are queued here and delivered when it returns or when this machine takes over.`,
+      `${HOLDER} is unreachable. Messages can't be sent until it returns or this machine takes over.`,
     );
     if (layout === "sidebar") {
       expect(composer()).toBeDisabled();
     } else {
-      // Sends in open chats queue here; only a new chat waits for the holder.
       expect(screen.getByTestId("chat-new-thread")).toBeDisabled();
       expect(screen.getByTestId("chat-new-thread-reason")).toHaveTextContent("unreachable");
     }
@@ -175,30 +169,13 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     expect(load).toHaveBeenCalledTimes(2);
   });
 
-  it.each(LAYOUTS)("counts this machine's queued sends while the holder is unreachable and follows outbox changes (%s)", async (layout) => {
-    setHub(standbyHub({ holderView: UNREACHABLE }));
-    const transport = createFakeChatTransport();
-    transport.state.outbox = [outboxEntry("req-1"), outboxEntry("req-2"), outboxEntry("req-3", "failed")];
-    renderHost(layout, { chatClient: createSupervisorChatClient(transport) });
-    const outbox = await within(await screen.findByTestId("supervisor-holder-banner")).findByTestId("supervisor-holder-outbox");
-    expect(outbox).toHaveTextContent("2 messages are queued here.");
-    transport.state.outbox = [...transport.state.outbox, outboxEntry("req-4")];
-    await act(async () => transport.emit({ kind: "outboxChanged", machineId: "mach-fake", queued: 3, failed: 1 }));
-    await waitFor(() => expect(within(banner()).getByTestId("supervisor-holder-outbox")).toHaveTextContent("3 messages are queued here."));
-  });
-
-  it("shows no holder outbox count while the holder answers in sidebar chat", async () => {
+  it("shows the decision shelf while the holder answers in sidebar chat", async () => {
     setHub(standbyHub());
-    const transport = createFakeChatTransport();
-    transport.state.outbox = [outboxEntry("req-1")];
-    renderHost("sidebar", { chatClient: createSupervisorChatClient(transport) });
+    renderHost("sidebar", { chatClient: createSupervisorChatClient(createFakeChatTransport()) });
     const shelf = await screen.findByTestId("decision-shelf");
     expect(within(shelf).getByTestId("decision-card")).toBeInTheDocument();
     expect(within(shelf).getByTestId("decision-shelf-pager")).toHaveTextContent("1 of 2");
     expect(banner().dataset.state).toBe("live");
-    expect(screen.queryByTestId("supervisor-holder-outbox")).toBeNull();
-    // Only the chat surface reads its thread outbox once on mount; the live holder banner does not poll it.
-    expect(transport.calls.filter((op) => op.op === "outboxList")).toHaveLength(1);
   });
 
   it("keeps the last panel read when a later read is refused because the holder is unreachable", async () => {
