@@ -862,8 +862,9 @@ pub async fn resume_forever(
             continue;
         }
         show_reopened(&pool).await;
-        let engine = crate::chat::owner_turn::Engine::Installed.resolve();
-        let due = match engine {
+        // A message runs again through the supervisor's message route; without it only the
+        // owner's commands, which need no supervisor, are carried out.
+        let due = match crate::supervisor::messages::installed() {
             Some(_) => take_due(&pool, Utc::now()).await,
             None => take_due_commands(&pool, Utc::now()).await,
         };

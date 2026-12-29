@@ -7,7 +7,9 @@ use crate::supervisor::{ensure_identity, identity_of};
 
 const OWNER: &str = "slack:T1:UOWNER";
 const OTHER: &str = "slack:T1:UOTHER";
-const SLACK: ChannelProvider = ChannelProvider::SLACK;
+fn slack() -> ChannelProvider {
+    "slack".parse().unwrap()
+}
 
 async fn pool() -> SqlitePool {
     let pool = crate::storage::memory().await.unwrap();
@@ -30,7 +32,7 @@ async fn ask(pool: &SqlitePool, owner: &str, title: &str) -> String {
         parts: Vec::new(),
         supervisor_id: identity.supervisor_id,
         owner_principal: owner.to_owned(),
-        adapter: SLACK,
+        adapter: slack(),
         conversation_id: "slack:C1".to_owned(),
         channel_id: "C1".to_owned(),
         thread_id: String::new(),
@@ -60,7 +62,7 @@ async fn post(pool: &SqlitePool, message: &str, asks: &[&str]) {
 }
 
 async fn reference(pool: &SqlitePool, request_id: &str) -> Option<Reference> {
-    turn_reference(pool, SLACK, OWNER, request_id).await.unwrap()
+    turn_reference(pool, slack(), OWNER, request_id).await.unwrap()
 }
 
 #[tokio::test]
@@ -131,14 +133,14 @@ async fn a_reply_to_an_answered_question_never_answers_its_follow_up() {
 
     let actor = ActorContext {
         principal: OWNER.to_owned(),
-        source_adapter: SLACK,
+        source_adapter: slack(),
         source_message_id: "pane:default:m1".to_owned(),
         source_body: "1".to_owned(),
         original_body: None,
         channel_binding_id: None,
         choices: Default::default(),
     };
-    let conversation = questions::Conversation::channel(SLACK, "default");
+    let conversation = questions::Conversation::channel(slack(), "default");
     let bound = questions::bind(&pool, &actor, &conversation, pointed.as_ref(), true)
         .await
         .unwrap();

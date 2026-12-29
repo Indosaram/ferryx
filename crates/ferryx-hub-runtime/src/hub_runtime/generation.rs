@@ -932,9 +932,9 @@ pub async fn spawn_generation(
             }),
         ));
     }
-    // Lane events run as model turns only on the supervisor core with its work tools, whatever
-    // chat platform is configured. Without a core they go to the owner through the report gate as
-    // received: no other model answers them, and none is stranded.
+    // Lane events go to the supervisor's pane session through the message route, whatever chat
+    // platform is configured. Without the route they go to the owner through the report gate as
+    // received: no turn runs outside a pane, and none is stranded.
     {
         let pool = launch.hub.pool.clone();
         let (owner, fallback) = (lead_owner.clone(), lead_fallback.clone());

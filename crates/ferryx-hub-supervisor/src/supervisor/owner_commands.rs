@@ -526,7 +526,7 @@ pub async fn jobs_elsewhere(
 
 async fn status(pool: &SqlitePool) -> Result<String> {
     let stopped = is_stopped(pool).await?;
-    let core_up = crate::chat::owner_turn::engine().is_some();
+    let core_up = super::messages::installed().is_some();
     let live = live_runs(pool).await?;
     let queued: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_goal_runs WHERE state = 'queued'")
