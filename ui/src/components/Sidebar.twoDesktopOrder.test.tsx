@@ -11,7 +11,7 @@ import { createWorkspaceViewStore, workspaceViewStore } from "../state/workspace
 import { createFakeLaneHub, sidebarLaneState } from "../test/fakeLaneHub";
 import { createFakeViewOwner, whenViews } from "../test/fakeViewOwner";
 import { ownerRowKey } from "./sidebar/ownerOrder";
-import { orderRowsByHolder, worktreeLifecycleKey } from "./sidebar/sidebarModel";
+import { hubOrdersByOwner, orderRowsByHolder, worktreeLifecycleKey } from "./sidebar/sidebarModel";
 
 type DragData = { type: "sidebar-worktree"; workspaceId: string; worktreePath: string; rowWorkspaceId?: string };
 type DragEvent = { active: { data: { current: DragData } }; over: { data: { current: DragData } } | null };
@@ -268,6 +268,43 @@ it("copies a hub's order into an empty owner document once", async () => {
   });
   expect(shown()).toEqual(ONE_TWO);
   expect(owner.writes).toHaveLength(2);
+});
+
+it("sends a drag beside a pinned row made before the owner's first answer", async () => {
+  const setup = setups[1];
+  const id = setup.member.workspaceId;
+  const three = row("/srv/repo-three", "three");
+  const owner = createFakeViewOwner(id, { worktreeOrder: [...ONE_TWO, keyOf(three)] });
+  const transport = owner.owner.connect();
+  let answer!: () => void;
+  const reachable = new Promise<void>((resolve) => { answer = resolve; });
+  workspaceViewStore.follow([{ ...owner.owner, connect: () => ({
+    read: async (after) => { await reachable; return transport.read(after); },
+    write: transport.write,
+  }) }]);
+  render(<Sidebar projects={setup.projects} activeProjectId={id} worktrees={[one, two, three]}
+    agents={[]} activePath="" onSelectWorktree={vi.fn()} onCreateWorktree={vi.fn()}
+    laneOrder={{ [id]: [laneKey(setup, three)] }}
+    laneLifecycles={{ [laneKey(setup, three)]: { state: "pinned", pullRequest: null } }} />);
+  await dragUpperDown(setup);
+  expect(owner.writes).toEqual([]);
+
+  await act(async () => {
+    answer();
+    await whenViews(workspaceViewStore, () => owner.writes.length === 1
+      && sameOrder(workspaceViewStore.getSnapshot().orders[id], owner.view.worktreeOrder ?? []));
+  });
+  expect(owner.view.worktreeOrder).toEqual([keyOf(three), ...TWO_ONE]);
+});
+
+it("takes no order from a hub that only holds pins and settled rows", () => {
+  const id = paired.workspaceId;
+  const keys = [laneKey(setups[1], two), laneKey(setups[1], one)];
+  const copied = (state: "pinned" | "settled" | "active") => hubOrdersByOwner(new Map([[id, [one, two]]]), [paired],
+    { [id]: keys }, new Map(), Object.fromEntries(keys.map((key) => [key, { state, pullRequest: null }])));
+  expect(copied("pinned")).toEqual({});
+  expect(copied("settled")).toEqual({});
+  expect(copied("active")).toEqual({ [id]: TWO_ONE });
 });
 
 it("keeps a pinned row first over the owner's order", () => {

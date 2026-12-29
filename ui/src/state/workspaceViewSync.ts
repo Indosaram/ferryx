@@ -284,7 +284,9 @@ export function createWorkspaceViewStore() {
       const keys = [...new Set(rowKeys)];
       const ifUnmoved = !follow.view || follow.unsent === true;
       // A second drag starts from the first one's result, which the owner may never have seen.
-      follow.draggedFrom ??= [...new Set(fromKeys)];
+      // The owner's own order is compared later, not the shown one, which this desktop's pins change.
+      const held = follow.view?.worktreeOrder;
+      follow.draggedFrom ??= [...new Set(held?.length ? held : fromKeys)];
       follow.pendingOrder = keys;
       follow.unsent = false;
       publish();

@@ -86,6 +86,29 @@ describe("owner workspace view", () => {
     expect(owner.writes).toEqual([]);
   });
 
+  it("sends an offline drag from an order this desktop's pins changed", async () => {
+    const owner = createFakeViewOwner("ws", { worktreeOrder: ["wt:a", "wt:b", "wt:c"] });
+    const inner = owner.owner.connect();
+    let offline = true;
+    const store = client();
+    store.follow([{ ...owner.owner, connect: () => ({
+      read: inner.read,
+      write: async (base, change) => {
+        if (offline) throw new Error("offline");
+        return inner.write(base, change);
+      },
+    }) }]);
+    await whenViews(store, () => orderOf(store) !== undefined);
+
+    // "wt:c" is pinned here, so it is shown first.
+    await store.reorder("ws", ["wt:c", "wt:b", "wt:a"], ["wt:c", "wt:a", "wt:b"]);
+    offline = false;
+    owner.change({ marks: [] });
+    await whenViews(store, () => !store.getSnapshot().unsentOrder && owner.writes.length === 1);
+
+    expect(owner.view.worktreeOrder).toEqual(["wt:c", "wt:b", "wt:a"]);
+  });
+
   it("sends a second drag made after the first one's answer was lost", async () => {
     const owner = createFakeViewOwner("ws", { worktreeOrder: ["main", "wt:a", "wt:b"] });
     const inner = owner.owner.connect();
