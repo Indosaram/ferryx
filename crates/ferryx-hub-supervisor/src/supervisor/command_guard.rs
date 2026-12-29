@@ -432,7 +432,7 @@ pub struct Installed {
 /// Writes a shim for every guarded program that `search_path` holds, so no program seems
 /// installed that is not.
 #[cfg(unix)]
-fn install_guards(
+pub fn install_guards(
     state_dir: &Path,
     program: &Path,
     socket: &Path,
@@ -476,7 +476,9 @@ fn install_guards(
 }
 
 #[cfg(windows)]
-use windows::{install_guards, resolve_real_program};
+pub use windows::install_guards;
+#[cfg(windows)]
+use windows::resolve_real_program;
 
 /// `path` behind the guard folder of `state_dir`.
 pub(super) fn guarded_path(

@@ -122,6 +122,29 @@ impl DaemonServer {
             .into_iter()
             .chain(self.test_pane_pids.lock().iter().copied())
             .collect();
+        self.peer_refusal_among(origin, pane_pids).await
+    }
+
+    /// Whether the peer process runs in this session's own pane.
+    pub(super) async fn peer_is_in_pane(
+        &self,
+        origin: crate::daemon::supervisor_peer::PeerOrigin,
+        session_id: &str,
+    ) -> bool {
+        if !matches!(origin, crate::daemon::supervisor_peer::PeerOrigin::Process(_)) {
+            return false;
+        }
+        let Some(pid) = self.terminal_service.get_session(session_id).and_then(|session| session.pid()) else {
+            return false;
+        };
+        self.peer_refusal_among(origin, vec![pid]).await.is_some()
+    }
+
+    async fn peer_refusal_among(
+        &self,
+        origin: crate::daemon::supervisor_peer::PeerOrigin,
+        pane_pids: Vec<u32>,
+    ) -> Option<String> {
         ferryx_foundation::task::spawn_blocking(move || {
             #[cfg(windows)]
             {

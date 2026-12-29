@@ -667,7 +667,7 @@ export type ReferenceTaskResultsPart = Extract<ReferencePart, { kind: "taskResul
  */
 export interface ReferencePartRenderContext {
   /** The owning host's URL for an opaque image ref; `null` renders a labelled chip. */
-  resolveImageUrl?: (image: ReferenceImageRef) => string | null;
+  resolveImageUrl?: (image: ReferenceImageRef, original?: boolean) => string | null;
   /** Ask for a cut tool output's whole text (the page carries only its head). */
   onRequestWholeOutput?: (outputRef: string) => void;
   /** The output ref a fetch is in flight for, so its button reads as busy. */
@@ -1346,6 +1346,7 @@ export const ReferenceImagePart: React.FC<{
       <div className={cn("max-w-[12.5rem]", className)}>
         <ZoomableImage
           src={src}
+          originalSrc={() => context?.resolveImageUrl?.(part, true) ?? null}
           alt={part.mediaType}
           thumbnailTestId="reference-image"
         />

@@ -112,6 +112,9 @@ pub struct ReferenceChatReadQuery {
     /// Opaque payload or image ref. Only the payload and image routes read it.
     #[serde(default, rename = "ref")]
     pub payload_ref: Option<String>,
+    /// Asks the image route for a small preview instead of the original picture.
+    #[serde(default)]
+    pub thumbnail: Option<bool>,
     /// Case-insensitive substring query for workspace-files search.
     #[serde(default)]
     pub q: Option<String>,
@@ -148,6 +151,7 @@ pub struct ReferenceChatRead {
 pub struct ReferenceChatPromptSession {
     pub jsonl: Option<String>,
     pub agent_status: Option<String>,
+    pub permissions: Vec<reference_types::PendingPermission>,
 }
 
 impl ReferenceChatPromptSession {
@@ -155,6 +159,7 @@ impl ReferenceChatPromptSession {
         reference_prompts::ReferencePromptSession {
             session_jsonl: self.jsonl.as_deref(),
             agent_status: self.agent_status.as_deref(),
+            permissions: &self.permissions,
         }
     }
 }
@@ -892,6 +897,7 @@ pub async fn reference_chat_prompt_session(
     ReferenceChatPromptSession {
         jsonl: reference_chat_session_jsonl(state, identity).await,
         agent_status,
+        permissions: state.agent_events.permissions(&identity.target.target.backend_session_id),
     }
 }
 
@@ -943,6 +949,7 @@ pub async fn reference_chat_prompt_session_for_screen(
     ReferenceChatPromptSession {
         jsonl: None,
         agent_status,
+        permissions: state.agent_events.permissions(&identity.target.target.backend_session_id),
     }
 }
 
@@ -1064,7 +1071,7 @@ pub async fn reference_chat_blocked_prompt(
         Some(reference_prompts::ReferenceOpenPrompt::Card(prompt)) => {
             ReferencePromptProbe::Blocked(prompt.id)
         }
-        Some(reference_prompts::ReferenceOpenPrompt::Unreadable) => ReferencePromptProbe::Unknown(
+        Some(reference_prompts::ReferenceOpenPrompt::Unreadable(_)) => ReferencePromptProbe::Unknown(
             "a dialog is open that only the terminal can answer".to_string(),
         ),
         None => ReferencePromptProbe::Clear,
