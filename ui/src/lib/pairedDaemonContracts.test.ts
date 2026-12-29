@@ -30,7 +30,7 @@ describe("machine target boundary", () => {
     expect(decode(fixture.value)).not.toHaveProperty("continuity");
     expect(decode({ ...fixture.value, continuity: null })).not.toHaveProperty("continuity");
     const wire = { ...fixture.value, continuity: { state: "restored", owned: true, recoveredFrom: "lost-session", reason: "notSaved",
-      awaitsTabIn: "project-a", background: true, mayReturn: false } };
+      awaitsTabIn: "project-a", unclaimed: true, background: true, mayReturn: false } };
     expect(decode(wire)).toEqual(wire);
     for (const continuity of ["restored", { owned: true }, { state: "restored" }, { state: "resurrected", owned: true },
       { state: "restored", owned: "yes" }, { state: "restored", owned: true, recoveredFrom: 7 }]) {

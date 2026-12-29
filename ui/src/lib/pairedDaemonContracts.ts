@@ -100,6 +100,7 @@ export function decodePaneContinuity(value: unknown): { continuity?: PaneContinu
       ...(v.recoveredFrom === undefined || v.recoveredFrom === null ? {} : { recoveredFrom: text(v.recoveredFrom) }),
       ...(v.reason === undefined || v.reason === null ? {} : { reason: text(v.reason) }),
       ...(v.awaitsTabIn === undefined || v.awaitsTabIn === null ? {} : { awaitsTabIn: text(v.awaitsTabIn) }),
+      ...(v.unclaimed === true ? { unclaimed: true } : {}),
       ...(v.background === true ? { background: true } : {}),
       ...(typeof v.mayReturn === "boolean" ? { mayReturn: v.mayReturn } : {}) } };
   } catch (error) {

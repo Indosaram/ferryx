@@ -77,7 +77,7 @@ impl DaemonSessionService {
             Ok(service
                 .machine_detail(&id, epoch)
                 .and_then(|detail| service.judged_exit(detail))
-                .map(Self::tell_may_return))
+                .map(|detail| service.tell_may_return(detail)))
         })
         .await
         .map_err(machine_service_join_failed)?

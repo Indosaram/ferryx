@@ -231,6 +231,9 @@ pub struct PaneRecord {
     /// `None` once a layout named the pane, and for a pane whose origin is not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab: Option<PaneTab>,
+    /// No desktop opened the pane, so an awaited tab need not wait for the one of its opener.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unclaimed: bool,
     #[serde(default)]
     pub processes: Vec<PaneProcess>,
     pub state: PaneState,

@@ -672,6 +672,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "terminalContinueV1",
             "sessionAgentLaunchV1",
             "terminalShellPreferenceV1",
+            "sessionOpenerV1",
             "referenceHistoryDeltaV1",
             "referencePayloadV1",
             "referenceImageV1",

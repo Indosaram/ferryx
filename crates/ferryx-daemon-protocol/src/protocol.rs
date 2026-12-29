@@ -105,6 +105,9 @@ pub enum PaneContinuityState {
     Failed,
 }
 
+/// How the request ids of panes opened by the MCP server start; no desktop shows those by itself.
+pub const MCP_REQUEST_PREFIX: &str = "mcp-";
+
 /// The owning daemon's continuity record of one pane, as its session rows carry it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -121,6 +124,10 @@ pub struct PaneContinuity {
     /// no layout ever named it. Absent from older daemons, and for a pane that needs no tab.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awaits_tab_in: Option<String>,
+    /// With `awaits_tab_in`: no desktop opened the pane, so none is about to give it a tab and any
+    /// may do so at once. Not told by older daemons.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unclaimed: bool,
     /// A supervisor started this pane for its own work.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub background: bool,

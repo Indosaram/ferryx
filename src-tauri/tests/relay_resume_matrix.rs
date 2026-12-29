@@ -734,6 +734,7 @@ impl Rig {
                     cwd_relative: None,
                     startup: Startup::Shell,
                     shell: None,
+                    opener: None,
                 },
             })
             .await

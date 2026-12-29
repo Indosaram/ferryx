@@ -349,6 +349,8 @@ pub(crate) struct MachineSpawn {
 
 tokio::task_local! { pub(crate) static MACHINE_SPAWN: Arc<MachineSpawn>; }
 tokio::task_local! { static LOCAL_SPLIT_SPAWN: tokio::time::Instant; }
+// Who asks for a pane through agent control.
+tokio::task_local! { static AGENT_PANE_OPENER: crate::remote::machine_protocol::SessionOpener; }
 tokio::task_local! { static REQUESTED_SESSION_ID: Option<String>; }
 tokio::task_local! { pub(crate) static RESTORE_SPAWN: RestoreSpawn; }
 // The claim the recovery plan holds for a restore spawn, which uses it instead of claiming.
@@ -3243,31 +3245,32 @@ impl DaemonSessionService {
             args,
             lineage,
         } = request;
-        let session_id = self
-            .handle_spawn_requested(
-                client_request_id,
-                workspace_id,
-                SpawnOptions {
-                    worktree,
-                    cwd: Some(cwd),
-                    cols: 120,
-                    rows: 32,
-                    shell: None,
-                },
-                Some(TerminalStartup::AgentLaunch {
-                    command,
-                    args,
-                    account_id: None,
-                }),
-                None,
+        let opener = self
+            .pane_records
+            .opener_below(lineage.as_ref().map(|lineage| lineage.parent.as_str()));
+        let session_id = AGENT_PANE_OPENER
+            .scope(
+                opener,
+                self.handle_spawn_requested(
+                    client_request_id,
+                    workspace_id,
+                    SpawnOptions {
+                        worktree,
+                        cwd: Some(cwd),
+                        cols: 120,
+                        rows: 32,
+                        shell: None,
+                    },
+                    Some(TerminalStartup::AgentLaunch {
+                        command,
+                        args,
+                        account_id: None,
+                    }),
+                    None,
+                ),
             )
             .await
             .map_err(classify_spawn_failure)?;
-        if let Some(lineage) = &lineage {
-            self.pane_records
-                .follow_parent(&session_id, &lineage.parent)
-                .await;
-        }
         if let Some(meta) = self.session_metadata.write().get_mut(&session_id) {
             meta.spawned_agent.get_or_insert_with(|| agent.to_string());
             if let Some(lineage) = lineage {
@@ -6766,6 +6769,11 @@ impl DaemonSessionService {
         }
         let pane_records = Arc::clone(&self.pane_records);
         let publish_pane_change = self.pane_change_publisher();
+        let announce_pane = self.local_pane_announcer();
+        let opener = AGENT_PANE_OPENER
+            .try_with(|opener| *opener)
+            .ok()
+            .or_else(|| machine.as_ref().and_then(|machine| machine.request.opener));
         let account_id = pane_options.account_id.clone();
         let unsaved_restore = Arc::new(AtomicBool::new(false));
         let unsaved_restore_flag = Arc::clone(&unsaved_restore);
@@ -7391,6 +7399,7 @@ impl DaemonSessionService {
                         restore: restore.as_ref(),
                     }
                     .into_record(),
+                    opener,
                 );
                 session_router.register_workspace(&session_id, &workspace_id_owned, ssh_store);
                 spawn_idempotency_cache.lock().insert(
@@ -7737,6 +7746,10 @@ impl DaemonSessionService {
                                     publish(&workspace_id, &saved_id);
                                 }
                             });
+                        }
+                        // Paired desktops hear `sessionStarted`. A restore announces itself.
+                        (None, Ok(())) if pane_records.awaits_tab(&session_id) => {
+                            announce_pane(&session_id);
                         }
                         (_, Ok(())) => {}
                     }

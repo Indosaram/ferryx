@@ -270,7 +270,7 @@ impl DaemonSessionService {
     /// [`Self::publish_pane_change`] for work that outlives its borrow of the service.
     pub(crate) fn pane_change_publisher(&self) -> impl Fn(&str, &str) + Clone + Send + 'static {
         let machine_events = self.workspace_service.machine_events.clone();
-        let remote_event_tx = self.remote_event_tx.clone();
+        let announce_locally = self.local_pane_announcer();
         move |workspace_id: &str, session_id: &str| {
             machine_events.publish(
                 "inventoryInvalidated",
@@ -279,6 +279,14 @@ impl DaemonSessionService {
                 serde_json::json!({ "sessionId": session_id, "workspaceId": workspace_id }),
             );
             // This machine's own windows hear it too: the retry may come from another machine.
+            announce_locally(session_id);
+        }
+    }
+
+    /// Makes the windows of this machine read the session list again.
+    pub(crate) fn local_pane_announcer(&self) -> impl Fn(&str) + Clone + Send + 'static {
+        let remote_event_tx = self.remote_event_tx.clone();
+        move |session_id: &str| {
             let _ = remote_event_tx.send(crate::daemon::protocol::DaemonRemoteEvent {
                 event: "local_panes_changed".into(),
                 payload: serde_json::json!({ "sessionId": session_id }),

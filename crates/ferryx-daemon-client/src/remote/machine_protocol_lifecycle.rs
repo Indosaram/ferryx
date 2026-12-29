@@ -263,6 +263,19 @@ pub struct CreateSessionRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub shell: Option<String>,
+    /// Who asks, when it is not a desktop that shows the session in a tab of its own. Sent only to
+    /// a host advertising [`super::SESSION_OPENER_CAPABILITY`]; older hosts refuse the unknown key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opener: Option<SessionOpener>,
+}
+/// Who opened a session that no desktop publishes a tab for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionOpener {
+    /// A phone or a tool, which manages no tabs: every desktop may give the session one at once.
+    Viewer,
+    /// A supervisor, for its own work: the session gets no tab by itself.
+    Supervisor,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -129,6 +129,7 @@ pub fn gateway_capability_names(
             capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY);
             capabilities.push(crate::remote::machine_protocol::SESSION_AGENT_LAUNCH_CAPABILITY);
             capabilities.push(crate::remote::machine_protocol::SHELL_PREFERENCE_CAPABILITY);
+            capabilities.push(crate::remote::machine_protocol::SESSION_OPENER_CAPABILITY);
             capabilities.extend(reference_chat_control_capabilities());
         }
         if catalog_ok {

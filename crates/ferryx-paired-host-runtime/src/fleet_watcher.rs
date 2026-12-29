@@ -1117,6 +1117,12 @@ impl HostTask {
                 true
             }
             Some("panel.resync") if *established => self.seed().await,
+            Some("sessionStarted") => {
+                // One opened by a phone or a tool needs a tab, which only a desktop gives it.
+                let host_id = self.host.borrow().host_id.clone();
+                self.watcher.dispatch_inventory_changed(&host_id);
+                true
+            }
             Some("sessionExited") => {
                 if let Some(id) = frame.get("sessionId").and_then(Value::as_str) {
                     self.forget(id);

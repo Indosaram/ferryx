@@ -190,6 +190,7 @@ impl RecoveryPlan {
                 owned: false,
                 recovered_from: None,
                 awaits_tab_in: None,
+                unclaimed: false,
                 background: false,
                 may_return: None,
                 reason: Some(REASON_NO_RECORD.into()),
@@ -1456,6 +1457,7 @@ impl DaemonSessionService {
                         self.workspace_service.boot_scan_finished().await;
                         self.judge_absent_panes().await;
                         if dying.is_none() && !self.recovery.awaits_listing() {
+                            self.pane_records.forget_ends();
                             return;
                         }
                         self.wait_for_listing().await;

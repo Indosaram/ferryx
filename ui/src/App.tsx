@@ -270,7 +270,7 @@ import { dagRemoteWatchTargets, useDagWatchLifecycle } from "./lib/useDagWatchLi
 import { getCachedSshHosts, useSshHosts } from "./lib/sshHosts";
 import { useTailscaleTargetsByHost } from "./lib/tailscaleDiscovery";
 import { createPairedDaemonProjectAdapter } from "./lib/pairedDaemonProject";
-import { settleLostPairedPane } from "./lib/pairedPaneRebind";
+import { settleExitedPairedPane, settleLostPairedPane } from "./lib/pairedPaneRebind";
 import { isOwnerManagedPane } from "./lib/paneContinuity";
 import { beginConversationAttempt, reconnectAgentSession, type ConversationAttempt } from "./lib/agentReconnect";
 import { isChatCapablePane, isPairedProxySessionId, isPairedWorkspaceId, isRemoteProject, isRemoteWorkspaceId, registerRemoteProject, toRegisteredProject } from "./lib/remoteProject";
@@ -3276,10 +3276,10 @@ function WorkspaceApp({
         let admissionIdentity: import("./lib/types").PairedSessionActorIdentity | null = null;
 
         // The owner may have restored this pane under another id, so it decides whether it is lost.
-        const settleLoss = (status: import("./lib/types").TerminalRemoteStatus | undefined) => {
+        const settleLoss = (status: import("./lib/types").TerminalRemoteStatus | undefined, settlePane = settleLostPairedPane) => {
           const descriptor = status?.descriptor;
           const target = descriptor && "hostId" in descriptor ? descriptor.target : null;
-          const outcome = settleLostPairedPane(
+          const outcome = settlePane(
             { getState: workspaceStateFor, dispatch: dispatchToWorkspace },
             project,
             {
@@ -3346,12 +3346,7 @@ function WorkspaceApp({
           if (isCleanExitStatus) {
             if (admissionIdentity && (admissionIdentity.backendSessionId !== captured.backendSessionId ||
                 admissionIdentity.daemonEpoch !== captured.daemonEpoch || admissionIdentity.incarnation !== captured.incarnation)) return;
-            dispatchToWorkspace(captured.workspaceId, {
-              type: "REMOTE_SESSION_EXITED",
-              sessionId,
-              backendSessionId: captured.backendSessionId,
-            });
-            settle({ kind: "exited" });
+            settleLoss(status, settleExitedPairedPane);
             return;
           }
 
