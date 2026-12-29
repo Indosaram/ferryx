@@ -187,6 +187,40 @@ async fn a_turn_allows_its_tools_and_its_work_names_the_message_and_requester() 
     assert_eq!(closed.record.outcomes.len(), 1);
 }
 
+/// The hub's tool server a pane session is handed (the only one: channel, person and job panes
+/// get no other hub server, webhook panes none) offers no remote desktop or browser tool, and a
+/// call naming one with the pane's own credential, inside its turn, is refused: the hub never
+/// runs its trusted `rd_bridge` child for a pane.
+#[tokio::test]
+async fn a_pane_credential_reaches_no_remote_desktop_or_browser_tool_of_the_hub() {
+    let root = root();
+    let hub = hub_on(&owned_pool().await, &root.0).await;
+    let issued = hub.tools.issue("default").await.unwrap();
+    assert_eq!(issued.mcp.len(), 1, "one tool server");
+    let secret = credential(&issued);
+    hub.tools
+        .open_turn(opened("default", "req-rd", owner()))
+        .await
+        .unwrap();
+    let names = listed(&call(&hub, &secret, None, Value::Null).await.unwrap());
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.starts_with("rd") || name.starts_with("browser")),
+        "{names:?}"
+    );
+    for tool in ["rd.status", "rd.act", "rd.screenshot", "browser.navigate"] {
+        let refused = call(&hub, &secret, Some(tool), json!({"kind": "click", "x": 1, "y": 1}))
+            .await
+            .expect_err(tool);
+        assert!(!refused.code.is_empty(), "{tool}: {refused:?}");
+    }
+    hub.tools
+        .close_turn("req-rd", TurnEnd::Completed)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn a_call_between_turns_is_refused_and_a_turn_closes_once() {
     let root = root();
