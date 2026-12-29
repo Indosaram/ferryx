@@ -939,14 +939,16 @@ pub async fn spawn_generation(
     {
         let pool = launch.hub.pool.clone();
         let (owner, fallback) = (lead_owner.clone(), lead_fallback.clone());
-        let engine = core_conversation();
+        // The route is installed before this loop starts; without it nothing runs a turn.
+        let route = installed.messages.clone();
         let relay_supervisor = Arc::clone(&supervisor);
         tasks.push(ferryx_foundation::task::spawn(
             ferryx_hub::running_bot::carry(async move {
                 let lead = ferryx_hub::lanes::lead::resolve(&pool, &owner, &fallback).await;
-                match engine {
-                    Some(engine) => {
-                        ferryx_hub::supervisor::system_work::serve(pool, engine, lead).await
+                match route {
+                    Some(route) => {
+                        ferryx_hub::supervisor::system_work::serve(pool, relay_supervisor, route, lead)
+                            .await
                     }
                     None => {
                         ferryx_hub::supervisor::system_work::serve_without_engine(

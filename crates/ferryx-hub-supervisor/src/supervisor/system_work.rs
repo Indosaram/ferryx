@@ -39,8 +39,8 @@ use sqlx::{SqliteConnection, SqlitePool};
 use super::admission::{self, AdmissionError, SubmitOutcome, SubmitWork};
 use super::app_work::{AppTurnGuard, AppWorkTools, OwnerChannel};
 use super::{ChannelProvider, SupervisorRuntime};
-use crate::chat::owner_turn::Conversation;
 use crate::chat::session::SessionKey;
+use crate::supervisor::messages::Messages;
 use crate::report_gate::{self, Decision, Report, Salience};
 use crate::supervisor::scope::ConversationScope;
 use crate::storage::WriteTx;
@@ -216,105 +216,33 @@ pub fn comparable_path(path: &str) -> String {
     }
 }
 
-/// The engine's lane-event dispatcher: one system turn at a time, replies through the report
-/// gate to the session the batch was addressed to.
+/// The lane-event dispatcher of a hub whose message route is installed: batches go to the
+/// supervisor's pane session; replies come back through the report gate.
 pub struct SystemTurns {
     pool: SqlitePool,
-    supervisor: Arc<dyn Conversation>,
+    runtime: Arc<SupervisorRuntime>,
+    route: Arc<Messages>,
     /// The owner DM lead: a batch addressed to it is owner-urgent.
     lead: String,
-    busy: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl SystemTurns {
-    pub fn new(pool: SqlitePool, supervisor: Arc<dyn Conversation>, lead: String) -> Self {
-        Self {
-            pool,
-            supervisor,
-            lead,
-            busy: Arc::new(tokio::sync::Mutex::new(())),
-        }
+    pub fn new(pool: SqlitePool, runtime: Arc<SupervisorRuntime>, route: Arc<Messages>, lead: String) -> Self {
+        Self { pool, runtime, route, lead }
     }
 
-    /// One lane-event tick. Returns the batches admitted to a system turn: at most one. `dispatch_tick` awaits the store between
-    /// batches, and a turn that ends in that gap (a failed launch) frees `busy`, so the tick
-    /// itself refuses every batch after its first admission; the rest wait for the next tick.
+    /// One lane-event tick: every due batch goes to the supervisor's pane session as internal
+    /// messages, after every owner message and never interrupting a turn. What it answers is
+    /// reported to the session the events were addressed to through the report gate
+    /// (`Reply::Report`); a turn that fails reports the events as received. Returns the batches
+    /// the route took.
     pub async fn tick(&self, now: chrono::DateTime<chrono::Utc>) -> crate::Result<usize> {
-        // Lane events go to the wake service of the generation whose work tools the engine runs.
-        let runtime = self.supervisor.runtime();
-        if let Some(route) = crate::supervisor::messages::installed() {
-            // The supervisor's pane session takes them as internal messages, after every owner
-            // message and never interrupting a turn. What it answers is reported to the session
-            // the events were addressed to through the report gate (`Reply::Report`), as a system
-            // turn's reply was; a turn that fails reports the events as received.
-            return crate::lanes::dispatch::dispatch_tick(&self.pool, &runtime, now, |key, text| {
-                let route = Arc::clone(&route);
-                let urgent = key.storage_key() == self.lead;
-                async move { submit_events(&route, key, urgent, text).await }
-            })
-            .await;
-        }
-        let mut admitted = false;
-        crate::lanes::dispatch::dispatch_tick(&self.pool, &runtime, now, |key, text| {
-            let admit = !admitted && self.admit(key, text);
-            admitted |= admit;
-            std::future::ready(admit)
+        crate::lanes::dispatch::dispatch_tick(&self.pool, &self.runtime, now, |key, text| {
+            let route = Arc::clone(&self.route);
+            let urgent = key.storage_key() == self.lead;
+            async move { submit_events(&route, key, urgent, text).await }
         })
         .await
-    }
-
-    /// False without running while a system turn is in flight, otherwise the turn is spawned and
-    /// this returns true at once, so the tick never waits for the engine.
-    fn admit(&self, key: SessionKey, text: String) -> bool {
-        let Ok(busy) = self.busy.clone().try_lock_owned() else {
-            return false;
-        };
-        let pool = self.pool.clone();
-        let supervisor = self.supervisor.clone();
-        let urgent = key.storage_key() == self.lead;
-        crate::running_bot::spawn(async move {
-            let _busy = busy;
-            let request_id = uuid::Uuid::new_v4().to_string();
-            let turn = AppTurnGuard::begin_on(
-                supervisor.runtime().turns(),
-                SYSTEM_TURNS,
-                &request_id,
-                &text,
-            );
-            let reply = crate::usage::with_cause(
-                crate::usage::CallCause::new(SYSTEM_TURN_SOURCE),
-                supervisor.converse(&system_scope(), turn.token(), &text),
-            )
-            .await;
-            drop(turn);
-            match reply {
-                Ok(reply) => {
-                    let reply = crate::supervisor::project_record::strip_record_blocks(&reply);
-                    let queued = async {
-                        let mut tx = pool.begin_write().await?;
-                        report(&mut tx, &key, &text, &reply, urgent).await?;
-                        tx.commit().await?;
-                        crate::Result::Ok(())
-                    };
-                    if let Err(error) = queued.await {
-                        tracing::warn!(%error, "the system turn's reply was not queued");
-                    }
-                }
-                Err(fault) => {
-                    tracing::warn!(%fault, "the system turn failed; its events go to the owner as received");
-                    if let Err(error) = unhandled(&pool, &key, &text, urgent, ENGINE_FAILED).await {
-                        tracing::warn!(%error, "the events of a failed system turn were not queued");
-                    }
-                }
-            }
-        });
-        true
-    }
-
-    /// Waits until no system turn is in flight.
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn settled(&self) {
-        drop(self.busy.lock().await);
     }
 }
 
@@ -488,9 +416,10 @@ pub async fn serve_without_engine(pool: SqlitePool, rt: Arc<SupervisorRuntime>, 
     }
 }
 
-/// The engine's lane-event loop: every 5 s one [`SystemTurns::tick`].
-pub async fn serve(pool: SqlitePool, supervisor: Arc<dyn Conversation>, lead: String) {
-    let turns = SystemTurns::new(pool, supervisor, lead);
+/// The lane-event loop of a hub with its message route: every 5 s one [`SystemTurns::tick`].
+/// A hub without a route runs [`serve_without_engine`]; no batch ever runs a turn outside a pane.
+pub async fn serve(pool: SqlitePool, runtime: Arc<SupervisorRuntime>, route: Arc<Messages>, lead: String) {
+    let turns = SystemTurns::new(pool, runtime, route, lead);
     let mut ticks = tokio::time::interval(std::time::Duration::from_secs(5));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
