@@ -63,6 +63,11 @@ pub struct TypedTurn {
     pub started: bool,
     /// The same source reported that turn's end.
     pub ended: bool,
+    /// Stop reached the pane while this turn ran. It ends as stopped, never with an answer, but
+    /// only once the pane stopped working: the interrupt key alone does not end a turn whose
+    /// agent goes on (a command it moved to the background).
+    #[serde(default)]
+    pub stopped: bool,
 }
 
 impl TypedTurn {
@@ -411,6 +416,13 @@ pub fn judge_turn(sent: &str, typed: &TypedTurn, evidence: &TurnEvidence<'_>) ->
     let exited = || TurnVerdict::Settle(exit_result(typed.confirmed, !ended));
     let unknown = || TurnVerdict::Settle(TurnResult::unknown());
     // Nothing later can make an unattributable turn attributable once it has ended.
+    if typed.stopped {
+        return if typed.ended || !evidence.working || evidence.agent_gone {
+            TurnVerdict::Settle(TurnResult::Stopped)
+        } else {
+            TurnVerdict::Pending(TurnResult::Running)
+        };
+    }
     let unattributable = || {
         if ended {
             unknown()
@@ -880,6 +892,7 @@ mod tests {
             transcript_path: None,
             started: false,
             ended: false,
+            stopped: false,
         }
     }
 
@@ -1110,6 +1123,38 @@ mod tests {
         ));
     }
 
+    /// A stopped turn whose agent goes on (its command runs on in the background) is still
+    /// running; once the pane stops working it is stopped, even when an answer came meanwhile.
+    #[test]
+    fn a_stopped_turn_ends_only_when_the_pane_stops_and_never_with_its_answer() {
+        for kind in KINDS {
+            let turns = transcript(kind, &[Row::User("go"), Row::Answer("NEVER")]);
+            let stopped = TypedTurn {
+                stopped: true,
+                ..typed()
+            };
+            let working = TurnEvidence {
+                working: true,
+                end: Some(TurnEnd::Completed),
+                ..evidence(&turns)
+            };
+            assert_eq!(
+                judge_turn("go", &stopped, &working),
+                TurnVerdict::Pending(TurnResult::Running),
+                "{kind:?}"
+            );
+            let idle = TurnEvidence {
+                working: false,
+                ..working
+            };
+            assert_eq!(
+                judge_turn("go", &stopped, &idle),
+                TurnVerdict::Settle(TurnResult::Stopped),
+                "{kind:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_claude_interrupt_row_is_not_another_users_turn() {
         let turns = transcript(Kind::Claude, &[Row::User("go"), Row::Interrupt]);
@@ -1308,6 +1353,7 @@ mod tests {
             transcript_path: None,
             started: false,
             ended: false,
+            stopped: false,
         });
         held
     }
