@@ -176,6 +176,8 @@ struct Live {
     request_id: String,
     scope: ConversationScope,
     requester: Requester,
+    /// Never the owner's rights, even for his own work: an internal event in a shared channel.
+    member_only: bool,
     guard: AppTurnGuard,
 }
 
@@ -341,6 +343,16 @@ impl PaneTools {
     /// on standby, for a session without a credential, while the session has an open turn, and
     /// for a message that already had one (unless [`OpenTurn::resumes`] may reopen it).
     pub async fn open_turn(&self, turn: OpenTurn<'_>) -> Result<u64, WorkToolRejection> {
+        self.begin(turn, false).await
+    }
+
+    /// [`Self::open_turn`] for a turn whose requester gets at most an admitted member's tools,
+    /// the owner included: the owner's actions there need a live message of his or his approval.
+    pub async fn open_member_turn(&self, turn: OpenTurn<'_>) -> Result<u64, WorkToolRejection> {
+        self.begin(turn, true).await
+    }
+
+    async fn begin(&self, turn: OpenTurn<'_>, member_only: bool) -> Result<u64, WorkToolRejection> {
         valid_session(turn.session)?;
         if !crate::holder::is_holder_now() {
             return Err(lease_lost());
@@ -420,6 +432,7 @@ impl PaneTools {
                 request_id: turn.request_id.to_owned(),
                 scope,
                 requester: turn.requester,
+                member_only,
                 guard,
             },
         );
@@ -556,8 +569,14 @@ impl PaneTools {
             Err(AdmissionError::Unauthorized(_)) => None,
             Err(error) => return Err(WorkToolRejection::new(error.code(), &error.to_string())),
         };
-        if owner.as_deref() == Some(principal.as_str()) {
+        let member_only = session_of(scope)
+            .and_then(|session| self.open().get(session).map(|live| live.member_only))
+            .unwrap_or(false);
+        if owner.as_deref() == Some(principal.as_str()) && !member_only {
             return Ok(Grants::All);
+        }
+        if owner.as_deref() == Some(principal.as_str()) {
+            return Ok(Grants::Only(MEMBER_TOOLS.to_vec()));
         }
         if (self.admits)(&principal) {
             return Ok(Grants::Only(MEMBER_TOOLS.to_vec()));
