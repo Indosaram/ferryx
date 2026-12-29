@@ -443,6 +443,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
           current.remoteConnectionState === "disconnected" &&
           (current.remoteFailure?.holder ?? null) === (status.failure?.holder ?? null) &&
           (current.remoteFailure?.takeover ?? false) === (status.failure?.takeover ?? false) &&
+          (current.remoteFailure?.takenGeneration ?? null) === (status.failure?.takenGeneration ?? null) &&
           (!owner || current.ownerSessionId === owner.sessionId)
         ) {
           return null;

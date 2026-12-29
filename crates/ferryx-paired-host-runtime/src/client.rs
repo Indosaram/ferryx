@@ -677,8 +677,8 @@ fn project_known_wire_code(raw: &str) -> Option<String> {
     }
 }
 
-/// Who controls the pane instead, and whether the user may take it over: the only two facts a
-/// `CONTROL_CONFLICT` refusal passes on.
+/// Who controls the pane instead, whether the user may take it over and when the holder's user took
+/// it: the only facts a `CONTROL_CONFLICT` refusal passes on.
 fn control_conflict_details(
     refused: &serde_json::Map<String, serde_json::Value>,
 ) -> serde_json::Map<String, serde_json::Value> {
@@ -696,6 +696,12 @@ fn control_conflict_details(
     }
     if let Some(takeover) = refused.get("takeover").and_then(serde_json::Value::as_bool) {
         details.insert("takeover".into(), takeover.into());
+    }
+    if let Some(taken) = refused
+        .get("takenGeneration")
+        .and_then(serde_json::Value::as_u64)
+    {
+        details.insert("takenGeneration".into(), taken.into());
     }
     details
 }

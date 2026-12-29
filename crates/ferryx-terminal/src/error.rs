@@ -150,6 +150,13 @@ pub struct RemoteFailure {
     /// The host lets this client take the pane over when the user asks for it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub takeover: bool,
+    /// When the holder's user took the pane; none for a holder that attached by itself.
+    #[serde(
+        default,
+        rename = "takenGeneration",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub taken_generation: Option<u64>,
 }
 impl RemoteFailure {
     pub fn new(kind: RemoteFailureKind, message: impl Into<String>) -> Self {
@@ -158,6 +165,7 @@ impl RemoteFailure {
             message: message.into(),
             holder: None,
             takeover: false,
+            taken_generation: None,
         }
     }
 }

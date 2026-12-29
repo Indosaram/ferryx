@@ -271,6 +271,7 @@ import { getCachedSshHosts, useSshHosts } from "./lib/sshHosts";
 import { useTailscaleTargetsByHost } from "./lib/tailscaleDiscovery";
 import { createPairedDaemonProjectAdapter } from "./lib/pairedDaemonProject";
 import { isUnadoptedPane, retryUnadoptedPane, settleExitedPairedPane, settleLostPairedPane } from "./lib/pairedPaneRebind";
+import { createTakeoverPresses } from "./lib/takeoverPresses";
 import { isOwnerManagedPane } from "./lib/paneContinuity";
 import { beginConversationAttempt, reconnectAgentSession, type ConversationAttempt } from "./lib/agentReconnect";
 import { isChatCapablePane, isPairedProxySessionId, isPairedWorkspaceId, isRemoteProject, isRemoteWorkspaceId, registerRemoteProject, toRegisteredProject } from "./lib/remoteProject";
@@ -3218,13 +3219,13 @@ function WorkspaceApp({
     [ownedWorkspaceAccess],
   );
 
-  const handleRefreshSessionIdentity = useCallback(
+  const refreshSessionIdentity = useCallback(
     (
       sessionId: string,
       onResult: (result: LocalRecoveryAdmissionResult) => void,
       /** A project other than the mounted one; only paired recovery supports it. */
       targetWorkspaceId?: string,
-      /** The user pressed "Use here": one attach that displaces the pane's holder. Never automatic. */
+      /** The user pressed "Use here": one attach that displaces the pane's holder. Never without a press. */
       takeover = false,
     ): (() => void) => {
       const project = targetWorkspaceId
@@ -3635,6 +3636,32 @@ function WorkspaceApp({
       return requestLocalRecoveryAdmission(project.workspaceId, sessionId, true, onResult);
     },
     [getOrCreateSshOwnerRetryOperation, dispatchToWorkspace, workspaceStateFor],
+  );
+
+  // Read through a ref: an unanswered press outlives a project switch, which renews the callbacks.
+  const pressAccessRef = useRef({ refreshSessionIdentity, workspaceStateFor });
+  pressAccessRef.current = { refreshSessionIdentity, workspaceStateFor };
+  const takeoverPresses = useMemo(() => createTakeoverPresses({
+    getSession: (workspaceId, sessionId) => pressAccessRef.current.workspaceStateFor(workspaceId)?.sessions[sessionId],
+    refresh: (workspaceId, sessionId, takeover, onResult) =>
+      pressAccessRef.current.refreshSessionIdentity(sessionId, onResult, workspaceId, takeover),
+  }), []);
+  useEffect(() => activity.subscribe(takeoverPresses.review), [activity, takeoverPresses]);
+
+  const handleRefreshSessionIdentity = useCallback<typeof refreshSessionIdentity>(
+    (sessionId, onResult, targetWorkspaceId, takeover = false) => {
+      const workspaceId = targetWorkspaceId ?? activeProjectRef.current.workspaceId;
+      const session = takeover && isPairedWorkspaceId(workspaceId)
+        ? workspaceStateFor(workspaceId)?.sessions[sessionId] : undefined;
+      if (!session) return refreshSessionIdentity(sessionId, onResult, targetWorkspaceId, takeover);
+      const press = takeoverPresses.press(session, onResult);
+      const stop = refreshSessionIdentity(sessionId, press.onResult, targetWorkspaceId, true);
+      return () => {
+        press.release();
+        stop();
+      };
+    },
+    [refreshSessionIdentity, takeoverPresses, workspaceStateFor],
   );
 
   // A paired pane recovers through its machine's daemon (retry_owned via the paired identity

@@ -91,6 +91,8 @@ pub struct ControlConflict {
     pub holder: Option<String>,
     /// The host lets the user take the pane over.
     pub takeover: bool,
+    /// When the holder's user took the pane; none for a holder that attached by itself.
+    pub taken_generation: Option<u64>,
 }
 
 impl ControlConflict {
@@ -109,6 +111,9 @@ impl ControlConflict {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
             takeover: details.get("takeover").and_then(serde_json::Value::as_bool) == Some(true),
+            taken_generation: details
+                .get("takenGeneration")
+                .and_then(serde_json::Value::as_u64),
         }
     }
 }

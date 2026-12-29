@@ -690,10 +690,20 @@ fn paired_outcomes_map_to_ssh_connection_states() {
             blocked_reason: reason.map(str::to_owned),
             holder: conflict.then(|| "Studio".to_owned()),
             takeover: conflict,
+            taken_generation: conflict.then_some(4),
             exit_code: None,
         });
-        // The pane builds its "Use here" button from these two fields.
+        // The pane builds its "Use here" button from the holder and the offer, and carries out an
+        // unanswered press only if nobody took the pane since.
         let failure = status.failure.clone();
+        let taken = failure.as_ref().and_then(|failure| failure.taken_generation);
+        assert_eq!(taken, conflict.then_some(4));
+        let wire = serde_json::to_value(&failure).unwrap();
+        assert_eq!(
+            wire["takenGeneration"].as_u64(),
+            conflict.then_some(4),
+            "the desktop reads this name"
+        );
         assert_eq!(failure.is_some_and(|failure| failure.takeover), conflict);
         let holder = status.failure.clone().and_then(|failure| failure.holder);
         assert_eq!(holder.as_deref(), conflict.then_some("Studio"));

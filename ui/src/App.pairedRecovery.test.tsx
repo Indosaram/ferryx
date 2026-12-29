@@ -1642,6 +1642,95 @@ describe("App paired recovery boundary", () => {
     expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
   });
 
+  it("carries a Use here press over to the session its owner restored the pane as", async () => {
+    localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([pairedProject]));
+    localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, pairedProject.workspaceId);
+    const persisted: PersistedWorkspaceSession = {
+      version: 2, timestamp: Date.now(), activeWorkspaceId: pairedProject.workspaceId,
+      workspaces: {
+        [pairedProject.workspaceId]: {
+          activeWorktreePath: pairedProject.repoRoot, workspaceId: pairedProject.workspaceId,
+          repoRoot: pairedProject.repoRoot, target: pairedProject.target, remoteWorkspaceId: "remote-project",
+          worktrees: [{ path: pairedProject.repoRoot, branch: "main", head: "HEAD", isMain: true, isLocked: false }],
+          terminalSessions: {
+            "paired-session": {
+              localSessionId: "paired-session", backendSessionId: "paired-proxy-123",
+              worktreePath: pairedProject.repoRoot, cwd: pairedProject.repoRoot, createdAt: Date.now(),
+              daemonEpoch: "epoch-paired", incarnation: "inc-paired",
+            },
+          },
+          layout: {
+            splitMode: "none", primaryTabId: "tab-1", secondaryTabId: null, activeTabId: "tab-1",
+            tabs: [{ id: "tab-1", label: "paired terminal", sessionId: "paired-session", kind: "terminal" }],
+          },
+        },
+      },
+    };
+    native.loadSession.mockResolvedValue(persisted);
+    const refused = { admitted: false, ownerUnavailable: false, staleTuple: false, blocked: true, affirmativeExit: false, blockedCode: "CONTROL_CONFLICT" };
+    const admitted = { admitted: true, ownerUnavailable: false, staleTuple: false, blocked: false, affirmativeExit: false };
+    // The former holder is back on the restored session before this window is.
+    native.retryPairedSession.mockImplementation(async (request: { backendSessionId: string; takeover?: boolean }) => {
+      if (!request.takeover) return refused;
+      if (request.backendSessionId === "paired-proxy-456") fixtureEvents.dispatchEvent(new Event("press-carried"));
+      return admitted;
+    });
+    const invoke = vi.spyOn((window as any).__TAURI_INTERNALS__, "invoke").mockImplementation(async (...args: unknown[]) =>
+      args[0] === "cmd_terminal_remote_status"
+        ? { type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false, paired: { state: "disconnected", generation: 0,
+            failure: { kind: "disconnected", message: "CONTROL_CONFLICT", holder: "Studio", takeover: true } } }
+        : undefined);
+    native.pairedTerminalReattach.mockResolvedValue("paired-proxy-456");
+    await renderRestoredApp();
+    // The store keys hosts by hostId; the owner is only asked when it is found under that key.
+    remoteHostStore.setState((state) => ({ ...state, hosts: { [PAIRED_HOST_ID]: state.hosts["host-a"]! } }));
+    notePaneContinuitySupport(PAIRED_HOST_ID, ["paneContinuityV1"]);
+    ownerOverride.current = {
+      context: { hostId: PAIRED_HOST_ID, generation: "1" },
+      capabilities: async () => ({}),
+      sessions: async () => ({ sessions: [{
+        target: { machineId: "host-a", daemonEpoch: "epoch-next", sessionId: "host-session-2" },
+        cwd: pairedProject.repoRoot, running: true,
+        continuity: { state: "restored", owned: true, recoveredFrom: "host-session-1" },
+      }] }),
+      session: async () => ({ status: "expired" }),
+    };
+    const held = nextFixtureEvent("held");
+    const carried = nextFixtureEvent("press-carried");
+    try {
+      await requestPairedAdmission((result) => { if (result.kind === "blocked") fixtureEvents.dispatchEvent(new Event("held")); });
+      await act(async () => { await held.promise; });
+      expect(storeObservation.state?.sessions["paired-session"]).toMatchObject({ remoteFailure: { holder: "Studio", takeover: true } });
+
+      // When: the user presses while the owner restarts, so the press names the session it replaced.
+      await requestPairedAdmission(() => undefined, true);
+      await act(async () => {
+        native.terminalRemoteStatusHandler?.({
+          sessionId: "paired-proxy-123",
+          descriptor: {
+            backendSessionId: "paired-proxy-123", hostId: PAIRED_HOST_ID,
+            daemonEpoch: "epoch-paired", incarnation: "inc-paired",
+            target: { machineId: "host-a", daemonEpoch: "epoch-paired", sessionId: "host-session-1" },
+          },
+          generation: 0, state: "expired",
+          failure: { kind: "expired", message: "SESSION_NOT_FOUND" }, replayGap: null,
+        });
+        await carried.promise;
+      });
+    } finally {
+      held.dispose();
+      carried.dispose();
+      invoke.mockRestore();
+    }
+
+    // Then: the restored session is asked for first, and the press displaces its holder once.
+    expect(native.retryPairedSession.mock.calls.map(([request]) => [request.backendSessionId, request.takeover ?? false])).toEqual([
+      ["paired-proxy-123", false], ["paired-proxy-123", true], ["paired-proxy-456", false], ["paired-proxy-456", true],
+    ]);
+    expect(storeObservation.state?.sessions["paired-session"]).toMatchObject({ backendSessionId: "paired-proxy-456" });
+    expect(native.spawnTerminal).not.toHaveBeenCalled();
+  });
+
   it("keeps clean user exit (expired with failure: null) exited without dispatching REMOTE_SESSION_GONE", async () => {
     localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([pairedProject]));
     localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, pairedProject.workspaceId);
