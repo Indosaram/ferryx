@@ -767,6 +767,7 @@ async fn regression_daemon_remote_spawn_8_retry_remote_session_preserves_structu
     server.session_service.session_metadata.write().insert(
         local_id.clone(),
         crate::daemon::session_service::StoredSessionMeta {
+            created_at_unix_ms: None,
             lineage: None,
             spawned_agent: None,
             machine_session: None,

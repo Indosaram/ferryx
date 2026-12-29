@@ -138,6 +138,7 @@ async fn desktop_gui_session_inventory_and_attach_validation() {
     service.session_metadata.write().insert(
         ssh_session_id.clone(),
         StoredSessionMeta {
+            created_at_unix_ms: None,
             lineage: None,
             spawned_agent: None,
             client_request_id: "ssh-req".into(),
@@ -230,6 +231,7 @@ async fn desktop_gui_session_managed_worktree_projection() {
     service.session_metadata.write().insert(
         session_id.clone(),
         StoredSessionMeta {
+            created_at_unix_ms: None,
             lineage: None,
             spawned_agent: None,
             client_request_id: "wt-req".into(),
@@ -301,6 +303,7 @@ async fn desktop_gui_session_jail_and_missing_path_rejections() {
     service.session_metadata.write().insert(
         jail_escape_id.clone(),
         StoredSessionMeta {
+            created_at_unix_ms: None,
             lineage: None,
             spawned_agent: None,
             client_request_id: "escape-req".into(),
@@ -339,6 +342,7 @@ async fn desktop_gui_session_jail_and_missing_path_rejections() {
     service.session_metadata.write().insert(
         missing_path_id.clone(),
         StoredSessionMeta {
+            created_at_unix_ms: None,
             lineage: None,
             spawned_agent: None,
             client_request_id: "missing-req".into(),

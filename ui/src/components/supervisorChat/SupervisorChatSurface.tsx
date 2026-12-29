@@ -22,6 +22,8 @@ import {
   type SupervisorPaneFiles,
 } from "../../lib/supervisorPaneChat";
 import type { VoiceCallPort } from "../../lib/voiceCall";
+import { setSupervisorChatLink, useSupervisorChatLink } from "../../lib/supervisorChatLink";
+import { SUPERVISOR_SERVED_BY } from "../../remote/chat/composer/draftStorage";
 import { resolveMailLanguage } from "../../mail/app/i18n/language";
 import { ChatDensityProvider } from "../../remote/chat/ChatDensityContext";
 import type { DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
@@ -65,6 +67,8 @@ export type SupervisorChatSurfaceProps = {
   /** Names the open session for chrome outside the surface. */
   readonly onTitleChange?: (title: string) => void;
   readonly voicePort?: VoiceCallPort | null;
+  /** The paired computer serving the bot; unpairing it removes the drafts and held messages. */
+  readonly hostId?: string;
   /** Set while the supervisor holder is unreachable. */
   readonly holderUnavailableReason?: string | null;
   readonly readOnly?: boolean;
@@ -96,13 +100,17 @@ export type ChatFeedEntry = {
 
 const EMPTY_FEED: readonly ChatFeedEntry[] = [];
 
+/** The session each bot's chat showed last, so returning to it keeps the place. */
+const lastSession = new Map<string, string>();
+
 export function SupervisorChatSurface({
   client,
   variant,
-  threadId,
+  threadId: routed,
   onThreadChange,
   onTitleChange,
   voicePort = null,
+  hostId,
   holderUnavailableReason = null,
   readOnly = false,
   feed = EMPTY_FEED,
@@ -121,9 +129,12 @@ export function SupervisorChatSurface({
   const language = resolveMailLanguage();
   const labels = LABELS[language];
   const [sessions, setSessions] = useState<readonly SupervisorSession[]>([]);
+  const clicked = useSupervisorChatLink();
+  const threadId = clicked ?? routed;
   const linked = threadId?.startsWith("pane:") ? threadId.slice(5).split("/") : null;
-  const [selected, setSelected] = useState(linked?.[0] ?? DEFAULT_PANE_SESSION);
-  const focusRequest = linked?.[1] ?? null;
+  const [selected, setSelected] = useState(linked?.[0] ?? lastSession.get(client.botId ?? "default") ?? DEFAULT_PANE_SESSION);
+  useEffect(() => void lastSession.set(client.botId ?? "default", selected), [client.botId, selected]);
+  const [focusRequest, setFocusRequest] = useState(linked?.[1] ?? null);
   const [records, setRecords] = useState<readonly SupervisorMessageRecord[]>([]);
   const [files, setFiles] = useState<SupervisorPaneFiles>("away");
   const [error, setError] = useState<string | null>(null);
@@ -136,9 +147,15 @@ export function SupervisorChatSurface({
 
   useEffect(() => {
     if (!threadId) return;
-    if (threadId.startsWith("pane:")) setSelected(threadId.slice(5).split("/")[0]!);
+    if (threadId.startsWith("pane:")) {
+      const [session, message] = threadId.slice(5).split("/");
+      setSelected(session!);
+      setFocusRequest(message ?? null);
+    }
     setHistoryOpen(!threadId.startsWith("pane:"));
-  }, [threadId]);
+    // A click is used once: the next one may name the same chat again.
+    if (threadId === clicked) queueMicrotask(() => setSupervisorChatLink(null));
+  }, [clicked, threadId]);
 
   useEffect(() => {
     if (!active) return;
@@ -181,6 +198,9 @@ export function SupervisorChatSurface({
 
   const current = sessions.find((session) => session.session === selected) ?? null;
   const identity = useMemo(() => supervisorPaneIdentity(client.botId), [client.botId]);
+  useEffect(() => {
+    if (hostId) window.localStorage.setItem(`${SUPERVISOR_SERVED_BY}${client.botId ?? "default"}`, hostId);
+  }, [client.botId, hostId]);
   useEffect(() => carryOldDrafts(window.localStorage, client.botId), [client.botId]);
   const transport = useMemo(() => supervisorPaneTransport(client, selected, language), [client, selected, language]);
   const agent = current?.current.agent ?? null;
@@ -194,20 +214,30 @@ export function SupervisorChatSurface({
   );
 
   const decorate = useCallback(
-    <Row extends { readonly id: string; readonly role: string; readonly content: string; readonly requestId?: string; readonly timestamp?: number | string }>(
+    <Row extends { readonly id: string; readonly role: string; readonly content: string; readonly requestIds?: readonly string[]; readonly timestamp?: number | string }>(
       rows: readonly Row[],
     ) => {
       const sent = recordsByRow(rows, records);
       const labelled = rows.map((row) => {
-        const record = sent.get(row.id);
-        if (!record) return row;
-        const note = record.state === "failed" ? labels.failed : record.state === "uncertain" ? labels.uncertain : null;
+        const mine = sent.get(row.id);
+        if (!mine) return row;
         return {
           ...row,
           footerSlot: (
-            <span data-testid="chat-message-origin" ref={record.requestId === focusRequest ? (node) => node?.scrollIntoView?.({ block: "center" }) : undefined} className="self-end px-1 text-[11px] text-chat-foreground-secondary">
-              {labels.via} {originLabel(record.origin.surface)}
-              {note ? ` · ${note}` : ""}
+            <span className="flex flex-col self-end px-1 text-[11px] text-chat-foreground-secondary">
+              {mine.map((record) => {
+                const note = record.state === "failed" ? labels.failed : record.state === "uncertain" ? labels.uncertain : null;
+                return (
+                  <span
+                    key={record.requestId}
+                    data-testid="chat-message-origin"
+                    ref={record.requestId === focusRequest ? (node) => node?.scrollIntoView?.({ block: "center" }) : undefined}
+                  >
+                    {labels.via} {originLabel(record.origin.surface)}
+                    {note ? ` · ${note}` : ""}
+                  </span>
+                );
+              })}
             </span>
           ),
         };

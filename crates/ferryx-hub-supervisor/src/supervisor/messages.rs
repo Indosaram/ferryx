@@ -1502,6 +1502,10 @@ impl Messages {
                 .collect::<Vec<_>>()
                 .join("\n\n")
         };
+        let request_ids = std::iter::once(next.request_id.as_str())
+            .chain(batch.iter().map(|row| row.request_id.as_str()))
+            .collect::<Vec<_>>()
+            .join(" ");
         let reading = self.sessions.launcher().host().read(&live.pane).await?;
         let compaction = match reading.and_then(|reading| reading.compaction) {
             Some(mark) => Compaction::Marked(mark),
@@ -1518,7 +1522,7 @@ impl Messages {
                 conversation: &conversation,
                 kind: live.kind.instructions(),
                 message: &text,
-                request_id: &next.request_id,
+                request_id: &request_ids,
                 compaction,
             },
         )

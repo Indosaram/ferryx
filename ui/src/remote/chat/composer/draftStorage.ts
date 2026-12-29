@@ -154,12 +154,26 @@ export function onDraftsRevoked(listener: (revokes: (hostId: string) => boolean)
  * Removes every stored draft and unconfirmed send, or those of `hostId` and those whose computer was
  * not known: they may be its own.
  */
+/** Keys of the supervisor pane chat: the computer that serves a bot, and the messages held for it. */
+export const SUPERVISOR_SERVED_BY = "ferryx.supervisorPane.servedBy.";
+export const SUPERVISOR_HELD = "ferryx.supervisorPane.outbox.";
+
 export function revokeDrafts(storage: Storage, hostId?: string): void {
   const revokes = (host: unknown) => hostId === undefined || host === hostId || host === UNKNOWN_DRAFT_HOST;
   if (hostId === undefined) fullRevocations += 1;
   else for (const host of new Set([hostId, UNKNOWN_DRAFT_HOST])) hostRevocations.set(host, (hostRevocations.get(host) ?? 0) + 1);
+  // Supervisor pane drafts are filed by bot; what serves the bot says whose they are.
+  const bots = new Set<string>();
   for (const key of storedKeys(storage)) {
-    if (key?.startsWith(DRAFT_KEY_PREFIX) && revokes(targetOfKey(key)?.[0])) {
+    if (!key?.startsWith(SUPERVISOR_SERVED_BY) || !revokes(storage.getItem(key))) continue;
+    const bot = key.slice(SUPERVISOR_SERVED_BY.length);
+    bots.add(`supervisor:${bot}`);
+    storage.removeItem(`${SUPERVISOR_HELD}${bot}`);
+    storage.removeItem(key);
+  }
+  for (const key of storedKeys(storage)) {
+    const host = key?.startsWith(DRAFT_KEY_PREFIX) ? targetOfKey(key)?.[0] : undefined;
+    if (key?.startsWith(DRAFT_KEY_PREFIX) && (revokes(host) || bots.has(host as string))) {
       try {
         storage.removeItem(key);
       } catch {

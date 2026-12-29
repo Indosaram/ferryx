@@ -809,6 +809,7 @@ fn spawn_claims_collide_on_request_requested_id_and_conversation() {
 #[test]
 fn session_meta_table_indexes_sessions_by_request() {
     let meta = |request: &str| StoredSessionMeta {
+        created_at_unix_ms: None,
         lineage: None,
         spawned_agent: None,
         machine_session: None,

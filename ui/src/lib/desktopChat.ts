@@ -2,7 +2,7 @@
  * Desktop chat lens over one terminal pane: transport contract and pure helpers.
  * Reuses the rev3 reference-chat DTOs; the transport is injected, nothing here fetches.
  */
-import { hubRequestId, turnWithoutHubContext } from "./hubContext";
+import { hubRequestIds, turnWithoutHubContext } from "./hubContext";
 import { formatReferenceDuration } from "../remote/chat/MobileChatComponents";
 import type { MobileChatMessageProps } from "../remote/chat/MobileChatMessage";
 import { collapseAgentFailures, collapseAgentFailureTurns } from "../remote/chat/agentFailure";
@@ -245,7 +245,7 @@ export function desktopChatMessagesFromTurns(turns: readonly ReferenceTurn[]): M
       referenceSource: turn.source ?? null,
       referenceAbandoned: turn.abandoned ?? null,
       referenceMeta: turn.meta ?? null,
-      requestId: hubRequestId(raw),
+      requestIds: hubRequestIds(raw),
       durationLabel: turn.role === "assistant" ? turnDuration(turn.startedAt, turn.endedAt) : undefined,
     };
   });
