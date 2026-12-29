@@ -1775,7 +1775,7 @@ function startBaseline(start: SharedTab[], theirs: SharedTab[]): { base: SharedT
  * `tabs` without what `last` held and `now` lacks. A parked layout can lose a pane without anyone
  * closing it, so only what was already gone while the layout was shown counts as closed here.
  */
-function withoutLost(tabs: SharedTab[], last: SharedTab[], now: SharedTab[]): SharedTab[] {
+export function withoutLost(tabs: SharedTab[], last: SharedTab[], now: SharedTab[]): SharedTab[] {
   const lastTabs = new Set(last.map((tab) => tab.id));
   const nowTabs = new Set(now.map((tab) => tab.id));
   const lastLeaves = leavesByKey(last);

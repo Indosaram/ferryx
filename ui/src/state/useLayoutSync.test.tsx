@@ -308,6 +308,60 @@ describe("useLayoutSync before the project is ready", () => {
     expect(current.sessions[shown]).toMatchObject({ id: pane.id, backendSessionId: "new" });
     view.unmount();
   });
+
+  /** A window on an SSH project that is not registered yet; the machine's document is `saved`. */
+  function unregistered(saved: SharedLayout) {
+    const project: RegisteredProject = { workspaceId: "ssh:host:parked", repoRoot: REPO_ROOT, target: { kind: "ssh", hostId: "host" } };
+    parkedRead({ ...saved, workspaceId: project.workspaceId });
+    mocks.layoutPut.mockReset();
+    mocks.layoutPut.mockImplementation(async (workspaceId: string, baseRevision: number, tabs: SharedTab[]) =>
+      ({ layout: { workspaceId, revision: baseRevision + 1, tabs }, conflict: false }));
+    const empty: WorkspaceState = { ...stateWith([mainCheckout, featureWorktree], REPO_ROOT), workspaceId: project.workspaceId };
+    let current = empty;
+    const view = renderHook(({ state, enabled }) => useLayoutSync({
+      project, state, getState: () => current, enabled, adapter: null, debounceMs: 0,
+      dispatch: (action) => { if (action.type === "RESTORE_WORKSPACE") current = action.state; },
+    }), { initialProps: { state: current, enabled: false } });
+    const show = (state: WorkspaceState, enabled = false) => {
+      current = state;
+      view.rerender({ state, enabled });
+    };
+    return { empty, show, state: () => current, unmount: view.unmount };
+  }
+  const publishedTabs = () => (mocks.layoutPut.mock.calls.at(-1)?.[2] as SharedTab[] | undefined)?.map((tab) => tab.id);
+
+  it("does not take a pane lost while its worktree was not shown for one the person closed", async () => {
+    const saved = doc(1, [terminalTab("kept", "kept"), terminalTab("lost", "lost"), terminalTab("closed", "closed")]);
+    const { empty, show, state, unmount } = unregistered(saved);
+    const without = (from: WorkspaceState, tabId: string): WorkspaceState =>
+      ({ ...from, layout: layoutReducer(from.layout, { type: "CLOSE_TAB", tabId }) });
+    show(applySharedLayoutToState(empty, saved).state);
+    show(without(state(), "closed"));
+    const parked = state();
+    show({ ...empty, activeWorktreePath: featureWorktree.path });
+    show(without(parked, "lost"));
+    show(state(), true);
+
+    await waitFor(() => expect(mocks.layoutPut).toHaveBeenCalled());
+    expect(publishedTabs()).toEqual(["kept", "lost"]);
+    expect(state().layout.tabs.map((tab) => tab.id)).toEqual(["kept", "lost"]);
+    unmount();
+  });
+
+  it("counts edits from the saved layout when that is read only after a tab was opened and closed", async () => {
+    const saved = doc(1, [terminalTab("tab", "old")]);
+    const { empty, show, state, unmount } = unregistered(saved);
+    show(applySharedLayoutToState(empty, doc(0, [terminalTab("early", "early")])).state);
+    show(empty);
+    show(applySharedLayoutToState(empty, saved).state);
+    const [pane] = Object.values(state().sessions);
+    show({ ...state(), sessions: { [pane.id]: { ...pane, backendSessionId: "new" } } });
+    show(state(), true);
+
+    await waitFor(() => expect(mocks.layoutPut).toHaveBeenCalled());
+    expect(mocks.layoutPut.mock.calls[0][2]).toEqual([terminalTab("tab", "new")]);
+    unmount();
+  });
 });
 
 describe("useLayoutSync standalone tab convergence", () => {

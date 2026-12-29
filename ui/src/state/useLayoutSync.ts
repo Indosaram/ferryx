@@ -26,6 +26,7 @@ import {
   settledWithin,
   toSharedLayout,
   unshownSharedTabs,
+  withoutLost,
   withUnshownTabs,
   wireWorktreeKey,
   worktreeLayoutKey,
@@ -39,6 +40,7 @@ import {
 } from "./layoutSync";
 import { remoteHostStore } from "./remoteHostStore";
 import { createStandaloneFollow } from "./standaloneFollow";
+import { isWorkspaceUnread } from "./workspaceRestore";
 import { followLocalPanes, type WorkspaceAction, type WorkspaceState } from "./workspaceStore";
 
 /**
@@ -279,7 +281,15 @@ export function useLayoutSync({
   const loopRef = useRef<ReturnType<typeof createLayoutSyncLoop> | null>(null);
   // What this window first showed of each worktree whose loop has not run yet: the person can edit
   // it long before the project is registered, and the first loop's edits count from here.
-  const startsRef = useRef<Map<string, { workspaceId: string; layout: WorkspaceState["layout"]; sessions: WorkspaceState["sessions"] }>>(new Map());
+  const startsRef = useRef<Map<string, {
+    workspaceId: string;
+    first: WorkspaceState;
+    /** As last seen on screen. */
+    last: WorkspaceState;
+    /** What each time off the screen made of it (see `withoutLost`). */
+    parked: [before: WorkspaceState, after: WorkspaceState][];
+  }>>(new Map());
+  const shownStartRef = useRef<string | null>(null);
 
   const paired = project.target?.kind === "pairedDaemon" ? project : null;
   const isPaired = paired !== null;
@@ -353,11 +363,25 @@ export function useLayoutSync({
   // Depends on neither registration nor restore: the saved panes are on screen before both. An
   // empty layout is no start, as the saved one can follow it.
   useEffect(() => {
-    if (loopRef.current || startsRef.current.has(startKey) || memoriesRef.current.has(documentKey)) return;
-    const { workspaceId: shown, activeWorktreePath, layout, sessions } = stateRef.current;
-    if (layout.tabs.length === 0 || (shown !== undefined && shown !== workspaceId)) return;
-    if (localWorktreePath !== null && activeWorktreePath !== localWorktreePath) return;
-    startsRef.current.set(startKey, { workspaceId, layout, sessions });
+    const live = stateRef.current;
+    const isReturning = shownStartRef.current !== startKey;
+    shownStartRef.current = null;
+    if (live.workspaceId !== undefined && live.workspaceId !== workspaceId) return;
+    if (localWorktreePath !== null && live.activeWorktreePath !== localWorktreePath) return;
+    const isEmpty = live.layout.tabs.length === 0;
+    const start = startsRef.current.get(startKey);
+    if (start) {
+      if (isReturning) {
+        if (isEmpty) return;
+        start.parked.push([start.last, live]);
+      }
+      start.last = live;
+      // The saved layout was never read and comes now: what was opened and closed before is not its start.
+      if (isEmpty && isWorkspaceUnread(workspaceId)) startsRef.current.delete(startKey);
+    } else if (!isEmpty && !loopRef.current && !memoriesRef.current.has(documentKey)) {
+      startsRef.current.set(startKey, { workspaceId, first: live, last: live, parked: [] });
+    }
+    shownStartRef.current = startKey;
   });
 
   useEffect(() => {
@@ -777,12 +801,18 @@ export function useLayoutSync({
       }
     };
 
-    const first = startsRef.current.get(startKey);
+    const start = startsRef.current.get(startKey);
     startsRef.current.delete(startKey);
-    const isEdited = first && (first.layout !== stateRef.current.layout || first.sessions !== stateRef.current.sessions);
+    const now = stateRef.current;
+    const isEdited = start && (start.first.layout !== now.layout || start.first.sessions !== now.sessions);
+    // It came back without any tab.
+    if (start && shownStartRef.current !== startKey) start.parked.push([start.last, now]);
+    const shared = ({ layout, sessions }: WorkspaceState) => readShared(layout, sessions);
     const loop = createLayoutSyncLoop({
       resume,
-      start: isEdited ? readShared(first.layout, first.sessions) : undefined,
+      start: isEdited
+        ? start.parked.reduce((tabs, [before, after]) => withoutLost(tabs, shared(before), shared(after)), shared(start.first))
+        : undefined,
       transport,
       isPaired,
       ownerSessions,
