@@ -696,7 +696,9 @@ fn paired_outcomes_map_to_ssh_connection_states() {
         // The pane builds its "Use here" button from the holder and the offer, and carries out an
         // unanswered press only if nobody took the pane since.
         let failure = status.failure.clone();
-        let taken = failure.as_ref().and_then(|failure| failure.taken_generation);
+        let taken = failure
+            .as_ref()
+            .and_then(|failure| failure.taken_generation);
         assert_eq!(taken, conflict.then_some(4));
         let wire = serde_json::to_value(&failure).unwrap();
         assert_eq!(
