@@ -386,7 +386,6 @@ pub struct SessionDefaults {
 struct Routed {
     session: String,
     origin: Origin,
-    run_as: Option<Requester>,
 }
 
 /// What a restart found.
@@ -427,8 +426,9 @@ const COLUMNS: &str = "request_id, session, sender_kind, sender, origin_json, or
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 
 impl Row {
-    /// Who the turn of this message runs for: its sender; for an internal message the person or
-    /// webhook that ordered its goal, else the owner (`None` while none is set).
+    /// Who the turn of this message runs for: its sender; for an internal message the owner (`None`
+    /// while none is set), or the person or webhook an older build recorded as having ordered its
+    /// goal, so a row stored before the upgrade never runs with more rights than it was given.
     fn requester(&self, owner: Option<&str>) -> Option<Requester> {
         match (self.sender(), self.run_as_kind.as_deref(), &self.run_as) {
             (Sender::Internal(_), Some("webhook"), Some(source)) => {
@@ -922,27 +922,16 @@ impl Messages {
         if let Some(row) = self.row(&submission.request_id).await? {
             return self.repeated(row, &sender, submission);
         }
-        let routed = match &submission.sender {
-            SenderIn::Internal { goal, .. } => {
-                self.route_internal(goal.as_deref(), &submission.origin, owner.as_deref())
-                    .await?
-            }
-            _ => Routed {
-                session: self.route(submission, &sender).await?,
-                origin: submission.origin.clone(),
-                run_as: None,
+        let routed = Routed {
+            session: match &submission.sender {
+                SenderIn::Internal { .. } => self.event_session(&submission.origin).await?,
+                _ => self.route(submission, &sender).await?,
             },
+            origin: submission.origin.clone(),
         };
         let address = routed.origin.address();
         let origin_json = serde_json::to_string(&routed.origin)
             .map_err(|error| MessageError::new(MESSAGE_INVALID, error.to_string()))?;
-        let (run_as_kind, run_as) = match &routed.run_as {
-            Some(requester) => (
-                Some(requester.kind()),
-                Some(requester.principal().to_owned()),
-            ),
-            None => (None, None),
-        };
         let post_state = if matches!(routed.origin.reply, Reply::Silent | Reply::Report { .. }) {
             "none"
         } else {
@@ -962,8 +951,8 @@ impl Messages {
         let inserted = sqlx::query(
             "INSERT INTO supervisor_messages
                 (request_id, session, sender_kind, sender, origin_json, origin_address, text,
-                 run_as_kind, run_as, batch_key, post_state, quoted, seq)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                 batch_key, post_state, quoted, seq)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                      (SELECT COALESCE(MAX(seq), 0) + 1 FROM supervisor_messages))
              ON CONFLICT(request_id) DO NOTHING",
         )
@@ -974,8 +963,6 @@ impl Messages {
         .bind(&origin_json)
         .bind(&address)
         .bind(&submission.text)
-        .bind(run_as_kind)
-        .bind(&run_as)
         .bind(&batch_key)
         .bind(post_state)
         .bind(quoted)
@@ -1023,53 +1010,7 @@ impl Messages {
         Ok((row, true))
     }
 
-    /// Where an internal message about `goal` goes. Work a pane session ordered for someone other
-    /// than the owner reports back to that session, runs with that person's (or webhook's)
-    /// rights, checked at each call, and replies where the ordering message came from. The
-    /// owner's own work, and anything without a recorded origin, goes to the default session
-    /// with the owner's rights and the submitted origin.
-    async fn route_internal(
-        &self,
-        goal: Option<&str>,
-        submitted: &Origin,
-        owner: Option<&str>,
-    ) -> Result<Routed, MessageError> {
-        let work = match goal {
-            Some(goal) => pane_tools::work_origin(&self.pool, goal).await?,
-            None => None,
-        };
-        let Some(work) = work else {
-            return Ok(Routed {
-                session: self.event_session(submitted).await?,
-                origin: submitted.clone(),
-                run_as: None,
-            });
-        };
-        let channel = self.sessions.load(&work.session).await?.kind == SessionKind::Channel;
-        let by_owner = matches!(&work.requester, Requester::Person(principal) if Some(principal.as_str()) == owner);
-        if by_owner && !channel {
-            return Ok(Routed {
-                session: work.session,
-                origin: submitted.clone(),
-                run_as: None,
-            });
-        }
-        let origin = match self.row(&work.request_id).await? {
-            Some(ordering) => ordering.origin()?,
-            None if channel => {
-                self.channel_origin(&work.session, &work.request_id, submitted)
-                    .await?
-            }
-            None => submitted.clone(),
-        };
-        Ok(Routed {
-            session: work.session,
-            origin,
-            run_as: Some(work.requester),
-        })
-    }
-
-    /// The session that answers hub events with no ordering goal: the shared channel's own session
+    /// The session that answers hub events: the shared channel's own session
     /// when they are reported into a channel that has one, so the owner's conversation never
     /// writes into a shared channel; the default session otherwise.
     async fn event_session(&self, submitted: &Origin) -> Result<String, MessageError> {
@@ -1090,34 +1031,6 @@ impl Messages {
         }
         self.default_session().await?;
         Ok(DEFAULT_SESSION.to_owned())
-    }
-
-    /// Where the work of a channel session reports when its ordering message is gone: the
-    /// channel itself, from the session's latest messenger message, outside any thread.
-    async fn channel_origin(
-        &self,
-        session: &str,
-        ordering: &str,
-        submitted: &Origin,
-    ) -> Result<Origin, MessageError> {
-        let latest: Option<Row> = sqlx::query_as(&format!(
-            "SELECT {COLUMNS} FROM supervisor_messages
-              WHERE session = ? AND origin_address LIKE 'messenger:%'
-              ORDER BY seq DESC LIMIT 1"
-        ))
-        .bind(session)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(latest) = latest else {
-            tracing::warn!(%session, %ordering, "the message that ordered this work is gone and the channel has no messenger message; the result is not posted");
-            return Ok(submitted.clone());
-        };
-        let mut origin = latest.origin()?;
-        if let Reply::Messenger { session: key } = &mut origin.reply {
-            key.thread_id = None;
-        }
-        tracing::warn!(%session, %ordering, "the message that ordered this work is gone; its result goes to the channel itself");
-        Ok(origin)
     }
 
     /// The session a new message goes to, created when it does not exist yet.
