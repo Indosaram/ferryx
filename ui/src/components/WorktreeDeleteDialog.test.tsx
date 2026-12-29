@@ -336,6 +336,16 @@ describe("WorktreeDeleteDialog", () => {
     expect(native.deleteRemoteWorktree).toHaveBeenCalledTimes(attempts);
   });
 
+  it("says another desktop uses an SSH worktree whose lock this one cannot end", async () => {
+    native.deleteRemoteWorktree.mockRejectedValueOnce({ code: "WORKTREE_LOCKED", message: "locked", details: { sessionHeld: true } });
+    const removal = createRemoteWorktreeDeleteServices("ssh:host-1", async () => false).deleteSafe(worktree);
+    await expect(removal).rejects.toMatchObject({
+      code: "WORKTREE_LOCKED",
+      message: expect.stringContaining("Another desktop"),
+    });
+    expect(native.deleteRemoteWorktree).toHaveBeenCalledTimes(1);
+  });
+
   it("deletes a remote SSH worktree using cmd_ssh_delete_remote_worktree", async () => {
     const remoteWorktree: Worktree = {
       path: "/srv/repo/.orca-worktrees/wt-feat-remote",

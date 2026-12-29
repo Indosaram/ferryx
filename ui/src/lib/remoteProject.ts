@@ -291,6 +291,14 @@ function heldBySession(cause: unknown): boolean {
   return error?.code === "WORKTREE_LOCKED" && error.details?.sessionHeld === true;
 }
 
+/** This desktop has no list of the owner's sessions, only that one it cannot end holds the lock. */
+function heldElsewhere(cause: unknown) {
+  return {
+    ...(cause as object),
+    message: "Another desktop or window still uses this worktree. Close its panes there, then try again.",
+  };
+}
+
 /** `endPanes` ends this desktop's panes in the worktree and answers whether there were any. */
 export function createRemoteWorktreeDeleteServices(
   workspaceId: string,
@@ -312,13 +320,14 @@ export function createRemoteWorktreeDeleteServices(
           throw { code: "DIRTY_WORKTREE", message: "The worktree contains modified or untracked files" };
         }
       }
-      if (!(await endPanes(worktree))) throw cause;
+      if (!(await endPanes(worktree))) throw heldElsewhere(cause);
     }
     for (let left = LOCK_RELEASE_ATTEMPTS; ; left -= 1) {
       try {
         return await attempt();
       } catch (cause) {
-        if (left <= 1 || !heldBySession(cause)) throw cause;
+        if (!heldBySession(cause)) throw cause;
+        if (left <= 1) throw heldElsewhere(cause);
         await new Promise((resolve) => setTimeout(resolve, LOCK_RELEASE_DELAY_MS));
       }
     }
