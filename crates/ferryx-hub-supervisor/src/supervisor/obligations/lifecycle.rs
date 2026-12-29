@@ -834,6 +834,16 @@ pub async fn resume_forever(
         if !crate::holder::is_holder_now() {
             continue;
         }
+        // The carry-over decides first what becomes of the requests an earlier hub left open; the
+        // ones it carried belong to the pane sessions' message route and never run here.
+        match crate::supervisor::carry_over::finished(&pool).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                tracing::warn!(%error, "whether the carry-over finished was not read");
+                continue;
+            }
+        }
         if let Err(error) = settle_cut_off(&pool).await {
             tracing::warn!(%error, "questions of cut-off turns were not taken back");
             continue;

@@ -443,7 +443,7 @@ fn rank(requester: &Requester, owner: Option<&str>) -> u8 {
 }
 
 /// The reply an origin shows for `state` and `outcome`.
-fn reply_text(state: MessageState, outcome: Option<&TurnOutcome>, detail: Option<&str>) -> String {
+pub(crate) fn reply_text(state: MessageState, outcome: Option<&TurnOutcome>, detail: Option<&str>) -> String {
     match (state, outcome) {
         (MessageState::Finished, Some(TurnOutcome::Finished { text, truncated, .. })) => {
             if *truncated {

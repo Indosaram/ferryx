@@ -64,8 +64,8 @@ pub enum PanePermission {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "camelCase")]
 pub enum AgentMemory {
-    /// The owner's one named memory identity ([`OWNER_MEMORY_AGENT`]), the same in every folder
-    /// and on every computer. The owner's sessions only.
+    /// The owner's one named memory identity ([`GuardContext::owner_memory`]), the same in every
+    /// folder and on every computer. The owner's sessions only.
     Owner,
     /// What the agent remembers in that folder, as when the owner starts it there himself:
     /// workers and jobs the owner ordered.
@@ -78,8 +78,9 @@ pub enum AgentMemory {
 
 /// The agent whose own memory a launch can bind (`MAHO_MEMORY_HOME` and its project config).
 pub const MEMORY_AGENT: &str = "maho";
-/// The named memory identity of the owner's sessions.
-pub const OWNER_MEMORY_AGENT: &str = "ferryx-supervisor";
+/// The named memory identity of the default bot's owner sessions
+/// ([`crate::supervisor::MEMORY_NAME`]); another bot's is its own ([`GuardContext::owner_memory`]).
+pub const OWNER_MEMORY_AGENT: &str = crate::supervisor::MEMORY_NAME;
 
 /// One pane to open.
 #[derive(Clone)]
@@ -338,6 +339,10 @@ pub struct GuardContext {
     pub state_dir: PathBuf,
     /// The `PATH` an agent gets without the guard.
     pub search_path: OsString,
+    /// The named memory identity of the owner's sessions: the one the earlier supervisor core of
+    /// this bot remembered under ([`crate::supervisor::memory_name_for`]), so the owner's pane
+    /// session keeps what it learned.
+    pub owner_memory: String,
 }
 
 /// One guarded pane: what its guard is renewed with.
@@ -469,7 +474,8 @@ impl PaneLauncher {
                     )
                 };
                 tokio::fs::create_dir_all(&config).await.map_err(failed)?;
-                let document = serde_json::json!({ "memory": { "agent": OWNER_MEMORY_AGENT } });
+                let document =
+                    serde_json::json!({ "memory": { "agent": self.guard.owner_memory.as_str() } });
                 tokio::fs::write(config.join("omo.jsonc"), document.to_string())
                     .await
                     .map_err(failed)?;
