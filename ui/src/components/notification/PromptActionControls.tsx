@@ -29,6 +29,8 @@ export interface PromptActionControlsProps {
     context: { sessionId: string | null },
   ) => Promise<PromptActionRespondResult> | PromptActionRespondResult;
   onReviewPlan?: (planTitle: string) => void;
+  /** Opens the pane that asked, for a prompt that can only be answered in its terminal. */
+  readonly onOpenPane?: () => void;
   onSettled?: (episodeId: string, sessionId: string | null) => void;
   className?: string;
 }
@@ -38,17 +40,13 @@ export interface PromptActionControlsProps {
  * Dispatches `RespondPromptAction` and handles already-settled episodes with
  * non-crashing inline feedback that notifies the parent to reconcile shelf state.
  */
-/** An approval's options are not known here, so no button may stand for one. */
-const TERMINAL_ONLY_HINT = (
-  <p className="text-[11px] text-muted-foreground">Look at the terminal to answer.</p>
-);
-
 export function PromptActionControls({
   action,
   episodeId,
   sessionId = null,
   onRespond,
   onReviewPlan,
+  onOpenPane,
   onSettled,
   className,
 }: PromptActionControlsProps) {
@@ -107,7 +105,14 @@ export function PromptActionControls({
             <span className="shrink-0 font-semibold text-status-warning">{action.toolName}</span>
             <span className="min-w-0 truncate text-muted-foreground">{action.summary}</span>
           </div>
-          {TERMINAL_ONLY_HINT}
+          <div className="flex items-center gap-2">
+            <p className="text-[11px] text-muted-foreground">Look at the terminal to answer.</p>
+            {onOpenPane ? (
+              <button type="button" onClick={onOpenPane} className="text-[11px] font-semibold text-foreground underline">
+                Open pane
+              </button>
+            ) : null}
+          </div>
         </>
       ) : null}
 
@@ -116,7 +121,14 @@ export function PromptActionControls({
           <div className="text-[11px] text-muted-foreground">
             Permission scope: <span className="font-medium text-foreground">{action.scope}</span>
           </div>
-          {TERMINAL_ONLY_HINT}
+          <div className="flex items-center gap-2">
+            <p className="text-[11px] text-muted-foreground">Look at the terminal to answer.</p>
+            {onOpenPane ? (
+              <button type="button" onClick={onOpenPane} className="text-[11px] font-semibold text-foreground underline">
+                Open pane
+              </button>
+            ) : null}
+          </div>
         </>
       ) : null}
 

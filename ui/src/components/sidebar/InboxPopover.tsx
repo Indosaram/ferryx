@@ -342,6 +342,11 @@ export function InboxPopover({
     const sessionRef = sessionRefOfKey(item.key);
     const location = attentionLocationLabel(item);
     const decision = sessionRef ? decisionsByRef.get(sessionRef) ?? null : null;
+    // A prompt whose options or revision the daemon did not send can only be answered in its pane.
+    const card =
+      decision && (!item.promptAction || (decision.screenRevision && decision.options.length > 0))
+        ? decision
+        : null;
     const isSnoozed = item.status.type === "snoozed";
     const hostLabel = item.key.type === "session" && item.key.hostId !== "local" ? item.key.hostId : null;
     const triageItems = triageItemsFor(item);
@@ -381,7 +386,7 @@ export function InboxPopover({
           >
             <X className="size-3" />
           </IconButton>
-          {item.promptAction ? (
+          {item.promptAction && !card ? (
             <div className="px-2 pb-2">
               <PromptActionControls
                 key={item.episodeId ?? itemKey}
@@ -410,12 +415,13 @@ export function InboxPopover({
                 }
                 onReviewPlan={onReviewPlan ? () => onReviewPlan(item) : undefined}
                 onSettled={() => handlePromptActionSettled(item)}
+                onOpenPane={() => focus(item)}
               />
             </div>
           ) : null}
-          {decision ? (
+          {card ? (
             <div className="px-1 pb-1">
-              <LiveDecision decision={decision} actions={actions} renderSecretRequest={secretRequestFor(decision)} />
+              <LiveDecision decision={card} actions={actions} renderSecretRequest={secretRequestFor(card)} />
             </div>
           ) : null}
           {triageItems.length > 0 ? (
