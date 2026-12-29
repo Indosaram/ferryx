@@ -383,3 +383,104 @@ async fn a_dialog_open_before_any_turn_is_told_to_the_owner_once() {
     let about: Vec<&String> = told.iter().filter(|text| text.contains(&pane)).collect();
     assert_eq!(about.len(), 1, "told once, naming the pane: {told:?}");
 }
+
+/// B2-2: a channel session whose agent cannot start without the owner's own MCP servers and
+/// extensions is refused with the reason and never launched.
+#[tokio::test]
+async fn a_channel_session_is_refused_for_an_agent_that_would_load_the_owners_configuration() {
+    let rig = rig(true).await;
+    rig.host
+        .state()
+        .not_isolated
+        .insert(DEFAULT_AGENT.to_owned());
+    rig.sessions
+        .open(new_session("channel:C1", SessionKind::Channel))
+        .await
+        .unwrap();
+
+    let refused = rig
+        .sessions
+        .ensure("channel:C1", wanted())
+        .await
+        .unwrap_err();
+
+    assert_eq!(refused.code, crate::supervisor::pane_host::AGENT_UNSUPPORTED);
+    assert!(rig.host.state().launches.is_empty());
+    let row = rig.sessions.load("channel:C1").await.unwrap();
+    assert_eq!(row.state, SessionState::Refused);
+    assert!(row.last_error.is_some(), "the refusal keeps its reason");
+}
+
+/// R2A-7: a registered harness runs with the owner's own key and arguments, so a channel session
+/// that names one is refused with the reason and never launched with them.
+#[tokio::test]
+async fn a_channel_session_never_runs_the_owners_registered_harness() {
+    let rig = rig(true).await;
+    sqlx::query(
+        "INSERT INTO supervisor_harnesses
+            (id, name, kind, command, args_json, default_model, byok_env_var, enabled, created_at, updated_at)
+         VALUES ('work-claude', 'Work Claude', 'claude_code', 'claude', '[\"--verbose\"]', NULL, 'FX_OWNER_KEY', 1,
+                 '2026-12-29T00:00:00Z', '2026-12-29T00:00:00Z')",
+    )
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+    let mut channel = new_session("channel:C1", SessionKind::Channel);
+    channel.choice = SessionChoice::agent("work-claude");
+    rig.sessions.open(channel).await.unwrap();
+
+    let refused = rig
+        .sessions
+        .ensure("channel:C1", wanted())
+        .await
+        .unwrap_err();
+
+    assert_eq!(refused.code, crate::supervisor::registered_harness::HARNESS_REFUSED);
+    assert!(rig.host.state().launches.is_empty());
+    let row = rig.sessions.load("channel:C1").await.unwrap();
+    assert_eq!(row.state, SessionState::Refused);
+}
+
+/// R2A-2: a channel session set up in the folder those sessions once shared works in a private
+/// folder of its own, made with owner-only rights, and its row is moved there; the owner session
+/// keeps his own folder.
+#[tokio::test]
+async fn every_channel_session_works_in_a_private_folder_of_its_own() {
+    let rig = rig(true).await;
+    let shared = rig.sessions.launcher().channel_folder();
+    for session in ["channel:C1", "channel:C2"] {
+        let mut row = new_session(session, SessionKind::Channel);
+        row.cwd = shared.to_string_lossy().into_owned();
+        rig.sessions.open(row).await.unwrap();
+        rig.sessions.ensure(session, wanted()).await.unwrap();
+    }
+    let owner_cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    rig.sessions
+        .open(new_session("default", SessionKind::Owner))
+        .await
+        .unwrap();
+    rig.sessions.ensure("default", wanted()).await.unwrap();
+
+    let first = rig.sessions.load("channel:C1").await.unwrap().cwd;
+    let second = rig.sessions.load("channel:C2").await.unwrap().cwd;
+    assert_ne!(first, second, "no two sessions share a folder");
+    for folder in [&first, &second] {
+        let folder = std::path::Path::new(folder);
+        assert!(folder.starts_with(&shared) && folder != shared, "{folder:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(folder).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "owner-only rights on {folder:?}");
+        }
+    }
+    let launched: Vec<String> = rig
+        .host
+        .state()
+        .launches
+        .iter()
+        .map(|launch| launch.cwd.clone())
+        .collect();
+    assert!(launched.contains(&first) && launched.contains(&second), "{launched:?}");
+    assert_eq!(rig.sessions.load("default").await.unwrap().cwd, owner_cwd);
+}

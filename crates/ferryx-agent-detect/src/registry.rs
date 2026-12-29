@@ -522,6 +522,12 @@ pub struct AgentLaunchCapabilities {
     /// that folder, trusting it for this run only and recording nothing in the agent's own
     /// configuration.
     pub trust_folder: LaunchCapabilityEntry,
+    /// Flags that start the agent with none of the owner's own configuration beyond its login
+    /// (his global MCP servers, extensions, skills and prompt templates), for panes run for other
+    /// people.
+    pub isolated: LaunchCapabilityEntry,
+    /// Whether [`Self::isolated`] still attaches the launch's own MCP servers.
+    pub isolated_with_mcp: LaunchCapabilityEntry,
     /// `None` when no resume of this agent was probed.
     pub reapply_on_resume: Option<ReapplyOnResume>,
 }
@@ -537,6 +543,8 @@ pub enum LaunchCapability {
     ApprovalPrompts,
     ReportedAgentId,
     TrustFolder,
+    Isolated,
+    IsolatedWithMcp,
 }
 
 impl AgentLaunchCapabilities {
@@ -551,6 +559,8 @@ impl AgentLaunchCapabilities {
             LaunchCapability::ApprovalPrompts => &self.approval_prompts,
             LaunchCapability::ReportedAgentId => &self.reported_agent_id,
             LaunchCapability::TrustFolder => &self.trust_folder,
+            LaunchCapability::Isolated => &self.isolated,
+            LaunchCapability::IsolatedWithMcp => &self.isolated_with_mcp,
         }
     }
 }

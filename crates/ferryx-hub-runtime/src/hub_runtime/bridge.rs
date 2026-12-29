@@ -1137,6 +1137,8 @@ pub fn pane_profile(
     // LV-1: a folder the hub made starts its agent without the first-run question, trusted for
     // this run only; any other folder keeps the agent's own question.
     hub_env.trust_folder = hub_folder_root(launch).is_some();
+    // B2-2: a pane run for someone other than the owner gets none of his own agent configuration.
+    hub_env.isolated = launch.memory.runs_for_others();
     Some(LaunchProfile {
         role: match launch.role {
             PaneRole::Supervisor => LaunchRole::Supervisor,
@@ -1326,6 +1328,27 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
         Err(PaneError::new(
             AGENT_UNSUPPORTED,
             format!("webhook text runs read-only, and {agent} has no proven read-only launch"),
+        ))
+    }
+
+    fn check_isolated(
+        &self,
+        agent: &str,
+        with_tools: bool,
+    ) -> Result<(), ferryx_hub::supervisor::pane_host::PaneError> {
+        use crate::agent_detect::registry::{self, LaunchCapability};
+        use ferryx_hub::supervisor::pane_host::{PaneError, AGENT_UNSUPPORTED};
+        let capability = if with_tools {
+            LaunchCapability::IsolatedWithMcp
+        } else {
+            LaunchCapability::Isolated
+        };
+        if registry::launch_capability(agent, capability) {
+            return Ok(());
+        }
+        Err(PaneError::new(
+            AGENT_UNSUPPORTED,
+            ferryx_hub::supervisor::pane_host::isolation_refusal(agent, with_tools),
         ))
     }
 

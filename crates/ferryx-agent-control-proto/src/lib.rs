@@ -324,6 +324,11 @@ pub struct HubPaneEnv {
     /// trusting that folder for this run only and recording nothing in its own configuration.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub trust_folder: bool,
+    /// The pane runs for someone other than the owner: its agent starts with none of the owner's
+    /// own agent configuration beyond its login (global MCP servers, extensions, skills, prompt
+    /// templates). An agent without such a launch is refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolated: bool,
 }
 
 /// The guard id's variable ([`HubPaneEnv::guard_run`]).

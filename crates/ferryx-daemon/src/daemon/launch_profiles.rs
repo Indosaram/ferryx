@@ -74,13 +74,14 @@ pub fn vault_off() -> LaunchProfile {
 }
 
 /// Whether `profile` asks nothing of the agent itself, so that no capability record is needed.
-/// The hub's folder trust is an ask of the agent's own launch flags.
+/// The hub's isolation and folder trust are asks of the agent's own launch flags.
 fn only_bars_the_vault(profile: &LaunchProfile) -> bool {
     !profile.vault
         && profile.instructions_file.is_none()
         && profile.mcp_servers.is_empty()
         && profile.permission.is_none()
         && profile.env.is_empty()
+        && !profile.hub_env.isolated
         && !profile.hub_env.trust_folder
 }
 

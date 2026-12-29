@@ -81,6 +81,31 @@ pub enum AgentMemory {
     Off,
 }
 
+impl AgentMemory {
+    /// The pane runs for someone other than the owner (a channel, person or webhook session, a
+    /// worker someone else ordered): its agent gets none of the owner's own configuration
+    /// beyond its login. The owner's sessions and the work he ordered run with his own.
+    pub fn runs_for_others(&self) -> bool {
+        matches!(self, Self::Session(_) | Self::Off)
+    }
+}
+
+/// Why `agent` cannot start a pane for someone other than the owner: it has no launch that leaves
+/// out the owner's own MCP servers and extensions (with the hub's tools, `with_tools`).
+pub fn isolation_refusal(agent: &str, with_tools: bool) -> String {
+    if with_tools {
+        crate::locale::text(
+            &format!("{agent}은(는) 수퍼바이저 도구를 붙인 채 소유자의 전역 MCP 서버와 확장을 빼고 시작할 수 없어서, 소유자가 아닌 사람의 세션(채널, 개인 대화)을 맡을 수 없습니다. 이 세션에는 그렇게 시작할 수 있는 에이전트를 고르세요."),
+            &format!("{agent} cannot start with the supervisor's tools while leaving out the owner's global MCP servers and extensions, so it cannot run a session for anyone but the owner (a channel or a person's direct messages). Pick an agent that can start that way for this session."),
+        )
+    } else {
+        crate::locale::text(
+            &format!("{agent}은(는) 소유자의 전역 MCP 서버와 확장을 빼고 시작할 수 없어서, 소유자가 아닌 사람을 위한 패널을 맡을 수 없습니다."),
+            &format!("{agent} cannot start without the owner's global MCP servers and extensions, so it cannot run a pane for anyone but the owner."),
+        )
+    }
+}
+
 /// The agent whose own memory a launch can bind (`MAHO_MEMORY_HOME` and its project config).
 pub const MEMORY_AGENT: &str = "maho";
 /// The named memory identity of the default bot's owner sessions
@@ -271,6 +296,11 @@ pub trait PaneHost: Send + Sync {
     /// Refuses an agent whose read-only launch was never proven (webhook sessions run read-only).
     fn check_read_only(&self, agent: &str) -> Result<(), PaneError>;
 
+    /// Refuses an agent that cannot start without the owner's own configuration beyond its login
+    /// (global MCP servers, extensions), `with_tools` keeping the launch's own MCP servers: a pane
+    /// that runs for someone other than the owner ([`AgentMemory::runs_for_others`]).
+    fn check_isolated(&self, agent: &str, with_tools: bool) -> Result<(), PaneError>;
+
     /// The agents installed on this computer, as the app's agent list finds them, each
     /// unavailable with the reason [`Self::check_agent`] gives when it cannot run in a pane.
     /// Delegated work and reviews choose among these.
@@ -361,8 +391,9 @@ pub fn role_root(state_dir: &Path) -> PathBuf {
     state_dir.join("role-panes")
 }
 
-/// The private working folder of channel and person sessions, under [`role_root`]: never the
-/// home folder, so a turn deletes only inside it without a rule (decision 7).
+/// The folder under [`role_root`] that holds the private working folder of each channel, person
+/// and webhook session ([`PaneLauncher::private_folder`]): never the home folder, so a turn
+/// deletes only inside its own folder without a rule (decision 7).
 pub fn channel_folder(state_dir: &Path) -> PathBuf {
     role_root(state_dir).join("channels")
 }
@@ -463,6 +494,33 @@ impl PaneLauncher {
         role_root(&self.guard.state_dir)
     }
 
+    /// [`channel_folder`] of this launcher's guard state.
+    pub fn channel_folder(&self) -> PathBuf {
+        channel_folder(&self.guard.state_dir)
+    }
+
+    /// The private working folder of the session `session` (R2A-2), made if missing with rights
+    /// for the owner's own user only: no other session shares it.
+    pub async fn private_folder(&self, session: &str) -> Result<PathBuf, PaneError> {
+        let parent = self.channel_folder();
+        let folder = parent.join(&super::sha256_hex(session)[..16]);
+        let failed = |error: std::io::Error| {
+            PaneError::new(
+                PANE_HOST_FAILED,
+                format!("the session's private folder could not be made: {error}"),
+            )
+        };
+        tokio::fs::create_dir_all(&folder).await.map_err(failed)?;
+        #[cfg(unix)]
+        for dir in [&parent, &folder] {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .await
+                .map_err(failed)?;
+        }
+        Ok(folder)
+    }
+
     fn spec(&self, cwd: &str, goal_id: Option<String>, live_request: LiveRequest) -> PaneSpec {
         PaneSpec {
             pool: self.guard.pool.clone(),
@@ -500,6 +558,10 @@ impl PaneLauncher {
             launch.model.as_deref(),
             launch.effort.as_deref(),
         )?;
+        if launch.memory.runs_for_others() {
+            self.host
+                .check_isolated(&launch.agent, !launch.mcp_servers.is_empty())?;
+        }
         self.bind_memory(&mut launch).await?;
         let spec = self.spec(&launch.cwd, goal_id.clone(), Arc::clone(&live_request));
         let armed = guard::create(spec)

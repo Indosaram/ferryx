@@ -16,6 +16,10 @@
  * normal HOME and use their existing sign-in in place; everything else is passed by launch flags.
  * `happy` writes the capability file, `failure` proves the read-only checker rejects a writable
  * launch, `all` does both.
+ *
+ * `isolated` and `isolatedWithMcp` need a server in the agent's GLOBAL MCP configuration, which
+ * this probe never writes (it runs under the account's real home): they are measured by hand with
+ * a copied agent home and kept from the file as they are (evidence in the file names the run).
  */
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -137,6 +141,8 @@ const CAPABILITIES = [
   "reportedAgentId",
   "trustFolder",
 ];
+/** Measured outside this probe (see the header) and kept from the file as they are. */
+const MEASURED_BY_HAND = ["isolated", "isolatedWithMcp"];
 
 const capability = (supported, argv, evidence) => ({ supported, argv, evidence });
 const notObserved = (reason) =>
@@ -679,6 +685,7 @@ async function main() {
         continue;
       }
       const probe = new Probe(ferryx, id, binPath, workDir);
+      const previous = results[id];
       if (values.mode !== "happy" && !checkerProven) {
         const start = transcript.length;
         const verdict = await probe.readOnlyVerdict("writable-control", spec.writable());
@@ -690,6 +697,7 @@ async function main() {
         results[id] = await probe.observe();
         for (const entry of Object.values(results[id])) entry.evidence = `${label}: ${entry.evidence}`;
         for (const [key, entry] of Object.entries(results[id])) log(`${id}.${key}=${entry.supported ?? entry.argv.join(" ")} | ${entry.evidence}`);
+        for (const key of MEASURED_BY_HAND) if (previous?.[key]) results[id][key] = previous[key];
         save();
       }
     }
