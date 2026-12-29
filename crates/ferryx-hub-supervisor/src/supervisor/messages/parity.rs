@@ -621,7 +621,11 @@ impl Messages {
     /// The failure a fallback's own turn settles with when the message's first agent failed as
     /// well: both failures, so the sender reads that neither answered and why. `None` for any
     /// other turn.
-    pub(super) async fn both_failed(&self, leader: &Row, outcome: &TurnOutcome) -> Option<TurnOutcome> {
+    pub(super) async fn both_failed(
+        &self,
+        leader: &Row,
+        outcome: &TurnOutcome,
+    ) -> Option<TurnOutcome> {
         let TurnOutcome::Failed { code, message } = outcome else {
             return None;
         };
@@ -649,7 +653,9 @@ fn both_failed_text(first: &Row, then: &str) -> String {
         _ => crate::locale::text("알 수 없음", "not known"),
     };
     crate::locale::text(
-        &format!("{note} 그 에이전트도 실패해 아무도 답하지 못했습니다.\n처음: {why}\n다음: {then}"),
+        &format!(
+            "{note} 그 에이전트도 실패해 아무도 답하지 못했습니다.\n처음: {why}\n다음: {then}"
+        ),
         &format!("{note} It failed too, so neither answered.\nFirst: {why}\nThen: {then}"),
     )
 }

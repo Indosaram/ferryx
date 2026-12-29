@@ -1519,9 +1519,9 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
         // and its shell decides. Every role is checked (M-4): a supervisor, worker or job pane
         // whose agent is gone would otherwise open a shell that never answers.
         if tokio::task::spawn_blocking(move || agent_presence(spec))
-                .await
-                .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?
-                == ferryx_scope::agent_discovery::AgentPresence::Missing
+            .await
+            .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?
+            == ferryx_scope::agent_discovery::AgentPresence::Missing
         {
             return Err(PaneError::new(
                 ferryx_hub::supervisor::pane_host::AGENT_NOT_INSTALLED,

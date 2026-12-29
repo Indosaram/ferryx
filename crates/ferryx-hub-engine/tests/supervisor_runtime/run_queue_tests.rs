@@ -1581,7 +1581,11 @@ async fn a_computer_short_of_resources_keeps_the_goal_queued() {
         .unwrap();
         if code == LANE_RESOURCES_LOW {
             assert_eq!(told.len(), 1, "{told:?}");
-            assert!(told[0].contains(&goal) && told[0].contains("below"), "{}", told[0]);
+            assert!(
+                told[0].contains(&goal) && told[0].contains("below"),
+                "{}",
+                told[0]
+            );
             assert_eq!(told_again, 1, "told once");
         } else {
             assert!(told.is_empty(), "{told:?}");

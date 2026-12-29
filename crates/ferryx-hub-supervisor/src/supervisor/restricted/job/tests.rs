@@ -381,14 +381,18 @@ async fn a_job_behind_its_agents_dialog_tells_the_owner_and_runs_once_answered()
     let s = setup("omo-compatible").await;
     add_run(&s.pool, "digest", "run-1").await;
     add_run(&s.pool, "other", "run-2").await;
-    s.host.state().answers.push_back(crate::supervisor::pane_host::Handover::Queued {
-        reason: "a prompt is open".to_owned(),
-    });
+    s.host
+        .state()
+        .answers
+        .push_back(crate::supervisor::pane_host::Handover::Queued {
+            reason: "a prompt is open".to_owned(),
+        });
     tokio::time::pause();
+    let digest = turn(Some("run-1"), &s.dir.0);
     let waiting = run_job(
         &s.pool,
         &s.launcher,
-        &turn(Some("run-1"), &s.dir.0),
+        &digest,
         crate::supervisor::run_queue::pane::START_DIALOG_BOUND * 5,
     );
     let driver = async {
@@ -437,7 +441,8 @@ async fn a_job_behind_its_agents_dialog_tells_the_owner_and_runs_once_answered()
         assert!(other.starts_with("other done"), "{other}");
         // The owner answers the dialog: the queue types the work and the agent finishes it.
         s.host.type_queued("run-1");
-        s.host.set_reading(&pane, Some(FakeHost::live_reading(None)));
+        s.host
+            .set_reading(&pane, Some(FakeHost::live_reading(None)));
         s.host.set_result("run-1", finished("digest done"));
     };
     let (text, ()) = tokio::join!(waiting, driver);
@@ -460,10 +465,11 @@ async fn a_job_behind_its_agents_dialog_tells_the_owner_and_runs_once_answered()
 async fn a_job_whose_pane_dies_under_its_turn_is_cut_short() {
     let s = setup("omo-compatible").await;
     add_run(&s.pool, "digest", "run-1").await;
+    let digest = turn(Some("run-1"), &s.dir.0);
     let running = run_job(
         &s.pool,
         &s.launcher,
-        &turn(Some("run-1"), &s.dir.0),
+        &digest,
         Duration::from_secs(60),
     );
     let driver = async {

@@ -55,9 +55,13 @@ pub const START_DIALOG_BOUND: Duration = Duration::from_secs(60);
 /// A command guard that is not armed yet (`GUARD_UNAVAILABLE`, a hub still starting) says nothing
 /// about the agent: the work waits and runs on the same agent ([`super::GUARD_WAIT`]).
 pub fn refused_agent(failure: &str) -> bool {
-    [AGENT_UNSUPPORTED, AGENT_NOT_INSTALLED, LAUNCH_CHOICE_UNSUPPORTED]
-        .iter()
-        .any(|code| failure.contains(code))
+    [
+        AGENT_UNSUPPORTED,
+        AGENT_NOT_INSTALLED,
+        LAUNCH_CHOICE_UNSUPPORTED,
+    ]
+    .iter()
+    .any(|code| failure.contains(code))
 }
 
 /// The daemon spawn request id of the launch of `request_id`.

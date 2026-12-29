@@ -1092,7 +1092,10 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(refused.contains("cannot be started on the model m2"), "{refused}");
+        assert!(
+            refused.contains("cannot be started on the model m2"),
+            "{refused}"
+        );
         assert_eq!(core_agent::load_settings(&pool).await.unwrap(), None);
     }
 
