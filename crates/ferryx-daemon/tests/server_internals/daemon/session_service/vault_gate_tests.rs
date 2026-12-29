@@ -771,3 +771,25 @@ async fn a_vault_off_spawn_under_way_bars_only_the_new_pane() {
     );
     vault.close(&[]).await;
 }
+
+/// LV-2: only the unit `supervisor_linux` writes for this daemon counts as the daemon's own: a QA
+/// script's or any other `ferryx*.service` the daemon happens to run in is shared with whoever
+/// started it there, so a process in it is not the daemon's spawn. Before the fix every
+/// `ferryx*.service` was taken for the daemon's own.
+#[test]
+fn only_the_daemons_own_unit_names_count_as_its_own() {
+    use ferryx_daemon::daemon::supervisor_peer::is_daemon_unit;
+    let slice = "0::/user.slice/user-1000.slice/user@1000.service/app.slice";
+    let base = "ferryx-daemon";
+    for (unit, own) in [
+        ("ferryx-daemon.service", true),
+        ("ferryx-daemon-0.42.1-0a1b2c3d.service", true),
+        ("ferryx-qa-supervisor-pane.service", false),
+        ("ferryx-daemon-qa.service", false),
+        ("ferryx-relay.service", false),
+        ("ferryx-daemon.scope", false),
+    ] {
+        assert_eq!(is_daemon_unit(&format!("{slice}/{unit}"), base), own, "{unit}");
+    }
+    assert!(is_daemon_unit(&format!("{slice}/ferryx-dev.service"), "ferryx-dev"));
+}
