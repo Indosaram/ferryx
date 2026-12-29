@@ -1183,6 +1183,7 @@ impl Telegram {
             reply_to: message.reply_to.clone(),
             cwd: None,
             forwarded: !message.owner_authored,
+            title: None,
         })
         .await;
         match submitted {

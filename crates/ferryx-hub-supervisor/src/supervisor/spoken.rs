@@ -154,6 +154,7 @@ mod tests {
             text: text.to_owned(),
             session: None,
             cwd: None,
+            title: None,
         }
     }
 

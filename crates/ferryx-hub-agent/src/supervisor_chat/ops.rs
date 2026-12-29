@@ -255,6 +255,7 @@ async fn webhook_message(
             text: input.prompt,
             session: None,
             cwd: None,
+            title: None,
         })
         .await
         .map_err(|error| RequestFailure::new(&error.code, error.message))?;

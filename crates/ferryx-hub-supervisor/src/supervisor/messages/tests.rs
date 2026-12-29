@@ -36,6 +36,7 @@ fn from(sender: SenderIn, request_id: &str, text: &str, origin: Origin) -> Submi
         text: text.to_owned(),
         session: None,
         cwd: None,
+        title: None,
     }
 }
 
@@ -1534,6 +1535,36 @@ async fn the_report_claims_of_a_chat_reply_are_passed_on() {
     assert_eq!(measured, vec![(key, reply.to_owned())]);
     let posted = outbox(&rig.pool).await;
     assert!(posted.iter().all(|(_, text)| !text.contains("[[measure")), "{posted:?}");
+}
+
+/// A channel or person session is created with the name its messenger shows, and keeps it; a
+/// message without one names it by messenger and id, never by the stored address.
+#[tokio::test]
+async fn channel_and_person_sessions_are_titled_by_the_names_their_messenger_shows() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    let title_of = |accepted: Accepted| {
+        let sessions = Arc::clone(&rig.sessions);
+        async move { sessions.load(&accepted.session).await.unwrap().title }
+    };
+    let named = Submission {
+        title: Some("#general".to_owned()),
+        ..member_in("C1", "c1", MEMBER)
+    };
+    assert_eq!(title_of(route.submit(named).await.unwrap()).await, "#general");
+    let later = Submission {
+        title: Some("#renamed".to_owned()),
+        ..member_in("C1", "c2", MEMBER)
+    };
+    assert_eq!(title_of(route.submit(later).await.unwrap()).await, "#general");
+    let person = Submission {
+        title: Some("Alice".to_owned()),
+        ..from(SenderIn::Person(MEMBER.to_owned()), "p1", "hi", app(Place::Private))
+    };
+    assert_eq!(title_of(route.submit(person).await.unwrap()).await, "Alice");
+    let unnamed = route.submit(member_in("C2", "c3", MEMBER)).await.unwrap();
+    let title = title_of(unnamed).await;
+    assert!(!title.contains(':') && title.contains("C2"), "{title}");
 }
 
 #[test]

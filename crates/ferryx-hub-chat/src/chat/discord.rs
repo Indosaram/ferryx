@@ -594,6 +594,40 @@ async fn messages_after(channel: String, after: String) -> Result<Vec<Value>> {
     }
 }
 
+/// The name of the channel `channel` (`GET /channels/{id}`); `None` without a bot token, when
+/// Discord refuses, or for a channel without a name.
+pub async fn channel_name(channel: &str) -> Option<String> {
+    #[cfg(feature = "hub-discord")]
+    {
+        let token = bot_token()?;
+        let url = format!("{}/channels/{channel}", api_base());
+        super::slack::refuse_live_endpoint(&url).ok()?;
+        let response = reqwest::Client::new()
+            .get(&url)
+            .header("Authorization", format!("Bot {token}"))
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+            .inspect_err(|error| tracing::warn!(%error, channel, "the discord channel's name was not read"))
+            .ok()?;
+        if !response.status().is_success() {
+            tracing::warn!(status = response.status().as_u16(), channel, "the discord channel's name was not read");
+            return None;
+        }
+        let body: Value = response.json().await.ok()?;
+        body.get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+    }
+    #[cfg(not(feature = "hub-discord"))]
+    {
+        let _ = channel;
+        None
+    }
+}
+
 async fn apply_frame(
     pool: &sqlx::SqlitePool,
     frame: &Value,

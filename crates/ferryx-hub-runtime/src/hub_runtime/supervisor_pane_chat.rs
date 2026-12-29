@@ -64,6 +64,7 @@ impl Surface {
             text: text.to_owned(),
             session: (session != DEFAULT_SESSION).then(|| session.to_owned()),
             cwd: None,
+            title: None,
         }
     }
 }

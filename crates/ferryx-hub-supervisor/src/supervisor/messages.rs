@@ -255,6 +255,10 @@ pub struct Submission {
     /// The folder a channel, person or webhook session is created in, from the channel's
     /// binding (never from message text); used only when this message creates the session.
     pub cwd: Option<String>,
+    /// The title a channel or person session is created with: the channel's or person's name as
+    /// the messenger shows it (`#general`, `Alice`). `None` names it by its messenger and id.
+    /// Used only when this message creates the session.
+    pub title: Option<String>,
 }
 
 /// A stored message.
@@ -1088,7 +1092,7 @@ impl Messages {
                     address,
                     SessionKind::Channel,
                     format!("channel:{address}"),
-                    &channel_title(address),
+                    &submission.title.clone().unwrap_or_else(|| channel_title(address)),
                     submission.cwd.as_deref(),
                 )
                 .await;
@@ -1122,7 +1126,7 @@ impl Messages {
                     &address,
                     SessionKind::Person,
                     address.clone(),
-                    &person_title(principal),
+                    &submission.title.clone().unwrap_or_else(|| person_title(principal)),
                     submission.cwd.as_deref(),
                 )
                 .await

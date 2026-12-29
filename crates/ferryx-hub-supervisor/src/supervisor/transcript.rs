@@ -177,6 +177,7 @@ impl AppConversation for RouteAppTurn {
             text,
             session: None,
             cwd: None,
+            title: None,
         };
         let origin = submission.origin.clone();
         let results = self.messages.subscribe();

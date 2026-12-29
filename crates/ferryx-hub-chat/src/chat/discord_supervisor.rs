@@ -330,6 +330,13 @@ async fn submit(
         Some(messenger) => owner_turn::name_files(messenger, text, files, message_id).await,
         None => text,
     };
+    let title = match &channel {
+        Some(address) => {
+            super::intake::new_channel_title(address, super::discord::channel_name(&inbound.channel_id))
+                .await
+        }
+        None => None,
+    };
     let submitted = super::intake::to_supervisor(super::intake::ToSupervisor {
         surface: crate::chat::discord::PROVIDER,
         request_id: super::intake::message_request_id(PLATFORM, &inbound.channel_id, message_id),
@@ -340,6 +347,7 @@ async fn submit(
         reply_to: inbound.reply_to_message_id.clone(),
         cwd,
         forwarded: facts.forwarded,
+        title,
     })
     .await;
     match submitted {

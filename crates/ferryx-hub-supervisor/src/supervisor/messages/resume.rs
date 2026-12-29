@@ -317,6 +317,7 @@ impl Messages {
             text: resume_text(&first, &steered, failure),
             session: (first.sender_kind == "owner").then(|| session.to_owned()),
             cwd: None,
+            title: None,
         };
         // The same id and text again (a stop between these two writes) is the stored message.
         if first.quoted {

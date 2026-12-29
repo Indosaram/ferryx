@@ -1040,6 +1040,7 @@ async fn wake_in_session(
         text: message,
         session: None,
         cwd: None,
+        title: None,
     };
     match route.ask(submission, BRIEF_WAIT).await {
         Ok(answered) => match answered.result {
@@ -1072,6 +1073,7 @@ async fn brief_in_session(
         text: message,
         session: None,
         cwd: None,
+        title: None,
     };
     match route.ask(submission, BRIEF_WAIT).await {
         Ok(answered) => match answered.result {

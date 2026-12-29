@@ -274,6 +274,7 @@ async fn submit_events(
         text,
         session: None,
         cwd: None,
+        title: None,
     };
     match route.submit(submission).await {
         Ok(_) => true,

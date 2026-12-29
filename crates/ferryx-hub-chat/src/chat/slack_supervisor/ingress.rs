@@ -185,6 +185,7 @@ pub async fn run_dashboard(
                     text: text.to_owned(),
                     session: None,
                     cwd: None,
+                    title: None,
                 })
                 .await
         }

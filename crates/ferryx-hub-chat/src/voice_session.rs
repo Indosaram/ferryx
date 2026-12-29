@@ -185,6 +185,7 @@ fn submission(
         text: transcript.to_owned(),
         session: None,
         cwd: None,
+        title: None,
     }
 }
 

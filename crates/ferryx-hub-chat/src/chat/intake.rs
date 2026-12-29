@@ -135,6 +135,27 @@ pub struct ToSupervisor {
     /// It carries words someone else wrote (a forward or share): never an order of the owner and
     /// never his answer to a question, whoever sent it.
     pub forwarded: bool,
+    /// The name a new channel or person session is titled with ([`new_channel_title`]);
+    /// `None` titles it by its messenger and id.
+    pub title: Option<String>,
+}
+
+/// The title of a new channel session: `#<name>`, with the name looked up (`name`) only while
+/// no session serves the channel's `address` yet. `None` when one does, when the supervisor is
+/// not running, or when the messenger did not say.
+pub async fn new_channel_title(
+    address: &str,
+    name: impl std::future::Future<Output = Option<String>>,
+) -> Option<String> {
+    let route = supervisor_route().ok()?;
+    match route.sessions().by_address(address).await {
+        Ok(None) => name.await.map(|name| format!("#{name}")),
+        Ok(Some(_)) => None,
+        Err(error) => {
+            tracing::warn!(code = %error.code, "the channel's session was not read; it keeps its id title");
+            None
+        }
+    }
 }
 
 /// The folder a shared channel's session works in: the checkout, on this computer, of the
@@ -343,6 +364,7 @@ fn submission(message: ToSupervisor) -> crate::supervisor::messages::Submission 
         text: message.text,
         session: None,
         cwd: message.cwd,
+        title: message.title,
     }
 }
 
@@ -562,6 +584,7 @@ mod tests {
             reply_to: None,
             forwarded: false,
             cwd: None,
+            title: None,
         })
         .await
         .unwrap_err();

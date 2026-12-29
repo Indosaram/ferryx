@@ -611,19 +611,38 @@ async fn sender_principal(pool: &SqlitePool, admitted: &Admitted) -> String {
     }
 }
 
+/// The sender's name in Slack's profile on the event, when it carries one.
+fn profile_name(admitted: &Admitted) -> Option<&str> {
+    let profile = admitted.event.get("user_profile")?;
+    ["display_name", "real_name", "name"].iter().find_map(|field| {
+        profile
+            .get(*field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    })
+}
+
 /// The sender's name as the message carries it: Slack's profile on the event, else the user id.
 fn sender_name(admitted: &Admitted) -> String {
-    let profile = admitted.event.get("user_profile");
-    ["display_name", "real_name", "name"]
-        .iter()
-        .find_map(|field| {
-            profile
-                .and_then(|profile| profile.get(*field))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-        })
+    profile_name(admitted)
         .map_or_else(|| admitted.user.clone(), |name| format!("{name} ({})", admitted.user))
+}
+
+/// The name of the Slack channel `channel` (`conversations.info`); `None` when Slack does not say.
+async fn channel_name(channel: &str) -> Option<String> {
+    match super::slack_web::post_form("conversations.info", &[("channel", channel)]).await {
+        Ok(info) => info
+            .pointer("/channel/name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned),
+        Err(error) => {
+            tracing::warn!(%error, channel, "the slack channel's name was not read");
+            None
+        }
+    }
 }
 
 /// What the session reads: which conversation and thread the message is in and who sent it,
@@ -856,6 +875,11 @@ async fn hand_over(pool: &SqlitePool, admitted: &Admitted, steer: bool) {
             tracing::warn!(%error, "cron briefings were not loaded");
             None
         });
+    // A new session is titled by the channel's or the person's name, not by Slack's ids.
+    let title = match &channel {
+        Some(address) => super::intake::new_channel_title(address, channel_name(&admitted.channel)).await,
+        None => profile_name(admitted).map(str::to_owned),
+    };
     let message = super::intake::ToSupervisor {
         surface: crate::chat::slack::PROVIDER,
         request_id: super::intake::message_request_id(
@@ -876,6 +900,7 @@ async fn hand_over(pool: &SqlitePool, admitted: &Admitted, steer: bool) {
         reply_to: reply_thread_ts(&admitted.event).map(str::to_owned),
         cwd,
         forwarded: !super::slack_ingress::forwarded(&admitted.event).0.is_empty(),
+        title,
     };
     let submitted = if steer {
         super::intake::steer_supervisor(message).await
