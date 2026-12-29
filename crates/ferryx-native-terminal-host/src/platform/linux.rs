@@ -989,7 +989,10 @@ mod tests {
             panic!("the test needs GDK_BACKEND=x11");
         };
         let watched = || EXPOSURES.lock().unwrap().contains_key(&child.window);
-        assert!(!watched(), "a target alone, as the viewer has, is not watched");
+        assert!(
+            !watched(),
+            "a target alone, as the viewer has, is not watched"
+        );
         let redraws = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&redraws);
         target.on_exposed(|| {
