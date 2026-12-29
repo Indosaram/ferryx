@@ -292,6 +292,14 @@ async fn stop_ends_only_its_sessions_turn_and_only_for_its_sender_or_the_owner()
     let refused = route.stop(&channel_session, &stranger).await;
     assert_eq!(refused.unwrap_err().code, STOP_NOT_ALLOWED);
     assert_eq!(state_of(&route, "m1").await, MessageState::Typed);
+    // Read before the stop: Stop restarts the session's pane (B-B1).
+    let owner_pane = rig
+        .sessions
+        .load(&owner_session)
+        .await
+        .unwrap()
+        .pane
+        .unwrap();
 
     let stopped = route
         .stop(&owner_session, &SenderIn::Person(OWNER.to_owned()))
@@ -304,13 +312,6 @@ async fn stop_ends_only_its_sessions_turn_and_only_for_its_sender_or_the_owner()
         MessageState::Typed,
         "another session's turn runs on"
     );
-    let owner_pane = rig
-        .sessions
-        .load(&owner_session)
-        .await
-        .unwrap()
-        .pane
-        .unwrap();
     assert_eq!(
         rig.host.state().interrupts,
         vec![(owner_pane, "o1".to_owned())]
