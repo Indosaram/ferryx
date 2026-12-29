@@ -221,6 +221,9 @@ pub struct Submission {
     /// An extra owner session the owner addressed; `None` is the default session. Ignored for
     /// anyone else and for shared channels.
     pub session: Option<String>,
+    /// The folder a channel, person or webhook session is created in, from the channel's
+    /// binding (never from message text); used only when this message creates the session.
+    pub cwd: Option<String>,
 }
 
 /// A stored message.
@@ -251,6 +254,7 @@ pub struct Message {
     pub result: Option<TurnOutcome>,
     /// The reply as its origin shows it, once the message settled.
     pub reply: Option<String>,
+    pub accepted_at: String,
 }
 
 /// A settled message whose reply an app surface shows.
@@ -262,6 +266,26 @@ pub struct Delivery {
     pub origin: Origin,
     pub state: MessageState,
     pub reply: String,
+}
+
+/// A message moved on (accepted, handed over, typed) or was edited away: what a surface shows
+/// while it waits for the reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Progress {
+    pub request_id: String,
+    pub session: String,
+    pub origin: Origin,
+    pub state: MessageState,
+}
+
+/// What [`Messages::subscribe`] yields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum MessageEvent {
+    Progress(Progress),
+    /// A settled message whose reply an app surface shows.
+    Delivered(Delivery),
 }
 
 /// Why a message was not taken or a turn not stopped.
@@ -354,10 +378,12 @@ struct Row {
     result_json: Option<String>,
     post_state: String,
     outbox_id: Option<i64>,
+    owner_wait: Option<String>,
+    accepted_at: String,
 }
 
 const COLUMNS: &str = "request_id, session, sender_kind, sender, origin_json, origin_address, \
-    text, handed_text, run_as_kind, run_as, batch_key, state, joined, detail, result_json, post_state, outbox_id";
+    text, handed_text, run_as_kind, run_as, batch_key, state, joined, detail, result_json, post_state, outbox_id, owner_wait, accepted_at";
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 
@@ -449,6 +475,19 @@ fn reply_text(state: MessageState, outcome: Option<&TurnOutcome>, detail: Option
     }
 }
 
+static INSTALLED: Mutex<Option<Arc<Messages>>> = Mutex::new(None);
+
+/// Makes `messages` the route of the running hub generation (`None` at its end).
+pub fn install(messages: Option<Arc<Messages>>) {
+    *INSTALLED.lock().unwrap_or_else(PoisonError::into_inner) = messages;
+}
+
+/// The message route of the running hub generation; `None` while no generation runs one (the
+/// caller refuses with "the supervisor is not running").
+pub fn installed() -> Option<Arc<Messages>> {
+    INSTALLED.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
 /// The message route of one hub generation.
 pub struct Messages {
     pool: SqlitePool,
@@ -456,7 +495,7 @@ pub struct Messages {
     fleet: Option<Arc<dyn FleetSource>>,
     defaults: SessionDefaults,
     wake: Arc<Notify>,
-    results: broadcast::Sender<Delivery>,
+    results: broadcast::Sender<MessageEvent>,
     /// Turn results the daemon reported, waiting for the next step to settle them.
     outcomes: Arc<Mutex<HashMap<String, TurnOutcome>>>,
     /// Messages whose result a task waits for.
@@ -494,7 +533,7 @@ impl Messages {
 
     /// Replies for app surfaces as their messages settle. A subscriber that missed some reads
     /// them with [`Self::message`].
-    pub fn subscribe(&self) -> broadcast::Receiver<Delivery> {
+    pub fn subscribe(&self) -> broadcast::Receiver<MessageEvent> {
         self.results.subscribe()
     }
 
@@ -504,6 +543,70 @@ impl Messages {
             return Ok(None);
         };
         self.view(&row).await.map(Some)
+    }
+
+    /// The newest `limit` messages of `session`, oldest first.
+    pub async fn recent(&self, session: &str, limit: i64) -> Result<Vec<Message>, MessageError> {
+        let rows: Vec<Row> = sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM (
+                 SELECT * FROM supervisor_messages WHERE session = ? ORDER BY seq DESC LIMIT ?)
+              ORDER BY seq"
+        ))
+        .bind(session)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut messages = Vec::with_capacity(rows.len());
+        for row in &rows {
+            messages.push(self.view(row).await?);
+        }
+        Ok(messages)
+    }
+
+    /// Cancels a message that waits (accepted), for its sender or the owner. An edit is a cancel
+    /// and a new submission. A message handed over already is stopped with [`Self::stop`].
+    pub async fn cancel(&self, request_id: &str, by: &SenderIn) -> Result<(), MessageError> {
+        let row = self.row(request_id).await?.ok_or_else(|| {
+            MessageError::new(MESSAGE_UNKNOWN, format!("no message {request_id}"))
+        })?;
+        let owner = self.owner().await?;
+        let allowed = match (by, row.sender()) {
+            (SenderIn::Person(principal), _) if owner.as_deref() == Some(principal.as_str()) => {
+                true
+            }
+            (SenderIn::Person(principal), Sender::Person(sender) | Sender::Owner(sender)) => {
+                *principal == sender
+            }
+            (SenderIn::Webhook(source), Sender::Webhook(sender)) => *source == sender,
+            _ => false,
+        };
+        if !allowed {
+            return Err(MessageError::new(
+                STOP_NOT_ALLOWED,
+                "only the owner and the message's sender may cancel it",
+            ));
+        }
+        let lock = self.step_lock(&row.session);
+        let _held = lock.lock().await;
+        let mut tx = self.pool.begin().await?;
+        let cancelled = sqlx::query(&format!(
+            "UPDATE supervisor_messages SET state = 'cancelled', settled_at = {NOW}
+              WHERE request_id = ? AND state = 'accepted' AND joined IS NULL"
+        ))
+        .bind(request_id)
+        .execute(&mut *tx)
+        .await?;
+        if cancelled.rows_affected() == 0 {
+            return Err(MessageError::new(
+                MESSAGE_UNKNOWN,
+                format!("message {request_id} no longer waits"),
+            ));
+        }
+        let mut seen = HashSet::new();
+        let posted = post(&mut tx, &row, MessageState::Cancelled, None, None, &mut seen).await?;
+        tx.commit().await?;
+        self.after_commit(&row.session, posted.into_iter().collect())
+            .await
     }
 
     async fn view(&self, row: &Row) -> Result<Message, MessageError> {
@@ -529,6 +632,7 @@ impl Messages {
             detail: row.detail.clone(),
             result,
             reply,
+            accepted_at: row.accepted_at.clone(),
         })
     }
 
@@ -553,6 +657,9 @@ impl Messages {
     /// Stores `submission` and wakes the hand-over. See the module notes.
     pub async fn submit(&self, submission: Submission) -> Result<Accepted, MessageError> {
         let (row, repeated) = self.store(&submission).await?;
+        if !repeated {
+            self.progress(&submission.request_id).await?;
+        }
         self.wake.notify_one();
         Ok(Accepted {
             request_id: row.request_id.clone(),
@@ -704,7 +811,15 @@ impl Messages {
         if let (Place::Channel { address }, Sender::Owner(_) | Sender::Person(_)) =
             (&submission.origin.place, sender)
         {
-            return self.channel_session(address).await;
+            return self
+                .addressed_session(
+                    address,
+                    SessionKind::Channel,
+                    format!("channel:{address}"),
+                    address,
+                    submission.cwd.as_deref(),
+                )
+                .await;
         }
         match sender {
             Sender::Owner(_) => {
@@ -730,12 +845,26 @@ impl Messages {
                 Ok(DEFAULT_SESSION.to_owned())
             }
             Sender::Person(principal) => {
-                self.person_session(&format!("person:{principal}"), principal)
-                    .await
+                let address = format!("person:{principal}");
+                self.addressed_session(
+                    &address,
+                    SessionKind::Person,
+                    address.clone(),
+                    principal,
+                    submission.cwd.as_deref(),
+                )
+                .await
             }
             Sender::Webhook(source) => {
-                self.person_session(&format!("webhook:{source}"), source)
-                    .await
+                let address = format!("webhook:{source}");
+                self.addressed_session(
+                    &address,
+                    SessionKind::Webhook,
+                    address.clone(),
+                    source,
+                    submission.cwd.as_deref(),
+                )
+                .await
             }
         }
     }
@@ -754,16 +883,6 @@ impl Messages {
             .await?)
     }
 
-    async fn channel_session(&self, address: &str) -> Result<String, MessageError> {
-        self.addressed_session(address, SessionKind::Channel, format!("channel:{address}"), address)
-            .await
-    }
-
-    async fn person_session(&self, address: &str, title: &str) -> Result<String, MessageError> {
-        self.addressed_session(address, SessionKind::Person, address.to_owned(), title)
-            .await
-    }
-
     /// The live session serving `address`, or a new one. A retired session's name is not taken
     /// again: the new session gets a fresh one.
     async fn addressed_session(
@@ -772,6 +891,7 @@ impl Messages {
         kind: SessionKind,
         name: String,
         title: &str,
+        cwd: Option<&str>,
     ) -> Result<String, MessageError> {
         if let Some(row) = self.sessions.by_address(address).await? {
             return Ok(row.session);
@@ -781,7 +901,7 @@ impl Messages {
             kind,
             address: Some(address.to_owned()),
             title: title.to_owned(),
-            cwd: self.defaults.cwd.clone(),
+            cwd: cwd.unwrap_or(&self.defaults.cwd).to_owned(),
             choice: self.defaults.choice.clone(),
         };
         match self.sessions.open(new(name.clone())).await {
@@ -1208,6 +1328,7 @@ impl Messages {
             .await?;
         }
         tx.commit().await?;
+        self.progress(&next.request_id).await?;
         let handover = self
             .sessions
             .launcher()
@@ -1314,6 +1435,10 @@ impl Messages {
         resumes: bool,
     ) -> Result<(), MessageError> {
         let origin = leader.origin()?;
+        if self.sessions.load(&leader.session).await?.kind == SessionKind::Webhook {
+            // A webhook session has no tools, so its message opens no turn.
+            return self.mark_typed(leader, None).await;
+        }
         let mut opened = self
             .tools()
             .open_turn(OpenTurn {
@@ -1349,6 +1474,11 @@ impl Messages {
                 Some(format!("{}: {}", rejection.code, rejection.message))
             }
         };
+        self.mark_typed(leader, detail).await
+    }
+
+    /// Marks `leader` and the internal messages batched with it typed.
+    async fn mark_typed(&self, leader: &Row, detail: Option<String>) -> Result<(), MessageError> {
         sqlx::query(&format!(
             "UPDATE supervisor_messages
                 SET state = 'typed', typed_at = COALESCE(typed_at, {NOW}), detail = ?
@@ -1360,6 +1490,24 @@ impl Messages {
         .bind(&leader.request_id)
         .execute(&self.pool)
         .await?;
+        self.progress(&leader.request_id).await
+    }
+
+    /// Tells the subscribers where `request_id` stands now. Nobody listening is no loss: a
+    /// surface reads the stored message by its request id.
+    async fn progress(&self, request_id: &str) -> Result<(), MessageError> {
+        let Some(row) = self.row(request_id).await? else {
+            return Ok(());
+        };
+        let event = MessageEvent::Progress(Progress {
+            request_id: row.request_id.clone(),
+            session: row.session.clone(),
+            origin: row.origin()?,
+            state: row.state(),
+        });
+        if self.results.send(event).is_err() {
+            tracing::trace!(%request_id, "no surface listens for message progress");
+        }
         Ok(())
     }
 
@@ -1422,9 +1570,57 @@ impl Messages {
             }
             None => {
                 self.watch(&pane, &leader.request_id);
+                if session.kind != SessionKind::Owner {
+                    self.tell_owner_wait(leader, &pane).await?;
+                }
                 self.follow_steers(leader, &pane, &session).await
             }
         }
+    }
+
+    /// Tells the origin of a channel's, person's or webhook's running turn, once per prompt, that
+    /// it waits for the owner: the supervisor never answers its own pane, so only he can. The
+    /// notice names no part of the prompt, which may be the owner's private business.
+    async fn tell_owner_wait(&self, leader: &Row, pane: &str) -> Result<(), MessageError> {
+        let Some(reading) = self.sessions.launcher().host().read(pane).await? else {
+            return Ok(());
+        };
+        if !reading.prompt_open {
+            return Ok(());
+        }
+        let prompt = reading.prompt_id.unwrap_or_else(|| "prompt".to_owned());
+        if leader.owner_wait.as_deref() == Some(prompt.as_str()) {
+            return Ok(());
+        }
+        let origin = leader.origin()?;
+        let mut tx = self.pool.begin().await?;
+        let claimed = sqlx::query(
+            "UPDATE supervisor_messages SET owner_wait = ?
+              WHERE request_id = ? AND owner_wait IS NOT ?",
+        )
+        .bind(&prompt)
+        .bind(&leader.request_id)
+        .bind(&prompt)
+        .execute(&mut *tx)
+        .await?;
+        let queued = match (&origin.reply, claimed.rows_affected()) {
+            (Reply::Messenger { session }, 1) => {
+                let notice = crate::locale::text(
+                    "소유자의 확인을 기다리고 있습니다. 소유자가 답하면 이어서 진행합니다.",
+                    "This is waiting for the owner. It goes on once the owner answers.",
+                );
+                let id = crate::chat::reply::enqueue(&mut *tx, session, &notice, true)
+                    .await
+                    .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
+                Some((id, session.clone()))
+            }
+            _ => None,
+        };
+        tx.commit().await?;
+        if let Some((id, session)) = queued {
+            crate::chat::reply::post_queued(&self.pool, id, &session).await;
+        }
+        Ok(())
     }
 
     /// Starts one task that waits for the result of `request_id` through the daemon's events and
@@ -1657,7 +1853,7 @@ impl Messages {
                 reply: message.reply.unwrap_or_default(),
             };
             // No subscriber now is no loss: a surface reads the stored reply by its request id.
-            if self.results.send(delivery).is_err() {
+            if self.results.send(MessageEvent::Delivered(delivery)).is_err() {
                 tracing::debug!(request_id = %row.request_id, "no app surface listens; the reply stays readable by its request id");
             }
             sqlx::query(

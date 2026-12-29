@@ -411,6 +411,23 @@ impl ferryx_hub::supervisor::session_tools::FleetSource for FullFleet {
     }
 }
 
+/// The fleet automatic recovery acts on: every session but the supervisor's own panes, which only
+/// the owner restarts or answers.
+pub struct RecoveryFleet {
+    pub fleet: FullFleet,
+    pub pool: ferryx_hub::goals::SqlitePool,
+}
+
+#[async_trait]
+impl ferryx_hub::supervisor::session_tools::FleetSource for RecoveryFleet {
+    async fn list(&self) -> ferryx_hub::error::Result<Vec<FleetSession>> {
+        let own = ferryx_hub::supervisor::pane_session::supervisor_panes(&self.pool).await?;
+        let mut sessions = self.fleet.list().await?;
+        sessions.retain(|session| !own.contains(session.session_ref.as_str()));
+        Ok(sessions)
+    }
+}
+
 /// The paired hosts the daemon's fleet watcher follows, with their rows, as the hub's
 /// `/api/agent/sessions` board reads them.
 pub struct PairedFleet {
@@ -472,8 +489,11 @@ pub async fn install(launch: &HubLaunch) {
     let scheduler = build_recovery(
         &autonomy,
         session_control,
-        Arc::new(FullFleet {
-            state: Arc::clone(&state),
+        Arc::new(RecoveryFleet {
+            fleet: FullFleet {
+                state: Arc::clone(&state),
+            },
+            pool: pool.clone(),
         }),
         Arc::new(SystemClock),
     );

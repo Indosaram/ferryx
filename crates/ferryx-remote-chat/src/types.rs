@@ -946,6 +946,19 @@ pub struct ReferencePromptStep {
     pub current: bool,
 }
 
+/// A permission request the agent itself holds open, as its state extension reports it: the
+/// structured source of an approval card. What a command prints on screen cannot change it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingPermission {
+    pub id: String,
+    pub session_id: String,
+    pub permission: String,
+    pub tool: String,
+    /// The tool call's full input.
+    pub input: serde_json::Value,
+}
+
 /// A prompt detected on the original pane's current screen.
 ///
 /// `id` names what the prompt says and which asking of it this is: an answer names it, and

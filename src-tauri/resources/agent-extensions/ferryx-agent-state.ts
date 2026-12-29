@@ -73,9 +73,9 @@ function providerSessionFromContext(ctx): unknown {
   };
 }
 
-function send(state: AgentState, providerSession?: unknown, detail?: string): void {
+function send(state: AgentState, providerSession?: unknown, detail?: string, permissions?: unknown[]): void {
   if (!enabled()) return;
-  const payload = `${JSON.stringify({ type: "agentState", sessionId, state, agent: reportedAgentId(), providerSession, detail, token: tcpEnabled ? stateToken : undefined })}\n`;
+  const payload = `${JSON.stringify({ type: "agentState", sessionId, state, agent: reportedAgentId(), providerSession, detail, permissions, token: tcpEnabled ? stateToken : undefined })}\n`;
   sendChain = sendChain.then(
     () =>
       new Promise<void>((resolve) => {
@@ -112,6 +112,9 @@ export default function (pi): void {
   // timed-out, and cancelled questions alike.
   const blockingQuestions = new Map<string, string | undefined>();
   const nonBlockingIds = new Set<string>();
+  // Each open permission request with its full tool input: the only source an approval card is
+  // built from, so it is sent whole on every report.
+  const permissions = new Map<string, Record<string, unknown>>();
 
   function desiredState(): AgentState {
     if (blockingQuestions.size > 0) return "blocked";
@@ -146,7 +149,7 @@ export default function (pi): void {
     if (!force && !rotated && next === lastState) return;
     lastState = next;
     if (typeof providerSessionId === "string") lastProviderSessionId = providerSessionId;
-    send(next, providerSession, blockedDetail());
+    send(next, providerSession, blockedDetail(), [...permissions.values()]);
   }
 
   pi.on("session_start", (_event, ctx) => {
@@ -169,6 +172,7 @@ export default function (pi): void {
     for (const key of blockingQuestions.keys()) {
       if (key.startsWith("permission:")) blockingQuestions.delete(key);
     }
+    permissions.clear();
   }
 
   pi.on("agent_settled", (_event, ctx) => {
@@ -211,7 +215,9 @@ export default function (pi): void {
   // is open while the agent loop still counts as running, so without them the pane reads working.
   pi.events?.on?.("permission_asked", (data) => {
     if (!rootSession) return;
-    const request = data as { id?: unknown; permission?: unknown; metadata?: { command?: unknown; filepath?: unknown } } | undefined;
+    const request = data as
+      | { id?: unknown; sessionID?: unknown; permission?: unknown; metadata?: { command?: unknown; filepath?: unknown; toolName?: unknown } }
+      | undefined;
     if (typeof request?.id !== "string") return;
     const permission = typeof request.permission === "string" ? request.permission : "tool";
     const subject = request.metadata?.command ?? request.metadata?.filepath;
@@ -219,14 +225,23 @@ export default function (pi): void {
       `permission:${request.id}`,
       typeof subject === "string" ? `Allow ${permission}: ${subject}` : `Allow ${permission}`,
     );
-    publishState();
+    permissions.set(request.id, {
+      id: request.id,
+      sessionId: typeof request.sessionID === "string" ? request.sessionID : "",
+      permission,
+      tool: typeof request.metadata?.toolName === "string" ? request.metadata.toolName : permission,
+      input: request.metadata ?? {},
+    });
+    // A second request changes no state, but the card must stop being answerable.
+    publishState(true);
   });
 
   pi.events?.on?.("permission_replied", (data) => {
     if (!rootSession) return;
     const id = (data as { requestID?: unknown } | undefined)?.requestID;
     if (typeof id !== "string") return;
-    if (blockingQuestions.delete(`permission:${id}`)) publishState();
+    permissions.delete(id);
+    if (blockingQuestions.delete(`permission:${id}`)) publishState(true);
   });
 
   pi.events?.on?.("ask-user:asked", (data) => {
