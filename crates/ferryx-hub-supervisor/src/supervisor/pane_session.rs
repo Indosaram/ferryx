@@ -234,18 +234,6 @@ impl SessionState {
             _ => Self::Idle,
         }
     }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::Starting => "starting",
-            Self::Live => "live",
-            Self::Failing => "failing",
-            Self::Refused => "refused",
-            Self::Stopped => "stopped",
-            Self::Retired => "retired",
-        }
-    }
 }
 
 /// One stored session, as the session list shows it.

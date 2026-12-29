@@ -37,7 +37,7 @@ use serde_json::Value;
 use sqlx::{SqliteConnection, SqlitePool};
 
 use super::admission::{self, AdmissionError, SubmitOutcome, SubmitWork};
-use super::app_work::{AppTurnGuard, AppWorkTools, OwnerChannel};
+use super::app_work::{AppWorkTools, OwnerChannel};
 use super::{ChannelProvider, SupervisorRuntime};
 use crate::chat::session::SessionKey;
 use crate::supervisor::messages::Messages;
@@ -822,7 +822,7 @@ pub mod tests {
                 call: submit.clone(),
             };
             // No system turn in flight, and an app turn's token is not a system turn's.
-            let app_turn = AppTurnGuard::begin(
+            let app_turn = crate::supervisor::app_work::AppTurnGuard::begin(
                 crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
                 "app-1",
                 "ship it",

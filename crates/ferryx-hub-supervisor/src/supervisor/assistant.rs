@@ -48,7 +48,7 @@ use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde_json::Value;
 use sqlx::{SqliteConnection, SqlitePool};
 
-use super::app_work::{AppTurnGuard, AppWorkTools, OwnerChannel};
+use super::app_work::{AppWorkTools, OwnerChannel};
 use super::pr_lane::PrLane;
 use super::project_digest::{self, ProjectDigest, MAX_TEXT_CHARS as MAX_DIGEST_CHARS};
 use super::project_record::{self, Kind};
@@ -2775,7 +2775,7 @@ mod loop_tests {
             },
         ];
         let tools = AssistantWorkTools::new(pool.clone(), Arc::clone(&runtime));
-        let wake = AppTurnGuard::begin_on(
+        let wake = crate::supervisor::app_work::AppTurnGuard::begin_on(
             runtime.turns(),
             ASSISTANT_TURNS,
             "wake-1",

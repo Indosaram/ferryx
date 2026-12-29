@@ -220,14 +220,6 @@ fn child_path(bun: &Path, search_path: &OsString) -> Result<OsString> {
 /// An [`AgentHost`] that can also hand a new thread MCP servers, which only the core gets.
 #[async_trait]
 pub trait CoreHost: AgentHost {
-    /// [`AgentHost::run`]; a created thread connects to `servers`. A continued thread keeps the
-    /// servers it was created with, and `servers` re-hands their values.
-    async fn run_with_mcp(
-        &self,
-        request: RunRequest,
-        servers: &[McpServer],
-    ) -> Result<mpsc::Receiver<RunEvent>>;
-
     /// [`AgentHost::run`] with `extra_args` added to a new thread's harness command line.
     async fn run_with_args(
         &self,
@@ -235,7 +227,7 @@ pub trait CoreHost: AgentHost {
         extra_args: &[String],
     ) -> Result<mpsc::Receiver<RunEvent>> {
         if extra_args.is_empty() {
-            return self.run_with_mcp(request, &[]).await;
+            return self.run(request).await;
         }
         Err(failure(
             "HARNESS_ARGS_UNSUPPORTED",
@@ -458,7 +450,6 @@ impl FapHost {
     async fn start(
         &self,
         request: &RunRequest,
-        servers: &[McpServer],
         extra_args: &[String],
     ) -> Result<(String, String, Option<RunGuard>)> {
         let mut pass = if request.vault_access {
@@ -468,7 +459,7 @@ impl FapHost {
         } else {
             None
         };
-        let started = self.send(request, &mut pass, servers, extra_args).await;
+        let started = self.send(request, &mut pass, extra_args).await;
         match (&started, pass) {
             (Ok((thread, ..)), Some(pass)) => self.passes.keep(thread, pass).await,
             // A thread that goes on keeps its pass for the next try.
@@ -482,7 +473,6 @@ impl FapHost {
         &self,
         request: &RunRequest,
         pass: &mut Option<RunPass>,
-        servers: &[McpServer],
         extra_args: &[String],
     ) -> Result<(String, String, Option<RunGuard>)> {
         if let Some(mode) = &request.permission {
@@ -531,17 +521,6 @@ impl FapHost {
                 params.insert("thread".into(), json!(thread));
                 params.insert("message".into(), json!(message));
                 params.insert("delivery".into(), json!("follow_up"));
-                let values: Vec<Value> = servers
-                    .iter()
-                    .flat_map(|server| {
-                        server.env.iter().map(|(name, value)| {
-                            json!({"server": server.name, "name": name, "value": value})
-                        })
-                    })
-                    .collect();
-                if !values.is_empty() {
-                    params.insert("mcp_values".into(), Value::Array(values));
-                }
                 self.call_turn("thread_send", params, request, &mut guard, pass)
                     .await?
             }
@@ -565,21 +544,6 @@ impl FapHost {
                 }
                 if !extra_args.is_empty() {
                     params.insert("extra_args".into(), json!(extra_args));
-                }
-                if !servers.is_empty() {
-                    let servers: Vec<Value> = servers
-                        .iter()
-                        .map(|server| {
-                            let env: Vec<Value> = server
-                                .env
-                                .iter()
-                                .map(|(name, value)| json!({"name": name, "value": value}))
-                                .collect();
-                            json!({"type": "stdio", "name": server.name,
-                                   "command": server.command, "args": server.args, "env": env})
-                        })
-                        .collect();
-                    params.insert("mcp_servers".into(), Value::Array(servers));
                 }
                 let mut made = self
                     .call_turn("thread_create", params, request, &mut guard, pass)
@@ -761,7 +725,8 @@ impl AgentHost for FapHost {
     }
 
     async fn run(&self, request: RunRequest) -> Result<mpsc::Receiver<RunEvent>> {
-        self.run_with_mcp(request, &[]).await
+        let (thread, turn, guard) = self.start(&request, &[]).await?;
+        self.follow(&request.harness_id, thread, turn, guard)
     }
 
     async fn steer(&self, thread: &str, text: &str) -> Result<()> {
@@ -815,21 +780,12 @@ impl AgentHost for FapHost {
 
 #[async_trait]
 impl CoreHost for FapHost {
-    async fn run_with_mcp(
-        &self,
-        request: RunRequest,
-        servers: &[McpServer],
-    ) -> Result<mpsc::Receiver<RunEvent>> {
-        let (thread, turn, guard) = self.start(&request, servers, &[]).await?;
-        self.follow(&request.harness_id, thread, turn, guard)
-    }
-
     async fn run_with_args(
         &self,
         request: RunRequest,
         extra_args: &[String],
     ) -> Result<mpsc::Receiver<RunEvent>> {
-        let (thread, turn, guard) = self.start(&request, &[], extra_args).await?;
+        let (thread, turn, guard) = self.start(&request, extra_args).await?;
         self.follow(&request.harness_id, thread, turn, guard)
     }
 

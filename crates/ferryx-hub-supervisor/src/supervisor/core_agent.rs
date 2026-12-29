@@ -613,10 +613,10 @@ impl SupervisorCore for AgentCore {
                     let choice = self.chosen(&admitted).await;
                     log.ran_on(&choice);
                     // A judge only writes text: a harness without the read-only mode refuses
-                    // the run, and no tool server is handed to it.
+                    // the run, and the host has no way to hand it a tool server.
                     let request = self.judgment(&choice, prompt);
                     let id = request.run_id.clone();
-                    match self.host.run_with_mcp(request, &[]).await {
+                    match self.host.run(request).await {
                         Ok(receiver) => {
                             self.collect(&key, &id, receiver, deadline, &mut log).await
                         }
@@ -820,7 +820,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::super::orchestration::{HarnessInfo, McpServer};
+    use super::super::orchestration::HarnessInfo;
     use super::*;
 
     /// Harness `down` is unavailable; every other one answers with its prompt, asks a question,
@@ -828,8 +828,6 @@ mod tests {
     #[derive(Default)]
     struct Echo {
         requests: Mutex<Vec<RunRequest>>,
-        /// The tool servers each run was handed.
-        servers: Mutex<Vec<usize>>,
         stopped: Mutex<Vec<String>>,
         /// Runs start and never end; their senders are kept here.
         hang: bool,
@@ -852,6 +850,7 @@ mod tests {
             Ok(vec![info("down", false), info("up", true), info("other", true)])
         }
         async fn run(&self, request: RunRequest) -> Result<mpsc::Receiver<RunEvent>> {
+            self.requests.lock().expect("lock").push(request.clone());
             let (events, receiver) = mpsc::channel(4);
             let started = RunEvent::Started {
                 thread: request.thread.unwrap_or(request.run_id),
@@ -891,15 +890,6 @@ mod tests {
 
     #[async_trait]
     impl CoreHost for Echo {
-        async fn run_with_mcp(
-            &self,
-            request: RunRequest,
-            servers: &[McpServer],
-        ) -> Result<mpsc::Receiver<RunEvent>> {
-            self.requests.lock().expect("lock").push(request.clone());
-            self.servers.lock().expect("lock").push(servers.len());
-            self.run(request).await
-        }
         fn unsupported(&self) -> Option<String> {
             self.unsupported.clone()
         }
@@ -965,7 +955,8 @@ mod tests {
     }
 
     /// The one-shot path takes no tools and keeps no conversation: every judgment is a new
-    /// read-only thread without tool servers, environment or vault access.
+    /// read-only thread without environment or vault access, and the core's host has no way to
+    /// hand a run tool servers at all.
     #[tokio::test]
     async fn a_judgment_is_a_new_read_only_thread_without_tools() {
         let (core, host, _data) = agent(only("up")).await;
@@ -981,7 +972,6 @@ mod tests {
             assert!(request.env.is_empty());
             assert!(!request.vault_access);
         }
-        assert_eq!(*host.servers.lock().expect("lock"), [0, 0]);
         assert_eq!(
             recorded(&core).await,
             [("decision".into(), "ok".into()), ("decision".into(), "ok".into())]

@@ -10,7 +10,6 @@ use tokio::sync::{mpsc, Notify};
 
 use super::core_agent::{save_settings, AgentCore, CoreChoice, CoreSettings};
 use super::fap_host::CoreHost;
-use super::orchestration::McpServer;
 use super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use super::SupervisorRuntime;
 use crate::error::{HubError, Result};
@@ -18,10 +17,9 @@ use crate::goals::SqlitePool;
 
 const HARNESS: &str = "fake";
 
-/// A run as the core asked for it, with the number of MCP servers and the harness arguments.
+/// A run as the core asked for it, with the harness arguments.
 pub struct Asked {
     pub request: RunRequest,
-    pub servers: usize,
     pub args: Vec<String>,
 }
 
@@ -63,10 +61,9 @@ impl FakeCoreHost {
         self.runs.lock().expect("lock")
     }
 
-    fn record(&self, request: &RunRequest, servers: usize, args: &[String]) {
+    fn record(&self, request: &RunRequest, args: &[String]) {
         self.runs().push(Asked {
             request: request.clone(),
-            servers,
             args: args.to_vec(),
         });
     }
@@ -148,7 +145,7 @@ impl AgentHost for FakeCoreHost {
     }
 
     async fn run(&self, request: RunRequest) -> Result<mpsc::Receiver<RunEvent>> {
-        self.record(&request, 0, &[]);
+        self.record(&request, &[]);
         self.script(request)
     }
 
@@ -241,21 +238,12 @@ impl FakeCoreHost {
 
 #[async_trait]
 impl CoreHost for FakeCoreHost {
-    async fn run_with_mcp(
-        &self,
-        request: RunRequest,
-        servers: &[McpServer],
-    ) -> Result<mpsc::Receiver<RunEvent>> {
-        self.record(&request, servers.len(), &[]);
-        self.script(request)
-    }
-
     async fn run_with_args(
         &self,
         request: RunRequest,
         extra_args: &[String],
     ) -> Result<mpsc::Receiver<RunEvent>> {
-        self.record(&request, 0, extra_args);
+        self.record(&request, extra_args);
         self.script(request)
     }
 }

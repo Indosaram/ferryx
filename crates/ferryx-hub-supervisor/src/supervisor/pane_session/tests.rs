@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 use crate::supervisor::core_tools::Registry;
@@ -16,7 +15,6 @@ pub(crate) struct Rig {
     pub pool: SqlitePool,
     pub host: Arc<FakeHost>,
     pub sessions: Arc<PaneSessions>,
-    pub member: Arc<AtomicBool>,
     _dir: TempDir,
     _root: TempDir,
 }
@@ -41,11 +39,9 @@ pub(crate) async fn rig_on(pool: SqlitePool) -> Rig {
         Arc::new(PaneWorkTools::new(pool.clone(), Arc::clone(&runtime))),
     );
     registry.install(Arc::new(router));
-    let member = Arc::new(AtomicBool::new(true));
-    let admitted = Arc::clone(&member);
     let tools = PaneTools::new(pool.clone(), Arc::clone(&runtime), registry, root.0.clone())
         .with_admission(Arc::new(move |principal| {
-            principal == MEMBER && admitted.load(Ordering::SeqCst)
+            principal == MEMBER
         }));
     let (tools, _) = pane_tools::install(tools).await.unwrap();
     let host = Arc::new(FakeHost::default());
@@ -62,7 +58,6 @@ pub(crate) async fn rig_on(pool: SqlitePool) -> Rig {
         pool,
         host,
         sessions,
-        member,
         _dir: dir,
         _root: root,
     }

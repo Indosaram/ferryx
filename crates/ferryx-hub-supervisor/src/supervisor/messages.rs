@@ -390,14 +390,12 @@ struct Row {
     joined: Option<String>,
     detail: Option<String>,
     result_json: Option<String>,
-    post_state: String,
-    outbox_id: Option<i64>,
     owner_wait: Option<String>,
     accepted_at: String,
 }
 
 const COLUMNS: &str = "request_id, session, sender_kind, sender, origin_json, origin_address, \
-    text, handed_text, run_as_kind, run_as, batch_key, state, joined, detail, result_json, post_state, outbox_id, owner_wait, accepted_at";
+    text, handed_text, run_as_kind, run_as, batch_key, state, joined, detail, result_json, owner_wait, accepted_at";
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 
