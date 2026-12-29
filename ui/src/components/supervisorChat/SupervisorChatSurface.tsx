@@ -22,6 +22,7 @@ import {
   supervisorPaneSession,
   supervisorPaneTransport,
   supervisorHolderOutdatedText,
+  supervisorHolderAwayText,
   type SupervisorPaneFiles,
 } from "../../lib/supervisorPaneChat";
 import type { VoiceCallPort } from "../../lib/voiceCall";
@@ -436,6 +437,7 @@ export function SupervisorChatSurface({
       <div className="flex flex-col gap-1 px-3 py-1.5 text-xs">
         {banner}
         {holderUnavailableReason ? <p role="status" className="text-chat-foreground-secondary">{holderUnavailableReason}</p> : null}
+        {holderUnavailableReason ? <p role="status" data-testid="chat-held-on-device" className="text-chat-foreground-secondary">{supervisorHolderAwayText(language)}</p> : null}
         {readOnly ? <p role="status" data-testid="chat-readonly" className="text-chat-foreground-secondary">{labels.readOnly}</p> : null}
         {error ? <p role="alert" data-testid="chat-session-error" className="text-chat-danger">{error}</p> : null}
       </div>
