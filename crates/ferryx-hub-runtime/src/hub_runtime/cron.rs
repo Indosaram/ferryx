@@ -491,7 +491,6 @@ fn lift_hold_if_fresh(created: Option<std::time::SystemTime>) {
 
 /// The control.sock answer to `cron_model`: the daemon writes the model override, so its lease
 /// role decides whether this machine may write job definitions.
-#[cfg(any(unix, test, feature = "test-support"))]
 pub async fn cron_model_reply(
     pool: &ferryx_hub::goals::SqlitePool,
     job: &str,
