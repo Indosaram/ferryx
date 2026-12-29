@@ -225,14 +225,17 @@ fn must_ask_owners(looked_at: &mut HashSet<String>, label: &str, closed_now: boo
 /// left behind, whose sleeping panes were given up long ago.
 const CLOSED_BY_USER_KEY: &str = "closedByUser";
 
-fn mark_closed_by_user(path: &Path) -> Result<(), IpcError> {
-    let Some(mut session) = load_session_from_path(path)? else {
-        return Ok(());
-    };
-    session
-        .extra
-        .insert(CLOSED_BY_USER_KEY.to_string(), true.into());
-    save_session_to_path(path, &session)
+/// Reads a claimed file once, so that an unreadable one is moved aside and its new path returned,
+/// and marks a readable one if `mark` is set.
+fn prepare_closed_window_file(path: &Path, mark: bool) -> Result<Option<PathBuf>, IpcError> {
+    let (session, kept_at) = load_session_reporting_corruption(path)?;
+    if let Some(mut session) = session.filter(|_| mark) {
+        session
+            .extra
+            .insert(CLOSED_BY_USER_KEY.to_string(), true.into());
+        save_session_to_path(path, &session)?;
+    }
+    Ok(kept_at)
 }
 
 /// Which window takes over each closed window's file (file label, then window label).
@@ -285,6 +288,8 @@ pub struct ClosedWindowSession {
     closed_now: bool,
     /// The file alone does not tell which of its panes are still open.
     ask_owners: bool,
+    /// Where the file was kept when it could not be read.
+    kept_at: Option<String>,
 }
 
 /// Claims for the calling window the session files of closed secondary windows: those that are not
@@ -322,22 +327,24 @@ pub async fn cmd_session_claim_closed_windows<R: Runtime>(
             );
         }
         let waiting = closed_window_labels(&primary, &kept)?;
-        Ok(claim_waiting(&mut claims().lock(), waiting, &caller, &open)
+        // Its own statement: the lock must not be held while the files below are read and written.
+        let claimed = claim_waiting(&mut claims().lock(), waiting, &caller, &open);
+        Ok(claimed
             .into_iter()
             .map(|label| {
                 let closed_now = closed.contains(&label);
                 let ask_owners = must_ask_owners(&mut looked_at().lock(), &label, closed_now);
-                if !ask_owners {
-                    // Before anything can wait: the app may quit while a project is undecided.
-                    if let Err(error) = session_path_for_window(&primary, &label)
-                        .and_then(|path| mark_closed_by_user(&path))
-                    {
-                        tracing::warn!(?error, %label, "Could not mark a closed window's file");
-                    }
-                }
+                // Marked before anything can wait: the app may quit while a project is undecided.
+                let kept_at = session_path_for_window(&primary, &label)
+                    .and_then(|path| prepare_closed_window_file(&path, !ask_owners))
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(?error, %label, "Could not prepare a closed window's file");
+                        None
+                    });
                 ClosedWindowSession {
                     closed_now,
                     ask_owners,
+                    kept_at: kept_at.map(|path| path.to_string_lossy().into_owned()),
                     label,
                 }
             })
@@ -480,7 +487,7 @@ mod tests {
             extra: HashMap::new(),
         };
         save_session_to_path(&path, &session).unwrap();
-        mark_closed_by_user(&path).unwrap();
+        assert_eq!(prepare_closed_window_file(&path, true).unwrap(), None);
         session
             .extra
             .insert(CLOSED_BY_USER_KEY.to_string(), true.into());
@@ -490,6 +497,17 @@ mod tests {
         assert_eq!(load_session_from_path(&path).unwrap(), Some(session));
 
         discard_moved_workspaces(&path, &[]).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_unreadable_closed_windows_file_says_where_it_was_kept() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("session-ws-gone.json");
+        std::fs::write(&path, "not json").unwrap();
+
+        let kept_at = prepare_closed_window_file(&path, true).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(kept_at).unwrap(), "not json");
         assert!(!path.exists());
     }
 

@@ -324,8 +324,10 @@ pub async fn cmd_window_new<R: Runtime>(
     };
     // Until the window is open its copied file looks like a closed window's.
     crate::ipc::session::assign_window_session(&label, &source);
-    crate::ipc::session::clone_window_session(&app, &source, &label).await?;
-    let built = build_app_window(&app, &label, bounds).await;
+    let built = match crate::ipc::session::clone_window_session(&app, &source, &label).await {
+        Ok(()) => build_app_window(&app, &label, bounds).await,
+        Err(error) => Err(error),
+    };
     crate::ipc::session::release_window_session(&label);
     built
 }

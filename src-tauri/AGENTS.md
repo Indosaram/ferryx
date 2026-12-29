@@ -24,6 +24,8 @@ Rust backend powering Ferryx: Tauri v2 desktop shell, headless background PTY da
 - **Wire Case Serialization**: All IPC DTOs and Daemon JSON protocols use `#[serde(rename_all = "camelCase")]` (kebab-case for notification reasons/probes).
 - **Offload Blocking Tasks**: Wrap synchronous disk I/O, Git invocations, and native dialogs in `crate::ipc::run_blocking` (`tokio::task::spawn_blocking`).
 - **Binary Channel Framing**: Terminal output channels use 20-byte fixed-header binary frames (`TERMINAL_OUTPUT_FRAME_FIXED_BYTES = 20`) with monotonic sequence numbers.
+- **Closed Window Takeover**: The session file of a secondary window the user closed (`session-ws-<id>.json`) is the queue of the panes it left. One open window claims it (`claims()` in `src/ipc/session.rs`), moves and saves the panes project by project, and only then removes those projects from the file; undecided projects stay in it, and every look after the first asks the pane owners. Never hold the claims lock during file I/O: the window-destroyed handler needs it.
+- **Deletion Marks**: `ui/src/state/deletedWorktrees.ts` keeps, across restarts, the session ids of worktrees the user deleted until their close is settled. Marks name sessions, never paths, because a new worktree can reuse the path.
 
 ## ANTI-PATTERNS
 - **NEVER Allow GUI to Own PTYs**: All PTY sessions belong strictly to the daemon; GUI components only hold streaming client attachments.

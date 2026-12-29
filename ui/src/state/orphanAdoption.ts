@@ -1,6 +1,6 @@
 import type { TerminalSessionSummary, Worktree } from "../lib/types";
 import { canonicalPath, shownPanes } from "./shownPanes";
-import { canonicalWorktreeKey, type PreSpawnedBackend, type WorkspaceState } from "./workspaceStore";
+import type { PreSpawnedBackend, WorkspaceState } from "./workspaceStore";
 
 export type OrphanAdoptionPlanEntry = { backend: PreSpawnedBackend; worktree: Worktree };
 
@@ -28,7 +28,7 @@ export function planOrphanAdoption(
   const plan: OrphanAdoptionPlan = { adopt: [], alreadyAttached: [], missing: [] };
   const attached = attachedBackendSessionIds(state);
   const live = new Map(liveSessions.map((summary) => [summary.sessionId, summary]));
-  const activeWorktree = state.worktrees.find((worktree) => canonicalWorktreeKey(worktree.path) === canonicalWorktreeKey(state.activeWorktreePath ?? "")) ?? state.worktrees[0];
+  const activeWorktree = state.worktrees.find((worktree) => canonicalPath(worktree.path) === canonicalPath(state.activeWorktreePath)) ?? state.worktrees[0];
   for (const sessionId of new Set(sessionIds)) {
     if (attached.has(sessionId)) {
       plan.alreadyAttached.push(sessionId);
@@ -39,7 +39,7 @@ export function planOrphanAdoption(
       plan.missing.push(sessionId);
       continue;
     }
-    const worktree = state.worktrees.find((candidate) => canonicalWorktreeKey(candidate.path) === canonicalWorktreeKey(summary.worktreePath ?? "")) ?? activeWorktree;
+    const worktree = state.worktrees.find((candidate) => canonicalPath(candidate.path) === canonicalPath(summary.worktreePath)) ?? activeWorktree;
     if (!worktree) {
       plan.missing.push(sessionId);
       continue;

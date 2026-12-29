@@ -55,13 +55,13 @@ describe("moving the panes of a closed window", () => {
     const state = await readSavedWorkspace("open", saved({ open: panes }));
     const view = renderHook(() => useWorkspaceStore({ workspaceId: "open" }));
     act(() => view.result.current.restoreWorkspace(state!));
-    const move = (closed: PersistedWorkspaceSession, own: PersistedWorkspaceSession | null = null) => {
+    const move = (closed: PersistedWorkspaceSession, workspaceId: string, own: PersistedWorkspaceSession | null = null) => {
       const dispatch = (workspaceId: string, action: WorkspaceAction) => createOwnedWorkspaceAccess(workspaceId, {
         isMounted: () => workspaceId === "open",
         getState: () => view.result.current.state,
         dispatch: view.result.current.dispatchWorkspaceAction,
       }).dispatch(action);
-      return act(() => moveClosedWindowPanes(closed, async () => own, dispatch, { openWorkspaceId: () => "open", projects: ["open", "other", "ended"].map((workspaceId) => ({ workspaceId, repoRoot: "/repo" })) }));
+      return act(() => moveClosedWindowPanes(closed, workspaceId, async () => own, dispatch, { openWorkspaceId: () => "open", projects: ["open", "other", "ended"].map((workspaceId) => ({ workspaceId, repoRoot: "/repo" })) }));
     };
     return { move, state: () => view.result.current.state, dispatch: (action: WorkspaceAction) => view.result.current.dispatchWorkspaceAction(action) };
   }
@@ -80,9 +80,9 @@ describe("moving the panes of a closed window", () => {
       { id: "asleep", backend: null },
       { id: "ended", backend: "b-ended", ended: true },
       { id: "unlisted", backend: "b-unlisted", path: "/repo/feature" },
-    ] }));
+    ] }), "open");
 
-    expect(result.changed).toEqual(["open"]);
+    expect(result.changed).toBe(true);
     expect(shown(main.state())).toEqual(["asleep@/repo", "clash@/repo", "clash@/repo", "restoring@/repo", "shared@/repo", "unlisted@/repo/feature"]);
     const backends = shownPanes(main.state()).map(({ session }) => session.backendSessionId);
     expect(new Set(backends).size).toBe(6);
@@ -111,12 +111,13 @@ describe("moving the panes of a closed window", () => {
       dispatch: main.dispatch,
     }).dispatch(action);
 
-    const partial = await moveClosedWindowPanes(closed, async () => null, dispatch, { openWorkspaceId: () => "open", projects, listTerminalSessions: answer("partial") });
-    expect(partial).toMatchObject({ unknown: true, changed: [] });
+    const partial = await moveClosedWindowPanes(closed, "open", async () => null, dispatch, { openWorkspaceId: () => "open", projects, listTerminalSessions: answer("partial") });
+    expect(partial).toMatchObject({ unknown: true, changed: false });
     expect(shown(main.state())).toEqual(["main@/repo"]);
 
-    const result = await act(() => moveClosedWindowPanes(closed, async () => null, dispatch, { openWorkspaceId: () => "open", projects, listTerminalSessions: answer("complete") }));
-    expect(result.changed).toEqual(["open"]);
+    const complete = (workspaceId: string) => act(() => moveClosedWindowPanes(closed, workspaceId, async () => null, dispatch, { openWorkspaceId: () => "open", projects, listTerminalSessions: answer("complete") }));
+    expect((await complete("open")).changed).toBe(true);
+    expect(await complete("removed")).toMatchObject({ unknown: false, changed: false });
     expect(shown(main.state())).toEqual(["failed@/repo", "main@/repo", "running@/repo"]);
     expect(getWorkspaceSnapshot("removed")).toBeNull();
   });
@@ -136,9 +137,12 @@ describe("moving the panes of a closed window", () => {
       isMounted: () => workspaceId === "open", getState: main.state, dispatch: main.dispatch,
     }).dispatch(action);
 
-    expect((await act(() => moveClosedWindowPanes(closed, async () => null, dispatch, options))).changed).toEqual(["open"]);
+    const retry = async (workspaceId: string, keepAsleep: boolean) =>
+      (await act(() => moveClosedWindowPanes(closed, workspaceId, async () => null, dispatch, { ...options, keepAsleep }))).changed;
+
+    expect([await retry("open", false), await retry("other", false)]).toEqual([true, false]);
     expect(getWorkspaceSnapshot("other")).toBeNull();
-    expect((await act(() => moveClosedWindowPanes(closed, async () => null, dispatch, { ...options, keepAsleep: true }))).changed).toEqual(["open", "other"]);
+    expect([await retry("open", true), await retry("other", true)]).toEqual([true, true]);
     expect(shown(main.state())).toEqual(["shown@/repo"]);
     expect(shown(getWorkspaceSnapshot("other"))).toEqual(["asleep@/repo"]);
   });
@@ -147,8 +151,8 @@ describe("moving the panes of a closed window", () => {
     tauriMocks.listTerminalSessions.mockResolvedValue([]);
     const main = await openMain([{ id: "main", backend: "b-main" }]);
     const closed = saved({ open: [{ id: "theirs", backend: "b-theirs" }] });
-    expect((await main.move(closed)).changed).toEqual(["open"]);
-    expect((await main.move(closed)).changed).toEqual(["open"]);
+    expect((await main.move(closed, "open")).changed).toBe(true);
+    expect((await main.move(closed, "open")).changed).toBe(true);
     expect(shown(main.state())).toEqual(["main@/repo", "theirs@/repo"]);
   });
 
@@ -158,9 +162,9 @@ describe("moving the panes of a closed window", () => {
     closed.workspaces["paired-local"]!.remoteWorkspaceId = "there";
     const dispatch = vi.fn();
     const move = (projects: { workspaceId: string; repoRoot: string }[]) =>
-      moveClosedWindowPanes(closed, async () => null, dispatch, { openWorkspaceId: () => "open", projects });
-    expect(await move([{ workspaceId: "account:machine/there", repoRoot: "" }])).toMatchObject({ unknown: true, changed: [] });
-    expect(await move([])).toMatchObject({ unknown: false, changed: [] });
+      moveClosedWindowPanes(closed, "paired-local", async () => null, dispatch, { openWorkspaceId: () => "open", projects });
+    expect(await move([{ workspaceId: "account:machine/there", repoRoot: "" }])).toMatchObject({ unknown: true, changed: false });
+    expect(await move([])).toMatchObject({ unknown: false, changed: false });
     expect(dispatch).not.toHaveBeenCalled();
   });
 
@@ -169,19 +173,18 @@ describe("moving the panes of a closed window", () => {
     const main = await openMain([{ id: "main", backend: "b-main" }]);
     const closed = saved({ "ssh:box": [{ id: "remote", backend: "b-remote" }] });
     closed.workspaces["ssh:box"]!.target = { kind: "ssh", hostId: "box" };
-    const result = await moveClosedWindowPanes(closed, async () => null, vi.fn(), { openWorkspaceId: () => "open", projects: [], duplicateOf: () => "twin" });
-    expect(result).toMatchObject({ unknown: false, changed: ["ssh:box"], folded: [{ workspaceId: "ssh:box" }] });
+    const result = await moveClosedWindowPanes(closed, "ssh:box", async () => null, vi.fn(), { openWorkspaceId: () => "open", projects: [], duplicateOf: () => "twin" });
+    expect(result).toMatchObject({ unknown: false, changed: true, folded: { workspaceId: "ssh:box" } });
     expect(shown(main.state())).toEqual(["main@/repo"]);
   });
 
   it("adds them beside this window's own saved panes in a project it has not opened", async () => {
     tauriMocks.listTerminalSessions.mockResolvedValue([]);
     const main = await openMain([{ id: "main", backend: "b-main" }]);
-    const result = await main.move(
-      saved({ other: [{ id: "theirs", backend: "b-theirs" }], ended: [{ id: "over", backend: "b-over", ended: true }] }),
-      saved({ other: [{ id: "ours", backend: "b-ours" }] }),
-    );
-    expect(result.changed).toEqual(["other"]);
+    const closed = saved({ other: [{ id: "theirs", backend: "b-theirs" }], ended: [{ id: "over", backend: "b-over", ended: true }] });
+    const own = saved({ other: [{ id: "ours", backend: "b-ours" }] });
+    expect((await main.move(closed, "other", own)).changed).toBe(true);
+    expect((await main.move(closed, "ended", own)).changed).toBe(false);
     expect(shown(getWorkspaceSnapshot("other"))).toEqual(["ours@/repo", "theirs@/repo"]);
     expect(getWorkspaceSnapshot("ended")).toBeNull();
     expect(shown(main.state())).toEqual(["main@/repo"]);
@@ -207,12 +210,12 @@ describe("moving the panes of a closed window", () => {
     });
     const options = { projects: [{ workspaceId: "other", repoRoot: "/repo" }], openWorkspaceId: () => openId };
 
-    const first = moveClosedWindowPanes(closed, loadOwn, dispatch, options);
+    const first = moveClosedWindowPanes(closed, "other", loadOwn, dispatch, options);
     await reading;
     openId = "other";
     view.rerender({ workspaceId: "other" });
     await act(async () => { answer(own); await first; });
-    expect(await first).toMatchObject({ unknown: true, unread: "other", changed: [] });
+    expect(await first).toMatchObject({ unknown: true, unread: true, changed: false });
     expect(shown(view.result.current.state)).toEqual([]);
 
     const restored = await readSavedWorkspace("other", own);
@@ -220,7 +223,7 @@ describe("moving the panes of a closed window", () => {
       view.result.current.restoreWorkspace(restored!);
       setWorkspaceRestoreStatus("other", "restored");
     });
-    await act(async () => { await moveClosedWindowPanes(closed, loadOwn, dispatch, options); });
+    await act(async () => { await moveClosedWindowPanes(closed, "other", loadOwn, dispatch, options); });
     expect(shown(view.result.current.state)).toEqual(["ours@/repo", "theirs@/repo"]);
   });
 
@@ -229,7 +232,7 @@ describe("moving the panes of a closed window", () => {
     const main = await openMain([{ id: "main", backend: "b-main" }]);
     // What a switch away from a project that could not open leaves behind.
     setWorkspaceSnapshot("other", { workspaceId: "other", activeWorktreePath: null, worktrees: [], sessions: {}, layout: createLayoutState() });
-    await main.move(saved({ other: [{ id: "theirs", backend: "b-theirs" }] }), saved({ other: [{ id: "ours", backend: "b-ours" }] }));
+    await main.move(saved({ other: [{ id: "theirs", backend: "b-theirs" }] }), "other", saved({ other: [{ id: "ours", backend: "b-ours" }] }));
     expect(shown(getWorkspaceSnapshot("other"))).toEqual(["ours@/repo", "theirs@/repo"]);
   });
 });

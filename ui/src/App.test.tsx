@@ -4620,6 +4620,14 @@ describe("App project workspace flow", () => {
     }
   });
 
+  it("says where a closed window's unreadable file was kept", async () => {
+    const { claim } = await closedWindowMocks();
+    claim.mockResolvedValueOnce([{ label: "ws-left", closedNow: false, askOwners: true, keptAt: "/data/session-ws-left.json.corrupted" }]);
+    render(<App />);
+    await waitFor(() => expect(appToast.warning).toHaveBeenCalledWith(expect.any(String),
+      expect.objectContaining({ description: expect.stringContaining("/data/session-ws-left.json.corrupted") })));
+  });
+
   it("moves and saves the other projects while one owner never answers", async () => {
     const { claim, load, discard } = await closedWindowMocks();
     const owners = await import("./state/ownerHeldSessions");

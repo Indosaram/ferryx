@@ -5887,21 +5887,24 @@ function WorkspaceApp({
       takeoverWaitingRef.current = true;
       console.warn("window-takeover-waiting", label, error ?? "");
     };
-    const takeOver = async ({ label, closedNow, askOwners }: ClosedWindowSession) => {
+    const takeOver = async ({ label, closedNow, askOwners, keptAt }: ClosedWindowSession) => {
       const saved = await loadClosedWindowSession(label);
-      // The loader moved an unreadable file aside, so it is not claimed again.
-      if (!saved) return void toast.warning("The terminals of a closed window could not be read.");
+      // An unreadable file was moved aside, so it is not claimed again.
+      if (!saved) {
+        return void toast.warning("The terminals of a closed window could not be read.",
+          keptAt ? { description: `The unreadable file was kept at ${keptAt}.`, duration: 15000 } : undefined);
+      }
       const account = accountProjectsRef.current;
       if (accountDocumentIsSource() && account.ownProjects === null) return wait(label);
       // The stored list, not this window's copy: another window may have removed a project.
       const registered = account.active && account.projects ? account.projects : loadProjects();
-      const project = (workspaceId: string) => registered.find((candidate) => candidate.workspaceId === workspaceId);
       const duplicateOf = pairedDuplicateMatcher(registered, sshHostsRef.current, remoteHostStore.getState());
       /** Moves and saves one project's panes; false while its part of the file must wait. */
       const takeProject = async (workspaceId: string): Promise<boolean> => {
         const key = `${label}/${workspaceId}`;
         const moved = await moveClosedWindowPanes(
-          { ...saved, workspaces: { [workspaceId]: saved.workspaces[workspaceId]! } },
+          saved,
+          workspaceId,
           async () => cachedLoadedSessionRef.current ?? await loadSession(),
           dispatchToWorkspace,
           {
@@ -5913,14 +5916,14 @@ function WorkspaceApp({
           },
         );
         if (moved.unknown) {
-          if (moved.unread) waitsForRestoreRef.current = moved.unread;
+          if (moved.unread) waitsForRestoreRef.current = workspaceId;
           wait(label);
           return false;
         }
         takenProjectsRef.current.add(key);
         moved.named.forEach((sessionId) => named.add(sessionId));
-        if (moved.changed.length > 0) {
-          const owner = project(workspaceId) ?? moved.folded[0]!;
+        if (moved.changed) {
+          const owner = registered.find((candidate) => candidate.workspaceId === workspaceId) ?? moved.folded!;
           if (!projectsRef.current.some((candidate) => candidate.workspaceId === workspaceId)) {
             // Added in another window; the save below reads the list before the next render.
             projectsRef.current = [...projectsRef.current, owner];

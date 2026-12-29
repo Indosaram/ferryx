@@ -2317,6 +2317,8 @@ export type ClosedWindowSession = {
   closedNow: boolean;
   /** Not the first look since the close: its panes may have been closed elsewhere meanwhile. */
   askOwners: boolean;
+  /** Where its file was kept when it could not be read. */
+  keptAt?: string | null;
 };
 
 /** The closed windows' files this window is to take over; no other window is given them meanwhile. */
