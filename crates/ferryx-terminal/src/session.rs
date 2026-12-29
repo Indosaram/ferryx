@@ -672,6 +672,9 @@ pub struct PtySession {
     /// reaches the park point. Also read by tests and failure messages.
     reader_phase: Arc<AtomicU64>,
     reaped: Arc<AtomicBool>,
+    /// The signal that ended the child, when its reaped status names one (Unix only; on Windows
+    /// a process ends with an exit code alone).
+    exit_signal: parking_lot::Mutex<Option<String>>,
     /// How the child's exit is observed, registered on first use.
     exit_watch: Mutex<Option<ChildExitWatch>>,
     /// Epoch millis of the last PTY output chunk read from the child (0 = none).
@@ -1077,6 +1080,7 @@ impl PtySession {
             reader_phase,
             last_output_at,
             reaped: Arc::new(AtomicBool::new(false)),
+            exit_signal: parking_lot::Mutex::new(None),
             exit_watch: Mutex::new(None),
             state: Arc::new(Mutex::new(PtySessionState::Starting)),
             cols: Arc::new(Mutex::new(config.cols)),
@@ -2281,6 +2285,7 @@ impl PtySession {
                 };
 
                 let code = status.exit_code() as i32;
+                *self.exit_signal.lock() = status.signal().map(str::to_owned);
                 child_slot.take();
                 self.reaped.store(true, Ordering::Release);
                 Ok(Some(code))
@@ -2338,6 +2343,11 @@ impl PtySession {
 
     pub fn is_alive(&self) -> bool {
         matches!(self.poll_exit_code(), Ok(None)) && !self.is_reaped()
+    }
+
+    /// The signal that ended the reaped child, when its status named one.
+    pub fn exit_signal(&self) -> Option<String> {
+        self.exit_signal.lock().clone()
     }
 
     /// The exit observation for this session's child, registered once and shared by every waiter.
@@ -2746,6 +2756,7 @@ impl PtySession {
                 reader_phase,
                 last_output_at,
                 reaped: Arc::new(AtomicBool::new(false)),
+                exit_signal: parking_lot::Mutex::new(None),
                 exit_watch: Mutex::new(None),
                 state: Arc::new(Mutex::new(snapshot.state)),
                 cols: Arc::new(Mutex::new(snapshot.cols)),

@@ -38,7 +38,14 @@ fn record(session_id: &str, conversation: &str, started: Option<u64>) -> RolePan
         conversation: Some(conversation.into()),
         pid: std::process::id(),
         started,
+        ended: None,
+        self_exits: 0,
+        unknown_resumed: false,
     }
+}
+
+fn ended(exit: PaneExit, at_ms: u64) -> Option<PaneEnded> {
+    Some(PaneEnded { exit, at_ms })
 }
 
 fn own_start() -> Option<u64> {
@@ -229,4 +236,129 @@ async fn a_pane_that_ends_loses_its_record_and_its_reported_conversation_is_kept
     );
     panes.ended("s-bind");
     assert_eq!(panes.read("s-bind").expect("read"), None);
+}
+
+#[test]
+fn an_unordered_signal_or_an_unread_daemon_end_resumes_at_once() {
+    let mut killed = record("s-k", "c-k", None);
+    killed.ended = ended(
+        PaneExit::Killed {
+            reason: "Killed".into(),
+        },
+        1_000,
+    );
+    assert_eq!(resume_verdict(&killed, 1_000).expect("resumes"), (0, false));
+    let crashed_daemon = record("s-d", "c-d", None);
+    assert_eq!(
+        resume_verdict(&crashed_daemon, 1_000).expect("resumes"),
+        (0, false)
+    );
+}
+
+#[test]
+fn an_exit_by_the_agent_itself_waits_out_a_growing_backoff() {
+    let mut exited = record("s-e", "c-e", None);
+    exited.self_exits = 1;
+    exited.ended = ended(PaneExit::Exited { code: 0 }, 1_000);
+    let first = u64::try_from(SELF_EXIT_BACKOFF[0].as_millis()).expect("ms");
+    let early = resume_verdict(&exited, 1_000 + first - 1).expect_err("waits");
+    assert_eq!(code(&early), ROLE_PANE_BACKOFF);
+    assert_eq!(
+        resume_verdict(&exited, 1_000 + first).expect("resumes"),
+        (1, false)
+    );
+    exited.self_exits = 2;
+    let second = u64::try_from(SELF_EXIT_BACKOFF[1].as_millis()).expect("ms");
+    assert!(resume_verdict(&exited, 1_000 + first).is_err());
+    assert!(resume_verdict(&exited, 1_000 + second).is_ok());
+    exited.self_exits = 99;
+    let last = u64::try_from(SELF_EXIT_BACKOFF[3].as_millis()).expect("ms");
+    assert!(resume_verdict(&exited, 1_000 + last - 1).is_err());
+    assert!(resume_verdict(&exited, 1_000 + last).is_ok());
+}
+
+#[test]
+fn an_unknown_exit_resumes_once_until_a_turn_completes() {
+    let mut unknown = record("s-u", "c-u", None);
+    unknown.ended = ended(PaneExit::Unknown, 1_000);
+    assert_eq!(resume_verdict(&unknown, 1_000).expect("once"), (0, true));
+    unknown.unknown_resumed = true;
+    let again = resume_verdict(&unknown, 1_000).expect_err("not twice");
+    assert_eq!(code(&again), ROLE_PANE_UNKNOWN_EXIT);
+}
+
+#[test]
+fn the_reaped_status_names_the_cause() {
+    assert_eq!(
+        PaneExit::from_status(Some(1), Some("Killed")),
+        PaneExit::Killed {
+            reason: "Killed".into()
+        }
+    );
+    assert_eq!(PaneExit::from_status(None, None), PaneExit::Unknown);
+    assert_eq!(
+        PaneExit::from_status(Some(3), None),
+        PaneExit::Exited { code: 3 }
+    );
+    // 0xC000013A: the console of the process was closed (STATUS_CONTROL_C_EXIT).
+    let console_closed = PaneExit::from_status(Some(0xC000_013A_u32 as i32), None);
+    if cfg!(windows) {
+        assert!(matches!(console_closed, PaneExit::Killed { .. }));
+    } else {
+        assert!(matches!(console_closed, PaneExit::Exited { .. }));
+    }
+}
+
+#[test]
+fn a_reaped_exit_is_kept_and_a_completed_turn_starts_the_count_over() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let panes = panes(&dir);
+    panes.write(&record("s-x", "c-x", None)).expect("write");
+    panes
+        .exited("s-x", PaneExit::Exited { code: 2 })
+        .expect("exited");
+    let kept = panes.read("s-x").expect("read").expect("kept");
+    assert_eq!(kept.self_exits, 1);
+    assert_eq!(
+        kept.ended.map(|ended| ended.exit),
+        Some(PaneExit::Exited { code: 2 })
+    );
+    let mut resumed = panes.read("s-x").expect("read").expect("kept");
+    resumed.ended = None;
+    resumed.unknown_resumed = true;
+    panes.write(&resumed).expect("write");
+    panes.turn_completed("s-x").expect("turn");
+    let reset = panes.read("s-x").expect("read").expect("kept");
+    assert_eq!((reset.self_exits, reset.unknown_resumed), (0, false));
+}
+
+#[tokio::test]
+async fn a_backoff_refuses_the_resume_and_a_closed_pane_leaves_nothing_to_resume() {
+    let _alone = ADMIT.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let panes = panes(&dir);
+    let mut exited = record("s-b", "c-b", None);
+    exited.self_exits = 1;
+    exited.ended = ended(PaneExit::Exited { code: 0 }, now_ms());
+    panes.write(&exited).expect("write");
+    let refused = admit(&panes, &resume("c-b")).await.err().expect("backoff");
+    assert_eq!(code(&refused), ROLE_PANE_BACKOFF);
+    assert!(ferryx_foundation::role_pane_codes::resume_later(&code(&refused)));
+    panes.ended("s-b");
+    assert!(panes.read("s-b").expect("read").is_none());
+}
+
+#[tokio::test]
+async fn a_second_unknown_exit_is_refused_and_its_conversation_dropped() {
+    let _alone = ADMIT.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let panes = panes(&dir);
+    let mut unknown = record("s-u2", "c-u2", None);
+    unknown.ended = ended(PaneExit::Unknown, now_ms());
+    unknown.unknown_resumed = true;
+    panes.write(&unknown).expect("write");
+    let refused = admit(&panes, &resume("c-u2")).await.err().expect("refused");
+    assert_eq!(code(&refused), ROLE_PANE_UNKNOWN_EXIT);
+    assert!(!ferryx_foundation::role_pane_codes::resume_later(&code(&refused)));
+    assert!(panes.read("s-u2").expect("read").is_none());
 }
