@@ -154,7 +154,8 @@ import {
 } from "./lib/whatsNew";
 import { getCurrentVersion } from "./lib/updater";
 import { installCliLauncher } from "./lib/tauri";
-import { recoveryReasonCopy, spawnFailureReason } from "./lib/recoveryReasonCopy";
+import { isMachineUnreachable, projectConnectFailureCopy, recoveryReasonCopy, spawnFailureReason } from "./lib/recoveryReasonCopy";
+import { usePairedHostReachability } from "./lib/pairedHostReachability";
 import { AgentValueMomentObserver } from "./components/star-nag/AgentValueMomentObserver";
 import { FeatureTipDialog } from "./components/feature-tips/FeatureTipDialog";
 import { StarNagCard } from "./components/star-nag/StarNagCard";
@@ -529,6 +530,14 @@ function canonicalizeProjectBootstrap(stored: ProjectBootstrap, startup: Registe
   persistProjects(projects);
   persistActiveProjectId(activeProjectId);
   return { projects, activeProjectId };
+}
+
+/** When a project that is still connecting says so and offers Retry. The attempt itself goes on. */
+const SLOW_CONNECT_NOTICE_MS = 10_000;
+
+/** How long to leave a machine alone after `failures` failed attempts in a row. */
+function registrationCooldownMs(failures: number): number {
+  return Math.min(30_000 * 2 ** Math.max(0, failures - 2), 120_000);
 }
 
 const healedSshWorkspaceIds = new Set<string>();
@@ -1769,6 +1778,9 @@ function WorkspaceApp({
     dismissed: boolean;
   } | null>(null);
   const lastRegistrationWorkspaceRef = useRef<string | null>(null);
+  /** The paired project whose last listing failed. */
+  const failedPairedListingRef = useRef<string | null>(null);
+  const [slowConnect, setSlowConnect] = useState(false);
   const triggerManualRegistrationRetry = useCallback(() => {
     registrationRetryStateRef.current = null;
     setRegistrationError(null);
@@ -2094,7 +2106,14 @@ function WorkspaceApp({
       ? {
           ensureTerminalEvents,
           listWorktrees: async () => {
-            return listPairedProjectWorktrees(activeProject).catch((error: unknown) => {
+            return listPairedProjectWorktrees(activeProject).then((listed) => {
+              // Whatever asked again, an answer ends the failure.
+              if (listed && failedPairedListingRef.current === activeProject.workspaceId) {
+                failedPairedListingRef.current = null;
+                setRegistrationError((current) => current?.workspaceId === activeProject.workspaceId ? null : current);
+              }
+              return listed;
+            }).catch((error: unknown) => {
               // Runtime refresh reports errors without rejecting registration; retain the paired
               // failure here so its Retry and settings actions remain available.
               if (activeProjectRef.current.workspaceId === activeProject.workspaceId) {
@@ -2104,6 +2123,7 @@ function WorkspaceApp({
                   code: ipcError.code,
                   message: ipcError.message,
                 };
+                failedPairedListingRef.current = activeProject.workspaceId;
                 setRegistrationError({ workspaceId: activeProject.workspaceId, code: ipcError.code,
                   message: ipcError.message, details: ipcError.details });
               }
@@ -2492,22 +2512,70 @@ function WorkspaceApp({
   // A failed registration leaves the runtime gated, so retry when the window
   // regains focus rather than staying empty until the app restarts, while
   // avoiding cancelling in-flight attempts or hammering repeatedly failing hosts.
+  const retryRegistration = useCallback(() => {
+    if (registeredProjectIdRef.current !== null || registrationInFlightRef.current) return;
+    const retryState = registrationRetryStateRef.current;
+    if (retryState?.workspaceId === activeProjectRef.current.workspaceId) {
+      if (retryState.dismissed) return;
+      if (retryState.failures >= 2 &&
+          Date.now() - retryState.lastFailedAt < registrationCooldownMs(retryState.failures)) return;
+    }
+    setRegistrationAttempt((attempt) => attempt + 1);
+  }, []);
   useEffect(() => {
-    const retryRegistration = () => {
-      if (registeredProjectIdRef.current !== null || registrationInFlightRef.current) return;
-      const retryState = registrationRetryStateRef.current;
-      if (retryState?.workspaceId === activeProjectRef.current.workspaceId) {
-        if (retryState.dismissed) return;
-        if (retryState.failures >= 2) {
-          const cooldownMs = Math.min(30_000 * 2 ** (retryState.failures - 2), 120_000);
-          if (Date.now() - retryState.lastFailedAt < cooldownMs) return;
-        }
-      }
-      setRegistrationAttempt((attempt) => attempt + 1);
-    };
     window.addEventListener("focus", retryRegistration);
     return () => window.removeEventListener("focus", retryRegistration);
-  }, []);
+  }, [retryRegistration]);
+
+  // Nothing announces that an SSH machine is back, so one that did not answer is asked again after
+  // the same cooldown the focus retry keeps.
+  useEffect(() => {
+    if (activeProject.target?.kind !== "ssh" || registrationError?.workspaceId !== activeProject.workspaceId ||
+        !isMachineUnreachable(registrationError)) return;
+    const timer = setTimeout(retryRegistration, registrationCooldownMs(registrationRetryStateRef.current?.failures ?? 1));
+    return () => clearTimeout(timer);
+  }, [activeProject.target?.kind, activeProject.workspaceId, registrationError, retryRegistration]);
+
+  // A paired machine's return is announced: list its project again if the last listing failed.
+  const activePairedHostId = activeProject.target?.kind === "pairedDaemon" ? activeProject.target.hostId : "";
+  const pairedReachability = usePairedHostReachability(activePairedHostId).entry?.state;
+  const pairedReturnRef = useRef({ hostId: "", online: false, returned: false });
+  useEffect(() => {
+    if (pairedReturnRef.current.hostId !== activePairedHostId) {
+      pairedReturnRef.current = { hostId: activePairedHostId, online: false, returned: false };
+    }
+    const seen = pairedReturnRef.current;
+    if (pairedReachability === "offline") {
+      seen.online = false;
+      seen.returned = false;
+    } else if (pairedReachability === "online" && !seen.online) {
+      seen.online = true;
+      seen.returned = true;
+    }
+    const workspaceId = activeProject.workspaceId;
+    if (!seen.returned || registrationError?.workspaceId !== workspaceId) return;
+    seen.returned = false;
+    void refreshWorktreesRef.current({ allowCreate: false }).then(() => {
+      // That may have joined a listing sent before the machine was back.
+      if (failedPairedListingRef.current !== workspaceId || activeProjectRef.current.workspaceId !== workspaceId) return;
+      void refreshWorktreesRef.current({ allowCreate: false });
+    });
+  }, [activePairedHostId, activeProject.workspaceId, pairedReachability, registrationError]);
+
+  // An unreachable machine can take the whole time limit to fail, so the wait is explained earlier.
+  const connectingToMachine = registeredProjectId !== activeProject.workspaceId &&
+    (activeProject.target?.kind === "ssh" || (activeProject.target?.kind === "pairedDaemon" && pairedMachineFeaturesEnabled));
+  useEffect(() => {
+    if (!connectingToMachine) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // A repeated attempt follows a failure the user already read about.
+    if (registrationRetryStateRef.current?.workspaceId === activeProject.workspaceId) setSlowConnect(true);
+    else timer = setTimeout(() => setSlowConnect(true), SLOW_CONNECT_NOTICE_MS);
+    return () => {
+      clearTimeout(timer);
+      setSlowConnect(false);
+    };
+  }, [activeProject.workspaceId, connectingToMachine, registrationAttempt]);
 
   const restoreWorkspaceAndReconnect = useCallback(
     (restoredState: WorkspaceState) => {
@@ -3002,6 +3070,10 @@ function WorkspaceApp({
         refuse("CONTROL_CONFLICT");
         return;
       }
+      if (takeover && retryAdmitted && status.state === "expired") {
+        refuse("SESSION_EXPIRED");
+        return;
+      }
       if (status.state !== "connected") return;
       connectedStatus = status;
       settleIfConnected();
@@ -3018,6 +3090,11 @@ function WorkspaceApp({
           incarnation: captured.incarnation ?? "",
           takeover,
         });
+        if (outcome.affirmativeExit) {
+          dispatchWorkspaceAction({ type: "REMOTE_SESSION_EXITED", sessionId, backendSessionId: captured.backendSessionId });
+          refuse("SESSION_EXPIRED");
+          return;
+        }
         if (!outcome.admitted) {
           refuse(outcome.blocked ? localRecoveryBlockReason(outcome.blockedCode) : "OWNER_UNAVAILABLE");
           return;
@@ -3042,6 +3119,15 @@ function WorkspaceApp({
       }
       const observed = current?.details ?? current?.paired;
       if (observed?.state === "disconnected" && observed.failure?.message === "CONTROL_CONFLICT") refuse("CONTROL_CONFLICT");
+      if (takeover && observed?.state === "expired") {
+        const paired = current?.paired;
+        if (paired?.endedOnTarget) {
+          dispatchWorkspaceAction({ type: "REMOTE_SESSION_GONE", sessionId, backendSessionId: captured.backendSessionId, endRecorded: true });
+        } else if (!paired?.replacement && !observed.failure) {
+          dispatchWorkspaceAction({ type: "REMOTE_SESSION_EXITED", sessionId, backendSessionId: captured.backendSessionId });
+        }
+        refuse("SESSION_EXPIRED");
+      }
       if (cancelled || settled || connectedStatus || observed?.state !== "connected") return;
       connectedStatus = {
         sessionId: captured.backendSessionId,
@@ -3081,7 +3167,7 @@ function WorkspaceApp({
       if (reconnectingSshRef.current.get(key) === operation) reconnectingSshRef.current.delete(key);
     }).catch(() => undefined);
     return operation;
-  }, [reportRuntimeError]);
+  }, [dispatchWorkspaceAction, reportRuntimeError]);
 
   const handleReconnectSshSession = useCallback(
     (sessionId: string) => {
@@ -7901,8 +7987,12 @@ function WorkspaceApp({
   dismissRegistrationErrorRef.current = dismissRegistrationError;
   const closeAccountProjectSessionsRef = useRef(closeAccountProjectSessions);
   closeAccountProjectSessionsRef.current = closeAccountProjectSessions;
+  const activeMachineLabel = activeProjectHostLabel ?? "The machine";
   const activeRegistrationError = registrationError?.workspaceId === activeProject.workspaceId
-    ? formatIpcErrorSummary(registrationError)
+    ? projectConnectFailureCopy(registrationError, activeMachineLabel)
+    : undefined;
+  const slowConnectNotice = slowConnect && connectingToMachine
+    ? `${activeMachineLabel} isn't answering yet. Ferryx is still trying.`
     : undefined;
   const permissionsSummary = useMemo(() => {
     if (!onboardingPermissions) return null;
@@ -8039,7 +8129,7 @@ function WorkspaceApp({
     }
     const capturedWorkspaceId = registrationError.workspaceId;
     const title = remoteRegistrationTargetKind === "ssh" ? "SSH connection failed" : "Paired machine unavailable";
-    const summary = formatIpcErrorSummary(registrationError);
+    const summary = projectConnectFailureCopy(registrationError, activeMachineLabel);
     let programmaticDismiss = false;
     toast.custom(
       (id) => (
@@ -8106,7 +8196,7 @@ function WorkspaceApp({
       programmaticDismiss = true;
       toast.dismiss(toastId);
     };
-  }, [showRemoteRegistrationToast, registrationError, remoteRegistrationTargetKind]);
+  }, [showRemoteRegistrationToast, registrationError, remoteRegistrationTargetKind, activeMachineLabel]);
 
   // The worktree/terminal workspace stays mounted in every mode: unmounting it would tear down
   // PTY attachments and native surfaces, which is exactly the reload this Activity Bar exists to
@@ -8493,6 +8583,7 @@ function WorkspaceApp({
               : workspaceRestoreStatus === "idle" || workspaceRestoreStatus === "loading" ? "Restoring workspace..."
               : "Opening terminal..."}
             error={activeRegistrationError ?? activeSshTabOperation?.error}
+            slowNotice={slowConnectNotice}
             onRetry={() => {
               if (activeSshTabOperation?.error) activeSshTabOperation.retry();
               else triggerManualRegistrationRetry();
@@ -8508,6 +8599,7 @@ function WorkspaceApp({
               : workspaceRestoreStatus === "idle" || workspaceRestoreStatus === "loading" ? "Restoring workspace..."
               : "Opening terminal..."}
             error={activeSshTabOperation ? activeSshTabOperation.error : activeRegistrationError}
+            slowNotice={slowConnectNotice}
             errorTitle={`Could not connect to ${activeProjectHostLabel ?? activeProject.target.hostId}`}
             settingsLabel="Open Remote Settings"
             onRetry={() => {

@@ -86,6 +86,28 @@ vi.mock("./state/pairedProjectWorktrees", async (importOriginal) => ({
   ...await importOriginal<typeof import("./state/pairedProjectWorktrees")>(),
   listPairedProjectWorktrees: native.listPairedProjectWorktrees,
 }));
+const reachability = vi.hoisted(() => ({
+  entry: null as import("./lib/pairedHostReachability").HostReachability | null,
+  listeners: new Set<() => void>(),
+  set(state: "online" | "offline" | null) {
+    this.entry = state && { hostId: "host-a", generation: "1", state, checkedAtMs: 1, lastError: null };
+    for (const listener of [...this.listeners]) listener();
+  },
+}));
+vi.mock("./lib/pairedHostReachability", async (importOriginal) => {
+  const { useSyncExternalStore } = await import("react");
+  const subscribe = (listener: () => void) => {
+    reachability.listeners.add(listener);
+    return () => { reachability.listeners.delete(listener); };
+  };
+  return {
+    ...await importOriginal<typeof import("./lib/pairedHostReachability")>(),
+    usePairedHostReachability: () => {
+      const entry = useSyncExternalStore(subscribe, () => reachability.entry);
+      return { supported: entry !== null, entry };
+    },
+  };
+});
 vi.mock("./lib/sshHosts", async (importOriginal) => ({ ...await importOriginal<typeof import("./lib/sshHosts")>(), useSshHosts: () => ({
   hosts: hosts.current, loading: false, error: null, refresh: async () => hosts.current,
 }) }));
@@ -237,6 +259,7 @@ beforeEach(() => {
 afterEach(() => {
   toastMocks.dismiss?.();
   cleanup();
+  reachability.set(null);
   remoteHostStore.reset(); clearWorkspaceSnapshot(); clearHmrWorkspaceState();
   resetAttentionStoreForTests();
   vi.clearAllTimers();
@@ -441,6 +464,39 @@ describe("App SSH project lifecycle", () => {
     await waitFor(() => expect(notice.getByRole("button", { name: "Use here" })).toBeEnabled());
     expect(native.retryPairedSession).toHaveBeenCalledTimes(2);
     expect(native.retryTerminalRemoteSession).not.toHaveBeenCalled();
+  });
+  it.each([
+    ["the retry reports the exit", true, { state: "expired", generation: 0, failure: null }],
+    ["the status after it is a plain exit", false, { state: "expired", generation: 0, failure: null }],
+    ["the machine recorded the end", false, { state: "expired", generation: 0, endedOnTarget: "ended",
+      failure: { kind: "disconnected", message: "CONTROL_CONFLICT" } }],
+  ] as const)("shows a held SSH pane as ended after Use here when %s", async (_how, affirmativeExit, after) => {
+    const sessionId = "daemon-session:shared";
+    let paired: import("./lib/types").PairedSessionStatus = { state: "disconnected", generation: 0,
+      failure: { kind: "disconnected", message: "CONTROL_CONFLICT", holder: "Studio", takeover: true } };
+    native.getTerminalRemoteStatus.mockImplementation(async () => ({ type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false, paired }));
+    native.retryPairedSession.mockImplementation(async () => {
+      paired = after;
+      return { admitted: !affirmativeExit, ownerUnavailable: false, staleTuple: false, blocked: false, affirmativeExit, actorIdentity: null };
+    });
+    native.spawnTerminalDetailed.mockResolvedValueOnce({ sessionId, daemonEpoch: "7",
+      session: { sessionId, incarnation: "life", cwd: remote.repoRoot, cols: 80, rows: 24, running: true } });
+    seed([remote]);
+    await mount();
+    native.isTauriRuntime.mockReturnValue(true);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /New Terminal/ })); });
+    const pane = () => Object.values(native.sessions)[0]!;
+    await waitFor(() => expect(pane().remoteFailure).toMatchObject({ holder: "Studio", takeover: true }));
+    const shown = () => <TerminalPane session={pane()} active onReconnect={native.reconnect!} onOpenNewShell={native.openNewShell!}
+      onRefreshSessionIdentity={native.refresh!} />;
+    const view = render(shown());
+    const notice = within(view.container);
+    await act(async () => { fireEvent.click(notice.getByRole("button", { name: "Use here" })); });
+    await waitFor(() => expect(pane().lifecycle).toBe("exited"));
+    view.rerender(shown());
+    expect(notice.getByRole("heading")).toHaveTextContent("Remote session ended");
+    expect(notice.queryByRole("button", { name: "Use here" })).toBeNull();
+    expect(native.retryPairedSession).toHaveBeenCalledTimes(1);
   });
   it("suppresses a cancelled SSH Retry callback and cancels when its owner tuple changes", async () => {
     seed([remote]);
@@ -711,6 +767,32 @@ describe("App SSH project lifecycle", () => {
     expect(screen.getByTestId("empty-workspace-view")).toBeInTheDocument();
   });
 
+  it("explains a silent SSH machine within 15 seconds and opens the project by itself once it answers", async () => {
+    vi.useFakeTimers();
+    seed([remote]);
+    const silent = deferred<RegisteredRemoteProject>();
+    native.registerRemoteProject.mockReturnValueOnce(silent.promise);
+    await mount();
+    const status = () => within(screen.getByTestId("ssh-workspace-status"));
+    expect(status().queryByRole("button")).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    // The attempt is still running: only the text and the actions came early.
+    expect(screen.getByTestId("ssh-workspace-status")).toHaveTextContent("build isn't answering yet");
+    expect(status().getByRole("button", { name: "Retry connection" })).toBeEnabled();
+    expect(native.registerRemoteProject).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      silent.reject({ code: "IO_ERROR", message: "SSH operation timed out", details: { stage: "environment" } });
+      await silent.promise.catch(() => undefined);
+    });
+    expect(screen.getByTestId("ssh-workspace-status")).toHaveTextContent("build isn't answering.");
+    expect(screen.getByTestId("ssh-workspace-status")).not.toHaveTextContent("IO_ERROR");
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(native.registerRemoteProject).toHaveBeenCalledTimes(2);
+    expect(screen.queryByTestId("ssh-workspace-status")).not.toBeInTheDocument();
+    expect(screen.getByTestId("empty-workspace-view")).toBeInTheDocument();
+  });
+
   it.each(["retry", "settings"] as const)("offers working %s when SSH registration fails with saved tabs", async (action) => {
     // Given: an SSH project with a retained tab, parked while a local project is selected.
     seed([remote, { workspaceId: "local", repoRoot: "/local", gitRoot: null }]);
@@ -722,7 +804,8 @@ describe("App SSH project lifecycle", () => {
     await act(async () => { native.remoteSelection?.({ workspaceId: remote.workspaceId }); });
     const banner = await screen.findByTestId("remote-registration-error");
     expect(banner).toHaveAttribute("role", "alert");
-    expect(banner).toHaveTextContent("SSH_CONNECT_FAILED");
+    expect(banner).toHaveTextContent("Connection refused");
+    expect(banner).not.toHaveTextContent("SSH_CONNECT_FAILED");
     expect(screen.getByTestId("active-tab").textContent).toBe(savedTab);
     expect(screen.queryByTestId("ssh-workspace-status")).not.toBeInTheDocument();
     const attempts = native.registerRemoteProject.mock.calls.length;
@@ -755,7 +838,8 @@ describe("App SSH project lifecycle", () => {
     await mount();
     const banner = await screen.findByTestId("remote-registration-error");
     expect(banner).toHaveAttribute("role", "alert");
-    expect(banner).toHaveTextContent("PAIRED_HOST_UNAVAILABLE");
+    expect(banner).toHaveTextContent("https://relay.example/host/paired isn't answering");
+    expect(banner).not.toHaveTextContent("PAIRED_HOST_UNAVAILABLE");
     const attempts = native.listPairedProjectWorktrees.mock.calls.length;
     native.listPairedProjectWorktrees.mockResolvedValue([]);
 
@@ -912,6 +996,32 @@ describe("App SSH project lifecycle", () => {
       await waitFor(() => expect(sessionIds()).toEqual(["feature", "root"]));
       expect(await screen.findByTestId("active-tab")).toHaveTextContent("tab-root");
       expect(native.closeTerminal).not.toHaveBeenCalled();
+    });
+
+    it("explains a silent machine within 15 seconds and opens the project when the machine is back", async () => {
+      vi.useFakeTimers();
+      const silent = deferred<Worktree[] | null>();
+      native.listPairedProjectWorktrees.mockReturnValueOnce(silent.promise).mockRejectedValue({ code: "TIMEOUT", message: "TIMEOUT" });
+      setHost(true);
+      seed([paired]);
+      await mount();
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      const status = () => screen.getByTestId("paired-workspace-status");
+      expect(status()).toHaveTextContent("host-a isn't answering yet");
+      expect(within(status()).getByRole("button", { name: "Retry connection" })).toBeEnabled();
+
+      await act(async () => {
+        reachability.set("offline");
+        silent.reject({ code: "TIMEOUT", message: "TIMEOUT" });
+        await silent.promise.catch(() => undefined);
+      });
+      expect(status()).toHaveTextContent("host-a isn't answering.");
+      expect(status()).not.toHaveTextContent("TIMEOUT");
+
+      native.listPairedProjectWorktrees.mockResolvedValue([pairedRow("/srv/paired")]);
+      await act(async () => { reachability.set("online"); });
+      expect(screen.queryByTestId("paired-workspace-status")).not.toBeInTheDocument();
+      expect(screen.getByTestId("empty-workspace-view")).toBeInTheDocument();
     });
 
     it("keeps the paired bootstraps behind the restore of a local project", async () => {

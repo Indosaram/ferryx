@@ -5852,11 +5852,15 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           || (session.reconnectLifecycle != null && session.reconnectLifecycle !== "idle")
           || session.reconnectError != null
         );
+        // Nobody controls a session that is over.
+        const clearsConflict = action.status.state === "expired" &&
+          session.recoveryState?.phase === "blocked" && session.recoveryState.reason === "CONTROL_CONFLICT";
         // A repeated status must keep the state identity, or every repeat invalidates the
         // sidebar summaries of every mounted and parked workspace.
         if (!epochChanged
           && !clearsPause
           && !clearsRecovery
+          && !clearsConflict
           && session.remoteConnectionState === action.status.state
           && session.remoteGeneration === action.status.generation
           && sameData(session.remoteFailure ?? null, action.status.failure ?? null)
@@ -5871,6 +5875,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           remoteFailure: action.status.failure,
           remoteReplayGap: action.status.replayGap,
           lifecycle,
+          ...(clearsConflict ? { recoveryState: null, backendUnavailableReason: null, reconnectLifecycle: "idle" as const } : {}),
           ...(action.status.state === "connected" && session.recoveryState != null ? { recoveryState: null } : {}),
           ...(action.status.state === "connected" && session.backendUnavailableReason != null ? { backendUnavailableReason: null } : {}),
           ...(action.status.state === "connected" && session.reconnectLifecycle != null && session.reconnectLifecycle !== "idle" ? { reconnectLifecycle: "idle" as const } : {}),
@@ -6834,6 +6839,8 @@ function remoteSessionGone(
     ...gone,
     backendSessionId: session.backendSessionId,
     remoteConnectionState: "disconnected",
+    // Why it was refused, such as another device controlling it, no longer matters.
+    remoteFailure: null,
     continuity: { state: "none", owned: true, reason: OWNER_ENDED_REASON },
     backendUnavailableReason: null,
   };

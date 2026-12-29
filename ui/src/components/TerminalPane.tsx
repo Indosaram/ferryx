@@ -13,7 +13,7 @@ import { SSH_AUTO_RETRY_LIMIT } from "../lib/sshRecovery";
 import { sshInstallTitle, useSshInstallPhase } from "../lib/sshInstallProgress";
 import { formatOutageDuration, isOpenElsewhere, paneHolder, recoveryReasonCode, recoveryReasonCopy, spawnFailureReason } from "../lib/recoveryReasonCopy";
 import { pairedHostInventory } from "../lib/pairedHostInventory";
-import { canRetryPane, isOwnerManagedPane, isPaneEnded, isPaneRestoring, isPaneUnsaved, paneContinuityNotice, paneRetryRefusal } from "../lib/paneContinuity";
+import { canRetryPane, isOwnerManagedPane, isPaneEnded, isPaneEndedByOwner, isPaneRestoring, isPaneUnsaved, paneContinuityNotice, paneRetryRefusal } from "../lib/paneContinuity";
 import {
   getPairedHostReachability,
   subscribePairedHostReachability,
@@ -252,7 +252,7 @@ export function TerminalPane({
     session.workspaceId,
     isSshSession && (isSpawning || (pendingLocal && session.recoveryState?.phase === "startFailed")),
   );
-  const remoteState = session.remoteConnectionState;
+  const remoteState = isSshSession && isPaneEndedByOwner(session) ? "expired" : session.remoteConnectionState;
   const openElsewhere = isSshSession && isOpenElsewhere(session);
   const recoveryState = openElsewhere ? { phase: "blocked" as const, reason: "CONTROL_CONFLICT" } : session.recoveryState;
   const isStartFailed = recoveryState?.phase === "startFailed" && !isSpawning;

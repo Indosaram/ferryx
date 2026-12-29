@@ -67,6 +67,11 @@ export function isPaneEnded(continuity: PaneContinuity | null | undefined): bool
   return continuity?.state === "failed" || continuity?.state === "interrupted";
 }
 
+/** The owner recorded that the process ended, and nothing brings it back. */
+export function isPaneEndedByOwner(session: Pick<TerminalSession, "continuity" | "lifecycle">): boolean {
+  return session.lifecycle === "exited" && session.continuity?.reason === OWNER_ENDED_REASON;
+}
+
 export function findReplacementRow<Row extends { continuity?: PaneContinuity | null }>(
   rows: readonly Row[],
   lostSessionId: string,
