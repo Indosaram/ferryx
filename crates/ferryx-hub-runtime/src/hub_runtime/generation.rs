@@ -166,9 +166,9 @@ async fn start_pane_sessions(
             pool: pool.clone(),
             state_dir: data_dir.join("command-guard"),
             search_path: std::env::var_os("PATH").unwrap_or_default(),
-            owner_memory: ferryx_hub::supervisor::memory_name_for(&hosted_bot_or_default()),
         },
-    ));
+    )
+    .with_owner_memory(ferryx_hub::supervisor::memory_name_for(&hosted_bot_or_default())));
     pane_host::install(Some(Arc::clone(&launcher)));
     let sessions = Arc::new(pane_session::PaneSessions::new(
         pool.clone(),

@@ -64,7 +64,7 @@ pub enum PanePermission {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "camelCase")]
 pub enum AgentMemory {
-    /// The owner's one named memory identity ([`GuardContext::owner_memory`]), the same in every
+    /// The owner's one named memory identity ([`PaneLauncher::with_owner_memory`]), the same in every
     /// folder and on every computer. The owner's sessions only.
     Owner,
     /// What the agent remembers in that folder, as when the owner starts it there himself:
@@ -79,7 +79,7 @@ pub enum AgentMemory {
 /// The agent whose own memory a launch can bind (`MAHO_MEMORY_HOME` and its project config).
 pub const MEMORY_AGENT: &str = "maho";
 /// The named memory identity of the default bot's owner sessions
-/// ([`crate::supervisor::MEMORY_NAME`]); another bot's is its own ([`GuardContext::owner_memory`]).
+/// ([`crate::supervisor::MEMORY_NAME`]); another bot's is its own ([`PaneLauncher::with_owner_memory`]).
 pub const OWNER_MEMORY_AGENT: &str = crate::supervisor::MEMORY_NAME;
 
 /// One pane to open.
@@ -339,10 +339,6 @@ pub struct GuardContext {
     pub state_dir: PathBuf,
     /// The `PATH` an agent gets without the guard.
     pub search_path: OsString,
-    /// The named memory identity of the owner's sessions: the one the earlier supervisor core of
-    /// this bot remembered under ([`crate::supervisor::memory_name_for`]), so the owner's pane
-    /// session keeps what it learned.
-    pub owner_memory: String,
 }
 
 /// One guarded pane: what its guard is renewed with.
@@ -365,6 +361,8 @@ pub struct LaunchedGuarded {
 pub struct PaneLauncher {
     host: Arc<dyn PaneHost>,
     guard: GuardContext,
+    /// The named memory identity of the owner's sessions ([`Self::with_owner_memory`]).
+    owner_memory: String,
     /// Daemon session id of each pane it guards.
     panes: Mutex<HashMap<String, Guarded>>,
 }
@@ -374,8 +372,17 @@ impl PaneLauncher {
         Self {
             host,
             guard,
+            owner_memory: OWNER_MEMORY_AGENT.to_owned(),
             panes: Mutex::default(),
         }
+    }
+
+    /// Names the owner's memory identity: the one the earlier supervisor core of this bot
+    /// remembered under ([`crate::supervisor::memory_name_for`]), so the owner's pane session
+    /// keeps what it learned. [`OWNER_MEMORY_AGENT`] (the default bot's) until set.
+    pub fn with_owner_memory(mut self, name: String) -> Self {
+        self.owner_memory = name;
+        self
     }
 
     pub fn host(&self) -> &Arc<dyn PaneHost> {
@@ -475,7 +482,7 @@ impl PaneLauncher {
                 };
                 tokio::fs::create_dir_all(&config).await.map_err(failed)?;
                 let document =
-                    serde_json::json!({ "memory": { "agent": self.guard.owner_memory.as_str() } });
+                    serde_json::json!({ "memory": { "agent": self.owner_memory.as_str() } });
                 tokio::fs::write(config.join("omo.jsonc"), document.to_string())
                     .await
                     .map_err(failed)?;

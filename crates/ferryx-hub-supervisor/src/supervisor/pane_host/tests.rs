@@ -248,7 +248,6 @@ pub fn launcher(pool: &SqlitePool, dir: &TempDir, host: Arc<FakeHost>) -> PaneLa
             pool: pool.clone(),
             state_dir: dir.0.clone(),
             search_path: std::env::join_paths([dir.0.join("bin")]).expect("path"),
-            owner_memory: super::OWNER_MEMORY_AGENT.to_owned(),
         },
     )
 }
