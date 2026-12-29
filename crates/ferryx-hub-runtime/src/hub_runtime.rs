@@ -77,6 +77,7 @@ pub use setup::{
 };
 
 pub mod agent_home;
+pub mod agent_login;
 pub mod bridge;
 pub mod checkpoint;
 pub mod cli;

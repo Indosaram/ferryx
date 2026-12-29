@@ -1,0 +1,465 @@
+//! Keeps the login of a private agent folder ([`super::agent_home`]) and the owner's in step.
+//!
+//! A rotating login (maho's `"type": "oauth"` entry) is spent by its refresh: whichever side
+//! refreshes first holds the only live refresh token, so the other side's copy dies with it. Each
+//! provider entry of the two `auth.json` files is therefore carried both ways, the one refreshed
+//! last winning. maho stores no refresh time, but a refresh always moves `expires` (milliseconds)
+//! forward, so the entry with the later `expires` is the newer one; an equal or older one never
+//! replaces it. Only entries of the providers in the owner's file are touched: none is added to
+//! or removed from his file, and nothing else in it changes.
+//!
+//! - An API key (`"type": "api_key"`) does not rotate: the owner's is shared as it is.
+//! - An entry that cannot be compared (any other type, no finite `expires`, an account list whose
+//!   expiries are not all readable) is never shared with a pane for someone else, nor taken from
+//!   one, when it may be a rotating login: sharing it could log the owner out.
+//!
+//! Every write goes the way maho writes: under its lock (`auth.json.lock`, a folder made and
+//! removed), as a temporary file renamed over the store, with owner-only rights. The contents
+//! are never logged.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value};
+
+/// The login file of an agent folder.
+pub const AUTH_FILE: &str = "auth.json";
+
+/// maho's own lock timings (maho-core `lockfile_policy`): a lock older than this is abandoned,
+/// and a writer gives up after the retry budget.
+const LOCK_STALE: Duration = Duration::from_secs(30);
+const LOCK_BUDGET: Duration = Duration::from_millis(5_500);
+const LOCK_MIN_DELAY: Duration = Duration::from_millis(100);
+const LOCK_MAX_DELAY: Duration = Duration::from_secs(1);
+
+/// What a provider entry is, for sharing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Entry {
+    /// An API key: shared from the owner as it is.
+    Key,
+    /// A rotating login refreshed until `expires` (the latest expiry of the entry and its accounts).
+    Login(f64),
+    /// Not comparable: kept out of the pane's file.
+    Unknown,
+}
+
+fn classify(entry: &Value) -> Entry {
+    let Some(object) = entry.as_object() else {
+        return Entry::Unknown;
+    };
+    let expires = |value: &Value| {
+        value
+            .get("expires")
+            .and_then(Value::as_f64)
+            .filter(|at| at.is_finite())
+    };
+    match object.get("type").and_then(Value::as_str) {
+        Some("api_key") => Entry::Key,
+        Some("oauth") => {
+            let Some(mut latest) = expires(entry) else {
+                return Entry::Unknown;
+            };
+            for account in object
+                .get("accounts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                match (account.get("refresh").is_some(), expires(account)) {
+                    (_, Some(at)) => latest = latest.max(at),
+                    // An account whose refresh state is not readable cannot be compared.
+                    (true, None) => return Entry::Unknown,
+                    (false, None) => {}
+                }
+            }
+            Entry::Login(latest)
+        }
+        _ => Entry::Unknown,
+    }
+}
+
+/// What one pass changed and what it kept from the pane.
+#[derive(Debug, Default, PartialEq)]
+pub struct SyncReport {
+    /// Providers of the owner's file not shared with the pane, because their login cannot be
+    /// compared.
+    pub withheld: Vec<String>,
+    /// Providers the pane holds a login of after the pass.
+    pub shared: Vec<String>,
+    pub owner_changed: bool,
+    pub pane_changed: bool,
+}
+
+/// The two files after one pass of the rule in the module documentation.
+fn merge(
+    owner: &Map<String, Value>,
+    pane: &Map<String, Value>,
+) -> (Map<String, Value>, Map<String, Value>, SyncReport) {
+    let mut next_owner = owner.clone();
+    let mut next_pane = Map::new();
+    let mut report = SyncReport::default();
+    for (provider, mine) in owner {
+        match classify(mine) {
+            Entry::Key => {
+                next_pane.insert(provider.clone(), mine.clone());
+            }
+            Entry::Login(owner_expires) => {
+                let theirs = pane.get(provider);
+                let newer = theirs.filter(|theirs| {
+                    matches!(classify(theirs), Entry::Login(pane_expires) if pane_expires > owner_expires)
+                });
+                let winner = newer.unwrap_or(mine).clone();
+                next_owner.insert(provider.clone(), winner.clone());
+                next_pane.insert(provider.clone(), winner);
+            }
+            Entry::Unknown => {
+                report.withheld.push(provider.clone());
+                continue;
+            }
+        }
+        report.shared.push(provider.clone());
+    }
+    report.owner_changed = &next_owner != owner;
+    report.pane_changed = &next_pane != pane;
+    (next_owner, next_pane, report)
+}
+
+/// maho's lock of `file`: the folder `<file>.lock`, made to hold it and removed to free it.
+struct LockGuard(PathBuf);
+
+impl LockGuard {
+    fn acquire(file: &Path) -> std::io::Result<Self> {
+        let mut name = file.file_name().unwrap_or_default().to_os_string();
+        name.push(".lock");
+        let dir = file.with_file_name(name);
+        let started = Instant::now();
+        let mut delay = LOCK_MIN_DELAY;
+        loop {
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&dir)
+                        .and_then(|meta| meta.modified())
+                        .ok()
+                        .and_then(|at| at.elapsed().ok())
+                        .is_some_and(|age| age > LOCK_STALE);
+                    if stale {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        continue;
+                    }
+                    if started.elapsed() >= LOCK_BUDGET {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            format!("{} is held by another writer", dir.display()),
+                        ));
+                    }
+                    std::thread::sleep(delay.min(LOCK_BUDGET.saturating_sub(started.elapsed())));
+                    delay = (delay * 2).min(LOCK_MAX_DELAY);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+/// The entries of `file`; an absent file has none. `None` for a file that is not a JSON object,
+/// which is left as it is.
+fn read_entries(file: &Path) -> std::io::Result<Option<Map<String, Value>>> {
+    match std::fs::read(file) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            Ok(
+                match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
+                    Ok(Value::Object(entries)) => Some(entries),
+                    _ => None,
+                },
+            )
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Some(Map::new())),
+        Err(error) => Err(error),
+    }
+}
+
+/// Writes `entries` to `file` as maho does: a 0600 temporary file renamed over the store.
+fn write_entries(file: &Path, entries: &Map<String, Value>) -> std::io::Result<()> {
+    let staged = file.with_file_name(format!("{AUTH_FILE}.{}.tmp", std::process::id()));
+    let text = serde_json::to_string_pretty(&Value::Object(entries.clone()))
+        .map_err(std::io::Error::other)?;
+    let written =
+        std::fs::write(&staged, text).and_then(|()| super::agent_home::owner_only(&staged, 0o600));
+    if let Err(error) = written.and_then(|()| std::fs::rename(&staged, file)) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// One pass between the owner's agent folder `owner` and the private one `pane`, under both
+/// locks (the owner's first, always). Blocking.
+pub fn sync(owner: &Path, pane: &Path) -> std::io::Result<SyncReport> {
+    let owner_file = owner.join(AUTH_FILE);
+    let pane_file = pane.join(AUTH_FILE);
+    let _owner_lock = LockGuard::acquire(&owner_file)?;
+    let _pane_lock = LockGuard::acquire(&pane_file)?;
+    let Some(owner_entries) = read_entries(&owner_file)? else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the owner's auth.json is not a JSON object; nothing was shared",
+        ));
+    };
+    // A pane file that is not an object holds nothing worth keeping.
+    let pane_entries = read_entries(&pane_file)?.unwrap_or_default();
+    let (next_owner, next_pane, report) = merge(&owner_entries, &pane_entries);
+    if report.pane_changed || !pane_file.exists() {
+        write_entries(&pane_file, &next_pane)?;
+    }
+    if report.owner_changed {
+        write_entries(&owner_file, &next_owner)?;
+    }
+    Ok(report)
+}
+
+/// The reason a pane for someone else cannot start on `report`: no login of the owner's could be
+/// shared with it. `None` when one could.
+pub fn no_login(report: &SyncReport) -> Option<String> {
+    if !report.shared.is_empty() {
+        return None;
+    }
+    let withheld = report.withheld.join(", ");
+    Some(if withheld.is_empty() {
+        "the owner's agent has no login to share with a pane for someone else; sign in to maho on this computer first".to_owned()
+    } else {
+        format!(
+            "the owner's login ({withheld}) is in a form Ferryx cannot keep in step between his own agent and a pane for someone else, and sharing it could sign him out; add an API key login to maho on this computer to let such panes answer"
+        )
+    })
+}
+
+/// The pairs of folders kept in step while this hub runs, each with its watcher.
+static WATCHED: OnceLock<Mutex<BTreeMap<PathBuf, notify::RecommendedWatcher>>> = OnceLock::new();
+
+/// Keeps `pane`'s login in step with `owner`'s whenever either `auth.json` changes, from now on
+/// for the life of this hub process (once per private folder). The watcher reacts to the rename
+/// maho writes with; a pass that finds both in step writes nothing, so its own write ends there.
+pub fn watch(owner: &Path, pane: &Path) -> notify::Result<()> {
+    use notify::Watcher as _;
+    let mut watched = WATCHED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if watched.contains_key(pane) {
+        return Ok(());
+    }
+    let (owner_dir, pane_dir) = (owner.to_path_buf(), pane.to_path_buf());
+    let (owner_in, pane_in) = (owner_dir.clone(), pane_dir.clone());
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let Ok(event) = event else { return };
+        if matches!(event.kind, notify::EventKind::Access(_)) {
+            return;
+        }
+        let touches_login = event.paths.iter().any(|path| {
+            path.file_name().is_some_and(|name| name == AUTH_FILE)
+                && (path.parent() == Some(owner_in.as_path())
+                    || path.parent() == Some(pane_in.as_path()))
+        });
+        if touches_login {
+            if let Err(error) = sync(&owner_in, &pane_in) {
+                tracing::warn!(%error, "the login of the panes for others was not kept in step with the owner's");
+            }
+        }
+    })?;
+    watcher.watch(&owner_dir, notify::RecursiveMode::NonRecursive)?;
+    watcher.watch(&pane_dir, notify::RecursiveMode::NonRecursive)?;
+    watched.insert(pane_dir, watcher);
+    Ok(())
+}
+
+/// One pass for every private folder this hub keeps in step, as a pane ends. Blocking.
+pub fn sync_all(owner: &Path) {
+    let panes: Vec<PathBuf> = WATCHED
+        .get()
+        .map(|watched| {
+            watched
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .keys()
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    for pane in panes {
+        if let Err(error) = sync(owner, &pane) {
+            tracing::warn!(%error, "the login of the panes for others was not kept in step with the owner's");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn login(refresh: &str, expires: f64) -> Value {
+        json!({"type": "oauth", "access": format!("a-{refresh}"), "refresh": refresh, "expires": expires})
+    }
+
+    fn folders() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let owner = root.path().join("owner");
+        let pane = root.path().join("pane");
+        std::fs::create_dir_all(&owner).unwrap();
+        std::fs::create_dir_all(&pane).unwrap();
+        (root, owner, pane)
+    }
+
+    fn put(folder: &Path, value: Value) {
+        std::fs::write(folder.join(AUTH_FILE), value.to_string()).unwrap();
+    }
+
+    fn get(folder: &Path) -> Value {
+        serde_json::from_slice(&std::fs::read(folder.join(AUTH_FILE)).unwrap()).unwrap()
+    }
+
+    /// A login the pane refreshed reaches the owner, and the owner's refresh reaches the pane;
+    /// nothing else in the owner's file changes and no provider is added to it.
+    #[test]
+    fn a_refresh_on_either_side_reaches_the_other() {
+        let (_root, owner, pane) = folders();
+        put(
+            &owner,
+            json!({"anthropic": login("r1", 1000.0), "openai": {"type": "api_key", "key": "k"}, "note": {"type": "custom"}}),
+        );
+        sync(&owner, &pane).unwrap();
+        assert_eq!(
+            get(&pane),
+            json!({"anthropic": login("r1", 1000.0), "openai": {"type": "api_key", "key": "k"}})
+        );
+
+        let mut refreshed = get(&pane);
+        refreshed["anthropic"] = login("r2", 2000.0);
+        refreshed["extra"] = login("x", 9000.0);
+        put(&pane, refreshed);
+        let report = sync(&owner, &pane).unwrap();
+        assert!(report.owner_changed);
+        assert_eq!(
+            get(&owner),
+            json!({"anthropic": login("r2", 2000.0), "openai": {"type": "api_key", "key": "k"}, "note": {"type": "custom"}})
+        );
+        assert!(
+            get(&pane).get("extra").is_none(),
+            "the pane holds no login the owner has not"
+        );
+
+        let mut owner_side = get(&owner);
+        owner_side["anthropic"] = login("r3", 3000.0);
+        put(&owner, owner_side);
+        sync(&owner, &pane).unwrap();
+        assert_eq!(get(&pane)["anthropic"], login("r3", 3000.0));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for folder in [&owner, &pane] {
+                let mode = std::fs::metadata(folder.join(AUTH_FILE))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+        }
+    }
+
+    /// An older or equally old login never replaces a valid one, in either direction.
+    #[test]
+    fn an_older_login_never_wins() {
+        let (_root, owner, pane) = folders();
+        put(&owner, json!({"anthropic": login("new", 5000.0)}));
+        put(&pane, json!({"anthropic": login("old", 4000.0)}));
+        let report = sync(&owner, &pane).unwrap();
+        assert!(!report.owner_changed);
+        assert_eq!(get(&owner)["anthropic"], login("new", 5000.0));
+        assert_eq!(get(&pane)["anthropic"], login("new", 5000.0));
+
+        put(&pane, json!({"anthropic": login("same", 5000.0)}));
+        sync(&owner, &pane).unwrap();
+        assert_eq!(get(&owner)["anthropic"], login("new", 5000.0));
+        assert_eq!(get(&pane)["anthropic"], login("new", 5000.0));
+    }
+
+    /// A login whose refresh state cannot be read is kept out of the pane and never taken from
+    /// it, and a pane with no shareable login says why; an API key is always shared.
+    #[test]
+    fn a_login_that_cannot_be_compared_is_not_shared() {
+        let (_root, owner, pane) = folders();
+        let odd = json!({"type": "oauth", "access": "a", "refresh": "r"});
+        let pooled = json!({"type": "oauth", "access": "a", "refresh": "r", "expires": 10.0, "accounts": [{"name": "x", "refresh": "y"}]});
+        put(&owner, json!({"anthropic": odd, "openai-codex": pooled}));
+        put(&pane, json!({"anthropic": login("p", 99_999.0)}));
+        let report = sync(&owner, &pane).unwrap();
+        assert_eq!(report.withheld, ["anthropic", "openai-codex"]);
+        assert_eq!(get(&pane), json!({}));
+        assert_eq!(
+            get(&owner)["anthropic"],
+            odd,
+            "never replaced from the pane"
+        );
+        let reason = no_login(&report).expect("no login to start on");
+        assert!(reason.contains("anthropic") && reason.contains("openai-codex"));
+
+        put(
+            &owner,
+            json!({"anthropic": odd, "openai": {"type": "api_key", "key": "k"}}),
+        );
+        let report = sync(&owner, &pane).unwrap();
+        assert_eq!(report.shared, ["openai"]);
+        assert_eq!(no_login(&report), None);
+    }
+
+    /// Passes run while maho holds its lock wait for it, and passes from several threads at once
+    /// leave both files whole and equal, the newest login kept.
+    #[test]
+    fn concurrent_passes_and_a_held_lock_keep_both_files_whole() {
+        let (_root, owner, pane) = folders();
+        put(&owner, json!({"anthropic": login("o", 1000.0)}));
+        put(&pane, json!({"anthropic": login("p", 2000.0)}));
+        let held = owner.join(format!("{AUTH_FILE}.lock"));
+        std::fs::create_dir(&held).unwrap();
+        let passes: Vec<_> = (0..4)
+            .map(|_| {
+                let (owner, pane) = (owner.clone(), pane.clone());
+                std::thread::spawn(move || sync(&owner, &pane))
+            })
+            .collect();
+        // The holder writes its own refresh under the lock, then frees it, as maho does.
+        let holder = {
+            let owner = owner.clone();
+            std::thread::spawn(move || {
+                write_entries(
+                    &owner.join(AUTH_FILE),
+                    &json!({"anthropic": login("held", 3000.0)})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                )
+                .unwrap();
+                std::fs::remove_dir(&held).unwrap();
+            })
+        };
+        holder.join().unwrap();
+        for pass in passes {
+            pass.join().unwrap().unwrap();
+        }
+        assert_eq!(get(&owner)["anthropic"], login("held", 3000.0));
+        assert_eq!(get(&pane)["anthropic"], login("held", 3000.0));
+        assert!(!owner.join(format!("{AUTH_FILE}.lock")).exists());
+        assert!(!pane.join(format!("{AUTH_FILE}.lock")).exists());
+    }
+}

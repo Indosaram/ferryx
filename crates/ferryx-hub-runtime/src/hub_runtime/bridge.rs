@@ -1476,10 +1476,14 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
             })?;
             let cwd = launch.cwd.clone();
             let resume = launch.resume.clone();
-            ferryx_foundation::blocking::run_blocking(move || {
-                private
+            let logins = ferryx_foundation::blocking::run_blocking(move || {
+                let logins = private
                     .prepare(&cwd, resume.as_deref())
-                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
+                // A refresh on either side reaches the other while the pane lives.
+                super::agent_login::watch(&private.owner, &private.home)
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
+                Ok(logins)
             })
             .await
             .map_err(|error| {
@@ -1488,6 +1492,9 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
                     format!("the pane's private agent folder could not be made: {error}"),
                 )
             })?;
+            if let Some(reason) = super::agent_login::no_login(&logins) {
+                return Err(PaneError::new(AGENT_UNSUPPORTED, reason));
+            }
         }
         let workspace = self
             .lane_workspace(&pane_workspace_root(launch))
@@ -1754,6 +1761,15 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
         self.client
             .close_terminal(session_id)
             .await
-            .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))
+            .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?;
+        // A login a pane for others refreshed in its last moments reaches the owner.
+        if let Some(owner) = ferryx_hub::meta::supervisor::agent_dir() {
+            let _ = ferryx_foundation::blocking::run_blocking(move || {
+                super::agent_login::sync_all(&owner);
+                Ok(())
+            })
+            .await;
+        }
+        Ok(())
     }
 }
