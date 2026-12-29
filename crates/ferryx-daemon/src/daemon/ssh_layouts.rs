@@ -179,11 +179,14 @@ fn rename_backend_ids(tabs: &mut [m::SharedTab], names: &HashMap<String, String>
     }
 }
 
-/// `cwd` as the target means it. A session its owner started can name a directory relative to the
-/// repository, and the target's platform decides what is absolute, not this one's.
+/// The target's platform decides what is absolute, not this one's.
+fn is_target_absolute(cwd: &str) -> bool {
+    cwd.starts_with(['/', '\\']) || cwd.as_bytes().get(1) == Some(&b':')
+}
+
+/// `cwd` of a session outside any managed worktree, which can be relative to the repository.
 fn target_path(repo_root: &str, cwd: &str) -> PathBuf {
-    let absolute = cwd.starts_with(['/', '\\']) || cwd.as_bytes().get(1) == Some(&b':');
-    if absolute {
+    if is_target_absolute(cwd) {
         return PathBuf::from(cwd);
     }
     let relative = cwd.strip_prefix("./").unwrap_or(cwd);
@@ -199,16 +202,14 @@ fn target_path(repo_root: &str, cwd: &str) -> PathBuf {
 impl DaemonSessionService {
     /// Finds where the panes without a folder run: in the session list of the daemon behind them,
     /// else in the layout they were saved in. After a restart of this daemon, and for a pane
-    /// adopted from another desktop, nothing here recorded it. A pane that is being closed, or
-    /// that its target's complete list no longer has, is over and left out; one that stays
-    /// unknown keeps no folder.
+    /// adopted from another desktop, nothing here recorded it. A pane that its target's complete
+    /// list no longer has is over and left out, and so is one that nothing places while its close
+    /// is on the way; any other that stays unknown keeps no folder.
     pub(super) async fn locate_ssh_panes(
         &self,
         workspace_id: &str,
         panes: &mut Vec<WorkspacePane>,
     ) {
-        let closing = self.close_intents().await;
-        panes.retain(|pane| !closing.iter().any(|intent| intent.names(&pane.id)));
         let (store, workspace) = (self.ssh_store_path.clone(), workspace_id.to_owned());
         let repo_root = ferryx_foundation::blocking::run_blocking(move || {
             crate::ssh::projects::resolve(&store, &workspace)
@@ -268,11 +269,15 @@ impl DaemonSessionService {
                 continue;
             };
             pane.owner_session_id = Some(row.target.session_id.clone());
-            pane.worktree_slug = row.worktree.as_ref().map(|worktree| worktree.slug.clone());
-            pane.cwd = repo_root
-                .as_deref()
-                .filter(|_| !row.cwd.is_empty())
-                .map(|root| target_path(root, &row.cwd));
+            pane.worktree.clone_from(&row.worktree);
+            pane.cwd = if row.worktree.is_some() {
+                is_target_absolute(&row.cwd).then(|| PathBuf::from(&row.cwd))
+            } else {
+                repo_root
+                    .as_deref()
+                    .filter(|_| !row.cwd.is_empty())
+                    .map(|root| target_path(root, &row.cwd))
+            };
         }
         panes.retain(|pane| !over.contains(&pane.id));
 
@@ -282,20 +287,28 @@ impl DaemonSessionService {
             .iter()
             .filter(|layout| layout.workspace_id == workspace_id)
         {
-            // An external checkout travels as a digest, which names no folder.
-            let (cwd, slug) = match layout.worktree_key.as_deref() {
+            let (cwd, key) = match layout.worktree_key.as_deref() {
                 Some("main") => (repo_root.as_deref().map(PathBuf::from), None),
-                Some(key) => (None, key.strip_prefix("wt:").map(str::to_owned)),
-                None => (None, None),
+                key => (None, key.map(str::to_owned)),
             };
             let shown = backend_ids(&mut layout.tabs.clone());
             for pane in panes.iter_mut().filter(|pane| {
-                pane.cwd.is_none() && pane.worktree_slug.is_none() && shown.contains(&pane.id)
+                pane.cwd.is_none()
+                    && pane.worktree.is_none()
+                    && pane.layout_key.is_none()
+                    && shown.contains(&pane.id)
             }) {
                 pane.cwd.clone_from(&cwd);
-                pane.worktree_slug.clone_from(&slug);
+                pane.layout_key.clone_from(&key);
             }
         }
+        let closing = self.close_intents().await;
+        panes.retain(|pane| {
+            pane.cwd.is_some()
+                || pane.worktree.is_some()
+                || pane.layout_key.is_some()
+                || !closing.iter().any(|intent| intent.names(&pane.id))
+        });
     }
 
     /// The daemon that owns the documents of `workspace_id`. Only a workspace that no paired host

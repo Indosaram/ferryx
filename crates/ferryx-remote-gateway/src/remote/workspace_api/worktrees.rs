@@ -412,11 +412,11 @@ async fn end_left_panes(services: Arc<MachineServices>, workspace: String, path:
     close_each(&ids, |id| sessions.end_pane(id)).await;
 }
 
-/// Gives every pane its close even when another one fails. False when any of them did.
+/// Gives every pane its close even when another one fails, and answers the failures.
 pub(super) async fn close_each<'a, F>(
     panes: &'a [String],
     mut close: impl FnMut(&'a str) -> F,
-) -> bool
+) -> Vec<String>
 where
     F: std::future::Future<Output = Result<(), String>>,
 {
@@ -424,15 +424,15 @@ where
     for id in panes {
         closes.push(close(id));
     }
-    let mut all = true;
+    let mut failures = Vec::new();
     let answers = futures_util::future::join_all(closes).await;
     for (id, answer) in panes.iter().zip(answers) {
         if let Err(error) = answer {
             tracing::warn!(session_id = %id, %error, "a pane of a deleted worktree could not be closed");
-            all = false;
+            failures.push(error);
         }
     }
-    all
+    failures
 }
 
 pub async fn read(

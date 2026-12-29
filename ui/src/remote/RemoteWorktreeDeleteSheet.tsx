@@ -60,6 +60,7 @@ const SSH_REFUSAL_COPY: Record<string, string> = {
   WORKTREE_LOCKED: "This worktree is locked on the SSH host. Unlock it there, then try again.",
   WORKTREE_PANES_UNKNOWN: "Your computer can't tell where one of this project's terminals runs, so nothing was closed or deleted. Check that the SSH host is reachable, or close that terminal, then try again.",
   WORKTREE_PANES_CHANGED: "The terminals in this worktree changed since you opened this sheet, so it wasn't deleted. Open it again to see them.",
+  WORKTREE_PANES_CLOSING: "The SSH host hasn't confirmed yet that this worktree's terminals are closed, so it wasn't deleted. Try again in a moment.",
   WORKTREE_PANE_CLOSE_FAILED: "Some terminals in this worktree couldn't be closed, so it wasn't deleted. Check that the SSH host is reachable, then try again.",
 };
 

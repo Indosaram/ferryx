@@ -1,5 +1,5 @@
 use super::*;
-use crate::machine_backend::WorkspacePane;
+use crate::machine_backend::{WorkspacePane, CLOSE_UNCONFIRMED};
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use ferryx_ssh::{ipc_ssh, worktree::RemoteWorktree};
 use serde::Deserialize;
@@ -18,29 +18,50 @@ pub struct SshWorktreeTarget {
     session_ids: Vec<String>,
 }
 
+/// A managed checkout in the host's own listing.
+#[derive(Debug, PartialEq)]
+struct Checkout {
+    path: String,
+    identity: WorktreeIdentity,
+    /// Another checkout listed there has the same slug, so the slug alone names neither.
+    slug_shared: bool,
+}
+
 /// The one checkout of the host's own listing on this managed branch. The caller never names a path.
-async fn listed_path(store: PathBuf, target: &SshWorktreeTarget) -> Result<String, String> {
+async fn listed_checkout(store: PathBuf, target: &SshWorktreeTarget) -> Result<Checkout, String> {
     let rows = ipc_ssh::list_remote_worktrees(store, target.workspace_id.clone())
         .await
         .map_err(|cause| refusal(cause, "MACHINE_SERVICE_UNAVAILABLE"))?;
     let (ws_id, slug) = (target.ws_id.clone(), target.slug.clone());
-    ferryx_foundation::blocking::run_blocking(move || Ok(managed_path(rows, &ws_id, &slug)))
+    ferryx_foundation::blocking::run_blocking(move || Ok(managed_checkout(rows, &ws_id, &slug)))
         .await
         .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".to_owned())?
         .ok_or_else(|| "WORKTREE_NOT_FOUND".to_owned())
 }
 
-fn managed_path(rows: Vec<RemoteWorktree>, ws_id: &str, slug: &str) -> Option<String> {
-    rows.into_iter()
+fn managed_checkout(rows: Vec<RemoteWorktree>, ws_id: &str, slug: &str) -> Option<Checkout> {
+    let named: Vec<(String, String)> = rows
+        .into_iter()
         // The first porcelain row is the repository's main checkout.
         .skip(1)
-        .find(|row| {
-            row.branch
+        .filter_map(|row| {
+            let (ws, name) = row
+                .branch
                 .as_deref()
-                .and_then(ferryx_foundation::worktree_naming::parse_known_branch)
-                .is_some_and(|(ws, name)| ws == ws_id && name == slug)
+                .and_then(ferryx_foundation::worktree_naming::parse_known_branch)?;
+            (name == slug).then(|| (ws.to_string(), row.path.clone()))
         })
-        .map(|row| row.path)
+        .collect();
+    let slug_shared = named.len() > 1;
+    let (ws_id, path) = named.into_iter().find(|(ws, _)| ws == ws_id)?;
+    Some(Checkout {
+        path,
+        identity: WorktreeIdentity {
+            ws_id,
+            slug: slug.to_owned(),
+        },
+        slug_shared,
+    })
 }
 
 fn refusal(cause: IpcError, otherwise: &str) -> String {
@@ -81,31 +102,71 @@ fn is_within(cwd: &std::path::Path, checkout: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// The `ext:` key a layout of `checkout` is saved under: `worktreePathDigest` in the UI's
+/// `layoutSync.ts`.
+fn external_layout_key(checkout: &str) -> String {
+    let windows = checkout.starts_with(r"\\?\")
+        || (checkout.as_bytes().get(1) == Some(&b':')
+            && matches!(checkout.as_bytes().get(2), Some(b'/' | b'\\')));
+    let canonical = if windows {
+        let path = checkout.replace('\\', "/").to_lowercase();
+        let path = match path.strip_prefix("//?/unc/") {
+            Some(share) => format!("//{share}"),
+            None => path.strip_prefix("//?/").unwrap_or(&path).to_owned(),
+        };
+        path.trim_end_matches('/').to_owned()
+    } else {
+        checkout.trim_end_matches('/').to_owned()
+    };
+    let hash = |seed: u32| {
+        canonical.encode_utf16().fold(seed, |hash, unit| {
+            (hash ^ u32::from(unit)).wrapping_mul(0x0100_0193)
+        })
+    };
+    format!("ext:{:08x}{:08x}", hash(0x811c_9dc5), hash(0x9e37_79b9))
+}
+
+/// Whether `pane` is in `checkout`; `None` when nothing tells.
+fn is_in_checkout(pane: &WorkspacePane, checkout: &Checkout) -> Option<bool> {
+    let in_folder = pane
+        .cwd
+        .as_deref()
+        .map(|cwd| is_within(cwd, &checkout.path));
+    if let Some(worktree) = &pane.worktree {
+        return Some(*worktree == checkout.identity || in_folder == Some(true));
+    }
+    if in_folder.is_some() {
+        return in_folder;
+    }
+    let key = pane.layout_key.as_deref()?;
+    match key.strip_prefix("wt:") {
+        Some(slug) if slug != checkout.identity.slug => Some(false),
+        Some(_) => (!checkout.slug_shared).then_some(true),
+        None => key
+            .starts_with("ext:")
+            .then(|| key == external_layout_key(&checkout.path)),
+    }
+}
+
 /// This computer's panes in a checkout of the SSH host. One pane whose place nobody knows refuses
 /// the whole answer, since it could be in there.
 fn in_checkout(
-    mut panes: Vec<WorkspacePane>,
-    checkout: &str,
-    slug: &str,
+    panes: Vec<WorkspacePane>,
+    checkout: &Checkout,
 ) -> Result<Vec<WorkspacePane>, String> {
-    if panes
-        .iter()
-        .any(|pane| pane.cwd.is_none() && pane.worktree_slug.is_none())
-    {
-        return Err("WORKTREE_PANES_UNKNOWN".to_owned());
+    let mut inside = Vec::new();
+    for pane in panes {
+        if is_in_checkout(&pane, checkout).ok_or("WORKTREE_PANES_UNKNOWN")? {
+            inside.push(pane);
+        }
     }
-    // The folder decides: a worktree of another project copy can carry the same name.
-    panes.retain(|pane| match pane.cwd.as_deref() {
-        Some(cwd) => is_within(cwd, checkout),
-        None => pane.worktree_slug.as_deref() == Some(slug),
-    });
-    Ok(panes)
+    Ok(inside)
 }
 
 async fn panes_in(
     state: &RemoteGatewayState,
     target: &SshWorktreeTarget,
-    checkout: &str,
+    checkout: &Checkout,
 ) -> Result<Vec<WorkspacePane>, String> {
     let services = state.machine_services.as_ref();
     let panes = services
@@ -113,14 +174,14 @@ async fn panes_in(
         .sessions
         .workspace_panes(&target.workspace_id)
         .await?;
-    in_checkout(panes, checkout, &target.slug)
+    in_checkout(panes, checkout)
 }
 
 /// The panes a delete ends, refused when the person who confirmed it was not told of one.
 async fn named_panes_in(
     state: &RemoteGatewayState,
     target: &SshWorktreeTarget,
-    checkout: &str,
+    checkout: &Checkout,
 ) -> Result<Vec<WorkspacePane>, String> {
     let panes = panes_in(state, target, checkout).await?;
     if panes
@@ -144,8 +205,11 @@ async fn end_panes(state: &RemoteGatewayState, panes: Vec<WorkspacePane>) -> Res
     let services = state.machine_services.as_ref();
     let sessions = &services.ok_or("MACHINE_SERVICE_UNAVAILABLE")?.sessions;
     let ids: Vec<String> = panes.into_iter().map(|pane| pane.id).collect();
-    if worktrees::close_each(&ids, |id| sessions.end_pane(id)).await {
+    let failures = worktrees::close_each(&ids, |id| sessions.end_pane(id)).await;
+    if failures.is_empty() {
         Ok(())
+    } else if failures.iter().all(|failure| failure == CLOSE_UNCONFIRMED) {
+        Err("WORKTREE_PANES_CLOSING".to_owned())
     } else {
         Err("WORKTREE_PANE_CLOSE_FAILED".to_owned())
     }
@@ -212,10 +276,10 @@ pub async fn delete_status(
     };
     let preview = async {
         let store = store(&state)?;
-        let path = listed_path(store.clone(), &target).await?;
-        let panes = panes_in(&state, &target, &path).await?;
+        let checkout = listed_checkout(store.clone(), &target).await?;
+        let panes = panes_in(&state, &target, &checkout).await?;
         let live: Vec<String> = panes.into_iter().map(|pane| pane.id).collect();
-        ipc_ssh::preview_remote_worktree_delete(store, target.workspace_id.clone(), path)
+        ipc_ssh::preview_remote_worktree_delete(store, target.workspace_id.clone(), checkout.path)
             .await
             .map(|preview| (preview, live))
             .map_err(|cause| refusal(cause, "MACHINE_SERVICE_UNAVAILABLE"))
@@ -252,14 +316,16 @@ pub async fn delete(
     };
     let removal = async {
         let store = store(&state)?;
-        let path = listed_path(store.clone(), &target).await?;
+        let checkout = listed_checkout(store.clone(), &target).await?;
+        let path = &checkout.path;
         let workspace = &target.workspace_id;
         // Asked before anything is removed or closed.
-        let doomed: Vec<String> = named_panes_in(&state, &target, &path)
+        let doomed: Vec<String> = named_panes_in(&state, &target, &checkout)
             .await?
             .into_iter()
             .map(|pane| pane.id)
             .collect();
+        let closing = AtomicBool::new(false);
         let attempt = || {
             ipc_ssh::delete_remote_worktree(
                 store.clone(),
@@ -284,13 +350,25 @@ pub async fn delete(
                     return Err("DIRTY_WORKTREE".to_owned());
                 }
             }
-            let panes = named_panes_in(&state, &target, &path).await?;
+            let panes = named_panes_in(&state, &target, &checkout).await?;
             if !can_release(&panes, holder.as_deref()) {
                 return Err("WORKTREE_BUSY".to_owned());
             }
-            end_panes(&state, panes).await
+            match end_panes(&state, panes).await {
+                // The owner may still answer while the removal is tried again.
+                Err(code) if code == "WORKTREE_PANES_CLOSING" => {
+                    closing.store(true, Ordering::Relaxed);
+                    Ok(())
+                }
+                ended => ended,
+            }
         };
-        remove_released(attempt, release).await?;
+        if let Err(code) = remove_released(attempt, release).await {
+            if code == "WORKTREE_BUSY" && closing.load(Ordering::Relaxed) {
+                return Err("WORKTREE_PANES_CLOSING".to_owned());
+            }
+            return Err(code);
+        }
         // Panes that held no lock would come back in a folder that is gone.
         let services = state.machine_services.as_ref();
         let sessions = &services.ok_or("MACHINE_SERVICE_UNAVAILABLE")?.sessions;
@@ -326,6 +404,17 @@ mod tests {
         }
     }
 
+    fn checkout(path: &str, ws_id: &str, slug_shared: bool) -> Checkout {
+        Checkout {
+            path: path.into(),
+            identity: WorktreeIdentity {
+                ws_id: ws_id.into(),
+                slug: "feat".into(),
+            },
+            slug_shared,
+        }
+    }
+
     #[test]
     fn only_a_listed_linked_checkout_on_the_managed_branch_is_deletable() {
         let rows = || {
@@ -335,12 +424,23 @@ mod tests {
             ]
         };
         assert_eq!(
-            managed_path(rows(), "ssh-ab", "feat").as_deref(),
-            Some("/repo/.ferryx-worktrees/ssh-ab/feat")
+            managed_checkout(rows(), "ssh-ab", "feat"),
+            Some(checkout(
+                "/repo/.ferryx-worktrees/ssh-ab/feat",
+                "ssh-ab",
+                false
+            ))
         );
-        assert_eq!(managed_path(rows(), "ssh-ab", "main-checkout"), None);
-        assert_eq!(managed_path(rows(), "ssh-cd", "feat"), None);
-        assert_eq!(managed_path(rows(), "ssh-ab", "/repo/elsewhere"), None);
+        assert_eq!(managed_checkout(rows(), "ssh-ab", "main-checkout"), None);
+        assert_eq!(managed_checkout(rows(), "ssh-cd", "feat"), None);
+        assert_eq!(managed_checkout(rows(), "ssh-ab", "/repo/elsewhere"), None);
+
+        let mut twice = rows();
+        twice.push(row("/repo/.ferryx-worktrees/ws-2/feat", "ferryx/ws-2/feat"));
+        assert_eq!(
+            managed_checkout(twice, "ws-2", "feat"),
+            Some(checkout("/repo/.ferryx-worktrees/ws-2/feat", "ws-2", true))
+        );
     }
 
     fn locked(holder: Option<&str>) -> IpcError {
@@ -398,7 +498,8 @@ mod tests {
         let pane = |owner: Option<&str>| WorkspacePane {
             id: "pane".into(),
             cwd: None,
-            worktree_slug: None,
+            worktree: None,
+            layout_key: None,
             owner_session_id: owner.map(str::to_owned),
         };
         assert!(can_release(&[pane(Some("a")), pane(Some("b"))], Some("b")));
@@ -415,41 +516,64 @@ mod tests {
     }
 
     #[test]
-    fn a_pane_of_unknown_place_refuses_and_a_saved_worktree_places_one() {
-        let pane = |id: &str, cwd: Option<&str>, slug: Option<&str>| WorkspacePane {
-            id: id.into(),
-            cwd: cwd.map(PathBuf::from),
-            worktree_slug: slug.map(str::to_owned),
+    fn a_pane_is_placed_by_its_worktree_then_its_folder_then_its_layout() {
+        let feat = checkout("/repo/wt/feat", "ws-1", false);
+        let pane = |cwd: Option<&str>, worktree: Option<(&str, &str)>, key: Option<&str>| {
+            let pane = WorkspacePane {
+                id: "pane".into(),
+                cwd: cwd.map(PathBuf::from),
+                worktree: worktree.map(|(ws_id, slug)| WorktreeIdentity {
+                    ws_id: ws_id.into(),
+                    slug: slug.into(),
+                }),
+                layout_key: key.map(str::to_owned),
+                owner_session_id: None,
+            };
+            is_in_checkout(&pane, &feat)
+        };
+        assert_eq!(pane(None, Some(("ws-1", "feat")), None), Some(true));
+        assert_eq!(pane(None, Some(("ws-2", "feat")), None), Some(false));
+        assert_eq!(pane(None, Some(("ws-1", "other")), None), Some(false));
+        assert_eq!(pane(Some("/repo/wt/feat/src"), None, None), Some(true));
+        assert_eq!(pane(Some("/repo"), None, None), Some(false));
+        assert_eq!(pane(None, None, Some("wt:feat")), Some(true));
+        assert_eq!(pane(None, None, Some("wt:feat-2")), Some(false));
+        let key = external_layout_key("/repo/wt/feat/");
+        assert_eq!(pane(None, None, Some(&key)), Some(true));
+        assert_eq!(pane(None, None, Some("ext:0000000000000000")), Some(false));
+        assert_eq!(pane(None, None, None), None);
+
+        let shared = checkout("/repo/wt/feat", "ws-1", true);
+        let saved = WorkspacePane {
+            id: "saved".into(),
+            cwd: None,
+            worktree: None,
+            layout_key: Some("wt:feat".into()),
             owner_session_id: None,
         };
-        let known = || {
-            vec![
-                pane("folder", Some("/repo/wt/feat/src"), None),
-                pane("layout", None, Some("feat")),
-                pane("main", Some("/repo"), None),
-                pane("other", None, Some("feat-2")),
-            ]
-        };
-        let ids = |panes: Vec<WorkspacePane>| {
-            let ids = panes.into_iter().map(|pane| pane.id);
-            ids.collect::<Vec<_>>()
-        };
-        let inside = in_checkout(known(), "/repo/wt/feat", "feat").map(ids);
-        assert_eq!(inside, Ok(vec!["folder".to_owned(), "layout".to_owned()]));
-
-        let mut lost = known();
-        lost.push(pane("lost", None, None));
         assert_eq!(
-            in_checkout(lost, "/repo/wt/feat", "feat").map(ids),
+            in_checkout(vec![saved], &shared).map(|panes| panes.len()),
             Err("WORKTREE_PANES_UNKNOWN".to_owned())
         );
+    }
+
+    /// The values the UI's `worktreePathDigest` gives for the same paths.
+    #[test]
+    fn an_external_layout_key_is_the_one_the_desktop_saves_under() {
+        assert_eq!(
+            external_layout_key("/repo/wt/feat"),
+            "ext:a02f472d64efd099"
+        );
+        for spelled in [r"C:\Repo\wt\Feat", r"\\?\c:\repo\wt\feat\"] {
+            assert_eq!(external_layout_key(spelled), "ext:7b5d2652bc11432e");
+        }
     }
 
     #[tokio::test]
     async fn a_failed_close_skips_no_other_pane() {
         let panes = ["first", "second", "third"].map(str::to_owned);
         let tried = std::cell::RefCell::new(Vec::new());
-        let all = worktrees::close_each(&panes, |id| {
+        let failures = worktrees::close_each(&panes, |id| {
             tried.borrow_mut().push(id.to_owned());
             async move {
                 if id == "first" {
@@ -460,8 +584,10 @@ mod tests {
             }
         })
         .await;
-        assert!(!all);
+        assert_eq!(failures, ["refused"]);
         assert_eq!(*tried.borrow(), panes);
-        assert!(worktrees::close_each(&panes, |_| async { Ok(()) }).await);
+        assert!(worktrees::close_each(&panes, |_| async { Ok(()) })
+            .await
+            .is_empty());
     }
 }

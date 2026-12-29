@@ -235,13 +235,19 @@ pub struct MachineClose<'a> {
     pub check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
 }
 
+/// `end_pane`: the close is saved and will be sent again, but the pane's owner has not answered it.
+pub const CLOSE_UNCONFIRMED: &str = "PANE_CLOSE_UNCONFIRMED";
+
 /// A pane of one project, with or without a process.
 pub struct WorkspacePane {
     pub id: String,
     /// Where the pane was opened. Unknown for an SSH pane whose target did not answer.
     pub cwd: Option<PathBuf>,
-    /// The managed worktree it was opened in, when its owner's list or a saved layout names one.
-    pub worktree_slug: Option<String>,
+    /// The managed worktree its SSH target opened it in. The target tells the folder of such a pane
+    /// relative to that worktree, so `cwd` is then set only when it was reported absolute.
+    pub worktree: Option<crate::remote::machine_protocol::WorktreeIdentity>,
+    /// The worktree key (`wt:` or `ext:`) of the saved layout it is in, when nothing else places it.
+    pub layout_key: Option<String>,
     /// The session of an SSH target's own daemon behind the pane, when it is known.
     pub owner_session_id: Option<String>,
 }

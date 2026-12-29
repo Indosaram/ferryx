@@ -274,6 +274,7 @@ fn status(code: &str) -> u16 {
         | "WORKTREE_PANES_UNKNOWN"
         | "WORKTREE_PANES_CHANGED"
         | "WORKTREE_PANE_CLOSE_FAILED"
+        | "WORKTREE_PANES_CLOSING"
         | "UNMERGED_BRANCH"
         | "WORKTREE_EXISTS"
         | "WORKTREE_REMOVED_BRANCH_RETAINED"

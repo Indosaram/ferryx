@@ -6320,7 +6320,8 @@ impl DaemonSessionService {
                         .map(|descriptor| descriptor.target.session_id),
                     id,
                     cwd: cwd.filter(|cwd| !cwd.as_os_str().is_empty()),
-                    worktree_slug: None,
+                    worktree: None,
+                    layout_key: None,
                 },
             )
             .collect();
@@ -6343,6 +6344,11 @@ impl DaemonSessionService {
         // A paired session's leaves go once its owner has answered.
         if closed.is_ok() && !crate::terminal::paired_runtime::Runtime::owns(&current) {
             self.remove_panes_of(vec![id.to_owned(), current]).await;
+        } else if closed.is_ok() {
+            let waiting = self.close_intents().await;
+            if waiting.iter().any(|intent| intent.names(&current)) {
+                return Err(ferryx_remote_gateway::machine_backend::CLOSE_UNCONFIRMED.into());
+            }
         }
         closed
     }
