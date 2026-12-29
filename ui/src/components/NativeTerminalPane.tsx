@@ -2049,8 +2049,10 @@ export function NativeTerminalPane({
     );
     if (isOutage) {
       recordTerminalInputDrop("outage");
-      if (isEnterInput(input) || isInterruptInput(input)) terminalInputQueue.endLostInput(targetSessionId);
-      else terminalInputQueue.markInputLost(targetSessionId);
+      // Held input has lost what follows it; the shared rule then says whether this ends the line.
+      discardHeldInput(targetSessionId);
+      if (!isEnterInput(input) && !isInterruptInput(input)) terminalInputQueue.markInputLost(targetSessionId);
+      terminalInputQueue.isTailOfLostLine(targetSessionId, input);
       setError("Input not sent: reconnecting");
       switchDebug("terminal.surface.input.dropped.outage", {
         backendSessionId: targetSessionId,
@@ -2324,6 +2326,7 @@ export function NativeTerminalPane({
       );
       if (isOutage) {
         recordTerminalInputDrop("outage");
+        discardHeldInput(targetSessionId);
         terminalInputQueue.markInputLost(targetSessionId);
         setError("Input not sent: reconnecting");
         return;
@@ -2372,7 +2375,7 @@ export function NativeTerminalPane({
           setError("Failed to paste into the terminal");
         });
     },
-    [createInputRecovery, giveUpOnOverflow, isTailOfLostInput, paneIdentity, remoteConnectionState, remoteGeneration, targetSessionId, visible],
+    [createInputRecovery, discardHeldInput, giveUpOnOverflow, isTailOfLostInput, paneIdentity, remoteConnectionState, remoteGeneration, targetSessionId, visible],
   );
 
   const sendImagePasteShortcut = useCallback(() => {
