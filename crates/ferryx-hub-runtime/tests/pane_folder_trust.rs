@@ -59,7 +59,14 @@ fn maho_launch(launch: &PaneLaunch) -> (Vec<String>, BTreeMap<String, String>) {
         Some(Path::new("/hub/mcp.json")),
     )
     .expect("maho starts with this profile");
-    (args, profile.env)
+    // What the daemon sets as it is: the hub variables (a profile variable arrives as a file).
+    let mut env: BTreeMap<String, String> = profile.hub_env.variables().into_iter().collect();
+    for server in &profile.mcp_servers {
+        if let Some((_, home)) = server.env.iter().find(|(name, _)| name == "HOME") {
+            env.insert(format!("mcp:{}:HOME", server.name), home.clone());
+        }
+    }
+    (args, env)
 }
 
 fn maho_args(launch: &PaneLaunch) -> Vec<String> {
@@ -160,6 +167,21 @@ async fn a_pane_in_a_folder_the_hub_made_starts_without_the_folder_question() {
             &channel_folder.to_string_lossy()
         ))
     );
+    // M3: the owner's home (skills, CLAUDE.md, git and ssh identity) is not the pane's.
+    assert_eq!(
+        folder("HOME"),
+        Some(role_root.join(AGENT_HOME_DIR).join("home")),
+        "{channel_env:?}"
+    );
+    assert_ne!(folder("HOME"), ferryx_hub::hub_env::home());
+    // The hub's own tool servers still run as the owner.
+    for (name, value) in channel_env.iter().filter(|(name, _)| name.starts_with("mcp:")) {
+        assert_eq!(
+            Some(PathBuf::from(value)),
+            ferryx_hub::hub_env::home(),
+            "{name}"
+        );
+    }
     assert!(
         channel_args.iter().any(|arg| arg == "--no-approve")
             && channel_args.iter().any(|arg| arg == "--mcp-config"),
@@ -167,7 +189,7 @@ async fn a_pane_in_a_folder_the_hub_made_starts_without_the_folder_question() {
     );
     // The owner's own work keeps his configuration.
     assert!(
-        !owner_env.contains_key("MAHO_CODING_AGENT_DIR"),
+        !owner_env.contains_key("MAHO_CODING_AGENT_DIR") && !owner_env.contains_key("HOME"),
         "{owner_env:?}"
     );
     assert!(

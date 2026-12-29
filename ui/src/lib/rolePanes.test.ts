@@ -4,8 +4,6 @@ import {
   hideRolePane,
   parseRolePane,
   readHiddenRolePanes,
-  rememberRolePaneTitles,
-  resetRolePaneTitlesForTest,
   rolePaneKey,
   rolePaneLabel,
   rolePanesBlockDelete,
@@ -94,12 +92,11 @@ describe("role panes in a worktree that is filed away or deleted", () => {
 });
 
 describe("readable channel names", () => {
-  beforeEach(() => resetRolePaneTitlesForTest());
-
-  it("names a channel pane by the title the hub's session list gives its address", () => {
-    expect(rolePaneLabel({ role: "channel", name: "slack:#eng" })).toBe("slack:#eng");
-    rememberRolePaneTitles([{ session: "eng", address: "slack:#eng", title: "#eng · Engineering" }]);
-    expect(rolePaneLabel({ role: "channel", name: "slack:#eng" })).toBe("#eng · Engineering");
-    expect(rolePaneLabel({ role: "supervisor" })).not.toBe("#eng · Engineering");
+  // The daemon lists a channel pane under the session title it was launched with
+  // (pane_session `title: row.title` -> daemon `RolePane.name`), never its address.
+  it("names a channel pane by the session title it was launched with", () => {
+    expect(rolePaneLabel({ role: "channel", name: "#eng" }, null, "en")).toBe("#eng");
+    expect(rolePaneLabel({ role: "channel", name: "Slack #C123" }, null, "en")).toBe("Slack #C123");
+    expect(rolePaneLabel({ role: "channel" }, null, "en")).toBe("Channel");
   });
 });

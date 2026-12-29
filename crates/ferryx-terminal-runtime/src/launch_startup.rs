@@ -206,7 +206,8 @@ pub fn validate_hub_env(env: &HubPaneEnv) -> Result<(), &'static str> {
         .iter()
         .chain(&env.memory_home)
         .map(String::as_str)
-        .chain(env.account_home.as_ref().map(|home| home.variable().1));
+        .chain(env.account_home.as_ref().map(|home| home.variable().1))
+        .chain(env.private_agent.iter().flat_map(|private| private.folders()));
     let functions = env.bash_functions.iter().all(|(name, body)| {
         !name.is_empty()
             && name

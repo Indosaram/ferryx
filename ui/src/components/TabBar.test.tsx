@@ -7,7 +7,6 @@ import type { ActivitySummary } from "../lib/activity";
 import { saveAdvancedFeatures } from "../lib/advancedFeatures";
 import type { AgentAccountProfile } from "../lib/agentAccounts";
 import { saveBrowserSettings, setChromiumEngineAvailable } from "../lib/browserSettings";
-import { rememberRolePaneTitles, resetRolePaneTitlesForTest } from "../lib/rolePanes";
 import { clearSleepingSessions } from "../lib/sessionLifecycle";
 import { saveShortcutOverrides } from "../lib/shortcutOverrides";
 import { formatBindingLabel, isMacShortcutPlatform } from "../lib/shortcuts";
@@ -432,22 +431,19 @@ describe("TabBar", () => {
     expect(onResetAgentState).toHaveBeenCalledWith("tab-a");
   });
 
-  it("names a channel pane's tab by the title the hub's session list gives it", () => {
-    rememberRolePaneTitles([{ session: "eng", address: "slack:#eng", title: "#eng · Engineering" }]);
+  it("names a channel pane's tab by the session title the daemon lists it under", () => {
     render(
       <TabBar
-        tabs={[terminalTab("tab-a", "slack:#eng")]}
+        tabs={[terminalTab("tab-a", "maho")]}
         activeTabId="tab-a"
         onActivate={vi.fn()}
         onClose={vi.fn()}
-        rolePaneOfTab={() => ({ pane: { role: "channel", name: "slack:#eng" }, running: true })}
+        rolePaneOfTab={() => ({ pane: { role: "channel", name: "#eng · Engineering" }, running: true })}
         onAdd={vi.fn()}
       />,
     );
 
     expect(getTab("#eng · Engineering")).toBeInTheDocument();
-    expect(screen.queryByText("slack:#eng")).toBeNull();
-    resetRolePaneTitlesForTest();
   });
 
   it("never offers Reset Agent State on a role pane's tab, whose agent state is the hub's", () => {
