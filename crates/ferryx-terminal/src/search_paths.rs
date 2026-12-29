@@ -4,10 +4,13 @@
 use std::env;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 static SEARCH_PATHS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+/// Set when the user has a login shell but it did not report its PATH in time.
+static LOGIN_PATH_MISSED: AtomicBool = AtomicBool::new(false);
 
 pub fn search_paths() -> &'static [PathBuf] {
     SEARCH_PATHS
@@ -23,14 +26,25 @@ pub fn search_paths() -> &'static [PathBuf] {
             if let Some(value) = env::var_os("PATH") {
                 push_all(value);
             }
-            if let Some(value) = login_shell_path() {
-                push_all(value);
+            match login_shell_path() {
+                Some(value) => push_all(value),
+                None if env::var("SHELL").is_ok_and(|shell| !shell.trim().is_empty()) => {
+                    LOGIN_PATH_MISSED.store(true, Ordering::Relaxed);
+                }
+                None => {}
             }
             // Probed last: a user-installed binary on PATH must always win over a bundle copy.
             append_bundle_fallback_dirs(&mut dirs, &platform_bundle_fallback_candidates());
             dirs
         })
         .as_slice()
+}
+
+/// True when `search_paths()` lacks the login shell's PATH: it is not resolved yet, or the login
+/// shell did not report it in time. A program missing from it may then still be on the PATH the
+/// shell a pane spawns through has.
+pub fn login_path_unknown() -> bool {
+    SEARCH_PATHS.get().is_none() || LOGIN_PATH_MISSED.load(Ordering::Relaxed)
 }
 
 /// `search_paths()` once it has been resolved, without ever resolving it: for a caller on a

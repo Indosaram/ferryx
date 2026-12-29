@@ -4,7 +4,8 @@
 use ferryx_agent_detect::registry::{self, Discovery};
 use ferryx_foundation::scoped_contracts::CanonicalProvider;
 pub use ferryx_terminal::search_paths::{
-    await_search_paths, prewarm_search_paths, resolve_binary, resolved_search_paths, search_paths,
+    await_search_paths, login_path_unknown, prewarm_search_paths, resolve_binary,
+    resolved_search_paths, search_paths,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -175,6 +176,32 @@ fn provider_history_roots_for(
         ),
     ]
 }
+/// Whether an agent's program is on this computer, as [`detect_agents`] finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentPresence {
+    Found,
+    Missing,
+    /// Not found, but the login shell's PATH is not known, so a pane's shell may still find it.
+    Unknown,
+}
+
+/// [`detect_agents`] for one program, telling a sure miss from one the search could not settle.
+/// Blocks on the login shell the first time; call it off the async runtime.
+pub fn agent_presence(name: &str) -> AgentPresence {
+    presence(
+        resolve_binary(name.trim(), search_paths()).is_some(),
+        login_path_unknown(),
+    )
+}
+
+fn presence(found: bool, login_path_unknown: bool) -> AgentPresence {
+    match (found, login_path_unknown) {
+        (true, _) => AgentPresence::Found,
+        (false, false) => AgentPresence::Missing,
+        (false, true) => AgentPresence::Unknown,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentDetection {
@@ -1449,6 +1476,24 @@ fn probe_stdout(tool: &str, command: &mut std::process::Command) -> Option<Vec<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_miss_is_sure_only_when_the_login_path_is_known() {
+        assert_eq!(presence(true, false), AgentPresence::Found);
+        assert_eq!(presence(true, true), AgentPresence::Found);
+        assert_eq!(presence(false, false), AgentPresence::Missing);
+        assert_eq!(presence(false, true), AgentPresence::Unknown);
+    }
+
+    #[test]
+    fn agent_presence_agrees_with_detect_agents() {
+        for name in [if cfg!(windows) { "cmd" } else { "sh" }, "definitely-not-a-real-binary-xyz"] {
+            let listed = detect_agents(&[name.to_owned()])[0].available;
+            let presence = agent_presence(name);
+            assert_eq!(presence == AgentPresence::Found, listed, "{name}");
+            assert_ne!(presence == AgentPresence::Missing, listed || login_path_unknown(), "{name}");
+        }
+    }
 
     /// An absolute override base on every target (`/o` is not absolute on Windows).
     fn abs(rel: &str) -> PathBuf {
