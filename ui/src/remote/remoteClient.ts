@@ -1,5 +1,5 @@
 import type { HostEndpoint } from "../state/remoteHostStore";
-import type { SessionCreateStartup } from "../lib/chatLaunchTypes";
+import { phoneOpener, type SessionCreateStartup } from "../lib/chatLaunchTypes";
 import { hostRouteKind } from "../lib/homeRelay";
 
 export {
@@ -18,6 +18,7 @@ export interface RemoteSessionCreateRequest {
   readonly inheritFromSessionId: string | null;
   readonly cwdRelative: string | null;
   readonly startup: SessionCreateStartup;
+  readonly opener?: "viewer";
 }
 
 export function buildRemoteSessionCreateRequest(args: {
@@ -28,6 +29,8 @@ export function buildRemoteSessionCreateRequest(args: {
   readonly cols?: number;
   readonly rows?: number;
   readonly startup?: SessionCreateStartup;
+  /** What the host said it supports. */
+  readonly capabilities?: readonly string[];
 }): RemoteSessionCreateRequest {
   const worktree = args.worktreeSlug
     ? { wsId: args.workspaceId, slug: args.worktreeSlug }
@@ -42,6 +45,7 @@ export function buildRemoteSessionCreateRequest(args: {
     inheritFromSessionId: null,
     cwdRelative: null,
     startup: args.startup ?? { kind: "shell" },
+    ...phoneOpener(args.capabilities),
   };
 }
 

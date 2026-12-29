@@ -1019,7 +1019,6 @@ export function startSshRecovery(options: {
   };
 }
 
-/** Another device controls the pane, so its machine refused this attach. */
 /** A pane that ended on its target but may be offered again there: read, never dialed. */
 function isCrashed(status: SshRecoveryStatus): boolean {
   return status.state === "expired" && status.continuity?.mayReturn === true;
@@ -1033,6 +1032,7 @@ function isOnlyAsked(status: SshRecoveryStatus): boolean {
   return isControlConflict(status) || isCrashed(status);
 }
 
+/** Another device controls the pane, so its machine refused this attach. */
 function isControlConflict(status: SshRecoveryStatus): boolean {
   return status.state === "disconnected" && status.failure?.message === "CONTROL_CONFLICT";
 }

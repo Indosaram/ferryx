@@ -108,6 +108,7 @@ import type {
   Worktree,
   WorktreeIdentity,
 } from "../lib/types";
+import { settledWithin } from "./layoutSync";
 import { createLayoutState, createTabForPaneContent, getFocusedGroupId, getGroupForTab, getTabsForGroup, layoutReducer, pruneTabWithoutSessions } from "./layout";
 import { collectLeafIds, type PaneDirection, type PaneView, type ResolvedSeam } from "./paneTree";
 import { moveTabIntoPaneSplit } from "./tabPaneDrop";
@@ -835,12 +836,6 @@ export const LANE_HOLDER_RETRY_MS = 30_000;
 export const LANE_HOLDER_RETRY_LOCK = "ferryx.lanes.holder-retry";
 /** How long a lane listing may go unanswered before it is given up and the next one can go out. */
 export const LANE_LISTING_TIMEOUT_MS = 10_000;
-
-function settledWithin(ready: Promise<void>, ms: number): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  return Promise.race([ready, new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })])
-    .finally(() => clearTimeout(timer));
-}
 
 /**
  * What `refreshLaneLifecycles` lists: every row the sidebar renders - the active project's

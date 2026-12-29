@@ -772,6 +772,8 @@ impl Operation {
             Self::CreateSession { request } => {
                 path = "sessions";
                 r.capability = Some(match request.startup {
+                    // A host that reads this key serves every startup below.
+                    _ if request.opener.is_some() => m::SESSION_OPENER_CAPABILITY,
                     m::Startup::AgentContinue { .. } => {
                         crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY
                     }

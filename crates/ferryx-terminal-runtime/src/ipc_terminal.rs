@@ -3036,6 +3036,7 @@ mod tests {
             cwd_relative: Some("sub".into()),
             startup: machine_protocol::Startup::Shell,
             shell: None,
+            opener: None,
         };
         apply_recovered_paired_workspace_id(&mut req, "fresh-ws-id", "new-req-id".into());
         assert_eq!(req.request_id, "new-req-id");

@@ -755,26 +755,31 @@ impl TaskLauncher for DaemonBridge {
                 return Err(error);
             }
         }
-        let OperationResult::CreateSession(session) = self
-            .paired(
-                &host,
-                Operation::CreateSession {
-                    request: m::CreateSessionRequest {
-                        request_id: uuid::Uuid::new_v4().to_string(),
-                        workspace_id,
-                        worktree: Some(worktree),
-                        worktree_path: None,
-                        cols: 100,
-                        rows: 32,
-                        inherit_from_session_id: None,
-                        cwd_relative: None,
-                        startup: m::Startup::Shell,
-                        shell: None,
-                    },
-                },
-            )
-            .await?
-        else {
+        let mut request = m::CreateSessionRequest {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            workspace_id,
+            worktree: Some(worktree),
+            worktree_path: None,
+            cols: 100,
+            rows: 32,
+            inherit_from_session_id: None,
+            cwd_relative: None,
+            startup: m::Startup::Shell,
+            shell: None,
+            opener: Some(m::SessionOpener::Supervisor),
+        };
+        let create = |request: &m::CreateSessionRequest| Operation::CreateSession {
+            request: request.clone(),
+        };
+        let created = match self.paired(&host, create(&request)).await {
+            // Refused before it was sent: a host from before the key existed starts it without.
+            Err(error) if error.to_string().starts_with("CAPABILITY_UNSUPPORTED") => {
+                request.opener = None;
+                self.paired(&host, create(&request)).await
+            }
+            created => created,
+        };
+        let OperationResult::CreateSession(session) = created? else {
             return Err(HubError::message(
                 "the paired host answered create session with another result",
             ));

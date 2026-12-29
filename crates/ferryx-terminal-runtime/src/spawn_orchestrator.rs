@@ -414,6 +414,7 @@ pub async fn spawn_terminal_headless<L: DaemonLifecycle>(
             cwd_relative: initial_cwd_relative,
             startup: paired_startup,
             shell: None,
+            opener: None,
         };
 
         let mut active_request_id = client_request_id.clone();
