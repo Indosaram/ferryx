@@ -566,6 +566,20 @@ async fn connection(context: &ListenContext) -> Option<Listener> {
                     }
                     super::slack_turn::serve_slack_delivery(pool).await;
                 }));
+                // Sessions of people and channels this bot no longer admits end now: their
+                // admission is read only here, when the bot starts.
+                match crate::supervisor::messages::installed() {
+                    Some(route) => {
+                        if let Err(error) =
+                            super::slack_turn::retire_removed(route.sessions(), &config).await
+                        {
+                            tracing::warn!(%error, "the sessions of removed slack people and channels were not retired; their tools already refuse them");
+                        }
+                    }
+                    None => tracing::info!(
+                        "the supervisor's message route is not running; the sessions of removed slack people and channels stay until the bot starts beside it, and their tools refuse them meanwhile"
+                    ),
+                }
                 if app {
                     // omo's missed-message backfill: answer what arrived while the hub was
                     // down, then reconcile every few minutes. It reads with the bot token.

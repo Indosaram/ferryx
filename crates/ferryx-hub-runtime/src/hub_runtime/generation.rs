@@ -54,6 +54,7 @@ impl Generation {
     /// message is never typed into a pane that is about to stop. [`Self::end`] follows.
     pub async fn stop_intake(&mut self) {
         self.supervisor.cancel_generation();
+        ferryx_hub::supervisor::command_guard::end_owner_waits();
         for task in &self.tasks {
             task.abort();
         }
@@ -88,6 +89,8 @@ impl Generation {
     /// runtime as the requests' one.
     pub async fn end(self) {
         self.supervisor.cancel_generation();
+        // A command waiting for the owner is refused now, not after its wait ran out.
+        ferryx_hub::supervisor::command_guard::end_owner_waits();
         let cancelled = ferryx_hub::supervisor_chat::cancel::cancel_all_active();
         if !ferryx_hub::supervisor_chat::drain_in_flight_turns(std::time::Duration::from_secs(5))
             .await
@@ -229,7 +232,6 @@ pub fn spawn_supervisor_dispatcher(
     supervisor: &Arc<ferryx_hub::supervisor::SupervisorRuntime>,
     idle: Arc<ferryx_hub::supervisor::receipts::IdleLedger>,
     mut converted: tokio::sync::watch::Receiver<bool>,
-    agent_host: Option<Arc<dyn ferryx_hub::supervisor::orchestration::AgentHost>>,
 ) -> tokio::task::JoinHandle<()> {
     // Each generation is one holder term: its fence reaches every daemon before a dispatch.
     let fence_gate = crate::agent_control::fence::dispatcher_fence_gate(
@@ -247,16 +249,12 @@ pub fn spawn_supervisor_dispatcher(
     .with_idle_ledger(idle)
     .with_fence_gate(fence_gate)
     .with_resource_probe(Arc::new(lane_launch::DaemonResourceProbe));
-    // Without a harness host, goals keep launching in panes.
-    if let Some(host) = agent_host {
-        let queue = ferryx_hub::supervisor::run_queue::RunQueue::new(
-            launch.hub.pool.clone(),
-            Arc::clone(supervisor),
-            host,
-        );
-        ferryx_hub::supervisor::owner_commands::install_run_queue(queue.clone());
-        dispatcher = dispatcher.with_run_queue(queue);
-    }
+    // Local work runs in worker panes on the agents the pane host lists; with none usable the goal
+    // waits with the reason.
+    let queue =
+        ferryx_hub::supervisor::run_queue::RunQueue::new(launch.hub.pool.clone(), Arc::clone(supervisor));
+    ferryx_hub::supervisor::owner_commands::install_run_queue(queue.clone());
+    dispatcher = dispatcher.with_run_queue(queue);
     // Lanes on a paired host are launched, checked and overseen through that host.
     ferryx_hub::paired_lane::install(Arc::new(paired_lane::PairedLanes(launch.bridge.clone())));
     let wake = supervisor.dispatch_wake();
@@ -278,7 +276,6 @@ pub fn spawn_supervisor_wakes(
     launch: &HubLaunch,
     supervisor: &Arc<ferryx_hub::supervisor::SupervisorRuntime>,
     judge_pool: ferryx_hub::goals::SqlitePool,
-    agent_host: Option<Arc<dyn ferryx_hub::supervisor::orchestration::AgentHost>>,
 ) -> tokio::task::JoinHandle<()> {
     let pool = launch.hub.pool.clone();
     // Settled runs are verified from their durable receipts: the deterministic state moves,
@@ -289,16 +286,14 @@ pub fn spawn_supervisor_wakes(
         ferryx_hub::judge::Judge::from_config(ferryx_hub::judge::typesafe_from_env())
             .with_pool(judge_pool),
     );
-    let mut driver = ferryx_hub::supervisor::completion::CompletionDriver::new(
+    let driver = ferryx_hub::supervisor::completion::CompletionDriver::new(
         pool.clone(),
         Arc::clone(supervisor),
         judge,
         launch.bridge.clone(),
         ferryx_hub::agent_control::LOCAL_HOST_ID,
-    );
-    if let Some(host) = agent_host {
-        driver = driver.with_agent_host(host);
-    }
+    )
+    .with_workers(ferryx_hub::supervisor::run_queue::Workers::default());
     let handler = std::sync::Arc::new(ferryx_hub::supervisor::completion::CompletionHandler::new(
         pool.clone(),
         driver,
@@ -645,10 +640,11 @@ pub async fn spawn_generation(
         }
         conversion_done.send_replace(true);
     })));
-    // The harness host and the core conversation on it; a hub that cannot start them still runs,
-    // and the core watchdog tells the owner.
+    // The harness host and the core conversation on it, for one-shot judgment and the model
+    // catalog; delegated work, reviews and jobs run in panes without it. A hub that cannot start
+    // it still runs, and the core watchdog tells the owner.
     let data_dir = ferryx_hub::supervisor_home::supervisor_home_in(&home_dir(), &bot);
-    let agent_host = match ferryx_hub::supervisor::core_agent::start(
+    match ferryx_hub::supervisor::core_agent::start(
         &launch.hub.pool,
         &data_dir,
         Arc::clone(&supervisor),
@@ -664,20 +660,17 @@ pub async fn spawn_generation(
                     state: Arc::clone(launch.server.remote_state()),
                 }));
             }
-            super::install_orchestration_host(Arc::clone(&host));
-            Some(host)
+            super::install_orchestration_host(host);
         }
         Err(error) => {
             tracing::error!(%error, "the supervisor core did not start");
-            None
         }
-    };
+    }
     tasks.push(spawn_supervisor_dispatcher(
         launch,
         &supervisor,
         idle,
         converted,
-        agent_host.clone(),
     ));
     let mut installed = Installed {
         paired: ferryx_hub::paired_lane::installed_host(),
@@ -693,7 +686,6 @@ pub async fn spawn_generation(
         launch,
         &supervisor,
         launch.hub.pool.clone(),
-        agent_host,
     ));
     tasks.push(spawn_claim_due_driver(launch, &supervisor));
     if let Some(autonomy) = panel_autonomy::installed_for(&launch.hub) {
@@ -823,7 +815,8 @@ pub async fn spawn_generation(
         Arc::clone(&supervisor),
         ferryx_hub::supervisor::core_tools::hub(),
         data_dir.join("secrets").join("core-tools").join("sessions"),
-    );
+    )
+    .with_admission(Arc::new(ferryx_hub::chat::intake::admits_principal));
     match ferryx_hub::supervisor::pane_tools::install(pane_tools).await {
         Ok((tools, _reconciled)) => {
             let (launcher, messages) =

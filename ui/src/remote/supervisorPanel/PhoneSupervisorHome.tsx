@@ -27,7 +27,6 @@ import {
   useSupervisorControls,
   type MenuItem,
 } from "../../components/supervisorPanel/controls";
-import { chatView, useServing } from "../../components/supervisorChat/composerKeep";
 import type { ChatFeedEntry } from "../../components/supervisorChat/SupervisorChatSurface";
 import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
 import { LogLine } from "../../components/supervisorPanel/ActionLog";
@@ -159,9 +158,6 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const pull = usePullToRefresh(scrollRef, props.onRefresh);
   const pullContent = pullContentProps(pull);
-
-  const serving = props.chat && !("direct" in props.chat) ? props.chat.serving : undefined;
-  useServing(serving?.botId ?? DEFAULT_BOT_ID, chatView("mobile", false), serving?.key ?? null);
 
   const [subview, setSubview] = useState<PhoneSupervisorSubview>("home");
   const [activeChatThreadId, setActiveChatThreadId] = useState<string | null>(props.chatThreadId ?? null);
@@ -950,7 +946,6 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
               ) : undefined
             }
             voicePort={props.noCall ? null : (props.voice?.port ?? null)}
-            hideEmptyThreadHeader
             nowMs={judgedNow}
           />
         ) : (

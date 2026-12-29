@@ -147,7 +147,7 @@ async fn fixture() -> Fixture {
     let runtime = SupervisorRuntime::of_test_thread();
     let guards = TempDir::new("run-queue-guards");
     let (workers, panes) = agent_panes::workers(host.clone(), &pool, &guards.0);
-    let mut queue = RunQueue::new(pool.clone(), Arc::clone(&runtime), host.clone())
+    let mut queue = RunQueue::new(pool.clone(), Arc::clone(&runtime))
         .with_panes(workers.launcher().expect("the test's panes"));
     queue.ended = Some(ended_tx);
     let dispatcher = Dispatcher::new(
@@ -354,6 +354,46 @@ async fn a_listing_that_recovers_within_a_minute_says_nothing() {
             .await
             .unwrap();
     assert_eq!(waiting, 0);
+}
+
+/// Work runs without the harness host: the agents come from the pane host, and with none
+/// installed the goal waits, says why, and nothing is launched.
+#[tokio::test]
+async fn with_no_agent_installed_the_goal_waits_with_the_reason_and_nothing_launches() {
+    use ferryx_hub_engine::supervisor::pane_host::tests::{launcher, FakeHost as PaneFake};
+    let f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    let panes = Arc::new(PaneFake::default());
+    let guards = TempDir::new("run-queue-no-agents");
+    let queue = RunQueue::new(f.pool.clone(), Arc::clone(&f.runtime))
+        .with_panes(Arc::new(launcher(&f.pool, &guards, Arc::clone(&panes))));
+    let dispatcher = Dispatcher::new(
+        f.pool.clone(),
+        Arc::clone(&f.runtime),
+        Arc::new(RecordingControl::observing()),
+        Arc::new(FixedLauncher::new("never-launched")),
+        LOCAL_HOST_ID,
+    )
+    .with_run_queue(queue);
+    let results = dispatcher.drain().await;
+    assert!(
+        matches!(results.as_slice(), [DispatchResult::Skipped { code, .. }] if code == RUN_QUEUED),
+        "{results:?}"
+    );
+    assert!(panes.state().launches.is_empty());
+    let reason: Option<String> = sqlx::query_scalar(
+        "SELECT queued_reason FROM supervisor_goal_runs WHERE goal_id = ? AND state = 'queued'",
+    )
+    .bind(&goal)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(
+        reason.as_deref().is_some_and(|why| why.starts_with(RUN_QUEUED)),
+        "{reason:?}"
+    );
+    let waiting = goal_of(&f.pool, &goal).await.unwrap().unwrap();
+    assert_eq!(waiting.run_state, RunState::Ready);
 }
 
 #[tokio::test]

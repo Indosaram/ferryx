@@ -31,8 +31,6 @@ pub mod slash;
 pub mod submitting_engine;
 pub mod telegram;
 #[cfg(feature = "hub-slack")]
-pub mod turn_approval;
-#[cfg(feature = "hub-slack")]
 pub mod turn_status;
 pub mod work_tools;
 

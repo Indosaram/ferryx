@@ -200,6 +200,31 @@ pub enum ChatOp {
     DeleteMcpServer {
         id: String,
     },
+    /// The supervisor's pane sessions and where each stands.
+    SupervisorSessions {},
+    /// The newest messages of one pane session: origin and state of each.
+    SupervisorMessages {
+        session: String,
+    },
+    /// Opens another session of the owner's.
+    SupervisorOpenSession {
+        title: String,
+    },
+    /// The agent, model and effort a session runs from its next idle moment.
+    SupervisorChoose {
+        session: String,
+        agent: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
+    /// One pane chat request (`{kind, requestId, params, ...}`) for a session, answered as
+    /// `{status, body}`.
+    SupervisorPane {
+        session: String,
+        request: serde_json::Value,
+    },
     /// Opens an ordinary agent pane on the holder that continues an owner's History thread.
     ContinueThread {
         thread_id: String,
@@ -231,6 +256,11 @@ impl ChatOp {
             Self::ListMcpServers {} => "listMcpServers",
             Self::UpsertMcpServer { .. } => "upsertMcpServer",
             Self::DeleteMcpServer { .. } => "deleteMcpServer",
+            Self::SupervisorSessions {} => "supervisorSessions",
+            Self::SupervisorMessages { .. } => "supervisorMessages",
+            Self::SupervisorOpenSession { .. } => "supervisorOpenSession",
+            Self::SupervisorChoose { .. } => "supervisorChoose",
+            Self::SupervisorPane { .. } => "supervisorPane",
             Self::ContinueThread { .. } => "continueThread",
         }
     }
@@ -259,6 +289,18 @@ impl ChatOp {
         matches!(
             self,
             Self::QueryMemories { .. } | Self::PutMemory { .. } | Self::ForgetMemory { .. }
+        )
+    }
+
+    /// Pane-session ops: answered by the holder's message route, not by the thread store.
+    pub fn is_supervisor_pane(&self) -> bool {
+        matches!(
+            self,
+            Self::SupervisorSessions {}
+                | Self::SupervisorMessages { .. }
+                | Self::SupervisorOpenSession { .. }
+                | Self::SupervisorChoose { .. }
+                | Self::SupervisorPane { .. }
         )
     }
 

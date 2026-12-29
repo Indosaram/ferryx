@@ -722,6 +722,7 @@ mod slack {
 
     pub(super) fn config() -> SlackTurnConfig {
         SlackTurnConfig {
+            owner: Some("UOWNER".into()),
             allowed_users: vec!["UOWNER".into()],
             free_channels: Vec::new(),
             allowed_channels: Vec::new(),
@@ -1030,37 +1031,6 @@ mod slack {
             .await,
             0
         );
-    }
-
-    #[tokio::test]
-    async fn s19_three_undeliverable_notices_in_a_minute_are_one_row() {
-        use ferryx_hub::chat::session::SessionKey;
-        use ferryx_hub::chat::slack_turn::{notify_ack_failure, AckNotice, SessionTurn};
-        let pool = ferryx_hub::storage::memory().await.unwrap();
-        let turn = |ts: &str| SessionTurn {
-            key: SessionKey::new("slack", None::<String>, "DBHV19", None::<String>, "UOWNER"),
-            reply_channel: Some("DBHV19".into()),
-            reply_thread: None,
-            status_ts: Some(ts.into()),
-            text: "deploy it".into(),
-        };
-        let never_acknowledged =
-            || -> ferryx_hub::Result<ferryx_hub::chat::turn_outcome::TurnOutcome> {
-                Err(ferryx_hub::HubError::message(
-                    ferryx_hub::chat::turn_outcome::TURN_START_ACK_TIMEOUT,
-                ))
-            };
-        assert!(matches!(
-            notify_ack_failure(&pool, &turn("1.0"), &never_acknowledged()).await,
-            Some(AckNotice::Queued(_))
-        ));
-        for ts in ["2.0", "3.0"] {
-            assert_eq!(
-                notify_ack_failure(&pool, &turn(ts), &never_acknowledged()).await,
-                Some(AckNotice::Duplicate)
-            );
-        }
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox").await, 1);
     }
 }
 
@@ -1397,7 +1367,7 @@ async fn s17_a_system_submit_with_push_waits_for_the_owner() {
 
 #[cfg(feature = "hub-telegram")]
 #[tokio::test]
-async fn s18_telegram_converses_with_the_owner_and_ignores_anyone_else() {
+async fn s18_telegram_hands_the_owner_to_the_supervisor_and_ignores_anyone_else() {
     use std::sync::Arc;
 
     use ferryx_hub::chat::owner_turn::Engine;
@@ -1426,15 +1396,11 @@ async fn s18_telegram_converses_with_the_owner_and_ignores_anyone_else() {
         (owner, stranger)
     })
     .await;
-    assert_eq!(owner, Handled::Conversed { posted: true });
+    // No message route runs in this test: the owner is told so, and the adapter's old engine
+    // never takes his words.
+    assert_eq!(owner, Handled::Refused);
     assert_eq!(stranger, Handled::Ignored);
-    let prompts = host.messages();
-    assert_eq!(
-        prompts.len(),
-        1,
-        "only the owner reached the core: {prompts:?}"
-    );
-    assert!(prompts[0].contains("what is running?"), "{prompts:?}");
+    assert!(host.messages().is_empty(), "{:?}", host.messages());
     let sent = calls_of(&calls, "sendMessage");
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0]["chat_id"], OWNER_ID.to_string());

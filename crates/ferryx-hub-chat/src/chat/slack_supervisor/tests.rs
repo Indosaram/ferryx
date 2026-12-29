@@ -1,12 +1,7 @@
 use super::*;
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-
-use async_trait::async_trait;
 use serde_json::json;
 
-use super::owner_turn::Conversation;
 use crate::chat::owner_reply::{claims_acceptance, render_reply, stalled_goal, NO_GOAL_NOTICE};
 use crate::chat::work_tools::ChatWorkTools;
 use crate::supervisor::admission::{ActorContext, OwnerChoices, SubmitOutcome};
@@ -16,11 +11,9 @@ use crate::supervisor::app_work::{
 use crate::supervisor::work_call::{WorkToolCall, WorkToolHandler, WorkToolRequest};
 use crate::supervisor::{goal_of, RunState};
 
-use crate::chat::owner_turn::{ENGINE_UNAVAILABLE_NOTICE, TEST_CONVERSATION};
 use crate::chat::slack::with_test_api;
-use crate::chat::slack_turn::{admit, handle, AllowBots};
+use crate::chat::slack_turn::{admit, AllowBots, SlackTurnConfig};
 use crate::chat::slack_web::mock::{serve_scripted, Calls};
-use crate::lanes::state::{insert_lane, transition as transition_lane, LaneStatus};
 use crate::supervisor::work_call::WorkerPreference;
 use crate::supervisor::{
     bind_channel, bind_project_host, create_project, ensure_identity, ChannelAddress,
@@ -58,210 +51,9 @@ fn slack_turn(
 
 const OWNER: &str = "slack:T1:UOWNER";
 const WORK: &str = "Create result.txt containing READY. Run the verifier.";
-const CLAIM: &str = "Done, I registered the task and started work.";
-
-/// The retained conversation as a stand-in: it records every turn and owner-ingest call,
-/// and when `submit` is set it calls the typed `submit` work tool the way the engine does.
-struct FakeConversation {
-    tools: ChatWorkTools,
-    submit: bool,
-    /// Whether a turn asks for its own status, before any submit.
-    status: bool,
-    /// Whether the turn can send a follow-up to running work as a correction, as the core
-    /// does; off unless the test builds a [`Self::correcting`] one.
-    corrects: bool,
-    reply: String,
-    fail: AtomicBool,
-    error: Mutex<Option<String>>,
-    /// When set, a turn signals it started and then runs until it is stopped.
-    block: Option<Arc<tokio::sync::Notify>>,
-    /// When set, after a submit that asked a question the turn recommends this option.
-    recommend: Option<usize>,
-    /// When set, a turn signals it once its tool calls are done and then runs until it is stopped.
-    hold: Option<Arc<tokio::sync::Notify>>,
-    /// Whether a turn fails once its tool calls are done.
-    fail_after: bool,
-    turns: AtomicUsize,
-    messages: Mutex<Vec<String>>,
-}
-
-impl FakeConversation {
-    fn new(pool: &SqlitePool, submit: bool, reply: &str) -> Arc<Self> {
-        Arc::new(Self {
-            tools: ChatWorkTools::new(
-                pool.clone(),
-                crate::supervisor::SupervisorRuntime::of_test_thread(),
-            ),
-            submit,
-            status: false,
-            corrects: false,
-            reply: reply.into(),
-            fail: AtomicBool::new(false),
-            error: Mutex::new(None),
-            block: None,
-            recommend: None,
-            hold: None,
-            fail_after: false,
-            turns: AtomicUsize::new(0),
-            messages: Mutex::new(Vec::new()),
-        })
-    }
-
-    /// A submitting conversation that corrects running work with a follow-up.
-    fn correcting(pool: &SqlitePool, reply: &str) -> Arc<Self> {
-        Arc::new(Self {
-            corrects: true,
-            ..Arc::into_inner(Self::new(pool, true, reply)).unwrap()
-        })
-    }
-
-    fn with_error(pool: &SqlitePool, error: &str) -> Arc<Self> {
-        Arc::new(Self {
-            tools: ChatWorkTools::new(
-                pool.clone(),
-                crate::supervisor::SupervisorRuntime::of_test_thread(),
-            ),
-            submit: false,
-            status: false,
-            corrects: false,
-            reply: String::new(),
-            fail: AtomicBool::new(false),
-            error: Mutex::new(Some(error.to_owned())),
-            block: None,
-            recommend: None,
-            hold: None,
-            fail_after: false,
-            turns: AtomicUsize::new(0),
-            messages: Mutex::new(Vec::new()),
-        })
-    }
-
-    /// A conversation whose turns never finish on their own; `started` fires per turn.
-    fn blocking(pool: &SqlitePool, started: Arc<tokio::sync::Notify>) -> Arc<Self> {
-        Arc::new(Self {
-            tools: ChatWorkTools::new(
-                pool.clone(),
-                crate::supervisor::SupervisorRuntime::of_test_thread(),
-            ),
-            submit: false,
-            status: false,
-            corrects: false,
-            reply: String::new(),
-            fail: AtomicBool::new(false),
-            error: Mutex::new(None),
-            block: Some(started),
-            recommend: None,
-            hold: None,
-            fail_after: false,
-            turns: AtomicUsize::new(0),
-            messages: Mutex::new(Vec::new()),
-        })
-    }
-
-    fn turns(&self) -> usize {
-        self.turns.load(Ordering::SeqCst)
-    }
-
-    fn messages(&self) -> Vec<String> {
-        self.messages.lock().unwrap().clone()
-    }
-}
-
-#[async_trait]
-impl Conversation for FakeConversation {
-    async fn converse(
-        &self,
-        scope: &ConversationScope,
-        turn: u64,
-        message: &str,
-    ) -> Result<String, String> {
-        self.turns.fetch_add(1, Ordering::SeqCst);
-        self.messages.lock().unwrap().push(message.to_owned());
-        if let Some(err) = self.error.lock().unwrap().clone() {
-            return Err(err);
-        }
-        if self.fail.load(Ordering::SeqCst) {
-            return Err("provider: unavailable".into());
-        }
-        if let Some(started) = &self.block {
-            started.notify_one();
-            std::future::pending::<()>().await;
-        }
-        if self.status {
-            self.tools
-                .handle(WorkToolRequest {
-                    engine_corrects: self.corrects,
-                    request_id: "req-0".into(),
-                    scope: scope.clone(),
-                    turn: Some(turn),
-                    call: WorkToolCall::Status { goal_id: None },
-                })
-                .await
-                .map_err(|rejection| rejection.message)?;
-        }
-        if self.submit {
-            self.tools
-                .handle(WorkToolRequest {
-                    engine_corrects: self.corrects,
-                    request_id: "req-1".into(),
-                    scope: scope.clone(),
-                    turn: Some(turn),
-                    call: WorkToolCall::Submit {
-                        title: "Write result.txt".into(),
-                        requirements: vec![
-                            "result.txt contains READY | check: command [\"cargo\",\"test\"]"
-                                .into(),
-                        ],
-                        worker: WorkerPreference::Any,
-                        project: None,
-                        cwd: None,
-                        checks: Vec::new(),
-                    },
-                })
-                .await
-                .map_err(|rejection| rejection.message)?;
-            if let Some(option_index) = self.recommend {
-                let question_id: String = sqlx::query_scalar(
-                    "SELECT question_id FROM supervisor_questions WHERE status = 'open' ORDER BY created_at DESC LIMIT 1",
-                )
-                .fetch_one(&self.tools.pool)
-                .await
-                .map_err(|error| error.to_string())?;
-                self.tools
-                    .handle(WorkToolRequest {
-                        engine_corrects: false,
-                        request_id: "req-2".into(),
-                        scope: scope.clone(),
-                        turn: Some(turn),
-                        call: WorkToolCall::RecommendOption {
-                            question_id,
-                            option_index,
-                            reason: "it holds the code".into(),
-                        },
-                    })
-                    .await
-                    .map_err(|rejection| rejection.message)?;
-            }
-        }
-        if let Some(done) = &self.hold {
-            done.notify_one();
-            std::future::pending::<()>().await;
-        }
-        if self.fail_after {
-            return Err("provider: unavailable".into());
-        }
-        // As the engine does at the end of a turn.
-        self.tools.finish_turn(scope, turn).await;
-        Ok(self.reply.clone())
-    }
-
-    fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
-        crate::supervisor::SupervisorRuntime::of_test_thread()
-    }
-}
-
 fn slack_config(allow_all_users: bool) -> SlackTurnConfig {
     SlackTurnConfig {
+        owner: Some("UOWNER".into()),
         allowed_users: vec!["UOWNER".into()],
         free_channels: Vec::new(),
         allowed_channels: Vec::new(),
@@ -302,14 +94,6 @@ async fn owner_pool_of(owner: &str) -> (SqlitePool, String, String) {
     (pool, identity.supervisor_id, project.project_id)
 }
 
-/// Each test uses its own DM channel: turns in flight are registered per conversation
-/// scope process-wide, and tests run concurrently.
-fn dm(user: &str, channel: &str, ts: &str, text: &str) -> Value {
-    json!({"team_id": "T1", "authorizations": [{"user_id": "UBOT"}], "event": {
-        "type": "message", "channel_type": "im", "team": "T1", "user": user,
-        "channel": channel, "ts": ts, "text": text}})
-}
-
 fn mention(user: &str, channel: &str, ts: &str, text: &str) -> Value {
     json!({"team_id": "T1", "authorizations": [{"user_id": "UBOT"}], "event": {
         "type": "app_mention", "team": "T1", "user": user,
@@ -348,9 +132,6 @@ fn thread_message(user: &str, channel: &str, ts: &str, root: &str, text: &str) -
         "type": "message", "team": "T1", "user": user, "channel": channel,
         "ts": ts, "thread_ts": root, "parent_user_id": "UOWNER", "text": text}})
 }
-
-const THREAD_ROOT: &str = "yakugaku에서 과거문 수집해줘";
-const THREAD_REPLY: &str = "project 폴더 밑에 있어";
 
 /// A goal admitted from the owner's Slack thread `root` of `channel`, then moved to
 /// `state` with `detail`. Returns its id.
@@ -435,85 +216,6 @@ async fn set_retry_count(pool: &SqlitePool, goal_id: &str, count: u32) {
         .execute(pool)
         .await
         .unwrap();
-}
-
-async fn reply_in_thread(
-    pool: &SqlitePool,
-    channel: &str,
-    root: &str,
-    ts: &str,
-    model: &str,
-) -> String {
-    let config = slack_config(false);
-    let fake = FakeConversation::new(pool, false, model);
-    let admitted = admit(
-        &config,
-        &thread_message("UOWNER", channel, ts, root, "어떻게 되고 있어?"),
-        "UBOT",
-        true,
-    )
-    .expect("owner thread reply admitted");
-    let (base, _calls) = serve_scripted("UBOT", Vec::new()).await;
-    with_test_api(base, "xoxb-test".into(), async {
-        try_handle(
-            &config,
-            pool,
-            &admitted,
-            "어떻게 되고 있어?",
-            None,
-            fake.as_ref(),
-        )
-        .await
-    })
-    .await
-    .expect("supervised")
-}
-
-/// The owner's mention in `channel` at `<ts>.000001`, then a follow-up in its thread, both
-/// through `fake`. Each test takes its own channel: turns are registered per scope.
-async fn mention_then_follow_up(
-    pool: &SqlitePool,
-    fake: Arc<FakeConversation>,
-    channel: &str,
-    ts: &str,
-) -> (Routed, Routed, Calls) {
-    let config = slack_config(false);
-    let conversation: Arc<dyn Conversation> = fake;
-    let root_ts = format!("{ts}.000001");
-    let root = mention("UOWNER", channel, &root_ts, WORK);
-    let follow = thread_message(
-        "UOWNER",
-        channel,
-        &format!("{ts}.000002"),
-        &root_ts,
-        "and the tests too",
-    );
-    let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
-    let (first, second) = with_test_api(base, "xoxb-test".into(), async {
-        TEST_CONVERSATION
-            .scope(conversation, async {
-                let first = admit(&config, &root, "UBOT", false).expect("owner mention");
-                let first_route = route(pool, &first).await.expect("owner-led thread");
-                assert!(handle(&config, pool, first).await);
-                let known = crate::chat::slack_turn::known_thread(pool, &follow).await;
-                let second = admit(&config, &follow, "UBOT", known).expect("thread reply");
-                let second_route = route(pool, &second).await.expect("bound thread");
-                assert!(handle(&config, pool, second).await);
-                (first_route, second_route)
-            })
-            .await
-    })
-    .await;
-    (first, second, calls)
-}
-
-async fn thread_sources(pool: &SqlitePool) -> Vec<String> {
-    sqlx::query_scalar(
-        "SELECT source_message_id FROM supervisor_requests ORDER BY source_message_id",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap()
 }
 
 async fn multi_project_pool() -> (SqlitePool, String, String, String) {

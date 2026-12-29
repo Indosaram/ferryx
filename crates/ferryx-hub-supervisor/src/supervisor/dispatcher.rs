@@ -3,8 +3,8 @@
 //! never transmits.
 //!
 //! With a [`RunQueue`] wired, a local worker runs in a `worker` pane the queue drives by request
-//! id ([`super::run_queue`]); the lane-launch path below serves paired hosts, panes the owner
-//! bound, and hubs without an agent host.
+//! id ([`super::run_queue`]); every hub generation wires one. The lane-launch path below serves
+//! paired hosts and panes the owner bound.
 //! A goal short of a slot, memory or disk stays `ready` with the reason and is offered again.
 //!
 //! It acts only on committed ready intents ([`ready_dispatches`]). For each one it:
@@ -350,7 +350,7 @@ impl Dispatcher {
         }
     }
 
-    /// Runs local workers on registered harnesses through `queue`.
+    /// Runs local workers in panes on the installed agents through `queue`.
     pub fn with_run_queue(mut self, queue: RunQueue) -> Self {
         self.queue = Some(queue);
         self

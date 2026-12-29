@@ -800,6 +800,9 @@ pub async fn start_supervisor(state: &RemoteGatewayState, by: &str) -> Result<bo
 /// whether to open the hub. Cron jobs claimed but not started are given back to the successor
 /// before the commit is answered ([`hand_over_cron`]).
 pub fn retire_for_handover() {
+    // A command waiting for the owner ends refused at once: on Windows its wait would keep the
+    // control pipe whose name the successor takes.
+    ferryx_hub::supervisor::command_guard::end_owner_waits();
     // The hub's own tasks first: from then on no scheduler pass claims anything.
     let hub = HUB_TASKS.retire();
     // The lease client is aborted with the other hub tasks, without a release: the handover

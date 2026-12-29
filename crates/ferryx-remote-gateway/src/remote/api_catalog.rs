@@ -181,6 +181,7 @@ const ROUTES: &[RouteEntry] = &[
     route("POST", "/api/v1/supervisor/chat/threads/{id}/turns/{requestId}/cancel", Device, "Cancel an in-flight supervisor chat turn."),
     route("POST", "/api/v1/supervisor/chat/threads/{id}/continue", Device, "Continue a History thread in an ordinary agent pane on the holder."),
     route("GET", "/api/v1/supervisor/chat/outbox", Device, "This machine's queued and failed chat sends."),
+    route("POST", "/api/v1/supervisor/chat/pane", Device, "The chat of the supervisor's pane sessions."),
     route("DELETE", "/api/v1/supervisor/chat/outbox/{requestId}", Device, "Discard one queued or failed chat send."),
     route("GET", "/api/v1/supervisor/harnesses", Device, "Registered supervisor harnesses (read-only)."),
     route("GET", "/api/v1/supervisor/harnesses/discover", Device, "Harness CLIs found on the holder's PATH."),

@@ -1113,6 +1113,49 @@ pub fn pane_profile(
     })
 }
 
+/// The agents installed on this computer, found the way the app's agent list finds them
+/// (`cmd_agents_detect`): the command a pane spawn of the agent runs, looked up on the search path.
+/// The supervisor's default agent comes first, so work that names none starts there.
+fn installed_agents() -> Vec<&'static crate::agent_detect::registry::AgentSpec> {
+    use crate::agent_detect::registry;
+    let mut ids: Vec<&'static str> = registry::ids().collect();
+    ids.sort_by_key(|id| *id != ferryx_hub::supervisor::pane_session::DEFAULT_AGENT);
+    ids.into_iter()
+        .filter_map(registry::by_id)
+        .filter(|spec| {
+            spec.command_names.first().is_some_and(|command| {
+                ferryx_scope::agent_discovery::detect_agents(&[(*command).to_owned()])
+                    .first()
+                    .is_some_and(|found| found.available)
+            })
+        })
+        .collect()
+}
+
+/// One installed agent as delegated work sees it: unavailable with the reason
+/// [`ferryx_hub::supervisor::pane_host::PaneHost::check_agent`] gives when it cannot run in a pane.
+fn listed_agent(
+    spec: &crate::agent_detect::registry::AgentSpec,
+    refusal: Option<ferryx_hub::supervisor::pane_host::PaneError>,
+) -> ferryx_hub::supervisor::orchestration::HarnessInfo {
+    use crate::agent_detect::registry::{self, LaunchCapability};
+    ferryx_hub::supervisor::orchestration::HarnessInfo {
+        id: spec.id.to_owned(),
+        label: spec.display_name.to_owned(),
+        available: refusal.is_none(),
+        unavailable_reason: refusal.map(|refusal| refusal.message),
+        // A correction is typed into the pane's running turn, whatever the agent.
+        steer: true,
+        resume: registry::resume_plan(spec.id).is_some(),
+        images: false,
+        mcp: registry::launch_capability(spec.id, LaunchCapability::PerLaunchMcp),
+        // Any model `lane_launch::model_args` can pass; the launch refuses the others.
+        models: Vec::new(),
+        permissions: Vec::new(),
+        efforts: Vec::new(),
+    }
+}
+
 #[async_trait]
 impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
     fn check_agent(
@@ -1167,6 +1210,38 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
             AGENT_UNSUPPORTED,
             format!("webhook text runs read-only, and {agent} has no proven read-only launch"),
         ))
+    }
+
+    async fn agents(
+        &self,
+    ) -> Result<
+        Vec<ferryx_hub::supervisor::orchestration::HarnessInfo>,
+        ferryx_hub::supervisor::pane_host::PaneError,
+    > {
+        use ferryx_hub::supervisor::pane_host::{PaneError, PaneHost as _, PANE_HOST_FAILED};
+        let installed = tokio::task::spawn_blocking(installed_agents)
+            .await
+            .map_err(|error| {
+                PaneError::new(PANE_HOST_FAILED, format!("the installed agents were not listed: {error}"))
+            })?;
+        Ok(installed
+            .into_iter()
+            .map(|spec| listed_agent(spec, self.check_agent(spec.id, None, None).err()))
+            .collect())
+    }
+
+    async fn account_env(
+        &self,
+        agent: &str,
+        account: &str,
+    ) -> Result<Vec<(String, String)>, ferryx_hub::supervisor::pane_host::PaneError> {
+        use ferryx_hub::supervisor::orchestration::AgentAccounts as _;
+        use ferryx_hub::supervisor::pane_host::{PaneError, AGENT_UNSUPPORTED, PANE_HOST_FAILED};
+        let (agent, account) = (agent.to_owned(), account.to_owned());
+        tokio::task::spawn_blocking(move || super::orchestration::StoredAccounts.env(&agent, &account))
+            .await
+            .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?
+            .map_err(|why| PaneError::new(AGENT_UNSUPPORTED, why))
     }
 
     async fn launch(

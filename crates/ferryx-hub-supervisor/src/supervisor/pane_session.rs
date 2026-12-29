@@ -833,6 +833,24 @@ impl PaneSessions {
         .await
     }
 
+    /// Closes the pane of a live channel, person or webhook session that has nothing to do,
+    /// keeping its conversation: the session goes idle and its next message resumes it
+    /// ([`Self::ensure`]). The caller makes sure no message of it is open. Returns whether a pane
+    /// was closed; owner sessions and sessions without a live pane are left alone.
+    pub async fn park(&self, session: &str) -> Result<bool, SessionError> {
+        let lock = self.lock_of(session);
+        let _held = lock.lock().await;
+        let row = self.load(session).await?;
+        if row.kind == SessionKind::Owner || row.state != SessionState::Live {
+            return Ok(false);
+        }
+        let Some(pane) = &row.pane else {
+            return Ok(false);
+        };
+        self.end_pane(session, pane).await?;
+        Ok(true)
+    }
+
     /// Ends `session` for good: its turn ends as stopped, its credential and its pane go. A
     /// pane that cannot be closed is reported, and the session stays retired all the same.
     pub async fn retire(&self, session: &str) -> Result<(), SessionError> {
@@ -994,6 +1012,11 @@ impl PaneSessions {
             };
             match self.launch(row, launch, true).await {
                 Ok(launched) => return Ok((launched, Some(conversation))),
+                // The conversation resumes later (its earlier pane may run, or its exit backoff
+                // runs): a new one now would run beside it or skip the backoff.
+                Err(error) if ferryx_foundation::role_pane_codes::resume_later(&error.code) => {
+                    return Err(error);
+                }
                 Err(error) => {
                     tracing::warn!(session = %row.session, %error, "the supervisor conversation did not resume; a new one is seeded");
                     attempt_error = Some(error);

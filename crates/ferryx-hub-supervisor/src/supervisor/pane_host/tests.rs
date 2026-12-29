@@ -31,6 +31,10 @@ pub struct FakeState {
     pub no_read_only: HashSet<String>,
     pub failing_launches: usize,
     pub failing_resumes: bool,
+    /// What [`PaneHost::agents`] lists.
+    pub agents: Vec<HarnessInfo>,
+    /// The sign-in variables per `(agent, account)`; any other pair is refused.
+    pub accounts: HashMap<(String, String), Vec<(String, String)>>,
 }
 
 impl FakeHost {
@@ -105,6 +109,27 @@ impl PaneHost for FakeHost {
             return Err(PaneError::new(AGENT_UNSUPPORTED, format!("{agent} has no proven read-only launch")));
         }
         Ok(())
+    }
+
+    async fn agents(&self) -> Result<Vec<HarnessInfo>, PaneError> {
+        Ok(self.state().agents.clone())
+    }
+
+    async fn account_env(
+        &self,
+        agent: &str,
+        account: &str,
+    ) -> Result<Vec<(String, String)>, PaneError> {
+        self.state()
+            .accounts
+            .get(&(agent.to_owned(), account.to_owned()))
+            .cloned()
+            .ok_or_else(|| {
+                PaneError::new(
+                    AGENT_UNSUPPORTED,
+                    format!("{agent} has no enabled account {account}"),
+                )
+            })
     }
 
     async fn launch(&self, launch: &PaneLaunch) -> Result<LaunchedPane, PaneError> {
