@@ -68,7 +68,7 @@ async fn admit(
     panes: &RolePanes,
     startup: &TerminalStartup,
 ) -> Result<Option<RoleSpawn>, IpcError> {
-    hub_launch(panes.admit(Some(startup), Some(LaunchRole::Supervisor))).await
+    from_this_daemon(panes.admit(Some(startup), Some(LaunchRole::Supervisor))).await
 }
 
 #[test]
@@ -174,11 +174,13 @@ async fn only_the_supervisor_resumes_its_pane() {
         .err()
         .expect("refused");
     assert_eq!(code(&refused), ROLE_PANE_HUB_ONLY);
-    assert!(panes
+    // A new role pane too: the role a request names is not who sent it (B2-1).
+    let fresh_refused = panes
         .admit(Some(&fresh()), Some(LaunchRole::Supervisor))
         .await
-        .expect("a new pane")
-        .is_some());
+        .err()
+        .expect("refused");
+    assert_eq!(code(&fresh_refused), ROLE_PANE_HUB_ONLY);
     assert!(panes
         .admit(Some(&resume("c-ui")), Some(LaunchRole::Worker))
         .await
@@ -210,21 +212,19 @@ async fn off_the_lease_only_this_daemons_job_pane_starts() {
     let panes = panes(&dir);
     pause_role_spawns();
     // The scheduler inside this daemon opens the pane of a job assigned to this computer.
-    let job = from_this_daemon(hub_launch(
-        panes.admit(Some(&fresh()), Some(LaunchRole::Job)),
-    ))
-    .await;
+    let job = from_this_daemon(panes.admit(Some(&fresh()), Some(LaunchRole::Job))).await;
     // Every other role pane is the supervisor's, even when this daemon asks for it.
     let mut others = Vec::new();
     for role in [LaunchRole::Supervisor, LaunchRole::Channel] {
         others.push(
-            from_this_daemon(hub_launch(panes.admit(Some(&fresh()), Some(role))))
+            from_this_daemon(panes.admit(Some(&fresh()), Some(role)))
                 .await
                 .err(),
         );
     }
     // A request that names the job role from outside this daemon is not the scheduler's.
-    let outside = hub_launch(panes.admit(Some(&fresh()), Some(LaunchRole::Job)))
+    let outside = panes
+        .admit(Some(&fresh()), Some(LaunchRole::Job))
         .await
         .err();
     let late = job
@@ -241,7 +241,7 @@ async fn off_the_lease_only_this_daemons_job_pane_starts() {
     for refused in others {
         assert_eq!(code(&refused.expect("refused")), ROLE_PANE_STANDBY);
     }
-    assert_eq!(code(&outside.expect("refused")), ROLE_PANE_STANDBY);
+    assert_eq!(code(&outside.expect("refused")), ROLE_PANE_HUB_ONLY);
 }
 
 #[test]
@@ -336,7 +336,7 @@ async fn a_resume_takes_the_session_of_the_pane_it_replaces() {
         .expect("write");
     assert_eq!(panes.resume_session_id(Some(&resume("c-move"))).await, None);
     assert_eq!(
-        hub_launch(panes.resume_session_id(Some(&resume("c-move")))).await,
+        from_this_daemon(panes.resume_session_id(Some(&resume("c-move")))).await,
         Some("s-old".to_owned())
     );
     let spawn = admit(&panes, &resume("c-move"))

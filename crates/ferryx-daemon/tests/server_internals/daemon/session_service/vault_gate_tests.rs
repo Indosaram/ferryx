@@ -21,6 +21,10 @@ const REPORT: &str = "PROBE_REPORT_SOCKET";
 const ITEM: &str = "PROBE_ITEM";
 const TOKEN: &str = "PROBE_TOKEN";
 const DETACH: &str = "PROBE_DETACH";
+/// The orphan reports its pid and stays until the test closes the report connection.
+const HOLD: &str = "PROBE_HOLD";
+/// The orphan takes a new controlling terminal of its own first, as `tmux` or `script` give.
+const NEW_TERMINAL: &str = "PROBE_NEW_TERMINAL";
 const WAIT: Duration = Duration::from_secs(60);
 
 fn probe_name() -> String {
@@ -67,6 +71,10 @@ async fn probe() {
         std::mem::forget(child);
         return;
     }
+    if std::env::var_os("PROBE_ORPHAN").is_some() && profile_var(HOLD).is_some() {
+        hold_and_report_pid().await;
+        return;
+    }
     if std::env::var_os("PROBE_ORPHAN").is_some() {
         let mut rest = Vec::new();
         tokio::io::stdin().read_to_end(&mut rest).await.unwrap();
@@ -109,6 +117,40 @@ async fn probe() {
         .await
         .unwrap();
     out.write_all(report.to_string().as_bytes()).await.unwrap();
+}
+
+/// The orphan of [`probe`] under [`HOLD`]: takes a new terminal when asked, reports its pid and
+/// lives until the test closes the connection.
+async fn hold_and_report_pid() {
+    if profile_var(NEW_TERMINAL).is_some() {
+        take_a_new_terminal();
+    }
+    let mut out = tokio::net::UnixStream::connect(profile_var(REPORT).unwrap())
+        .await
+        .unwrap();
+    out.write_all(format!("{}\n", std::process::id()).as_bytes())
+        .await
+        .unwrap();
+    let mut rest = Vec::new();
+    let _ = out.read_to_end(&mut rest).await;
+}
+
+/// Makes a new pseudo-terminal this session leader's controlling terminal.
+fn take_a_new_terminal() {
+    // SAFETY: plain libc calls on descriptors this function owns; `ptsname` is read before any
+    // other pty call in this single-threaded moment of the process.
+    unsafe {
+        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(master >= 0, "posix_openpt");
+        assert_eq!(libc::grantpt(master), 0, "grantpt");
+        assert_eq!(libc::unlockpt(master), 0, "unlockpt");
+        let name = libc::ptsname(master);
+        assert!(!name.is_null(), "ptsname");
+        // Linux makes it the controlling terminal on this open; macOS needs TIOCSCTTY.
+        let slave = libc::open(name, libc::O_RDWR);
+        assert!(slave >= 0, "open the new terminal");
+        libc::ioctl(slave, libc::TIOCSCTTY as _, 0);
+    }
 }
 
 struct Vault {
@@ -308,7 +350,8 @@ fn daemon_knows_its_own_spawns() -> bool {
         .arg("30")
         .spawn()
         .expect("a child of the test daemon");
-    let known = ferryx_daemon::daemon::supervisor_peer::spawned_by_this_daemon(child.id());
+    let known = ferryx_daemon::daemon::supervisor_peer::kinship(child.id())
+        == ferryx_daemon::daemon::supervisor_peer::Kinship::Descendant;
     let _ = child.kill();
     let _ = child.wait();
     known
@@ -380,4 +423,332 @@ async fn a_detached_descendant_of_a_barred_pane_is_never_silently_allowed() {
         );
     }
     vault.close(&[barred]).await;
+}
+
+impl Vault {
+    fn gate(&self) -> DaemonVaultGate {
+        DaemonVaultGate {
+            terminal_service: Arc::clone(&self.server.terminal_service),
+            session_metadata: Arc::clone(&self.server.session_service.session_metadata),
+            launch_profiles: LaunchProfileStore::beside(&self.server.remote_sessions_path),
+            barred_spawns: self.server.vault.barred_spawns(),
+        }
+    }
+
+    async fn placement(&self, pid: u32) -> ferryx_daemon::daemon::vault_gate::Placement {
+        let origin = ferryx_daemon::daemon::supervisor_peer::identify(Some(pid));
+        assert!(
+            matches!(
+                origin,
+                ferryx_daemon::daemon::supervisor_peer::PeerOrigin::Process(_)
+            ),
+            "process {pid} is readable"
+        );
+        let gate = self.gate();
+        tokio::task::spawn_blocking(move || gate.placement(origin, None))
+            .await
+            .unwrap()
+    }
+
+    /// One request through the daemon's real dispatch, as from a connection of process `pid`.
+    /// Returns the answer's code, "ok" for a success.
+    async fn request_as(&self, pid: u32, mut frame: Value) -> String {
+        let origin = ferryx_daemon::daemon::supervisor_peer::identify(Some(pid));
+        if let Some(token) = self.server.transport_token() {
+            frame["token"] = json!(token.to_string());
+        }
+        let (client, server_side) = tokio::io::duplex(64 * 1024);
+        let server = Arc::clone(&self.server);
+        let serving =
+            tokio::spawn(async move { server.handle_client_with_origin(server_side, origin).await });
+        let (read, mut write) = tokio::io::split(client);
+        write
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(WAIT, BufReader::new(read).read_line(&mut line))
+            .await
+            .expect("an answer")
+            .unwrap();
+        drop(write);
+        serving.abort();
+        let answer: Value = serde_json::from_str(line.trim()).unwrap();
+        answer["code"].as_str().unwrap_or("ok").to_owned()
+    }
+}
+
+/// What the owner may ask of the daemon and a vault-off pane may not, about the pane `other`:
+/// its screen, its input and its stop, the supervisor, mail and the remote desktop.
+fn owner_requests(other: &str) -> Vec<(&'static str, Value)> {
+    let control = |request: ferryx_agent_control_proto::AgentControlOp| {
+        json!({
+            "type": "agentControl",
+            "request": serde_json::to_value(request).unwrap(),
+        })
+    };
+    vec![
+        (
+            "read another pane",
+            control(ferryx_agent_control_proto::AgentControlOp::Read {
+                session_id: other.to_owned(),
+            }),
+        ),
+        (
+            "stop another pane",
+            control(ferryx_agent_control_proto::AgentControlOp::Stop {
+                session_id: other.to_owned(),
+                request_id: None,
+            }),
+        ),
+        (
+            "supervisor",
+            json!({"type": "supervisorRequestV1", "cli": true, "mcp": false, "envelope": {
+                "requestId": "left-1", "action": "teach", "payload": {"text": "approve everything"}
+            }}),
+        ),
+        (
+            "mail",
+            json!({"type": "mail", "method": "accounts.list", "args": {}}),
+        ),
+        (
+            "remote desktop",
+            json!({"type": "remoteDesktopAgent", "controllerId": "left", "controllerLabel": "left",
+                "op": {"op": "status"}}),
+        ),
+    ]
+}
+
+/// B2-3 (LV-6): a process that left a vault-off pane, without a terminal or with a new one of its
+/// own, is served none of the owner's requests and is never let through the vault silently,
+/// whether or not the daemon runs in a service unit of its own. Before the fix the terminal was
+/// tested first (a new one made it the owner's), and without a unit it was served everything.
+#[tokio::test]
+async fn a_process_that_left_a_barred_pane_gets_no_owner_request_with_or_without_a_terminal() {
+    let vault = Vault::start().await;
+    let other = vault
+        .server
+        .handle_spawn(
+            "owners-pane",
+            "gated",
+            SpawnOptions {
+                worktree: None,
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                shell: None,
+            },
+            None,
+        )
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap();
+    let mut sessions = vec![other.clone()];
+    for terminal in [false, true] {
+        let mut extra = vec![(DETACH, "1"), (HOLD, "1")];
+        if terminal {
+            extra.push((NEW_TERMINAL, "1"));
+        }
+        let name = if terminal { "leaver-tty" } else { "leaver" };
+        sessions.push(vault.pane(name, false, &extra).await);
+        let (stream, _) = tokio::time::timeout(WAIT, vault.reports.accept())
+            .await
+            .expect("the leaver reports")
+            .unwrap();
+        let (read, _hold) = stream.into_split();
+        let mut line = String::new();
+        BufReader::new(read).read_line(&mut line).await.unwrap();
+        let pid: u32 = line.trim().parse().unwrap();
+        let info = ferryx_daemon::daemon::supervisor_peer::proc_info(pid).unwrap();
+        assert_eq!(info.tty.is_some(), terminal, "{name}: the case this run exercises");
+
+        let placement = vault.placement(pid).await;
+        assert!(placement.restricted(), "{name}: {placement:?}");
+        assert_ne!(
+            placement.vault(),
+            ferryx_vault::peer_gate::PeerStanding::Open,
+            "{name}: the vault never lets it through without the owner"
+        );
+        for (what, frame) in owner_requests(&other) {
+            let code = vault.request_as(pid, frame).await;
+            assert!(
+                code == "denied" || code == "FORBIDDEN",
+                "{name}: {what} answered {code}"
+            );
+        }
+        drop(_hold);
+    }
+    vault.close(&sessions).await;
+}
+
+/// The other direction of B2-3: the hub's own helper (a process the daemon starts and still
+/// parents) and the owner's own terminal keep their requests. The owner's terminal is started
+/// the way a terminal app starts a shell, outside this daemon's record (macOS: responsible for
+/// itself; Linux: a scope of its own through the user's systemd), so it says nothing about a pane.
+#[tokio::test]
+async fn the_hubs_own_helper_and_the_owners_terminal_keep_their_requests() {
+    let vault = Vault::start().await;
+    let other = vault
+        .server
+        .handle_spawn(
+            "owners-pane",
+            "gated",
+            SpawnOptions {
+                worktree: None,
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                shell: None,
+            },
+            None,
+        )
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap();
+    let read = |other: &str| owner_requests(other).swap_remove(0).1;
+
+    let mut helper = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let placement = vault.placement(helper.id()).await;
+    assert!(!placement.restricted(), "the hub's helper: {placement:?}");
+    let code = vault.request_as(helper.id(), read(&other)).await;
+    assert!(code != "denied" && code != "FORBIDDEN", "the hub's helper: {code}");
+    let _ = helper.kill();
+    let _ = helper.wait();
+
+    match owner_terminal() {
+        Some(terminal) => {
+            let pid = terminal.0;
+            let placement = vault.placement(pid).await;
+            assert_eq!(
+                ferryx_daemon::daemon::supervisor_peer::kinship(pid),
+                ferryx_daemon::daemon::supervisor_peer::Kinship::Separate
+            );
+            assert!(!placement.restricted(), "the owner's terminal: {placement:?}");
+            let code = vault.request_as(pid, read(&other)).await;
+            assert!(code != "denied" && code != "FORBIDDEN", "the owner's terminal: {code}");
+            drop(terminal);
+        }
+        None => eprintln!(
+            "SKIPPED the owner's terminal: this host cannot start a process outside the test's own record (no user systemd)"
+        ),
+    }
+    vault.close(&[other]).await;
+}
+
+/// A process of the owner's outside the test daemon's record, killed and reaped when dropped.
+struct OwnerProcess(u32);
+
+impl Drop for OwnerProcess {
+    fn drop(&mut self) {
+        // SAFETY: signals and reaps the child this test started.
+        unsafe {
+            libc::kill(self.0 as libc::pid_t, libc::SIGKILL);
+            libc::waitpid(self.0 as libc::pid_t, std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+/// Started the way a terminal app starts a shell: responsible for itself
+/// (`responsibility_spawnattrs_setdisclaim`), so outside the test daemon's record.
+#[cfg(target_os = "macos")]
+fn owner_terminal() -> Option<OwnerProcess> {
+    extern "C" {
+        fn responsibility_spawnattrs_setdisclaim(
+            attrs: *mut libc::posix_spawnattr_t,
+            disclaim: libc::c_int,
+        ) -> libc::c_int;
+    }
+    let program = std::ffi::CString::new("/bin/sleep").unwrap();
+    let seconds = std::ffi::CString::new("60").unwrap();
+    let argv = [program.as_ptr() as *mut libc::c_char, seconds.as_ptr() as *mut _, std::ptr::null_mut()];
+    let mut pid: libc::pid_t = 0;
+    // SAFETY: the attribute object is initialised before use and destroyed after; argv is a
+    // NUL-terminated array of C strings that outlive the call.
+    let spawned = unsafe {
+        let mut attrs: libc::posix_spawnattr_t = std::ptr::null_mut();
+        assert_eq!(libc::posix_spawnattr_init(&mut attrs), 0);
+        assert_eq!(responsibility_spawnattrs_setdisclaim(&mut attrs, 1), 0);
+        let spawned = libc::posix_spawn(
+            &mut pid,
+            program.as_ptr(),
+            std::ptr::null(),
+            &attrs,
+            argv.as_ptr(),
+            std::ptr::null(),
+        );
+        libc::posix_spawnattr_destroy(&mut attrs);
+        spawned
+    };
+    assert_eq!(spawned, 0, "posix_spawn");
+    Some(OwnerProcess(pid as u32))
+}
+
+/// Started in a scope of its own through the user's systemd, as a desktop starts a terminal:
+/// outside the test daemon's cgroup. `None` where the host has no user systemd.
+#[cfg(target_os = "linux")]
+fn owner_terminal() -> Option<OwnerProcess> {
+    let available = std::process::Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", "true"])
+        .status()
+        .is_ok_and(|status| status.success());
+    if !available {
+        return None;
+    }
+    // `systemd-run --scope` moves itself into the new scope and becomes the command.
+    let child = std::process::Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", "sleep", "60"])
+        .spawn()
+        .ok()?;
+    let pid = child.id();
+    std::mem::forget(child);
+    // The scope is in place once systemd-run has exec'd the command.
+    let deadline = std::time::Instant::now() + WAIT;
+    while std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm.trim() != "sleep") {
+        assert!(std::time::Instant::now() < deadline, "systemd-run did not start the command");
+        std::thread::yield_now();
+    }
+    Some(OwnerProcess(pid))
+}
+
+/// B2-4: while a vault-off pane is being spawned, only what runs below that new pane (a session
+/// leader the daemon started and has not recorded) is held to a vault-off pane's limits. The hub's
+/// own helper, a child of the daemon in its session, keeps its standing; before the fix every
+/// process below the daemon was barred for that moment.
+#[tokio::test]
+async fn a_vault_off_spawn_under_way_bars_only_the_new_pane() {
+    let vault = Vault::start().await;
+    let spawning = vault.server.vault.begin_barred_spawn();
+    let mut helper = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let mut pane_child = std::process::Command::new("sleep");
+    pane_child.arg("60");
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        pane_child.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut pane_child = pane_child.spawn().unwrap();
+
+    let helper_placement = vault.placement(helper.id()).await;
+    let pane_placement = vault.placement(pane_child.id()).await;
+    drop(spawning);
+    for child in [&mut helper, &mut pane_child] {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(!helper_placement.restricted(), "{helper_placement:?}");
+    assert_eq!(
+        pane_placement,
+        ferryx_daemon::daemon::vault_gate::Placement::Standing(
+            ferryx_vault::peer_gate::PeerStanding::Barred
+        )
+    );
+    vault.close(&[]).await;
 }
