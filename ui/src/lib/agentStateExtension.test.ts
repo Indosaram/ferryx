@@ -12,7 +12,7 @@ const EXTENSION_PATH = path.resolve(
   "../../../src-tauri/resources/agent-extensions/ferryx-agent-state.ts",
 );
 
-type Captured = { state: string; detail?: string; agent?: string };
+type Captured = { state: string; detail?: string; agent?: string; providerSession?: unknown };
 
 const captured: Captured[] = [];
 let moduleCounter = 0;
@@ -110,9 +110,9 @@ describe("ferryx-agent-state extension", () => {
       socket.on("close", () => {
         for (const line of buffer.split("\n")) {
           if (line.trim().length === 0) continue;
-          const payload = JSON.parse(line) as { type?: string; state?: string; detail?: string; agent?: string };
+          const payload = JSON.parse(line) as { type?: string; state?: string; detail?: string; agent?: string; providerSession?: unknown };
           if (payload.type === "agentState" && typeof payload.state === "string") {
-            recordCapture({ state: payload.state, detail: payload.detail, agent: payload.agent });
+            recordCapture({ state: payload.state, detail: payload.detail, agent: payload.agent, providerSession: payload.providerSession });
           }
         }
       });
@@ -175,6 +175,28 @@ describe("ferryx-agent-state extension", () => {
 
     await waitFor(() => captured.at(-1)?.state === "working");
     expect(captured.at(-1)?.detail).toBeUndefined();
+  });
+
+  it("a question keeps naming the conversation it was asked in", async () => {
+    const load = await loadExtension();
+    const h = makeHarness();
+    load(h.pi);
+    const providerSession = { key: "session_id", id: "conversation-1", transcriptPath: "/s/conversation-1.jsonl" };
+    const ctx = {
+      ...h.tuiCtx,
+      sessionManager: { getSessionId: () => providerSession.id, getSessionFile: () => providerSession.transcriptPath },
+    };
+
+    h.emit("session_start", ctx);
+    h.bus("ask-user:asked", {
+      request: { requestId: "q1", waitForAnswer: true, questions: [{ header: "H", question: "Q?" }] },
+    });
+    await waitFor(() => captured.at(-1)?.state === "blocked");
+    expect(captured.at(-1)?.providerSession).toEqual(providerSession);
+
+    h.bus("herdr:blocked", { active: false, id: "q1" });
+    await waitFor(() => captured.at(-1)?.state === "working");
+    expect(captured.at(-1)?.providerSession).toEqual(providerSession);
   });
 
   it("a question the agent keeps working through never publishes blocked", async () => {

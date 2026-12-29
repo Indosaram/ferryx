@@ -4778,10 +4778,12 @@ function WorkspaceApp({
     const live = stateRef.current;
     const sessionId = live.layout.layoutsByTabId?.[tabId]?.sessionIdsByLeafId?.[leafId];
     const session = sessionId ? live.sessions[sessionId] : undefined;
-    const paneActivity = sessionId ? live.activityBySessionId?.[sessionId] : undefined;
+    // The same merged activity the pane header shows its chat button from: a paired pane's agent can
+    // be known from its owner before this desktop's own detection names it.
+    const paneActivity = sessionId ? activity.getViews().paneActivityBySessionId?.[sessionId] : undefined;
     if (!isChatSupportedAgent(session?.agentType ?? paneActivity?.agentType)) return false;
     return isChatCapablePane(activeProjectRef.current, session?.backendSessionId);
-  }, []);
+  }, [activity]);
 
   const handleNewChat = useCallback(
     async (agent: { name: string; command: string; args: string }) => {

@@ -51,8 +51,9 @@ describe("chat design contract", () => {
       fireEvent.click(screen.getByTestId(pill));
       const popover = screen.getByTestId(`${pill}-popover`);
       expect(popover).toHaveAttribute("data-native-terminal-yield", "off");
-      expect(popover).toHaveClass("right-0");
-      expect(popover).not.toHaveClass("left-0");
+      expect(popover).toHaveAttribute("data-align", "end");
+      // The composer footer scrolls: a menu drawn inside it is cut off.
+      expect(screen.getByTestId("mobile-chat-composer")).not.toContainElement(popover);
       fireEvent.click(screen.getByTestId(pill));
     }
   });
@@ -126,7 +127,6 @@ describe("chat design contract", () => {
         <MobileChatWorkspace
           messages={messages}
           onSendMessage={vi.fn()}
-          onOpenTerminal={vi.fn()}
           headerTitle="Refactor pane"
           headerSubtitle="/repo/ferryx"
           workspaceLabel="ferryx"
@@ -144,7 +144,6 @@ describe("chat design contract", () => {
     ).toBeTruthy();
     expect(subtitle).toHaveClass("min-w-0", "shrink", "truncate");
     expect(title).toHaveClass("min-w-10", "flex-1", "truncate");
-    expect(screen.getByTestId("open-terminal-button").parentElement).toHaveClass("h-7", "text-xs");
     const usage = screen.getByTestId("chat-token-usage");
     expect(usage).toHaveTextContent("1.6k tok");
     expect(usage).toHaveAttribute("title", "opus · 1200 in · 400 out");
@@ -155,7 +154,6 @@ describe("chat design contract", () => {
       <MobileChatWorkspace
         messages={messages}
         onSendMessage={vi.fn()}
-        onOpenTerminal={vi.fn()}
         headerTitle="Refactor pane"
         headerSubtitle="/repo/ferryx"
         workspaceLabel="ferryx"
@@ -164,7 +162,6 @@ describe("chat design contract", () => {
     expect(screen.getByTestId("chat-reading-column")).toHaveClass("max-w-[780px]");
     expect(screen.getByTestId("mobile-chat-header")).toHaveClass("px-1", "py-1");
     expect(screen.getByTestId("chat-header-subtitle")).toHaveClass("font-mono", "text-xs");
-    expect(screen.getByTestId("open-terminal-button").parentElement).toHaveClass("h-11", "text-[13px]");
     expect(screen.queryByTestId("chat-token-usage")).not.toBeInTheDocument();
   });
 

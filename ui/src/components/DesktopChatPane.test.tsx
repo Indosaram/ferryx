@@ -122,10 +122,10 @@ describe("DesktopChatPane", () => {
     window.localStorage.clear();
   });
 
-  it("reads history for the pane's own target and switches to the terminal on request", async () => {
+  it("reads history for the pane's own target and leaves the terminal switch to the pane toolbar", async () => {
     const s = session();
     const h = handlers({ history: vi.fn<DesktopChatHandlers["history"]>(async () => ok(page(["HISTORY_MARKER"]))) });
-    const { onViewTerminal } = mount(s, h);
+    mount(s, h);
     expect(await screen.findByText("HISTORY_MARKER")).toBeInTheDocument();
     expect(h.history.mock.calls[0][0].target.target).toEqual({
       hostId: "local",
@@ -133,8 +133,7 @@ describe("DesktopChatPane", () => {
       epoch: "1",
       backendSessionId: s.backendSessionId,
     });
-    fireEvent.click(screen.getByTestId("open-terminal-button"));
-    expect(onViewTerminal).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: /terminal/i })).toBeNull();
   });
 
   it("reads with a live signal after StrictMode replays effects", async () => {
@@ -413,6 +412,22 @@ describe("DesktopChatPane", () => {
     expect(onViewTerminal).toHaveBeenCalledTimes(1);
   });
 
+  it("offers to restart a session that ended, which asking its host again cannot do", async () => {
+    const onRestartPane = vi.fn();
+    render(
+      <DesktopChatPane session={session()} visible onViewTerminal={vi.fn()} onRestartPane={onRestartPane}
+        transport={desktopChatTransportFrom(handlers({
+          history: vi.fn<DesktopChatHandlers["history"]>(async () => ({
+            ok: false, code: "SESSION_EXPIRED", message: "gone",
+            details: { hostId: "host-9", hostLabel: "studio", cause: "expired" },
+          })),
+        }))} identity={{ hostId: "local" }} pollMs={0} />,
+    );
+    fireEvent.click(await screen.findByTestId("chat-host-refusal-restart"));
+    expect(onRestartPane).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("chat-host-refusal-retry")).toBeNull();
+  });
+
   it("shows only the banner when the owning host is unreachable on first open", async () => {
     const history = vi.fn<DesktopChatHandlers["history"]>()
       .mockResolvedValueOnce({
@@ -486,7 +501,7 @@ describe("DesktopChatPane", () => {
     const bytes = new TextEncoder().encode("log");
     const file = new File([bytes], "fail.log", { type: "text/plain" });
     Object.defineProperty(file, "arrayBuffer", { value: async () => bytes.slice().buffer });
-    await act(async () => { attachFiles([file], 0); });
+    await act(async () => { attachFiles([file]); });
 
     const banner = await screen.findByTestId("chat-host-refusal");
     expect(stage).toHaveBeenCalledTimes(1);

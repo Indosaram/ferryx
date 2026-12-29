@@ -52,7 +52,6 @@ import {
   sidebarSessionOption,
   sshOwnerTarget,
   useRemoteDesktopSidebar,
-  workspaceDisplayLabel,
   type RemoteContextOption,
   type RemoteTerminalItem,
   type RemoteTerminalTabInfo,
@@ -68,6 +67,7 @@ import {
   HarnessIcon,
   ModelReasoningSheet,
   REASONING_EFFORTS,
+  sheetEffortFor,
   type HarnessId,
   type ReasoningEffortId,
 } from "./chat/ModelReasoningSheet";
@@ -164,6 +164,7 @@ import {
   parseReferenceStagedFileList,
   referenceMentionInsertion,
   referenceMentionPathOf,
+  referenceSentWords,
   stageReferenceChatFile,
   type ReferenceFileStagingTransport,
   referenceFileLimitMessage,
@@ -417,7 +418,7 @@ import {
 } from "./relayE2E";
 import { userFacingError } from "./userFacingError";
 import { CHAT_ALLOW_RESEND_LABEL } from "../lib/desktopChat";
-import { checkoutBadges } from "./chat/checkoutBadges";
+import { checkoutBadges, checkoutProjectLabel } from "./chat/checkoutBadges";
 import { uploadTerminalImage } from "./terminalImagePaste";
 import { tunnelSupervisorFetch } from "./home/machineSupervisorSources";
 import type { SupervisorFetch } from "./remoteSupervisor";
@@ -1590,6 +1591,8 @@ const CHAT_REFRESH_WARNING = "Couldn't refresh the chat. Showing the last messag
 /** The same failure while there is nothing on screen yet; the read repeats every few seconds. */
 const CHAT_LOAD_WARNING = "Couldn't load this chat yet. Trying again.";
 const CHAT_UNAVAILABLE_WARNING = "This session's chat can't be shown on this phone.";
+/** The agent has no conversation on record: one that is waiting for its first message has none. */
+const CHAT_NOT_STARTED_WARNING = "No conversation in this terminal yet. It appears here after your first message.";
 const CHAT_NO_READER_WARNING =
   "No agent is running in this terminal, so there is no chat to show. Open the terminal to see its output.";
 
@@ -1741,6 +1744,16 @@ function mapReferenceTurns(page: ReferenceHistoryPage): MobileChatMessageProps[]
 /** Turn text and meta, so a replacement or a meta-only update does not keep the previous page. */
 function chatNewestTurnsStamp(page: ReferenceHistoryPage): string {
   return page.turns.map((turn) => `${turn.id ?? ""}\0${JSON.stringify(turn.parts)}\0${JSON.stringify(turn.meta ?? null)}`).join("\n");
+}
+
+/** What the composer controls offer and stand at, so a model change alone replaces the page. */
+function chatComposerStamp({ composer }: ReferenceHistoryPage): string {
+  if (!composer) return "";
+  return JSON.stringify([
+    composer.models?.current ?? null,
+    composer.models?.choices.length ?? 0,
+    composer.options.map((option) => [option.id, option.current]),
+  ]);
 }
 
 /** A typed refusal from the prompt lane; the card reads `code` to tell a moved screen apart. */
@@ -2406,7 +2419,7 @@ export const RemoteHostConnection: React.FC<{
   const [chatControlNotice, setChatControlNotice] = useState<ComposerControlNotice | null>(null);
   const [continuationBusy, setContinuationBusy] = useState(false);
   const controlFlightRef = useRef<string | null>(null);
-  const controlUnknownRef = useRef(new Set<string>());
+  const controlUnknownRef = useRef(new Map<string, string>());
   const continuationFlightRef = useRef(false);
   /** Bumped when a history read is refused TARGET_EXPIRED, so the pane's session rows are re-read. */
   const [chatSessionRowsTick, setChatSessionRowsTick] = useState(0);
@@ -6280,6 +6293,7 @@ export const RemoteHostConnection: React.FC<{
     let pendingFollowUp: HistoryReadTicket | null = null;
     let activeTicket: HistoryReadTicket | null = null;
     const controller = new AbortController();
+    let openingRefused = false;
 
     const readNewest = async (reason: HistoryReadReason, preset?: HistoryReadTicket): Promise<void> => {
       if (cancelled) return;
@@ -6340,6 +6354,7 @@ export const RemoteHostConnection: React.FC<{
           prev.turns.length === read.page.turns.length &&
           (prev.cursor?.streamId ?? null) === (read.page.cursor?.streamId ?? null) &&
           (prev.cursor?.offset ?? null) === (read.page.cursor?.offset ?? null) &&
+          chatComposerStamp(prev) === chatComposerStamp(read.page) &&
           chatNewestTurnsStamp(prev) === chatNewestTurnsStamp(read.page)
             ? prev
             : read.page,
@@ -6396,8 +6411,9 @@ export const RemoteHostConnection: React.FC<{
           // baseline. Each new matching turn retires at most one echo.
           const spent = new Map<string, number>();
           const kept = pending.filter((echo) => {
-            const key = `${echo.role}\u0000${echo.content}`;
-            const matching = mapped.filter((turn) => turn.role === echo.role && turn.content === echo.content);
+            const words = referenceSentWords(echo.content);
+            const key = `${echo.role}\u0000${words}`;
+            const matching = mapped.filter((turn) => turn.role === echo.role && referenceSentWords(turn.content) === words);
             const baseline = chatEchoBaselineRef.current.get(echo.id) ?? { ids: new Set<string>(), count: 0 };
             const fresh = Math.max(
               matching.filter((turn) => !baseline.ids.has(turn.id)).length,
@@ -6433,6 +6449,7 @@ export const RemoteHostConnection: React.FC<{
             (warning) =>
               warning !== CHAT_REFRESH_WARNING &&
               warning !== CHAT_UNAVAILABLE_WARNING &&
+              warning !== CHAT_NOT_STARTED_WARNING &&
               warning !== CHAT_NO_READER_WARNING &&
               warning !== CHAT_RETENTION_WARNING,
           );
@@ -6481,8 +6498,20 @@ export const RemoteHostConnection: React.FC<{
           }
           // Only what the pane's transcript said is withdrawn: the draft, held rows and staged
           // files are the user's own and stay. A changed target resets those through its key.
-          clearChatTranscript();
-          setChatWarnings([CHAT_UNAVAILABLE_WARNING]);
+          // A pane with no conversation on record yet had nothing read to withdraw: the message just
+          // sent into it and the question it asks before its first turn stay on screen.
+          const notStarted = error.code === "NOT_FOUND" && chatFenceRef.current === null;
+          if (!notStarted) clearChatTranscript();
+          setChatWarnings([error.code === "NOT_FOUND" ? CHAT_NOT_STARTED_WARNING : CHAT_UNAVAILABLE_WARNING]);
+          return;
+        }
+        // An agent that is still starting has not named its conversation, so beside another chat in
+        // the same folder the host refuses to guess. The next poll reads it; only a second refusal shows.
+        if (
+          !openingRefused && chatFenceRef.current === null &&
+          error instanceof ReferenceHistoryFetchError && error.code === "CONTROL_CONFLICT"
+        ) {
+          openingRefused = true;
           return;
         }
         setChatWarnings((prev) => withChatWarning(prev, CHAT_REFRESH_WARNING));
@@ -6577,8 +6606,9 @@ export const RemoteHostConnection: React.FC<{
           promptId === chatPromptIdRef.current &&
           revision === chatPromptRevisionRef.current &&
           (prompt === null || revision !== null);
-        // Each occurrence owns its typed answer and error, even if the provider reuses an id.
-        if (promptId !== chatPromptIdRef.current || revision !== chatPromptRevisionRef.current) {
+        // Each card owns its picks, typed answer and error. The id names the card, not the screen:
+        // a timer beside a waiting card changes the revision on every read.
+        if (promptId !== chatPromptIdRef.current) {
           chatPromptGenerationRef.current += 1;
           setChatTypedAnswer(null);
           setChatPromptError(null);
@@ -6633,7 +6663,7 @@ export const RemoteHostConnection: React.FC<{
       clearInterval(timer);
       chatPromptPushRef.current = null;
     };
-  }, [acknowledgeChatOutcome, chatAgentIsNative, chatAgentType, chatPromptRefresh, chatTargetKey, effectiveSessionId, token, transportBaseUrl, viewMode]);
+  }, [acknowledgeChatOutcome, chatAgentIsNative, chatAgentType, chatPromptRefresh, chatProviderSession, chatTargetKey, effectiveSessionId, token, transportBaseUrl, viewMode]);
 
   /** One older page, on an explicit request only: nothing fetches backwards on its own. */
   const loadChatOlderPage = useCallback(async () => {
@@ -6754,6 +6784,7 @@ export const RemoteHostConnection: React.FC<{
       };
       // One id for the echo and the POST. A queued follow-up reuses the id its begin allocated.
       const requestId = followUp?.requestId ?? newChatRequestId();
+      setChatControlNotice((prev) => (prev?.status === "applied" ? null : prev));
       const pending: MobileChatMessageProps = {
         id: `pending-${requestId}`,
         role: "user",
@@ -6762,7 +6793,10 @@ export const RemoteHostConnection: React.FC<{
       };
       setChatMessages((prev) => {
         const matching = prev.filter(
-          (message) => !message.id.startsWith("pending-") && message.role === "user" && message.content === text,
+          (message) =>
+            !message.id.startsWith("pending-") &&
+            message.role === "user" &&
+            referenceSentWords(message.content) === referenceSentWords(text),
         );
         chatEchoBaselineRef.current.set(pending.id, {
           ids: new Set(matching.map((message) => message.id)),
@@ -7007,7 +7041,12 @@ export const RemoteHostConnection: React.FC<{
         sessionId,
         bearer,
         "answer",
-        chatMutationBody(target, payload),
+        {
+          ...chatMutationBody(target, payload),
+          // The card's id depends on the conversation it was read from, so the answer names the
+          // same conversation the read did.
+          ...(target.providerSessionId ? { providerSessionId: target.providerSessionId } : {}),
+        },
         undefined,
         chatTransportRef.current,
       );
@@ -7016,8 +7055,7 @@ export const RemoteHostConnection: React.FC<{
       if (
         !chatTargetIsCurrent(target) ||
         chatPromptGenerationRef.current !== promptGeneration ||
-        chatPromptIdRef.current !== payload.promptId ||
-        chatPromptRevisionRef.current !== payload.screenRevision
+        chatPromptIdRef.current !== payload.promptId
       ) {
         if (!outcome.ok) throw new ReferencePromptRefused(outcome.code, outcome.message);
         return true;
@@ -7106,9 +7144,9 @@ export const RemoteHostConnection: React.FC<{
 
   const stagedPreviews = useStagedAttachmentPreviews(chatStagedFiles);
 
-  /** Stage files on the owning host and put their mentions in the draft, at the caret. */
+  /** Stage files on the owning host and put their mentions at the head of the draft; the composer shows them as tiles. */
   const attachChatFiles = useCallback(
-    async (files: readonly File[], caret: number) => {
+    async (files: readonly File[]) => {
       const target = chatTargetRef.current;
       if (!target) {
         setChatWarnings((prev) => withChatWarning(prev, CHAT_NO_SESSION_WARNING));
@@ -7163,7 +7201,7 @@ export const RemoteHostConnection: React.FC<{
       const usable = paths.filter((path): path is string => path !== null);
       if (usable.length === 0) return;
       let inserted = referenceDrafts.read(target).text;
-      let at = caret;
+      let at = 0;
       for (const path of usable) {
         const next = referenceMentionInsertion(inserted, path, at);
         inserted = next.text;
@@ -7229,7 +7267,8 @@ export const RemoteHostConnection: React.FC<{
   const holdChatMessage = useCallback((text: string) => {
     const target = chatTargetRef.current;
     if (!target) return;
-    referenceQueues.add(target, text);
+    // The box keeps its text, so a second try holds the same message again: one row is enough.
+    if (!referenceQueues.read(target).some((held) => held.text === text)) referenceQueues.add(target, text);
     setChatComposerNotice(CHAT_HELD_WARNING);
     setChatHeld([...referenceQueues.read(target)]);
   }, []);
@@ -7341,6 +7380,13 @@ export const RemoteHostConnection: React.FC<{
       // Honor the atomic begin: a second click or Enter before this send settles gets false
       // and must not allocate a request id or POST. An outcome-unknown hold refuses too.
       if (!target || !referenceDrafts.begin(target, trimmed)) return false;
+      // The same text held while a prompt was open is this message: it must not go out twice.
+      const held = referenceQueues.read(target).find((message) => message.text === text);
+      if (held) {
+        referenceQueues.remove(target, held.id);
+        setChatHeld([...referenceQueues.read(target)]);
+        setChatComposerNotice(null);
+      }
       void sendChatMessage(text);
       return true;
     },
@@ -7742,7 +7788,8 @@ export const RemoteHostConnection: React.FC<{
     const registryId = chatAgentTypeRef.current;
     if (!target || !sessionId || !bearer || !registryId) return;
     const holdKey = `${referenceTargetKey(target)}\u0000${change.controlId}`;
-    if (change.apply === "command" && controlUnknownRef.current.has(holdKey)) {
+    // Only the unconfirmed value is held: choosing another one is a new decision.
+    if (change.apply === "command" && controlUnknownRef.current.get(holdKey) === change.valueId) {
       setChatControlNotice({ status: "unknown", message: "Unverified. This control was not applied again." });
       return;
     }
@@ -7790,7 +7837,7 @@ export const RemoteHostConnection: React.FC<{
         return;
       }
       if (result.status === "unknown") {
-        controlUnknownRef.current.add(holdKey);
+        controlUnknownRef.current.set(holdKey, change.valueId);
         setChatControlNotice({ status: "unknown", message: "Unverified. This control was not applied again." });
         return;
       }
@@ -7799,6 +7846,7 @@ export const RemoteHostConnection: React.FC<{
         return;
       }
       setChatControlNotice({ status: "applied", message: "Applied." });
+      chatHistoryReconnectRef.current?.();
     });
   }, [answerChatPrompt, chatPrompt, chatScreenRevision, chatTargetIsCurrent]);
 
@@ -8133,7 +8181,13 @@ export const RemoteHostConnection: React.FC<{
     machineDisplayName?: string;
   } | null>(null);
   const newWorktreeSlug = worktreeSlugFrom(newWorktreeName);
-  const newWorktreeProject = workspaceDisplayLabel(newWorktreeTarget?.workspaceId ?? null);
+  const newWorktreeProject = checkoutProjectLabel(
+    sidebarSections.find((section) =>
+      section.model?.projects.some((project) =>
+        project.members.some((member) => member.workspaceId === newWorktreeTarget?.workspaceId)),
+    )?.model,
+    newWorktreeTarget?.workspaceId,
+  );
   const newWorktreeTargetLabel = [
     newWorktreeProject ? `In ${newWorktreeProject}` : null,
     newWorktreeTarget?.machineDisplayName ? `on ${newWorktreeTarget.machineDisplayName}` : null,
@@ -9173,11 +9227,19 @@ export const RemoteHostConnection: React.FC<{
   /* The header names the checkout, never a pane's own title: a plain shell titles itself with
      user@host:path (a local path the phone must not show) and an agent often titles its pane with
      the repo name. Which session is open is the Sessions sheet's job. */
-  const mobileTitle = checkoutName ?? agentTitle ?? model.context.workspaceId ?? "Ferryx";
+  const openSidebarModel = sidebarSections.find(
+    (section) => section.machineId === (isAccountMode ? activeMachineId : DIRECT_SIDEBAR_MACHINE),
+  )?.model;
+  const openProjectLabel = checkoutProjectLabel(openSidebarModel, model.context.workspaceId);
+  const openContextName = contextName(
+    // An SSH or paired-host id is already left out of the name in favour of the checkout.
+    model.context.workspaceId?.startsWith("project-") && openProjectLabel
+      ? { ...model.context, workspaceId: openProjectLabel }
+      : model.context,
+  );
+  const mobileTitle = checkoutName ?? agentTitle ?? openProjectLabel ?? "Ferryx";
   // Under the checkout the phone names its project: "main" alone is the same in every one.
-  const mobileContextLabel = phoneHome
-    ? workspaceDisplayLabel(model.context.workspaceId) ?? ""
-    : checkoutName ?? contextName(model.context);
+  const mobileContextLabel = phoneHome ? openProjectLabel ?? "" : checkoutName ?? openContextName;
   const mobileAgentType = activeTerminalTab?.agentType ?? null;
   const mobileActivityState = (activeTerminalTab?.activityState as MobileTopBarActivityState) ?? null;
   const mobileHostBadge = accountPreselection
@@ -9509,7 +9571,7 @@ export const RemoteHostConnection: React.FC<{
   };
   const phoneResume =
     token && model.context.workspaceId
-      ? { title: mobileTitle, subtitle: contextName(model.context), onOpen: phoneNav.openSession }
+      ? { title: mobileTitle, subtitle: openContextName, onOpen: phoneNav.openSession }
       : offlineLastTarget
         ? {
             title: offlineLastTarget.worktreeLabel ?? offlineLastTarget.worktreeSlug ?? "Your last worktree",
@@ -10272,31 +10334,37 @@ export const RemoteHostConnection: React.FC<{
               {(() => {
                 const activeHarness = harnessDescriptor(normalizedChatProvider || preferredNewChatProvider);
                 const effortLabel = REASONING_EFFORTS.find((e) => e.id === preferredEffort)?.label ?? "Standard";
+                const runningModel = chatPage?.composer?.models;
+                const runningModelName =
+                  (runningModel?.choices.find((choice) => choice.id === runningModel.current)?.label ?? runningModel?.current)
+                    ?.split("/")
+                    .pop() ?? null;
                 const mobileHarnessTrigger = !desktopSidebar && Boolean(model.context.workspaceId) && hostSupportsAgentLaunch ? (
                   <button
                     type="button"
                     data-testid="composer-harness-trigger"
-                    aria-label={`Model and reasoning (${activeHarness.label})`}
-                    title={`${activeHarness.label} · ${effortLabel}`}
+                    aria-label={`Model and reasoning (${[activeHarness.label, runningModelName].filter(Boolean).join(", ")})`}
+                    title={`${activeHarness.label} · ${runningModelName ?? effortLabel}`}
                     onClick={openModelSheet}
-                    className="inline-flex h-11 shrink-0 items-center gap-1 rounded-full px-2.5 text-xs font-medium text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    className="inline-flex h-11 min-w-0 items-center gap-1 rounded-full px-2.5 text-xs font-medium text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
-                    <HarnessIcon id={activeHarness.id} className="size-4" />
-                    <ChevronDown aria-hidden="true" className="size-3.5 opacity-80" />
+                    <HarnessIcon id={activeHarness.id} className="size-4 shrink-0" />
+                    {runningModelName ? <span className="min-w-0 truncate">{runningModelName}</span> : null}
+                    <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 opacity-80" />
                   </button>
                 ) : undefined;
                 return (
               <MobileChatWorkspace
                 showHeader={desktopSidebar}
-                {...checkoutBadges(sidebarSections.find((section) => section.machineId === (isAccountMode ? activeMachineId : DIRECT_SIDEBAR_MACHINE))?.model, model.context)}
+                {...checkoutBadges(openSidebarModel, model.context)}
                 headerTitle={
                   model.context.terminalTabs?.find((t) => t.id === model.context.activeTabId)?.label ??
                   model.context.activeTerminal?.title ??
-                  model.context.workspaceId ??
+                  openProjectLabel ??
                   undefined
                 }
-                headerSubtitle={model.context.worktreeLabel ?? workspaceDisplayLabel(model.context.workspaceId) ?? undefined}
-                workspaceLabel={workspaceDisplayLabel(model.context.workspaceId) ?? undefined}
+                headerSubtitle={model.context.worktreeLabel ?? openProjectLabel ?? undefined}
+                workspaceLabel={openProjectLabel ?? undefined}
                 worktreeLabel={model.context.worktreeLabel ?? undefined}
                 agentType={chatAgentType}
                 onBack={() => setSelectorOpen(true)}
@@ -10312,7 +10380,10 @@ export const RemoteHostConnection: React.FC<{
                   canLaunchChatOnPlainShell ||
                   chatTranscript.some((message) => !message.id.startsWith("pending-"))
                     ? chatWarnings.filter((warning) => warning !== CHAT_NO_READER_WARNING)
-                    : chatWarnings.map((warning) => warning === CHAT_REFRESH_WARNING ? CHAT_LOAD_WARNING : warning)
+                    : chatWarnings
+                        // The first message is on its way: the reader can see the conversation starting.
+                        .filter((warning) => warning !== CHAT_NOT_STARTED_WARNING || chatTranscript.length === 0)
+                        .map((warning) => warning === CHAT_REFRESH_WARNING ? CHAT_LOAD_WARNING : warning)
                 }
                 isRunning={canLaunchChatOnPlainShell ? false : chatIsRunning}
                 activityState={
@@ -10337,7 +10408,6 @@ export const RemoteHostConnection: React.FC<{
                 findOpenRequest={findOpenRequest}
                 onStopExecution={() => void stopChatExecution()}
                 onInterrupt={() => void stopChatExecution()}
-                onOpenTerminal={() => setViewMode("terminal")}
                 onOpenFile={canOpenFile ? openChatFile : undefined}
                 continuationOffers={continuationAffordance?.modes}
                 onContinueInNewPane={continuationAffordance ? continueInNewPane : undefined}
@@ -10364,7 +10434,7 @@ export const RemoteHostConnection: React.FC<{
                 draftUnsaved={chatDraftUnsaved}
                 stagedFiles={chatStagedFiles}
                 attachmentPreviewUrl={stagedPreviews.previewUrl}
-                onAttachFiles={(files, caret) => void attachChatFiles(files, caret)}
+                onAttachFiles={(files) => void attachChatFiles(files)}
                 onRemoveStagedFile={(attachmentId) => void removeChatStagedFile(attachmentId)}
                 attaching={chatAttaching}
                 attachError={chatAttachError}
@@ -10501,7 +10571,7 @@ export const RemoteHostConnection: React.FC<{
               showTitleBar={desktopSidebar}
               sessionId={effectiveSessionId}
               token={token}
-              title={model.context.worktreeLabel ?? model.context.workspaceId ?? undefined}
+              title={model.context.worktreeLabel ?? openProjectLabel ?? undefined}
               transportUrl={transportBaseUrl}
               onTransportFailure={rollbackTransport}
               activeTabId={model.context.activeTabId}
@@ -10668,8 +10738,15 @@ export const RemoteHostConnection: React.FC<{
             availableHarnesses={availableChatHarnesses}
             selectedHarness={activeSheetHarness}
             selectedModelId={sheetSelectedModelId}
-            selectedEffort={preferredEffort}
-            selectedPermissionMode={preferredPermissionMode}
+            selectedEffort={
+              (runningChatHarnessId === activeSheetHarness
+                ? sheetEffortFor(chatPage?.composer?.options.find((option) => option.id === REFERENCE_CONTROL_EFFORT_ID)?.current)
+                : null) ?? preferredEffort
+            }
+            selectedPermissionMode={
+              (runningChatHarnessId === activeSheetHarness ? chatDerivedControls.permissionControl?.current : null) ?? preferredPermissionMode
+            }
+            permissionAppliesToNextChat={runningChatHarnessId === activeSheetHarness && !chatDerivedControls.permissionControl}
             liveModels={sheetLiveModels}
             liveHarnessId={sheetLiveHarnessId}
             loadingModels={false}
@@ -10744,7 +10821,11 @@ export const RemoteHostConnection: React.FC<{
             }}
             onSelectPermissionMode={(nextMode) => {
               setPreferredPermissionMode(nextMode);
+              // The choice is this agent's, so the next chat starts with this agent too.
+              if (activeSheetHarness !== preferredNewChatProvider) setPreferredModelId(null);
+              setPreferredNewChatProvider(activeSheetHarness);
               try {
+                localStorage.setItem("ferryx.mobile.preferredHarness.v1", activeSheetHarness);
                 localStorage.setItem("ferryx.mobile.preferredPermissionMode.v1", nextMode);
               } catch {
                 // Ignore storage failures.

@@ -1198,6 +1198,18 @@ pub fn find_antigravity_conversation_id(json_str: &str, cwd: &str) -> Option<Str
     best_match.map(|(_, id, _)| id.trim().to_string())
 }
 
+/// The transcript antigravity keeps for conversation `id`, when `home` holds one.
+pub fn antigravity_transcript(home: &std::path::Path, id: &str) -> Option<PathBuf> {
+    if !is_valid_uuid(id) {
+        return None;
+    }
+    let path = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(id.trim())
+        .join(".system_generated/logs/transcript_full.jsonl");
+    path.is_file().then_some(path)
+}
+
 fn antigravity_session_id(agent_pid: Option<u32>, root_pid: u32) -> Option<String> {
     let target_cwd = agent_pid
         .and_then(ferryx_foundation::util::process_cwd)
@@ -2584,6 +2596,25 @@ mod tests {
             session_id_from_env_output("omo", "HOME=/Users/indo PATH=/usr/bin:/bin"),
             None
         );
+    }
+
+    #[test]
+    fn antigravity_transcript_is_found_only_for_a_conversation_its_store_holds() {
+        let home = tempfile::tempdir().unwrap();
+        let id = "76a07aec-16fc-4700-9d83-0726bad9de7f";
+        assert_eq!(antigravity_transcript(home.path(), id), None);
+        let logs = home
+            .path()
+            .join(".gemini/antigravity-cli/brain")
+            .join(id)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("transcript_full.jsonl"), b"{}\n").unwrap();
+        assert_eq!(
+            antigravity_transcript(home.path(), id),
+            Some(logs.join("transcript_full.jsonl"))
+        );
+        assert_eq!(antigravity_transcript(home.path(), "../brain"), None);
     }
 
     #[test]

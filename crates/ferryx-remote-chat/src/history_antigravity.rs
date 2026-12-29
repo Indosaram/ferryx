@@ -11,11 +11,14 @@
 //!   `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>` envelopes that are context, not prompt.
 //! * `SYSTEM_MESSAGE` — a message the runtime put in the user's seat (`<SYSTEM_MESSAGE>…`).
 //! * `PLANNER_RESPONSE` — the model: `thinking`, prose `content`, `tool_calls[{name, args}]`.
-//! * `GENERIC` — a tool's output. Calls carry no id, so the outputs answer the pending calls in
-//!   order (measured over every local transcript: a two-call step is followed by two `GENERIC`s).
+//! * `GENERIC` — a tool's output. Calls carry no id: the output of call `i` of the step at
+//!   `step_index` S is the record at S+1+i, so this reader mints `agy-S-i` as the call id. It may
+//!   carry `exit_code`, `status` (`DONE`, `ERROR` with `error`, `CANCELED`) and `media`.
 //! * `ERROR_MESSAGE` — a runtime error (`error`), e.g. a 429 quota refusal.
 //!
 //! Pure: it reads the bytes the resolver handed over and never resolves a session itself.
+
+use std::collections::HashMap;
 
 use serde_json::Value;
 
@@ -23,10 +26,14 @@ use super::history_parse::{
     reference_bounded_tool_input, reference_field_u64, reference_tool_input,
     reference_tool_summary, reference_usage_counts, ReferenceTurnLog,
 };
+use super::transcript_image::ALLOWED_IMAGE_TYPES;
 use super::types::{
-    ReferenceHistoryParser, ReferenceNativeHistoryKind, ReferencePart, ReferenceTurn,
-    ReferenceTurnSource,
+    ReferenceHistoryParser, ReferenceImageRef, ReferenceNativeHistoryKind, ReferencePart,
+    ReferenceSessionSelection, ReferenceTurn, ReferenceTurnSource,
 };
+
+const IMAGE_REF_PREFIX: &str = "agy:";
+const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 /// The lane's parser: antigravity-transcript only; any other kind is refused.
 pub fn parse_reference_antigravity_history(
@@ -59,6 +66,9 @@ pub fn antigravity_line_opens_turn(line: &str) -> bool {
 /// Split one agy transcript into turns. A torn or unparseable line is skipped.
 pub fn parse_antigravity_transcript(text: &str) -> Vec<ReferenceTurn> {
     let mut log = ReferenceTurnLog::default();
+    // The output step a call waits for, and its call id.
+    let mut pending: HashMap<u64, String> = HashMap::new();
+    let mut tool_images: HashMap<String, Vec<ReferenceImageRef>> = HashMap::new();
     for line in text.split('\n') {
         let Ok(entry) = serde_json::from_str::<Value>(line.trim()) else {
             continue;
@@ -68,18 +78,19 @@ pub fn parse_antigravity_transcript(text: &str) -> Vec<ReferenceTurn> {
         match entry.get("type").and_then(Value::as_str) {
             Some("USER_INPUT") => {
                 let prompt = user_request(content);
-                if prompt.is_empty() {
-                    continue;
-                }
-                log.user(
-                    at.map(str::to_string),
-                    None,
-                    vec![ReferencePart::Text {
+                let mut parts = Vec::new();
+                if !prompt.is_empty() {
+                    parts.push(ReferencePart::Text {
                         text: prompt,
                         phase: None,
                         id: None,
-                    }],
-                );
+                    });
+                }
+                parts.extend(image_refs(&entry).into_iter().map(image_part));
+                if parts.is_empty() {
+                    continue;
+                }
+                log.user(at.map(str::to_string), None, parts);
             }
             Some("SYSTEM_MESSAGE") => {
                 let message = system_message(content);
@@ -120,16 +131,22 @@ pub fn parse_antigravity_transcript(text: &str) -> Vec<ReferenceTurn> {
                         },
                     );
                 }
+                let step = entry.get("step_index").and_then(Value::as_u64);
                 let calls = entry.get("tool_calls").and_then(Value::as_array);
-                for call in calls.into_iter().flatten() {
+                for (index, call) in (0u64..).zip(calls.into_iter().flatten()) {
                     let Some(name) = call.get("name").and_then(Value::as_str) else {
                         continue;
                     };
+                    let key = step.map_or_else(String::new, |step| {
+                        let key = format!("agy-{step}-{index}");
+                        pending.insert(step + 1 + index, key.clone());
+                        key
+                    });
                     let args = call.get("args");
                     let payload = args.cloned().unwrap_or(Value::Null);
                     log.tool(
                         at,
-                        "",
+                        &key,
                         name,
                         reference_tool_summary(args),
                         reference_bounded_tool_input(name, &payload, reference_tool_input(args)),
@@ -147,6 +164,15 @@ pub fn parse_antigravity_transcript(text: &str) -> Vec<ReferenceTurn> {
                 );
             }
             Some("GENERIC") => {
+                let images = image_refs(&entry);
+                let step = entry.get("step_index").and_then(Value::as_u64);
+                if let Some(key) = step.and_then(|step| pending.remove(&step)) {
+                    let word = tool_status_word(&entry);
+                    log.tool_output(at, &key, tool_output_text(&entry), word == "error");
+                    log.tool_status(&key, word);
+                    tool_images.insert(key, images);
+                    continue;
+                }
                 if !content.is_empty() {
                     log.part(
                         at,
@@ -156,6 +182,9 @@ pub fn parse_antigravity_transcript(text: &str) -> Vec<ReferenceTurn> {
                             id: None,
                         },
                     );
+                }
+                for image in images {
+                    log.part(at, image_part(image));
                 }
             }
             Some("ERROR_MESSAGE") => {
@@ -177,7 +206,147 @@ pub fn parse_antigravity_transcript(text: &str) -> Vec<ReferenceTurn> {
             _ => {}
         }
     }
-    log.finish()
+    let mut turns = log.finish();
+    for part in turns.iter_mut().flat_map(|turn| &mut turn.parts) {
+        if let ReferencePart::Tool {
+            call_id: Some(key),
+            images,
+            ..
+        } = part
+        {
+            if let Some(found) = tool_images.remove(key) {
+                *images = found;
+            }
+        }
+    }
+    turns
+}
+
+/// The whole output of every paired call, keyed by the call id the parser mints. The payload
+/// route reads a cut output from here, since agy records no call id of their own.
+pub fn antigravity_tool_outputs(bytes: &[u8]) -> Vec<(String, String)> {
+    let mut pending: HashMap<u64, String> = HashMap::new();
+    let mut outputs = Vec::new();
+    for line in bytes.split(|byte| *byte == b'\n') {
+        let Ok(entry) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let Some(step) = entry.get("step_index").and_then(Value::as_u64) else {
+            continue;
+        };
+        match entry.get("type").and_then(Value::as_str) {
+            Some("PLANNER_RESPONSE") => {
+                let calls = entry.get("tool_calls").and_then(Value::as_array);
+                for (index, _) in (0u64..).zip(calls.into_iter().flatten()) {
+                    pending.insert(step + 1 + index, format!("agy-{step}-{index}"));
+                }
+            }
+            Some("GENERIC") => {
+                if let Some(key) = pending.remove(&step) {
+                    outputs.push((key, tool_output_text(&entry)));
+                }
+            }
+            _ => {}
+        }
+    }
+    outputs
+}
+
+/// The model the newest answer names, and the effort its id ends in.
+pub fn antigravity_session_selection(text: &str) -> ReferenceSessionSelection {
+    let model = text
+        .lines()
+        .rev()
+        .filter(|line| line.contains("PLANNER_RESPONSE"))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| entry.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE"))
+        .find_map(|entry| {
+            entry
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|model| !model.is_empty())
+                .map(str::to_string)
+        });
+    let effort = model
+        .as_deref()
+        .and_then(antigravity_model_effort)
+        .map(str::to_string);
+    ReferenceSessionSelection { model, effort }
+}
+
+/// The effort an agy model id ends in.
+pub fn antigravity_model_effort(model: &str) -> Option<&str> {
+    let (_, suffix) = model.rsplit_once('-')?;
+    EFFORTS.contains(&suffix).then_some(suffix)
+}
+
+/// The step and media index an opaque `agy:<step>:<index>` image ref names.
+pub(crate) fn parse_antigravity_image_ref(image_ref: &str) -> Option<(u64, usize)> {
+    let (step, index) = image_ref.strip_prefix(IMAGE_REF_PREFIX)?.split_once(':')?;
+    Some((step.parse().ok()?, index.parse().ok()?))
+}
+
+/// Refs for the record's media the image route serves. A ref names no path.
+fn image_refs(entry: &Value) -> Vec<ReferenceImageRef> {
+    let Some(step) = entry.get("step_index").and_then(Value::as_u64) else {
+        return Vec::new();
+    };
+    let media = entry.get("media").and_then(Value::as_array);
+    media
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let media_type = item.get("mime_type").and_then(Value::as_str)?;
+            ALLOWED_IMAGE_TYPES
+                .contains(&media_type)
+                .then(|| ReferenceImageRef {
+                    media_type: media_type.to_string(),
+                    r#ref: format!("{IMAGE_REF_PREFIX}{step}:{index}"),
+                })
+        })
+        .collect()
+}
+
+fn image_part(image: ReferenceImageRef) -> ReferencePart {
+    ReferencePart::Image {
+        media_type: image.media_type,
+        r#ref: image.r#ref,
+        id: None,
+    }
+}
+
+/// The lifecycle word of an output record. A word not measured as final (`RUNNING`) is left
+/// empty, so the call claims no status.
+fn tool_status_word(entry: &Value) -> &'static str {
+    let failed_exit = entry
+        .get("exit_code")
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0);
+    match entry.get("status").and_then(Value::as_str) {
+        Some("CANCELED") => "canceled",
+        Some("ERROR" | "INVALID") => "error",
+        _ if failed_exit => "error",
+        Some("DONE") => "done",
+        _ => "",
+    }
+}
+
+/// An output record's text: its `error` when it has one, else the content without the leading
+/// `Created At:` / `Completed At:` lines.
+fn tool_output_text(entry: &Value) -> String {
+    if let Some(error) = entry
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|error| !error.is_empty())
+    {
+        return error.to_string();
+    }
+    let mut text = entry.get("content").and_then(Value::as_str).unwrap_or("");
+    while text.starts_with("Created At:") || text.starts_with("Completed At:") {
+        text = text.split_once('\n').map_or("", |(_, rest)| rest);
+    }
+    text.to_string()
 }
 
 /// The prompt inside agy's `<USER_REQUEST>` envelope; the metadata envelopes after it are not
@@ -207,13 +376,14 @@ fn system_message(content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ReferenceTurnRole;
+    use crate::types::{ReferenceToolStatus, ReferenceTurnRole};
 
     /// Redacted copies of real `brain/<id>/.system_generated/logs/transcript_full.jsonl` files.
     const TOOL_SESSION: &str = include_str!("fixtures/antigravity/history/tool-session.jsonl");
     const SUBAGENT_SESSION: &str =
         include_str!("fixtures/antigravity/history/subagent-session.jsonl");
     const QUOTA_ERROR: &str = include_str!("fixtures/antigravity/history/quota-error.jsonl");
+    const PAIRED: &str = include_str!("fixtures/antigravity/history/paired-outputs.jsonl");
 
     fn parse(text: &str) -> Vec<ReferenceTurn> {
         parse_reference_antigravity_history(ReferenceNativeHistoryKind::Antigravity, text)
@@ -248,10 +418,12 @@ mod tests {
                     name,
                     output,
                     call_id,
+                    status,
                     ..
                 } => {
-                    assert!(output.is_empty(), "a result is not folded by position");
-                    assert!(call_id.is_none(), "agy records no native call id");
+                    assert!(!output.starts_with("Created At:"), "{output}");
+                    assert!(call_id.is_some(), "the reader mints a call id");
+                    assert_eq!(*status, Some(ReferenceToolStatus::Completed));
                     Some(name.as_str())
                 }
                 _ => None,
@@ -260,8 +432,7 @@ mod tests {
         assert_eq!(tools, ["generate_image", "run_command", "run_command"]);
         assert!(assistant.parts.iter().any(|part| matches!(
             part,
-            ReferencePart::Notice { text, source: Some(source), .. }
-                if source == "GENERIC" && text.contains("Using prompt:")
+            ReferencePart::Tool { output, .. } if output.starts_with("Using prompt:")
         )));
         assert!(matches!(
             assistant.parts.first(),
@@ -352,19 +523,86 @@ mod tests {
         );
         assert_eq!(meta.usage.as_ref().unwrap().cache_read_tokens, Some(0));
         assert!(meta.usage.as_ref().unwrap().cache_write_tokens.is_none());
-        assert!(
-            turns[1].parts.iter().all(|part| match part {
-                ReferencePart::Tool { status, .. } => !matches!(
-                    status,
-                    Some(crate::types::ReferenceToolStatus::Completed)
-                        | Some(crate::types::ReferenceToolStatus::Failed)
-                ),
-                _ => true,
-            }),
-            "a step status of DONE is not a tool completion"
-        );
         let prose = r#"{"type":"PLANNER_RESPONSE","content":"usage input_tokens 9 status failed","created_at":"2026-10-14T14:00:00Z"}"#;
         let turns = parse(prose);
         assert!(turns[0].meta.is_none());
+    }
+
+    #[test]
+    fn antigravity_outputs_join_their_calls_by_step_index() {
+        let turns = parse(PAIRED);
+        let tools: Vec<_> = turns
+            .iter()
+            .flat_map(|turn| &turn.parts)
+            .filter_map(|part| match part {
+                ReferencePart::Tool {
+                    call_id,
+                    output,
+                    error,
+                    status,
+                    images,
+                    ..
+                } => Some((
+                    call_id.as_deref()?,
+                    output.as_str(),
+                    *error,
+                    *status,
+                    images.len(),
+                )),
+                _ => None,
+            })
+            .collect();
+        let done = Some(ReferenceToolStatus::Completed);
+        let failed = Some(ReferenceToolStatus::Failed);
+        let cancelled = Some(ReferenceToolStatus::Cancelled);
+        assert_eq!(
+            tools,
+            [
+                ("agy-1-0", "first output", None, done, 0),
+                ("agy-1-1", "second output", Some(true), failed, 0),
+                ("agy-4-0", "file not found", Some(true), failed, 0),
+                ("agy-6-0", "stopped", None, cancelled, 0),
+                ("agy-8-0", "screenshot taken", None, done, 1),
+            ]
+        );
+        let notices: Vec<_> = turns
+            .iter()
+            .flat_map(|turn| &turn.parts)
+            .filter(|part| matches!(part, ReferencePart::Notice { .. }))
+            .collect();
+        assert_eq!(notices.len(), 1, "the unpaired output stays a notice");
+        assert!(matches!(
+            &turns[0].parts[1],
+            ReferencePart::Image { r#ref, .. } if r#ref == "agy:0:0"
+        ));
+        assert_eq!(
+            antigravity_tool_outputs(PAIRED.as_bytes())[0],
+            ("agy-1-1".to_string(), "second output".to_string())
+        );
+    }
+
+    #[test]
+    fn antigravity_output_whose_call_is_outside_the_page_stays_a_notice() {
+        let page: String = PAIRED
+            .lines()
+            .skip(2)
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let turns = parse(&page);
+        assert!(matches!(turns[0].parts[0], ReferencePart::Notice { .. }));
+    }
+
+    #[test]
+    fn antigravity_selection_is_the_newest_answers_model() {
+        assert_eq!(
+            antigravity_session_selection(PAIRED),
+            ReferenceSessionSelection {
+                model: Some("gemini-helium-xhigh".to_string()),
+                effort: Some("xhigh".to_string()),
+            }
+        );
+        let plain = r#"{"type":"PLANNER_RESPONSE","model":"gemini-pro-orchestrator"}"#;
+        assert_eq!(antigravity_session_selection(plain).effort, None);
+        assert_eq!(antigravity_session_selection(""), Default::default());
     }
 }

@@ -251,7 +251,7 @@ pub const AGENTS: &[AgentSpec] = &[
         discovery: Discovery::AntigravityStore,
         resume_flags: &["--conversation"],
         session_id_shape: SessionIdShape::Uuid,
-        no_process_bound_session: false,
+        no_process_bound_session: true,
         store_markers: &["/.gemini/antigravity-cli/conversations/"],
         resume_program: "agy",
         resume_args: &["--conversation"],
@@ -540,7 +540,7 @@ mod tests {
             .filter(|spec| spec.no_process_bound_session)
             .map(|spec| spec.id)
             .collect();
-        assert_eq!(marked, ["claude", "omp", "cline", "crush"]);
+        assert_eq!(marked, ["claude", "antigravity", "omp", "cline", "crush"]);
     }
 
     #[test]

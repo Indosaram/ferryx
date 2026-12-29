@@ -208,6 +208,16 @@ pub fn terminal_agent_launch_to_machine_startup(
                 permission_mode = Some(mapped.to_string());
                 index += 2;
             }
+            ("antigravity", "--settings") => {
+                if permission_mode.is_some()
+                    || args.get(index + 1).map(String::as_str)
+                        != Some(crate::launch_startup::AGY_SUPERVISED_SETTINGS)
+                {
+                    return None;
+                }
+                permission_mode = Some("supervised".to_string());
+                index += 2;
+            }
             ("claude" | "antigravity", "--dangerously-skip-permissions")
             | ("codex", "--dangerously-bypass-approvals-and-sandbox")
             | ("opencode", "--auto")

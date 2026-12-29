@@ -63,14 +63,14 @@ function setup(capabilities: readonly string[] | null = [DESKTOP_CHAT_FILE_CAPAB
 afterEach(() => { cleanup(); localStorage.clear(); });
 
 describe("desktopChatLane staged file delivery", () => {
-  it("stages one file, inserts its editable mention at the caret, and forwards it in submit text", async () => {
+  it("stages one file, puts its mention at the head of the draft, and forwards it in submit text", async () => {
     const { result, file, stage, submitted } = setup();
     act(() => result.current.setDraft("Read this"));
-    await act(async () => { await result.current.attachFiles([file], 5); });
+    await act(async () => { await result.current.attachFiles([file]); });
     expect(stage).toHaveBeenCalledTimes(1);
     expect(result.current.stagedFiles).toHaveLength(1);
     expect(result.current.attachError).toBeNull();
-    expect(result.current.draft).toBe("Read @notes.txt this");
+    expect(result.current.draft).toBe("@notes.txt Read this");
     // Editing the draft must not cause the lane to append a second copy of the receipt.
     act(() => result.current.setDraft(`${result.current.draft} carefully`));
     const text = result.current.draft;
@@ -84,7 +84,7 @@ describe("desktopChatLane staged file delivery", () => {
   it("refuses a host without the upload capability with a typed error and sends nothing", async () => {
     const { result, file, stage, submit } = setup([]);
     act(() => result.current.setDraft("Read this"));
-    await act(async () => { await result.current.attachFiles([file], 9); });
+    await act(async () => { await result.current.attachFiles([file]); });
     expect(result.current.attachError).toBeInstanceOf(ReferenceFileError);
     expect(result.current.attachError?.code).toBe("UNSUPPORTED");
     expect(result.current.attachError?.message).toContain(DESKTOP_CHAT_FILE_CAPABILITY);
@@ -97,7 +97,7 @@ describe("desktopChatLane staged file delivery", () => {
   it("refuses with an honest local-chat error when no file staging transport is supplied", async () => {
     const { result, file, stage, submit } = setup(null);
     act(() => result.current.setDraft("Read this"));
-    await act(async () => { await result.current.attachFiles([file], 9); });
+    await act(async () => { await result.current.attachFiles([file]); });
     expect(result.current.attachError).toBeInstanceOf(ReferenceFileError);
     expect(result.current.attachError?.code).toBe("UNSUPPORTED");
     expect(result.current.attachError?.message).toContain("no file staging route");
@@ -148,7 +148,7 @@ describe("desktopChatLane staged file delivery", () => {
       finish();
       return { ok: false, code: "FORBIDDEN", message: "View only" };
     });
-    await act(async () => { await result.current.attachFiles([file], 0); });
+    await act(async () => { await result.current.attachFiles([file]); });
     await act(async () => {
       expect(result.current.send(result.current.draft)).toBe(true);
       await completed;
@@ -165,7 +165,7 @@ describe("desktopChatLane staged file delivery", () => {
     stage.mockRejectedValueOnce(new ReferenceFileError("TIMEOUT", "no route", false, {
       hostId: "host-9", hostLabel: "studio", cause: "unreachable",
     }));
-    await act(async () => { await result.current.attachFiles([file], 0); });
+    await act(async () => { await result.current.attachFiles([file]); });
     expect(result.current.attachError?.details).toMatchObject({ cause: "unreachable" });
     expect(result.current.hostRefusal).toEqual({ cause: "unreachable", hostId: "host-9", hostLabel: "studio" });
     await act(async () => { await result.current.retryHost(); });
@@ -366,7 +366,7 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
     expect(result.current.queuedMessages).toEqual([rows[1]]);
 
     // No staging route here: attaching leaves an error, which refuses every send.
-    await act(async () => { await result.current.attachFiles([new File(["x"], "x.txt")], 0); });
+    await act(async () => { await result.current.attachFiles([new File(["x"], "x.txt")]); });
     expect(result.current.attachError).not.toBeNull();
     act(() => result.current.sendQueuedNow(rows[1]!.id));
     expect(result.current.queuedMessages).toEqual([rows[1]]);
@@ -430,7 +430,7 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
       return staged(...args);
     });
     let attaching!: Promise<void>;
-    act(() => { attaching = result.current.attachFiles([file], 0); });
+    act(() => { attaching = result.current.attachFiles([file]); });
     act(() => result.current.sendQueuedNow(result.current.queuedMessages[0]!.id));
     expect(result.current.warnings).toContain(DESKTOP_CHAT_QUEUE_BUSY);
     await act(async () => {
@@ -472,7 +472,7 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
     expect(result.current.queuedMessages).toEqual([rows[1]]);
   });
 
-  it("applies live controls, rejects start-only controls, and holds after an unknown outcome", async () => {
+  it("applies live controls, rejects start-only controls, and holds an unconfirmed value but not another one", async () => {
     sequence += 1;
     const session: TerminalSession = {
       id: `ctrl-pane-${sequence}`,
@@ -488,7 +488,8 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
     const control = vi
       .fn<NonNullable<DesktopChatHandlers["control"]>>()
       .mockResolvedValueOnce({ ok: true, data: { status: "applied" } })
-      .mockResolvedValueOnce({ ok: false, code: "OPERATION_OUTCOME_UNKNOWN", message: "timed out" });
+      .mockResolvedValueOnce({ ok: false, code: "OPERATION_OUTCOME_UNKNOWN", message: "timed out" })
+      .mockResolvedValueOnce({ ok: true, data: { status: "applied" } });
     const workspaceFiles = vi.fn<NonNullable<DesktopChatHandlers["workspaceFiles"]>>(async () => ({
       ok: true,
       data: { files: ["src/index.ts", "src/App.tsx"] },
@@ -530,11 +531,16 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
     });
     await vi.waitFor(() => expect(result.current.controlNotice?.status).toBe("unknown"));
 
-    // Subsequent apply on the same held control does not re-dispatch to the transport.
+    act(() => {
+      result.current.applyControl({ controlId: "model", valueId: "sonnet", label: "Sonnet", apply: "command" });
+    });
+    expect(control).toHaveBeenCalledTimes(2);
+
     act(() => {
       result.current.applyControl({ controlId: "model", valueId: "haiku", label: "Haiku", apply: "command" });
     });
-    expect(control).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(result.current.controlNotice?.status).toBe("applied"));
+    expect(control).toHaveBeenCalledTimes(3);
 
     const files = await result.current.searchWorkspaceFiles("App");
     expect(files).toEqual([

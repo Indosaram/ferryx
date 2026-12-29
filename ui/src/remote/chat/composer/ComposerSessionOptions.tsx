@@ -1,6 +1,10 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { SlidersHorizontal } from "lucide-react";
+import { SupervisorModelPicker, type PickerHarness } from "../../../components/supervisorChat/SupervisorModelPicker";
+import { agentDisplayNameForType } from "../../../lib/agentTitle";
+import { supportsLaunchEffort } from "../../../lib/chatLaunchTypes";
 import { cn } from "../../../lib/cn";
+import { readModelFavorites, writeModelFavorites } from "../../../lib/supervisorModelFavorites";
 import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 import { REFERENCE_CONTROL_EFFORT_ID, REFERENCE_CONTROL_MODEL_ID } from "../referenceControl";
 import type { ReferenceComposerCapabilities } from "../referenceTypes";
@@ -12,6 +16,7 @@ import type {
 } from "./chipTypes";
 import { ComposerControlPill, type ComposerPillSection, type ComposerPillTone } from "./ComposerControlPill";
 import type { ComposerControlChange } from "../MobileChatComposer";
+import type { ComposerHarnessChoices } from "./composerTypes";
 
 const PERMISSION_LABELS: Record<PermissionMode, string> = {
   supervised: "Ask",
@@ -29,17 +34,35 @@ const PERMISSION_TONES: Record<PermissionMode, ComposerPillTone> = {
 
 const plain = (values: readonly string[]) => values.map((value) => ({ value, label: value }));
 
+const pickerHarness = (id: string, label: string, models: PickerHarness["models"] = []): PickerHarness => ({
+  id,
+  label,
+  available: true,
+  unavailableReason: null,
+  defaultModel: null,
+  models,
+  permissionModes: [],
+  images: false,
+  logo: id,
+});
+
 export interface ComposerSessionOptionsProps {
+  readonly hidesModel?: boolean;
   readonly composerCapabilities?: ReferenceComposerCapabilities | null;
   readonly onApplyControl?: (change: ComposerControlChange) => void;
+  readonly agentType?: string | null;
+  readonly harnessChoices?: ComposerHarnessChoices;
   readonly permissionControl?: PermissionControl;
   readonly executionModeControl?: ExecutionModeControl;
   readonly thinkingControl?: ThinkingControl;
 }
 
 export function ComposerSessionOptions({
+  hidesModel = false,
   composerCapabilities,
   onApplyControl,
+  agentType,
+  harnessChoices,
   permissionControl,
   executionModeControl,
   thinkingControl,
@@ -53,21 +76,59 @@ export function ComposerSessionOptions({
   const effortChoices = selectedModel?.efforts.filter((effort) => effort.length > 0) ?? [];
   const [effort, setEffort] = useState<string | null>(null);
   useEffect(() => setEffort(null), [models?.current]);
+  const [favorites, setFavorites] = useState(readModelFavorites);
+  const toggleFavorite = useCallback((key: string) => {
+    setFavorites((current) => {
+      const next = current.includes(key) ? current.filter((entry) => entry !== key) : [...current, key];
+      writeModelFavorites(next);
+      return next;
+    });
+  }, []);
+  const harnessId = agentType || "agent";
+  const otherHarnesses = harnessChoices?.others ?? [];
 
   const modelSections: ComposerPillSection[] = [];
-  if (models !== null && modelChoices.length > 0) {
+  if (!hidesModel && (modelChoices.length > 0 || otherHarnesses.length > 0)) {
+    const selectModel = (valueId: string) => {
+      const choice = modelChoices.find((item) => item.id === valueId);
+      if (!choice || !models) return;
+      onApplyControl?.({ controlId: REFERENCE_CONTROL_MODEL_ID, valueId: choice.id, label: choice.label, apply: models.apply });
+    };
     modelSections.push({
       testId: "composer-model-control",
       label: "Model",
-      value: models.current,
+      value: models?.current ?? null,
       options: modelChoices.map((choice) => ({ value: choice.id, label: choice.label })),
-      onSelect: (valueId) => {
-        const choice = modelChoices.find((item) => item.id === valueId);
-        if (!choice) return;
-        onApplyControl?.({ controlId: REFERENCE_CONTROL_MODEL_ID, valueId: choice.id, label: choice.label, apply: models.apply });
-      },
+      onSelect: selectModel,
+      content: (close) => (
+        <SupervisorModelPicker
+          harnesses={[
+            pickerHarness(
+              harnessId,
+              agentDisplayNameForType(harnessId) ?? harnessId,
+              // The level is applied to a running agent one choice at a time, so it is a list below, not the slider.
+              modelChoices.map((choice) => ({ id: choice.id, name: choice.label })),
+            ),
+            ...otherHarnesses.map((harness) => pickerHarness(harness.id, harness.label)),
+          ]}
+          selectedHarnessId={harnessId}
+          selectedModelId={models?.current ?? null}
+          onSelect={(id, modelId) => {
+            close();
+            if (id !== harnessId) harnessChoices?.onOpen(id);
+            else if (modelId !== null) selectModel(modelId);
+          }}
+          effort={null}
+          onEffortChange={() => undefined}
+          favorites={favorites}
+          onToggleFavorite={toggleFavorite}
+          notice={otherHarnesses.length > 0 ? "Another agent opens in a new chat beside this one." : null}
+          mobile={density !== "desktop"}
+          className={density === "desktop" ? "rounded-lg border-0 shadow-none" : undefined}
+        />
+      ),
     });
-    if (effortChoices.length > 0) {
+    if (models !== null && effortChoices.length > 0) {
       modelSections.push({
         testId: "composer-effort-control",
         label: "Effort",
@@ -103,8 +164,18 @@ export function ComposerSessionOptions({
     });
   }
 
+  // The reasoning level has one control: the model sheet's slider where it has one, else the
+  // agent's own option, which knows the current level, else the plain list of levels.
+  const sheetSetsEffort = hidesModel && supportsLaunchEffort(agentType);
+  const tuneOptions = (composerCapabilities?.options ?? []).filter(
+    (option) =>
+      option.apply !== "start-only" &&
+      option.values.length > 0 &&
+      !(sheetSetsEffort && option.id === REFERENCE_CONTROL_EFFORT_ID),
+  );
+  const optionSetsEffort = tuneOptions.some((option) => option.id === REFERENCE_CONTROL_EFFORT_ID);
   const tuneSections: ComposerPillSection[] = [];
-  if (thinkingControl !== undefined && thinkingControl.levels.length > 0) {
+  if (thinkingControl !== undefined && thinkingControl.levels.length > 0 && !sheetSetsEffort && !optionSetsEffort) {
     tuneSections.push({
       testId: "composer-thinking-control",
       label: "Thinking",
@@ -114,8 +185,7 @@ export function ComposerSessionOptions({
       onSelect: (level) => thinkingControl.onChange(level),
     });
   }
-  for (const option of composerCapabilities?.options ?? []) {
-    if (option.apply === "start-only" || option.values.length === 0) continue;
+  for (const option of tuneOptions) {
     tuneSections.push({
       testId: `composer-option-${option.id}`,
       label: option.label,

@@ -232,11 +232,12 @@ pub enum ReferencePromptFamily {
     Kimi,
     Gjc,
     Cursor,
+    Antigravity,
 }
 
 impl ReferencePromptFamily {
     /// Every family, in the order the reference's `parsePrompt` reaches the arms.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Codex,
         Self::Omp,
         Self::Claude,
@@ -251,6 +252,7 @@ impl ReferencePromptFamily {
         Self::Kimi,
         Self::Gjc,
         Self::Cursor,
+        Self::Antigravity,
     ];
 
     /// The registry id this family's arm runs for.
@@ -270,6 +272,7 @@ impl ReferencePromptFamily {
             Self::Kimi => super::prompt_kimi::REFERENCE_KIMI_AGENT,
             Self::Gjc => super::prompt_gjc::REFERENCE_GJC_AGENT,
             Self::Cursor => super::prompt_cursor::REFERENCE_CURSOR_AGENT,
+            Self::Antigravity => super::prompt_antigravity::REFERENCE_ANTIGRAVITY_AGENT,
         }
     }
 
@@ -293,6 +296,7 @@ impl ReferencePromptFamily {
             Self::Kimi => super::prompt_kimi::detect_reference_kimi_prompt,
             Self::Gjc => super::prompt_gjc::detect_reference_gjc_prompt,
             Self::Cursor => super::prompt_cursor::detect_reference_cursor_prompt,
+            Self::Antigravity => super::prompt_antigravity::detect_reference_antigravity_prompt,
         }
     }
 
@@ -308,6 +312,7 @@ impl ReferencePromptFamily {
             Self::Kimi => super::prompt_kimi::parse_kimi_prompt,
             Self::Gjc => super::prompt_gjc::parse_gjc_prompt,
             Self::Cursor => super::prompt_cursor::parse_cursor_prompt,
+            Self::Antigravity => super::prompt_antigravity::parse_antigravity_prompt,
             Self::Claude | Self::Codex | Self::Omo | Self::Omp | Self::Pi => return None,
         };
         Some(reader)
@@ -322,6 +327,7 @@ impl ReferencePromptFamily {
         match self {
             Self::Omo => omo_reads_forms(agent),
             Self::Cursor => super::prompt_cursor::cursor_reads_agent(agent),
+            Self::Antigravity => super::prompt_antigravity::antigravity_reads_agent(agent),
             other => agent == other.agent(),
         }
     }
@@ -336,7 +342,7 @@ impl ReferencePromptFamily {
 }
 
 /// Compile-time proof that every family ships the frozen detector shape (§6).
-const _: [ReferencePromptDetector; 14] = [
+const _: [ReferencePromptDetector; 15] = [
     super::prompt_claude::detect_reference_claude_prompt,
     super::prompt_codex::detect_reference_codex_prompt,
     super::prompt_omo::detect_reference_omo_prompt,
@@ -351,6 +357,7 @@ const _: [ReferencePromptDetector; 14] = [
     super::prompt_kimi::detect_reference_kimi_prompt,
     super::prompt_gjc::detect_reference_gjc_prompt,
     super::prompt_cursor::detect_reference_cursor_prompt,
+    super::prompt_antigravity::detect_reference_antigravity_prompt,
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -375,6 +382,8 @@ pub struct ScreenPromptCard {
     /// highlight is color only or that has no highlight at all. An answer that moves a highlight
     /// this reader cannot see is refused, never confirmed on a guessed row.
     pub selected_index: Option<usize>,
+    /// Checked state per option for multi-select cards.
+    pub checked: Vec<bool>,
 }
 
 impl ScreenPromptCard {
@@ -430,6 +439,7 @@ impl ScreenPromptCard {
             option_keys,
             custom_keys,
             selected_index,
+            checked: Vec::new(),
         }
     }
 
@@ -438,6 +448,53 @@ impl ScreenPromptCard {
         &self,
         answer: &ReferencePromptAnswer,
     ) -> Result<Vec<ReferenceKeyStep>, ScopeErrorCode> {
+        if self.family == ReferencePromptFamily::Antigravity && self.prompt.multi_select {
+            if let Some(text) = answer.custom_text.as_deref() {
+                if answer.option_index.is_some() || answer.option_indices.is_some() {
+                    return Err(ScopeErrorCode::InvalidRequest);
+                }
+                let text = text.trim();
+                let Some((before, after)) = self.custom_keys.as_ref() else {
+                    return Err(ScopeErrorCode::Unsupported);
+                };
+                if text.is_empty() {
+                    return Err(ScopeErrorCode::Unsupported);
+                }
+                let mut steps = before.clone();
+                steps.push(ReferenceKeyStep::typed(text));
+                steps.extend(after.iter().cloned());
+                return Ok(steps);
+            }
+            let indices = answer
+                .option_indices
+                .as_ref()
+                .ok_or(ScopeErrorCode::InvalidRequest)?;
+            if answer.option_index.is_some() {
+                return Err(ScopeErrorCode::InvalidRequest);
+            }
+            let mut want = vec![false; self.prompt.options.len()];
+            for &idx in indices {
+                let i = idx as usize;
+                if i >= want.len() {
+                    return Err(ScopeErrorCode::InvalidRequest);
+                }
+                if self.option_keys.get(i).and_then(|k| k.as_ref()).is_none() {
+                    return Err(ScopeErrorCode::Unsupported);
+                }
+                want[i] = true;
+            }
+            let mut steps = Vec::new();
+            for (i, &w) in want.iter().enumerate() {
+                let is_checked = self.checked.get(i).copied().unwrap_or(false);
+                if is_checked != w {
+                    if let Some(Some(keys)) = self.option_keys.get(i) {
+                        steps.extend(keys.iter().cloned());
+                    }
+                }
+            }
+            steps.push(ReferenceKeyStep::keys(["enter"]));
+            return Ok(steps);
+        }
         if !answer.is_single_choice() || answer.option_indices.is_some() {
             // None of these readers reads a multiple choice.
             return Err(ScopeErrorCode::InvalidRequest);
@@ -1015,7 +1072,7 @@ pub fn detect_card(
         _ if agent == PI_AGENT => parse_pi_prompt(agent, screen)
             .map(ReferencePromptCard::Pi)
             .or_else(|| omo_card(agent, screen, session).map(ReferencePromptCard::Omo)),
-        _ if agent == REFERENCE_OMO_AGENT || agent.is_empty() => {
+        _ if omo_reads_forms(agent) => {
             omo_card(agent, screen, session).map(ReferencePromptCard::Omo)
         }
         // Ferryx's own screen readers: each runs only for the registry id it names.

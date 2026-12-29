@@ -130,12 +130,14 @@ async function boot() {
     removeRetiredSessionStorageKeys();
     const stopNativeShortcutTablePush = installNativeShortcutTablePush();
     import.meta.hot?.dispose(stopNativeShortcutTablePush);
+    // Not secondary: restoring a paired project waits for this list, and the window settles only
+    // once that project is restored, so a list that waited for settling would never be read.
+    void bootstrapPairedHostInventory();
     // Paired-host probes and Tailscale discovery are secondary: they wait until the window has
     // painted its first meaningful content (or settled on an empty project or a boot error), so
     // they never compete with the session restore that decides when the window is revealed.
     let stopDiscovery: (() => void) | null = null;
     const runSecondaryBootstraps = () => {
-      void bootstrapPairedHostInventory();
       void bootstrapPairedHostReachability();
       void bootstrapPairedHostPlatforms();
       void bootstrapPairedHostRoute();

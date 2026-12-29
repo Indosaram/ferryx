@@ -75,8 +75,9 @@ pub fn resolve_agent_resume_cwd(startup: Option<&TerminalStartup>) -> io::Result
 /// The ONE list of agents a machine may publish (`session_metadata_provider`) and resume
 /// (`spawn_machine`). Each has a process-bound discovery adapter: it answers from the pane's own
 /// agent process (its open session file or its resume argv). Providers whose adapter falls back to
-/// newest-transcript/CWD guessing (antigravity, opencode, pi) stay out.
-pub const MACHINE_RESUME_AGENTS: [&str; 14] = [
+/// newest-transcript/CWD guessing (opencode, pi) stay out. antigravity's adapter guesses too, so
+/// it is never asked (`discovery_names_the_pane`): the pane's own hook names the conversation.
+pub const MACHINE_RESUME_AGENTS: [&str; 15] = [
     "omo",
     "maho",
     "claude",
@@ -91,15 +92,24 @@ pub const MACHINE_RESUME_AGENTS: [&str; 14] = [
     "droid",
     "cline",
     "crush",
+    "antigravity",
 ];
 
-/// Admitted agents whose store records no working directory, so a remote spawn can never prove
-/// that the session belongs to the target cwd. They are still published, but a spawn is refused
-/// with `AGENT_RESUME_UNSUPPORTED`. copilot: `.omo-parity/facts/copilot-store-cwd-2026-10-22.md`.
-pub const MACHINE_RESUME_NO_CWD_PROOF: [&str; 1] = ["copilot"];
+/// Admitted agents whose store cannot prove, when they report, that the session belongs to the
+/// target cwd. They are still published, but a spawn is refused with `AGENT_RESUME_UNSUPPORTED`.
+/// copilot records none: `.omo-parity/facts/copilot-store-cwd-2026-10-22.md`. antigravity keeps
+/// it in a summary index apart from the conversation it reports.
+pub const MACHINE_RESUME_NO_CWD_PROOF: [&str; 2] = ["copilot", "antigravity"];
 
 pub fn machine_admits_agent(agent: &str) -> bool {
     MACHINE_RESUME_AGENTS.contains(&agent)
+}
+
+/// Whether process discovery answers for the pane it is asked about. antigravity's answers with
+/// the last conversation of the folder, which two panes in one folder share.
+pub fn discovery_names_the_pane(agent: &str) -> bool {
+    ferryx_agent_detect::registry::discovery(agent)
+        != Some(ferryx_agent_detect::registry::Discovery::AntigravityStore)
 }
 
 /// Whether a remote spawn may resume `agent` at all; the cwd proof is still required after this.

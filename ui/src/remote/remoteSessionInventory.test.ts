@@ -434,6 +434,17 @@ describe("parseMachineAgentStateFrame", () => {
     expect(parseMachineAgentStateFrame("binary\u0001\u0002")).toBeNull();
   });
 
+  it("reads the state a chat with no terminal attached gets as a panel.session frame", () => {
+    const frame = { type: "panel.session", sessionRef: "local:s-1", sessionId: "s-1", agentPresent: true };
+    const base = { machineId: null, sessionId: "s-1", daemonEpoch: null, agent: null };
+    expect(parseMachineAgentStateFrame({ ...frame, state: "working" })).toEqual({ ...base, state: "working" });
+    expect(parseMachineAgentStateFrame({ ...frame, state: "blocked", kind: "permission" }))
+      .toEqual({ ...base, state: "waiting", kind: "permission" });
+    expect(parseMachineAgentStateFrame({ ...frame, state: "idle" })).toEqual({ ...base, state: "idle", explicitIdle: true });
+    expect(parseMachineAgentStateFrame({ ...frame, state: "unknown" })).toBeNull();
+    expect(parseMachineAgentStateFrame({ ...frame, state: "unknown", agentPresent: false })).toEqual({ ...base, state: "idle" });
+  });
+
   it("decodes the daemon's stateSource, outcome and kind and maps its own state words", () => {
     const target = { machineId: MACHINE, sessionId: "s-1a-working", daemonEpoch: 101 };
     expect(parseMachineAgentStateFrame({ type: "agent_state", target, state: "idle", stateSource: "protocol", outcome: "error" }))

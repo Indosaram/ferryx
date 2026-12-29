@@ -18,6 +18,11 @@ pub const AGENT_NOT_INSTALLED: &str = "AGENT_NOT_INSTALLED";
 
 const MAX_LAUNCH_OPTION_BYTES: usize = 256;
 
+/// The session-only settings that make agy ask before it acts. Without a mode it starts in Auto,
+/// `--mode` has no name for the asking one, and the empty string is what its own `/config` saves
+/// for it (measured on agy 1.6.5).
+pub const AGY_SUPERVISED_SETTINGS: &str = r#"{"agentMode":"","toolPermission":"request-review"}"#;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentLaunchPlan {
     pub agent_id: &'static str,
@@ -206,7 +211,10 @@ pub fn resolve_agent_launch_plan(
             }
             if let Some(mode) = permission_mode {
                 match mode {
-                    "supervised" => {}
+                    "supervised" => {
+                        args.push("--settings".to_string());
+                        args.push(AGY_SUPERVISED_SETTINGS.to_string());
+                    }
                     "auto-accept-edits" => {
                         args.push("--mode".to_string());
                         args.push("accept-edits".to_string());
@@ -452,6 +460,25 @@ mod tests {
                 "--mode",
                 "accept-edits",
             ]
+        );
+        let supervised =
+            resolve_agent_launch_plan("antigravity", None, None, Some("supervised")).unwrap();
+        assert_eq!(supervised.args, vec!["--settings", AGY_SUPERVISED_SETTINGS]);
+        // A paired host is sent the same choice, not the flag.
+        assert_eq!(
+            crate::ipc_terminal::terminal_agent_launch_to_machine_startup(
+                &supervised.command,
+                &supervised.args,
+                None,
+            ),
+            Some(
+                ferryx_daemon_client::remote::machine_protocol::Startup::AgentLaunch {
+                    agent_type: "antigravity".into(),
+                    model: None,
+                    effort: None,
+                    permission_mode: Some("supervised".into()),
+                }
+            )
         );
         assert_eq!(
             resolve_agent_launch_plan("antigravity", None, None, Some("auto"))

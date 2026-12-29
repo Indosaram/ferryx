@@ -75,7 +75,8 @@ describe("TerminalSplitView pane chat view", () => {
     rerender(<TerminalSplitView layout={layout("chat")} {...props} />);
     expect(screen.getByTestId("chat-pane")).toBeInTheDocument();
     expect(screen.getByTestId("pane-chat-layer")).not.toHaveClass("pt-5");
-    expect(screen.queryByTestId("pane-view-toggle")).toBeNull();
+    fireEvent.click(screen.getByTestId("pane-view-toggle"));
+    expect(onSetPaneView).toHaveBeenLastCalledWith("tab-1", "leaf-1", "terminal");
     expect(screen.getByTestId("terminal-pane")).toHaveAttribute("data-active", "true");
     expect(screen.getByTestId("terminal-pane")).toHaveAttribute("data-input-active", "false");
     expect(screen.getByTestId("pane-terminal-layer")).toHaveClass("invisible");
@@ -100,8 +101,7 @@ describe("TerminalSplitView pane chat view", () => {
       />,
     );
     expect(screen.getByTestId("chat-pane")).toBeInTheDocument();
-    expect(screen.queryByTestId("pane-view-toggle")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "back" }));
+    fireEvent.click(screen.getByTestId("pane-view-toggle"));
     expect(onSetPaneView).toHaveBeenCalledWith("tab-1", "leaf-1", "terminal");
   });
 
@@ -125,6 +125,26 @@ describe("TerminalSplitView pane chat view", () => {
       );
       expect(seen[seen.length - 1]).toBe(state);
     }
+  });
+
+  it.each([
+    ["done", "working", "working"],
+    ["working", "unread", "done"],
+  ] as const)("a pane this device reads as %s, reported %s by its daemon, is %s to the chat", (state, group, expected) => {
+    let seen: string | null | undefined;
+    render(
+      <TerminalSplitView
+        layout={layout("chat")}
+        sessions={{ "session-1": agentSession() }}
+        chatViewAvailable
+        renderChatPane={(args) => {
+          seen = args.activityState;
+          return <div data-testid="chat-pane" />;
+        }}
+        activityBySessionId={{ "session-1": { state, title: "Maho", isAgent: true, attention: { group } } }}
+      />,
+    );
+    expect(seen).toBe(expected);
   });
 
   it("forwards workspace/branch/PR metadata and file handlers to renderChatPane", () => {
@@ -157,6 +177,29 @@ describe("TerminalSplitView pane chat view", () => {
     });
     seenArgs[0]?.onOpenFile?.("src/main.rs", 42);
     expect(onOpenChatFile).toHaveBeenCalledWith(session, "leaf-1", "src/main.rs", 42);
+  });
+
+  it("offers the other installed chat agents, each opening beside the pane", () => {
+    const seen: Parameters<RenderChatPane>[0][] = [];
+    const onSplitChat = vi.fn();
+    const agent = (name: string, available = true) => ({ name, command: name, args: "", available });
+    render(
+      <TerminalSplitView
+        layout={layout("chat")}
+        sessions={{ "session-1": agentSession() }}
+        chatViewAvailable
+        agents={[agent("claude"), agent("codex"), agent("omo", false), agent("aider")]}
+        onSplitChat={onSplitChat}
+        renderChatPane={(args) => {
+          seen.push(args);
+          return <div data-testid="chat-pane" />;
+        }}
+      />,
+    );
+    const choices = seen[seen.length - 1]?.harnessChoices;
+    expect(choices?.others).toEqual([{ id: "codex", label: "Codex" }]);
+    choices?.onOpen("codex");
+    expect(onSplitChat).toHaveBeenCalledWith("tab-1", "horizontal", expect.objectContaining({ name: "codex" }));
   });
 
   it("does not offer chat for non-agent panes, gated hosts, or without a chat renderer", () => {

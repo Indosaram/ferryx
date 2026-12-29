@@ -13,10 +13,13 @@ import { INITIAL_RECALL, type RecallState } from "./recallHistory";
  * which keeps the caret where the insertion ended and respects active IME composition.
  */
 export function useComposerDraft({
+  mentions = [],
   value,
   onValueChange,
   onClearDraft,
 }: {
+  /** Mentions of the files shown as tiles: the owner's draft keeps them, the box never shows them. */
+  readonly mentions?: readonly string[];
   readonly value: string | undefined;
   readonly onValueChange: ((text: string) => void) | undefined;
   readonly onClearDraft: (() => void) | undefined;
@@ -24,7 +27,11 @@ export function useComposerDraft({
   const isControlled = value !== undefined;
   const [internalText, setInternalText] = useState("");
 
-  const text = isControlled ? value : internalText;
+  const held = isControlled ? value : internalText;
+  const shownAsTiles = mentions.filter((mention) => held.includes(mention));
+  const text = shownAsTiles.reduce((rest, mention) => rest.split(mention).join(""), held);
+  const tilePrefixRef = useRef("");
+  tilePrefixRef.current = shownAsTiles.join("");
   const isComposingRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const textRef = useRef(text);
@@ -48,14 +55,18 @@ export function useComposerDraft({
     setCaretPos(node.selectionStart);
   }, []);
 
-  const setText = useCallback(
-    (next: string) => {
-      textRef.current = next;
+  const writeDraft = useCallback(
+    (visible: string, prefix: string) => {
+      textRef.current = visible;
+      const next = prefix + visible;
       if (!isControlled) setInternalText(next);
       onValueChange?.(next);
     },
     [isControlled, onValueChange],
   );
+
+  const setText = useCallback((next: string) => writeDraft(next, tilePrefixRef.current), [writeDraft]);
+
 
   const writeAt = useCallback((start: number, end: number, insertion: string) => {
     if (isComposingRef.current) return;
@@ -80,12 +91,12 @@ export function useComposerDraft({
   }, [text, adjustHeight]);
 
   const clearDraft = useCallback(() => {
-    setText("");
+    writeDraft("", "");
     if (textareaRef.current) {
       textareaRef.current.style.height = "36px";
     }
     onClearDraft?.();
-  }, [setText, onClearDraft]);
+  }, [writeDraft, onClearDraft]);
 
   const focus = useCallback(() => {
     textareaRef.current?.focus();
@@ -105,11 +116,14 @@ export function useComposerDraft({
   }, [caretPos]);
 
   const clearSentField = useCallback(() => {
-    setText("");
+    writeDraft("", "");
     if (textareaRef.current) {
       textareaRef.current.style.height = "36px";
     }
-  }, [setText]);
+  }, [writeDraft]);
+
+  /** The message as it is sent: the box's text behind the mentions its tiles stand for. */
+  const message = (shownAsTiles.join("") + text).trim();
 
   const activeCaret = caretPos;
   const activeCaretRef = useRef(activeCaret);
@@ -118,6 +132,7 @@ export function useComposerDraft({
   return {
     text,
     setText,
+    message,
     textareaRef,
     textRef,
     isComposingRef,

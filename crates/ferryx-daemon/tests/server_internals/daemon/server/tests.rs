@@ -3019,7 +3019,10 @@ fn test_normalize_process_cwd_windows_verbatim_paths() {
 // from the observer's decision breaks its row.
 #[test]
 fn machine_identity_probe_runs_for_every_published_family() {
-    for agent in crate::terminal::resume_cwd::MACHINE_RESUME_AGENTS {
+    for agent in crate::terminal::resume_cwd::MACHINE_RESUME_AGENTS
+        .into_iter()
+        .filter(|agent| *agent != "antigravity")
+    {
         assert!(machine_identity_probe_wanted(agent, false), "{agent}");
         // An identity already present is never replaced.
         assert!(!machine_identity_probe_wanted(agent, true), "{agent}");
@@ -3282,8 +3285,13 @@ fn ingress_admits_a_fresh_claude_on_its_own_store_alone() {
     // Every agent that does leave a process-bound record still needs discovery.
     assert!(agent_has_no_process_bound_session("omp"));
     // A fresh cline or crush pane is the same case (re-explore-7 G1/G2, measured).
-    for agent in ["cline", "crush"] {
+    for agent in ["cline", "crush", "antigravity"] {
         assert!(agent_has_no_process_bound_session(agent), "{agent}");
+        assert_eq!(
+            ingress_admission_identity(agent, id, true, None, true),
+            IngressAdmissionIdentity::WithoutPath,
+            "{agent}"
+        );
     }
     for agent in ["omo", "codex", "grok", "kimi", "copilot", "gjc", "cursor"] {
         assert!(!agent_has_no_process_bound_session(agent), "{agent}");
@@ -3421,7 +3429,7 @@ fn ingress_drops_a_verified_path_for_every_machine_published_family() {
     }
     // A family the machine never publishes keeps its claim exactly as reported, so the
     // daemon's existing pinned-path rule still decides it.
-    for agent in ["pi", "antigravity", "opencode"] {
+    for agent in ["pi", "opencode"] {
         assert_eq!(
             ingress_admission_identity(agent, id, true, Some(id), true),
             IngressAdmissionIdentity::AsReported,
@@ -3474,6 +3482,11 @@ fn ingress_proves_each_path_reporting_family_against_its_own_store() {
             "omp",
             "01a16270-e358-7635-88e4-1b2f84460057",
             ".omp/agent/sessions/-tmp-proj/2026-10-22T07-08-47-832Z_01a16270-e358-7635-88e4-1b2f84460057.jsonl",
+        ),
+        (
+            "antigravity",
+            "76a07aec-16fc-4700-9d83-0726bad9de7f",
+            ".gemini/antigravity-cli/brain/76a07aec-16fc-4700-9d83-0726bad9de7f/.system_generated/logs/transcript_full.jsonl",
         ),
     ];
     for (agent, id, relative) in cases {

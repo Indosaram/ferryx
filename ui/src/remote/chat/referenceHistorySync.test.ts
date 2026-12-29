@@ -124,6 +124,38 @@ describe("reference history sync", () => {
     expect(sync.inFlight).toBe(true);
   });
 
+  it("moves the composer to the model and effort a delta names", () => {
+    const sync = createReferenceHistorySync();
+    sync.setDeltaEnabled(true);
+    sync.bind(target);
+    const body = {
+      ...page([turn("a1", "assistant", "old")]),
+      composer: {
+        models: { current: "p/old", choices: [], apply: "command" as const },
+        options: [{ id: "effort", label: "Effort", values: ["low", "high"], current: "low", apply: "command" as const }],
+        slashCommands: [],
+        followUp: { queue: false, steer: false, interrupt: false },
+      },
+    } as unknown as ReferenceHistoryPage;
+    sync.settle(sync.begin("poll") as HistoryReadTicket, { kind: "page", page: body, fingerprints: fingerprints(body) });
+    const settled = sync.settle(sync.onFrame(frame()) as HistoryReadTicket, {
+      kind: "delta",
+      delta: {
+        mode: "delta",
+        source: "claude-transcript",
+        generation: "stream-1:inc-2",
+        replaceFromTurnId: "a1",
+        turns: [turn("a1", "assistant", "old")],
+        nextAnchor: { streamId: "stream-1", generation: "stream-1:inc-2", anchorTurnId: "a1", previousTurnFingerprint: null },
+        tailOpen: false,
+        selection: { model: "p/new", effort: "high" },
+      },
+    });
+    if (settled.kind !== "page") throw new Error(settled.kind);
+    expect(settled.page.composer?.models?.current).toBe("p/new");
+    expect(settled.page.composer?.options[0]?.current).toBe("high");
+  });
+
   it("replaces the open turn and appends later turns", () => {
     const held = [turn("u1", "user", "hi"), turn("a1", "assistant", "old")];
     const applied = applyReferenceHistoryDelta(held, {

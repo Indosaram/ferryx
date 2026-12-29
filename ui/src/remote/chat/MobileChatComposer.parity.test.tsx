@@ -9,7 +9,7 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, fireEvent, act } from "@testing-library/react";
-import { createRef, forwardRef, useState } from "react";
+import { createRef, forwardRef, useState, type ReactNode } from "react";
 import { MobileChatComposer, type MobileChatComposerHandle } from "./MobileChatComposer";
 import type { ChipSources } from "./composer/chipTypes";
 
@@ -78,7 +78,7 @@ describe("MobileChatComposer parity (G3)", () => {
     expect(onSend).toHaveBeenCalledWith("x".repeat(120000));
   });
 
-  it("turns a paste of 32 KiB or more into a text-file attachment at the caret", () => {
+  it("turns a paste of 32 KiB or more into a text-file attachment", () => {
     const onAttachFiles = vi.fn();
     render(
       <MobileChatComposer onSend={vi.fn()} onAttachFiles={onAttachFiles} value="before" />,
@@ -88,11 +88,10 @@ describe("MobileChatComposer parity (G3)", () => {
     const big = "y".repeat(32 * 1024);
     fireEvent.paste(textarea, pasteEvent({ text: big }));
     expect(onAttachFiles).toHaveBeenCalledTimes(1);
-    const [files, caret] = onAttachFiles.mock.calls[0];
+    const [files] = onAttachFiles.mock.calls[0];
     expect(files).toHaveLength(1);
     expect(files[0].name).toBe("pasted text.txt");
     expect(files[0].size).toBe(big.length);
-    expect(caret).toBe(6);
     // The draft stays: the paste never entered the text.
     expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("before");
   });
@@ -484,6 +483,30 @@ describe("MobileChatComposer parity (G3)", () => {
     expect(onThinking).toHaveBeenCalledWith("xhigh");
   });
 
+  it("offers the reasoning level once: in the model sheet, else as the agent's own option", () => {
+    const composerCapabilities = {
+      models: null,
+      slashCommands: [],
+      followUp: { queue: false, steer: false },
+      options: [{ id: "effort", label: "Effort", values: ["low", "high"], current: "high", apply: "command" as const }],
+    };
+    const composer = (harnessTrigger?: ReactNode) => (
+      <MobileChatComposer
+        onSend={vi.fn()}
+        agentType="antigravity"
+        harnessTrigger={harnessTrigger}
+        composerCapabilities={composerCapabilities}
+        thinkingControl={{ levels: ["low", "high"], current: null, onChange: vi.fn() }}
+      />
+    );
+    const { rerender } = render(composer());
+    fireEvent.click(screen.getByTestId("composer-tune-pill"));
+    expect(screen.getByTestId("composer-option-effort")).toHaveAttribute("data-value", "high");
+    expect(screen.queryByTestId("composer-thinking-control")).not.toBeInTheDocument();
+    rerender(composer(<button type="button">Model</button>));
+    expect(screen.queryByTestId("composer-tune-pill")).not.toBeInTheDocument();
+  });
+
   it("merges @file, @thread, and @model candidates in order without threads shadowing models", async () => {
     const chipSources: ChipSources = {
       files: vi.fn(async () => [{ id: "src/App.tsx", kind: "file" as const, label: "src/App.tsx" }]),
@@ -541,12 +564,36 @@ describe("MobileChatComposer parity (G3)", () => {
         attachmentPreviewUrl={() => "/preview/att-img"}
       />,
     );
-    fireEvent.click(screen.getByTestId("chat-composer-files-toggle"));
     const thumb = screen.getByTestId("attachment-thumbnail-att-img");
     expect(thumb).toHaveAttribute("src", "/preview/att-img");
     expect(thumb).toHaveAttribute("alt", "shot.png");
     fireEvent.click(screen.getByTestId("remove-attachment-att-img"));
     expect(onRemoveAttachment).toHaveBeenCalledWith("att-img");
+  });
+
+  it("hides a staged file's mention from the box and sends it with the text", () => {
+    const attachments = [{
+      receipt: { hostId: "local", attachmentId: "att-3", sha256: "abc", sizeBytes: 10, mediaType: "image/png" as const },
+      displayName: "pic.png",
+      mentionText: "@dir/att-3/pic.png ",
+    }];
+    const onSend = vi.fn();
+    const onValueChange = vi.fn();
+    render(
+      <MobileChatComposer
+        onSend={onSend}
+        value="@dir/att-3/pic.png look "
+        onValueChange={onValueChange}
+        attachments={attachments}
+      />,
+    );
+    const textarea = screen.getByTestId("chat-composer-textarea");
+    expect(textarea).toHaveValue("look ");
+    fireEvent.change(textarea, { target: { value: "look at" } });
+    expect(onValueChange).toHaveBeenLastCalledWith("@dir/att-3/pic.png look at");
+    fireEvent.click(screen.getByTestId("send-button"));
+    expect(onSend).toHaveBeenCalledWith("@dir/att-3/pic.png look");
+    expect(onValueChange).toHaveBeenLastCalledWith("");
   });
 
   it("keeps the file name on an image tile whose bytes cannot be shown", () => {
@@ -560,7 +607,6 @@ describe("MobileChatComposer parity (G3)", () => {
         }]}
       />,
     );
-    fireEvent.click(screen.getByTestId("chat-composer-files-toggle"));
     expect(screen.queryByTestId("attachment-thumbnail-att-2")).not.toBeInTheDocument();
     expect(screen.getByTestId("attachment-preview-att-2")).toHaveTextContent("pic.jpg");
   });

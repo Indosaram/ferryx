@@ -967,9 +967,10 @@ export function useAccountWorktrees(
     }
   }, [accountSessionToken, enabled, probeMachine, relayUrl]);
 
-  // A link that failed is tried again soon, not only at the next check a minute away.
+  // A link that failed, or a computer that was off, is tried again soon, not only at the next
+  // check a minute away: a computer that just restarted is listed as offline for a few seconds.
   const failedLinks = machines
-    .filter((machine) => machineStatuses[machine.machineId]?.status === "error")
+    .filter((machine) => ["error", "offline"].includes(machineStatuses[machine.machineId]?.status ?? ""))
     .map((machine) => machine.machineId)
     .join("\n");
   useEffect(() => {

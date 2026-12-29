@@ -75,7 +75,7 @@ describe("desktopChatLane disk-backed attachment integration", () => {
         session, identity: { hostId: "local" }, transport, visible: false, pollMs: 0, fileStaging,
       }));
       act(() => result.current.setDraft("Read this file"));
-      await act(async () => { await result.current.attachFiles([file], result.current.draft.length); });
+      await act(async () => { await result.current.attachFiles([file]); });
       expect(result.current.attachError).toBeNull();
       expect(stage).toHaveBeenCalledTimes(1);
       expect(result.current.stagedFiles).toHaveLength(1);
