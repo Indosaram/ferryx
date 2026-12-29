@@ -700,12 +700,11 @@ pub async fn pane_status(
             fallback: None,
         });
     };
-    let session: Option<(String, Option<String>)> = sqlx::query_as(
-        "SELECT state, last_error FROM supervisor_pane_sessions WHERE session = ?",
-    )
-    .bind(super::pane_session::DEFAULT_SESSION)
-    .fetch_optional(pool)
-    .await?;
+    let session: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT state, last_error FROM supervisor_pane_sessions WHERE session = ?")
+            .bind(super::pane_session::DEFAULT_SESSION)
+            .fetch_optional(pool)
+            .await?;
     let (available, reason) = match session {
         Some((state, last_error)) => match state.as_str() {
             "failing" | "refused" => (false, last_error),
@@ -1086,10 +1085,18 @@ mod tests {
             assert_eq!(status.reason, None);
             assert_eq!(status.harness.as_deref(), Some("omo-compatible"));
         }
-        owner_session_in(&core.pool, "failing", Some("PANE_LAUNCH_FAILED: no program")).await;
+        owner_session_in(
+            &core.pool,
+            "failing",
+            Some("PANE_LAUNCH_FAILED: no program"),
+        )
+        .await;
         let status = core.readiness().await.expect("status");
         assert!(!status.available);
-        assert_eq!(status.reason.as_deref(), Some("PANE_LAUNCH_FAILED: no program"));
+        assert_eq!(
+            status.reason.as_deref(),
+            Some("PANE_LAUNCH_FAILED: no program")
+        );
     }
 
     /// Before the first session: up when the chosen agent is installed and can run in a pane here,

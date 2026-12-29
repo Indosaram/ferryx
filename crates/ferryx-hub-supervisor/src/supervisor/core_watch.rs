@@ -98,8 +98,7 @@ pub async fn tick(
 /// Whether the supervisor is up, and why not when it is down: the one answer every screen gives
 /// ([`super::core_agent::pane_status`]).
 async fn core_state(pool: &SqlitePool) -> Result<(bool, Option<String>)> {
-    let host =
-        super::pane_host::installed().map(|launcher| std::sync::Arc::clone(launcher.host()));
+    let host = super::pane_host::installed().map(|launcher| std::sync::Arc::clone(launcher.host()));
     let status = super::core_agent::pane_status(pool, host.as_deref()).await?;
     Ok((status.available, status.reason))
 }
@@ -219,15 +218,31 @@ mod tests {
         let start = Utc::now();
         let at = |secs| start + chrono::Duration::seconds(secs);
         assert!(!pass(&pool, owner, at(0)).await.unwrap(), "no session yet");
-        for (state, secs) in [("starting", 60), ("live", 120), ("idle", 180), ("stopped", 240)] {
+        for (state, secs) in [
+            ("starting", 60),
+            ("live", 120),
+            ("idle", 180),
+            ("stopped", 240),
+        ] {
             owner_session_in(&pool, state, None).await;
             assert!(!pass(&pool, owner, at(secs)).await.unwrap(), "{state}");
         }
         assert_eq!(state(&pool).await.unwrap(), None, "never counted as down");
 
-        owner_session_in(&pool, "failing", Some("PANE_LAUNCH_FAILED: no such program")).await;
-        assert!(!pass(&pool, owner, at(300)).await.unwrap(), "a start that failed once");
-        assert!(pass(&pool, owner, at(360)).await.unwrap(), "one that keeps failing is told");
+        owner_session_in(
+            &pool,
+            "failing",
+            Some("PANE_LAUNCH_FAILED: no such program"),
+        )
+        .await;
+        assert!(
+            !pass(&pool, owner, at(300)).await.unwrap(),
+            "a start that failed once"
+        );
+        assert!(
+            pass(&pool, owner, at(360)).await.unwrap(),
+            "one that keeps failing is told"
+        );
         owner_session_in(&pool, "live", None).await;
         assert!(pass(&pool, owner, at(420)).await.unwrap(), "and its return");
     }

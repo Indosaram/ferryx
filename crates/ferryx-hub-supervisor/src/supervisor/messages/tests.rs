@@ -341,7 +341,10 @@ async fn a_stop_the_agent_ignores_restarts_the_pane_and_the_next_message_goes_on
     route.submit(owner_says("o1", "do the work")).await.unwrap();
     route.tick().await.unwrap();
     assert_eq!(state_of(&route, "o1").await, MessageState::Typed);
-    route.submit(owner_says("o2", "and then this")).await.unwrap();
+    route
+        .submit(owner_says("o2", "and then this"))
+        .await
+        .unwrap();
     rig.host.state().interrupt_ignored = true;
     let session = route.message("o1").await.unwrap().unwrap().session;
     let launches = rig.host.state().launches.len();
@@ -362,7 +365,10 @@ async fn a_stop_the_agent_ignores_restarts_the_pane_and_the_next_message_goes_on
     );
     let stopped = stopped.unwrap();
 
-    assert!(seen_stopping, "the row says stopping until the stop is confirmed");
+    assert!(
+        seen_stopping,
+        "the row says stopping until the stop is confirmed"
+    );
     assert_eq!(stopped.as_deref(), Some("o1"));
     assert_eq!(rig.host.state().interrupts.len(), 1);
     assert_eq!(state_of(&route, "o1").await, MessageState::Cancelled);

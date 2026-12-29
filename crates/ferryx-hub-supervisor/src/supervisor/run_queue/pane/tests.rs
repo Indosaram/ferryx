@@ -189,7 +189,10 @@ async fn closing_twice_closes_once() {
     pane.stop().await.unwrap();
     assert_eq!(host.state().closed.len(), 1);
     assert!(host.state().interrupts.is_empty());
-    assert!(host.state().stopped.is_empty(), "a finished pane closes as done");
+    assert!(
+        host.state().stopped.is_empty(),
+        "a finished pane closes as done"
+    );
 }
 
 /// A worker stop is a stop of the pane's work: the close asks the daemon to end what the agent

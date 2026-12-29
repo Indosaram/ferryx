@@ -1709,7 +1709,12 @@ impl Messages {
         let owner = match self.owner().await {
             Ok(Some(owner)) => owner,
             Ok(None) if sessions.is_empty() => return (0, Vec::new()),
-            Ok(None) => return (0, vec!["supervisor sessions: no owner to stop them as".to_owned()]),
+            Ok(None) => {
+                return (
+                    0,
+                    vec!["supervisor sessions: no owner to stop them as".to_owned()],
+                )
+            }
             Err(error) => return (0, vec![format!("supervisor sessions: {}", error.message)]),
         };
         let by = SenderIn::Person(owner);

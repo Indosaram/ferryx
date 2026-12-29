@@ -52,8 +52,16 @@ fn descendants_in(root: u32, rows: &[(u32, u32, Option<Stamp>)]) -> Vec<Member> 
             // A process cannot start before its parent: a younger holder of a reused parent pid
             // is not that process's parent.
             let predates = matches!((child_started, parent_started), (Some(child), Some(parent)) if child < parent);
-            if ppid == parent && pid != parent && pid != root && !predates && !found.iter().any(|m| m.pid == pid) {
-                found.push(Member { pid, started: child_started });
+            if ppid == parent
+                && pid != parent
+                && pid != root
+                && !predates
+                && !found.iter().any(|m| m.pid == pid)
+            {
+                found.push(Member {
+                    pid,
+                    started: child_started,
+                });
                 frontier.push((pid, child_started));
             }
         }
@@ -73,7 +81,10 @@ fn alive_in(members: &[Member], rows: &[(u32, u32, Option<Stamp>)]) -> Vec<Membe
     members
         .iter()
         .copied()
-        .filter(|member| rows.iter().any(|row| row.0 == member.pid && row.2 == member.started))
+        .filter(|member| {
+            rows.iter()
+                .any(|row| row.0 == member.pid && row.2 == member.started)
+        })
         .collect()
 }
 
@@ -135,7 +146,10 @@ mod tests {
 
     #[test]
     fn a_member_whose_pid_came_back_as_another_process_is_not_alive() {
-        let members = descendants_in(10, &[(10, 1, Some(100)), (11, 10, Some(110)), (12, 10, Some(111))]);
+        let members = descendants_in(
+            10,
+            &[(10, 1, Some(100)), (11, 10, Some(110)), (12, 10, Some(111))],
+        );
         let later = [(11, 1, Some(110)), (12, 1, Some(500))];
         let alive: Vec<u32> = alive_in(&members, &later).iter().map(|m| m.pid).collect();
         assert_eq!(alive, vec![11]);

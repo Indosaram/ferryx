@@ -2345,7 +2345,9 @@ impl PtyManager {
         // program exits, its children are re-parented and nothing links them to this pane any more.
         #[cfg(any(unix, windows))]
         let tree = match (purpose, exit_code, session.is_reaped(), session.pid()) {
-            (ClosePurpose::Stop, None, false, Some(pid)) => crate::foreground::tree::descendants(pid),
+            (ClosePurpose::Stop, None, false, Some(pid)) => {
+                crate::foreground::tree::descendants(pid)
+            }
             _ => Vec::new(),
         };
         #[cfg(not(any(unix, windows)))]
@@ -4781,7 +4783,12 @@ mod tests {
         let authorize: Arc<dyn Fn() -> Result<(), String> + Send + Sync> = Arc::new(|| Ok(()));
         let started = tokio::time::Instant::now();
         let (first, second) = tokio::join!(
-            manager.close_authorized(&session_id, Duration::from_secs(6), authorize, ClosePurpose::Pane),
+            manager.close_authorized(
+                &session_id,
+                Duration::from_secs(6),
+                authorize,
+                ClosePurpose::Pane
+            ),
             manager.close_session(&session_id),
         );
         let elapsed = started.elapsed();

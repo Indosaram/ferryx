@@ -291,7 +291,7 @@ pub async fn run_job(
             return Err(HubError::message(format!(
                 "{TURN_TIMED_OUT_TEXT} ({}s)",
                 ceiling.as_secs()
-            )))
+            )));
         }
         Err(why) => return Err(HubError::message(format!("{JOB_CUT}{why}"))),
     };
@@ -575,7 +575,10 @@ async fn stop_job_pane(
     if let Err(error) = host.wait_result(session, request, JOB_STOP_WAIT).await {
         tracing::debug!(%error, session, "a stopped job's turn gave no result; its pane closes anyway");
     }
-    launcher.stop(session).await.map_err(|error| error.to_string())?;
+    launcher
+        .stop(session)
+        .await
+        .map_err(|error| error.to_string())?;
     if let Some(run_id) = run_id {
         sqlx::query("UPDATE cron_runs SET pane_state = 'closed' WHERE id = ?")
             .bind(run_id)

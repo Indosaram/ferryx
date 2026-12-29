@@ -462,7 +462,11 @@ async fn pane_with_a_child_that_ignores_hangup(manager: &PtyManager) -> (String,
     .await
     .expect("child pid printed");
     // SAFETY: signal 0 only checks that the pid exists.
-    assert_eq!(unsafe { libc::kill(child, 0) }, 0, "the child runs before the close");
+    assert_eq!(
+        unsafe { libc::kill(child, 0) },
+        0,
+        "the child runs before the close"
+    );
     (session_id, child)
 }
 

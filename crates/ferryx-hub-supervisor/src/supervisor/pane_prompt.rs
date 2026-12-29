@@ -33,9 +33,7 @@ impl OpenPrompt {
     /// prompt is open. A result that does not have that shape is an error, never "no prompt".
     pub fn of(read: &Value) -> Result<Option<Self>, String> {
         use ferryx_remote_chat::types::{ReferencePrompt, ReferencePromptKind};
-        let session = read
-            .get("session")
-            .ok_or("the read carries no session")?;
+        let session = read.get("session").ok_or("the read carries no session")?;
         let pending = match session.get("pending") {
             None | Some(Value::Null) => return Ok(None),
             Some(pending) => pending,
@@ -52,7 +50,11 @@ impl OpenPrompt {
             screen_revision,
             title: Some(prompt.title),
             question: prompt.question,
-            options: prompt.options.into_iter().map(|option| option.label).collect(),
+            options: prompt
+                .options
+                .into_iter()
+                .map(|option| option.label)
+                .collect(),
             custom: prompt.custom_option_index,
             approval: prompt.kind == ReferencePromptKind::Approval,
         }))
@@ -106,9 +108,7 @@ pub fn answer_of(prompt: &OpenPrompt, text: &str) -> Option<Value> {
             return Some(pick(1));
         }
     }
-    prompt
-        .custom
-        .map(|_| json!({ "customText": said }))
+    prompt.custom.map(|_| json!({ "customText": said }))
 }
 
 #[cfg(test)]
@@ -131,7 +131,10 @@ mod tests {
 
     #[test]
     fn no_prompt_is_none_and_another_shape_is_an_error() {
-        assert_eq!(OpenPrompt::of(&json!({"session": {"pending": null}})), Ok(None));
+        assert_eq!(
+            OpenPrompt::of(&json!({"session": {"pending": null}})),
+            Ok(None)
+        );
         assert!(OpenPrompt::of(&json!({"session": {"pending": {"id": 3}}})).is_err());
         assert!(OpenPrompt::of(&json!({"pending": {}})).is_err());
     }
@@ -143,18 +146,27 @@ mod tests {
         assert_eq!(prompt.screen_revision, "r7");
         assert!(!prompt.approval);
         let card = prompt.card();
-        assert!(card.contains("1. ALPHA") && card.contains("2. BETA"), "{card}");
+        assert!(
+            card.contains("1. ALPHA") && card.contains("2. BETA"),
+            "{card}"
+        );
     }
 
     #[test]
     fn a_number_a_label_or_yes_answers_and_other_words_do_not() {
         let prompt = choice();
         assert_eq!(answer_of(&prompt, "1"), Some(json!({"optionIndex": 0})));
-        assert_eq!(answer_of(&prompt, " beta. "), Some(json!({"optionIndex": 1})));
+        assert_eq!(
+            answer_of(&prompt, " beta. "),
+            Some(json!({"optionIndex": 1}))
+        );
         assert_eq!(answer_of(&prompt, "yes"), Some(json!({"optionIndex": 0})));
         assert_eq!(answer_of(&prompt, "3"), None);
         assert_eq!(answer_of(&prompt, "what is the weather"), None);
-        let free = OpenPrompt { custom: Some(2), ..prompt };
+        let free = OpenPrompt {
+            custom: Some(2),
+            ..prompt
+        };
         assert_eq!(
             answer_of(&free, "neither"),
             Some(json!({"customText": "neither"}))

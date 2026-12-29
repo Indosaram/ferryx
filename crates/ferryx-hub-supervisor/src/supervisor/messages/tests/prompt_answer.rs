@@ -24,7 +24,9 @@ fn dm() -> Origin {
     Origin {
         surface: ChannelProvider::messenger("slack"),
         place: Place::Private,
-        reply: Reply::Messenger { session: owner_dm() },
+        reply: Reply::Messenger {
+            session: owner_dm(),
+        },
     }
 }
 
@@ -89,7 +91,11 @@ async fn a_question_in_a_slack_dm_turn_is_posted_there_and_one_answers_it() {
         "the reply answers the prompt instead of queueing"
     );
     assert_eq!(accepted.joined.as_deref(), Some("q1"));
-    assert_eq!(handed_ids(&rig.host), vec!["q1".to_owned()], "nothing queued");
+    assert_eq!(
+        handed_ids(&rig.host),
+        vec!["q1".to_owned()],
+        "nothing queued"
+    );
 
     settle(&route, &rig.host, "q1", finished("You chose ALPHA, done.")).await;
     assert_eq!(state_of(&route, "q1").await, MessageState::Finished);
@@ -122,7 +128,10 @@ async fn words_that_answer_nothing_stay_a_message_and_steer_never_types_into_the
         .await
         .unwrap();
     assert!(answers(&rig).is_empty());
-    assert!(rig.host.state().steered.is_empty(), "nothing typed into the prompt");
+    assert!(
+        rig.host.state().steered.is_empty(),
+        "nothing typed into the prompt"
+    );
     assert_eq!(state_of(&route, "w1").await, MessageState::Accepted);
     assert_eq!(state_of(&route, "w2").await, MessageState::Accepted);
     assert_eq!(

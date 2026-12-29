@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use super::super::command_guard::LiveRequest;
 use super::super::pane_host::{
-    AgentMemory, Handover, PaneClose, PaneError, PaneLaunch, PaneLauncher, PanePermission, PaneRole,
-    TurnOutcome, AGENT_UNSUPPORTED, GUARD_UNAVAILABLE, LAUNCH_CHOICE_UNSUPPORTED,
+    AgentMemory, Handover, PaneClose, PaneError, PaneLaunch, PaneLauncher, PanePermission,
+    PaneRole, TurnOutcome, AGENT_UNSUPPORTED, GUARD_UNAVAILABLE, LAUNCH_CHOICE_UNSUPPORTED,
 };
 
 /// The longest one wait for a turn result lasts before the pane itself is read again.

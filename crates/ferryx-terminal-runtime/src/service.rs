@@ -1688,7 +1688,10 @@ impl TerminalService {
                 .close_keeper_session(keeper, session_id, Arc::new(|| Ok(())))
                 .await;
         }
-        let result = self.pty_manager.close_session_for(session_id, purpose).await;
+        let result = self
+            .pty_manager
+            .close_session_for(session_id, purpose)
+            .await;
         if result.is_ok() {
             self.output_hub.remove_session(session_id);
             self.lifecycle.lock().remove(session_id);
