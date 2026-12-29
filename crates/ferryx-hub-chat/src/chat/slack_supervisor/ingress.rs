@@ -151,10 +151,9 @@ pub async fn run_dashboard(
             crate::config::SLACK_NO_OWNER_HINT.1,
         );
     };
-    let runtime = owner_turn::engine().map(|engine| engine.runtime());
     let held = owner_commands::hold_questions(text);
     if let Some(reply) =
-        owner_turn::hub_command(pool, runtime.as_deref(), None, Some(&owner), text).await
+        owner_turn::hub_command(pool, None, Some(&owner), text).await
     {
         drop(held);
         Box::pin(crate::supervisor::obligations::show_reopened(pool)).await;

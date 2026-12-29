@@ -23,7 +23,7 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 
 use super::adapter::Attachment;
-use super::owner_turn::{self, bind, existing_binding, owner_principal, Engine};
+use super::owner_turn::{self, bind, existing_binding, owner_principal};
 use super::router::{Inbound, ProfileRouter};
 use super::session::SessionKey;
 use crate::supervisor::app_work::OwnerChannel;
@@ -260,12 +260,10 @@ pub async fn handle(pool: &SqlitePool, message: OwnerMessage<'_>) -> Handled {
 /// The owner's message when it is a command the hub carries out itself: its reply.
 async fn command(pool: &SqlitePool, inbound: &Inbound, message_id: &str) -> Option<String> {
     let principal = owner_principal(pool).await;
-    let runtime = Engine::Installed.resolve().map(|engine| engine.runtime());
     let thread = Some((inbound.channel_id.as_str(), message_id));
     let held = crate::supervisor::owner_commands::hold_questions(&inbound.text);
     let reply = owner_turn::hub_command(
         pool,
-        runtime.as_deref(),
         thread,
         principal.as_deref(),
         &inbound.text,
