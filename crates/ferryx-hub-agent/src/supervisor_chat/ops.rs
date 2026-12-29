@@ -488,8 +488,7 @@ pub async fn run_op(
                 }
             };
             to_value(
-                &super::send_turn_for_caller(pool, memory, &thread_id, input, &origin, false)
-                    .await?,
+                &super::send_turn(pool, memory, &thread_id, input, &origin).await?,
             )
         }
         ChatOp::ListHarnesses {} => {
@@ -1254,6 +1253,47 @@ mod tests {
             Some(super::super::LEASE_LOST_BEFORE_EXECUTION)
         );
         assert!(replayed.assistant_turn.is_none());
+    }
+
+    /// A webhook delivery never runs as a chat turn: it goes to the supervisor's message route,
+    /// and without one it is refused with the reason and nothing is stored in the thread.
+    #[tokio::test]
+    async fn a_webhook_delivery_goes_to_the_message_route_or_is_refused() {
+        let (pool, memory, thread_id) = hub_with_thread().await;
+        let caller = || ChatCaller::Webhook {
+            hook_id: "wh-1".into(),
+        };
+        let unnamed = as_holder("mach-holder", async {
+            run_op(
+                &pool,
+                &memory,
+                send(&thread_id, json!({"prompt": "build failed"})),
+                caller(),
+            )
+            .await
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(unnamed.code, "INVALID_REQUEST");
+        let refused = as_holder("mach-holder", async {
+            run_op(
+                &pool,
+                &memory,
+                send(
+                    &thread_id,
+                    json!({"prompt": "build failed", "requestId": "webhook:wh-1:d-1:t"}),
+                ),
+                caller(),
+            )
+            .await
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code, "SUPERVISOR_UNAVAILABLE");
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM supervisor_chat_turns").await,
+            0
+        );
     }
 
     #[tokio::test]

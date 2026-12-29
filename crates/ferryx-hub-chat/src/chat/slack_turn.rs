@@ -749,12 +749,6 @@ pub async fn handle(config: &SlackTurnConfig, pool: &SqlitePool, admitted: Admit
     if taken == Intake::Duplicate {
         return false;
     }
-    // Cut off between storing its request and releasing it: the request runs again by itself.
-    let source = format!("{}/{}", admitted.channel, admitted.message_ts);
-    if super::owner_turn::already_owned(pool, crate::chat::slack::PROVIDER, &source).await {
-        super::intake::keep(pool, PLATFORM, &admitted.channel, &admitted.message_ts).await;
-        return false;
-    }
     match serde_json::to_string(&admitted) {
         Ok(payload) => {
             super::intake::hold_pending(pool, &admitted.channel, &admitted.message_ts, &payload)
@@ -951,12 +945,8 @@ async fn hand_over(pool: &SqlitePool, admitted: &Admitted, steer: bool) {
     let cwd = match cwd {
         Ok(cwd) => cwd,
         Err(error) => {
-            tracing::warn!(%error, "the folder of a slack channel's session was not read");
-            let refused = crate::supervisor::messages::MessageError::new(
-                crate::supervisor::messages::MESSAGE_STORE,
-                error.to_string(),
-            );
-            say(pool, &admitted.channel, thread.as_deref(), &super::intake::refusal_text(&refused)).await;
+            tracing::warn!(code = %error.code, message = %error.message, "the folder of a slack channel's session was not read");
+            say(pool, &admitted.channel, thread.as_deref(), &super::intake::refusal_text(&error)).await;
             return;
         }
     };
@@ -1050,7 +1040,7 @@ fn slack_session_removed(
             }
             _ => false,
         },
-        SessionKind::Owner => false,
+        SessionKind::Owner | SessionKind::Webhook => false,
     }
 }
 

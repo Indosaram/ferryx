@@ -913,20 +913,6 @@ pub async fn send_turn(
     input: SendTurnInput,
     origin_machine_id: &str,
 ) -> std::result::Result<SendTurnResult, RequestFailure> {
-    send_turn_for_caller(pool, memory, thread_id, input, origin_machine_id, false).await
-}
-
-/// Internal entry point used by [`ops::run_op`] so [`ops::ChatCaller::Webhook`] enforces
-/// `PermissionMode::Supervised`, sets `tainted = true`, and is the sole caller permitted to use
-/// the reserved `"webhook:"` `requestId` prefix.
-pub(super) async fn send_turn_for_caller(
-    pool: &SqlitePool,
-    memory: &MemoryStore,
-    thread_id: &str,
-    mut input: SendTurnInput,
-    origin_machine_id: &str,
-    is_webhook: bool,
-) -> std::result::Result<SendTurnResult, RequestFailure> {
     ops::require_holder()?;
     let request_id = input
         .request_id
@@ -935,14 +921,12 @@ pub(super) async fn send_turn_for_caller(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("req-{}", uuid::Uuid::new_v4()));
-    if !is_webhook && request_id.starts_with("webhook:") {
+    // Webhook deliveries go to the supervisor's message route ([`ops::run_op`]), never here.
+    if request_id.starts_with("webhook:") {
         return Err(RequestFailure::new(
             "INVALID_REQUEST",
             "requestId prefix 'webhook:' is reserved for inbound webhooks",
         ));
-    }
-    if is_webhook {
-        input.permission_override = Some(PermissionMode::Supervised);
     }
     let prompt = input.prompt.trim().to_owned();
     if prompt.is_empty() {
@@ -1001,9 +985,9 @@ pub(super) async fn send_turn_for_caller(
             tracing::warn!(%error, "the chat's harness and model were not kept");
         }
     }
-    // The owner's direct commands are answered here, with no harness. A webhook's text and a
-    // delegated child thread's text are not the owner's words.
-    if !is_webhook && thread.parent_thread_id.is_none() {
+    // The owner's direct commands are answered here, with no harness. A delegated child
+    // thread's text is not the owner's words.
+    if thread.parent_thread_id.is_none() {
         let held = owner_commands::hold_questions(&prompt);
         if let Some(reply) = owner_commands::handle(pool, &prompt).await {
             let reply = keep_question(pool, &thread.thread_id, &request_id, &prompt, reply).await;
@@ -1038,7 +1022,6 @@ pub(super) async fn send_turn_for_caller(
                 images,
                 effective_harness_id,
                 timeout,
-                tainted: is_webhook,
             },
             &origin_machine_id,
         );
@@ -1471,7 +1454,6 @@ struct ClaimedSend {
     images: Vec<TurnImage>,
     effective_harness_id: String,
     timeout: Duration,
-    tainted: bool,
 }
 
 /// Everything after the claim: session event, memory recall, history sanitization, the lease
@@ -1491,7 +1473,6 @@ async fn run_claimed_turn(
         images,
         effective_harness_id,
         timeout,
-        tainted,
     } = send;
     let thread_id = thread.thread_id.as_str();
     let running = cancel::RunningTurn::enter(thread_id, request_id);
@@ -1670,7 +1651,8 @@ async fn run_claimed_turn(
             host_id: machine_id.clone(),
             timeout,
             images,
-            tainted,
+            // Only webhook text was tainted, and it no longer runs in a chat thread.
+            tainted: false,
         },
         cancel_handle,
         crate::supervisor::SupervisorRuntime::current().generation_cancel_rx(),

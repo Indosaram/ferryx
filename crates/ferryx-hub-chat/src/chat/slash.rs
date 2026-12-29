@@ -203,10 +203,33 @@ const THREAD_ONLY: (&str, &str) = (
     "Run this command inside a conversation thread. A channel's top level does not start a new channel session.",
 );
 
+const SLACK_NOT_RUNNING: (&str, &str) = (
+    "Slack 대화가 실행 중이 아니라서 전달하지 못했습니다.",
+    "Slack conversations are not running, so the guidance was not sent.",
+);
+
 /// `/omo-stop`: stops the running turn of the supervisor session this conversation belongs to
 /// (a channel's one session, the owner's default session, or another person's). Only the owner
 /// and the person whose turn runs may stop it.
 async fn stop(
+    env: &SlashEnv<'_>,
+    invocation: &SlashInvocation,
+    key: &SessionKey,
+) -> Result<SlashReply> {
+    #[cfg(not(feature = "hub-slack"))]
+    {
+        let _ = (env, invocation, key);
+        Ok(SlashReply::private(crate::locale::text(
+            "Slack 대화가 실행 중이 아니라서 멈출 턴이 없습니다.",
+            "Slack conversations are not running, so there is no turn to stop.",
+        )))
+    }
+    #[cfg(feature = "hub-slack")]
+    stop_slack(env, invocation, key).await
+}
+
+#[cfg(feature = "hub-slack")]
+async fn stop_slack(
     env: &SlashEnv<'_>,
     invocation: &SlashInvocation,
     key: &SessionKey,
@@ -237,7 +260,6 @@ async fn stop(
     Ok(SlashReply::private(text))
 }
 
-
 /// `/omo-steer`: guidance goes into the running turn of the conversation's supervisor session
 /// when the sender has at least that turn's rights; else it waits as the session's next message.
 async fn steer(
@@ -247,6 +269,9 @@ async fn steer(
     text: &str,
 ) -> Result<SlashReply> {
     let prompt = format!("[Steering] {}", text.trim());
+    #[cfg(not(feature = "hub-slack"))]
+    let _ = (env, invocation, key, prompt);
+    #[cfg(feature = "hub-slack")]
     if super::slack_turn::installed().is_some() {
         // A reply needs a thread to land in: at a channel's top level there is none.
         if !invocation.is_dm() && invocation.thread_ts.is_none() {
@@ -278,13 +303,14 @@ async fn steer(
         )));
     }
     Ok(SlashReply::private(crate::locale::text(
-        "Slack 대화가 실행 중이 아니라서 전달하지 못했습니다.",
-        "Slack conversations are not running, so the guidance was not sent.",
+        SLACK_NOT_RUNNING.0,
+        SLACK_NOT_RUNNING.1,
     )))
 }
 
 /// Starts the message a slash command asks for, as any admitted Slack message: it goes to the
 /// supervisor session of its conversation.
+#[cfg(feature = "hub-slack")]
 fn start_turn(
     config: std::sync::Arc<super::slack_turn::SlackTurnConfig>,
     pool: SqlitePool,

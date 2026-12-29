@@ -233,7 +233,7 @@ pub async fn handle(pool: &SqlitePool, message: OwnerMessage<'_>) -> Handled {
     }
     match route {
         Route::Legacy => Handled::Legacy,
-        Route::Lane { pane } => lane(pool, &message, &message_id, &pane).await,
+        Route::Lane { pane } => lane(pool, &message, &pane).await,
         Route::BindFailed => {
             post(pool, inbound, BIND_FAILED_NOTICE).await;
             Handled::Refused
@@ -287,10 +287,20 @@ async fn submit(
         super::intake::channel_address(PLATFORM, Some(guild), &inbound.channel_id)
     });
     let cwd = match channel {
-        Some(_) => {
-            super::intake::channel_folder(pool, crate::chat::discord::PROVIDER, &inbound.channel_id)
-                .await
-        }
+        Some(_) => match super::intake::channel_folder(
+            pool,
+            crate::chat::discord::PROVIDER,
+            &inbound.channel_id,
+        )
+        .await
+        {
+            Ok(folder) => folder,
+            Err(error) => {
+                tracing::warn!(code = %error.code, message = %error.message, "the folder of a discord channel was not read");
+                post(pool, inbound, &super::intake::refusal_text(&error)).await;
+                return Handled::Refused;
+            }
+        },
         None => None,
     };
     let text = prompt(inbound, facts);
@@ -352,7 +362,6 @@ pub async fn resume(
 async fn lane(
     pool: &SqlitePool,
     message: &OwnerMessage<'_>,
-    message_id: &str,
     pane: &str,
 ) -> Handled {
     let inbound = message.inbound;

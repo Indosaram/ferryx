@@ -138,7 +138,7 @@ pub async fn channel_folder(
     pool: &SqlitePool,
     provider: crate::supervisor::ChannelProvider,
     channel: &str,
-) -> std::result::Result<Option<String>, sqlx::Error> {
+) -> std::result::Result<Option<String>, crate::supervisor::messages::MessageError> {
     let common: Option<String> = sqlx::query_scalar(
         "SELECT h.git_common_dir FROM supervisor_channel_bindings b
            JOIN supervisor_project_hosts h ON h.project_id = b.project_id
