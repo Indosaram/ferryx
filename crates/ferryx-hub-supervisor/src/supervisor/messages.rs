@@ -893,6 +893,9 @@ impl Messages {
         quoted: bool,
     ) -> Result<Accepted, MessageError> {
         let (row, repeated) = self.store_replacing(&submission, None, quoted).await?;
+        if !repeated && !quoted {
+            self.answer_open_prompt(&row).await?;
+        }
         if !repeated {
             self.progress(&submission.request_id).await?;
         }
@@ -1267,6 +1270,75 @@ impl Messages {
             tracing::warn!(%error, request = %row.request_id, "a message's start claim was not given back");
         }
         typed
+    }
+
+    /// Q-1: `row` answers the prompt the running turn of its session waits on, when that prompt
+    /// was shown to where `row` came from (the app always shows it, a messenger once its card was
+    /// posted) and its words pick an answer ([`pane_prompt::answer_of`]). The prompt is answered
+    /// and `row` joins that turn, settling with it, instead of queueing behind it. An approval
+    /// takes only the owner's answer; words that answer nothing stay a message and its sender is
+    /// told a question is open.
+    async fn answer_open_prompt(&self, row: &Row) -> Result<bool, MessageError> {
+        let Some(leader) = self.leader(&row.session).await? else {
+            return Ok(false);
+        };
+        if leader.state() != MessageState::Typed || leader.request_id == row.request_id {
+            return Ok(false);
+        }
+        let session = self.sessions.load(&row.session).await?;
+        let Some(pane) = session.pane.clone() else {
+            return Ok(false);
+        };
+        let Some(prompt) = super::pane_prompt::read(&pane).await else {
+            return Ok(false);
+        };
+        let origin = row.origin()?;
+        let shown = match &origin.reply {
+            Reply::Messenger { .. } => leader.owner_wait.as_deref() == Some(prompt.id.as_str()),
+            _ => true,
+        };
+        let owner = self.owner().await?;
+        let allowed = match row.requester(owner.as_deref()) {
+            Some(requester) => !prompt.approval || rank(&requester, owner.as_deref()) == 3,
+            None => false,
+        };
+        if !shown || !allowed {
+            return Ok(false);
+        }
+        let Some(answer) = super::pane_prompt::answer_of(&prompt, &row.text) else {
+            let open = crate::locale::text(
+                "질문이 열려 있습니다. 번호나 선택지 이름으로 답해 주세요. 이 메시지는 그 다음에 처리합니다.",
+                "A question is open. Answer it with the number or the option's name; this message is taken up after it.",
+            );
+            self.note(&row.request_id, &open).await?;
+            if let Reply::Messenger { session } = &origin.reply {
+                let mut conn = self.pool.acquire().await?;
+                let queued = crate::chat::reply::enqueue_reply(&mut conn, session, &open)
+                    .await
+                    .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
+                drop(conn);
+                if let Some(id) = queued {
+                    crate::chat::reply::post_queued(&self.pool, id, session).await;
+                }
+            }
+            return Ok(false);
+        };
+        if let Err(error) =
+            super::pane_prompt::answer(&pane, &prompt, answer, &row.request_id).await
+        {
+            tracing::warn!(%error, request = %row.request_id, "a reply to an open prompt was not given to it; it waits as a message");
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE supervisor_messages SET joined = ?, state = 'handed', handed_text = ?, detail = NULL
+              WHERE request_id = ? AND state = 'accepted'",
+        )
+        .bind(&leader.request_id)
+        .bind(&row.text)
+        .bind(&row.request_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(true)
     }
 
     /// [`Self::join_running`] once `row` may start. It is composed like every turn (the hub's
@@ -2326,18 +2398,14 @@ impl Messages {
         }
         let steered = self.steered(leader).await?;
         if !steered.is_empty() {
-            if session.kind != SessionKind::Owner {
-                self.tell_owner_wait(leader, &pane).await?;
-            }
+            self.tell_owner_wait(leader, &pane, &session).await?;
             return self.follow_steered(leader, steered, &pane, &session).await;
         }
         match self.reported(&leader.request_id) {
             Some(outcome) => self.conclude(leader, outcome, &pane, &session).await,
             None => {
                 self.watch(&pane, &leader.request_id);
-                if session.kind != SessionKind::Owner {
-                    self.tell_owner_wait(leader, &pane).await?;
-                }
+                self.tell_owner_wait(leader, &pane, &session).await?;
                 self.check_deadline(leader, &pane, &session).await
             }
         }
@@ -2384,14 +2452,35 @@ impl Messages {
     /// Tells the origin of a channel's, person's or webhook's running turn, once per prompt, that
     /// it waits for the owner: the supervisor never answers its own pane, so only he can. The
     /// notice names no part of the prompt, which may be the owner's private business.
-    async fn tell_owner_wait(&self, leader: &Row, pane: &str) -> Result<(), MessageError> {
+    ///
+    /// Q-1: a question the owner's own turn asks, and an ordinary question in any turn, is shown
+    /// to the conversation the turn came from as its card instead ([`pane_prompt`]), so a reply
+    /// there answers it ([`Self::answer_open_prompt`]). An approval in a turn for someone else
+    /// keeps the notice: only the owner gives one.
+    async fn tell_owner_wait(
+        &self,
+        leader: &Row,
+        pane: &str,
+        session: &SessionRow,
+    ) -> Result<(), MessageError> {
         let Some(reading) = self.sessions.launcher().host().read(pane).await? else {
             return Ok(());
         };
         if !reading.prompt_open {
             return Ok(());
         }
-        let prompt = reading.prompt_id.unwrap_or_else(|| "prompt".to_owned());
+        let open = super::pane_prompt::read(pane).await;
+        let card = open
+            .as_ref()
+            .filter(|open| session.kind == SessionKind::Owner || !open.approval)
+            .map(super::pane_prompt::OpenPrompt::card);
+        if card.is_none() && session.kind == SessionKind::Owner {
+            return Ok(());
+        }
+        let prompt = open
+            .map(|open| open.id)
+            .or(reading.prompt_id)
+            .unwrap_or_else(|| "prompt".to_owned());
         if leader.owner_wait.as_deref() == Some(prompt.as_str()) {
             return Ok(());
         }
@@ -2408,10 +2497,12 @@ impl Messages {
         .await?;
         let queued = match (&origin.reply, claimed.rows_affected()) {
             (Reply::Messenger { session }, 1) => {
-                let notice = crate::locale::text(
-                    "소유자의 확인을 기다리고 있습니다. 소유자가 답하면 이어서 진행합니다.",
-                    "This is waiting for the owner. It goes on once the owner answers.",
-                );
+                let notice = card.unwrap_or_else(|| {
+                    crate::locale::text(
+                        "소유자의 확인을 기다리고 있습니다. 소유자가 답하면 이어서 진행합니다.",
+                        "This is waiting for the owner. It goes on once the owner answers.",
+                    )
+                });
                 crate::chat::reply::enqueue_reply(&mut *tx, session, &notice)
                     .await
                     .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?

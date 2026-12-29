@@ -53,6 +53,7 @@ pub mod owner_memory;
 pub mod ownership;
 pub mod pane_context;
 pub mod pane_host;
+pub mod pane_prompt;
 pub mod pane_session;
 pub mod pane_tools;
 pub mod parts_finish;
