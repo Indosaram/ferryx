@@ -29,6 +29,9 @@ pub const THREAD_NOT_FOUND: &str = "HISTORY_THREAD_NOT_FOUND";
 pub const NOT_CONTINUABLE: &str = "HISTORY_NOT_CONTINUABLE";
 /// The thread's folder is not on this computer any more.
 pub const FOLDER_GONE: &str = "HISTORY_FOLDER_GONE";
+/// The thread's folder is the filesystem root, which the desktop cannot open as a project, so a
+/// pane there could not be shown.
+pub const FOLDER_UNSHOWABLE: &str = "HISTORY_FOLDER_UNSHOWABLE";
 
 /// The seed's budget of message text, in characters.
 const SEED_CHARS: usize = 16_000;
@@ -145,6 +148,15 @@ pub async fn continue_thread(
         return Err(PaneError::new(
             FOLDER_GONE,
             format!("the folder of this chat, {cwd}, is not on this computer any more"),
+        ));
+    }
+    // The desktop shows a pane as a tab of a project, and any folder but the filesystem root can
+    // be one (a plain folder too); refuse before launching so no pane runs unseen.
+    let canonical = tokio::fs::canonicalize(&cwd).await.unwrap_or_else(|_| cwd.clone().into());
+    if canonical.parent().is_none() {
+        return Err(PaneError::new(
+            FOLDER_UNSHOWABLE,
+            format!("the folder of this chat, {cwd}, is the filesystem root, which Ferryx cannot show a pane in"),
         ));
     }
 

@@ -314,6 +314,7 @@ pub fn status_for_code(code: &str) -> u16 {
         "HISTORY_THREAD_NOT_FOUND" => 404,
         "HISTORY_NOT_CONTINUABLE"
         | "HISTORY_FOLDER_GONE"
+        | "HISTORY_FOLDER_UNSHOWABLE"
         | "PANE_AGENT_UNSUPPORTED"
         | "PANE_AGENT_NOT_INSTALLED"
         | "PANE_LAUNCH_CHOICE_UNSUPPORTED" => 409,

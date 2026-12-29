@@ -114,7 +114,7 @@ import { getNativeWindowFocused, startNativeWindowFocusTracking } from "./lib/na
 import { NativeTerminalVisibilityProvider } from "./lib/nativeTerminalVisibility";
 import { listenForNativeQaTabActivation } from "./lib/nativeQaReceipts";
 import { PRIMARY_WINDOW_LABEL, currentWindowLabel, isPrimaryWindow, windowScopedStorageKey } from "./lib/windowIdentity";
-import { planOrphanAdoption } from "./state/orphanAdoption";
+import { adoptionCanPlan, planOrphanAdoption } from "./state/orphanAdoption";
 import { movedEverySession, planTabMove } from "./state/windowMove";
 import { persistedSessionFingerprint, serializeWorkspaceState, sessionPersistenceKey } from "./lib/sessionPersistence";
 import { setLocalSplitPersistence } from "./lib/localSplitLifecycle";
@@ -4476,10 +4476,11 @@ function WorkspaceApp({
         // A tab needs a worktree of an open project of this computer (an SSH or paired project's
         // tab runs on that host): otherwise a project of this computer is opened for it, or the
         // session's folder is added as one.
+        const openable = projectsRef.current.filter((project) => !isAccountPlaceholderWorkspaceId(project.workspaceId));
+        const shown = activeProjectRef.current;
         const place = placePane({
-          projects: projectsRef.current,
-          active: activeProjectRef.current,
-          activeHasWorktrees: stateRef.current.worktrees.length > 0,
+          projects: openable,
+          active: openable.some((project) => project.workspaceId === shown.workspaceId) ? shown : null,
           cwd,
         });
         if (place.kind === "none") {
@@ -5691,6 +5692,10 @@ function WorkspaceApp({
       workspaceRestoreStatus === "idle" ||
       workspaceRestoreStatus === "loading"
     ) return;
+    // A tab needs a worktree: a project just opened or added lists its worktrees (a plain
+    // folder's is its root) after its layout is restored. Planning before then would report a
+    // running session as gone and leave it without a tab.
+    if (!adoptionCanPlan(state.worktrees.length, runtimeError !== null)) return;
     adoptionBusyRef.current = true;
     setPendingAdoptions((queue) => queue.slice(1));
     void (async () => {
@@ -5733,7 +5738,7 @@ function WorkspaceApp({
         adoptionBusyRef.current = false;
         bumpAdoptionTick((tick) => tick + 1);
       });
-  }, [pendingAdoptions, adoptionTick, activeProject.workspaceId, state.workspaceId, workspaceRestoreStatus, handleSelectProject]);
+  }, [pendingAdoptions, adoptionTick, activeProject.workspaceId, state.workspaceId, state.worktrees.length, runtimeError, workspaceRestoreStatus, handleSelectProject]);
 
   // "Move to Window": the backend flips ownership and tells the target to adopt; only after it
   // answers does this window drop the tab. The daemon session is never closed here.
