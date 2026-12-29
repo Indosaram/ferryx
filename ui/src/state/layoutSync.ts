@@ -19,7 +19,7 @@ import {
 } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import { mapLimit } from "../lib/mapLimit";
-import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
+import { isPairedProxySessionId, isPairedWorkspaceId, isPendingSshSessionId, isRemoteWorkspaceId } from "../lib/remoteProject";
 import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
 import type { MachineSession } from "../lib/pairedDaemonContracts";
 import { isOwnerUnreached } from "../lib/workspaceView";
@@ -710,7 +710,7 @@ export function createLeafSessionResolver(
     for (const session of Object.values(sessions)) {
       if (!session || claimed.has(session.id)) continue;
       // A leaf that waited for its session is rebuilt under the pane id it now has.
-      if (session.backendSessionId?.startsWith("ssh-pending:")) continue;
+      if (isPendingSshSessionId(session.backendSessionId)) continue;
       if (session.providerSession?.key !== wanted.key || session.providerSession.id !== wanted.id) continue;
       if ((paneCount.get(session.id) ?? 0) > (shownAt.get(leaf) === session.id ? 1 : 0)) continue;
       return session.id;
@@ -1955,19 +1955,19 @@ export function createLayoutSyncLoop({
    * This window's edits since `base` on top of `theirs`. With `check`, a pane only this window has is
    * published only once the owner lists it: another window may have closed it in a document this one
    * never saw. With `later` such a pane stays in the view and the owner is asked by the next
-   * publish instead. With `first` this window has seen no document yet, so its edits are those
+   * publish instead. With `fromStart` this window has seen no document yet, so its edits are those
    * since it started, and `base` is not used. With `seed`, the panes of the worktree that no window placed are added. With
    * `place` the owner is asked for panes that wait for a tab even when no other question is open.
    */
   async function rebase(
     theirs: SharedTab[], base: SharedTab[] | null,
-    { check, seed, place = false, later = false, first = false }:
-      { check: boolean; seed: boolean; place?: boolean; later?: boolean; first?: boolean },
+    { check, seed, place = false, later = false, fromStart = false }:
+      { check: boolean; seed: boolean; place?: boolean; later?: boolean; fromStart?: boolean },
   ): Promise<Rebased | null> {
     const before = localDocument();
     if (before === null) return null;
-    const isStart = first && seen !== null;
-    const since = first && seen ? startBaseline(seen, theirs) : { base, seen };
+    const isStart = fromStart && seen !== null;
+    const since = fromStart && seen ? startBaseline(seen, theirs) : { base, seen };
     const questioned = new Set<string>();
     // As doubted when asked: the answer still judges these panes after the document was sent.
     const doubts = doubted;
@@ -2177,7 +2177,7 @@ export function createLayoutSyncLoop({
         return;
       }
       // Another writer got there first: re-apply this window's changes onto its document.
-      const onto = await rebase(layout.tabs, baseTabs, { check: true, seed: first, place, first: baseRevision === 0 });
+      const onto = await rebase(layout.tabs, baseTabs, { check: true, seed: first, place, fromStart: baseRevision === 0 });
       if (stopped) return;
       if (place && !onto?.owner?.complete) placeLater(PLACEMENT_RETRY_MS);
       if (!onto) {
@@ -2319,7 +2319,7 @@ export function createLayoutSyncLoop({
     // A lower revision comes from an owner that lost documents. What it lacks was not closed.
     const base = known && doc.revision < known.revision ? [] : known?.tabs ?? null;
     const seed = isPaired && known?.revision === 0 && ownerSessions !== undefined && canSeed?.() === true;
-    const rebased = await rebase(doc.tabs, base, { check: true, seed, later: !isPaired, first: (known?.revision ?? 0) === 0 });
+    const rebased = await rebase(doc.tabs, base, { check: true, seed, later: !isPaired, fromStart: (known?.revision ?? 0) === 0 });
     if (stopped || !rebased) return false;
     record(doc);
     const ahead = await show(doc, rebased.merged, rebased.mine, { check: true });

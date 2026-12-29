@@ -291,7 +291,7 @@ describe("useLayoutSync before the project is ready", () => {
     mocks.layoutPut.mockReset();
     mocks.layoutPut.mockImplementation(async (workspaceId: string, baseRevision: number, tabs: SharedTab[]) =>
       ({ layout: { workspaceId, revision: baseRevision + 1, tabs }, conflict: false }));
-    let current = applySharedLayoutToState({ ...stateWith([], null), workspaceId: project.workspaceId }, saved).state;
+    let current: WorkspaceState = applySharedLayoutToState({ ...stateWith([], null), workspaceId: project.workspaceId }, saved).state;
     const view = renderHook(({ state, enabled }) => useLayoutSync({
       project, state, enabled, restored: true, adapter: null, debounceMs: 0,
       dispatch: (action) => { if (action.type === "RESTORE_WORKSPACE") current = action.state; },

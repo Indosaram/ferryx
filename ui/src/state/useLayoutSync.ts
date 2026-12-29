@@ -8,7 +8,7 @@ import { isPaneEnded, NO_RECORD_REASON, onPaneContinuityGained, OWNER_ENDED_REAS
 import { localPaneSessionId } from "../lib/localPaneRebind";
 import { followOwnerSession, movedToOwnerSession, ownerPaneState, ownerSessionIdOf, readListedPane, settleLostPairedPane } from "../lib/pairedPaneRebind";
 import { owningBackendSessionId, pairedSessionOwnersVersion, subscribePairedSessionOwners } from "../lib/pairedSessionOwners";
-import { isPairedProxySessionId, isPairedWorkspaceId } from "../lib/remoteProject";
+import { isPairedProxySessionId, isPairedWorkspaceId, isPendingSshSessionId } from "../lib/remoteProject";
 import { describeTerminal, layoutGet, layoutPut, listTerminalInventory, onLocalPanesChanged, onPairedHostPanesChanged, pairedTerminalReattach, toIpcError } from "../lib/tauri";
 import type { AgentProviderSession, PaneContinuity, RegisteredProject, TerminalSession } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
@@ -103,7 +103,7 @@ function pendingLeafIds(tabs: SharedTab[]): string[] {
     if (pane.type === "split") {
       visit(pane.first);
       visit(pane.second);
-    } else if (pane.backendSessionId.startsWith("ssh-pending:")) {
+    } else if (isPendingSshSessionId(pane.backendSessionId)) {
       ids.push(pane.backendSessionId);
     }
   };

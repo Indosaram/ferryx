@@ -7,7 +7,7 @@ import { agentDisplayNameForType } from "../lib/agentTitle";
 import { Button } from "./ui/button";
 import { cn } from "../lib/cn";
 import { localSplitIntent, retryLocalSplit, cancelLocalSplit } from "../lib/localSplitLifecycle";
-import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
+import { isPairedProxySessionId, isPairedWorkspaceId, isPendingSshSessionId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
 import { canReplaceShellSession } from "../lib/shellReplacement";
 import { TERMINAL_HELD } from "../lib/unusedSession";
 import { SSH_AUTO_RETRY_LIMIT } from "../lib/sshRecovery";
@@ -777,7 +777,7 @@ export function TerminalPane({
   const unsavedNotice = session.lifecycle !== "exited" && isPaneUnsaved(session.continuity) && !isPaneRestoring(session);
   const canRetryRestore = paneEnded && canRetryPane(session.continuity);
   const retryablePaneId = canRetryRestore &&
-    (!isRemoteWorkspaceId(session.workspaceId) || localPaneSessionId(session)?.startsWith("ssh-pending:")) &&
+    (!isRemoteWorkspaceId(session.workspaceId) || isPendingSshSessionId(localPaneSessionId(session))) &&
     !isPairedWorkspaceId(session.workspaceId)
     ? localPaneSessionId(session)
     : null;

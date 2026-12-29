@@ -6,6 +6,7 @@ import { findListedProject, listedProjects } from "./effectiveProjects";
 import { createPairedDaemonProjectAdapter, PairedOperationError, type PairedDaemonProjectAdapter } from "./pairedDaemonProject";
 import { nativePairedHostCommands, pairedHostInventory } from "./pairedHostInventory";
 import { paneContinuityNotice, paneContinuitySupport, paneRetryRefusal } from "./paneContinuity";
+import { isPendingSshSessionId } from "./remoteProject";
 import { switchDebug } from "./switchDebug";
 import { describeTerminal, layoutGetCurrent, pairedTerminalReattach, toIpcError, type SpawnTerminalResult } from "./tauri";
 import type { PaneContinuity, RegisteredProject, TerminalSession, Worktree } from "./types";
@@ -184,8 +185,6 @@ function heldTerminalCopy(continuity: PaneContinuity | null | undefined, refusal
 
 const TERMINAL_STILL_STARTING_COPY =
   "A terminal in this worktree is still starting on the server, so Ferryx didn't start another one. Try again in a few seconds.";
-/** How the background service names a pane of an SSH document whose session has no process now. */
-const PENDING_PANE_PREFIX = "ssh-pending:";
 
 function refuseUnlessOlderDaemon(error: unknown): void {
   const { code, message } = toIpcError(error);
@@ -267,7 +266,7 @@ export async function adoptUnshownTerminal(pane: UnboundPane, options: {
       const { target, continuity } = sessions[index];
       if (!row.running && !row.held) continue;
       const ownerIds = [row.sessionId, row.recoveredFrom].filter((id): id is string => Boolean(id));
-      const isPending = (id: string) => id.startsWith(PENDING_PANE_PREFIX) && ownerIds.some((ownerId) => id.endsWith(ownerId));
+      const isPending = (id: string) => isPendingSshSessionId(id) && ownerIds.some((ownerId) => id.endsWith(ownerId));
       const showsAt = (isThis: (id: string) => boolean) => {
         let shows = false;
         if (leafHere) forEachSharedLeaf(leafHere, (leaf) => { shows ||= leaf.leafId === options.at?.leafId && isThis(leaf.backendSessionId); });
@@ -343,7 +342,7 @@ export async function closeHeldTerminal(
     return sessions.some(({ target: { sessionId }, running, continuity }) =>
       !running && (continuity?.state === "interrupted" || continuity?.state === "failed") &&
       [sessionId, continuity.recoveredFrom].some((id) =>
-        Boolean(id) && (id === ownerId || (lastId.startsWith(PENDING_PANE_PREFIX) && lastId.endsWith(id!)))));
+        Boolean(id) && (id === ownerId || (isPendingSshSessionId(lastId) && lastId.endsWith(id!)))));
   };
   if (await withTimeout(isHeld(), WORKTREE_PANES_TIMEOUT_MS, "Terminal list read")) await close(lastId);
 }
