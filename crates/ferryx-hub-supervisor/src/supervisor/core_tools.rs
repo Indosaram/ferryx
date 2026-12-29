@@ -553,8 +553,11 @@ mod tests {
         };
         let runtime = ferryx_foundation::runtime_paths::get_runtime_dir();
         assert!(
-            server.env.iter().any(|(name, value)| name == "FERRYX_RUNTIME_DIR"
-                && *value == runtime.to_string_lossy()),
+            server
+                .env
+                .iter()
+                .any(|(name, value)| name == "FERRYX_RUNTIME_DIR"
+                    && *value == runtime.to_string_lossy()),
             "{:?}",
             server.env.iter().map(|(name, _)| name).collect::<Vec<_>>()
         );

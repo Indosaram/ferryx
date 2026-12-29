@@ -123,8 +123,7 @@ fn run(program: Vec<OsString>) -> i32 {
         .iter()
         .map(|pid| {
             let pid = *pid as u32;
-            ferryx_foundation::util::process_start_time(pid)
-                .map(|start| format!("{pid} {start}\n"))
+            ferryx_foundation::util::process_start_time(pid).map(|start| format!("{pid} {start}\n"))
         })
         .collect::<Option<String>>();
     // The reapers are recorded before the program runs: it is never unmarked.
@@ -517,7 +516,9 @@ mod tests {
             .flatten()
             .flatten()
             .filter_map(|fd| std::fs::read_link(fd.path()).ok())
-            .any(|target| target.starts_with("/dev/pts") || target == std::path::Path::new("/dev/ptmx"))
+            .any(|target| {
+                target.starts_with("/dev/pts") || target == std::path::Path::new("/dev/ptmx")
+            })
     }
 
     /// A pane without a cgroup runs below its reapers (review round 4, M2; batch 5): a process that
@@ -555,7 +556,10 @@ mod tests {
                     *started,
                     "{name}: reaper {pid} outlives the pane"
                 );
-                assert!(!holds_a_terminal(*pid), "{name}: reaper {pid} holds the terminal");
+                assert!(
+                    !holds_a_terminal(*pid),
+                    "{name}: reaper {pid} holds the terminal"
+                );
             }
             let leaver: u32 = std::fs::read_to_string(&leaver_file)
                 .expect("the leaver's pid")
@@ -601,7 +605,10 @@ mod tests {
         let reapers = super::read_record(&record);
         assert_eq!(reapers.len(), 2);
         for (pid, _) in reapers {
-            assert!(ends_within(pid, std::time::Duration::from_secs(10)), "reaper {pid} lingers");
+            assert!(
+                ends_within(pid, std::time::Duration::from_secs(10)),
+                "reaper {pid} lingers"
+            );
         }
     }
 }

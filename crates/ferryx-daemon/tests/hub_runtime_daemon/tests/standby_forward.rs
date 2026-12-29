@@ -782,7 +782,8 @@ async fn the_handover_gate_ends_a_forwarded_converse_wait_and_the_same_id_goes_t
         supervisor_id: None,
     };
     crate::hub_runtime::release_reply_waits(server.remote_state(), true);
-    let ended = holder_response_via(&standby.route(), server.remote_state(), &converse, false).await;
+    let ended =
+        holder_response_via(&standby.route(), server.remote_state(), &converse, false).await;
     let Some(DaemonResponse::Error { code, details, .. }) = ended else {
         panic!("{ended:?}")
     };
@@ -799,7 +800,8 @@ async fn the_handover_gate_ends_a_forwarded_converse_wait_and_the_same_id_goes_t
         .replies
         .lock()
         .push_back(Ok(json!({ "reply": { "text": "done" } })));
-    let answer = holder_response_via(&standby.route(), server.remote_state(), &converse, false).await;
+    let answer =
+        holder_response_via(&standby.route(), server.remote_state(), &converse, false).await;
     let Some(DaemonResponse::SupervisorConverseV1Ok { value }) = answer else {
         panic!("{answer:?}")
     };

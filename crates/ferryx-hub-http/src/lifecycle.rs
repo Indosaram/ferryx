@@ -211,9 +211,10 @@ pub struct ControlSocketHeld {
 
 impl std::fmt::Display for ControlSocketHeld {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let holder = self
-            .pid
-            .map_or_else(|| "a process whose pid cannot be read".to_owned(), |pid| format!("process {pid}"));
+        let holder = self.pid.map_or_else(
+            || "a process whose pid cannot be read".to_owned(),
+            |pid| format!("process {pid}"),
+        );
         write!(
             f,
             "{CONTROL_SOCKET_HELD}: the hub control socket is served by {holder}, another Ferryx daemon sharing this HOME and not this daemon's handover predecessor; it is left alone"

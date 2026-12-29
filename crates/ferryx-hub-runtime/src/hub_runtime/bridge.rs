@@ -1197,7 +1197,10 @@ mod private_panes {
             super::launched("pane-private");
             assert!(!super::closed("pane-owner"), "an owner pane never syncs");
             assert!(super::closed("pane-private"));
-            assert!(!super::closed("pane-private"), "a second close syncs nothing");
+            assert!(
+                !super::closed("pane-private"),
+                "a second close syncs nothing"
+            );
         }
     }
 }

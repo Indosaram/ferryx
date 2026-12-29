@@ -244,7 +244,9 @@ impl DetectionEngine {
     pub fn knows_ready_input(&self, agent: &str) -> bool {
         self.manifests
             .iter()
-            .filter(|manifest| manifest.id == agent || manifest.aliases.iter().any(|alias| alias == agent))
+            .filter(|manifest| {
+                manifest.id == agent || manifest.aliases.iter().any(|alias| alias == agent)
+            })
             .any(|manifest| {
                 manifest
                     .rules

@@ -1858,10 +1858,7 @@ async fn a_spend_offer_in_the_supervisors_pane_goes_to_the_owner_or_is_declined_
     owner_set(&owned.pool).await;
     for n in 0..3 {
         let prompt = spend_offer(&format!("t{n}"));
-        owned
-            .autonomy
-            .observe(&session(Some(prompt.clone())))
-            .await;
+        owned.autonomy.observe(&session(Some(prompt.clone()))).await;
         owned
             .autonomy
             .owner_answered("s1", &prompt.prompt_id, 0)
@@ -1880,12 +1877,7 @@ async fn a_spend_offer_in_the_supervisors_pane_goes_to_the_owner_or_is_declined_
         calls.iter().all(|call| !call.starts_with("stop")),
         "the turn waits on the owner: {calls:?}"
     );
-    let open = owned
-        .autonomy
-        .escalation_source()
-        .pending()
-        .await
-        .unwrap();
+    let open = owned.autonomy.escalation_source().pending().await.unwrap();
     assert_eq!(open.len(), 1, "{open:?}");
     assert_eq!(open[0].prompt.prompt_id, "p4");
     assert_eq!(open[0].prompt.options, ["Yes, purchase credits", "No"]);

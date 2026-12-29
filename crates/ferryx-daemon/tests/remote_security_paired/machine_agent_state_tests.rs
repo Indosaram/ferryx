@@ -762,7 +762,12 @@ async fn loopback_relay_round_trips_agent_control_list_send_and_read() {
                 },
             )
             .await
-            .map_err(|error| anyhow::anyhow!("agent send to a running agent: {error:?}; gate after: {}", gate()))?;
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "agent send to a running agent: {error:?}; gate after: {}",
+                    gate()
+                )
+            })?;
         match sent.result {
             OperationResult::AgentControl(value) => {
                 assert_eq!(value["receipt"]["stage"], "accepted", "{value}");

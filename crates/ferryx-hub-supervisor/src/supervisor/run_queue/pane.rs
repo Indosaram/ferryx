@@ -385,7 +385,10 @@ impl WorkerPane {
             self.waiting = false;
         }
         // An approval only ever stands in a turn the agent took; a start dialog is never one.
-        let approval = reading.prompt.as_ref().is_some_and(|prompt| prompt.approval);
+        let approval = reading
+            .prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.approval);
         if !self.waiting || !reading.prompt_open || approval || !reading.agent_alive() {
             self.dialog_since = None;
             return None;

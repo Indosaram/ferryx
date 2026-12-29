@@ -492,8 +492,9 @@ mod mark {
                     } else {
                         // SAFETY: a NUL-terminated string libsandbox allocated; freed once here.
                         unsafe {
-                            let message =
-                                std::ffi::CStr::from_ptr(error).to_string_lossy().into_owned();
+                            let message = std::ffi::CStr::from_ptr(error)
+                                .to_string_lossy()
+                                .into_owned();
                             libc::free(error.cast());
                             message
                         }

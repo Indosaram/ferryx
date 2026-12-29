@@ -826,7 +826,10 @@ async fn guard_waits_in_a_row_back_off_and_the_owner_is_told_once() {
             .unwrap(),
         None
     );
-    assert!(!tell().await.unwrap(), "nothing to tell; the told mark is cleared");
+    assert!(
+        !tell().await.unwrap(),
+        "nothing to tell; the told mark is cleared"
+    );
     set_state("ready").await;
     assert!(tell().await.unwrap(), "the stall is told again");
 

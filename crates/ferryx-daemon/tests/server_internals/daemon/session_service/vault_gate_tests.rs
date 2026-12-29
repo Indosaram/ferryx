@@ -548,7 +548,10 @@ async fn a_process_that_left_a_barred_pane_gets_no_owner_request_with_or_without
                 .barred_records()
                 .unwrap_or_default()
                 .into_iter()
-                .map(|(pane, _)| (pane, ferryx_daemon::daemon::supervisor_peer::pane_mark(pane)))
+                .map(|(pane, _)| (
+                    pane,
+                    ferryx_daemon::daemon::supervisor_peer::pane_mark(pane)
+                ))
                 .collect::<Vec<_>>()
         );
         for (what, frame) in owner_requests(&other) {

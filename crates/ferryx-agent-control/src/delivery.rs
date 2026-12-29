@@ -382,7 +382,9 @@ fn unrecognized_since(bus: &AgentEventBus, session_id: &str) -> Option<i64> {
 pub fn unrecognized_due_in(bus: &AgentEventBus, session_id: &str) -> Option<Duration> {
     let since = unrecognized_since(bus, session_id)?;
     let bound = i64::try_from(UNRECOGNIZED_SCREEN_BOUND.as_millis()).unwrap_or(i64::MAX);
-    let left = since.saturating_add(bound).saturating_sub(bus.lease_deadline(0));
+    let left = since
+        .saturating_add(bound)
+        .saturating_sub(bus.lease_deadline(0));
     Some(Duration::from_millis(u64::try_from(left).unwrap_or(0)))
 }
 
@@ -468,11 +470,7 @@ impl GateRefusal {
     pub fn waits(&self) -> bool {
         matches!(
             self,
-            Self::Suspended
-                | Self::Booting
-                | Self::PromptOpen(_)
-                | Self::Busy
-                | Self::Unrecognized
+            Self::Suspended | Self::Booting | Self::PromptOpen(_) | Self::Busy | Self::Unrecognized
         )
     }
 
@@ -1179,7 +1177,10 @@ mod tests {
         bus.publish(draft(AgentControlState::Unknown, "starting"));
         at(10_000 + bound - 1);
         let waiting = pane_verdict(&bus, "s", &hookless);
-        assert!(matches!(waiting, PaneVerdict::Booting { .. }), "{waiting:?}");
+        assert!(
+            matches!(waiting, PaneVerdict::Booting { .. }),
+            "{waiting:?}"
+        );
         assert_eq!(
             unrecognized_due_in(&bus, "s"),
             Some(Duration::from_millis(1))

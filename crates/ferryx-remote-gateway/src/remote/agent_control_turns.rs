@@ -605,11 +605,15 @@ async fn evaluate(
     // the agent still reports working: only work it left in the background goes on (maho keeps
     // reporting working while a background shell or monitor runs). The turn settles now, and the
     // pane takes the next message ([`AgentEventBus::note_turn_over`]).
-    let located = page.map(|(turns, has_more)| locate_turn(&typed.anchor, &record.text, turns, has_more));
+    let located =
+        page.map(|(turns, has_more)| locate_turn(&typed.anchor, &record.text, turns, has_more));
     let over = match transcript.end {
         Some(TurnEnd::Completed) => matches!(located, Some(LocatedTurn::Answer { .. })),
         Some(TurnEnd::Interrupted) => {
-            matches!(located, Some(LocatedTurn::Open { .. } | LocatedTurn::Answer { .. }))
+            matches!(
+                located,
+                Some(LocatedTurn::Open { .. } | LocatedTurn::Answer { .. })
+            )
         }
         _ => false,
     };

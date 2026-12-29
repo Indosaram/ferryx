@@ -327,8 +327,7 @@ fn mark_vault_off(cmd: &mut CommandBuilder, reaper_record: Option<&Path>) -> Res
     cmd.set_inherited_mark(Some(
         match vault_off_cgroup() {
             Some(dir) => Some(portable_pty::cmdbuilder::InheritedMark::Cgroup(dir)),
-            None => reaper_record
-                .and_then(|record| crate::pane_reaper::mark(record.to_path_buf())),
+            None => reaper_record.and_then(|record| crate::pane_reaper::mark(record.to_path_buf())),
         }
         .ok_or_else(|| VAULT_OFF_UNMARKABLE_REASON.to_string())?,
     ));
@@ -366,7 +365,8 @@ pub mod vault_off_seatbelt {
     /// A name the profile allows, to tell the mark from a profile that denies every lookup.
     pub const CONTROL: &str = "dev.ferryx.vault-off-pane.control";
 
-    type Check = unsafe extern "C" fn(libc::pid_t, *const libc::c_char, libc::c_int, ...) -> libc::c_int;
+    type Check =
+        unsafe extern "C" fn(libc::pid_t, *const libc::c_char, libc::c_int, ...) -> libc::c_int;
 
     const FILTER_GLOBAL_NAME: libc::c_int = 2;
     const CHECK_NO_REPORT_FALLBACK: libc::c_int = 0x4000_0000;
@@ -389,7 +389,10 @@ pub mod vault_off_seatbelt {
                 } else {
                     *no_report.cast::<libc::c_int>()
                 };
-                Some((std::mem::transmute::<*mut libc::c_void, Check>(check), no_report))
+                Some((
+                    std::mem::transmute::<*mut libc::c_void, Check>(check),
+                    no_report,
+                ))
             }
         })
     }

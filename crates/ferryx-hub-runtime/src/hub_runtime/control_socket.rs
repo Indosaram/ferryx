@@ -100,7 +100,9 @@ async fn accept_connections(path: PathBuf) {
     if held_by.is_some() {
         // The other daemon's socket is gone: this daemon's guards work again.
         ferryx_hub::supervisor::command_guard::set_control(path.clone(), std::env::current_exe());
-        ferryx_hub::supervisor::command_guard::clear_gap(ferryx_hub::lifecycle::CONTROL_SOCKET_HELD);
+        ferryx_hub::supervisor::command_guard::clear_gap(
+            ferryx_hub::lifecycle::CONTROL_SOCKET_HELD,
+        );
     }
     listening(&path);
     loop {

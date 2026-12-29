@@ -1185,7 +1185,10 @@ mod tests {
         let status = pane_status(&pool, None).await.unwrap();
         assert!(!status.available);
         assert!(
-            status.reason.as_deref().is_some_and(|reason| reason.contains("not started")),
+            status
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("not started")),
             "{status:?}"
         );
     }

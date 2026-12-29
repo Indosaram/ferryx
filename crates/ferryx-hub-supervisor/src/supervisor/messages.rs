@@ -1473,9 +1473,8 @@ impl Messages {
         let owner = self.owner().await?;
         let origin = leader.origin()?;
         // D-3: a spend offer nobody owns is declined with its refusing option; the turn goes on.
-        let declined = owner.is_none()
-            && offers_spend(prompt)
-            && self.decline_spend(leader, prompt).await?;
+        let declined =
+            owner.is_none() && offers_spend(prompt) && self.decline_spend(leader, prompt).await?;
         let notice = if declined {
             crate::locale::text(
                 "비용을 쓰자는 제안이 있었지만 결정할 소유자가 없어 거절했습니다. 작업은 이어집니다.",
@@ -1517,7 +1516,10 @@ impl Messages {
             if offers_spend(prompt) {
                 crate::locale::text(
                     &format!("비용 제안 - {} ({asker}), 거절 권장:", session.title),
-                    &format!("Spend offer in {} by {asker}; No is recommended:", session.title),
+                    &format!(
+                        "Spend offer in {} by {asker}; No is recommended:",
+                        session.title
+                    ),
                 )
             } else {
                 crate::locale::text(
@@ -3037,10 +3039,9 @@ impl Messages {
         let open = reading.prompt.clone();
         // A spend offer goes to the owner in every session, his own too (D-3): a card in the
         // turn's conversation could be answered by a member, and an app turn shows none.
-        if let Some(approval) = open
-            .as_ref()
-            .filter(|open| offers_spend(open) || (open.approval && session.kind != SessionKind::Owner))
-        {
+        if let Some(approval) = open.as_ref().filter(|open| {
+            offers_spend(open) || (open.approval && session.kind != SessionKind::Owner)
+        }) {
             return self.ask_owner(leader, approval, session).await;
         }
         let card = open

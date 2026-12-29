@@ -1445,7 +1445,10 @@ impl SendQueueWorker {
         }
         // A working report of a turn its transcript showed over counts as idle here too.
         let idle = delivery::reads_idle(&self.bus, &observation);
-        if idle && (previous != Some(AgentControlState::Idle) || self.bus.turn_over_covers(&observation)) {
+        if idle
+            && (previous != Some(AgentControlState::Idle)
+                || self.bus.turn_over_covers(&observation))
+        {
             state.mail_scan.insert(session.clone());
             state.dirty.insert(session.clone());
         }
