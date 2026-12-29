@@ -418,6 +418,78 @@ fn local_window(path: &std::path::Path) -> std::io::Result<(u64, Vec<u8>)> {
     Ok((start, bytes))
 }
 
+/// How long a message may wait on a pane that reads busy (a working report, or an input no
+/// reading has covered) before the typing gate re-derives the pane's state from its own evidence.
+pub(crate) const REDERIVE_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// What the agent's own evidence says about a pane that has read busy for [`REDERIVE_BOUND`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rederived {
+    /// Still within the bound, or the evidence shows work going on: the hold stands.
+    Held,
+    /// The process holds the agent, no prompt is open, and its transcript shows its newest turn
+    /// over with nothing typed after it and no background work outstanding: it takes input.
+    Ready,
+    /// Its transcript cannot be read: the sender is told, nothing is guessed.
+    Unreadable,
+}
+
+/// The one place a busy hold is re-derived from evidence (sps-fix3-queue: a reload's raw keys,
+/// a reporter that stopped publishing and an answer to a question each held the next message
+/// `AGENT_BUSY` for ever, one by one). The screen (an open question, approval, trust, login or
+/// update screen) and a person's unsent draft are judged by the gate as before; this only
+/// replaces the reading the pane never published.
+pub(crate) async fn rederive_busy(
+    state: &Arc<RemoteGatewayState>,
+    session_id: &str,
+    registry: Option<&str>,
+) -> Rederived {
+    use ferryx_agent_control::AgentControlState;
+    let bus = &state.agent_events;
+    let Some(reading) = bus.latest(session_id) else {
+        return Rederived::Held;
+    };
+    if reading.prompt_id.is_some() || reading.state == AgentControlState::Blocked {
+        return Rederived::Held;
+    }
+    let mark = bus.input_awaiting(session_id);
+    if mark.is_some_and(|(_, at)| at.elapsed() < REDERIVE_BOUND) {
+        return Rederived::Held;
+    }
+    let now = bus.lease_deadline(0);
+    let bound = i64::try_from(REDERIVE_BOUND.as_millis()).unwrap_or(i64::MAX);
+    let working = reading.state != AgentControlState::Idle;
+    if working && now.saturating_sub(reading.state_since_ms.unwrap_or(now)) < bound {
+        return Rederived::Held;
+    }
+    let (Some(registry), Some(conversation)) = (registry, bus.provider_session_id(session_id))
+    else {
+        return Rederived::Unreadable;
+    };
+    let transcript =
+        read_transcript(state, session_id, registry, &conversation, None, true).await;
+    if transcript.unreadable.is_some() || transcript.page.is_none() {
+        return Rederived::Unreadable;
+    }
+    if transcript.end.is_none() || !work_settled(transcript.work.as_deref()) {
+        return Rederived::Held;
+    }
+    if working {
+        bus.note_turn_over(&reading);
+    }
+    if let Some((mark, _)) = mark {
+        bus.settle_input(session_id, mark);
+    }
+    Rederived::Ready
+}
+
+/// Whether the newest record is a final text with nothing typed after it: the turn is over (work
+/// it left in the background may go on; such an agent takes input). Agents whose transcript shows
+/// no such records pass on their turn's end record alone.
+fn work_settled(work: Option<&[WorkEntry]>) -> bool {
+    work.is_none_or(|work| matches!(work.last(), Some(WorkEntry::Text { .. }) | None))
+}
+
 async fn read_transcript(
     state: &Arc<RemoteGatewayState>,
     session_id: &str,
@@ -1829,5 +1901,38 @@ mod tests {
 
         assert!(response.status().is_client_error());
         drop(host.dir);
+    }
+}
+
+#[cfg(test)]
+mod rederive_tests {
+    use super::*;
+
+    fn text(text: &str) -> WorkEntry {
+        WorkEntry::Text {
+            text: text.into(),
+            at: None,
+        }
+    }
+
+    /// sps-fix3-queue, nirvana g1-r: after a reload typed by hand the transcript's newest record is
+    /// the last answer, so no turn runs; a message typed after it, or a turn still writing, holds.
+    #[test]
+    fn a_turn_is_over_only_when_its_final_text_is_the_newest_record() {
+        let typed = WorkEntry::Typed {
+            started_at: None,
+            text: "next".into(),
+        };
+        let started = WorkEntry::Started {
+            tasks: vec!["bash_1".into()],
+        };
+        assert!(work_settled(None), "an agent without such records goes by its end record");
+        assert!(work_settled(Some(&[typed.clone(), text("G1E")])));
+        assert!(
+            work_settled(Some(&[typed.clone(), started.clone(), text("in the background")])),
+            "background work goes on after the turn: the agent takes input"
+        );
+        assert!(!work_settled(Some(&[text("G1E"), typed.clone()])));
+        assert!(!work_settled(Some(&[typed, started])));
     }
 }
