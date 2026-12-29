@@ -76,49 +76,156 @@ const CONVERTED_EXTENSIONS: [&str; 2] = ["png", "jpg"];
 /// where this computer has a decoder for it.
 #[cfg(target_os = "macos")]
 mod convert {
+    use std::ffi::c_void;
+
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{NSData, NSDictionary, NSMutableData, NSNumber, NSString};
+
     use super::Converted;
 
     pub const AVAILABLE: bool = true;
+
+    type Ref = *const c_void;
+
+    #[link(name = "ImageIO", kind = "framework")]
+    unsafe extern "C" {
+        static kCGImageSourceCreateThumbnailFromImageAlways: &'static NSString;
+        static kCGImageSourceCreateThumbnailWithTransform: &'static NSString;
+        static kCGImageSourceThumbnailMaxPixelSize: &'static NSString;
+        static kCGImageDestinationLossyCompressionQuality: &'static NSString;
+        fn CGImageSourceCreateWithData(data: &NSData, options: Ref) -> Ref;
+        fn CGImageSourceCreateImageAtIndex(source: Ref, index: usize, options: Ref) -> Ref;
+        fn CGImageSourceCreateThumbnailAtIndex(
+            source: Ref,
+            index: usize,
+            options: &NSDictionary<NSString, AnyObject>,
+        ) -> Ref;
+        fn CGImageDestinationCreateWithData(
+            data: &NSMutableData,
+            kind: &NSString,
+            count: usize,
+            options: Ref,
+        ) -> Ref;
+        fn CGImageDestinationAddImage(
+            destination: Ref,
+            image: Ref,
+            properties: &NSDictionary<NSString, AnyObject>,
+        );
+        fn CGImageDestinationFinalize(destination: Ref) -> bool;
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGImageGetWidth(image: Ref) -> usize;
+        fn CGImageGetHeight(image: Ref) -> usize;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(object: Ref);
+    }
+
+    /// A Core Foundation object returned by a Create call, released when dropped.
+    struct Owned(Ref);
+
+    impl Owned {
+        fn new(object: Ref) -> Option<Self> {
+            (!object.is_null()).then_some(Self(object))
+        }
+    }
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            // SAFETY: UB category: FFI boundary UB.
+            // Runtime invariant: `self.0` is a non-null object returned by a Create call, owned
+            // by this value alone and released exactly once.
+            unsafe { CFRelease(self.0) }
+        }
+    }
+
+    /// The first picture of `bytes` as a viewer shows it: its EXIF orientation applied to its
+    /// pixels, at its full size (C3-2). A phone photo is stored sideways with an orientation tag,
+    /// and an agent reading the converted copy sees only the pixels.
+    fn upright(bytes: &[u8]) -> Option<Owned> {
+        let data = NSData::with_bytes(bytes);
+        // SAFETY: UB category: FFI boundary UB.
+        // Runtime invariant: `data` is live for the source's creation; the source and image are
+        // owned by the guards; the option keys are ImageIO constants that live for the process
+        // and map to NSNumbers, the type ImageIO reads for them.
+        unsafe {
+            let source = Owned::new(CGImageSourceCreateWithData(&data, std::ptr::null()))?;
+            let stored = Owned::new(CGImageSourceCreateImageAtIndex(
+                source.0,
+                0,
+                std::ptr::null(),
+            ))?;
+            let side = CGImageGetWidth(stored.0).max(CGImageGetHeight(stored.0));
+            let yes = NSNumber::new_bool(true);
+            let side = NSNumber::new_usize(side);
+            let values: [&AnyObject; 3] = [&yes, &yes, &side];
+            let options = NSDictionary::from_slices(
+                &[
+                    kCGImageSourceCreateThumbnailFromImageAlways,
+                    kCGImageSourceCreateThumbnailWithTransform,
+                    kCGImageSourceThumbnailMaxPixelSize,
+                ],
+                &values,
+            );
+            Owned::new(CGImageSourceCreateThumbnailAtIndex(source.0, 0, &options))
+        }
+    }
+
+    /// `image` written as `kind` (a type identifier), with `quality` for a lossy type. The
+    /// pixels are already upright, so no orientation tag is written.
+    fn encode(image: &Owned, kind: &str, quality: Option<f64>) -> Option<Vec<u8>> {
+        let out = NSMutableData::new();
+        let quality = quality.map(NSNumber::new_f64);
+        let properties = match &quality {
+            Some(quality) => {
+                let value: &AnyObject = quality;
+                // SAFETY: UB category: FFI boundary UB.
+                // Runtime invariant: `kCGImageDestinationLossyCompressionQuality` is an ImageIO
+                // constant that lives for the process.
+                NSDictionary::from_slices(
+                    &[unsafe { kCGImageDestinationLossyCompressionQuality }],
+                    &[value],
+                )
+            }
+            None => NSDictionary::new(),
+        };
+        // SAFETY: UB category: FFI boundary UB.
+        // Runtime invariant: `out`, `image` and `properties` are live for the calls; the
+        // destination is owned by its guard.
+        let written = unsafe {
+            let destination = Owned::new(CGImageDestinationCreateWithData(
+                &out,
+                &NSString::from_str(kind),
+                1,
+                std::ptr::null(),
+            ))?;
+            CGImageDestinationAddImage(destination.0, image.0, &properties);
+            CGImageDestinationFinalize(destination.0)
+        };
+        written.then(|| out.to_vec())
+    }
 
     /// ImageIO decodes every still format the system knows (HEIC, HEIF, AVIF, TIFF, BMP, ...),
     /// as the clipboard paste path does (`ferryx-native-terminal-host` `clipboard_image.rs`).
     /// The smallest attempt comes back when none fits `max`; the caller refuses it as too large.
     pub fn to_readable(bytes: &[u8], max: u64) -> Option<Converted> {
-        use objc2::runtime::AnyObject;
-        use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImageCompressionFactor};
-        use objc2_foundation::{NSData, NSDictionary, NSNumber};
         objc2::rc::autoreleasepool(|_| {
-            let rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(bytes))?;
-            // SAFETY: UB category: FFI boundary UB.
-            // Runtime invariant: `rep` is a live NSBitmapImageRep decoded from the staged bytes
-            // and the property dictionary is a valid empty NSDictionary, which PNG encoding takes.
-            let png = unsafe {
-                rep.representationUsingType_properties(
-                    NSBitmapImageFileType::PNG,
-                    &NSDictionary::new(),
-                )
-            }?;
-            if png.length() as u64 <= max {
+            let image = upright(bytes)?;
+            let png = encode(&image, "public.png", None)?;
+            if png.len() as u64 <= max {
                 return Some(Converted {
-                    bytes: png.to_vec(),
+                    bytes: png,
                     extension: "png",
                 });
             }
             let mut smallest = None;
             for quality in [0.85, 0.7, 0.5, 0.35] {
-                let factor = NSNumber::new_f64(quality);
-                let value: &AnyObject = &factor;
-                // SAFETY: UB category: FFI boundary UB.
-                // Runtime invariant: `NSImageCompressionFactor` is an AppKit constant that lives
-                // for the process; the dictionary maps it to an NSNumber, the type JPEG encoding
-                // reads for it, and `rep` is the live representation decoded above.
-                let jpeg = unsafe {
-                    let properties =
-                        NSDictionary::from_slices(&[NSImageCompressionFactor], &[value]);
-                    rep.representationUsingType_properties(NSBitmapImageFileType::JPEG, &properties)
-                }?;
                 let converted = Converted {
-                    bytes: jpeg.to_vec(),
+                    bytes: encode(&image, "public.jpeg", Some(quality))?,
                     extension: "jpg",
                 };
                 if converted.bytes.len() as u64 <= max {

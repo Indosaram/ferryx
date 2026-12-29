@@ -4,7 +4,6 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0 OR MIT"
-repository = "https://github.com/Indosaram/keyferryx"
 # Absorbed into Ferryx (THIRD_PARTY_NOTICES.md); this copy is the source of truth.
 publish = false
 

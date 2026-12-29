@@ -2334,3 +2334,110 @@ fn the_deepest_supervisor_read_fits_a_small_stack() {
         .join()
         .unwrap();
 }
+
+/// One request served as from a connection whose peer is `origin`, through the real dispatch.
+#[cfg(unix)]
+async fn origin_exchange(
+    server: &Arc<DaemonServer>,
+    origin: crate::daemon::supervisor_peer::PeerOrigin,
+    request: &DaemonRequest,
+) -> DaemonResponse {
+    let (client, server_side) = tokio::io::duplex(64 * 1024);
+    let handler = Arc::clone(server);
+    let serving =
+        tokio::spawn(async move { handler.handle_client_with_origin(server_side, origin).await });
+    let (read_half, mut write_half) = tokio::io::split(client);
+    write_half
+        .write_all(request_line(server, request).as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        BufReader::new(read_half).read_line(&mut line),
+    )
+    .await
+    .expect("bounded reply")
+    .unwrap();
+    drop(write_half);
+    serving.abort();
+    serde_json::from_str(line.trim()).unwrap()
+}
+
+/// B2-1: a role pane (here the supervisor's) is started only by this daemon's own process, where
+/// the hub runs, never by a process that names the role in its request: the same spawn, without
+/// any of the hub's variables, is refused ROLE_PANE_HUB_ONLY from another process and admitted
+/// from this one. Before the fix a role named in the request made it the hub's own launch.
+#[cfg(unix)]
+#[tokio::test]
+async fn only_this_daemons_own_process_starts_a_role_pane() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempfile::tempdir().unwrap();
+    let (config, auth) = (root.path().join("config"), root.path().join("auth"));
+    let server = tokio::task::spawn_blocking(move || {
+        Arc::new(DaemonServer::new_with_paths(Some(config), Some(auth)))
+    })
+    .await
+    .unwrap();
+    let repo = root.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let _ = std::process::Command::new("git")
+        .arg("init")
+        .current_dir(&repo)
+        .output();
+    server
+        .handle_register_workspace("roles", repo.to_str().unwrap())
+        .unwrap();
+    let agent = root.path().join("claude");
+    std::fs::write(&agent, "#!/bin/sh\nexec cat\n").unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let spawn = |request_id: &str| DaemonRequest::AgentControl {
+        request: ferryx_agent_control_proto::AgentControlOp::Spawn {
+            agent: "claude".into(),
+            cwd: repo.to_string_lossy().into_owned(),
+            workspace_id: Some("roles".into()),
+            parent_session_id: None,
+            name: None,
+            prompt: None,
+            command: Some(agent.to_string_lossy().into_owned()),
+            args: Vec::new(),
+            profile: Some(ferryx_agent_control_proto::LaunchProfile {
+                role: ferryx_agent_control_proto::LaunchRole::Supervisor,
+                instructions_file: None,
+                mcp_servers: Vec::new(),
+                permission: None,
+                env: Default::default(),
+                hub_env: Default::default(),
+                vault: false,
+            }),
+            request_id: request_id.into(),
+        },
+        host_id: None,
+        supervisor_fence: None,
+        supervisor_account: None,
+        supervisor_id: None,
+    };
+
+    let mut other = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let other_origin = crate::daemon::supervisor_peer::identify(Some(other.id()));
+    let outside = origin_exchange(&server, other_origin, &spawn("role-outside")).await;
+    let _ = other.kill();
+    let _ = other.wait();
+    assert!(
+        format!("{outside:?}").contains(crate::daemon::role_panes::ROLE_PANE_HUB_ONLY),
+        "another process named the supervisor role: {outside:?}"
+    );
+
+    let own_origin = crate::daemon::supervisor_peer::identify(Some(std::process::id()));
+    let own = origin_exchange(&server, own_origin, &spawn("role-own")).await;
+    assert!(
+        matches!(own, DaemonResponse::AgentControlOk { .. }),
+        "this daemon's own process: {own:?}"
+    );
+    for session in server.terminal_service.list_sessions() {
+        let _ = server.terminal_service.close_session(&session).await;
+    }
+}
