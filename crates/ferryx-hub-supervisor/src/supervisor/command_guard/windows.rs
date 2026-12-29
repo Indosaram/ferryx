@@ -174,7 +174,7 @@ fn with_git_tools(search_path: &OsString) -> std::io::Result<OsString> {
 }
 
 /// Writes a shim for every guarded program that `search_path` or Git Bash holds.
-pub(super) fn install_guards(
+pub fn install_guards(
     state_dir: &Path,
     program: &Path,
     socket: &Path,
