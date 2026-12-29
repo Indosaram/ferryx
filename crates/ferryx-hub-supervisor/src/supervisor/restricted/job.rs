@@ -324,7 +324,10 @@ async fn still_working(
             Ok(None) => mark_gone(pool, &pane).await?,
             Ok(Some(reading)) => {
                 if reading.agent_alive()
-                    && matches!(reading.activity, PaneActivity::Working | PaneActivity::Unknown)
+                    && matches!(
+                        reading.activity,
+                        PaneActivity::Working | PaneActivity::Unknown
+                    )
                 {
                     return Ok(Some(pane));
                 }
@@ -403,7 +406,17 @@ async fn record_pane(
 /// A job whose run is dropped before its turn ended (the owner stopped everything, or the hub is
 /// ending) has its turn interrupted; the pane stays for the owner.
 struct CutOff {
-    armed: Arc<Mutex<Option<(Arc<PaneLauncher>, SqlitePool, String, String, Option<String>)>>>,
+    armed: Arc<
+        Mutex<
+            Option<(
+                Arc<PaneLauncher>,
+                SqlitePool,
+                String,
+                String,
+                Option<String>,
+            )>,
+        >,
+    >,
 }
 
 impl CutOff {
@@ -444,7 +457,10 @@ impl Drop for CutOff {
         };
         // A runtime that is being torn down takes no new task.
         if tokio::runtime::Handle::try_current().is_err() {
-            tracing::warn!(session, "a job cut off with its runtime was not interrupted");
+            tracing::warn!(
+                session,
+                "a job cut off with its runtime was not interrupted"
+            );
             return;
         }
         let held = crate::runs::hold_run();
@@ -480,12 +496,11 @@ pub async fn settle_job_pane(
     launcher: Option<&PaneLauncher>,
     run_id: &str,
 ) -> Result<()> {
-    let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT status, pane_session, pane_state FROM cron_runs WHERE id = ?",
-    )
-    .bind(run_id)
-    .fetch_optional(pool)
-    .await?;
+    let row: Option<(String, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT status, pane_session, pane_state FROM cron_runs WHERE id = ?")
+            .bind(run_id)
+            .fetch_optional(pool)
+            .await?;
     let Some((status, Some(session), Some(state))) = row else {
         return Ok(());
     };
@@ -575,7 +590,13 @@ pub async fn reconcile_job_panes(pool: &SqlitePool, launcher: &PaneLauncher) -> 
     for (run_id, session, guard, cwd) in kept {
         let between_turns: crate::supervisor::command_guard::LiveRequest = Arc::new(|| None);
         match launcher
-            .adopt(&session, &guard, cwd.as_deref().unwrap_or_default(), None, between_turns)
+            .adopt(
+                &session,
+                &guard,
+                cwd.as_deref().unwrap_or_default(),
+                None,
+                between_turns,
+            )
             .await
         {
             Ok(true) => {}

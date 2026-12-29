@@ -1293,7 +1293,9 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("missing command"), "{error}");
         assert_eq!(
-            run_script("printf fine", 10, None, None, None).await.unwrap(),
+            run_script("printf fine", 10, None, None, None)
+                .await
+                .unwrap(),
             "fine"
         );
     }

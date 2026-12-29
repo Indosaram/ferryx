@@ -2988,7 +2988,11 @@ mod tests {
         assert!(bus.agent_booted("idle"), "its last reading was idle");
 
         bus.note_adopted("shell");
-        assert_eq!(bus.agent_mark("shell"), None, "adoption alone names no agent");
+        assert_eq!(
+            bus.agent_mark("shell"),
+            None,
+            "adoption alone names no agent"
+        );
 
         bus.note_agent("reporting", true, true);
         bus.note_adopted("reporting");

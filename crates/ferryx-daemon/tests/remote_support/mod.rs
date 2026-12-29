@@ -21,10 +21,7 @@ pub mod test_support {
     /// A pane whose agent the caller names (`registryId`) but this host sees no process of is
     /// typed into only once it has been read at all (`PaneOccupant::Named`), and these fixtures
     /// run no observer loop to read their shell panes.
-    pub fn read_as_idle_agent(
-        bus: &ferryx_agent_control::events::AgentEventBus,
-        session_id: &str,
-    ) {
+    pub fn read_as_idle_agent(bus: &ferryx_agent_control::events::AgentEventBus, session_id: &str) {
         bus.publish(ferryx_agent_control::events::ObservationDraft {
             session_id: session_id.to_string(),
             state: ferryx_agent_control::AgentControlState::Idle,

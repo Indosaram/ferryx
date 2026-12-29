@@ -403,7 +403,9 @@ async fn with_no_agent_installed_the_goal_waits_with_the_reason_and_nothing_laun
     .await
     .unwrap();
     assert!(
-        reason.as_deref().is_some_and(|why| why.starts_with(RUN_QUEUED)),
+        reason
+            .as_deref()
+            .is_some_and(|why| why.starts_with(RUN_QUEUED)),
         "{reason:?}"
     );
     let waiting = goal_of(&f.pool, &goal).await.unwrap().unwrap();
@@ -752,7 +754,10 @@ async fn a_start_refused_for_want_of_a_guard_waits_without_using_up_a_retry() {
         matches!(results.as_slice(), [DispatchResult::Skipped { code, .. }] if code == RUN_QUEUED),
         "{results:?}"
     );
-    assert!(f.runs.try_recv().is_err(), "nothing starts during the pause");
+    assert!(
+        f.runs.try_recv().is_err(),
+        "nothing starts during the pause"
+    );
     // After the pause the goal starts on the same agent: the wait was no failed attempt.
     sqlx::query("UPDATE supervisor_goal_runs SET ended_at = ? WHERE run_id = 'waited'")
         .bind((chrono::Utc::now() - chrono::TimeDelta::minutes(1)).to_rfc3339())
@@ -780,7 +785,10 @@ async fn a_launch_whose_pane_is_not_known_holds_the_goal_for_the_owner() {
 
     f.queue.recover().await.unwrap();
 
-    assert_eq!(run_states(&f.pool, &goal).await, [("alpha".into(), "stopped".into())]);
+    assert_eq!(
+        run_states(&f.pool, &goal).await,
+        [("alpha".into(), "stopped".into())]
+    );
     let held = goal_of(&f.pool, &goal).await.unwrap().unwrap();
     assert_eq!(held.run_state, RunState::AwaitingOwner);
 }
@@ -801,11 +809,17 @@ async fn a_run_reports_as_itself_and_its_usage_and_response_are_kept() {
     // The daemon refuses a launch variable of its own namespace (decision 1) and names the pane
     // itself; the run records that pane, which is who reports for it.
     assert!(
-        request.env.iter().all(|(name, _)| !name.starts_with("FERRYX_")),
+        request
+            .env
+            .iter()
+            .all(|(name, _)| !name.starts_with("FERRYX_")),
         "{:?}",
         request.env
     );
-    let pane = pane_of(&f.pool, &goal).await.0.expect("the run names its pane");
+    let pane = pane_of(&f.pool, &goal)
+        .await
+        .0
+        .expect("the run names its pane");
     let lane: String =
         sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
             .bind(&goal)
@@ -828,12 +842,21 @@ async fn a_run_reports_as_itself_and_its_usage_and_response_are_kept() {
         .await
         .expect("the pane the daemon named reports for its run");
     assert!(
-        evidence::report(&f.pool, &worker("another-pane"), &GitRemote, &progress, 1_000)
-            .await
-            .is_err(),
+        evidence::report(
+            &f.pool,
+            &worker("another-pane"),
+            &GitRemote,
+            &progress,
+            1_000
+        )
+        .await
+        .is_err(),
         "another pane does not"
     );
-    assert_eq!(request.run_id, run, "the request id of the work is the run id");
+    assert_eq!(
+        request.run_id, run,
+        "the request id of the work is the run id"
+    );
     for tokens in [6, 7] {
         events.send(RunEvent::Usage { tokens }).await.unwrap();
     }
@@ -1054,7 +1077,10 @@ async fn a_run_in_a_worker_pane_stores_its_result_and_closes_the_pane() {
     let (request, events) = start(&mut f, "thread-1").await;
     let launch = f.panes.launches().remove(0);
     assert_eq!(launch.launch_request, format!("{}:launch", request.run_id));
-    assert_eq!(launch.role, ferryx_hub_engine::supervisor::pane_host::PaneRole::Worker);
+    assert_eq!(
+        launch.role,
+        ferryx_hub_engine::supervisor::pane_host::PaneRole::Worker
+    );
     let (session, _) = pane_of(&f.pool, &goal).await;
     events
         .send(RunEvent::Ended(RunEnd::Succeeded {
@@ -1100,10 +1126,10 @@ async fn a_worker_whose_pane_exits_fails_with_the_reason_and_is_retried() {
     let failure: Option<String> = sqlx::query_scalar(
         "SELECT failure FROM supervisor_goal_runs WHERE goal_id = ? ORDER BY attempt LIMIT 1",
     )
-            .bind(&goal)
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
+    .bind(&goal)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
     assert!(failure.unwrap_or_default().contains(pane::PANE_GONE));
     let results = f.dispatcher.drain().await;
     assert!(
@@ -1111,7 +1137,11 @@ async fn a_worker_whose_pane_exits_fails_with_the_reason_and_is_retried() {
         "{results:?}"
     );
     let (request, _) = next(&mut f.runs).await;
-    assert!(request.prompt.contains(pane::PANE_GONE), "{}", request.prompt);
+    assert!(
+        request.prompt.contains(pane::PANE_GONE),
+        "{}",
+        request.prompt
+    );
 }
 
 #[tokio::test]
@@ -1204,8 +1234,14 @@ async fn two_goals_on_one_project_run_in_their_own_worktrees_not_the_checkout() 
     expected.sort();
     let mut ran = vec![one.cwd, two.cwd];
     ran.sort();
-    assert_eq!(ran, expected, "each goal runs in its own task-owned worktree");
-    assert!(!ran.contains(&checkout), "no worker runs in the owner's checkout");
+    assert_eq!(
+        ran, expected,
+        "each goal runs in its own task-owned worktree"
+    );
+    assert!(
+        !ran.contains(&checkout),
+        "no worker runs in the owner's checkout"
+    );
     let _ = std::fs::remove_dir_all(&base);
 }
 
