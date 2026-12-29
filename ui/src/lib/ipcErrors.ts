@@ -126,6 +126,8 @@ export function supervisorErrorMessage(error: StructuredIpcError) {
       return "The supervisor's agent isn't signed in on the supervisor's computer.";
     case "MHC_MISSING_EXECUTABLE":
       return "The supervisor's agent isn't installed on the supervisor's computer.";
+    case "MHC_NOT_RUNNING":
+      return "The supervisor is restarting. Send it again in a moment.";
     default:
       if (error.code.startsWith("MHC_")) {
         return "The supervisor's agent couldn't take that right now. Try again in a moment.";

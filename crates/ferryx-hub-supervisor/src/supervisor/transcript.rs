@@ -146,10 +146,24 @@ impl AppConversation for RouteAppTurn {
         _scope: &ConversationScope,
         message: &str,
     ) -> Result<String, SupervisorFault> {
-        let failed = |error: MessageError| SupervisorFault::provider(&error.to_string());
+        // H-1: a hub that is stopping (a restart) closed its store under the waiting request: that
+        // is "restarting, try again", typed, never a store error worded as a provider failure.
+        let failed = |error: MessageError| {
+            if self.pool.is_closed() {
+                restarting()
+            } else {
+                SupervisorFault::provider(&error.to_string())
+            }
+        };
+        if self.pool.is_closed() {
+            return Err(restarting());
+        }
         let input = &self.input;
         let request_id = input.request_id.as_str();
         let Some(owner) = owner_turn::owner_principal(&self.pool).await else {
+            if self.pool.is_closed() {
+                return Err(restarting());
+            }
             return Err(SupervisorFault::provider(
                 "this installation has no single supervisor owner",
             ));
@@ -219,6 +233,12 @@ impl AppConversation for RouteAppTurn {
             _ => Ok(said),
         }
     }
+}
+
+/// The fault an app request gets while the hub restarts: the app shows it in plain words, and
+/// the same request id sent again is answered by the restarted hub from what was stored.
+fn restarting() -> SupervisorFault {
+    SupervisorFault::not_running("the supervisor is restarting; send it again in a moment")
 }
 
 impl RouteAppTurn {
@@ -1045,4 +1065,45 @@ async fn was_silent(pool: &SqlitePool, request_id: &str) -> Result<bool, Request
         .fetch_optional(pool)
         .await?;
     Ok(marked.is_some())
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+    use crate::supervisor::messages::{Messages, SessionDefaults};
+    use crate::supervisor::pane_session::{tests::rig, SessionChoice, DEFAULT_AGENT};
+
+    /// H-1: an app request reaching a hub whose store closed for a restart gets the typed
+    /// "restarting" fault (MHC_NOT_RUNNING), not the store's raw error as MHC_PROVIDER.
+    #[tokio::test]
+    async fn an_app_request_during_a_hub_restart_is_told_it_restarts() {
+        let rig = rig(true).await;
+        let messages = std::sync::Arc::new(Messages::new(
+            rig.pool.clone(),
+            std::sync::Arc::clone(&rig.sessions),
+            None,
+            SessionDefaults {
+                cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                choice: SessionChoice::agent(DEFAULT_AGENT),
+            },
+        ));
+        let turn = RouteAppTurn {
+            messages,
+            pool: rig.pool.clone(),
+            input: ConverseInput {
+                text: "status?".to_owned(),
+                mentions: Vec::new(),
+                request_id: "app-1".to_owned(),
+                question_id: None,
+            },
+            adapter: ChannelProvider::DESKTOP,
+        };
+        rig.pool.close().await;
+        let scope = ConversationScope {
+            project_id: None,
+            channel_key: String::new(),
+        };
+        let fault = turn.converse(&scope, "status?").await.unwrap_err();
+        assert_eq!(fault.code(), "MHC_NOT_RUNNING", "{fault:?}");
+    }
 }

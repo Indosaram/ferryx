@@ -315,7 +315,7 @@ fn issued(selector: Vec<String>) -> IssuedTools {
                     name: "ferryx-supervisor".to_owned(),
                     command: executable,
                     args,
-                    env: Vec::new(),
+                    env: hub_location(),
                 }],
             }
         }
@@ -328,6 +328,35 @@ fn issued(selector: Vec<String>) -> IssuedTools {
         }
     }
 }
+
+/// Where the hub's tool server finds this hub and its daemon, written into its own launch entry:
+/// a pane for someone else inherits none of the hub's environment (its owner variables are
+/// stripped and its home is private), so the default the server would compute could name
+/// another daemon. The runtime directory is always the one this hub resolved (on Unix the daemon
+/// socket lives there, on Windows its pipe name and lock); the other overrides only when set.
+fn hub_location() -> Vec<(String, String)> {
+    let runtime = ferryx_foundation::runtime_paths::get_runtime_dir();
+    std::iter::once((
+        "FERRYX_RUNTIME_DIR".to_owned(),
+        runtime.to_string_lossy().into_owned(),
+    ))
+    .chain(HUB_LOCATION_OVERRIDES.iter().filter_map(|name| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(|value| ((*name).to_owned(), value.to_string_lossy().into_owned()))
+    }))
+    .collect()
+}
+
+/// The overrides that move the daemon's or hub's data away from their defaults
+/// (`ferryx_foundation::runtime_paths`, `ferryx_hub::hub_env`).
+const HUB_LOCATION_OVERRIDES: &[&str] = &[
+    "FERRYX_LEGACY_RUNTIME_DIR",
+    "FERRYX_DATA_DIR",
+    "FERRYX_SESSION_DIR",
+    "FERRYX_HUB_ENV_FILE",
+    "FERRYX_HUB_ISOLATED_HOME",
+];
 
 fn instructions(executable: &str, selector: &str) -> String {
     let names: Vec<&str> = TOOLS.iter().map(|tool| tool.name).collect();
@@ -507,5 +536,27 @@ impl Registry {
             value,
             mutated: tool.mutates,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tool server of a pane for someone else inherits nothing from the hub: its launch entry
+    /// names the daemon's runtime directory itself (sps-iv4 smoke check 1).
+    #[test]
+    fn the_tool_server_entry_names_the_hubs_daemon_runtime_dir() {
+        let tools = file_tools(Path::new("/tmp/credential"));
+        let Some(server) = tools.mcp.first() else {
+            return; // no executable path in this test process: no MCP server is offered
+        };
+        let runtime = ferryx_foundation::runtime_paths::get_runtime_dir();
+        assert!(
+            server.env.iter().any(|(name, value)| name == "FERRYX_RUNTIME_DIR"
+                && *value == runtime.to_string_lossy()),
+            "{:?}",
+            server.env.iter().map(|(name, _)| name).collect::<Vec<_>>()
+        );
     }
 }
