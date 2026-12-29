@@ -35,9 +35,10 @@ use ferryx_remote_core::companion_state::CompanionStateStore;
 
 const PANE: &str = "pane-table";
 
-/// The longest a row may wait after its last event before it is typed or names why it is not.
-/// It covers the unrecognised-screen bound and the queue's own re-judgement of a held row.
-const BOUND: Duration = Duration::from_secs(120);
+/// The longest a row may wait after its last event before it is typed or names why it is not:
+/// the longer of the re-derivation bound and the unrecognised-screen bound, plus the queue's
+/// timer margin.
+const BOUND: Duration = Duration::from_secs(31);
 
 /// How long a turn runs before the row's condition is played: well past the observer's settle
 /// horizon, as a real turn is.
@@ -240,6 +241,38 @@ impl SendDispatcher for Pane {
     }
 
     fn mutation_failed(&self, _event: MutationFailedEvent) {}
+
+    /// The pane's own evidence, judged as the gateway's `rederive_busy` judges it: the agent holds
+    /// the pane, its transcript can be read, and its newest turn is over.
+    fn rederive_busy(&self, session_id: String) -> BoxFuture<'static, delivery::Rederived> {
+        let bus = &self.bus;
+        let judged = if !delivery::busy_past_bound(bus, &session_id) {
+            delivery::Rederived::Held
+        } else if !matches!(
+            delivery::pane_verdict(bus, &session_id, &self.occupant.lock().clone()),
+            delivery::PaneVerdict::Agent { .. }
+        ) {
+            delivery::Rederived::Held
+        } else {
+            match *self.transcript.lock() {
+                Transcript::Unreadable => delivery::Rederived::Unreadable,
+                Transcript::Open => delivery::Rederived::Held,
+                Transcript::Over => {
+                    if let Some(reading) = bus
+                        .latest(&session_id)
+                        .filter(|reading| reading.state != AgentControlState::Idle)
+                    {
+                        bus.note_turn_over(&reading);
+                    }
+                    if let Some((mark, _)) = bus.input_awaiting(&session_id) {
+                        bus.settle_input(&session_id, mark);
+                    }
+                    delivery::Rederived::Ready
+                }
+            }
+        };
+        Box::pin(async move { judged })
+    }
 }
 
 struct Rig {
