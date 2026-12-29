@@ -1242,8 +1242,3 @@ pub fn home_dir() -> std::path::PathBuf {
     ferryx_hub::hub_env::home().unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
-/// The supervisor core as the hub's own conversations use it, when it started.
-fn core_conversation() -> Option<Arc<dyn ferryx_hub::chat::owner_turn::Conversation>> {
-    ferryx_hub::supervisor::core_agent::installed()
-        .map(|core| core as Arc<dyn ferryx_hub::chat::owner_turn::Conversation>)
-}

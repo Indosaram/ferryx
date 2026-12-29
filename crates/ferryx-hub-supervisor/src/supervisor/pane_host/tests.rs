@@ -2,7 +2,7 @@
 //! temporary folder and a launcher over both.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 
@@ -35,7 +35,12 @@ pub struct FakeState {
     pub agents: Vec<HarnessInfo>,
     /// The sign-in variables per `(agent, account)`; any other pair is refused.
     pub accounts: HashMap<(String, String), Vec<(String, String)>>,
+    /// Answers each handed message at once with what it returns; `None` leaves it running.
+    pub scripted: Option<Script>,
 }
+
+/// A scripted pane agent: the outcome of one handed message's text.
+pub type Script = Arc<dyn Fn(&str) -> Option<TurnOutcome> + Send + Sync>;
 
 impl FakeHost {
     pub fn state(&self) -> std::sync::MutexGuard<'_, FakeState> {
@@ -85,6 +90,10 @@ impl FakeHost {
             state.steered.push(entry);
         } else {
             state.handed.push(entry);
+        }
+        if let Some(outcome) = state.scripted.clone().and_then(|script| script(text)) {
+            state.results.insert(request_id.to_owned(), outcome);
+            self.changed.notify_waiters();
         }
         state.answers.pop_front().unwrap_or(Handover::Typed)
     }

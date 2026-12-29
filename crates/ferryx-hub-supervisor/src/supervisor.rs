@@ -28,6 +28,8 @@ pub mod discovery;
 pub mod dispatcher;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake_core_host;
+#[cfg(any(test, feature = "test-support"))]
+pub mod scripted_pane;
 pub mod fap_assets;
 pub mod fap_host;
 pub mod fence_gate;
