@@ -119,6 +119,8 @@ struct Pane {
     draft: Mutex<Option<QueueReason>>,
     /// The agent's state extension publishes its own state.
     reporter: AtomicBool,
+    /// The observer's last published reading showed a prompt: its closing is published too.
+    prompt_shown: AtomicBool,
     observer: Mutex<Observer>,
     typed: Mutex<Vec<Typed>>,
 }
@@ -134,10 +136,11 @@ impl Pane {
         let (state, prompt) = screen.reading();
         let publishes = match *self.observer.lock() {
             Observer::Everything => true,
-            Observer::PromptsOnly => prompt.is_some(),
+            Observer::PromptsOnly => prompt.is_some() || self.prompt_shown.load(SeqCst),
             Observer::Nothing => false,
         };
         if publishes {
+            self.prompt_shown.store(prompt.is_some(), SeqCst);
             self.bus
                 .publish(draft(state, AgentStateSource::Screen, prompt));
         }
@@ -307,6 +310,7 @@ impl Rig {
             }),
             draft: Mutex::new(None),
             reporter: AtomicBool::new(true),
+            prompt_shown: AtomicBool::new(false),
             observer: Mutex::new(Observer::PromptsOnly),
             typed: Mutex::new(Vec::new()),
         });
@@ -354,6 +358,10 @@ impl Rig {
     }
 
     async fn submit(&self, request_id: &str) {
+        self.submit_for(request_id, None).await;
+    }
+
+    async fn submit_for(&self, request_id: &str, conversation: Option<&str>) {
         self.worker
             .submit(
                 ScheduledSendPayload {
@@ -361,7 +369,7 @@ impl Rig {
                     session_id: PANE.into(),
                     text: format!("message {request_id}"),
                     mode: SendMode::AfterTurn,
-                    expected_conversation_id: None,
+                    expected_conversation_id: conversation.map(str::to_string),
                 },
                 None,
             )
@@ -445,6 +453,9 @@ enum Case {
     ExitedRemovalMissed,
     SuspendedResumeMissed,
     ReloadSilentUnknownScreenUnreadableTranscript,
+    AnswerThenReporterSilent,
+    IdentityNamedLate,
+    IdentityNeverNamed,
 }
 
 const BUSY: &[QueueReason] = &[QueueReason::AgentBusy];
@@ -642,6 +653,31 @@ async fn play(rig: &Rig, case: Case) -> Want {
             rig.submit("next").await;
             Want::Held(UNRECOGNIZED)
         }
+        // The question was answered with keys (the hub's "<row>-answer"), the turn went on and
+        // ended, and the extension reported nothing after the answer.
+        Case::AnswerThenReporterSilent => {
+            rig.typed_and_taken("before").await;
+            pane.show(Screen::Question);
+            rig.submit("next").await;
+            pane.reporter.store(false, SeqCst);
+            pane.bus.note_answer_input(PANE, "before-answer");
+            pane.show(Screen::Streaming);
+            pass(TURN).await;
+            pane.end_turn(false);
+            Want::Typed
+        }
+        // The row expects a conversation its agent names only after it was queued.
+        Case::IdentityNamedLate => {
+            rig.submit_for("next", Some("conv-1")).await;
+            pass(Duration::from_secs(5)).await;
+            pane.bus.set_provider_session_id(PANE, Some("conv-1"));
+            Want::Typed
+        }
+        // The agent never names its conversation: the sender is told.
+        Case::IdentityNeverNamed => {
+            rig.submit_for("next", Some("conv-1")).await;
+            Want::Failed(crate::CONVERSATION_IDENTITY_UNKNOWN_CODE)
+        }
     }
 }
 
@@ -724,6 +760,9 @@ const TABLE: &[Case] = &[
     Case::ExitedRemovalMissed,
     Case::SuspendedResumeMissed,
     Case::ReloadSilentUnknownScreenUnreadableTranscript,
+    Case::AnswerThenReporterSilent,
+    Case::IdentityNamedLate,
+    Case::IdentityNeverNamed,
 ];
 
 /// One rig per row, each on its own paused clock; every failing row is named, not only the first.
