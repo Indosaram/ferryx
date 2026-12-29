@@ -773,7 +773,10 @@ mod spawned {
         ahead.awaited_since_ms = Some(u64::MAX);
         recorder.stage(ahead);
         assert!(row("orphan").unclaimed, "the clock was set back");
-        assert!(row("orphan").unclaimed, "a restore does not start its time again");
+        assert!(
+            row("orphan").unclaimed,
+            "a restore does not start its time again"
+        );
     }
 
     #[tokio::test]
