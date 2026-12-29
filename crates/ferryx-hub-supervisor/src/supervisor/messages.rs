@@ -104,8 +104,14 @@ pub enum Reply {
     /// Read by the surface (app, phone, CLI) from [`Messages::subscribe`] or [`Messages::message`];
     /// `client` tells its posts apart (a device or chat thread id).
     App { client: String },
-    /// Not posted anywhere: internal messages.
+    /// Not posted anywhere (an internal question whose asker reads the answer itself).
     Silent,
+    /// The answer to hub events (lane events, worker and job results, urgent events) addressed to
+    /// the conversation `session`: reported there through the owner report gate with its
+    /// grouping, quiet and urgent rules (`system_work::report`), `urgent` for the owner's
+    /// direct messages. A turn that does not finish reports the events as received
+    /// (`system_work::report_unhandled`).
+    Report { session: SessionKey, urgent: bool },
 }
 
 impl Origin {
@@ -115,6 +121,7 @@ impl Origin {
             Reply::Messenger { session } => format!("messenger:{}", session.storage_key()),
             Reply::App { client } => format!("app:{}:{client}", self.surface),
             Reply::Silent => "silent".to_owned(),
+            Reply::Report { session, .. } => format!("report:{}", session.storage_key()),
         }
     }
 }
@@ -748,7 +755,7 @@ impl Messages {
             Some(requester) => (Some(requester.kind()), Some(requester.principal().to_owned())),
             None => (None, None),
         };
-        let post_state = if matches!(routed.origin.reply, Reply::Silent) {
+        let post_state = if matches!(routed.origin.reply, Reply::Silent | Reply::Report { .. }) {
             "none"
         } else {
             "pending"
@@ -821,9 +828,8 @@ impl Messages {
             None => None,
         };
         let Some(work) = work else {
-            self.default_session().await?;
             return Ok(Routed {
-                session: DEFAULT_SESSION.to_owned(),
+                session: self.event_session(submitted).await?,
                 origin: submitted.clone(),
                 run_as: None,
             });
@@ -847,6 +853,29 @@ impl Messages {
             origin,
             run_as: Some(work.requester),
         })
+    }
+
+    /// The session that answers hub events with no ordering goal: the shared channel's own session
+    /// when they are reported into a channel that has one, so the owner's conversation never
+    /// writes into a shared channel; the default session otherwise.
+    async fn event_session(&self, submitted: &Origin) -> Result<String, MessageError> {
+        if let Reply::Report { session: key, .. } = &submitted.reply {
+            let address = SessionKey::new(
+                key.platform.as_str(),
+                key.guild_id.as_deref(),
+                key.channel_id.as_str(),
+                None::<String>,
+                "",
+            )
+            .storage_key();
+            if let Some(row) = self.sessions.by_address(&address).await? {
+                if row.kind == SessionKind::Channel {
+                    return Ok(row.session);
+                }
+            }
+        }
+        self.default_session().await?;
+        Ok(DEFAULT_SESSION.to_owned())
     }
 
     /// Where the work of a channel session reports when its ordering message is gone: the
@@ -2121,6 +2150,10 @@ async fn post(
     if matches!(origin.reply, Reply::Silent) {
         return Ok(None);
     }
+    if let Reply::Report { session, urgent } = &origin.reply {
+        report_events(conn, row, state, outcome, session, *urgent, seen).await?;
+        return Ok(None);
+    }
     if !seen.insert(row.origin_address.clone()) {
         sqlx::query("UPDATE supervisor_messages SET post_state = 'merged' WHERE request_id = ?")
             .bind(&row.request_id)
@@ -2155,6 +2188,54 @@ async fn post(
     .execute(&mut *conn)
     .await?;
     Ok(Some((outbox_id, session)))
+}
+
+/// Reports the answer to the hub events of `row` to the conversation `key` through the owner
+/// report gate, in the transaction that stores the result, so a restart neither loses nor
+/// repeats it: a finished turn's reply once per place (nothing for `[SILENT]`), and for a turn
+/// that failed, was stopped or whose outcome is unknown, every message's events as received.
+/// The owner alert delivery loop posts what the gate sends.
+async fn report_events(
+    conn: &mut SqliteConnection,
+    row: &Row,
+    state: MessageState,
+    outcome: Option<&TurnOutcome>,
+    key: &SessionKey,
+    urgent: bool,
+    seen: &mut HashSet<String>,
+) -> Result<(), MessageError> {
+    use crate::supervisor::system_work::{report, report_unhandled, ENGINE_FAILED};
+    let store = |error: crate::error::HubError| MessageError::new(MESSAGE_STORE, error.to_string());
+    let queued = match (state, outcome) {
+        (MessageState::Finished, Some(TurnOutcome::Finished { text, .. })) => {
+            if !seen.insert(row.origin_address.clone()) {
+                sqlx::query(
+                    "UPDATE supervisor_messages SET post_state = 'merged' WHERE request_id = ?",
+                )
+                .bind(&row.request_id)
+                .execute(&mut *conn)
+                .await?;
+                return Ok(());
+            }
+            let reply = crate::supervisor::project_record::strip_record_blocks(text);
+            report(&mut *conn, key, &row.text, &reply, urgent)
+                .await
+                .map_err(store)?
+        }
+        _ => Some(
+            report_unhandled(&mut *conn, key, &row.text, urgent, ENGINE_FAILED)
+                .await
+                .map_err(store)?,
+        ),
+    };
+    let outbox_id = queued.and_then(|(_, outbox_id)| outbox_id);
+    sqlx::query("UPDATE supervisor_messages SET post_state = ?, outbox_id = ? WHERE request_id = ?")
+        .bind(if outbox_id.is_some() { "posted" } else { "none" })
+        .bind(outbox_id)
+        .bind(&row.request_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]
