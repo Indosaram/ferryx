@@ -2,6 +2,7 @@ use super::*;
 use crate::supervisor::pane_host::tests::FakeHost;
 use crate::supervisor::pane_host::{Handover, AGENT_UNSUPPORTED};
 use crate::supervisor::pane_session::tests::{rig, Rig, MEMBER, OWNER};
+use crate::supervisor::pane_session::SessionState;
 use crate::supervisor::ChannelProvider;
 
 fn route_of(rig: &Rig) -> Messages {
@@ -343,6 +344,136 @@ async fn a_webhook_message_fails_with_the_reason_when_no_read_only_launch_is_pro
         Some(TurnOutcome::Failed { ref code, .. }) if code == AGENT_UNSUPPORTED
     ));
     assert!(rig.host.state().launches.is_empty());
+}
+
+#[tokio::test]
+async fn an_idle_person_pane_is_parked_keeping_its_conversation_and_a_busy_one_is_not() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    let person = |request_id: &str| {
+        from(
+            SenderIn::Person(MEMBER.to_owned()),
+            request_id,
+            "please look",
+            app(Place::Private),
+        )
+    };
+    route.submit(person("m1")).await.unwrap();
+    route.tick().await.unwrap();
+    let session = route.message("m1").await.unwrap().unwrap().session;
+    assert_eq!(
+        rig.sessions.load(&session).await.unwrap().state,
+        SessionState::Live
+    );
+
+    // A typed message keeps the pane open.
+    assert!(!route.park(&session).await.unwrap());
+    assert!(route.park_idle(Duration::ZERO).await.unwrap().is_empty());
+
+    settle(&route, &rig.host, "m1", finished("looked")).await;
+    let conversation = rig.sessions.load(&session).await.unwrap().conversation;
+    assert_eq!(
+        route.park_idle(Duration::ZERO).await.unwrap(),
+        vec![session.clone()]
+    );
+    let parked = rig.sessions.load(&session).await.unwrap();
+    assert_eq!(parked.state, SessionState::Idle);
+    assert!(parked.pane.is_none());
+    assert_eq!(parked.conversation, conversation);
+    assert!(!route.park(&session).await.unwrap(), "nothing left to close");
+
+    // Its next message brings it back.
+    route.submit(person("m2")).await.unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(handed_ids(&rig.host), vec!["m1".to_owned(), "m2".to_owned()]);
+}
+
+#[tokio::test]
+async fn parking_leaves_the_owner_session_and_a_stopped_session_as_they_are() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(owner_says("o1", "hello")).await.unwrap();
+    route.tick().await.unwrap();
+    settle(&route, &rig.host, "o1", finished("hi")).await;
+    let owner = route.message("o1").await.unwrap().unwrap().session;
+    assert!(!route.park(&owner).await.unwrap());
+
+    route
+        .submit(from(
+            SenderIn::Person(MEMBER.to_owned()),
+            "m1",
+            "please look",
+            app(Place::Private),
+        ))
+        .await
+        .unwrap();
+    route.tick().await.unwrap();
+    settle(&route, &rig.host, "m1", finished("looked")).await;
+    let person = route.message("m1").await.unwrap().unwrap().session;
+    rig.sessions.stop(&person).await.unwrap();
+
+    assert!(route.park_idle(Duration::ZERO).await.unwrap().is_empty());
+    assert!(!route.park(&person).await.unwrap());
+    assert_eq!(
+        rig.sessions.load(&person).await.unwrap().state,
+        SessionState::Stopped
+    );
+    assert_eq!(
+        rig.sessions.load(&owner).await.unwrap().state,
+        SessionState::Live
+    );
+}
+
+#[tokio::test]
+async fn a_message_for_a_stopped_session_waits_and_its_sender_is_told_once() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    let messenger = Origin {
+        surface: ChannelProvider::DESKTOP,
+        place: Place::Private,
+        reply: Reply::Messenger {
+            session: SessionKey::new("slack", Some("T1"), "D1", None::<String>, ""),
+        },
+    };
+    let person = |request_id: &str| {
+        from(
+            SenderIn::Person(MEMBER.to_owned()),
+            request_id,
+            "please look",
+            messenger.clone(),
+        )
+    };
+    route.submit(person("m1")).await.unwrap();
+    route.tick().await.unwrap();
+    settle(&route, &rig.host, "m1", finished("looked")).await;
+    let session = route.message("m1").await.unwrap().unwrap().session;
+    rig.sessions.stop(&session).await.unwrap();
+    let outbox = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM chat_outbox")
+            .fetch_one(&rig.pool)
+            .await
+            .unwrap()
+    };
+    let before = outbox().await;
+
+    route.submit(person("m2")).await.unwrap();
+    route.tick().await.unwrap();
+    route.tick().await.unwrap();
+
+    assert_eq!(state_of(&route, "m2").await, MessageState::Accepted);
+    assert_eq!(outbox().await, before + 1, "the sender is told once");
+    assert_eq!(
+        rig.sessions.load(&session).await.unwrap().state,
+        SessionState::Stopped
+    );
+    assert_eq!(handed_ids(&rig.host), vec!["m1".to_owned()]);
+
+    route
+        .start_session(&session, &SenderIn::Person(OWNER.to_owned()))
+        .await
+        .unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(handed_ids(&rig.host), vec!["m1".to_owned(), "m2".to_owned()]);
 }
 
 fn in_thread(thread: &str) -> Origin {

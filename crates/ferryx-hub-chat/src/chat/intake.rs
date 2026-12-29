@@ -87,6 +87,153 @@ pub async fn intake(
     }
 }
 
+/// Whether `principal`, a person other than the owner, is admitted to talk to the supervisor
+/// and order work now: asked again at each tool call of their turn
+/// ([`crate::supervisor::pane_tools::PaneTools::with_admission`]), so a person removed from the
+/// admission loses their rights at once. Slack principals (`slack:<team>:<user>`) follow the
+/// running bot's Slack admission. Telegram and Discord admit only the owner, who is decided by
+/// the supervisor identity and never asked here; any other principal is not admitted.
+pub fn admits_principal(principal: &str) -> bool {
+    // Only Slack reads the rest of the principal; without Slack it goes unused.
+    let Some((platform, _rest)) = principal.split_once(':') else {
+        return false;
+    };
+    match platform {
+        #[cfg(feature = "hub-slack")]
+        "slack" => {
+            let Some((_team, user)) = _rest.split_once(':') else {
+                return false;
+            };
+            super::slack_turn::installed().is_some_and(|config| config.admits(user))
+        }
+        _ => false,
+    }
+}
+
+/// Leads the refusal of a messenger message the supervisor did not take: it is not running here.
+pub const SUPERVISOR_UNAVAILABLE: &str = "SUPERVISOR_UNAVAILABLE";
+
+/// One admitted messenger message for the supervisor's message route.
+#[derive(Debug, Clone)]
+pub struct ToSupervisor {
+    pub surface: crate::supervisor::ChannelProvider,
+    /// The platform's id of the message ([`record_id`]): a repeated delivery is the same message.
+    pub request_id: String,
+    /// The sender as admission knows them (`slack:<team>:<user>`, or the owner's principal).
+    pub principal: String,
+    /// The shared channel it was posted in ([`channel_address`]); `None` for a direct message.
+    pub channel: Option<String>,
+    /// The conversation, thread included, its reply goes to.
+    pub reply: super::session::SessionKey,
+    pub text: String,
+    /// The project folder a new channel session works in ([`channel_folder`]); used only when
+    /// the message creates its session.
+    pub cwd: Option<String>,
+}
+
+/// The folder a shared channel's session works in: the checkout, on this computer, of the
+/// project the channel is bound to (its channel-wide binding first, else one of its threads').
+/// `None` when the channel is bound to no project here; never anything a message says.
+pub async fn channel_folder(
+    pool: &SqlitePool,
+    provider: crate::supervisor::ChannelProvider,
+    channel: &str,
+) -> std::result::Result<Option<String>, crate::supervisor::messages::MessageError> {
+    let common: Option<String> = sqlx::query_scalar(
+        "SELECT h.git_common_dir FROM supervisor_channel_bindings b
+           JOIN supervisor_project_hosts h ON h.project_id = b.project_id
+          WHERE b.provider = ? AND b.channel_id = ? AND h.host_id = ?
+          ORDER BY b.thread_id <> '', b.updated_at DESC LIMIT 1",
+    )
+    .bind(provider.as_str())
+    .bind(channel)
+    .bind(crate::agent_control::LOCAL_HOST_ID)
+    .fetch_optional(pool)
+    .await?;
+    Ok(common.as_deref().map(crate::supervisor::admission::checkout_root))
+}
+
+/// The address of a shared channel: one session for the channel, whatever thread a message is in.
+pub fn channel_address(platform: &str, workspace: Option<&str>, channel: &str) -> String {
+    super::session::SessionKey::new(platform, workspace, channel, None::<String>, "").storage_key()
+}
+
+/// The request id of a messenger message: the record id of its platform delivery.
+pub fn message_request_id(platform: &str, chat: &str, message_id: &str) -> String {
+    format!("chat:{}", record_id(platform, chat, message_id))
+}
+
+/// Hands `message` to the supervisor's message route, which stores it, runs it in its session
+/// (the owner's direct messages in the default session, a shared channel's in that channel's,
+/// another person's in theirs) and posts the reply to `message.reply` once. The same platform
+/// delivery again answers with the stored message (`repeated`).
+pub async fn to_supervisor(
+    message: ToSupervisor,
+) -> std::result::Result<crate::supervisor::messages::Accepted, crate::supervisor::messages::MessageError>
+{
+    supervisor_route()?.submit(submission(message)).await
+}
+
+/// [`to_supervisor`] typed into the running turn of its session, which it then shares, when its
+/// sender has at least that turn's rights; else it waits as an ordinary message.
+pub async fn steer_supervisor(
+    message: ToSupervisor,
+) -> std::result::Result<crate::supervisor::messages::Accepted, crate::supervisor::messages::MessageError>
+{
+    supervisor_route()?.steer(submission(message)).await
+}
+
+/// The running hub's message route.
+pub fn supervisor_route() -> std::result::Result<
+    std::sync::Arc<crate::supervisor::messages::Messages>,
+    crate::supervisor::messages::MessageError,
+> {
+    crate::supervisor::messages::installed().ok_or_else(|| {
+        crate::supervisor::messages::MessageError::new(
+            SUPERVISOR_UNAVAILABLE,
+            "the supervisor is not running on this computer",
+        )
+    })
+}
+
+fn submission(message: ToSupervisor) -> crate::supervisor::messages::Submission {
+    use crate::supervisor::messages::{Origin, Place, Reply, SenderIn, Submission};
+    let place = match message.channel {
+        Some(address) => Place::Channel { address },
+        None => Place::Private,
+    };
+    Submission {
+        request_id: message.request_id,
+        sender: SenderIn::Person(message.principal),
+        origin: Origin {
+            surface: message.surface,
+            place,
+            reply: Reply::Messenger {
+                session: message.reply,
+            },
+        },
+        text: message.text,
+        session: None,
+        cwd: message.cwd,
+    }
+}
+
+/// What a person is told when the route did not take their message.
+/// Posts the hub's own answer to a message (a command's reply, a refusal) in `session`, through
+/// the outbox: a post that fails stays queued for the outbox retry.
+pub async fn answer(pool: &SqlitePool, session: &super::session::SessionKey, text: &str) {
+    if let Err(error) = super::reply::queue_and_post(pool, session, text).await {
+        tracing::warn!(%error, platform = %session.platform, "an answer to a chat message was not queued");
+    }
+}
+
+pub fn refusal_text(error: &crate::supervisor::messages::MessageError) -> String {
+    crate::locale::text(
+        &format!("수퍼바이저가 이 메시지를 받지 못했습니다 ({}). 다시 보내 주세요.", error.message),
+        &format!("The supervisor did not take this message ({}). Please send it again.", error.message),
+    )
+}
+
 /// The record id of a message. Slack keeps `channel/ts`, the form checkpoint imports write.
 fn record_id(platform: &str, chat: &str, message_id: &str) -> String {
     if platform == "slack" {
@@ -213,5 +360,63 @@ pub async fn keep(pool: &SqlitePool, platform: &str, chat: &str, message_id: &st
                 tracing::warn!(%error, "a held slack message was not released");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One message id seen on two surfaces is two messages; the same delivery again is the same
+    /// request, which the message route stores once.
+    #[test]
+    fn request_ids_are_per_surface_and_stable_across_deliveries() {
+        let slack = message_request_id("slack", "C1", "1700.1");
+        let telegram = message_request_id("telegram", "C1", "1700.1");
+        let discord = message_request_id("discord", "C1", "1700.1");
+        assert_eq!(slack, "chat:C1/1700.1");
+        assert_ne!(slack, telegram);
+        assert_ne!(telegram, discord);
+        assert_eq!(telegram, message_request_id("telegram", "C1", "1700.1"));
+    }
+
+    /// A channel's threads share the channel's session; two channels never share one.
+    #[test]
+    fn a_channel_address_names_the_channel_not_the_thread() {
+        let home = channel_address("slack", Some("T1"), "CHOME");
+        assert_eq!(home, channel_address("slack", Some("T1"), "CHOME"));
+        assert_ne!(home, channel_address("slack", Some("T1"), "COTHER"));
+        assert_ne!(home, channel_address("discord", Some("T1"), "CHOME"));
+    }
+
+    #[test]
+    fn only_an_admitted_slack_person_is_admitted_by_principal() {
+        assert!(!admits_principal("telegram:42"));
+        assert!(!admits_principal("no-platform"));
+    }
+
+    /// Without the supervisor's message route nothing answers a messenger message: the surface
+    /// gets the refusal to post.
+    #[tokio::test]
+    async fn without_the_message_route_a_message_is_refused_with_the_reason() {
+        let refused = to_supervisor(ToSupervisor {
+            surface: crate::chat::telegram::PROVIDER,
+            request_id: message_request_id("telegram", "42", "42:7"),
+            principal: "telegram:42".into(),
+            channel: None,
+            reply: super::super::session::SessionKey::new(
+                "telegram",
+                None::<String>,
+                "42",
+                None::<String>,
+                "42",
+            ),
+            text: "hello".into(),
+            cwd: None,
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code, SUPERVISOR_UNAVAILABLE);
+        assert!(refusal_text(&refused).contains("the supervisor is not running"));
     }
 }

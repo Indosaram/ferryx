@@ -42,7 +42,7 @@ use super::pane_context::{self, Compaction, PaneMessage};
 use super::pane_host::{Handover, TurnOutcome};
 use super::pane_session::{
     Demand, LivePane, NewSession, PaneSessions, SessionChoice, SessionError, SessionKind,
-    SessionRow, DEFAULT_SESSION, SESSION_RETIRED,
+    SessionRow, DEFAULT_SESSION, SESSION_RETIRED, SESSION_STOPPED,
 };
 use super::pane_tools::{self, OpenTurn, PaneTools, TurnEnd, PANE_TURN_OPEN, PANE_TURN_SEEN};
 use super::questions::{self, TurnEnded};
@@ -66,6 +66,11 @@ pub const MESSAGE_TIMEOUT: &str = "SUPERVISOR_MESSAGE_TIMEOUT";
 
 /// How often the hand-over loop looks at the open messages when nothing wakes it.
 const TICK: Duration = Duration::from_secs(5);
+/// The `owner_wait` marker of a message whose sender was told its session is stopped.
+const STOPPED_TOLD: &str = "session-stopped";
+/// A channel, person or webhook pane with no message for this long is closed; its next message
+/// resumes its conversation.
+pub const IDLE_PARK: Duration = Duration::from_secs(30 * 60);
 /// How long one wait for a turn result lasts before it is asked again.
 const WAIT_SLICE: Duration = Duration::from_secs(10 * 60);
 /// Results kept for a subscriber that falls behind.
@@ -1218,6 +1223,9 @@ impl Messages {
             if let Err(error) = self.tick().await {
                 tracing::warn!(%error, "the supervisor messages were not read; tried again");
             }
+            if let Err(error) = self.park_idle(IDLE_PARK).await {
+                tracing::warn!(%error, "idle supervisor panes were not looked at; tried again");
+            }
             tokio::select! {
                 () = self.wake.notified() => {}
                 () = tokio::time::sleep(TICK) => {}
@@ -1239,6 +1247,60 @@ impl Messages {
             }
         }
         Ok(())
+    }
+
+    /// Closes the pane of `session` when it has nothing to do: no message of it is accepted,
+    /// handed or typed (so no turn runs and no question waits in it). Its conversation is kept and
+    /// its next message resumes it. Taken under the session's step lock, so no message is handed
+    /// over while the pane closes. Returns whether a pane was closed; an owner session is never
+    /// parked.
+    pub async fn park(&self, session: &str) -> Result<bool, MessageError> {
+        let lock = self.step_lock(session);
+        let _held = lock.lock().await;
+        let open: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM supervisor_messages
+              WHERE session = ? AND state IN ('accepted', 'handed', 'typed')",
+        )
+        .bind(session)
+        .fetch_one(&self.pool)
+        .await?;
+        if open > 0 {
+            return Ok(false);
+        }
+        self.sessions
+            .park(session)
+            .await
+            .map_err(|error| MessageError::new(&error.code, error.message))
+    }
+
+    /// Parks every live channel, person and webhook pane whose last message arrived or settled
+    /// more than `older_than` ago (or, without any message, that has not changed for that long).
+    /// Returns the parked sessions.
+    pub async fn park_idle(&self, older_than: Duration) -> Result<Vec<String>, MessageError> {
+        let cutoff = chrono::Utc::now()
+            - chrono::Duration::from_std(older_than).unwrap_or(chrono::Duration::zero());
+        let idle: Vec<String> = sqlx::query_scalar(
+            "SELECT s.session FROM supervisor_pane_sessions s
+              WHERE s.kind IN ('channel', 'person', 'webhook') AND s.state = 'live'
+                AND s.pane IS NOT NULL
+                AND julianday(COALESCE(
+                      (SELECT MAX(COALESCE(m.settled_at, m.accepted_at))
+                         FROM supervisor_messages m WHERE m.session = s.session),
+                      s.updated_at)) < julianday(?)",
+        )
+        .bind(cutoff.to_rfc3339())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut parked = Vec::new();
+        for session in idle {
+            if self.park(&session).await? {
+                parked.push(session);
+            }
+        }
+        if !parked.is_empty() {
+            tracing::info!(sessions = ?parked, "closed idle supervisor panes; their next message resumes them");
+        }
+        Ok(parked)
     }
 
     fn step_lock(&self, session: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1326,6 +1388,13 @@ impl Messages {
             .await
         {
             Ok(live) => live,
+            Err(error) if error.code == SESSION_STOPPED => {
+                // Only the owner's Start or his own message starts a stopped session: anyone
+                // else's message waits, and its sender is told once.
+                self.note(&next.request_id, &error.to_string()).await?;
+                self.tell_stopped(next).await?;
+                return Ok(());
+            }
             Err(error) if error.is_transient() => {
                 self.note(&next.request_id, &error.to_string()).await?;
                 return Ok(());
@@ -1655,6 +1724,42 @@ impl Messages {
                 self.follow_steers(leader, &pane, &session).await
             }
         }
+    }
+
+    /// Tells the messenger origin of a message that waits for a session the owner stopped, once,
+    /// that the supervisor is stopped. The claim shares `owner_wait` with [`Self::tell_owner_wait`]
+    /// under its own marker, so a prompt the restarted pane opens later is still told.
+    async fn tell_stopped(&self, next: &Row) -> Result<(), MessageError> {
+        if next.owner_wait.as_deref() == Some(STOPPED_TOLD) {
+            return Ok(());
+        }
+        let origin = next.origin()?;
+        let Reply::Messenger { session } = &origin.reply else {
+            return Ok(());
+        };
+        let mut tx = self.pool.begin().await?;
+        let claimed = sqlx::query(
+            "UPDATE supervisor_messages SET owner_wait = ?
+              WHERE request_id = ? AND owner_wait IS NOT ?",
+        )
+        .bind(STOPPED_TOLD)
+        .bind(&next.request_id)
+        .bind(STOPPED_TOLD)
+        .execute(&mut *tx)
+        .await?;
+        if claimed.rows_affected() == 0 {
+            return Ok(());
+        }
+        let notice = crate::locale::text(
+            "소유자가 슈퍼바이저를 멈춰 두었습니다. 소유자가 다시 시작하면 이 메시지를 이어서 처리합니다.",
+            "The owner stopped the supervisor. This message is taken up once the owner starts it again.",
+        );
+        let id = crate::chat::reply::enqueue(&mut *tx, session, &notice, true)
+            .await
+            .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
+        tx.commit().await?;
+        crate::chat::reply::post_queued(&self.pool, id, session).await;
+        Ok(())
     }
 
     /// Tells the origin of a channel's, person's or webhook's running turn, once per prompt, that

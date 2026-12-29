@@ -1291,7 +1291,7 @@ async fn project_names(pool: &SqlitePool, supervisor_id: &str) -> Result<String,
 }
 
 /// The checkout a git common dir belongs to: `/x/repo/.git` is `/x/repo`.
-pub(super) fn checkout_root(git_common_dir: &str) -> String {
+pub fn checkout_root(git_common_dir: &str) -> String {
     let trimmed = git_common_dir.trim_end_matches(['/', '\\']);
     for suffix in ["/.git", "\\.git"] {
         if let Some(root) = trimmed.strip_suffix(suffix) {
