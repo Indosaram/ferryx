@@ -569,11 +569,16 @@ async fn stop_job_pane(
 ) -> std::result::Result<(), String> {
     let host = launcher.host();
     let stop_request = format!("{request}:stop");
-    host.interrupt(session, &stop_request)
-        .await
-        .map_err(|error| error.to_string())?;
-    if let Err(error) = host.wait_result(session, request, JOB_STOP_WAIT).await {
-        tracing::debug!(%error, session, "a stopped job's turn gave no result; its pane closes anyway");
+    // Keys that could not be sent leave the close to end the work.
+    match host.interrupt(session, &stop_request).await {
+        Ok(()) => {
+            if let Err(error) = host.wait_result(session, request, JOB_STOP_WAIT).await {
+                tracing::debug!(%error, session, "a stopped job's turn gave no result; its pane closes anyway");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, session, "a stopped job's interrupt failed; its pane is closed anyway")
+        }
     }
     launcher
         .stop(session)

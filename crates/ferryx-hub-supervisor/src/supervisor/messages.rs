@@ -1635,7 +1635,15 @@ impl Messages {
         let mut outcome = TurnOutcome::Stopped;
         if let Some(pane) = &row.pane {
             let host = self.sessions.launcher().host();
-            host.interrupt(pane, &leader.request_id).await?;
+            // A failed interrupt is keys that did not work: the stop goes on to the restart (or,
+            // for a session the owner stops, to the close), never back to the owner as an error.
+            let keyed = match host.interrupt(pane, &leader.request_id).await {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(%error, session, "a stop's interrupt failed; the pane is restarted");
+                    false
+                }
+            };
             if !pane_closes {
                 sqlx::query(&format!(
                     "UPDATE supervisor_messages SET stopping_at = {NOW} WHERE request_id = ?"
@@ -1643,19 +1651,18 @@ impl Messages {
                 .bind(&leader.request_id)
                 .execute(&self.pool)
                 .await?;
-                outcome = host
-                    .wait_result(pane, &leader.request_id, STOP_SETTLE_WAIT)
-                    .await?;
-                if outcome == TurnOutcome::Running {
-                    // The keys did not end it: a fresh process resuming the conversation does.
-                    let restart = Demand {
-                        idle: true,
-                        fresh_process: true,
-                        start: false,
-                        stop: true,
-                    };
-                    self.sessions.ensure(session, restart).await?;
-                    outcome = TurnOutcome::Stopped;
+                match self.end_stopped_turn(session, pane, &leader.request_id, keyed).await {
+                    Ok(ended) => outcome = ended,
+                    Err(error) => {
+                        // Not stopped after all: the row must not read "stopping" for ever.
+                        sqlx::query(
+                            "UPDATE supervisor_messages SET stopping_at = NULL WHERE request_id = ?",
+                        )
+                        .bind(&leader.request_id)
+                        .execute(&self.pool)
+                        .await?;
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -1692,6 +1699,35 @@ impl Messages {
         Ok(())
     }
 
+    /// Ends a stopped turn in `pane`: the keys' result when they ended it within the wait,
+    /// otherwise a fresh process resuming the conversation, closed as a stop.
+    async fn end_stopped_turn(
+        &self,
+        session: &str,
+        pane: &str,
+        request_id: &str,
+        keyed: bool,
+    ) -> Result<TurnOutcome, MessageError> {
+        if keyed {
+            let host = self.sessions.launcher().host();
+            match host.wait_result(pane, request_id, STOP_SETTLE_WAIT).await {
+                Ok(TurnOutcome::Running) => {}
+                Ok(outcome) => return Ok(outcome),
+                Err(error) => {
+                    tracing::warn!(%error, session, "a stopped turn could not be read; the pane is restarted")
+                }
+            }
+        }
+        let restart = Demand {
+            idle: true,
+            fresh_process: true,
+            start: false,
+            stop: true,
+        };
+        self.sessions.ensure(session, restart).await?;
+        Ok(TurnOutcome::Stopped)
+    }
+
     /// The owner's "stop everything" for the supervisor sessions: every running turn gets the
     /// single Stop ([`Self::stop`]), so its pane ends what the turn started. Returns how many it
     /// stopped and what it could not stop.
@@ -1718,10 +1754,17 @@ impl Messages {
             Err(error) => return (0, vec![format!("supervisor sessions: {}", error.message)]),
         };
         let by = SenderIn::Person(owner);
+        // All at once: each stop may wait for its pane, and one slow pane must not hold the rest.
+        let results = futures_util::future::join_all(
+            sessions
+                .iter()
+                .map(|session| async { (session, self.stop(session, &by).await) }),
+        )
+        .await;
         let mut stopped = 0;
         let mut failed = Vec::new();
-        for session in sessions {
-            match self.stop(&session, &by).await {
+        for (session, result) in results {
+            match result {
                 Ok(Some(_)) => stopped += 1,
                 Ok(None) => {}
                 Err(error) => failed.push(format!("session {session}: {}", error.message)),
@@ -2616,10 +2659,24 @@ impl Messages {
         );
         let (pane, request_id) = (pane.to_owned(), request_id.to_owned());
         crate::running_bot::spawn(async move {
+            // The prompt this watch last woke the step for: only a newly opened one wakes it again,
+            // so a running turn costs one read of its own pane per look and no step.
+            let mut shown: Option<String> = None;
             loop {
                 match host.wait_result(&pane, &request_id, PROMPT_LOOK).await {
                     // A prompt may have opened meanwhile: the next step shows it (Q-1).
-                    Ok(TurnOutcome::Running) => wake.notify_one(),
+                    Ok(TurnOutcome::Running) => {
+                        let opened = match host.read(&pane).await {
+                            Ok(Some(reading)) if reading.prompt_open => {
+                                reading.prompt_id.or_else(|| Some(String::new()))
+                            }
+                            _ => None,
+                        };
+                        if opened.is_some() && opened != shown {
+                            wake.notify_one();
+                        }
+                        shown = opened;
+                    }
                     Ok(outcome) => {
                         outcomes
                             .lock()

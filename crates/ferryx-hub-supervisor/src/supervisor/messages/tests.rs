@@ -386,6 +386,30 @@ async fn a_stop_the_agent_ignores_restarts_the_pane_and_the_next_message_goes_on
     assert_eq!(state_of(&route, "o2").await, MessageState::Typed);
 }
 
+/// M1: an interrupt call that fails is keys that did not work: the stop restarts the pane
+/// (closed as a stop) and settles the turn instead of returning the error to the owner.
+#[tokio::test]
+async fn a_stop_whose_interrupt_fails_still_restarts_the_pane() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(owner_says("o1", "do the work")).await.unwrap();
+    route.tick().await.unwrap();
+    rig.host.state().interrupt_fails = true;
+    let session = route.message("o1").await.unwrap().unwrap().session;
+    let launches = rig.host.state().launches.len();
+
+    let stopped = route
+        .stop(&session, &SenderIn::Person(OWNER.to_owned()))
+        .await
+        .unwrap();
+
+    assert_eq!(stopped.as_deref(), Some("o1"));
+    assert_eq!(state_of(&route, "o1").await, MessageState::Cancelled);
+    assert!(!route.message("o1").await.unwrap().unwrap().stopping);
+    assert_eq!(rig.host.state().launches.len(), launches + 1);
+    assert_eq!(rig.host.state().stopped.len(), 1);
+}
+
 /// Stop everything gives each running supervisor turn the single Stop.
 #[tokio::test]
 async fn stop_everything_stops_the_supervisor_turns_like_the_single_stop() {

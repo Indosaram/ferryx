@@ -20,13 +20,32 @@ pub struct Member {
 }
 
 /// `(pid, parent, started)` of every process the listing shows; empty when there is no listing.
+/// A zombie has ended: it only waits for its parent to reap it. Inside a container whose PID 1
+/// reaps nothing, a killed member stays a zombie for good; it is neither signalled nor waited for.
 #[cfg(unix)]
 fn rows() -> Vec<(u32, u32, Option<Stamp>)> {
     super::listing::sample()
         .unwrap_or_default()
         .iter()
         .filter_map(|row| Some((row.pid?, row.parent?, row.started)))
+        .filter(|row| !zombie(row.0))
         .collect()
+}
+
+/// Whether `pid` is a zombie. Linux reads it from `/proc/<pid>/stat`; elsewhere launchd and
+/// init reap at once, so a process that is listed runs.
+#[cfg(target_os = "linux")]
+pub(crate) fn zombie(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rfind(')')
+            .and_then(|close| stat[close + 1..].split_ascii_whitespace().next())
+            .is_some_and(|state| state == "Z" || state == "X")
+    })
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) fn zombie(_pid: u32) -> bool {
+    false
 }
 
 #[cfg(windows)]

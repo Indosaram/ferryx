@@ -452,7 +452,10 @@ impl WorkerPane {
         if self.closed.load(Ordering::SeqCst) {
             return Ok(());
         }
-        self.interrupt().await?;
+        // Keys that could not be sent leave the close to end the work.
+        if let Err(error) = self.interrupt().await {
+            tracing::warn!(%error, session = %self.session_id, "a worker's interrupt failed; its pane is closed anyway");
+        }
         self.end(PaneClose::Stop).await
     }
 
