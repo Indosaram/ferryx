@@ -1,5 +1,5 @@
-// The owner daemon's worktree order applied to sidebar rows. It sits between the hub's lane order,
-// which is applied after it, and this desktop's local order, which it is applied over.
+// The owner daemon's worktree order applied to sidebar rows, over this desktop's local order and
+// over this desktop's hub (`orderRowsByHolder`).
 import type { WorktreeOrder } from "../../lib/sidebarPersistence";
 import type { RegisteredProject } from "../../lib/tauri";
 import { worktreeIdentity, type Worktree } from "../../lib/types";
@@ -15,13 +15,15 @@ export function ownerRowKey(row: Worktree, repoRoot: string | undefined): string
 
 /**
  * Orders each member workspace's rows by its owner's keys, within the slots those rows already
- * hold, so a group spanning machines keeps its interleaving. Unknown rows follow the known ones.
+ * hold, so a group spanning machines keeps its interleaving. Unknown rows follow the known ones,
+ * and rows this desktop pinned lead.
  */
 export function applyOwnerOrder(
   rows: readonly Worktree[],
   groupWorkspaceId: string,
   projects: readonly RegisteredProject[],
   orders: OwnerOrders | undefined,
+  isPinned: (row: Worktree) => boolean = () => false,
 ): Worktree[] {
   const next = [...rows];
   if (!orders) return next;
@@ -31,7 +33,7 @@ export function applyOwnerOrder(
     if (!keys?.length) continue;
     const repoRoot = projects.find((project) => project.workspaceId === workspaceId)?.repoRoot;
     const rank = new Map(keys.map((key, index) => [key, index]));
-    const rankOf = (row: Worktree) => rank.get(ownerRowKey(row, repoRoot)) ?? keys.length;
+    const rankOf = (row: Worktree) => isPinned(row) ? -1 : rank.get(ownerRowKey(row, repoRoot)) ?? keys.length;
     const members = rows.filter((row) => memberOf(row) === workspaceId).sort((a, b) => rankOf(a) - rankOf(b));
     let at = 0;
     for (let index = 0; index < rows.length; index += 1) {

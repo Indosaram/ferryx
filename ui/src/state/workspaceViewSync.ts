@@ -3,7 +3,7 @@
 import { useSyncExternalStore } from "react";
 
 import { createPairedDaemonProjectAdapter, PairedOperationError } from "../lib/pairedDaemonProject";
-import { workspaceViewGet, workspaceViewPut, type RegisteredProject } from "../lib/tauri";
+import { isStructuredIpcError, workspaceViewGet, workspaceViewPut, type RegisteredProject } from "../lib/tauri";
 import type { PaneMarkRead, WorkspaceView } from "../lib/workspaceView";
 import type { RemoteHostState } from "./remoteHostStore";
 
@@ -30,6 +30,8 @@ export type WorkspaceViewSnapshot = {
   readonly orders: Readonly<Record<string, readonly string[]>>;
   /** Worktree paths with an unread mark in a pane this window has a layout for. */
   readonly unreadKeys: Readonly<Record<string, boolean>>;
+  /** Whether a shown order still waits for an owner that could not be reached. */
+  readonly unsentOrder: boolean;
 };
 
 const UNSUPPORTED_REPROBE_MS = 10 * 60_000;
@@ -44,15 +46,26 @@ type Follow = {
   /** Settles with the owner's first answer, or when the follow stops. */
   readonly answered: Promise<void>;
   readonly noteAnswered: () => void;
-  /** A dropped order shown while its write waits or is in flight. */
+  /** A dropped order shown while its write waits, is in flight or could not reach the owner. */
   pendingOrder?: string[];
-  /** The order shown before the first drag that still waits for the owner's first answer. */
+  /** The order shown before the first drag that the owner has not answered. */
   draggedFrom?: readonly string[];
+  /** The write of `pendingOrder` failed; it is sent again with the owner's next answer. */
+  unsent?: boolean;
   writes: Promise<void>;
   importing: boolean;
   stopped: boolean;
   wake?: () => void;
 };
+
+class ViewWriteConflict extends Error {}
+
+/** Whether the owner answered a write with no, instead of not being reached or not ready. */
+function isRefusal(error: unknown): boolean {
+  if (error instanceof ViewWriteConflict) return true;
+  const code = error instanceof PairedOperationError || isStructuredIpcError(error) ? error.code : null;
+  return code === "INVALID_REQUEST";
+}
 
 /** Whether two orders agree on the rows both name. */
 function isSameOrder(one: readonly string[], other: readonly string[]): boolean {
@@ -64,7 +77,7 @@ function isSameOrder(one: readonly string[], other: readonly string[]): boolean 
 export function createWorkspaceViewStore() {
   const follows = new Map<string, Follow>();
   const listeners = new Set<() => void>();
-  let snapshot: WorkspaceViewSnapshot = { views: {}, orders: {}, unreadKeys: {} };
+  let snapshot: WorkspaceViewSnapshot = { views: {}, orders: {}, unreadKeys: {}, unsentOrder: false };
 
   const notify = () => {
     for (const listener of [...listeners]) listener();
@@ -84,9 +97,10 @@ export function createWorkspaceViewStore() {
     const sameOrders = JSON.stringify(orders) === JSON.stringify(snapshot.orders);
     // An owner that answers "unsupported" changes nothing, and subscribers must not re-render for it.
     const ids = Object.keys(views);
-    if (sameOrders && ids.length === Object.keys(snapshot.views).length
+    const unsentOrder = [...follows.values()].some((follow) => follow.unsent === true);
+    if (sameOrders && unsentOrder === snapshot.unsentOrder && ids.length === Object.keys(snapshot.views).length
       && ids.every((id) => views[id] === snapshot.views[id])) return;
-    snapshot = { ...snapshot, views, orders: sameOrders ? snapshot.orders : orders };
+    snapshot = { ...snapshot, views, orders: sameOrders ? snapshot.orders : orders, unsentOrder };
     notify();
   };
 
@@ -109,20 +123,29 @@ export function createWorkspaceViewStore() {
         if (follow.stopped) return;
         if (!view) {
           follow.view = undefined;
+          if (follow.unsent) settle(follow);
           after = undefined;
           follow.noteAnswered();
           publish();
           await pause(follow, UNSUPPORTED_REPROBE_MS);
           continue;
         }
-        const unchanged = view.revision === after;
+        // A hub that takes the order over, or gives it up, moves no revision.
+        const unchanged = view.revision === after && !view.worktreeOrder === !follow.view?.worktreeOrder;
         after = view.revision;
         backoff = MIN_POLL_INTERVAL_MS;
         if (!unchanged) {
           follow.view = view;
           follow.noteAnswered();
           publish();
-        } else if (Date.now() - startedAt < MIN_POLL_INTERVAL_MS) {
+        }
+        if (follow.unsent && follow.pendingOrder) {
+          follow.unsent = false;
+          void deliver(follow, follow.pendingOrder, true).catch((error: unknown) => {
+            console.warn("The owner refused a worktree order:", error);
+          });
+        }
+        if (unchanged && Date.now() - startedAt < MIN_POLL_INTERVAL_MS) {
           await pause(follow, MIN_POLL_INTERVAL_MS);
         }
       } catch (error) {
@@ -156,10 +179,49 @@ export function createWorkspaceViewStore() {
         }
         if (!result.conflict) return;
       }
-      throw new Error("Workspace view write kept conflicting");
+      throw new ViewWriteConflict("Workspace view write kept conflicting");
     });
     follow.writes = next.catch(() => undefined);
     return next;
+  };
+
+  /** Ends a drag: from here on the owner's document is what is shown. */
+  const settle = (follow: Follow) => {
+    follow.pendingOrder = undefined;
+    follow.draggedFrom = undefined;
+    follow.unsent = false;
+  };
+
+  /**
+   * Sends a dropped order, which is shown until the owner has it, refuses it or, when it is only
+   * sent late (`ifUnmoved`), has another desktop's order by then. An unreachable owner leaves it
+   * shown and unsent. Resolves to whether the owner keeps the order.
+   */
+  const deliver = async (follow: Follow, keys: string[], ifUnmoved: boolean): Promise<boolean> => {
+    let unsent = false;
+    let sent = false as boolean;
+    try {
+      if (ifUnmoved) await follow.answered;
+      await write(follow, (view) => {
+        if (!view.worktreeOrder) return null;
+        if (ifUnmoved && (follow.pendingOrder !== keys || !isSameOrder(follow.draggedFrom ?? [], view.worktreeOrder))) return null;
+        sent = true;
+        return { worktreeOrder: keys, read: [] };
+      });
+      // A newer drag that is still waiting was made from an order the owner now has.
+      if (sent && follow.pendingOrder && follow.pendingOrder !== keys) follow.draggedFrom = keys;
+    } catch (error) {
+      if (isRefusal(error)) throw error;
+      console.warn("Worktree order not sent; it waits for its owner:", error);
+      unsent = true;
+    } finally {
+      if (follow.pendingOrder === keys) {
+        if (unsent) follow.unsent = true;
+        else settle(follow);
+        publish();
+      }
+    }
+    return follow.stopped || unsent || Boolean(follow.view?.worktreeOrder);
   };
 
   return {
@@ -201,33 +263,23 @@ export function createWorkspaceViewStore() {
     },
 
     /**
-     * A drag. Ignored without an owner order: an older owner, or a hub holds it. One made before the
-     * owner's first answer is kept, and sent after it only if the owner still has the rows in the
-     * order they were dragged from (`fromKeys`): another desktop's newer order wins.
+     * A drag. Resolves to whether the owner keeps the order; an older owner or one whose hub holds
+     * it does not. One made while the owner cannot be reached is kept, and sent with its next answer
+     * only if the owner still has the rows in the order they were dragged from (`fromKeys`):
+     * another desktop's newer order wins. Rejects when the owner refuses the order.
      */
-    async reorder(workspaceId: string, rowKeys: readonly string[], fromKeys: readonly string[]): Promise<void> {
+    async reorder(workspaceId: string, rowKeys: readonly string[], fromKeys: readonly string[]): Promise<boolean> {
       const follow = follows.get(workspaceId);
-      if (!follow || (follow.view && !follow.view.worktreeOrder)) return;
+      if (!follow || (follow.view && !follow.view.worktreeOrder)) return false;
       // The owner refuses repeated keys.
       const keys = [...new Set(rowKeys)];
-      // A second early drag starts from the first one's result, which the owner never saw.
-      const from = follow.view ? null : follow.draggedFrom ??= [...new Set(fromKeys)];
+      const ifUnmoved = !follow.view || follow.unsent === true;
+      // A second drag starts from the first one's result, which the owner may never have seen.
+      follow.draggedFrom ??= [...new Set(fromKeys)];
       follow.pendingOrder = keys;
+      follow.unsent = false;
       publish();
-      try {
-        if (from) await follow.answered;
-        await write(follow, (view) => {
-          if (!view.worktreeOrder) return null;
-          if (from && (follow.pendingOrder !== keys || !isSameOrder(from, view.worktreeOrder))) return null;
-          return { worktreeOrder: keys, read: [] };
-        });
-      } finally {
-        if (follow.pendingOrder === keys) {
-          follow.pendingOrder = undefined;
-          follow.draggedFrom = undefined;
-          publish();
-        }
-      }
+      return deliver(follow, keys, ifUnmoved);
     },
 
     /** Hands this desktop's local order to an owner that stores none. */
