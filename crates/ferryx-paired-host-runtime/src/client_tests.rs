@@ -925,6 +925,40 @@ async fn predecessor_epoch_and_additive_capabilities_are_preserved() {
     assert_eq!(rows.sessions[0].target.daemon_epoch, Epoch(7));
 }
 #[tokio::test]
+async fn a_session_asked_for_at_epoch_zero_answers_with_its_own_epoch() {
+    let row = json!({"status":"exited","exit":{"code":0,"signal":null},"session":{"target":{"machineId":"a","daemonEpoch":"7","sessionId":"s"},"workspaceId":"w","worktree":null,"cwd":"/repo","cols":80,"rows":24,"running":false,"providerSession":null,"startSequence":"0","endSequence":"0"}});
+    let route = Router::new().route(
+        "/api/v1/sessions/s",
+        get(move || {
+            let row = row.clone();
+            async move { Json(row) }
+        }),
+    );
+    let (root, service, host, task) = provenance_fixture(route).await;
+    let client = MachineClient::new();
+    let ask = |daemon_epoch| {
+        client.execute(
+            &service,
+            request(
+                &host,
+                Operation::Session {
+                    session_id: "s".into(),
+                    daemon_epoch,
+                },
+            ),
+        )
+    };
+    let unnamed = ask(Epoch(0)).await;
+    let other = ask(Epoch(8)).await;
+    cleanup(root, task).await;
+    assert!(matches!(
+        unnamed.unwrap().result,
+        OperationResult::Session(m::SessionDetail::Exited { session, .. })
+            if session.target.daemon_epoch == Epoch(7)
+    ));
+    assert_eq!(other.unwrap_err().code, "PAIRED_HOST_WRONG_MACHINE");
+}
+#[tokio::test]
 async fn gatefix_remote_error_never_projects_bearer_text() {
     for code in ["WORKTREE_REMOVED_BRANCH_RETAINED", "fixture-secret"] {
         let route = Router::new().route("/api/v1/fs/directories", get(move |headers: axum::http::HeaderMap| async move {

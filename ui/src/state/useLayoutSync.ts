@@ -7,12 +7,13 @@ import {
 } from "../lib/pairedDaemonProject";
 import { extractBrowserErrorCode, navigateBrowser } from "../lib/browserTauri";
 import { releaseFilePreview } from "../lib/filePreviewTabRegistry";
-import { isPaneEnded, onPaneContinuityGained, OWNER_ENDED_REASON, paneContinuitySupport } from "../lib/paneContinuity";
+import { mapLimit } from "../lib/mapLimit";
+import { isPaneEnded, NO_RECORD_REASON, onPaneContinuityGained, OWNER_ENDED_REASON, paneContinuitySupport } from "../lib/paneContinuity";
 import { localPaneSessionId } from "../lib/localPaneRebind";
 import { followOwnerSession, ownerPaneState, ownerSessionIdOf } from "../lib/pairedPaneRebind";
 import { owningBackendSessionId, pairedSessionOwnersVersion, subscribePairedSessionOwners } from "../lib/pairedSessionOwners";
 import { isPairedProxySessionId } from "../lib/remoteProject";
-import { layoutGet, layoutPut, listTerminalInventory, pairedTerminalReattach } from "../lib/tauri";
+import { describeTerminal, layoutGet, layoutPut, listTerminalInventory, pairedTerminalReattach, toIpcError } from "../lib/tauri";
 import type { AgentProviderSession, RegisteredProject, TerminalSession } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import {
@@ -26,6 +27,7 @@ import {
   ownerLayoutSessions,
   leafAgentIdentity,
   sessionsShownAt,
+  settledWithin,
   toSharedLayout,
   unshownSharedTabs,
   withUnshownTabs,
@@ -196,6 +198,36 @@ export function usePairedLayoutAdapter(project: RegisteredProject): PairedDaemon
 
 /** How long a document waits for the daemon's pane rows before it is applied without them. */
 const LOCAL_PANE_FOLLOW_TIMEOUT_MS = 5_000;
+
+/** Questions about single missing panes: how many at once, and how long one may take. */
+const PANE_QUESTION_LIMIT = 4;
+const PANE_QUESTION_WAIT_MS = 3_000;
+/** After this the list is used as it is; the sync loop drops one that takes longer than 15 s. */
+const PANE_QUESTIONS_END_MS = 10_000;
+
+/** What an owner says about a pane its list misses. `lost`: it has no trace of the pane. */
+type MissingPane = "ended" | "kept" | "lost" | "unknown";
+
+/** Asks the local daemon; one that records no ends leaves a missing pane unknown. */
+async function missingLocalPane(sessionId: string): Promise<MissingPane> {
+  try {
+    const details = await describeTerminal(sessionId);
+    return details && (details.running || isHeldPane(details.continuity)) ? "kept" : "unknown";
+  } catch (error) {
+    const { code, details } = toIpcError(error);
+    if (code !== "SESSION_NOT_FOUND") return "unknown";
+    if (details?.paneEnded === "closed" || details?.paneEnded === "exited") return "ended";
+    return details?.paneRecord === "hibernated" ? "kept" : details?.paneRecord === "none" ? "lost" : "unknown";
+  }
+}
+
+async function missingPairedPane(
+  owner: Pick<PairedDaemonProjectAdapter, "session">, sessionId: string, daemonEpoch: string | undefined,
+): Promise<MissingPane> {
+  const state = await ownerPaneState(owner, sessionId, daemonEpoch);
+  if (state === "exited" || state === "closed") return "ended";
+  return state === "gone" ? "lost" : "unknown";
+}
 
 export type UseLayoutSyncOptions = {
   project: RegisteredProject;
@@ -501,11 +533,67 @@ export function useLayoutSync({
     /** Only an owner that restores panes takes a worktree's first document from here. */
     const canSeed = (): boolean | null =>
       !wireKey || !hostId ? false : paneContinuitySupport(hostId) ?? null;
+    // Questions not answered yet, and when each pane was last asked about.
+    const openQuestions = new Map<string, Promise<MissingPane>>();
+    const askedAt = new Map<string, number>();
+    let questions = 0;
+    // Panes a complete list missed without a trace of them. The first time can be a handover.
+    const missedOnce = new Set<string>();
+    /** What the owner says about each of `missing`; a pane without an answer in time is left out. */
+    const askAbout = async (
+      missing: string[], until: number, ask: (sessionId: string) => Promise<MissingPane>,
+    ): Promise<Map<string, MissingPane>> => {
+      const answers = new Map<string, MissingPane>();
+      const order = [...missing].sort((a, b) => (askedAt.get(a) ?? 0) - (askedAt.get(b) ?? 0));
+      await mapLimit(order, PANE_QUESTION_LIMIT, async (sessionId) => {
+        const left = Math.min(PANE_QUESTION_WAIT_MS, until - Date.now());
+        // An unanswered question still counts against the limit.
+        if (left <= 0 || (!openQuestions.has(sessionId) && openQuestions.size >= PANE_QUESTION_LIMIT)) return;
+        askedAt.set(sessionId, ++questions);
+        const question = openQuestions.get(sessionId) ?? ask(sessionId)
+          .catch((): MissingPane => "unknown")
+          .finally(() => openQuestions.delete(sessionId));
+        openQuestions.set(sessionId, question);
+        if (await settledWithin(question, left)) answers.set(sessionId, await question);
+      });
+      return answers;
+    };
+    const judgeMissing = async (
+      rows: OwnerSessionList["rows"], complete: boolean, asked: ReadonlySet<string>, started: number,
+      ask: (sessionId: string) => Promise<MissingPane>,
+    ): Promise<OwnerSessionList> => {
+      const there = new Set(rows.flatMap((row) => (row.running || row.held ? [row.sessionId, row.recoveredFrom] : [])));
+      const answers = await askAbout([...asked].filter((id) => !there.has(id)), started + PANE_QUESTIONS_END_MS, ask);
+      const named = (state: MissingPane) => [...answers].flatMap(([id, answer]) => (answer === state ? [id] : []));
+      for (const id of asked) if (there.has(id)) missedOnce.delete(id);
+      const missed = complete ? named("lost") : [];
+      const lost = new Set(missed.filter((id) => missedOnce.has(id)));
+      for (const id of missed) missedOnce.add(id);
+      return {
+        rows: [...rows, ...named("kept").map((sessionId) => ({ sessionId, running: false, held: true, inWorktree: false }))],
+        complete,
+        ended: new Set(named("ended")),
+        lost,
+      };
+    };
+    /** A plain shell nothing can bring back says so, and can be closed. An agent can still be resumed. */
+    const showLost = (lost: ReadonlySet<string>) => {
+      if (!stillCurrent()) return;
+      for (const [sessionId, session] of Object.entries(stateRef.current.sessions)) {
+        if (!lost.has(localPaneSessionId(session) ?? "") || session.lifecycle === "exited"
+          || session.agentType || session.providerSession) continue;
+        dispatchRef.current({
+          type: "PANE_CONTINUITY", sessionId, backendSessionId: session.backendSessionId,
+          continuity: { state: "interrupted", owned: false, reason: NO_RECORD_REASON }, reconnecting: false, ended: true,
+        });
+      }
+    };
     const ownerSessions = async (asked: ReadonlySet<string>): Promise<OwnerSessionList | null> => {
+      const started = Date.now();
       if (!isPaired) {
         const listed = await listTerminalInventory();
-        return {
-          rows: listed.map((row) => ({
+        const list = await judgeMissing(
+          listed.map((row) => ({
             sessionId: row.sessionId,
             running: row.running !== false,
             held: isHeldPane(row.continuity),
@@ -514,23 +602,18 @@ export function useLayoutSync({
             inWorktree: false,
           })),
           // The local daemon cannot say that it knows every session of an SSH target.
-          complete: isLocal && listed.completeness !== "partial",
-        };
+          isLocal && listed.completeness !== "partial",
+          asked, started, missingLocalPane,
+        );
+        if (list.lost?.size) showLost(list.lost);
+        return list;
       }
       if (!adapter || !remoteWorkspaceId) return null;
       const listed = await adapter.sessions(remoteWorkspaceId);
       const worktrees = stateRef.current.worktrees.map((worktree) => worktree.path);
       const rows = ownerLayoutSessions(listed.sessions, wireKey ?? "", project.repoRoot, localWorktreePath, worktrees);
-      const there = new Set(rows.flatMap((row) => (row.running || row.held ? [row.sessionId, row.recoveredFrom] : [])));
-      // An owner that lost its records misses panes nobody closed: only a recorded end closes one here.
-      const ended = new Set<string>();
-      await Promise.all([...asked].filter((id) => !there.has(id)).map(async (id) => {
-        const epoch = listed.sessions.find((row) => row.target.sessionId === id)?.target.daemonEpoch;
-        // An owner that cannot say leaves the pane open; the loop asks again.
-        const state = await ownerPaneState(adapter, id, epoch).catch(() => "present" as const);
-        if (state === "exited" || state === "closed") ended.add(id);
-      }));
-      return { rows, complete: listed.completeness === "complete", ended };
+      return judgeMissing(rows, listed.completeness === "complete", asked, started, (id) =>
+        missingPairedPane(adapter, id, listed.sessions.find((row) => row.target.sessionId === id)?.target.daemonEpoch));
     };
     let received = 0;
     // The local tabs when the oldest still-waiting document arrived.

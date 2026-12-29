@@ -196,6 +196,9 @@ describe("paired desktop operation boundary", () => {
     expect(await s.adapters[0].operation(requestId)).toEqual(fixture("operation"));
     s.respond(async () => fixture("sessionDetail"));
     expect(await s.adapters[0].session("pty-1", "9007199254740993")).toEqual(fixture("sessionDetail"));
+    // "0" asks for the session under whatever epoch its owner knows it.
+    expect(await s.adapters[0].session("pty-1", "0")).toEqual(fixture("sessionDetail"));
+    await expect(s.adapters[0].session("pty-1", "8")).rejects.toMatchObject({ code: "CROSS_HOST_RESULT" });
     s.respond(async () => ({ ...fixture("session"), target: { machineId: "machine-b", daemonEpoch: "7", sessionId: "pty-1" } }));
     await expect(s.adapters[0].createSession({ requestId, workspaceId: "project-a", worktree: null, cols: 80, rows: 24, cwdRelative: null, inheritFromSessionId: null, startup: { kind: "shell" } })).rejects.toMatchObject({ code: "CROSS_HOST_RESULT" });
   });

@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   layoutPut: vi.fn(),
   pairedTerminalReattach: vi.fn(),
   listTerminalSessions: vi.fn(),
+  describeTerminal: vi.fn(),
 }));
 
 const syncMocks = vi.hoisted(() => ({
@@ -27,6 +28,7 @@ vi.mock("../lib/tauri", async (importOriginal) => ({
   // Panes follow their restored sessions from the list; the loop judges absence from the inventory.
   listTerminalSessions: mocks.listTerminalSessions,
   listTerminalInventory: mocks.listTerminalSessions,
+  describeTerminal: async (sessionId: string) => mocks.describeTerminal(sessionId) ?? null,
 }));
 
 vi.mock("./layoutSync", async (importOriginal) => {
@@ -47,7 +49,7 @@ vi.mock("./layoutSync", async (importOriginal) => {
         start: syncMocks.start,
         stop: syncMocks.stop,
         localChanged: syncMocks.localChanged,
-        memory: () => ({ known: null, seen: null, unanswered: [], doubted: new Set<string>(), mine: [] }),
+        memory: () => ({ known: null, seen: null, unanswered: [], doubted: new Set<string>(), mine: [], owed: false, named: new Set<string>() }),
       };
     },
   };
@@ -1255,8 +1257,11 @@ describe("useLayoutSync paired panes the document cannot name yet", () => {
         completeness: list.completeness,
         sessions: list.running.map((id) => ({ ...hostSessionRow(id).sessions[0], continuity: null })),
       }),
-      // Whatever does not run was closed there.
-      session: async () => { throw { code: "SESSION_NOT_FOUND", message: "closed", details: { paneEnded: "closed" } }; },
+      // Whatever does not run was closed there, which an owner that is still starting cannot tell.
+      session: async () => {
+        if (list.completeness !== "complete") throw { code: "HOST_UNAVAILABLE", message: "starting" };
+        throw { code: "SESSION_NOT_FOUND", message: "closed", details: { paneEnded: "closed" } };
+      },
     } as unknown as PairedDaemonProjectAdapter;
     return { adapter, list, save, stored: () => stored };
   }
@@ -1332,7 +1337,7 @@ describe("useLayoutSync paired panes the document cannot name yet", () => {
     unmount();
   });
 
-  it("keeps a pane open and unpublished until a complete list says whether it runs", async () => {
+  it("keeps a pane open and unpublished until its owner can say that it ended", async () => {
     const owner = pairedOwner(doc(1, [terminalTab("near", "near")]), ["near"]);
     owner.list.completeness = "partial";
     const { handle, unmount } = renderSync({
@@ -1408,11 +1413,117 @@ describe("useLayoutSync switching worktrees", () => {
   });
 });
 
+describe("useLayoutSync panes this computer does not list", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    mocks.listTerminalSessions.mockReset();
+    mocks.describeTerminal.mockReset();
+    mocks.layoutGet.mockReset();
+    mocks.layoutPut.mockReset();
+  });
+
+  const missing = (details: Record<string, unknown>) => async () => {
+    throw { code: "SESSION_NOT_FOUND", message: "not found", details: { kind: "session_not_found", ...details } };
+  };
+  const shellPane = (id: string, more: Partial<TerminalSession> = {}): TerminalSession => ({
+    id, cwd: REPO_ROOT, workspaceId: "ws", worktree: null, backendSessionId: id, lifecycle: "working", ...more,
+  });
+  const agent = { agentType: "claude", providerSession: { key: "session_id", id: "conversation" } } as const;
+  const wait = () => act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+
+  /** A window that shows `sessions` against a document another window wrote with only "near" in it. */
+  function windowWith(sessions: TerminalSession[]) {
+    let stored = doc(1, [terminalTab("near", "near")]);
+    const waiting: (() => void)[] = [];
+    mocks.layoutGet.mockImplementation(async (_id: string, after: number | null) => {
+      while (after === stored.revision) await new Promise<void>((resolve) => { waiting.push(resolve); });
+      return stored;
+    });
+    mocks.layoutPut.mockImplementation(async (_id: string, base: number, tabs: SharedTab[]) => {
+      if (base !== stored.revision) return { layout: stored, conflict: true };
+      stored = doc(base + 1, tabs);
+      for (const wake of waiting.splice(0)) wake();
+      return { layout: stored, conflict: false };
+    });
+    mocks.listTerminalSessions.mockImplementation(async () => [{ sessionId: "near", worktreePath: null, running: true }]);
+    const { calls, handle } = renderSync({ project: localProject(), state: {
+      ...stateWith([], null),
+      sessions: Object.fromEntries(sessions.map((session) => [session.id, session])),
+      layout: createLayoutState(sessions.map(({ id }) => ({ id: `tab-${id}`, label: id, sessionId: id })), `tab-${sessions[0].id}`),
+    } });
+    const tabs = () => {
+      const seen: string[][] = [];
+      act(() => handle.setState((state) => {
+        seen.push(state.layout.tabs.map((tab) => tab.id).sort());
+        return state;
+      }));
+      return seen[seen.length - 1];
+    };
+    return { calls, tabs, stored: () => stored.tabs.map((tab) => tab.id).sort() };
+  }
+
+  it.each([
+    ["an older daemon that records no ends", {}, false],
+    ["a daemon that lost the record", { paneRecord: "none" }, false],
+    ["a daemon where the pane sleeps", { paneRecord: "hibernated" }, true],
+  ])("keeps an agent tab missing from %s", async (_, details, published) => {
+    mocks.describeTerminal.mockImplementation(missing(details));
+    const { calls, tabs, stored } = windowWith([shellPane("agent", agent)]);
+    await wait();
+    expect(tabs()).toEqual(["near", "tab-agent"]);
+    expect(stored()).toEqual(published ? ["near", "tab-agent"] : ["near"]);
+    expect(calls.filter((action) => action.type === "PANE_CONTINUITY")).toEqual([]);
+  });
+
+  it.each(["closed", "exited"])("drops a pane once the daemon has it recorded as %s", async (paneEnded) => {
+    mocks.describeTerminal.mockImplementation(missing({ paneEnded }));
+    const { tabs } = windowWith([shellPane("shell")]);
+    await wait();
+    expect(tabs()).toEqual(["near"]);
+  });
+
+  it("shows a shell without any record as interrupted and stops asking", async () => {
+    mocks.describeTerminal.mockImplementation(missing({ paneRecord: "none" }));
+    const { calls, tabs } = windowWith([shellPane("shell")]);
+    await wait();
+    expect(tabs()).toEqual(["near", "tab-shell"]);
+    expect(calls).toContainEqual(expect.objectContaining({
+      type: "PANE_CONTINUITY", sessionId: "shell", ended: true,
+      continuity: { state: "interrupted", owned: false, reason: "noRecord" },
+    }));
+    expect(mocks.describeTerminal).toHaveBeenCalledTimes(2);
+    await wait();
+    expect(mocks.describeTerminal).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks about a few panes at once, and one that never answers holds up no other", async () => {
+    let open = 0;
+    let most = 0;
+    mocks.describeTerminal.mockImplementation(async (sessionId: string) => {
+      open += 1;
+      most = Math.max(most, open);
+      if (sessionId === "pane-0") return new Promise(() => {});
+      await Promise.resolve();
+      open -= 1;
+      return missing(sessionId === "pane-11" ? { paneRecord: "hibernated" } : { paneEnded: "closed" })();
+    });
+    const { tabs, stored } = windowWith(Array.from({ length: 12 }, (_, index) => shellPane(`pane-${index}`)));
+    await wait();
+    expect(most).toBeGreaterThan(1);
+    expect(most).toBeLessThanOrEqual(4);
+    expect(tabs()).toEqual(["near", "tab-pane-0", "tab-pane-11"]);
+    expect(stored()).toEqual(["near", "tab-pane-11"]);
+  });
+});
+
 describe("useLayoutSync tab order across windows", () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+    mocks.describeTerminal.mockReset();
     mocks.listTerminalSessions.mockReset();
     mocks.layoutGet.mockReset();
     mocks.layoutPut.mockReset();
@@ -1425,6 +1536,11 @@ describe("useLayoutSync tab order across windows", () => {
     const running = new Set(ids);
     const waiting: (() => void)[] = [];
     mocks.layoutPut.mockClear();
+    // Whatever does not run was closed.
+    mocks.describeTerminal.mockImplementation(async (sessionId: string) => {
+      if (!running.has(sessionId)) throw { code: "SESSION_NOT_FOUND", message: "closed", details: { paneEnded: "closed" } };
+      return null;
+    });
     mocks.listTerminalSessions.mockImplementation(async () =>
       [...running].map((sessionId) => ({ sessionId, worktreePath: null, running: true })));
     mocks.layoutGet.mockImplementation(async (_id: string, after: number | null) => {

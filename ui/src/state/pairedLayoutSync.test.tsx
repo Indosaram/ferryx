@@ -41,7 +41,11 @@ const project: RegisteredProject = {
 function ownerMachine({ refusals = 0, restoresPanes = true, running = [] as string[], tabs = [] as SharedTab[] } = {}) {
   let stored = { workspaceId: "project-a", worktreeKey: "main", revision: tabs.length > 0 ? 1 : 0, tabs };
   let refusing = refusals;
-  const owner = { restoresPanes, running, closed: new Set<string>() };
+  const owner = { restoresPanes, running, closed: new Set<string>(), exited: new Set<string>() };
+  const rowOf = (sessionId: string, isRunning: boolean) => ({
+    target: { machineId: MACHINE, daemonEpoch: "7", sessionId }, workspaceId: "project-a", worktree: null,
+    cwd: REPO_ROOT, cols: 120, rows: 36, running: isRunning, providerSession: null, startSequence: "0", endSequence: "0",
+  });
   let waiting: { wake: () => void; cut: (error: Error) => void }[] = [];
   const answer = async ({ operation }: PairedHostOperationRequest): Promise<{ kind: string; data: unknown }> => {
     switch (operation.kind) {
@@ -58,10 +62,7 @@ function ownerMachine({ refusals = 0, restoresPanes = true, running = [] as stri
       case "sessions":
         return { kind: "sessions", data: {
           revision: "1", completeness: "complete", unavailableWorkspaceIds: [],
-          sessions: owner.running.map((sessionId) => ({
-            target: { machineId: MACHINE, daemonEpoch: "7", sessionId }, workspaceId: "project-a", worktree: null,
-            cwd: REPO_ROOT, cols: 120, rows: 36, running: true, providerSession: null, startSequence: "0", endSequence: "0",
-          })),
+          sessions: owner.running.map((sessionId) => rowOf(sessionId, true)),
         } };
       case "session":
         if (owner.closed.has(operation.sessionId)) {
@@ -70,8 +71,13 @@ function ownerMachine({ refusals = 0, restoresPanes = true, running = [] as stri
             requestId: "00000000-0000-4000-8000-000000000001", details: { paneEnded: "closed" },
           } };
         }
+        if (owner.exited.has(operation.sessionId)) {
+          return { kind: "session", data: {
+            status: "exited", session: rowOf(operation.sessionId, false), exit: { code: 0, signal: null },
+          } };
+        }
         return { kind: "session", data: {
-          status: "expired", target: { machineId: MACHINE, daemonEpoch: operation.daemonEpoch, sessionId: operation.sessionId },
+          status: "expired", target: { machineId: MACHINE, daemonEpoch: "7", sessionId: operation.sessionId },
         } };
       case "layoutGet":
         while (operation.afterRevision === stored.revision) {
@@ -269,10 +275,10 @@ it.each([
   for (const window of [one, two]) expect(window.tabs().filter((id) => id === "agent")).toHaveLength(1);
 });
 
-it("closes a saved pane that was closed on its owner while this desktop was away", async () => {
+it.each(["closed", "exited"] as const)("closes a saved pane that was %s on its owner while this desktop was away", async (end) => {
   const owner = ownerMachine({ running: ["pty-1"], tabs: [sharedTab("near", "pty-1")] });
-  owner.closed.add("pty-closed");
-  const one = desktop({ stale: paneOf("pty-closed") });
+  owner[end].add("pty-ended");
+  const one = desktop({ stale: paneOf("pty-ended") });
   await settle(60_000);
   expect(one.tabs()).toEqual(["near"]);
   expect(sessionsIn(owner.stored().tabs)).toEqual(["pty-1"]);

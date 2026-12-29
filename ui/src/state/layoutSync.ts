@@ -1287,6 +1287,10 @@ export type LayoutSyncMemory = {
   doubted: ReadonlySet<string>;
   /** The layout when it was last read. */
   mine: SharedTab[];
+  /** Running panes that no list could name yet are still to be placed. */
+  owed: boolean;
+  /** Every session a document or this window named: such a pane is not placed again. */
+  named: ReadonlySet<string>;
 };
 
 export type LayoutSyncLoop = {
@@ -1315,7 +1319,7 @@ function leafSessions(tabs: SharedTab[]): string {
 const ANSWER_WAIT_MS = 15_000;
 
 /** Whether `promise` settled before `ms` passed. */
-function settledWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+export function settledWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
   return new Promise((resolve) => {
     const timer = setTimeout(() => resolve(false), ms);
     const settled = () => {
@@ -1338,7 +1342,7 @@ const MAX_UNANSWERED_PUTS = 8;
 
 /** Consecutive conflicts an edit is re-sent over before it waits for the next local change. */
 const MAX_REBASES = 4;
-/** The longest wait before an owner that could not list its sessions is asked again. */
+/** The longest wait before an owner that could not answer is asked again. */
 const MAX_UNDECIDED_RETRY_MS = 30_000;
 /** How long a first document waits for a complete list before it is written from this window's named panes. */
 const INCOMPLETE_LIST_WAIT_MS = 15_000;
@@ -1410,15 +1414,14 @@ export type OwnerLayoutSession = {
   providerSession?: AgentProviderSession | null;
 };
 
-/** Rows name the sessions there are; only a complete list proves that one is not. */
+/** Rows name the sessions there are. A session they miss is no proof that it ended. */
 export type OwnerSessionList = {
   rows: readonly OwnerLayoutSession[];
   complete: boolean;
-  /**
-   * The asked sessions whose end the owner recorded. With it, a missing session is no proof: an owner
-   * that lost its records misses panes that this window still has to settle and may resume.
-   */
-  ended?: ReadonlySet<string>;
+  /** The asked sessions whose end the owner recorded: only they are closed. */
+  ended: ReadonlySet<string>;
+  /** The asked sessions the owner has no trace of. They stay in this window and are not asked about again. */
+  lost?: ReadonlySet<string>;
 };
 
 /**
@@ -1800,8 +1803,16 @@ export function createLayoutSyncLoop({
   // A local change that still has to be published.
   let pending = false;
   let rebases = 0;
-  // Attempts in a row that the owner's answer left undecided.
+  // Attempts in a row before the owner said whether it takes a first document.
   let undecided = 0;
+  // Questions about panes wait on a timer of their own, which no local edit shortens. While it runs,
+  // only a session that was not asked about yet is asked about.
+  let questionTimer: ReturnType<typeof setTimeout> | null = null;
+  let questionRounds = 0;
+  let askedAbout: ReadonlySet<string> = new Set();
+  const lost = new Set<string>();
+  let owed = resume?.owed ?? false;
+  const named = new Set<string>(resume?.named);
   // When an incomplete list first held back the first document.
   let incompleteSince: number | null = null;
   // Puts not answered since the last recorded document: the owner may have saved any of them.
@@ -1831,8 +1842,14 @@ export function createLayoutSyncLoop({
     timer = null;
   }
 
+  function remembered(tabs: SharedTab[]) {
+    if (!isPaired) return;
+    for (const leaf of leavesByKey(tabs).values()) if (leaf.backendSessionId) named.add(leaf.backendSessionId);
+  }
+
   function record(doc: SharedLayout) {
     known = doc;
+    remembered(doc.tabs);
     unanswered = [];
     if (doc.revision > 0) incompleteSince = null;
   }
@@ -1848,7 +1865,10 @@ export function createLayoutSyncLoop({
   function localDocument(): SharedTab[] | null {
     try {
       const tabs = readLocal();
-      if (tabs) lastMine = tabs;
+      if (tabs) {
+        lastMine = tabs;
+        remembered(tabs);
+      }
       return tabs;
     } catch (error) {
       fail(error);
@@ -1880,7 +1900,8 @@ export function createLayoutSyncLoop({
    * This window's edits since `base` on top of `theirs`. With `check`, a pane only this window has is
    * published only once the owner lists it: another window may have closed it in a document this one
    * never saw. With `later` such a pane stays in the view and the owner is asked by the next
-   * publish instead. With `seed`, the panes of the worktree that no window placed are added.
+   * publish instead. With `seed`, the panes of the worktree that no window placed are added; once
+   * there is a document, only those that nothing ever named.
    */
   async function rebase(
     theirs: SharedTab[], base: SharedTab[] | null, { check, seed, later = false }: { check: boolean; seed: boolean; later?: boolean },
@@ -1894,14 +1915,17 @@ export function createLayoutSyncLoop({
       if (hasEnded(session)) return "gone";
       // Without a list the owner itself drops what it closed.
       if (!ownerSessions) return "live";
-      questioned.add(session);
+      if (!lost.has(session)) questioned.add(session);
       return "unknown";
     };
     const offered = unanswered.flatMap((sent) => sent.mine);
     const presumed = mergeLayouts({ base, seen, mine: before, offered, theirs, isLocalId, confirm: presume });
-    if (!ownerSessions || later || (questioned.size === 0 && !seed)) return { merged: presumed, mine: before, owner: null, confirm: presume };
+    const due = questionTimer === null;
+    const asked = new Set([...questioned].filter((session) => due || !askedAbout.has(session)));
+    if (!ownerSessions || later || (asked.size === 0 && !seed)) return { merged: presumed, mine: before, owner: null, confirm: presume };
+    askedAbout = new Set([...(due ? [] : askedAbout), ...asked]);
 
-    const listing = ownerSessions(questioned).then((list) => {
+    const listing = ownerSessions(asked).then((list) => {
       healthy("sessions");
       return list;
     }, (error: unknown) => {
@@ -1917,22 +1941,27 @@ export function createLayoutSyncLoop({
       live.set(row.sessionId, row.sessionId);
       if (row.recoveredFrom) live.set(row.recoveredFrom, row.sessionId);
     }
+    for (const session of owner?.lost ?? []) lost.add(session);
+    for (const session of live.keys()) lost.delete(session);
     // The list can only judge panes that were here when it was asked for.
     const listedFor = leavesByKey(before);
     const currentId = (id: string) => live.get(id) ?? id;
-    const asked = new Set([...listedFor.values()].map((leaf) => currentId(leaf.backendSessionId)));
+    const judged = new Set([...listedFor.values()].map((leaf) => currentId(leaf.backendSessionId)));
     const confirm = (key: string, session: string): Existence => {
       if (!doubtful(key) || live.has(session)) return "live";
       if (hasEnded(session)) return "gone";
       // A pane opened since is new; one that only got its id since is asked about again.
-      if (!asked.has(session)) return listedFor.has(key) ? "unknown" : "live";
-      if (owner?.ended) return owner.ended.has(session) ? "gone" : "unknown";
-      return owner?.complete ? "gone" : "unknown";
+      if (!judged.has(session)) return listedFor.has(key) ? "unknown" : "live";
+      return owner?.ended.has(session) ? "gone" : "unknown";
     };
     const merged = mergeLayouts({ base, seen, mine, offered, theirs, isLocalId, confirm, currentId });
     if (seed && owner?.complete) {
-      const tabs = withUnplacedSessions(merged.tabs, merged.tabs, owner);
-      return { merged: { ...merged, tabs, view: withUnplacedSessions(merged.view, merged.tabs, owner) }, mine, owner, confirm };
+      const unplaced = (known?.revision ?? 0) === 0 ? owner : {
+        ...owner,
+        rows: owner.rows.filter((row) => !named.has(row.sessionId) && !(row.recoveredFrom && named.has(row.recoveredFrom))),
+      };
+      const tabs = withUnplacedSessions(merged.tabs, merged.tabs, unplaced);
+      return { merged: { ...merged, tabs, view: withUnplacedSessions(merged.view, merged.tabs, unplaced) }, mine, owner, confirm };
     }
     return { merged, mine, owner, confirm };
   }
@@ -1944,8 +1973,7 @@ export function createLayoutSyncLoop({
   async function show(
     doc: SharedLayout, merged: MergedLayout, mine: SharedTab[], { check = false } = {},
   ): Promise<boolean> {
-    // A pane judged without an id is judged again once it has one.
-    doubted = new Set([...merged.unconfirmed, ...[...merged.unnamed].filter((key) => check || doubted.has(key))]);
+    doubt(merged, check);
     let shown = mine;
     if (check || !same(merged.view, mine)) {
       try {
@@ -1959,9 +1987,21 @@ export function createLayoutSyncLoop({
     }
     lastMine = shown;
     seen = editBaseline(doc.tabs, merged.tabs, shown);
-    if (merged.unconfirmed.size > 0) retryUndecided();
-    else undecided = 0;
+    if (owed || isQuestioned(merged)) askLater();
+    else stopAsking();
     return !same(merged.tabs, doc.tabs);
+  }
+
+  /** Remembers which panes of `merged` are not proven. One judged without an id is judged again once it has one. */
+  function doubt(merged: MergedLayout, check: boolean) {
+    doubted = new Set([...merged.unconfirmed, ...[...merged.unnamed].filter((key) => check || doubted.has(key))]);
+  }
+
+  /** Whether `merged` holds a pane that another question about it can still settle. */
+  function isQuestioned(merged: MergedLayout): boolean {
+    if (merged.unconfirmed.size === 0) return false;
+    const leaves = leavesByKey(merged.view);
+    return [...merged.unconfirmed].some((key) => !lost.has(leaves.get(key)?.backendSessionId ?? ""));
   }
 
   /** Every entry is for the current base, of which the owner saves at most one. */
@@ -1989,21 +2029,23 @@ export function createLayoutSyncLoop({
       const allowed = canSeed();
       if (allowed === false) return;
       if (allowed === null) {
-        retryUndecided();
+        retryConsent();
         return;
       }
     }
+    const seed = first || placesOwed();
     const base = known;
     const baseTabs = base?.tabs ?? [];
     seen ??= [];
-    const rebased = await rebase(baseTabs, baseTabs, { check: first, seed: first });
+    const rebased = await rebase(baseTabs, baseTabs, { check: first, seed });
     if (stopped || !rebased) return;
     const { merged, mine } = rebased;
     const { tabs } = merged;
     if (first && rebased.owner?.complete) {
       incompleteSince = null;
       if (tabs.length === 0) {
-        if (merged.unconfirmed.size > 0) retryUndecided();
+        if (isQuestioned(merged)) askLater();
+        else stopAsking();
         return;
       }
     } else if (first) {
@@ -2012,13 +2054,17 @@ export function createLayoutSyncLoop({
       if (rebased.owner) incompleteSince ??= Date.now();
       if (!rebased.owner || incompleteSince === null || tabs.length === 0
         || Date.now() - incompleteSince < INCOMPLETE_LIST_WAIT_MS) {
-        retryUndecided();
+        askLater();
         return;
       }
     }
+    // Until a complete list was written, whatever else runs there has no tab yet.
+    const stillOwed = seed ? !rebased.owner?.complete : owed;
+    owed ||= stillOwed;
     // The daemon already holds exactly this document. Revision 0 is always published once: it
     // is the document a paired client waits for before it can show anything at all.
     if (base && base.revision > 0 && same(tabs, baseTabs)) {
+      owed = stillOwed;
       await show(base, merged, mine);
       return;
     }
@@ -2027,6 +2073,9 @@ export function createLayoutSyncLoop({
       fail(Object.assign(new Error("SHARED_LAYOUT_TOO_LARGE"), { code: "SHARED_LAYOUT_TOO_LARGE" }));
       return;
     }
+    // Another window can write this very document first. Taking it for this window's own must not
+    // turn a pane the owner misses into a new one.
+    doubt(merged, first);
     const baseRevision = base?.revision ?? 0;
     remember({ revision: baseRevision + 1, tabs: canonicalJson(tabs), mine });
     let result: { layout: SharedLayout; conflict: boolean };
@@ -2049,13 +2098,15 @@ export function createLayoutSyncLoop({
         return;
       }
       // Another writer got there first: re-apply this window's changes onto its document.
-      const onto = await rebase(layout.tabs, baseTabs, { check: true, seed: first });
+      const onto = await rebase(layout.tabs, baseTabs, { check: true, seed });
       if (stopped) return;
       if (!onto) {
         retryPublish();
         return;
       }
       record(layout);
+      // What this list added is written by the next publish.
+      if (seed) owed = !onto.owner?.complete;
       if (!(await show(layout, onto.merged, onto.mine, { check: true }))) return;
       rebases += 1;
       if (rebases <= MAX_REBASES) pending = true;
@@ -2065,6 +2116,7 @@ export function createLayoutSyncLoop({
     rebases = 0;
     healthy();
     record(layout);
+    owed = stillOwed;
     onPublished?.(layout);
     // The owner may answer with other leaves than were sent (a started, replaced or closed session),
     // and later polls equal this document and are dropped, so the answer is judged like any other.
@@ -2107,8 +2159,30 @@ export function createLayoutSyncLoop({
     if (timer === null) schedulePublish(POLL_RETRY_MS);
   }
 
-  function retryUndecided() {
+  function retryConsent() {
     if (timer === null) schedulePublish(Math.min(POLL_RETRY_MS * 2 ** undecided++, MAX_UNDECIDED_RETRY_MS));
+  }
+
+  /** The panes no list named are asked for along with the other questions, not on every edit. */
+  function placesOwed(): boolean {
+    return owed && ownerSessions !== undefined && questionTimer === null;
+  }
+
+  function askLater() {
+    if (questionTimer !== null || stopped) return;
+    questionTimer = setTimeout(() => {
+      questionTimer = null;
+      pending = true;
+      // A running timer sends it itself.
+      if (timer === null) void flush().catch(() => {});
+    }, Math.min(POLL_RETRY_MS * 2 ** questionRounds++, MAX_UNDECIDED_RETRY_MS));
+  }
+
+  function stopAsking() {
+    if (questionTimer !== null) clearTimeout(questionTimer);
+    questionTimer = null;
+    questionRounds = 0;
+    askedAbout = new Set();
   }
 
   function localChanged() {
@@ -2143,10 +2217,12 @@ export function createLayoutSyncLoop({
     }
     // A lower revision comes from an owner that lost documents. What it lacks was not closed.
     const base = known && doc.revision < known.revision ? [] : known?.tabs ?? null;
-    const seed = isPaired && known?.revision === 0 && ownerSessions !== undefined && canSeed?.() === true;
+    const opening = isPaired && known?.revision === 0 && ownerSessions !== undefined && canSeed?.() === true;
+    const seed = opening || placesOwed();
     const rebased = await rebase(doc.tabs, base, { check: true, seed, later: !isPaired });
     if (stopped || !rebased) return false;
     record(doc);
+    if (seed) owed = !rebased.owner?.complete;
     const ahead = await show(doc, rebased.merged, rebased.mine, { check: true });
     if (stopped) return true;
     // Shown without waiting for the owner's list: ask for it now.
@@ -2210,11 +2286,12 @@ export function createLayoutSyncLoop({
     stop() {
       stopped = true;
       clearTimer();
+      stopAsking();
       paused?.();
     },
     localChanged,
     flush,
     revision: () => known?.revision ?? 0,
-    memory: () => ({ known, seen, unanswered, doubted, mine: lastMine }),
+    memory: () => ({ known, seen, unanswered, doubted, mine: lastMine, owed, named }),
   };
 }

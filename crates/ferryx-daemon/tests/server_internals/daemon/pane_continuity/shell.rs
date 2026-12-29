@@ -6,7 +6,7 @@ use ferryx_daemon::daemon::pane_continuity::shell::{REASON_CWD_MISSING, REASON_S
 use ferryx_daemon::daemon::pane_continuity::store::{
     PaneKind, PaneProcess, PaneRecord, PaneRecordsHeader, PaneState,
 };
-use ferryx_daemon::daemon::protocol::PaneContinuityState;
+use ferryx_daemon::daemon::protocol::{DaemonResponse, PaneContinuityState};
 use ferryx_daemon::daemon::server::DaemonServer;
 use ferryx_daemon::daemon::session_service::DaemonSessionService;
 use ferryx_daemon::remote::machine_protocol::{SharedPane, SharedTab};
@@ -408,6 +408,41 @@ async fn only_a_recorded_end_is_named_for_a_missing_pane() {
         ("unknown", None),
     ] {
         assert_eq!(daemon.service.ended_pane(id), end, "{id}");
+    }
+}
+
+/// What the local daemon adds to its own not-found answer. A pane whose state it holds but cannot
+/// name as ended gets neither detail.
+#[tokio::test]
+async fn a_local_not_found_answer_names_a_recorded_end_a_sleeping_pane_and_a_lost_one() {
+    let daemon = Daemon::new();
+    for (id, state) in [
+        ("closed", PaneState::Closed),
+        ("exited", PaneState::Exited),
+        ("asleep", PaneState::Hibernated),
+        ("closing", PaneState::Closing),
+    ] {
+        let mut record = shell(id, daemon.repo.path());
+        record.state = state;
+        daemon.seed(record).await;
+    }
+
+    for (id, ended, record) in [
+        ("closed", Some("closed"), None),
+        ("exited", Some("exited"), None),
+        ("asleep", None, Some("hibernated")),
+        ("closing", None, None),
+        ("unknown", None, Some("none")),
+    ] {
+        match daemon.server.describe_session_identity(id).await {
+            DaemonResponse::Error { code, details, .. } => {
+                assert_eq!(code.as_deref(), Some("SESSION_NOT_FOUND"), "{id}");
+                let details = details.unwrap();
+                assert_eq!(details["paneEnded"].as_str(), ended, "{id}");
+                assert_eq!(details["paneRecord"].as_str(), record, "{id}");
+            }
+            other => panic!("unexpected answer for {id}: {other:?}"),
+        }
     }
 }
 

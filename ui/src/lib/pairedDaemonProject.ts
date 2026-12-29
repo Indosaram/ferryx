@@ -202,7 +202,9 @@ export function createPairedDaemonProjectAdapter(
     if (operation.kind === "session") {
       const detail = object(result.data);
       const target = object(detail.status === "expired" ? detail.target : object(detail.session).target);
-      if (target.sessionId !== operation.sessionId || target.daemonEpoch !== operation.daemonEpoch) return invalid("CROSS_HOST_RESULT");
+      // Epoch "0" asks about the session under whatever epoch its owner knows it.
+      if (target.sessionId !== operation.sessionId
+        || (operation.daemonEpoch !== "0" && target.daemonEpoch !== operation.daemonEpoch)) return invalid("CROSS_HOST_RESULT");
     }
     return parse(result.data, String(result.kind));
   }

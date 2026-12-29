@@ -30,7 +30,7 @@ export function isPaneUnsaved(continuity: PaneContinuity | null | undefined): bo
 const AGENT_NOT_RESUMABLE_REASON = "agentNotResumable";
 
 /** The owner's layout names the pane, but the owner has no record of what ran in it. */
-const NO_RECORD_REASON = "noRecord";
+export const NO_RECORD_REASON = "noRecord";
 
 /** The owner cannot restore this pane itself, because it never recorded it; the client may. */
 export function isPaneUnrecorded(continuity: PaneContinuity | null | undefined): boolean {

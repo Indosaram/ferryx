@@ -633,7 +633,8 @@ impl DaemonSessionService {
         })
     }
 
-    /// Adds `replacementSessionId` to a not-found answer about a replaced id.
+    /// Adds what the records hold to a not-found answer: `paneEnded`, else `replacementSessionId`,
+    /// else `paneRecord`: `hibernated` for a sleeping pane, `none` for one they do not know.
     pub(crate) fn name_replacement(
         &self,
         mut response: DaemonResponse,
@@ -644,8 +645,22 @@ impl DaemonSessionService {
             ..
         } = &mut response
         {
-            if let Some(replacement) = self.replaced_session(session_id) {
+            // A recorded end outranks a replacement: no list names an ended pane.
+            if let Some(end) = self.ended_pane(session_id) {
+                details.insert("paneEnded".into(), end.into());
+            } else if let Some(replacement) = self.replaced_session(session_id) {
                 details.insert("replacementSessionId".into(), replacement.into());
+            } else {
+                let current = self.pane_records.current_id(session_id);
+                let record = match self.pane_records.get(&current) {
+                    Some(record) if record.state == PaneState::Hibernated => Some("hibernated"),
+                    Some(_) => None,
+                    // Until the earlier panes have been looked at, a missing record proves nothing.
+                    None => (!self.recovery_unplanned()).then_some("none"),
+                };
+                if let Some(record) = record {
+                    details.insert("paneRecord".into(), record.into());
+                }
             }
         }
         response

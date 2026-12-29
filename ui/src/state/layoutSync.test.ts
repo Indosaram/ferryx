@@ -1027,8 +1027,9 @@ const paneTab = (id: string, tree: SharedPane = pane(id)): SharedTab =>
 const split = (first: SharedPane, second: SharedPane): SharedPane =>
   ({ type: "split", direction: "vertical", ratio: 0.5, first, second });
 const row = (sessionId: string, running = true) => ({ sessionId, running, held: false, inWorktree: true });
-/** A complete answer to "which sessions run", all of them in this worktree. */
-const listed = (...sessionIds: string[]): OwnerSessionList => ({ rows: sessionIds.map((id) => row(id)), complete: true });
+/** A complete answer to "which sessions run", all of them in this worktree, with no end on record. */
+const listed = (...sessionIds: string[]): OwnerSessionList =>
+  ({ rows: sessionIds.map((id) => row(id)), complete: true, ended: new Set() });
 const idsOf = (tabs: SharedTab[]) => ids({ ...emptyDoc(0), tabs });
 const ids = (doc: SharedLayout) => doc.tabs.flatMap((tab) => {
   const walk = (node: SharedPane): string[] =>
@@ -1047,7 +1048,9 @@ function windowOn(
   const loop = createLayoutSyncLoop({
     isPaired: options.isPaired ?? true,
     transport: options.transport ?? owner.transport(offline),
-    ownerSessions: options.ownerSessions ?? (async () => listed(...owner.running)),
+    // Whatever does not run was closed there.
+    ownerSessions: options.ownerSessions ?? (async (asked) =>
+      ({ ...listed(...owner.running), ended: new Set([...asked].filter((id) => !owner.running.has(id))) })),
     canSeed: options.canSeed ?? (() => true),
     readLocal: () => shown.tabs,
     applyRemote: (doc) => { shown.tabs = doc.tabs; },
@@ -1068,7 +1071,7 @@ describe("layouts that converge", () => {
     const loop = createLayoutSyncLoop({
       isPaired: true,
       transport: owner.transport(),
-      ownerSessions: async () => ({ rows: [row("mine"), row("other"), row("gone", false)], complete: true }),
+      ownerSessions: async () => ({ rows: [row("mine"), row("other"), row("gone", false)], complete: true, ended: new Set(["gone"]) }),
       canSeed: () => true,
       readLocal: () => local,
       applyRemote: (doc) => { applied.push(doc); local = doc.tabs; },
@@ -1159,7 +1162,7 @@ describe("layouts that converge", () => {
         },
         put: (baseRevision, tabs) => owner.transport().put(baseRevision, tabs),
       },
-      ownerSessions: async () => listed("a"),
+      ownerSessions: async () => ({ ...listed("a"), ended: new Set(["closed"]) }),
       canSeed: () => true,
       readLocal: () => local,
       applyRemote: (doc) => { local = doc.tabs; },
@@ -1386,9 +1389,9 @@ describe("layouts that converge", () => {
     const one = windowOn(owner, [paneTab("a"), paneTab("stale"), paneTab("alive")], undefined, {
       onError,
       ownerSessions: async () => {
-        if (answers) return listed("a", "alive");
+        if (answers) return { ...listed("a", "alive"), ended: new Set(["stale"]) };
         if (state === "failed") throw new Error("no list");
-        return { rows: [row("a")], complete: false };
+        return { ...listed("a"), complete: false };
       },
     });
     void one.loop.start();
@@ -1423,11 +1426,11 @@ describe("layouts that converge", () => {
     loop.stop();
   });
 
-  it("writes the first document from a list that never completes with only the listed panes a window shows", async () => {
+  it("writes the first document from an incomplete list with only the panes a window shows, and adds the rest later", async () => {
     const owner = ownerMock();
     let complete = false;
     // Neither window hears more than the other: "b" is a row that no window shows.
-    const ownerSessions = async () => ({ rows: [row("a"), row("b")], complete });
+    const ownerSessions = async () => ({ ...listed("a", "b"), complete, ended: new Set(complete ? ["unlisted"] : []) });
     const one = windowOn(owner, [paneTab("a"), paneTab("unlisted")], undefined, { ownerSessions });
     const two = windowOn(owner, [], undefined, { ownerSessions });
     void one.loop.start();
@@ -1441,16 +1444,102 @@ describe("layouts that converge", () => {
 
     complete = true;
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(ids(owner.stored())).toEqual(["a"]);
-    expect(idsOf(one.shown.tabs)).toEqual(["a"]);
+    expect(owner.stored().tabs.map((tab) => tab.id)).toEqual(["tab-a", "tab:owner-b"]);
+    for (const window of [one, two]) expect(window.shown.tabs).toEqual(owner.stored().tabs);
     one.loop.stop();
     two.loop.stop();
+  });
+
+  it("places a pane no list could name once, but neither a closed one nor one another window is opening", async () => {
+    const owner = ownerMock();
+    const running = new Set(["a", "closing", "phone"]);
+    let complete = false;
+    const ownerSessions = async () => ({ ...listed(...running), complete });
+    const one = windowOn(owner, [paneTab("a"), paneTab("closing")], undefined, { ownerSessions });
+    const two = windowOn(owner, [], undefined, { ownerSessions });
+    void one.loop.start();
+    void two.loop.start();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(ids(owner.stored())).toEqual(["a", "closing"]);
+
+    // The owner has not ended the closed pane yet, so its list still names it.
+    one.edit([paneTab("a")]);
+    await settle();
+    complete = true;
+    // The second window is still waiting for the owner's id of a pane it opens.
+    running.add("fresh");
+    two.edit([...two.shown.tabs, paneTab("fresh", { type: "leaf", leafId: "leaf-fresh", backendSessionId: "daemon-session:fresh" })]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(ids(owner.stored())).toEqual(["a", "fresh", "phone"]);
+    two.edit(two.shown.tabs.map((tab) => (tab.id === "tab-fresh" ? paneTab("fresh") : tab)));
+    await settle();
+    expect(ids(owner.stored())).toEqual(["a", "fresh", "phone"]);
+    expect(owner.stored().tabs.map((tab) => tab.id).sort()).toEqual(["tab-a", "tab-fresh", "tab:owner-phone"]);
+    for (const window of [one, two]) expect(window.shown.tabs).toEqual(owner.stored().tabs);
+
+    // Placed once: a later close stays, however long the owner still lists the pane.
+    two.edit(two.shown.tabs.filter((tab) => tab.id !== "tab:owner-phone"));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(ids(owner.stored())).toEqual(["a", "fresh"]);
+    one.loop.stop();
+    two.loop.stop();
+  });
+
+  it("asks about a missing pane less and less often however often the layout is edited, and publishes every edit", async () => {
+    const owner = ownerMock({ ...emptyDoc(3), tabs: [paneTab("a")] });
+    const asked: number[] = [];
+    const one = windowOn(owner, [paneTab("a"), paneTab("missing")], undefined, {
+      ownerSessions: async (sessions) => {
+        if (sessions.has("missing")) asked.push(Date.now());
+        return listed("a");
+      },
+    });
+    void one.loop.start();
+    for (let edit = 0; edit < 60; edit += 1) {
+      await vi.advanceTimersByTimeAsync(1_000);
+      one.edit(one.shown.tabs.map((tab) => (tab.id === "tab-a" ? { ...tab, label: `name ${edit}` } : tab)));
+      await vi.advanceTimersByTimeAsync(400);
+      expect(owner.stored().tabs.map((tab) => tab.label)).toEqual([`name ${edit}`]);
+    }
+    // After 0, 1, 3, 7, 15, 31 and 61 s.
+    expect(asked.length).toBeGreaterThanOrEqual(6);
+    expect(asked.length).toBeLessThanOrEqual(8);
+    expect(idsOf(one.shown.tabs)).toEqual(["a", "missing"]);
+    one.loop.stop();
+  });
+
+  it("does not publish a missing pane after another window wrote the same first document", async () => {
+    const owner = ownerMock();
+    const ownerSessions = async () => listed("a");
+    const windows = [1, 2].map(() => windowOn(owner, [paneTab("missing")], undefined, { ownerSessions }));
+    for (const window of windows) void window.loop.start();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(ids(owner.stored())).toEqual(["a"]);
+    for (const window of windows) {
+      expect(idsOf(window.shown.tabs)).toEqual(["a", "missing"]);
+      window.loop.stop();
+    }
+  });
+
+  it("keeps a pane the owner has no trace of and stops asking about it", async () => {
+    const owner = ownerMock({ ...emptyDoc(3), tabs: [paneTab("a")] });
+    const ownerSessions = vi.fn(async () => ({ ...listed("a"), lost: new Set(["lost"]) }));
+    const one = windowOn(owner, [paneTab("a"), paneTab("lost")], undefined, { isPaired: false, ownerSessions });
+    void one.loop.start();
+    await settle();
+    const asked = ownerSessions.mock.calls.length;
+    one.edit(one.shown.tabs.map((tab) => ({ ...tab, label: "renamed" })));
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(ownerSessions).toHaveBeenCalledTimes(asked);
+    expect(idsOf(one.shown.tabs)).toEqual(["a", "lost"]);
+    expect(owner.stored().tabs).toEqual([{ ...paneTab("a"), label: "renamed" }]);
+    one.loop.stop();
   });
 
   it("waits as long for a complete list however often the layout is edited", async () => {
     const owner = ownerMock();
     const one = windowOn(owner, [paneTab("a")], undefined, {
-      ownerSessions: async () => ({ rows: [row("a")], complete: false }),
+      ownerSessions: async () => ({ ...listed("a"), complete: false }),
     });
     void one.loop.start();
     for (let edit = 0; edit < 12; edit += 1) {
@@ -1649,7 +1738,7 @@ describe("a window that starts with panes against an existing document", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(one.shown.tabs.map((tab) => tab.id).sort()).toEqual(["tab-a", "tab-b", "tab-dead", "web"]);
 
-    list.resolve(listed("a", "b"));
+    list.resolve({ ...listed("a", "b"), ended: new Set(["dead"]) });
     await vi.advanceTimersByTimeAsync(3_000);
     expect(owner.stored().tabs.map((tab) => tab.id).sort()).toEqual(["tab-a", "tab-b", "web"]);
     expect(owner.stored().tabs.find((tab) => tab.id === "tab-b")).toEqual(paneTab("b", split(pane("b"), file)));
@@ -1725,10 +1814,11 @@ describe("random edits by several windows", () => {
         }));
         if (stored.revision > 0) save(stored.tabs);
       },
-      sessions: async (): Promise<OwnerSessionList> => {
+      sessions: async (asked: ReadonlySet<string>): Promise<OwnerSessionList> => {
         if (listing.state === "failed") throw new Error("no list");
         const rows = [...running].map(([id, recoveredFrom]) => ({ ...row(id), recoveredFrom }));
-        return listing.state === "complete" ? { rows, complete: true } : { rows: rows.slice(1), complete: false };
+        const ended = new Set([...asked].filter((id) => closed.has(current(id))));
+        return listing.state === "complete" ? { rows, complete: true, ended } : { rows: rows.slice(1), complete: false, ended };
       },
       get: async (after: number | null) => {
         while (after === stored.revision) await saved.promise;
@@ -1771,9 +1861,9 @@ describe("random edits by several windows", () => {
           return answer;
         },
       },
-      ownerSessions: async () => {
+      ownerSessions: async (asked) => {
         reach();
-        return owner.sessions();
+        return owner.sessions(asked);
       },
       canSeed: () => true,
       readLocal: () => shown.tabs,

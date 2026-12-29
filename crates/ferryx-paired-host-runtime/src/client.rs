@@ -2888,7 +2888,8 @@ fn map_result(
             };
             if target.machine_id != host.machine_id
                 || target.session_id != *session_id
-                || target.daemon_epoch != *daemon_epoch
+                // Epoch 0 asks about the session under whatever epoch the target knows it.
+                || (daemon_epoch.0 != 0 && target.daemon_epoch != *daemon_epoch)
             {
                 return Err(ClientError::local("PAIRED_HOST_WRONG_MACHINE"));
             }
