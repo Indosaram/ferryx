@@ -585,6 +585,11 @@ impl Messages {
         }
     }
 
+    /// The hub database the route stores its messages in.
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
     /// The message `request_id`.
     pub async fn message(&self, request_id: &str) -> Result<Option<Message>, MessageError> {
         let Some(row) = self.row(request_id).await? else {

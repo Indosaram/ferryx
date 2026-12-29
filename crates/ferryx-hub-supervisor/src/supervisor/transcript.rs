@@ -39,6 +39,7 @@ use super::panel_contract::{
     EvidenceRef, RuleKind, RuleScope, RuleStore, SessionRef, StandingRule,
 };
 use super::questions::{self, TurnEnded};
+use super::message_answers;
 use super::request::{RequestContext, RequestFailure};
 use super::{spoken, ChannelProvider};
 use crate::chat::owner_turn;
@@ -220,22 +221,30 @@ impl AppConversation for RouteAppTurn {
 }
 
 impl RouteAppTurn {
-    /// The message as the answer to the owner's pending question, when it is one.
+    /// The message as the answer to a question the retired core asked, when it is one. The
+    /// question the app sent it for is recorded for its pane turn
+    /// ([`message_answers::note_reference`]).
     async fn answered(&self, owner: &str, message: &str) -> Option<String> {
         let channel = super::app_work::APP_TURNS;
-        let place = owner_turn::Place {
+        let place = message_answers::Place {
             owner,
             adapter: channel.adapter,
             conversation_id: APP_CHANNEL,
             channel_id: APP_CHANNEL,
             thread_id: None,
-            reply_thread: None,
         };
         let actor = channel.actor(owner, &self.input.request_id, self.input.text.trim());
         let reference = self.input.question_id.clone();
         let reference = reference.map(questions::Reference::Question);
+        if let Some(reference) = &reference {
+            let noted =
+                message_answers::note_reference(&self.pool, &self.input.request_id, reference);
+            if let Err(error) = noted.await {
+                tracing::warn!(%error, "the question of an app message was not recorded");
+            }
+        }
         let unnamed = addressed_sessions(message).is_empty();
-        owner_turn::take_answer(&self.pool, &place, &actor, reference.as_ref(), unnamed).await
+        message_answers::take_answer(&self.pool, &place, &actor, reference.as_ref(), unnamed).await
     }
 }
 

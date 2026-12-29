@@ -50,6 +50,7 @@ pub mod orchestration_view;
 pub mod owner_commands;
 pub mod owner_memory;
 pub mod ownership;
+pub mod message_answers;
 pub mod messages;
 pub mod pane_context;
 pub mod pane_host;

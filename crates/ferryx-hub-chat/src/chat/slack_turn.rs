@@ -787,6 +787,7 @@ async fn hand_over(pool: &SqlitePool, admitted: &Admitted, steer: bool) {
             labelled(admitted, &prepared),
             unseen_thread_context(pool, admitted).await,
         ),
+        reply_to: reply_thread_ts(&admitted.event).map(str::to_owned),
         cwd,
     };
     let submitted = if steer {

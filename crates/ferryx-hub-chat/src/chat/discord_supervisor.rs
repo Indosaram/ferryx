@@ -333,6 +333,7 @@ async fn submit(
         channel,
         reply: session(&inbound.channel_id),
         text,
+        reply_to: inbound.reply_to_message_id.clone(),
         cwd,
     })
     .await;

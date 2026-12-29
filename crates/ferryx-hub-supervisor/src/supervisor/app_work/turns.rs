@@ -63,13 +63,15 @@ impl AppTurnGuard {
     }
 
     /// Registers one message of a pane session ([`crate::supervisor::pane_tools`]): its tools act
-    /// with the rights `requester` has at the time of each call.
+    /// with the rights `requester` has at the time of each call, and `reference` is the question
+    /// its surface saw it point at ([`crate::supervisor::message_answers::turn_reference`]).
     pub fn begin_requested(
         turns: &Arc<TurnRegistry>,
         channel: OwnerChannel,
         request_id: &str,
         text: &str,
         requester: Requester,
+        reference: Option<Reference>,
     ) -> Self {
         Self::register(
             turns,
@@ -78,7 +80,7 @@ impl AppTurnGuard {
                 binding_id: None,
                 request_id: request_id.to_owned(),
                 text: text.to_owned(),
-                reference: None,
+                reference,
                 mentions: Vec::new(),
                 record: TurnRecord::default(),
                 origin: TurnOrigin::default(),

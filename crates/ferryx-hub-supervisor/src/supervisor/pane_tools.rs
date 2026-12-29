@@ -35,6 +35,7 @@ use sqlx::SqlitePool;
 use super::admission::{self, AdmissionError};
 use super::app_work::{live_turn_channel, AppTurnGuard, AppWorkTools, OpenGoal, OwnerChannel};
 use super::core_tools::{self, Grants, IssuedTools, Registry};
+use super::message_answers;
 use super::panel_contract::SessionRef;
 use super::turns::{Requester, TurnRecord};
 use super::{ChannelProvider, SupervisorRuntime};
@@ -417,12 +418,14 @@ impl PaneTools {
             adapter: turn.adapter,
             owner_authored: matches!(turn.requester, Requester::Person(_)),
         };
+        let reference = self.reference(&turn).await;
         let guard = AppTurnGuard::begin_requested(
             self.runtime.turns(),
             channel,
             turn.request_id,
             turn.text,
             turn.requester.clone(),
+            reference,
         );
         let token = guard.token();
         self.registry.begin_turn(&scope, token, Grants::Requester);
@@ -437,6 +440,23 @@ impl PaneTools {
             },
         );
         Ok(token)
+    }
+
+    /// The question the owner's message `turn` points at, as its surface recorded it
+    /// ([`message_answers::turn_reference`]). Nobody else's message points at his questions.
+    async fn reference(&self, turn: &OpenTurn<'_>) -> Option<super::turns::Reference> {
+        let Requester::Person(sender) = &turn.requester else {
+            return None;
+        };
+        let owner = admission::installation_owner(&self.pool).await.ok()?;
+        if *sender != owner {
+            return None;
+        }
+        message_answers::turn_reference(&self.pool, turn.adapter, &owner, turn.request_id)
+            .await
+            .map_err(|error| tracing::warn!(%error, "what a message points at was not read"))
+            .ok()
+            .flatten()
     }
 
     /// Closes the turn of `request_id`: its tools stop at once, a completed turn finishes what

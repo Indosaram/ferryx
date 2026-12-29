@@ -1181,6 +1181,7 @@ impl Telegram {
                     )
                 }),
             ),
+            reply_to: message.reply_to.clone(),
             cwd: None,
         })
         .await;

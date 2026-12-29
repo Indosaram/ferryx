@@ -230,8 +230,9 @@ impl AppWorkTools {
 
     /// The question the live turn `turn`'s message answers: the one an earlier run of it recorded,
     /// else the one [`questions::bind`] finds. Only a turn without an outcome answers one, so a
-    /// later submit is the model's own; text the owner did not write answers nothing, and one he
-    /// addressed to a session with @ answers only a question it names.
+    /// later submit is the model's own; text the owner did not write answers nothing, nor does a
+    /// pane session message of anyone else, and one he addressed to a session with @ answers only
+    /// a question it names.
     async fn bound_question(
         &self,
         actor: &ActorContext,
@@ -240,8 +241,14 @@ impl AppWorkTools {
         let live = turn.and_then(|token| {
             let turns = self.runtime.turns().lock();
             let live = turns.live.get(&token)?;
+            // A pane session's message answers only its own sender's questions: another
+            // person's reply never answers the owner's.
+            let own = live
+                .requester
+                .as_ref()
+                .is_none_or(|requester| requester.is(&actor.principal));
             Some((
-                live.record.outcomes.is_empty(),
+                live.record.outcomes.is_empty() && own,
                 live.reference.clone(),
                 live.mentions.is_empty(),
             ))

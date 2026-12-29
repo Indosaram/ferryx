@@ -126,6 +126,9 @@ pub struct ToSupervisor {
     /// The conversation, thread included, its reply goes to.
     pub reply: super::session::SessionKey,
     pub text: String,
+    /// The platform's id of the message it replies to: a reply to a post that showed one of the
+    /// owner's questions answers that question.
+    pub reply_to: Option<String>,
     /// The project folder a new channel session works in ([`channel_folder`]); used only when
     /// the message creates its session.
     pub cwd: Option<String>,
@@ -212,7 +215,9 @@ pub async fn to_supervisor(
     message: ToSupervisor,
 ) -> std::result::Result<crate::supervisor::messages::Accepted, crate::supervisor::messages::MessageError>
 {
-    supervisor_route()?.submit(submission(message)).await
+    let route = supervisor_route()?;
+    let message = answering(&route, message).await;
+    route.submit(submission(message)).await
 }
 
 /// [`to_supervisor`] typed into the running turn of its session, which it then shares, when its
@@ -221,7 +226,9 @@ pub async fn steer_supervisor(
     message: ToSupervisor,
 ) -> std::result::Result<crate::supervisor::messages::Accepted, crate::supervisor::messages::MessageError>
 {
-    supervisor_route()?.steer(submission(message)).await
+    let route = supervisor_route()?;
+    let message = answering(&route, message).await;
+    route.steer(submission(message)).await
 }
 
 /// The running hub's message route.
@@ -235,6 +242,65 @@ pub fn supervisor_route() -> std::result::Result<
             "the supervisor is not running on this computer",
         )
     })
+}
+
+/// The owner's message as its pane turn reads it: the post it replies to is recorded for the turn
+/// to bind the question it answers ([`crate::supervisor::message_answers`]), and an answer to a
+/// question the retired core asked reads as that answer. A repeated delivery keeps the text stored
+/// the first time. Nobody else's message answers the owner's questions.
+async fn answering(
+    route: &crate::supervisor::messages::Messages,
+    mut message: ToSupervisor,
+) -> ToSupervisor {
+    use crate::supervisor::message_answers::{self, Place};
+    use crate::supervisor::questions::Reference;
+    let pool = route.pool();
+    let Some(owner) = super::owner_turn::owner_principal(pool).await else {
+        return message;
+    };
+    if message.principal != owner {
+        return message;
+    }
+    if let Some(replied) = &message.reply_to {
+        let reference = Reference::Message(replied.clone());
+        let noted = message_answers::note_reference(pool, &message.request_id, &reference);
+        if let Err(error) = noted.await {
+            tracing::warn!(%error, "the post a message replies to was not recorded");
+        }
+    }
+    match route.message(&message.request_id).await {
+        Ok(None) => {}
+        Ok(Some(stored)) => {
+            message.text = stored.text;
+            return message;
+        }
+        Err(error) => {
+            tracing::warn!(%error, "a repeated message was not read");
+            return message;
+        }
+    }
+    let key = &message.reply;
+    let channel_key = format!("{}:{}", key.platform, key.channel_id);
+    let channel = crate::supervisor::app_work::OwnerChannel {
+        channel_key: channel_key.clone().into(),
+        adapter: message.surface,
+        owner_authored: true,
+    };
+    let actor = channel.actor(&owner, &message.request_id, message.text.trim());
+    let place = Place {
+        owner: &owner,
+        adapter: message.surface,
+        conversation_id: &channel_key,
+        channel_id: &key.channel_id,
+        thread_id: key.thread_id.as_deref(),
+    };
+    let reference = message.reply_to.clone().map(Reference::Message);
+    if let Some(answer) =
+        message_answers::take_answer(pool, &place, &actor, reference.as_ref(), true).await
+    {
+        message.text = answer;
+    }
+    message
 }
 
 fn submission(message: ToSupervisor) -> crate::supervisor::messages::Submission {
@@ -468,6 +534,7 @@ mod tests {
                 "42",
             ),
             text: "hello".into(),
+            reply_to: None,
             cwd: None,
         })
         .await
