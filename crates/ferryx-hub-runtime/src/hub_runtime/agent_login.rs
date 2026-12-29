@@ -145,15 +145,18 @@ fn key_stands_alone(key: &str, own: Option<&Map<String, Value>>) -> bool {
 
 /// The providers of `<agent folder>/models.json` that log in by themselves, and those that do not:
 /// a provider with an `apiKey` that stands alone ([`key_stands_alone`]), or a server with a
-/// `baseUrl` and no key or OAuth (a local one). Disabled providers are neither. A file that is
-/// missing or not plain JSON gives none.
-fn models_logins(agent: &Path) -> (Vec<String>, Vec<String>) {
-    let Some(models) = std::fs::read(agent.join("models.json"))
-        .ok()
-        .and_then(|text| serde_json::from_slice::<Value>(&text).ok())
-    else {
-        return Default::default();
+/// `baseUrl` and no key or OAuth (a local one). Disabled providers are neither. A missing file
+/// gives none. `None` when the file exists but is not plain JSON (maho also accepts comments and
+/// trailing commas, and the tree has no reader for those): its logins are then unknown.
+fn models_logins(agent: &Path) -> Option<(Vec<String>, Vec<String>)> {
+    let text = match std::fs::read(agent.join("models.json")) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Some(Default::default())
+        }
+        Err(_) => return None,
     };
+    let models = serde_json::from_slice::<Value>(&text).ok()?;
     let disabled: Vec<&str> = models
         .get("disabledProviders")
         .and_then(Value::as_array)
@@ -177,7 +180,7 @@ fn models_logins(agent: &Path) -> (Vec<String>, Vec<String>) {
         };
         (if alone { &mut usable } else { &mut not }).push(name.clone());
     }
-    (usable, not)
+    Some((usable, not))
 }
 
 /// What one pass changed and what it kept from the pane.
@@ -345,9 +348,10 @@ pub fn sync(owner: &Path, pane: &Path) -> std::io::Result<SyncReport> {
 /// The reason a pane for someone else cannot start with its private agent folder `agent` after the
 /// pass `report`: the provider of `model` (`provider/model`, else the folder's `defaultProvider`)
 /// has no login there, or, with none named, no provider has. Logins count from `auth.json` (as
-/// shared) and from `models.json` providers that log in by themselves. `None` when it can start.
+/// shared) and from `models.json` providers that log in by themselves. `None` when it can start,
+/// and when `models.json` cannot be read: maho then starts and says itself what it lacks.
 pub fn no_login(report: &SyncReport, agent: &Path, model: Option<&str>) -> Option<String> {
-    let (from_models, models_not) = models_logins(agent);
+    let (from_models, models_not) = models_logins(agent)?;
     let usable = |provider: &str| {
         report.shared.iter().chain(&from_models).any(|name| name == provider)
     };
@@ -724,6 +728,22 @@ mod tests {
         assert_eq!(no_login(&report, &pane, None), None);
         let reason = no_login(&report, &pane, Some("envp/m")).expect("its model's provider has none");
         assert!(reason.contains("envp"), "{reason}");
+    }
+
+    /// A models.json maho reads but plain JSON does not (comments, a trailing comma) is not a
+    /// reason to refuse: maho starts and speaks for itself.
+    #[test]
+    fn a_models_file_with_comments_does_not_refuse_the_pane() {
+        let (_root, owner, pane) = folders();
+        put(&owner, json!({}));
+        let report = sync(&owner, &pane).unwrap();
+        std::fs::write(
+            pane.join("models.json"),
+            "{\n  // local\n  \"providers\": {\"local\": {\"baseUrl\": \"http://localhost/v1\",},},\n}\n",
+        )
+        .unwrap();
+        assert_eq!(no_login(&report, &pane, None), None);
+        assert_eq!(no_login(&report, &pane, Some("local/m")), None);
     }
 
     /// maho's escapes and the entry's own env map count as standing alone.

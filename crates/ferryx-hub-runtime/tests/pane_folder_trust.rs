@@ -62,7 +62,7 @@ fn maho_launch(launch: &PaneLaunch) -> (Vec<String>, BTreeMap<String, String>) {
     // What the daemon sets as it is: the hub variables (a profile variable arrives as a file).
     let mut env: BTreeMap<String, String> = profile.hub_env.variables().into_iter().collect();
     for server in &profile.mcp_servers {
-        if let Some((_, home)) = server.env.iter().find(|(name, _)| name == "HOME") {
+        if let Some((_, home)) = server.env.iter().find(|(name, _)| *name == "HOME") {
             env.insert(format!("mcp:{}:HOME", server.name), home.clone());
         }
     }
