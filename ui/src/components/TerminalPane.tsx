@@ -41,7 +41,7 @@ import { TERMINAL_SEARCH_DOCK_HEIGHT } from "../lib/terminalSearchLayout";
 import type { TerminalSession } from "../lib/types";
 import { retryLocalPaneRestore, type LocalRecoveryAdmissionResult } from "../state/workspaceStore";
 import { localPaneSessionId } from "../lib/localPaneRebind";
-import { pairedPaneRetry } from "../lib/pairedPaneRebind";
+import { isUnadoptedPane, pairedPaneRetry } from "../lib/pairedPaneRebind";
 import { NativeTerminalPane, type TerminalPaneContextActions } from "./NativeTerminalPane";
 import { ContinueInNewPaneButtons } from "./ContinueInNewPaneButtons";
 import { CompatibilityTerminal } from "./CompatibilityTerminal";
@@ -81,6 +81,9 @@ type TerminalPaneProps = {
 
 /** How long a reconnect may run before its notice takes pane space. */
 export const OUTAGE_NOTICE_GRACE_MS = 1500;
+
+/** How long a pane may wait for its machine before the notice says that it isn't answering. */
+export const MACHINE_SILENT_NOTICE_MS = 10_000;
 
 function friendlyAgentName(agentType: string | null | undefined): string {
   if (!agentType) return "Agent";
@@ -245,6 +248,7 @@ export function TerminalPane({
   // presentation (a paired backend is replaced through the daemon, never reattached by an SSH
   // helper), but its copy must name the paired machine instead of a local shell.
   const isPairedSession = isPairedWorkspaceId(session.workspaceId) && !isStandbyBackendSessionId(session.backendSessionId);
+  const isPairedEnded = isPairedSession && isPaneEndedByOwner(session);
   const isRemoteGone = session.backendUnavailableReason === REMOTE_SESSION_GONE_REASON &&
     isStandbyBackendSessionId(session.backendSessionId);
   const isSpawning = session.reconnectLifecycle === "spawning" || session.reconnectLifecycle === "validating";
@@ -286,7 +290,9 @@ export function TerminalPane({
   // affordance, so it is excluded here and keeps rendering the disabled retry button.
   const isLocalReconnecting =
     !isSshSession && !affordance.isReconnecting && !isRecoveryBlocked && !isRecoveryExited && (remoteState === "reconnecting" || isSpawning || isRecoveryRecovering);
-  const isLocalDisconnected = !isSshSession && !isStartFailed && !isRecoveryRecovering && !isRecoveryBlocked && !isSpawning && (remoteState === "disconnected" || remoteState === "missing");
+  // No proxy, so no terminal: only this notice says what the pane is waiting for.
+  const isAwaitingProxy = isLocalReconnecting && isUnadoptedPane(session);
+  const isLocalDisconnected = !isSshSession && !isPairedEnded && !isStartFailed && !isRecoveryRecovering && !isRecoveryBlocked && !isSpawning && (remoteState === "disconnected" || remoteState === "missing");
   const isLocalExited = !isSshSession && (isRecoveryExited || (!isRecoveryBlocked && !isRecoveryRecovering && (splitIntent ? session.lifecycle === "exited" : (
     isLocalReconnecting ||
     isLocalDisconnected ||
@@ -327,12 +333,15 @@ export function TerminalPane({
   // action, starting it again.
   const offersStartRetry = isStartFailed && (isSshSession || !isAgentSession);
   const canReattach = Boolean(
+    !isPairedEnded &&
     session.backendSessionId &&
     !isStandbyBackendSessionId(session.backendSessionId) &&
     onReconnect
   );
+  const [exitedAt, setExitedAt] = useState<number | null>(null);
+  const isMachineSilent = isAwaitingProxy && exitedAt !== null && now - exitedAt >= MACHINE_SILENT_NOTICE_MS;
   const canRetryRecovery =
-    (recoveryState?.phase === "recovering" || recoveryState?.phase === "blocked") &&
+    (isMachineSilent || recoveryState?.phase === "recovering" || recoveryState?.phase === "blocked") &&
     Boolean(onRefreshSessionIdentity) &&
     Boolean(session.backendSessionId);
   const affordanceDescription = resolveAffordanceErrorDescription(affordance);
@@ -353,7 +362,9 @@ export function TerminalPane({
     ? "Retry didn't reconnect. " + (recoveryReasonCopy(recoveryState?.reason) ?? "Recovery is blocked.")
     : recoveryReasonCopy(recoveryState?.reason) ?? "Recovery is blocked.";
   const blockedReasonCode = recoveryReasonCode(recoveryState?.reason);
-  const reconnectingReasonText = recoveryReasonCopy(recoveryState?.phase === "recovering" ? recoveryState.reason : null);
+  const reconnectingReasonText = recoveryReasonCopy(
+    recoveryState?.phase === "recovering" ? recoveryState.reason : isMachineSilent ? "owner_unavailable" : null,
+  );
 
   const liveOutageKey = `${session.id}:${session.backendSessionId ?? ""}`;
   const isLiveSession = !isExited && !isSuspended;
@@ -372,8 +383,9 @@ export function TerminalPane({
     !isRecoveryBlocked &&
     !isRecoveryExited &&
     (isSshSession ? isSshReconnecting : isLocalReconnecting);
+  // A pane without a proxy has no terminal to spare from a resize.
   const isTransientOutage =
-    isReconnectingOutage ||
+    (isReconnectingOutage && !isAwaitingProxy) ||
     (!isRecoveryBlocked && !isRecoveryExited && isTransientPairedDisconnect);
   const isRecoverableOutage = !isRecoveryBlocked && !isRecoveryExited &&
     (isSshSession ? isSshReconnecting || isSshDisconnected : isLocalReconnecting || isLocalDisconnected);
@@ -648,7 +660,6 @@ export function TerminalPane({
   // state never makes the bar jump across the pane.
   const statusBarEdge = "top" as const;
   const topDocked = isExited;
-  const [exitedAt, setExitedAt] = useState<number | null>(null);
   useEffect(() => {
     setExitedAt(isExited ? Date.now() : null);
   }, [isExited]);
@@ -1059,6 +1070,8 @@ export function TerminalPane({
                       : isPending
                         ? "Starting shell..."
                         : "Shell not running"
+                    : isPairedEnded
+                      ? "Remote session ended"
                     : isAgentSession
                       ? "Connection lost"
                       : isPairedSession && !isRecoveryExited
