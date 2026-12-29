@@ -343,6 +343,9 @@ mod mark {
             let _ = cmd;
             Ok(Prepared(match &builder.mark {
                 None => Kind::None,
+                // The reaper program marks itself; nothing to do between fork and exec.
+                #[cfg(target_os = "linux")]
+                Some(InheritedMark::Reaper { .. }) => Kind::None,
                 #[cfg(target_os = "linux")]
                 Some(InheritedMark::Cgroup(dir)) => {
                     use std::os::unix::ffi::OsStrExt;

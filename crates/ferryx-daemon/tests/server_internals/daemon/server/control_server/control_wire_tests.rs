@@ -2446,16 +2446,8 @@ async fn only_this_daemons_own_process_starts_a_role_pane() {
 
     let own_origin = crate::daemon::supervisor_peer::identify(Some(std::process::id()));
     let own = origin_exchange(&server, own_origin, &spawn("role-own")).await;
-    // Admitted: the pane starts, or, on a Linux host where the daemon may not give a vault-off
-    // pane a cgroup of its own (a container), it is refused later for that reason alone.
-    let unmarkable = cfg!(target_os = "linux")
-        && matches!(
-            &own,
-            DaemonResponse::Error { code: Some(code), .. }
-                if code == crate::terminal::pty::VAULT_OFF_UNMARKABLE
-        );
     assert!(
-        matches!(own, DaemonResponse::AgentControlOk { .. }) || unmarkable,
+        matches!(own, DaemonResponse::AgentControlOk { .. }),
         "this daemon's own process: {own:?}"
     );
     for session in server.terminal_service.list_sessions() {

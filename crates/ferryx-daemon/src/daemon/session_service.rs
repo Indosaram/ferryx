@@ -6199,16 +6199,35 @@ impl DaemonSessionService {
                     }
                 }
                 cmd.env("PROMPT_EOL_MARK", "");
+                // Where a vault-off pane cannot have a cgroup, its reaper records itself here.
+                #[cfg(target_os = "linux")]
+                let reaper_record = if vault_allowed {
+                    None
+                } else {
+                    Some(launch_profiles.new_reaper_record().map_err(SpawnError::Other)?)
+                };
+                #[cfg(not(target_os = "linux"))]
+                let reaper_record: Option<std::path::PathBuf> = None;
                 if let Some(prepared) = &prepared_profile {
                     let hub_env = &prepared.profile.hub_env;
                     if hub_env.private_agent.is_some() || hub_env.isolated {
                         crate::terminal::pty::keep_only_neutral_owner_env(&mut cmd);
                     }
-                    crate::terminal::pty::apply_profile_env(&mut cmd, vault_allowed, &prepared.env)
-                        .map_err(vault_off_unmarkable)?;
+                    crate::terminal::pty::apply_profile_env(
+                        &mut cmd,
+                        vault_allowed,
+                        &prepared.env,
+                        reaper_record.as_deref(),
+                    )
+                    .map_err(vault_off_unmarkable)?;
                 } else if !vault_allowed {
-                    crate::terminal::pty::apply_profile_env(&mut cmd, false, &Default::default())
-                        .map_err(vault_off_unmarkable)?;
+                    crate::terminal::pty::apply_profile_env(
+                        &mut cmd,
+                        false,
+                        &Default::default(),
+                        reaper_record.as_deref(),
+                    )
+                    .map_err(vault_off_unmarkable)?;
                 }
                 cmd.cwd(normalize_process_cwd(&resolved_cwd));
 

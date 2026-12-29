@@ -8,6 +8,8 @@ pub mod admission_store;
 pub mod foreground;
 pub mod metrics;
 pub mod output_hub;
+#[cfg(target_os = "linux")]
+pub mod pane_reaper;
 pub mod preferences;
 pub mod program_status;
 pub mod program_status_ingest;

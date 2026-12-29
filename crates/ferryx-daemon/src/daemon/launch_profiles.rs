@@ -314,6 +314,18 @@ impl LaunchProfileStore {
             .collect()
     }
 
+    /// A new file a pane reaper records itself in (Linux), in the private vault-off directory: the
+    /// stand-in of a pane without a cgroup writes its reapers there before the pane's program
+    /// runs. Blocking.
+    #[cfg(target_os = "linux")]
+    pub fn new_reaper_record(&self) -> Result<PathBuf, String> {
+        let path = self
+            .barred()
+            .join(format!("{}.reaper", uuid::Uuid::new_v4().simple()));
+        self.write_bytes(&path, b"")?;
+        Ok(path)
+    }
+
     pub fn is_barred(&self, session_id: &str) -> bool {
         self.barred_file(session_id).exists()
     }
@@ -332,11 +344,17 @@ impl LaunchProfileStore {
     }
 
     /// Every vault-off pane child on record, as its pid and start time: the running ones, and the
-    /// exited ones whose mark a process that left the pane still carries (see [`Self::sweep`]).
-    /// Blocking.
+    /// exited ones whose mark a process that left the pane still carries (see [`Self::sweep`]);
+    /// on Linux also the pane reapers a pane without a cgroup runs below, for as long as they
+    /// live. Blocking.
     pub fn barred_records(&self) -> Result<Vec<(u32, Option<u64>)>, String> {
         let mut records = Vec::new();
         for entry in entries(&self.barred()) {
+            #[cfg(target_os = "linux")]
+            if entry.path().extension() == Some("reaper".as_ref()) {
+                records.extend(ferryx_terminal::pane_reaper::read_record(&entry.path()));
+                continue;
+            }
             if entry.path().extension() != Some("json".as_ref()) {
                 continue;
             }
@@ -636,6 +654,22 @@ impl LaunchProfileStore {
     pub fn sweep(&self) {
         #[cfg(target_os = "linux")]
         crate::terminal::pty::remove_empty_vault_off_cgroups();
+        // A reaper record stays while one of its reapers lives: they live while a process of the
+        // pane does, and they are what names it.
+        #[cfg(target_os = "linux")]
+        for entry in entries(&self.barred()) {
+            if entry.path().extension() != Some("reaper".as_ref()) {
+                continue;
+            }
+            let alive = ferryx_terminal::pane_reaper::read_record(&entry.path())
+                .into_iter()
+                .any(|(pid, started)| {
+                    started.is_some() && ferryx_foundation::util::process_start_time(pid) == started
+                });
+            if !alive {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
         // Before judging any record: the jobs an earlier daemon made are opened while their names
         // still resolve (the first sweep runs at boot).
         #[cfg(windows)]
