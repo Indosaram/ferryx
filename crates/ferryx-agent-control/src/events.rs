@@ -1087,8 +1087,14 @@ impl AgentEventBus {
         }
         let since = self.head();
         let adopted = self.adopted.lock().contains(session_id);
-        let idle = adopted && self.latest(session_id).is_some_and(|reading| {
-            reading.state == AgentControlState::Idle && reading.prompt_id.is_none()
+        // An idle report the agent itself made already proves it is up, even when it was read
+        // before its presence was noted here: the presence feed and the observer both wake on
+        // the same agent state, in either order, and a hooked agent that is idle reports nothing
+        // more. A screen-only idle read before the presence may still be the shell's.
+        let idle = self.latest(session_id).is_some_and(|reading| {
+            reading.state == AgentControlState::Idle
+                && reading.prompt_id.is_none()
+                && (adopted || reading.state_source == AgentStateSource::Provider)
         });
         let mut agents = self.agents.lock();
         let presence = agents
@@ -3376,9 +3382,24 @@ mod tests {
         let screen = include_str!(
             "../../../crates/ferryx-remote-chat/src/fixtures/prompt-omo/maho-approval.screen"
         );
-        let reading = classify_screen(Some(&provider), 120, 32, screen, "", false, &[]);
+        // The approval card is read only for a permission the agent's own extension holds open;
+        // a menu a command merely prints is still blocked, but only the terminal can answer it.
+        let held = [ferryx_remote_chat::types::PendingPermission {
+            id: "permission-1".to_string(),
+            session_id: "s".to_string(),
+            permission: "todo".to_string(),
+            tool: "todo".to_string(),
+            input: serde_json::json!({ "op": "init" }),
+        }];
+        let reading = classify_screen(Some(&provider), 120, 32, screen, "", false, &held);
         assert_eq!(reading.state, AgentControlState::Blocked);
         assert_eq!(reading.kind.as_deref(), Some("approval"));
+        let unheld = classify_screen(Some(&provider), 120, 32, screen, "", false, &[]);
+        assert_eq!(unheld.state, AgentControlState::Blocked);
+        assert_eq!(
+            unheld.kind.as_deref(),
+            Some(ferryx_remote_chat::prompts_core::REFERENCE_PROMPT_TERMINAL_ONLY)
+        );
     }
 
     #[test]

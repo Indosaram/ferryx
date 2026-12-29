@@ -398,11 +398,14 @@ async fn deliver_one(
     .await
 }
 
-/// The observer saw the pane idle with no prompt: ready for a delivery.
+/// The pane's agent reported itself idle with no prompt: ready for a delivery. This gateway
+/// cannot see the pane's process, so a screen-only idle reading would count only after the
+/// screen stayed quiet for `UNVERIFIED_BOOT_QUIET`; an agent's own report counts at once.
 fn ready_pane(state: &Arc<RemoteGatewayState>, session_id: &str) {
-    state
-        .agent_events
-        .publish(draft(session_id, AgentControlState::Idle));
+    let mut reported = draft(session_id, AgentControlState::Idle);
+    reported.state_source = AgentStateSource::Provider;
+    reported.tier = AgentTier::Native;
+    state.agent_events.publish(reported);
 }
 
 fn run_id(state: &Arc<RemoteGatewayState>, session_id: &str, sequence: u64) -> String {
@@ -742,9 +745,11 @@ async fn a_pane_idle_after_other_input_is_delivered_to_once_the_observer_settles
         .agent_events
         .input_settles_at(session_id, input_settle_horizon())
         .expect("the other message was marked");
-    // The observer reads the pane idle after that message, but within its settle horizon.
+    // The agent reports the pane idle after that message, but within the settle horizon.
     let mut after = draft(session_id, AgentControlState::Idle);
     after.screen_revision = Some("rev-after-the-phone-message".into());
+    after.state_source = AgentStateSource::Provider;
+    after.tier = AgentTier::Native;
     state.agent_events.publish(after);
 
     let report = deliver_one(&state, session_id, "sv-goal-r1-d10")

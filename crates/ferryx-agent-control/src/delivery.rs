@@ -310,14 +310,6 @@ pub enum PaneOccupant {
 /// idle reading lets text be typed: an agent that is still starting redraws.
 pub const UNVERIFIED_BOOT_QUIET: Duration = Duration::from_secs(2);
 
-fn unix_ms_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-        })
-}
-
 /// Whether a pane this host cannot see may still be starting: its newest reading is an idle
 /// screen whose last change (or, without one, the start of its idle state) lies within
 /// [`UNVERIFIED_BOOT_QUIET`]. A reading with neither time, the agent's own report, and any
@@ -515,7 +507,8 @@ pub fn pane_verdict(bus: &AgentEventBus, session_id: &str, occupant: &PaneOccupa
         }
         PaneOccupant::Resuming => return PaneVerdict::Booting { registry: None },
         PaneOccupant::Unverified => {
-            if unverified_may_be_booting(bus.latest(session_id).as_ref(), unix_ms_now()) {
+            // The bus stamps its readings with its own clock: their age is judged by the same one.
+            if unverified_may_be_booting(bus.latest(session_id).as_ref(), bus.lease_deadline(0)) {
                 return PaneVerdict::Booting { registry: None };
             }
             None

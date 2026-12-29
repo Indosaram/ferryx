@@ -6858,6 +6858,7 @@ mod tests {
             use crate::supervisor::pane_host::tests::{launcher, FakeHost, TempDir};
             let serial = PANES.lock().await;
             let dir = TempDir::new("cron-panes");
+            crate::supervisor::run_queue::pane::agent_panes::serve_control(&dir.0);
             let host = std::sync::Arc::new(FakeHost::default());
             let installed = launcher(pool, &dir, std::sync::Arc::clone(&host));
             crate::supervisor::pane_host::install_jobs(Some(std::sync::Arc::new(installed)));

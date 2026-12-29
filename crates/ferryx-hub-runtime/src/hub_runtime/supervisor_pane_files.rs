@@ -558,6 +558,13 @@ fn id_and_name(word: &str) -> Option<(String, String)> {
         .then(|| (id.to_owned(), name.to_owned()))
 }
 
+/// The word an unquoted mention at the start of `rest` names: up to the first whitespace, without
+/// the punctuation that ends the sentence around it (`see @…/a.png, then`).
+fn unquoted_word(rest: &str) -> &str {
+    let word = &rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())];
+    word.trim_end_matches([',', ';', ':', '!', '?', '.'])
+}
+
 /// The staged files `text` names: the composer's relative mentions and, for a message stored
 /// before, the local paths of `base`, quoted or not.
 fn mentions(base: &Path, text: &str) -> Vec<Mention> {
@@ -565,8 +572,7 @@ fn mentions(base: &Path, text: &str) -> Vec<Mention> {
     let local = base.display().to_string();
     let mut found = Vec::new();
     for (at, prefix) in text.match_indices(&relative) {
-        let rest = &text[at + prefix.len()..];
-        let word = &rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())];
+        let word = unquoted_word(&text[at + prefix.len()..]);
         if let Some((id, name)) = id_and_name(word) {
             found.push(Mention { start: at, end: at + prefix.len() + word.len(), relative: true, id, name });
         }
@@ -584,7 +590,7 @@ fn mentions(base: &Path, text: &str) -> Vec<Mention> {
                 };
                 (&rest[..close], 1)
             } else {
-                (&rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())], 0)
+                (unquoted_word(rest), 0)
             };
             if let Some((id, name)) = id_and_name(word) {
                 let end = at + prefix.len() + 1 + word.len() + tail;
@@ -611,12 +617,11 @@ fn names_missing_in(root: &Path, session: &str, text: &str) -> bool {
         };
         let quoted = text[start + 1..].starts_with('"');
         let tail = &text[start + 1 + usize::from(quoted)..];
-        let end = if quoted {
-            tail.find('"')
+        let token = if quoted {
+            &tail[..tail.find('"').unwrap_or(tail.len())]
         } else {
-            tail.find(char::is_whitespace)
+            unquoted_word(tail)
         };
-        let token = &tail[..end.unwrap_or(tail.len())];
         let Some(offset) = token.find(marker) else {
             continue;
         };

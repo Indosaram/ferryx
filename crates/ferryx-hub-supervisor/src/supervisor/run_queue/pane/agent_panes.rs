@@ -362,13 +362,47 @@ impl PaneHost for AgentPanes {
     }
 }
 
+/// Serves a hub control socket in `dir` for this test process and names it to the command
+/// guard, as the hub daemon does before it launches panes: without one every pane launch is
+/// refused with `GUARD_UNAVAILABLE`. It only accepts connections; no test runs a guarded command.
+pub fn serve_control(dir: &std::path::Path) {
+    use super::super::super::command_guard;
+    std::fs::create_dir_all(dir).expect("the control socket's folder");
+    let socket = dir.join("c.sock");
+    #[cfg(unix)]
+    {
+        let listener =
+            std::os::unix::net::UnixListener::bind(&socket).expect("a test control socket");
+        std::thread::spawn(move || {
+            for connection in listener.incoming() {
+                drop(connection);
+            }
+        });
+    }
+    #[cfg(windows)]
+    {
+        let pipe = command_guard::windows::ControlPipe::new(&socket).expect("a test control pipe");
+        let mut server = pipe.instance(true).expect("a test control pipe");
+        tokio::spawn(async move {
+            while server.connect().await.is_ok() {
+                match pipe.instance(false) {
+                    Ok(next) => server = next,
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+    command_guard::set_control(socket, std::env::current_exe());
+}
+
 /// [`super::super::Workers`] over `host`, whose panes run on [`AgentPanes`] with guards in
-/// `state_dir`.
+/// `state_dir`, under a control socket there ([`serve_control`]).
 pub fn workers(
     host: Arc<dyn AgentHost>,
     pool: &sqlx::SqlitePool,
     state_dir: &std::path::Path,
 ) -> (super::super::Workers, Arc<AgentPanes>) {
+    serve_control(state_dir);
     let panes = Arc::new(AgentPanes::new(host));
     let launcher = super::super::super::pane_host::PaneLauncher::new(
         Arc::clone(&panes) as Arc<dyn PaneHost>,
