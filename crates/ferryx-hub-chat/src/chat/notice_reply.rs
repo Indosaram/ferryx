@@ -44,6 +44,8 @@ pub async fn deliver_watch_reply(
         &session_id,
         text,
         binding.prompt_id.as_deref(),
+        binding.screen_revision.as_deref(),
+        Some(&binding.options),
     )
     .await;
     let reply = match answered {

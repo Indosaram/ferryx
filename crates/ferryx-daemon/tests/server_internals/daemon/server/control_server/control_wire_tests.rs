@@ -38,6 +38,49 @@ async fn data_exchange(server: &Arc<DaemonServer>, request: DaemonRequest) -> Da
     serde_json::from_str(line.trim()).unwrap()
 }
 
+/// An in-process connection has no peer process, so it answers nothing; the same request from
+/// a connection given an explicit caller outside every pane is dispatched.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_answer_needs_a_placeable_caller() {
+    let server = Arc::new(DaemonServer::new());
+    let request = DaemonRequest::AgentPromptAnswer {
+        session_id: "absent".into(),
+        prompt_id: "p".into(),
+        screen_revision: "r".into(),
+        answer: Default::default(),
+        registry_id: None,
+    };
+    let forbidden = |response: &DaemonResponse| {
+        matches!(response, DaemonResponse::Error { code, .. }
+            if code.as_deref() == Some(crate::daemon::supervisor_peer::FORBIDDEN))
+    };
+
+    let unknown = data_exchange(&server, request.clone()).await;
+    assert!(forbidden(&unknown), "{unknown:?}");
+
+    let origin = crate::daemon::supervisor_peer::identify(Some(std::process::id()));
+    let (client, server_side) = tokio::io::duplex(64 * 1024);
+    let handler = Arc::clone(&server);
+    let serving = tokio::spawn(async move {
+        handler.handle_client_with_origin(server_side, origin).await
+    });
+    let (read_half, mut write_half) = tokio::io::split(client);
+    write_half
+        .write_all(request_line(&server, &request).as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(read_half)
+        .read_line(&mut line)
+        .await
+        .unwrap();
+    drop(write_half);
+    serving.abort();
+    let placed: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
+    assert!(!forbidden(&placed), "{placed:?}");
+}
+
 /// Sends CommitHandover and returns None when the predecessor closed the connection without a
 /// reply (the injected reply-loss faults).
 async fn commit_exchange(server: &Arc<DaemonServer>) -> Option<DaemonResponse> {
