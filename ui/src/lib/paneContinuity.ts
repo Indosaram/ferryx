@@ -100,9 +100,18 @@ export function paneContinuityNotice(
 // What each owner host last advertised, so a host without the capability keeps the old behavior
 // without another round trip.
 const hostSupport = new Map<string, boolean>();
+const gainListeners = new Set<(hostId: string) => void>();
 
 export function notePaneContinuitySupport(hostId: string, capabilities: readonly string[]): void {
+  const gained = hostSupport.get(hostId) === false && capabilities.includes(PANE_CONTINUITY_CAPABILITY);
   hostSupport.set(hostId, capabilities.includes(PANE_CONTINUITY_CAPABILITY));
+  if (gained) for (const listener of [...gainListeners]) listener(hostId);
+}
+
+/** Tells when a host that lacked the capability has it, as after an update. */
+export function onPaneContinuityGained(listener: (hostId: string) => void): () => void {
+  gainListeners.add(listener);
+  return () => { gainListeners.delete(listener); };
 }
 
 export function paneContinuitySupport(hostId: string): boolean | undefined {

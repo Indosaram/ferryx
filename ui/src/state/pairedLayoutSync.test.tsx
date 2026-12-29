@@ -13,19 +13,23 @@ vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
 
 import { resetPaneContinuitySupport } from "../lib/paneContinuity";
 import type { PairedHostOperationRequest } from "../lib/pairedDaemonProject";
+import { settleLostPairedPane } from "../lib/pairedPaneRebind";
 import { resetPairedSessionOwnersForTest, resolvePairedSessionOwners } from "../lib/pairedSessionOwners";
-import type { RegisteredProject } from "../lib/types";
+import type { RegisteredProject, TerminalSession } from "../lib/types";
 import { createLayoutState, layoutReducer } from "./layout";
+import type { SharedTab } from "./layoutSync";
 import { remoteHostKey, remoteHostStore } from "./remoteHostStore";
 import { useLayoutSync, usePairedLayoutAdapter } from "./useLayoutSync";
-import type { WorkspaceState } from "./workspaceStore";
+import { workspaceReducer, type WorkspaceState } from "./workspaceStore";
 
 const REPO_ROOT = "/home/test/app";
 const MACHINE = "machine-a";
 const RELAY = "https://relay.example";
 const HOST = remoteHostKey(RELAY, MACHINE);
 const GENERATION = "3";
-const PROXY = `daemon-session:${"a".repeat(64)}`;
+const PROXY_PREFIX = "daemon-session:";
+/** The id this desktop's daemon gives the owner's session. */
+const proxyOf = (sessionId: string) => `${PROXY_PREFIX}${sessionId}`;
 const project: RegisteredProject = {
   workspaceId: `daemon:${"b".repeat(64)}`,
   repoRoot: REPO_ROOT,
@@ -34,11 +38,11 @@ const project: RegisteredProject = {
 };
 
 /** The owner machine behind the desktop's native commands; it refuses the first `refusals` capability requests. */
-function ownerMachine(refusals: number) {
-  let stored = { workspaceId: "project-a", worktreeKey: "main", revision: 0, tabs: [] as { id: string }[] };
+function ownerMachine({ refusals = 0, restoresPanes = true, running = [] as string[], tabs = [] as SharedTab[] } = {}) {
+  let stored = { workspaceId: "project-a", worktreeKey: "main", revision: tabs.length > 0 ? 1 : 0, tabs };
   let refusing = refusals;
-  const running: string[] = [];
-  const waiting: (() => void)[] = [];
+  const owner = { restoresPanes, running, closed: new Set<string>() };
+  let waiting: { wake: () => void; cut: (error: Error) => void }[] = [];
   const answer = async ({ operation }: PairedHostOperationRequest): Promise<{ kind: string; data: unknown }> => {
     switch (operation.kind) {
       case "capabilities":
@@ -48,44 +52,77 @@ function ownerMachine(refusals: number) {
         }
         return { kind: "capabilities", data: {
           apiVersion: 1, machineId: MACHINE, daemonEpoch: "7", platform: "linux", accessScope: "machine", permission: "control",
-          capabilities: ["terminalCreateV1", "layoutSyncV1", "paneContinuityV1"],
+          capabilities: ["terminalCreateV1", "layoutSyncV1", ...(owner.restoresPanes ? ["paneContinuityV1"] : [])],
           limits: { directoryEntries: 1000, terminalSessions: 64 },
         } };
       case "sessions":
         return { kind: "sessions", data: {
           revision: "1", completeness: "complete", unavailableWorkspaceIds: [],
-          sessions: running.map((sessionId) => ({
+          sessions: owner.running.map((sessionId) => ({
             target: { machineId: MACHINE, daemonEpoch: "7", sessionId }, workspaceId: "project-a", worktree: null,
             cwd: REPO_ROOT, cols: 120, rows: 36, running: true, providerSession: null, startSequence: "0", endSequence: "0",
           })),
         } };
+      case "session":
+        if (owner.closed.has(operation.sessionId)) {
+          throw { machineError: {
+            code: "SESSION_NOT_FOUND", message: "closed", retryable: false,
+            requestId: "00000000-0000-4000-8000-000000000001", details: { paneEnded: "closed" },
+          } };
+        }
+        return { kind: "session", data: {
+          status: "expired", target: { machineId: MACHINE, daemonEpoch: operation.daemonEpoch, sessionId: operation.sessionId },
+        } };
       case "layoutGet":
-        while (operation.afterRevision === stored.revision) await new Promise<void>((resolve) => { waiting.push(resolve); });
+        while (operation.afterRevision === stored.revision) {
+          await new Promise<void>((wake, cut) => { waiting.push({ wake, cut }); });
+        }
         return { kind: "layout", data: stored };
-      case "layoutPut":
+      case "layoutPut": {
         if (operation.baseRevision !== stored.revision) return { kind: "layoutConflict", data: stored };
-        stored = { ...stored, revision: stored.revision + 1, tabs: operation.tabs as { id: string }[] };
-        for (const wake of waiting.splice(0)) wake();
+        stored = { ...stored, revision: stored.revision + 1, tabs: operation.tabs as SharedTab[] };
+        const woken = waiting;
+        waiting = [];
+        for (const { wake } of woken) wake();
         return { kind: "layout", data: stored };
+      }
       default:
         throw new Error(`unexpected operation ${operation.kind}`);
     }
   };
-  native.invoke.mockImplementation(async (command: string, args: { request: PairedHostOperationRequest }) => {
+  native.invoke.mockImplementation(async (command: string, args: {
+    request: PairedHostOperationRequest; sessionId: string; descriptor: { target: { sessionId: string } };
+  }) => {
     if (command === "paired_host_operation") {
       return { hostId: HOST, generation: GENERATION, result: structuredClone(await answer(args.request)) };
     }
-    if (command === "cmd_paired_session_owner") return running[0] ?? null;
-    if (command === "cmd_paired_terminal_reattach") return PROXY;
+    if (command === "cmd_paired_session_owner") return args.sessionId.slice(PROXY_PREFIX.length);
+    if (command === "cmd_paired_terminal_reattach") return proxyOf(args.descriptor.target.sessionId);
     throw new Error(`unexpected command ${command}`);
   });
-  return { running, stored: () => stored };
+  return Object.assign(owner, {
+    stored: () => stored,
+    /** The owner's daemon starts again: every open request to it breaks. */
+    restart: () => {
+      const cut = waiting;
+      waiting = [];
+      for (const request of cut) request.cut(new Error("connection lost"));
+    },
+  });
 }
 
-function desktop() {
-  return renderHook(() => {
+const paneOf = (sessionId: string, more: Partial<TerminalSession> = {}): TerminalSession => ({
+  id: `local-${sessionId}`, cwd: REPO_ROOT, workspaceId: project.workspaceId, worktree: null,
+  backendSessionId: proxyOf(sessionId), lifecycle: "working", ...more,
+});
+
+/** A desktop that starts with `saved` terminals: tab id to the owner's session it showed. */
+function desktop(saved: Record<string, TerminalSession> = {}) {
+  const { result } = renderHook(() => {
     const [state, setState] = useState<WorkspaceState>(() => ({
-      worktrees: [], activeWorktreePath: REPO_ROOT, sessions: {}, layout: createLayoutState(),
+      worktrees: [], activeWorktreePath: REPO_ROOT,
+      sessions: Object.fromEntries(Object.values(saved).map((session) => [session.id, session])),
+      layout: createLayoutState(Object.entries(saved).map(([id, session]) => ({ id, label: id, sessionId: session.id }))),
     }));
     useLayoutSync({
       project,
@@ -95,8 +132,31 @@ function desktop() {
       dispatch: (action) => { if (action.type === "RESTORE_WORKSPACE") setState(action.state); },
     });
     return { state, setState };
-  }).result;
+  });
+  // The app asks for the owner's id of every paired pane it shows.
+  act(() => resolvePairedSessionOwners(Object.values(saved).map((session) => session.backendSessionId!)));
+  return {
+    state: () => result.current.state,
+    tabs: () => result.current.state.layout.tabs.map((tab) => tab.id),
+    update: (change: (state: WorkspaceState) => WorkspaceState) => act(() => result.current.setState(change)),
+    open: (tabId: string, sessionId: string) => act(() => {
+      const session = paneOf(sessionId);
+      result.current.setState((state) => ({
+        ...state,
+        sessions: { ...state.sessions, [session.id]: session },
+        layout: layoutReducer(state.layout, { type: "ADD_TAB", tab: { id: tabId, label: "Terminal", sessionId: session.id } }),
+      }));
+      resolvePairedSessionOwners([proxyOf(sessionId)]);
+    }),
+  };
 }
+
+const sharedTab = (id: string, backendSessionId: string): SharedTab => ({
+  id, kind: "terminal", label: id, pinned: false, paneTree: { type: "leaf", leafId: "leaf-init", backendSessionId },
+});
+const sessionsIn = (tabs: SharedTab[]) =>
+  [...JSON.stringify(tabs).matchAll(/"backendSessionId":"([^"]*)"/g)].map((match) => match[1]).sort();
+const settle = (ms = 10_000) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -118,30 +178,102 @@ afterEach(() => {
 });
 
 it.each([0, 3])("shows a terminal opened on one desktop on the other, after %i failed first contacts", async (refusals) => {
-  const owner = ownerMachine(refusals);
+  const owner = ownerMachine({ refusals });
   const one = desktop();
   const two = desktop();
-  const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
   await settle();
   expect(owner.stored().revision).toBe(0);
 
   owner.running.push("pty-1");
-  act(() => {
-    one.current.setState((state) => ({
-      ...state,
-      sessions: { s1: {
-        id: "s1", cwd: REPO_ROOT, workspaceId: project.workspaceId, worktree: null, backendSessionId: PROXY, lifecycle: "working",
-      } },
-      layout: layoutReducer(state.layout, { type: "ADD_TAB", tab: { id: "opened", label: "Terminal 1", sessionId: "s1" } }),
-    }));
-    // The app asks for the owner's id of every paired pane it shows.
-    resolvePairedSessionOwners([PROXY]);
-  });
+  one.open("opened", "pty-1");
   await settle();
 
   expect(owner.stored().tabs.map((tab) => tab.id)).toEqual(["opened"]);
-  expect(JSON.stringify(owner.stored().tabs)).toContain('"backendSessionId":"pty-1"');
-  for (const window of [one, two]) {
-    expect(window.current.state.layout.tabs.map((tab) => tab.id)).toEqual(["opened"]);
-  }
+  expect(sessionsIn(owner.stored().tabs)).toEqual(["pty-1"]);
+  for (const window of [one, two]) expect(window.tabs()).toEqual(["opened"]);
+});
+
+it("keeps every tab two desktops saved before the first document, and each terminal once", async () => {
+  const owner = ownerMachine({ running: ["pty-1", "pty-2", "pty-3"] });
+  const one = desktop({ first: paneOf("pty-1"), second: paneOf("pty-2") });
+  const two = desktop({ other: paneOf("pty-1"), third: paneOf("pty-3") });
+  await settle(60_000);
+
+  expect(sessionsIn(owner.stored().tabs)).toEqual(["pty-1", "pty-2", "pty-3"]);
+  const stored = owner.stored().tabs.map((tab) => tab.id).sort();
+  expect(stored).toHaveLength(3);
+  for (const window of [one, two]) expect(window.tabs().sort()).toEqual(stored);
+});
+
+it("goes on in both directions after the connection was lost and came back", async () => {
+  const owner = ownerMachine({ running: ["pty-1"] });
+  const one = desktop({ first: paneOf("pty-1") });
+  const two = desktop();
+  await settle();
+  expect(two.tabs()).toEqual(["first"]);
+
+  owner.restart();
+  owner.running.push("pty-2");
+  two.open("second", "pty-2");
+  await settle();
+  owner.running.push("pty-3");
+  one.open("third", "pty-3");
+  await settle();
+
+  expect(sessionsIn(owner.stored().tabs)).toEqual(["pty-1", "pty-2", "pty-3"]);
+  for (const window of [one, two]) expect(window.tabs().sort()).toEqual(["first", "second", "third"]);
+});
+
+it("writes the first document without an edit once the owner was updated to restore panes", async () => {
+  const owner = ownerMachine({ running: ["pty-1"], restoresPanes: false });
+  desktop({ first: paneOf("pty-1") });
+  await settle();
+  expect(owner.stored().revision).toBe(0);
+
+  owner.restoresPanes = true;
+  owner.restart();
+  await settle();
+  expect(owner.stored().tabs.map((tab) => tab.id)).toEqual(["first"]);
+});
+
+it.each([
+  ["no document", [] as SharedTab[]],
+  ["a document without it", [sharedTab("near", "pty-1")]],
+])("keeps an agent pane its owner lost with %s until it is resumed, and closes it on a recorded end", async (_, tabs) => {
+  const owner = ownerMachine({ running: ["pty-1"], tabs });
+  const agent = paneOf("pty-lost", { agentType: "claude", providerSession: { key: "session_id", id: "conversation" } });
+  const one = desktop({ agent });
+  const two = desktop({ agent });
+  await settle(60_000);
+  for (const window of [one, two]) expect(window.tabs()).toContain("agent");
+  expect(sessionsIn(owner.stored().tabs)).toEqual(["pty-1"]);
+
+  // The loss is settled as the app does it: the pane becomes one that can be resumed.
+  await act(async () => {
+    const outcome = await settleLostPairedPane({
+      getState: () => one.state(),
+      dispatch: (_workspaceId, action) => one.update((state) => workspaceReducer(state, action)),
+    }, project, { sessionId: agent.id, backendSessionId: proxyOf("pty-lost"), ownerSessionId: "pty-lost" });
+    expect(outcome).toBe("lost");
+  });
+  expect(one.state().sessions[agent.id].lifecycle).toBe("exited");
+  await settle(60_000);
+  expect(one.tabs()).toContain("agent");
+
+  owner.running.push("pty-2");
+  one.update((state) => ({ ...state, sessions: { ...state.sessions, [agent.id]: {
+    ...state.sessions[agent.id], backendSessionId: proxyOf("pty-2"), ownerSessionId: "pty-2", lifecycle: "working",
+  } } }));
+  await settle(60_000);
+  expect(sessionsIn(owner.stored().tabs)).toEqual(["pty-1", "pty-2"]);
+  for (const window of [one, two]) expect(window.tabs().filter((id) => id === "agent")).toHaveLength(1);
+});
+
+it("closes a saved pane that was closed on its owner while this desktop was away", async () => {
+  const owner = ownerMachine({ running: ["pty-1"], tabs: [sharedTab("near", "pty-1")] });
+  owner.closed.add("pty-closed");
+  const one = desktop({ stale: paneOf("pty-closed") });
+  await settle(60_000);
+  expect(one.tabs()).toEqual(["near"]);
+  expect(sessionsIn(owner.stored().tabs)).toEqual(["pty-1"]);
 });

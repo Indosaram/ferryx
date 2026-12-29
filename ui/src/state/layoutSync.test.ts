@@ -1423,28 +1423,66 @@ describe("layouts that converge", () => {
     loop.stop();
   });
 
-  it("writes the first document from a list that never completes, without the panes it leaves out", async () => {
+  it("writes the first document from a list that never completes with only the listed panes a window shows", async () => {
     const owner = ownerMock();
     let complete = false;
-    const one = windowOn(owner, [paneTab("a"), paneTab("unlisted")], undefined, {
-      ownerSessions: async () => ({ rows: [row("a"), row("b")], complete }),
-    });
-    const two = windowOn(owner);
+    // Neither window hears more than the other: "b" is a row that no window shows.
+    const ownerSessions = async () => ({ rows: [row("a"), row("b")], complete });
+    const one = windowOn(owner, [paneTab("a"), paneTab("unlisted")], undefined, { ownerSessions });
+    const two = windowOn(owner, [], undefined, { ownerSessions });
     void one.loop.start();
     void two.loop.start();
     await settle();
     expect(owner.stored().revision).toBe(0);
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(ids(owner.stored())).toEqual(["a", "b"]);
-    expect(idsOf(two.shown.tabs)).toEqual(["a", "b"]);
-    expect(idsOf(one.shown.tabs)).toEqual(["a", "b", "unlisted"]);
+    expect(ids(owner.stored())).toEqual(["a"]);
+    expect(idsOf(two.shown.tabs)).toEqual(["a"]);
+    expect(idsOf(one.shown.tabs)).toEqual(["a", "unlisted"]);
 
     complete = true;
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(ids(owner.stored())).toEqual(["a", "b"]);
-    expect(idsOf(one.shown.tabs)).toEqual(["a", "b"]);
+    expect(ids(owner.stored())).toEqual(["a"]);
+    expect(idsOf(one.shown.tabs)).toEqual(["a"]);
     one.loop.stop();
     two.loop.stop();
+  });
+
+  it("waits as long for a complete list however often the layout is edited", async () => {
+    const owner = ownerMock();
+    const one = windowOn(owner, [paneTab("a")], undefined, {
+      ownerSessions: async () => ({ rows: [row("a")], complete: false }),
+    });
+    void one.loop.start();
+    for (let edit = 0; edit < 12; edit += 1) {
+      await vi.advanceTimersByTimeAsync(500);
+      one.edit([{ ...paneTab("a"), label: `name ${edit}` }]);
+    }
+    await vi.advanceTimersByTimeAsync(500);
+    expect(owner.stored().revision).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(owner.stored().tabs.map((tab) => tab.label)).toEqual(["name 11"]);
+    one.loop.stop();
+  });
+
+  it("closes a pane a complete list misses only once its end is on record", async () => {
+    const owner = ownerMock({ ...emptyDoc(3), tabs: [paneTab("a")] });
+    const running = ["a"];
+    const ended = new Set(["closed"]);
+    const one = windowOn(owner, [paneTab("a"), paneTab("lost"), paneTab("closed")], undefined, {
+      ownerSessions: async (asked) => ({ ...listed(...running), ended: new Set([...asked].filter((id) => ended.has(id))) }),
+    });
+    void one.loop.start();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(idsOf(one.shown.tabs)).toEqual(["a", "lost"]);
+    expect(ids(owner.stored())).toEqual(["a"]);
+
+    // The lost pane was resumed as another session.
+    running.push("resumed");
+    one.edit(one.shown.tabs.map((tab) => (tab.id === "tab-lost" ? { ...paneTab("resumed"), id: tab.id } : tab)));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(ids(owner.stored())).toEqual(["a", "resumed"]);
+    one.loop.stop();
   });
 
   it("writes no first document while the owner's list fails", async () => {

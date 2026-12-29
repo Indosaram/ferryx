@@ -110,8 +110,8 @@ export async function followOwnerSession(
 }
 
 /** What the owner says about a pane its session list does not show. */
-async function ownerPaneState(
-  owner: PairedOwnerAdapter,
+export async function ownerPaneState(
+  owner: Pick<PairedOwnerAdapter, "session">,
   lostSessionId: string,
   daemonEpoch: string | null | undefined,
 ): Promise<{ replacement: string } | "present" | "exited" | "closed" | "gone"> {

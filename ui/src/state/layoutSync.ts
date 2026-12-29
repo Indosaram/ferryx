@@ -1253,8 +1253,8 @@ export type LayoutSyncLoopOptions = {
   transport: LayoutSyncTransport;
   /** Host-local workspaces publish first; see `canSeed` for a paired client. */
   isPaired: boolean;
-  /** The sessions the document's owner lists; `null` or a rejection when it cannot say. */
-  ownerSessions?: () => Promise<OwnerSessionList | null>;
+  /** The sessions the document's owner lists; `null` or a rejection when it cannot say. `asked` are the doubted ones. */
+  ownerSessions?: (asked: ReadonlySet<string>) => Promise<OwnerSessionList | null>;
   /** Whether a session's end is on record; proof that it is gone, whatever the owner's list says. */
   hasEnded?: (backendSessionId: string) => boolean;
   /** Whether the owner takes its first document from a paired client; `null` while not known yet. */
@@ -1340,8 +1340,8 @@ const MAX_UNANSWERED_PUTS = 8;
 const MAX_REBASES = 4;
 /** The longest wait before an owner that could not list its sessions is asked again. */
 const MAX_UNDECIDED_RETRY_MS = 30_000;
-/** Incomplete session lists after which a first document is written from what they do name. */
-const MAX_INCOMPLETE_LISTS = 5;
+/** How long a first document waits for a complete list before it is written from this window's named panes. */
+const INCOMPLETE_LIST_WAIT_MS = 15_000;
 
 /** Failures that mean the document's owner was not reached, so the edit is still worth sending. */
 const CONNECTION_LOSS_CODES: ReadonlySet<unknown> = new Set([
@@ -1410,8 +1410,16 @@ export type OwnerLayoutSession = {
   providerSession?: AgentProviderSession | null;
 };
 
-/** Rows prove that a session is there; only a complete list proves that one is not. */
-export type OwnerSessionList = { rows: readonly OwnerLayoutSession[]; complete: boolean };
+/** Rows name the sessions there are; only a complete list proves that one is not. */
+export type OwnerSessionList = {
+  rows: readonly OwnerLayoutSession[];
+  complete: boolean;
+  /**
+   * The asked sessions whose end the owner recorded. With it, a missing session is no proof: an owner
+   * that lost its records misses panes that this window still has to settle and may resume.
+   */
+  ended?: ReadonlySet<string>;
+};
 
 /**
  * A pane the owner keeps: a failed or interrupted restore still shows its notice and Retry. A
@@ -1794,8 +1802,8 @@ export function createLayoutSyncLoop({
   let rebases = 0;
   // Attempts in a row that the owner's answer left undecided.
   let undecided = 0;
-  // Incomplete lists that held back the first document.
-  let incompleteLists = 0;
+  // When an incomplete list first held back the first document.
+  let incompleteSince: number | null = null;
   // Puts not answered since the last recorded document: the owner may have saved any of them.
   let unanswered: SentLayout[] = [];
   let lastMine: SharedTab[] = resume?.mine ?? [];
@@ -1826,7 +1834,7 @@ export function createLayoutSyncLoop({
   function record(doc: SharedLayout) {
     known = doc;
     unanswered = [];
-    if (doc.revision > 0) incompleteLists = 0;
+    if (doc.revision > 0) incompleteSince = null;
   }
 
   /** This window's own earlier write: what it showed then is what its edits since differ from. */
@@ -1879,21 +1887,21 @@ export function createLayoutSyncLoop({
   ): Promise<Rebased | null> {
     const before = localDocument();
     if (before === null) return null;
-    let ask = false;
+    const questioned = new Set<string>();
     const doubtful = (key: string) => check || doubted.has(key);
     const presume = (key: string, session: string): Existence => {
       if (!doubtful(key)) return "live";
       if (hasEnded(session)) return "gone";
       // Without a list the owner itself drops what it closed.
       if (!ownerSessions) return "live";
-      ask = true;
+      questioned.add(session);
       return "unknown";
     };
     const offered = unanswered.flatMap((sent) => sent.mine);
     const presumed = mergeLayouts({ base, seen, mine: before, offered, theirs, isLocalId, confirm: presume });
-    if (!ownerSessions || later || (!ask && !seed)) return { merged: presumed, mine: before, owner: null, confirm: presume };
+    if (!ownerSessions || later || (questioned.size === 0 && !seed)) return { merged: presumed, mine: before, owner: null, confirm: presume };
 
-    const listing = ownerSessions().then((list) => {
+    const listing = ownerSessions(questioned).then((list) => {
       healthy("sessions");
       return list;
     }, (error: unknown) => {
@@ -1918,11 +1926,11 @@ export function createLayoutSyncLoop({
       if (hasEnded(session)) return "gone";
       // A pane opened since is new; one that only got its id since is asked about again.
       if (!asked.has(session)) return listedFor.has(key) ? "unknown" : "live";
+      if (owner?.ended) return owner.ended.has(session) ? "gone" : "unknown";
       return owner?.complete ? "gone" : "unknown";
     };
     const merged = mergeLayouts({ base, seen, mine, offered, theirs, isLocalId, confirm, currentId });
-    // What an incomplete list does name runs all the same.
-    if (seed && owner) {
+    if (seed && owner?.complete) {
       const tabs = withUnplacedSessions(merged.tabs, merged.tabs, owner);
       return { merged: { ...merged, tabs, view: withUnplacedSessions(merged.view, merged.tabs, owner) }, mine, owner, confirm };
     }
@@ -1992,16 +2000,22 @@ export function createLayoutSyncLoop({
     if (stopped || !rebased) return;
     const { merged, mine } = rebased;
     const { tabs } = merged;
-    if (first && !rebased.owner?.complete) {
-      // An owner may never get to a complete list. Then the panes its list does name are published;
-      // the others stay in this window and are asked about again.
-      if (rebased.owner) incompleteLists += 1;
-      if (!rebased.owner || incompleteLists < MAX_INCOMPLETE_LISTS || tabs.length === 0) {
+    if (first && rebased.owner?.complete) {
+      incompleteSince = null;
+      if (tabs.length === 0) {
+        if (merged.unconfirmed.size > 0) retryUndecided();
+        return;
+      }
+    } else if (first) {
+      // An owner may never get to a complete list. Then the panes shown here that its list names are
+      // published; the others stay in this window and are asked about again.
+      if (rebased.owner) incompleteSince ??= Date.now();
+      if (!rebased.owner || incompleteSince === null || tabs.length === 0
+        || Date.now() - incompleteSince < INCOMPLETE_LIST_WAIT_MS) {
         retryUndecided();
         return;
       }
     }
-    if (first && tabs.length === 0) return;
     // The daemon already holds exactly this document. Revision 0 is always published once: it
     // is the document a paired client waits for before it can show anything at all.
     if (base && base.revision > 0 && same(tabs, baseTabs)) {
