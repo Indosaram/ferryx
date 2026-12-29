@@ -53,7 +53,7 @@ export interface DesktopChatRequests {
   readonly resolvePrompt: { readonly params: { readonly promptId: string; readonly screenRevision: string }; readonly data: unknown };
   readonly control: { readonly params: DesktopChatControlParams; readonly data: unknown };
   readonly payload: { readonly params: { readonly ref: string }; readonly data: ReferencePayloadResult };
-  readonly image: { readonly params: { readonly ref: string }; readonly data: ReferenceImageResponse };
+  readonly image: { readonly params: { readonly ref: string; readonly thumbnail: boolean }; readonly data: ReferenceImageResponse };
   readonly workspaceFiles: { readonly params: { readonly q: string; readonly limit: number }; readonly data: ReferenceWorkspaceFilesResponse };
   readonly queue: { readonly params: SendQueueParams; readonly data: SendQueueData };
 }

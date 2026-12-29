@@ -49,6 +49,9 @@ pub struct ReferenceChatReadQuery {
     /// Opaque payload or image ref. Only the payload and image routes read it.
     #[serde(default, rename = "ref")]
     pub payload_ref: Option<String>,
+    /// Asks the image route for a small preview instead of the original picture.
+    #[serde(default)]
+    pub thumbnail: Option<bool>,
     /// Case-insensitive substring query for workspace-files search.
     #[serde(default)]
     pub q: Option<String>,
@@ -172,6 +175,8 @@ pub fn desktop_reference_read_query(
         #[serde(default, rename = "ref", alias = "payloadRef", alias = "imageRef")]
         payload_ref: Option<String>,
         #[serde(default)]
+        thumbnail: Option<bool>,
+        #[serde(default)]
         q: Option<String>,
     }
     let params = match &request.params {
@@ -201,6 +206,7 @@ pub fn desktop_reference_read_query(
         cursor_stream: params.cursor.map(|cursor| cursor.stream_id),
         after,
         payload_ref: params.payload_ref,
+        thumbnail: params.thumbnail,
         q: params.q,
     })
 }

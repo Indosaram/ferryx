@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::{panic::AssertUnwindSafe, time::Duration};
 use tokio_tungstenite::{
     client_async,
-    tungstenite::{client::IntoClientRequest, error::ProtocolError, Error, Message},
+    tungstenite::{client::IntoClientRequest, Message},
 };
 
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -65,7 +65,7 @@ async fn timeout_message(socket: &mut Socket) -> Option<Message> {
 }
 
 #[test]
-fn continuous_pty_overflow_cancels_pending_upgraded_socket_and_reconnects() {
+fn continuous_pty_overflow_catches_up_a_pending_upgraded_socket() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -88,7 +88,7 @@ fn continuous_pty_overflow_cancels_pending_upgraded_socket_and_reconnects() {
 async fn overflow_case() -> Option<(tempfile::TempDir, std::thread::Result<()>)> {
     if supervisor::run(
         module_path!(),
-        "continuous_pty_overflow_cancels_pending_upgraded_socket_and_reconnects",
+        "continuous_pty_overflow_catches_up_a_pending_upgraded_socket",
     )
     .await
     {
@@ -153,7 +153,6 @@ async fn overflow_case() -> Option<(tempfile::TempDir, std::thread::Result<()>)>
         assert!(!progress.borrow().dropped, "connection must stay alive under backpressure before overflow release");
         let release_backend = backend.clone();
         let release_id = id.to_owned();
-        let cancellation_start = tokio::time::Instant::now();
         tokio::task::spawn_blocking(move || release_backend.write_input(&release_id, b"RELEASE\n"))
             .await
             .unwrap()
@@ -163,64 +162,52 @@ async fn overflow_case() -> Option<(tempfile::TempDir, std::thread::Result<()>)>
         let mut lagged = 0u64;
         // Only the closing marker is certain to arrive: a receiver that lags behind 64 MiB loses the
         // oldest chunks. The same shell prints it after `read` returned, so it proves the release.
-        let (cancellation, _marker) = tokio::join!(
-            async {
-                let dropped = tokio::time::timeout(Duration::from_secs(5), progress.wait_for(|state| state.dropped)).await;
-                let elapsed = cancellation_start.elapsed();
-                (dropped, elapsed)
-            },
-            async {
-                let marker = tokio::time::timeout(DRAIN_BUDGET, async {
-                    loop {
-                        match raw.recv().await {
-                            Ok(chunk) => {
-                                raw_bytes += chunk.bytes.len();
-                                marker_tail.extend_from_slice(&chunk.bytes);
-                                let mut offset = 0;
-                                let mut drained = false;
-                                while let Some(pos) = marker_tail[offset..].iter().position(|&b| b == b'A') {
-                                    let candidate = offset + pos;
-                                    let slice = &marker_tail[candidate..];
-                                    if slice.starts_with(b"A10_DRAINED:END") {
-                                        drained = true;
-                                        break;
-                                    }
-                                    offset = candidate + 1;
-                                }
-                                if drained { break; }
+        let marker = tokio::time::timeout(DRAIN_BUDGET, async {
+            loop {
+                match raw.recv().await {
+                    Ok(chunk) => {
+                        raw_bytes += chunk.bytes.len();
+                        marker_tail.extend_from_slice(&chunk.bytes);
+                        let mut offset = 0;
+                        let mut drained = false;
+                        while let Some(pos) = marker_tail[offset..].iter().position(|&b| b == b'A') {
+                            let candidate = offset + pos;
+                            let slice = &marker_tail[candidate..];
+                            if slice.starts_with(b"A10_DRAINED:END") {
+                                drained = true;
+                                break;
                             }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => { lagged += skipped; continue; }
-                            Err(e) => panic!("PTY marker broadcast receive failed after {raw_bytes} bytes: {e:?}; tail={:?}", String::from_utf8_lossy(&marker_tail)),
+                            offset = candidate + 1;
                         }
-                        if marker_tail.len() > 128 { marker_tail.drain(..marker_tail.len() - 128); }
+                        if drained { break; }
                     }
-                }).await;
-                if marker.is_err() {
-                    let published = backend.output_hub().session_published_bytes(id).unwrap_or_default();
-                    let delta = published.saturating_sub(pre_published);
-                    panic!("PTY marker timeout: release_input=ok lagged={lagged} raw_bytes={raw_bytes} published_delta={delta} tail={:?}", String::from_utf8_lossy(&marker_tail));
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => { lagged += skipped; continue; }
+                    Err(e) => panic!("PTY marker broadcast receive failed after {raw_bytes} bytes: {e:?}; tail={:?}", String::from_utf8_lossy(&marker_tail)),
                 }
-            },
-        );
-        let (transport, cancellation_elapsed) = cancellation;
-        transport.unwrap().unwrap();
+                if marker_tail.len() > 128 { marker_tail.drain(..marker_tail.len() - 128); }
+            }
+        }).await;
+        if marker.is_err() {
+            let published = backend.output_hub().session_published_bytes(id).unwrap_or_default();
+            let delta = published.saturating_sub(pre_published);
+            panic!("PTY marker timeout: release_input=ok lagged={lagged} raw_bytes={raw_bytes} published_delta={delta} tail={:?}", String::from_utf8_lossy(&marker_tail));
+        }
+        assert!(!progress.borrow().dropped, "a viewer that fell behind keeps its connection");
         let post_published = backend.output_hub().session_published_bytes(id).expect("registered session");
         let delta = post_published.checked_sub(pre_published).expect("published byte counter must not regress");
         assert!(delta >= 64 * 1024 * 1024, "published byte delta ({delta}) must be at least 64 MiB");
-        assert!(cancellation_elapsed < Duration::from_secs(10), "not the read/write deadline");
-        // Classify only expected abrupt termination; other protocol errors fail.
+        // Reading again, the same socket finishes its pending frame and is caught up behind a gap.
         tokio::time::timeout(DEADLINE, async {
-            loop {
-                match held.next().await {
-                    None | Some(Ok(Message::Close(_))) => break,
-                    Some(Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake))) => break,
-                    Some(Err(Error::Io(error))) if matches!(error.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof) => break,
-                    Some(Err(error)) => panic!("unexpected transport/protocol failure: {error}"),
-                    Some(Ok(Message::Binary(frame))) => { decode_frame(&frame).expect("valid buffered terminal frame"); }
-                    Some(Ok(_)) => {}
+            let (mut caught_up, mut bytes) = (false, Vec::new());
+            while !(caught_up && bytes.windows(15).any(|part| part == b"A10_DRAINED:END")) {
+                let message = timeout_message(&mut held).await.expect("the held socket stays open");
+                if let Message::Binary(frame) = message {
+                    let frame = decode_frame(&frame).expect("valid terminal frame");
+                    caught_up |= matches!(frame.metadata, ferryx_lib::remote::terminal_wire::Metadata::Output { gap: Some(_), .. });
+                    bytes.extend_from_slice(frame.terminal_bytes);
                 }
             }
-        }).await.unwrap();
+        }).await.expect("caught up within deadline");
         assert_eq!(backend.get_session(id).unwrap().pid(), Some(original_pid));
         sibling.send(Message::Binary(b"printf '\\nA10_%s:%s:END\\n' SIBLING \"$$\"\r".to_vec().into())).await.unwrap();
         let proof = tokio::time::timeout(DEADLINE, async {
@@ -241,7 +228,7 @@ async fn overflow_case() -> Option<(tempfile::TempDir, std::thread::Result<()>)>
         let replay = decode_frame(&frame).unwrap();
         assert!(matches!(replay.metadata, ferryx_lib::remote::terminal_wire::Metadata::Replay { gap: Some(_), .. }));
         assert_eq!(backend.get_session(id).unwrap().pid(), Some(original_pid));
-        eprintln!("A10_OUTPUT_LIVE_SOCKET original_pid={original_pid} sibling_pid={proof} pty_bytes={delta} actual_tcp_pending=true server_transport_dropped=true before_deadline=true reconnect_cursor=0 reconnect_gap=true");
+        eprintln!("A10_OUTPUT_LIVE_SOCKET original_pid={original_pid} sibling_pid={proof} pty_bytes={delta} actual_tcp_pending=true same_socket_caught_up=true reconnect_cursor=0 reconnect_gap=true");
     }).catch_unwind().await;
     state.auth_manager.revoke_device("owner").unwrap();
     let mut cleanup = Vec::new();

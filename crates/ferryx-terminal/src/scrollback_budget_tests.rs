@@ -89,8 +89,8 @@ fn inactive_evicted_before_active() {
 
     let ceiling = budget.ceiling_bytes();
     assert!(
-        ceiling > MIN_SESSION_HISTORY_BYTES,
-        "7 sessions of 1.5 GiB exceed the floor each"
+        ceiling >= MIN_SESSION_HISTORY_BYTES,
+        "7 sessions of 1.5 GiB have at least the floor each"
     );
 
     // Every pane holds twice its share, as an imported handover can, so the daemon total is past
@@ -249,13 +249,14 @@ fn all_sessions_active_stays_within_budget() {
     );
 }
 
-/// (c) Floor exhaustion: every session sits at the 8 MiB floor, a further allocation is trimmed
+/// (c) Floor exhaustion: every session sits at the 5 MiB floor, a further allocation is trimmed
 /// back to the floor, and one more session is refused with the exact typed code - not by
 /// panicking and not by over-allocating.
 #[test]
 fn floor_exhaustion_refuses_typed() {
-    let budget_bytes = DEFAULT_SCROLLBACK_BUDGET_BYTES;
     let min_session_bytes = MIN_SESSION_HISTORY_BYTES;
+    // A whole number of floors, so the full house leaves no remainder.
+    let budget_bytes = max_concurrent_sessions(DEFAULT_SCROLLBACK_BUDGET_BYTES) * min_session_bytes;
     let (mut budget, ids) = budget_with_sessions(
         budget_bytes,
         min_session_bytes,

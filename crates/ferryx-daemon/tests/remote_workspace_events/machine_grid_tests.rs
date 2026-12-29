@@ -1314,3 +1314,66 @@ async fn machine_output_gap_replays_and_charges_full_history() {
 
     drop(attachment);
 }
+
+/// Publishes Kitty images worth several output budgets without yielding, so the socket's writer
+/// cannot take any of them before the budget overflows, then one marker line.
+fn flood_with_images(fixture: &MachineTestFixture, marker: &str) {
+    use crate::terminal::machine_output::MACHINE_OUTPUT_BYTES;
+    let hub = fixture.owner.terminal_service().output_hub();
+    let image = format!("\x1b_Ga=t,q=2,f=100,i=1;{}\x1b\\", "A".repeat(48 * 1024));
+    for _ in 0..4 * MACHINE_OUTPUT_BYTES / image.len() {
+        hub.publish(&fixture.session_id, image.clone().into_bytes())
+            .expect("publish image");
+    }
+    hub.publish(
+        &fixture.session_id,
+        format!("\r\n{marker}\r\n").into_bytes(),
+    )
+    .expect("publish marker");
+}
+
+#[tokio::test]
+async fn an_image_flood_resynchronizes_a_raw_viewer_on_the_same_socket() {
+    use crate::remote::terminal_wire::{decode_frame, Metadata, HARD_RESET};
+    let fixture = MachineTestFixture::new().await;
+    let path = format!(
+        "/api/v1/terminal/{}?daemonEpoch={}",
+        fixture.session_id, fixture.epoch
+    );
+    let mut socket = open_ws(fixture.server.addr, &path, Some(&fixture.token)).await;
+    let _ = read_attached_frame(&mut socket).await;
+    for marker in ["FLOOD_ONE_END", "FLOOD_TWO_END"] {
+        flood_with_images(&fixture, marker);
+        let frame = read_binary_frame_matching(&mut socket, |bytes| {
+            bytes
+                .windows(marker.len())
+                .any(|part| part == marker.as_bytes())
+        })
+        .await;
+        let frame = decode_frame(&frame).expect("output frame");
+        assert!(matches!(
+            frame.metadata,
+            Metadata::Output { gap: Some(_), .. }
+        ));
+        assert!(frame.terminal_bytes.starts_with(HARD_RESET));
+    }
+    socket.close(None).await.expect("close socket");
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn an_image_flood_keeps_a_grid_viewer_on_the_same_socket() {
+    let fixture = MachineTestFixture::new().await;
+    let path = format!(
+        "/api/v1/terminal/{}?daemonEpoch={}&render=grid",
+        fixture.session_id, fixture.epoch
+    );
+    let mut socket = open_ws(fixture.server.addr, &path, Some(&fixture.token)).await;
+    let _ = read_attached_frame(&mut socket).await;
+    for marker in ["GRID_ONE_END", "GRID_TWO_END"] {
+        flood_with_images(&fixture, marker);
+        read_grid_frame_matching(&mut socket, |frame| frame_contains_text(frame, marker)).await;
+    }
+    socket.close(None).await.expect("close socket");
+    fixture.stop().await;
+}

@@ -39,7 +39,8 @@ fn a_shim_runs_the_real_program_only_when_allowed() {
         &socket,
         &bin.clone().into_os_string(),
     )
-    .unwrap();
+    .unwrap()
+    .dir;
     assert!(
         !guards.join("gh").exists(),
         "no shim for a program not there"
