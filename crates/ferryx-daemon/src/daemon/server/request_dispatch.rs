@@ -52,6 +52,8 @@ pub fn prompt_answer_refusal(
 /// What [`DaemonServer::pane_gates`] decided for one request.
 struct PaneGates {
     peer_refusal: Option<DaemonResponse>,
+    /// The caller runs in a vault-off pane (or left one): what it spawns is vault-off too.
+    barred: bool,
     barred_listing: bool,
     vault_scope: Option<std::collections::HashSet<String>>,
 }
@@ -394,7 +396,7 @@ impl DaemonServer {
                     };
                     // One boxed future: each `.await` here adds to this loop's poll frame (see
                     // `DAEMON_WORKER_STACK_BYTES`).
-                    let PaneGates { peer_refusal, barred_listing, vault_scope } = Box::pin(self.pane_gates(
+                    let PaneGates { peer_refusal, barred, barred_listing, vault_scope } = Box::pin(self.pane_gates(
                         origin,
                         req.as_ref().ok(),
                         is_local,
@@ -4109,6 +4111,7 @@ impl DaemonServer {
         };
         PaneGates {
             peer_refusal,
+            barred,
             barred_listing,
             vault_scope,
         }
