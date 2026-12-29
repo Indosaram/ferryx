@@ -426,13 +426,7 @@ async fn goal_entry(pool: &SqlitePool, goal: GoalRow) -> Result<serde_json::Map<
     .bind(&goal.goal_id)
     .fetch_optional(pool)
     .await?;
-    let tokens: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(u.tokens), 0) FROM supervisor_run_usage u
-         JOIN supervisor_goal_runs r ON r.run_id = u.run_id WHERE r.goal_id = ?",
-    )
-    .bind(&goal.goal_id)
-    .fetch_one(pool)
-    .await?;
+    let tokens = usage_limits::of_goal(pool, &goal.goal_id).await?.known;
     // Parts this goal still waits for, by their plan key; other waits by their event.
     let waiting_on: Vec<String> = sqlx::query_scalar(
         "SELECT COALESCE(p.part_key, w.child_goal_id, w.event_key)
@@ -653,7 +647,7 @@ pub async fn view(
             .await?;
     let goal_limit = usage_limits::limit(pool, Scope::Goal).await?;
     let day_limit = usage_limits::limit(pool, Scope::Day).await?;
-    let tokens_today = usage_limits::used_today(pool, Utc::now()).await?;
+    let tokens_today = usage_limits::today(pool, Utc::now()).await?.known;
     let core = core_agent::load_settings(pool).await?;
     let status = match core_agent::installed() {
         Some(installed) => Some(
@@ -784,6 +778,29 @@ mod tests {
             .await
             .unwrap();
         pool
+    }
+
+    #[tokio::test]
+    async fn pane_turns_count_in_a_goal_s_tokens() {
+        let pool = fixture().await;
+        let parent = "00000000-0000-0000-0000-000000000001";
+        let child = "00000000-0000-0000-0000-000000000002";
+        goal(&pool, parent, "sv-parent", "waiting_children").await;
+        goal(&pool, child, "sv-child", "ready").await;
+        sqlx::query(
+            "INSERT INTO supervisor_goal_parts(child_goal_id, parent_goal_id, part_key, position, write_scope)
+             VALUES(?, ?, 'api', 0, '[]')",
+        )
+        .bind(child)
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+        usage_limits::record_turn(&pool, "m1", Some(child), "h", Some(40))
+            .await
+            .unwrap();
+        let listed = parents(&pool).await.unwrap();
+        assert_eq!(listed[0]["parts"][0]["tokens"], 40);
     }
 
     #[tokio::test]

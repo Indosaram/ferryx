@@ -28,7 +28,7 @@ pub struct PruneReport {
 
 /// Ledgers whose rows end by themselves, with the time column their age is read from and the
 /// condition under which a row is over.
-const SETTLED_LEDGERS: [(&str, &str, &str); 7] = [
+const SETTLED_LEDGERS: [(&str, &str, &str); 8] = [
     ("outbound_overflow", "created_at", "flushed_at IS NOT NULL"),
     // A post that shows a question is what a reply to it is read by, and one after an open
     // question says that a bare number is no longer for it.
@@ -43,7 +43,9 @@ const SETTLED_LEDGERS: [(&str, &str, &str); 7] = [
     ),
     ("judge_calls", "created_at", "1"),
     ("supervisor_model_calls", "created_at", "1"),
-    ("supervisor_run_usage", "updated_at", "1"),
+    // A pane turn's row (it names a harness) is what refuses a late retry of its message.
+    ("supervisor_run_usage", "updated_at", "harness IS NULL"),
+    ("supervisor_held_work", "held_at", "state = 'handed'"),
     ("report_suppressions", "created_at", "1"),
     ("owner_answer_obligations", "admitted_at", "1"),
 ];
@@ -354,6 +356,20 @@ mod tests {
         assert_eq!(outbox, vec![pending]);
         assert_eq!(receipts, vec![pending]);
         assert_eq!(parts, vec![pending]);
+    }
+
+    #[tokio::test]
+    async fn a_turn_recorded_before_cleanup_is_not_counted_again() {
+        use crate::supervisor::usage_limits::{record_turn, today};
+        let pool = crate::storage::memory().await.unwrap();
+        record_turn(&pool, "m1", None, "h", Some(40)).await.unwrap();
+        sqlx::query("UPDATE supervisor_run_usage SET updated_at = '2000-01-01T00:00:00Z'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        prune_older_than(&pool, 30, 14, Utc::now()).await.unwrap();
+        record_turn(&pool, "m1", None, "h", Some(40)).await.unwrap();
+        assert_eq!(today(&pool, Utc::now()).await.unwrap().total(), 0);
     }
 
     #[tokio::test]
