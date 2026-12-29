@@ -3,7 +3,8 @@
 //! (`remote/supervisor_chat_api.rs`).
 //!
 //! - An older app's chat turn, stream and outbox ops (`sendTurn`, `cancelTurn`, `resumeStream`,
-//!   `outboxList`, `outboxDiscard`) are refused `CHAT_TURN_RETIRED` here on every role.
+//!   `outboxList`, `outboxDiscard`) are refused here on every role, each as an older app reads
+//!   best ([`ops::retired_answer`]): a send as not sent, the outbox as absent.
 //! - Memory ops go to the local `MemoryBackend` on every role; they are never forwarded.
 //! - On the holder or an unleased daemon every other op runs on this machine's hub
 //!   ([`GenerationChatBackend`]) as the caller.
@@ -126,7 +127,7 @@ pub async fn dispatch(
     caller: ChatCaller,
 ) -> Result<Value, RequestFailure> {
     if op.is_retired_chat_turn() {
-        return Err(ops::turn_retired());
+        return Err(ops::retired_answer(&op));
     }
     if op.is_memory() {
         return route.memory.run(op).await;

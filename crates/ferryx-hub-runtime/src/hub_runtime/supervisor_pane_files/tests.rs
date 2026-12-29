@@ -437,3 +437,279 @@ fn every_type_is_listed_and_only_converted_ones_depend_on_the_computer() {
         convert::AVAILABLE
     );
 }
+
+/// Real rotated photos through this Mac's own decoder (finding C3-2): a HEIC, a JPEG and a TIFF
+/// written by ImageIO with each EXIF orientation come out upright in their pixels, at their size,
+/// with a TIFF's transparency kept in the PNG, and upright in the smaller JPEG too.
+#[cfg(target_os = "macos")]
+mod orientation {
+    use std::ffi::c_void;
+
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{NSData, NSDictionary, NSMutableData, NSNumber, NSString};
+
+    type Ref = *const c_void;
+
+    #[repr(C)]
+    struct Rect {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGColorSpaceCreateDeviceRGB() -> Ref;
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: Ref,
+            bitmap_info: u32,
+        ) -> Ref;
+        fn CGBitmapContextCreateImage(context: Ref) -> Ref;
+        fn CGContextDrawImage(context: Ref, rect: Rect, image: Ref);
+        fn CGImageGetWidth(image: Ref) -> usize;
+        fn CGImageGetHeight(image: Ref) -> usize;
+    }
+
+    #[link(name = "ImageIO", kind = "framework")]
+    unsafe extern "C" {
+        static kCGImagePropertyOrientation: &'static NSString;
+        fn CGImageSourceCreateWithData(data: &NSData, options: Ref) -> Ref;
+        fn CGImageSourceCreateImageAtIndex(source: Ref, index: usize, options: Ref) -> Ref;
+        fn CGImageDestinationCreateWithData(
+            data: &NSMutableData,
+            kind: &NSString,
+            count: usize,
+            options: Ref,
+        ) -> Ref;
+        fn CGImageDestinationAddImage(
+            destination: Ref,
+            image: Ref,
+            properties: &NSDictionary<NSString, AnyObject>,
+        );
+        fn CGImageDestinationFinalize(destination: Ref) -> bool;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(object: Ref);
+    }
+
+    /// A Core Foundation object this test created, released when dropped.
+    struct Owned(Ref);
+
+    impl Owned {
+        fn new(object: Ref) -> Self {
+            assert!(!object.is_null(), "a Core Graphics or ImageIO call returned nothing");
+            Self(object)
+        }
+    }
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            // SAFETY: UB category: FFI boundary UB.
+            // Runtime invariant: `self.0` is a non-null object returned by a Create call, owned
+            // by this value alone and released exactly once.
+            unsafe { CFRelease(self.0) }
+        }
+    }
+
+    /// `kCGImageAlphaPremultipliedLast`: RGBA bytes.
+    const RGBA: u32 = 1;
+    const W: usize = 64;
+    const H: usize = 32;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Color {
+        Red,
+        Green,
+        Blue,
+        White,
+        Clear,
+    }
+
+    impl Color {
+        fn rgba(self) -> [u8; 4] {
+            match self {
+                Color::Red => [255, 0, 0, 255],
+                Color::Green => [0, 255, 0, 255],
+                Color::Blue => [0, 0, 255, 255],
+                Color::White => [255, 255, 255, 255],
+                Color::Clear => [0, 0, 0, 0],
+            }
+        }
+
+        fn nearest(pixel: &[u8]) -> Color {
+            if pixel[3] < 128 {
+                return Color::Clear;
+            }
+            [Color::Red, Color::Green, Color::Blue, Color::White]
+                .into_iter()
+                .min_by_key(|color| {
+                    color
+                        .rgba()
+                        .iter()
+                        .zip(pixel)
+                        .map(|(want, got)| (i32::from(*want) - i32::from(*got)).pow(2))
+                        .sum::<i32>()
+                })
+                .expect("four colors")
+        }
+    }
+
+    /// The stored picture, before its orientation: red, green above blue, `corner`.
+    fn stored(x: usize, y: usize, corner: Color) -> Color {
+        match (x < W / 2, y < H / 2) {
+            (true, true) => Color::Red,
+            (false, true) => Color::Green,
+            (true, false) => Color::Blue,
+            (false, false) => corner,
+        }
+    }
+
+    /// The stored pixel an upright viewer shows at `(x, y)` for EXIF `orientation`.
+    fn shown_from(orientation: i32, x: usize, y: usize) -> (usize, usize) {
+        match orientation {
+            1 => (x, y),
+            2 => (W - 1 - x, y),
+            3 => (W - 1 - x, H - 1 - y),
+            4 => (x, H - 1 - y),
+            5 => (y, x),
+            6 => (y, H - 1 - x),
+            7 => (W - 1 - y, H - 1 - x),
+            8 => (W - 1 - y, x),
+            other => panic!("no EXIF orientation {other}"),
+        }
+    }
+
+    fn bitmap(pixels: &mut [u8], width: usize, height: usize) -> (Owned, Owned) {
+        // SAFETY: UB category: FFI boundary UB.
+        // Runtime invariant: `pixels` holds `width * height` RGBA pixels and outlives the
+        // returned context in every caller; the color space is released after the context.
+        unsafe {
+            let space = Owned::new(CGColorSpaceCreateDeviceRGB());
+            let context = Owned::new(CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast(),
+                width,
+                height,
+                8,
+                width * 4,
+                space.0,
+                RGBA,
+            ));
+            (context, space)
+        }
+    }
+
+    /// The stored picture written as `kind` (a type identifier) with EXIF `orientation`.
+    fn photo(kind: &str, orientation: i32, corner: Color) -> Vec<u8> {
+        let mut pixels: Vec<u8> = (0..W * H)
+            .flat_map(|at| stored(at % W, at / W, corner).rgba())
+            .collect();
+        let (context, _space) = bitmap(&mut pixels, W, H);
+        let out = NSMutableData::new();
+        let value = NSNumber::new_i32(orientation);
+        let value: &AnyObject = &value;
+        // SAFETY: UB category: FFI boundary UB.
+        // Runtime invariant: the context, image, destination and data are live for the calls;
+        // `kCGImagePropertyOrientation` is an ImageIO constant that lives for the process.
+        let written = unsafe {
+            let image = Owned::new(CGBitmapContextCreateImage(context.0));
+            let destination = Owned::new(CGImageDestinationCreateWithData(
+                &out,
+                &NSString::from_str(kind),
+                1,
+                std::ptr::null(),
+            ));
+            let properties = NSDictionary::from_slices(&[kCGImagePropertyOrientation], &[value]);
+            CGImageDestinationAddImage(destination.0, image.0, &properties);
+            CGImageDestinationFinalize(destination.0)
+        };
+        assert!(written, "{kind} could not be written on this Mac");
+        out.to_vec()
+    }
+
+    /// The pixels of `bytes` as stored, ignoring any orientation tag: (width, height, RGBA).
+    fn pixels_of(bytes: &[u8]) -> (usize, usize, Vec<u8>) {
+        let data = NSData::with_bytes(bytes);
+        // SAFETY: UB category: FFI boundary UB.
+        // Runtime invariant: `data` is live for the source's creation; the source and image are
+        // owned by the guards for the rest of the block.
+        let (image, width, height) = unsafe {
+            let source = Owned::new(CGImageSourceCreateWithData(&data, std::ptr::null()));
+            let image = Owned::new(CGImageSourceCreateImageAtIndex(source.0, 0, std::ptr::null()));
+            let (width, height) = (CGImageGetWidth(image.0), CGImageGetHeight(image.0));
+            (image, width, height)
+        };
+        let mut pixels = vec![0; width * height * 4];
+        let (context, _space) = bitmap(&mut pixels, width, height);
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: width as f64,
+            height: height as f64,
+        };
+        // SAFETY: UB category: FFI boundary UB.
+        // Runtime invariant: the context draws into `pixels`, which outlives it; `image` is live.
+        unsafe { CGContextDrawImage(context.0, rect, image.0) };
+        drop(context);
+        (width, height, pixels)
+    }
+
+    /// `bytes` shows the stored picture upright for `orientation` in its own pixels.
+    /// `corner` is None where the converted type cannot keep that quadrant (JPEG and clear).
+    fn assert_upright(bytes: &[u8], orientation: i32, corner: Option<Color>, what: &str) {
+        let (width, height, pixels) = pixels_of(bytes);
+        let size = if orientation >= 5 { (H, W) } else { (W, H) };
+        assert_eq!((width, height), size, "{what}: upright size");
+        for y in [height / 4, height * 3 / 4] {
+            for x in [width / 4, width * 3 / 4] {
+                let (sx, sy) = shown_from(orientation, x, y);
+                let want = if sx >= W / 2 && sy >= H / 2 {
+                    match corner {
+                        Some(corner) => corner,
+                        None => continue,
+                    }
+                } else {
+                    stored(sx, sy, Color::White)
+                };
+                let at = (y * width + x) * 4;
+                assert_eq!(
+                    Color::nearest(&pixels[at..at + 4]),
+                    want,
+                    "{what}: pixel ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_rotated_photo_comes_out_upright_at_its_size_with_its_transparency() {
+        for (kind, corner) in [
+            ("public.heic", Color::White),
+            ("public.jpeg", Color::White),
+            ("public.tiff", Color::Clear),
+        ] {
+            for orientation in 1..=8 {
+                let what = format!("{kind} orientation {orientation}");
+                let photo = photo(kind, orientation, corner);
+                let png = super::convert::to_readable(&photo, u64::MAX)
+                    .unwrap_or_else(|| panic!("{what}: not converted"));
+                assert_eq!(png.extension, "png", "{what}");
+                assert_upright(&png.bytes, orientation, Some(corner), &format!("{what} as PNG"));
+                // Below the PNG's size the JPEG attempts are made; the smallest comes back.
+                let limit = png.bytes.len() as u64 - 1;
+                let jpeg = super::convert::to_readable(&photo, limit)
+                    .unwrap_or_else(|| panic!("{what}: no JPEG"));
+                assert_eq!(jpeg.extension, "jpg", "{what}");
+                let kept = Some(corner).filter(|corner| *corner != Color::Clear);
+                assert_upright(&jpeg.bytes, orientation, kept, &format!("{what} as JPEG"));
+            }
+        }
+    }
+}

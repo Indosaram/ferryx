@@ -356,7 +356,7 @@ impl SupervisorGatewayBridge for HubSupervisorGatewayBridge {
             )
             .route(
                 "/api/v1/supervisor/chat/threads/{id}/turns",
-                post(supervisor_chat_api::http_chat_turn_retired),
+                post(supervisor_chat_api::http_chat_send_retired),
             )
             .route(
                 "/api/v1/supervisor/chat/threads/{id}/turns/{requestId}/cancel",
@@ -368,7 +368,7 @@ impl SupervisorGatewayBridge for HubSupervisorGatewayBridge {
             )
             .route(
                 "/api/v1/supervisor/chat/outbox",
-                get(supervisor_chat_api::http_chat_turn_retired),
+                get(supervisor_chat_api::http_chat_outbox_retired),
             )
             .route(
                 "/api/v1/supervisor/chat/pane",
@@ -380,7 +380,7 @@ impl SupervisorGatewayBridge for HubSupervisorGatewayBridge {
             )
             .route(
                 "/api/v1/supervisor/chat/outbox/{requestId}",
-                delete(supervisor_chat_api::http_chat_turn_retired),
+                delete(supervisor_chat_api::http_chat_outbox_retired),
             )
             .route(
                 "/api/v1/supervisor/harnesses",
