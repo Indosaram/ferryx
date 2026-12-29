@@ -2,7 +2,6 @@ pub use ferryx_hub_supervisor::chat::*;
 
 pub mod approval;
 pub mod buttons;
-pub mod claims;
 pub mod commands;
 pub mod debounce;
 pub mod discord;

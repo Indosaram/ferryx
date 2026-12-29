@@ -1754,11 +1754,13 @@ impl Messages {
             "소유자가 슈퍼바이저를 멈춰 두었습니다. 소유자가 다시 시작하면 이 메시지를 이어서 처리합니다.",
             "The owner stopped the supervisor. This message is taken up once the owner starts it again.",
         );
-        let id = crate::chat::reply::enqueue(&mut *tx, session, &notice, true)
+        let queued = crate::chat::reply::enqueue_reply(&mut *tx, session, &notice)
             .await
             .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
         tx.commit().await?;
-        crate::chat::reply::post_queued(&self.pool, id, session).await;
+        if let Some(id) = queued {
+            crate::chat::reply::post_queued(&self.pool, id, session).await;
+        }
         Ok(())
     }
 
@@ -1793,10 +1795,10 @@ impl Messages {
                     "소유자의 확인을 기다리고 있습니다. 소유자가 답하면 이어서 진행합니다.",
                     "This is waiting for the owner. It goes on once the owner answers.",
                 );
-                let id = crate::chat::reply::enqueue(&mut *tx, session, &notice, true)
+                crate::chat::reply::enqueue_reply(&mut *tx, session, &notice)
                     .await
-                    .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
-                Some((id, session.clone()))
+                    .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?
+                    .map(|id| (id, session.clone()))
             }
             _ => None,
         };
@@ -2093,9 +2095,17 @@ async fn post(
         return Ok(None);
     };
     let text = reply_text(state, outcome, detail);
-    let outbox_id = crate::chat::reply::enqueue(&mut *conn, &session, &text, true)
+    let queued = crate::chat::reply::enqueue_reply(&mut *conn, &session, &text)
         .await
         .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
+    let Some(outbox_id) = queued else {
+        // A reply that says nothing (`[SILENT]`) is not posted; its stored result stays.
+        sqlx::query("UPDATE supervisor_messages SET post_state = 'none' WHERE request_id = ?")
+            .bind(&row.request_id)
+            .execute(&mut *conn)
+            .await?;
+        return Ok(None);
+    };
     sqlx::query(
         "UPDATE supervisor_messages SET post_state = 'posted', outbox_id = ? WHERE request_id = ?",
     )
