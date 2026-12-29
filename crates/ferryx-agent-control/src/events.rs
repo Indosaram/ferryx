@@ -3784,7 +3784,10 @@ mod tests {
         tokio::time::advance(horizon * 2).await;
         assert!(!bus.input_observed("pane", 0, horizon));
         bus.note_input_answered("pane", "g1-q");
-        assert!(bus.input_observed("pane", 0, horizon), "the answers continued g1-q's turn");
+        assert!(
+            bus.input_observed("pane", 0, horizon),
+            "the answers continued g1-q's turn"
+        );
 
         // Keys that are not an answer may start a turn of their own.
         bus.note_input("pane", Some("next"));
