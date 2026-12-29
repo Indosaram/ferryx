@@ -439,8 +439,11 @@ async fn sweep_commitments(pool: &SqlitePool) {
                 let Some(outbox_id) = follow_up.outbox_id else {
                     continue;
                 };
-                let (channel, thread) = split_commitment_thread_ref(&follow_up.thread_ref);
-                let session = SessionKey::new("slack", None::<String>, channel, thread, "owner");
+                // The message route keys a promise by its conversation; older rows by Slack thread.
+                let session = SessionKey::from_storage_key(&follow_up.thread_ref).unwrap_or_else(|_| {
+                    let (channel, thread) = split_commitment_thread_ref(&follow_up.thread_ref);
+                    SessionKey::new("slack", None::<String>, channel, thread, "owner")
+                });
                 if let Err(error) = crate::owner_alert::post_queued(
                     pool,
                     outbox_id,
@@ -944,14 +947,19 @@ async fn owner_commitment_reply(config: &SlackTurnConfig, pool: &SqlitePool, adm
     let Some(thread) = reply_thread_ts(&admitted.event) else {
         return;
     };
-    let thread_ref = commitment_thread_ref(&admitted.channel, Some(thread));
     let judge = crate::judge::Judge::from_config(crate::judge::typesafe_from_env());
-    match crate::commitments::owner_reply(pool, &judge, &thread_ref, &admitted.text).await {
-        Ok(closed) if !closed.is_empty() => {
-            tracing::info!(count = closed.len(), "owner called off commitments");
+    // Promises the message route recorded, then those of older rows keyed by Slack thread.
+    for thread_ref in [
+        reply_session(&admitted.channel, Some(thread)).storage_key(),
+        commitment_thread_ref(&admitted.channel, Some(thread)),
+    ] {
+        match crate::commitments::owner_reply(pool, &judge, &thread_ref, &admitted.text).await {
+            Ok(closed) if !closed.is_empty() => {
+                tracing::info!(count = closed.len(), "owner called off commitments");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "owner reply was not checked against commitments"),
         }
-        Ok(_) => {}
-        Err(error) => tracing::warn!(%error, "owner reply was not checked against commitments"),
     }
 }
 

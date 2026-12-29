@@ -2014,11 +2014,49 @@ impl Messages {
         for (outbox_id, key) in posted {
             // A post that fails stays in the outbox, whose retry sends it once.
             crate::chat::reply::post_queued(&self.pool, outbox_id, &key).await;
+            self.track_commitments(outbox_id, &key).await;
         }
         self.deliver_pending(session).await?;
         self.settled.send_modify(|count| *count = count.wrapping_add(1));
         self.wake.notify_one();
         Ok(())
+    }
+
+    /// Records a promise the reply in outbox row `outbox_id` makes ("I will report when it is
+    /// done") in the commitment ledger, keyed by the conversation `key`, so its overdue
+    /// follow-up is posted there; a reply that delivers an open promise closes it. A ledger that
+    /// cannot be written is logged: the reply itself is already queued.
+    async fn track_commitments(&self, outbox_id: i64, key: &SessionKey) {
+        let text: Option<String> =
+            match sqlx::query_scalar("SELECT text FROM chat_outbox WHERE id = ?")
+                .bind(outbox_id)
+                .fetch_optional(&self.pool)
+                .await
+            {
+                Ok(text) => text,
+                Err(error) => {
+                    tracing::warn!(%error, outbox_id, "a reply was not read for its commitments");
+                    return;
+                }
+            };
+        let Some(text) = text else {
+            return;
+        };
+        let judge = crate::judge::Judge::from_config(crate::judge::typesafe_from_env());
+        let thread_ref = key.storage_key();
+        if let Err(error) = crate::commitments::track(
+            &self.pool,
+            &judge,
+            &key.channel_id,
+            &thread_ref,
+            &format!("outbox:{outbox_id}"),
+            &text,
+            chrono::Utc::now(),
+        )
+        .await
+        {
+            tracing::warn!(%error, outbox_id, "the commitments of a reply were not recorded");
+        }
     }
 
     /// Hands the settled app replies of `session` to the subscribers and marks them posted.
