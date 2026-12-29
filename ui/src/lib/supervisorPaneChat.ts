@@ -147,16 +147,16 @@ export function originLabel(surface: string): string {
   return SURFACES[surface] ?? surface;
 }
 
-/** The record behind each row the hub typed. A row without a request id gets none. */
+/** The records behind each row the hub typed, in order. A row without a request id gets none. */
 export function recordsByRow(
-  rows: readonly { readonly id: string; readonly requestId?: string }[],
+  rows: readonly { readonly id: string; readonly requestIds?: readonly string[] }[],
   records: readonly SupervisorMessageRecord[],
-): ReadonlyMap<string, SupervisorMessageRecord> {
+): ReadonlyMap<string, readonly SupervisorMessageRecord[]> {
   const byRequest = new Map(records.map((record) => [record.requestId, record]));
-  const found = new Map<string, SupervisorMessageRecord>();
+  const found = new Map<string, readonly SupervisorMessageRecord[]>();
   for (const row of rows) {
-    const record = row.requestId === undefined ? undefined : byRequest.get(row.requestId);
-    if (record) found.set(row.id, record);
+    const mine = (row.requestIds ?? []).flatMap((id) => byRequest.get(id) ?? []);
+    if (mine.length > 0) found.set(row.id, mine);
   }
   return found;
 }

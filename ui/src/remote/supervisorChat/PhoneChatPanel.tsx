@@ -72,10 +72,15 @@ const WIDE_HEADER_BUTTON =
 
 /** The pill's sentence: where chat runs, or where sends wait while the holder is unreachable. */
 export function chatRouteText(route: PhoneChatRoute): string {
-  const holder = route.holder?.label ?? "Your supervisor's computer";
-  if (route.holderReachable && route.holder) return `Running on ${holder}`;
-  if (route.queueMachine) return `${holder} unreachable · ${route.queued} queued on ${route.queueMachine.label}`;
-  return `${holder} unreachable`;
+  const ko = resolveMailLanguage() === "ko";
+  const holder = route.holder?.label ?? (ko ? "수퍼바이저 컴퓨터" : "Your supervisor's computer");
+  if (route.holderReachable && route.holder) return ko ? `${holder}에서 실행 중` : `Running on ${holder}`;
+  if (route.queueMachine) {
+    return ko
+      ? `${holder} 연결 안 됨 · ${route.queueMachine.label}에 ${route.queued}개 대기`
+      : `${holder} unreachable · ${route.queued} queued on ${route.queueMachine.label}`;
+  }
+  return ko ? `${holder} 연결 안 됨` : `${holder} unreachable`;
 }
 
 export function PhoneChatPanel(props: PhoneChatPanelProps) {
@@ -143,7 +148,7 @@ function PhoneChatView({
   const closeSheet = (open: boolean) => {
     if (!open) setSheet(null);
   };
-  const holderLabel = routing.holder?.label ?? "your supervisor's computer";
+  const holderLabel = routing.holder?.label ?? (resolveMailLanguage() === "ko" ? "수퍼바이저 컴퓨터" : "your supervisor's computer");
   const buttonClass = wide ? WIDE_HEADER_BUTTON : cn(SHEET_BUTTON, fill && "bg-transparent px-2 text-chat-foreground-secondary");
   const openHarnessesSheet = () => {
     setInspectorTab("harnesses");
@@ -158,7 +163,7 @@ function PhoneChatView({
     }
   };
   const harnessButton = (
-    <button type="button" data-testid="phone-chat-open-harnesses" aria-label="Harnesses" onClick={openHarnessesSheet} className={buttonClass}>
+    <button type="button" data-testid="phone-chat-open-harnesses" aria-label={resolveMailLanguage() === "ko" ? "에이전트" : "Harnesses"} onClick={openHarnessesSheet} className={buttonClass}>
       <Cpu aria-hidden className="size-4" />
     </button>
   );
@@ -166,8 +171,8 @@ function PhoneChatView({
     <button
       type="button"
       data-testid="supervisor-details-toggle"
-      aria-label="Details"
-      title="Details"
+      aria-label={resolveMailLanguage() === "ko" ? "세부 정보" : "Details"}
+      title={resolveMailLanguage() === "ko" ? "세부 정보" : "Details"}
       aria-expanded={sheet === "inspector"}
       onClick={toggleInspector}
       className={cn(buttonClass, sheet === "inspector" && "bg-chat-row-hover text-chat-foreground")}
@@ -210,14 +215,14 @@ function PhoneChatView({
 
   return (
     <section
-      aria-label="Supervisor chat"
+      aria-label={resolveMailLanguage() === "ko" ? "수퍼바이저 채팅" : "Supervisor chat"}
       data-testid="phone-chat-panel"
       data-variant={variant}
       className={cn("flex min-w-0 flex-col gap-2", wide && !fill ? "mt-3" : null, fill && "min-h-0 flex-1 gap-0")}
     >
       {fill ? null : (
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <h2 className="min-w-0 flex-1 truncate px-1 text-phone-title font-semibold text-chat-foreground">Chat</h2>
+          <h2 className="min-w-0 flex-1 truncate px-1 text-phone-title font-semibold text-chat-foreground">{resolveMailLanguage() === "ko" ? "채팅" : "Chat"}</h2>
           {harnessButton}
         </div>
       )}
@@ -258,10 +263,10 @@ function PhoneChatView({
               {wide ? (
                 // The wide column has no room for more buttons: the menu must not leave the header.
                 <OverflowMenu
-                  label="More supervisor actions"
+                  label={resolveMailLanguage() === "ko" ? "수퍼바이저 메뉴" : "More supervisor actions"}
                   trigger={<Ellipsis aria-hidden className="size-4" />}
                   items={[
-                    { label: "Harnesses", icon: <Cpu aria-hidden className="size-3.5" />, onSelect: openHarnessesSheet },
+                    { label: resolveMailLanguage() === "ko" ? "에이전트" : "Harnesses", icon: <Cpu aria-hidden className="size-3.5" />, onSelect: openHarnessesSheet },
                     ...menuItems,
                   ]}
                 />
@@ -289,7 +294,7 @@ function PhoneChatView({
           computerLabel={holderLabel}
           readOnly={!routing.holderReachable}
           forceSheet
-          title={sheet === "harnesses" ? "Harnesses" : "Details"}
+          title={sheet === "harnesses" ? (resolveMailLanguage() === "ko" ? "에이전트" : "Harnesses") : resolveMailLanguage() === "ko" ? "세부 정보" : "Details"}
           testId={sheet === "harnesses" ? "phone-chat-harness-sheet" : "supervisor-details"}
           variant={surfaceVariant}
         />

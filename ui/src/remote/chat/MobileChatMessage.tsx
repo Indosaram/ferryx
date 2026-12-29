@@ -108,8 +108,8 @@ export interface MobileChatMessageProps {
   headerSlot?: React.ReactNode;
   /** Optional footer rendered below the turn body and action bar (e.g. runtime stamp, turn error). */
   footerSlot?: React.ReactNode;
-  /** The hub message this row was typed for. */
-  requestId?: string;
+  /** The hub messages this row was typed for. */
+  requestIds?: readonly string[];
   /** Optional test id for the outer turn element. */
   turnTestId?: string;
   /** Optional status attribute on the outer turn element (e.g. running/completed/error). */

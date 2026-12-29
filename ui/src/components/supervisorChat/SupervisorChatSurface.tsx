@@ -206,20 +206,30 @@ export function SupervisorChatSurface({
   }, [terminal]);
 
   const decorate = useCallback(
-    <Row extends { readonly id: string; readonly role: string; readonly content: string; readonly requestId?: string; readonly timestamp?: number | string }>(
+    <Row extends { readonly id: string; readonly role: string; readonly content: string; readonly requestIds?: readonly string[]; readonly timestamp?: number | string }>(
       rows: readonly Row[],
     ) => {
       const sent = recordsByRow(rows, records);
       const labelled = rows.map((row) => {
-        const record = sent.get(row.id);
-        if (!record) return row;
-        const note = record.state === "failed" ? labels.failed : record.state === "uncertain" ? labels.uncertain : null;
+        const mine = sent.get(row.id);
+        if (!mine) return row;
         return {
           ...row,
           footerSlot: (
-            <span data-testid="chat-message-origin" ref={record.requestId === focusRequest ? (node) => node?.scrollIntoView?.({ block: "center" }) : undefined} className="self-end px-1 text-[11px] text-chat-foreground-secondary">
-              {labels.via} {originLabel(record.origin.surface)}
-              {note ? ` · ${note}` : ""}
+            <span className="flex flex-col self-end px-1 text-[11px] text-chat-foreground-secondary">
+              {mine.map((record) => {
+                const note = record.state === "failed" ? labels.failed : record.state === "uncertain" ? labels.uncertain : null;
+                return (
+                  <span
+                    key={record.requestId}
+                    data-testid="chat-message-origin"
+                    ref={record.requestId === focusRequest ? (node) => node?.scrollIntoView?.({ block: "center" }) : undefined}
+                  >
+                    {labels.via} {originLabel(record.origin.surface)}
+                    {note ? ` · ${note}` : ""}
+                  </span>
+                );
+              })}
             </span>
           ),
         };

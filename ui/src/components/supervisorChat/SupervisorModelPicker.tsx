@@ -19,6 +19,15 @@ const EFFORT_LABELS: Readonly<Record<string, string>> = {
   max: "Max",
   ultra: "Ultra",
 };
+const KO_EFFORT_LABELS: Readonly<Record<string, string>> = {
+  minimal: "최소",
+  low: "낮음",
+  medium: "보통",
+  high: "높음",
+  xhigh: "매우 높음",
+  max: "최대",
+  ultra: "울트라",
+};
 
 /** A harness the composer offers, and what its logo is found by. */
 const KO: Readonly<Record<string, string>> = {
@@ -76,7 +85,7 @@ export function resolveEffort(model: HarnessModelView | null, picked: string | n
 
 /** How an effort level (spelled as the CLI takes it) reads in the composer; null is the model's own choice. */
 export function effortLabel(effort: string | null): string {
-  return effort === null ? tr("Default") : (EFFORT_LABELS[effort] ?? effort);
+  return effort === null ? tr("Default") : ((resolveMailLanguage() === "ko" ? KO_EFFORT_LABELS : EFFORT_LABELS)[effort] ?? effort);
 }
 
 export function contextLabel(tokens: number | undefined): string | null {

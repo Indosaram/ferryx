@@ -14,9 +14,9 @@ const record = (requestId: string, text: string, surface: string): SupervisorMes
 
 describe("supervisor pane chat", () => {
   it("labels rows by request id only", () => {
-    const rows = [{ id: "a", requestId: "1" }, { id: "b" }];
-    const found = recordsByRow(rows, [record("1", "status?", "slack")]);
-    expect(found.get("a")?.requestId).toBe("1");
+    const rows = [{ id: "a", requestIds: ["1", "2"] }, { id: "b" }];
+    const found = recordsByRow(rows, [record("1", "status?", "slack"), record("2", "and?", "phone")]);
+    expect(found.get("a")?.map((item) => item.origin.surface)).toEqual(["slack", "phone"]);
     expect(found.has("b")).toBe(false);
   });
 
