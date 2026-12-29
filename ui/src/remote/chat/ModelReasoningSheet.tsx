@@ -32,6 +32,11 @@ export const HARNESS_CATALOG: readonly HarnessDescriptor[] = Object.values(
   label: spec.label,
 }));
 
+/** The agents do not all fit on a phone's width: the open one is brought into view. */
+function revealTab(tab: HTMLButtonElement | null): void {
+  tab?.scrollIntoView?.({ block: "nearest", inline: "center" });
+}
+
 export function HarnessIcon({
   id,
   className = "size-4",
@@ -75,6 +80,24 @@ export const REASONING_EFFORTS = [
 
 export type ReasoningEffortId = (typeof REASONING_EFFORTS)[number]["id"];
 
+/** The slider stop nearest to the level a running agent reports, or null for a level it has no stop for. */
+export function sheetEffortFor(level: string | null | undefined): ReasoningEffortId | null {
+  switch (level) {
+    case "minimal":
+    case "low":
+      return "low";
+    case "medium":
+      return "standard";
+    case "high":
+      return "high";
+    case "xhigh":
+    case "max":
+      return "max";
+    default:
+      return null;
+  }
+}
+
 const PERMISSION_OPTIONS: readonly { readonly id: ChatPermissionMode; readonly label: string }[] = [
   { id: "full-access", get label() { return tr("Full access", "전체 접근"); } },
   { id: "auto", get label() { return tr("Auto", "자동"); } },
@@ -114,6 +137,8 @@ export type ModelReasoningSheetProps = {
   readonly selectedModelId: string | null;
   readonly selectedEffort: ReasoningEffortId;
   readonly selectedPermissionMode: ChatPermissionMode;
+  /** The shown agent is running and cannot change its own mode, so the choice starts with the next chat. */
+  readonly permissionAppliesToNextChat?: boolean;
   readonly liveModels?: readonly ChatModelInfo[];
   readonly liveHarnessId?: HarnessId | null;
   readonly loadingModels?: boolean;
@@ -131,6 +156,7 @@ export function ModelReasoningSheet({
   selectedModelId,
   selectedEffort,
   selectedPermissionMode,
+  permissionAppliesToNextChat = false,
   liveModels = [],
   liveHarnessId = null,
   loadingModels = false,
@@ -271,6 +297,9 @@ export function ModelReasoningSheet({
 
       {currentPermission ? (
         <div className="relative flex items-center justify-end border-t border-chat-border/50 pt-2">
+          {permissionAppliesToNextChat ? (
+            <span className="mr-auto text-xs text-chat-foreground-secondary">{tr("For your next chat", "다음 대화에 적용")}</span>
+          ) : null}
           {permissionMenuOpen ? (
             <>
               <button
@@ -369,6 +398,7 @@ export function ModelReasoningSheet({
                 role="tab"
                 data-testid={`harness-tab-${harness.id}`}
                 aria-selected={harness.id === activeHarness.id}
+                ref={harness.id === activeHarness.id ? revealTab : undefined}
                 onClick={() => {
                   setFavoritesOnly(false);
                   onSelectHarness(harness.id);

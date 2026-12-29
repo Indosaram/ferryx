@@ -6,6 +6,7 @@ import { hubRequestIds, turnWithoutHubContext } from "./hubContext";
 import { formatReferenceDuration } from "../remote/chat/MobileChatComponents";
 import type { MobileChatMessageProps } from "../remote/chat/MobileChatMessage";
 import { collapseAgentFailures, collapseAgentFailureTurns } from "../remote/chat/agentFailure";
+import { referenceSentWords } from "../remote/chat/referenceFiles";
 import type { ReferencePayloadResult } from "../remote/chat/referencePayload";
 import {
   REFERENCE_OUTCOME_UNKNOWN_CODE,
@@ -261,9 +262,10 @@ export function desktopChatUniqueIds(messages: readonly MobileChatMessageProps[]
   });
 }
 
-/** Confirmed user turns with exactly this text; a pending echo retires once the count grows. */
+/** Confirmed user turns with exactly these words, staged files aside; a pending echo retires once the count grows. */
 export function desktopChatUserTextCount(turns: readonly ReferenceTurn[], text: string): number {
-  return turns.filter((turn) => turn.role === "user" && turnText(turnWithoutHubContext(turn)).trim() === text).length;
+  const words = referenceSentWords(text);
+  return turns.filter((turn) => turn.role === "user" && referenceSentWords(turnText(turnWithoutHubContext(turn))) === words).length;
 }
 
 export function desktopChatRestoreDraft(current: string, text: string): string {

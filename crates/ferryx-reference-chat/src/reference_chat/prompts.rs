@@ -482,7 +482,9 @@ impl ReferencePromptAnswers {
             );
         }
 
-        // The screen as it is now: the revision the card was rendered from is checked against it.
+        // The screen as it is now. Its revision may differ from the card's: a timer or a spinner
+        // beside a waiting card moves the screen every second, so the card's own id is what is
+        // checked below.
         let fresh = match screen.read_screen(request.target).await {
             Ok(snapshot) => snapshot,
             Err(message) => {
@@ -500,19 +502,12 @@ impl ReferencePromptAnswers {
                 REFERENCE_PROMPT_GAP_MESSAGE,
             );
         }
-        if fresh.revision != request.payload.screen_revision {
-            return refused(
-                ScopeErrorCode::RequestConflict,
-                true,
-                REFERENCE_PROMPT_STALE_SCREEN_MESSAGE,
-            );
-        }
-
         // The card is detected again on the screen as it is now: every family's registry is
         // refreshed, and the card the user answered must still be the card on the screen.
         // The pane's own agent, never the card's: a card read on another pane must pass this
         // pane's trust rule again.
         let agent = request.agent;
+        let screen_revision = fresh.revision;
         let mut screen_text = fresh.text;
         let detected =
             detect_reference_prompt_card_in_session(agent, &screen_text, &request.session);
@@ -731,7 +726,7 @@ impl ReferencePromptAnswers {
         mark_reference_prompt_answered(
             session_id(request),
             &request.payload.prompt_id,
-            &request.payload.screen_revision,
+            &screen_revision,
         );
         // OmO (maho) moves a form answered with typed text to its Submit tab, where it waits for
         // one more Enter; an option it submits by itself. The typed answer is only given once the
@@ -1702,6 +1697,7 @@ mod tests {
             ReferencePromptFamily::Aider => SCREEN_FAMILY_CAPTURES[5].1,
             ReferencePromptFamily::Gjc => SCREEN_FAMILY_CAPTURES[6].1,
             ReferencePromptFamily::Cursor => SCREEN_FAMILY_CAPTURES[10].1,
+            ReferencePromptFamily::Antigravity => SCREEN_FAMILY_CAPTURES[11].1,
             ReferencePromptFamily::Kimi => return None,
         })
     }
@@ -1734,7 +1730,7 @@ mod tests {
                 );
             }
         }
-        for agent in ["prime-agent", "droid", "antigravity", "agy"] {
+        for agent in ["prime-agent", "droid"] {
             for screen in [
                 CLAUDE_QUESTION,
                 CODEX_MENU,
@@ -1757,7 +1753,7 @@ mod tests {
     }
 
     /// The live approval/question captures of every screen-read family, by the agent that drew it.
-    const SCREEN_FAMILY_CAPTURES: [(&str, &str); 11] = [
+    const SCREEN_FAMILY_CAPTURES: [(&str, &str); 12] = [
         (
             "opencode",
             include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/opencode/prompt/approval.screen"),
@@ -1796,6 +1792,10 @@ mod tests {
             "cursor",
             include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/cursor/prompt/approval.screen"),
         ),
+        (
+            "antigravity",
+            include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/antigravity/prompt/approval.screen"),
+        ),
     ];
 
     #[test]
@@ -1826,8 +1826,21 @@ mod tests {
     #[test]
     fn no_agent_reads_another_agents_live_capture() {
         let agents = [
-            "claude", "codex", "omo", "omp", "pi", "opencode", "copilot", "cline", "crush", "grok",
-            "aider", "kimi", "gjc", "cursor",
+            "claude",
+            "codex",
+            "omo",
+            "omp",
+            "pi",
+            "opencode",
+            "copilot",
+            "cline",
+            "crush",
+            "grok",
+            "aider",
+            "kimi",
+            "gjc",
+            "cursor",
+            "antigravity",
         ];
         for (owner, screen) in SCREEN_FAMILY_CAPTURES {
             for agent in agents {
@@ -1842,7 +1855,16 @@ mod tests {
         }
         // And no new family reads the reference families' own fixtures.
         for agent in [
-            "opencode", "copilot", "cline", "crush", "grok", "aider", "kimi", "gjc", "cursor",
+            "opencode",
+            "copilot",
+            "cline",
+            "crush",
+            "grok",
+            "aider",
+            "kimi",
+            "gjc",
+            "cursor",
+            "antigravity",
         ] {
             for screen in [
                 CLAUDE_QUESTION,
@@ -2117,10 +2139,10 @@ mod tests {
             reference_key_step_bytes(&ReferenceKeyStep::typed("feat/x")).unwrap(),
             b"feat/x".to_vec()
         );
-        // the key that opens a folded form is carried, and it is not the bare Up
+        // the key that opens a folded form is carried as one sequence, and it is not the bare Up
         assert_eq!(
             reference_key_bytes(REFERENCE_OMO_OPEN_FORM_KEY),
-            Some(b"\x1b\x1b[A".as_slice())
+            Some(b"\x1b[1;3A".as_slice())
         );
         assert_ne!(
             reference_key_bytes(REFERENCE_OMO_OPEN_FORM_KEY),
@@ -2992,7 +3014,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_screen_that_moved_since_the_card_was_rendered_is_refused_with_nothing_sent() {
+    async fn a_screen_that_moved_around_the_same_card_still_takes_the_answer() {
         let prompt = detect_reference_prompt("claude", CLAUDE_QUESTION).expect("a claude card");
         let target = target("sess-1");
         let writer = RecordingWriter::new();
@@ -3002,7 +3024,7 @@ mod tests {
         moved.revision = "rev-2".to_string();
         let reader = ScriptedScreen::many(vec![Ok(moved)]);
         let answers = ReferencePromptAnswers::new();
-        let payload = payload(&prompt.id, REVISION, option(1));
+        let payload = payload(&prompt.id, REVISION, option(0));
         let request = ReferenceAnswerRequest {
             target: &target,
             request_id: "req-1",
@@ -3013,12 +3035,12 @@ mod tests {
             alive: &alive(),
         };
         let outcome = answer_once(&answers, &request, &step, &reader, &writer, &clock).await;
-        assert_not_typed(&outcome, ScopeErrorCode::RequestConflict);
-        assert_eq!(
-            outcome.wire_message(),
-            Some(REFERENCE_PROMPT_STALE_SCREEN_MESSAGE)
+        assert!(
+            matches!(outcome, ReferenceInputOutcome::Accepted { .. }),
+            "{:?}",
+            outcome.wire_message()
         );
-        assert!(writer.log().is_empty(), "a stale card types nothing");
+        assert!(!writer.log().is_empty(), "the answer reached the pane");
     }
 
     #[tokio::test]
@@ -3269,7 +3291,7 @@ mod tests {
         let log = writer.text();
         assert_eq!(
             log.first().map(String::as_str),
-            Some("\u{1b}\u{1b}[A"),
+            Some("\u{1b}[1;3A"),
             "the folded form is opened with the route's own key: {log:?}"
         );
         assert!(
@@ -3325,7 +3347,7 @@ mod tests {
         );
         assert_eq!(
             writer.text(),
-            vec!["\u{1b}\u{1b}[A".to_string()],
+            vec!["\u{1b}[1;3A".to_string()],
             "only the open key went out, and the refusal says so"
         );
         assert!(
@@ -3453,7 +3475,7 @@ mod tests {
         let outcome = answer_once(&answers, &request, &step, &reader, &writer, &clock).await;
         assert_eq!(
             writer.text(),
-            vec!["\u{1b}\u{1b}[A".to_string()],
+            vec!["\u{1b}[1;3A".to_string()],
             "only the open key went out"
         );
         assert!(
@@ -3841,6 +3863,7 @@ mod tests {
             request_id: "submit-1",
             payload: &submit_payload,
             bracketed_paste: &|| false,
+            pasted_images: &[],
             blocked_prompt: None,
             arrived_at_ms: clock.now(),
             last_typed_at_ms: None,

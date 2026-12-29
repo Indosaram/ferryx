@@ -2,6 +2,8 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RegisteredProject } from "./lib/tauri";
 import type { RegisteredRemoteProject } from "./lib/remoteProject";
+import { resetAttentionStoreForTests, setAttentionSnapshotForTests } from "./lib/attentionStore";
+import { EMPTY_ATTENTION_SNAPSHOT, type AttentionItem } from "./lib/attentionTypes";
 
 const deletion = vi.hoisted(() => ({
   createPairedWorktreeActions: vi.fn(), previewDelete: vi.fn(), deleteSafe: vi.fn(),
@@ -530,6 +532,36 @@ describe("App paired desktop shell", () => {
       expect(legacy.session.backendSessionId).toBe("backend-1");
       await act(async () => { split.props!.onSetPaneView!(legacyTab, legacy.leafId, "chat"); });
       expect(leafOf(legacyTab).view).toBe("terminal");
+    });
+
+    it("enters chat on a pane whose agent only the attention feed has named so far", async () => {
+      readyHostA();
+      seed([paired], paired.workspaceId);
+      native.spawnTerminalDetailed.mockImplementation(async (request: { cwd?: string }) => {
+        const sessionId = `daemon-session:${native.spawnTerminalDetailed.mock.calls.length}`;
+        return { sessionId, daemonEpoch: "epoch", session: { sessionId, incarnation: `life:${sessionId}`,
+          cwd: request.cwd ?? remote.repoRoot, cols: 80, rows: 24, running: true } };
+      });
+      await mount();
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Select paired worktree" })); });
+      const tab = split.props!.layout.activeTabId!;
+      const { leafId, session } = leafOf(tab);
+      expect(session.agentType ?? null).toBeNull();
+      await act(async () => { split.props!.onSetPaneView!(tab, leafId, "chat"); });
+      expect(leafOf(tab).view).toBe("terminal");
+
+      const item: AttentionItem = {
+        key: { type: "session", hostId: "host-a", backendSessionId: session.backendSessionId! }, kind: "completed", shelf: "center",
+        status: { type: "active" }, title: "maho finished", body: "", agentLabel: "maho", createdAtMs: 1, updatedAtMs: 1,
+        bannerShown: true, muted: false,
+      };
+      try {
+        await act(async () => { setAttentionSnapshotForTests({ ...EMPTY_ATTENTION_SNAPSHOT, revision: 1, items: [item], center: [item] }); });
+        await act(async () => { split.props!.onSetPaneView!(tab, leafId, "chat"); });
+        expect(leafOf(tab).view).toBe("chat");
+      } finally {
+        resetAttentionStoreForTests();
+      }
     });
 
     it("has the chat tip say a pane not bound yet is connecting and only a pane bound some other way must be reopened", async () => {

@@ -278,6 +278,8 @@ export function SupervisorChatSurface({
         const row = heldId !== null && heldIds.has(heldId)
           ? {
               ...shown,
+              // The holder never took it, even though this device accepted it.
+              pending: true,
               pendingLabel: supervisorHeldBubbleText(language),
               footerSlot: (
                 <button
@@ -550,6 +552,8 @@ export function SupervisorChatSurface({
           <DesktopChatPane
             key={selected}
             session={paneSession}
+            // The hub reads its sessions itself; the agent's name may not be known yet.
+            readsWithoutAgent
             visible
             active={active}
             transport={transport}

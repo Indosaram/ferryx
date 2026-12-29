@@ -268,9 +268,13 @@ impl DaemonSessionService {
             provider.launcher = Some(crate::daemon::protocol::AgentLauncher::Mhc);
         }
         let provider = &provider;
-        match ferryx_scope::agent_discovery::discover_agent_session(pid, agent).and_then(
-            |(found, source)| crate::daemon::server::binding_discovery(agent, found, source),
-        ) {
+        let discovered = crate::terminal::resume_cwd::discovery_names_the_pane(agent)
+            .then(|| ferryx_scope::agent_discovery::discover_agent_session(pid, agent))
+            .flatten()
+            .and_then(|(found, source)| {
+                crate::daemon::server::binding_discovery(agent, found, source)
+            });
+        match discovered {
             Some(discovered) if provider.id != discovered => {
                 return Err("AGENT_PROVIDER_MISMATCH".into());
             }
@@ -278,6 +282,14 @@ impl DaemonSessionService {
             // claude keeps no process-bound record of a fresh session (no open transcript, no id
             // in argv). Its proof is then the store-cwd check below, which it always gets because
             // it is not in MACHINE_RESUME_NO_CWD_PROOF.
+            // antigravity has neither proof: its own store must hold the conversation.
+            None if agent == "antigravity" => {
+                ferryx_foundation::runtime_paths::home_dir()
+                    .and_then(|home| {
+                        ferryx_scope::agent_discovery::antigravity_transcript(&home, &provider.id)
+                    })
+                    .ok_or("AGENT_TRANSCRIPT_UNVERIFIED")?;
+            }
             None if crate::daemon::server::provider_has_no_process_bound_session(
                 agent, provider,
             ) => {}

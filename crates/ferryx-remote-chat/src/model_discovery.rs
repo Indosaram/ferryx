@@ -23,7 +23,7 @@ use serde_json::Value;
 
 /// 256 KiB. Larger probe stdout is refused before it is parsed.
 pub const DISCOVERY_STDOUT_LIMIT: usize = 256 * 1024;
-/// 1 MiB. Upper bound for table-style model listings (`mhc --list-models`, `opencode models`)
+/// 1 MiB. Upper bound for table-style model listings (`opencode models`, the RPC answer of `mhc` and `omo`)
 /// whose full catalogs exceed 256 KiB.
 pub const TABLE_DISCOVERY_STDOUT_LIMIT: usize = 1024 * 1024;
 
@@ -43,6 +43,7 @@ pub const GROK_PROBE_PROGRAM: &str = "grok";
 pub const MAHO_PROBE_PROGRAM: &str = "mhc";
 pub const OMO_PROBE_PROGRAM: &str = "omo";
 pub const OPENCODE_PROBE_PROGRAM: &str = "opencode";
+pub const ANTIGRAVITY_PROBE_PROGRAM: &str = "agy";
 
 /// Claude `--print` stream-json `list_models` args, from Orca `buildClaudeModelListArgs()`
 /// at `b1b97e742fadd6c615192b26dd0678f59ec456eb` (`src/shared/claude-model-list-probe.ts`).
@@ -74,9 +75,14 @@ pub const CODEX_PROBE_ARGS: &[&str] = &[
 
 /// `grok models`. Orca `GROK_MODEL_LIST_ARGS` (`src/shared/grok-model-list-probe.ts`).
 pub const GROK_PROBE_ARGS: &[&str] = &["models"];
-pub const MAHO_PROBE_ARGS: &[&str] = &["--list-models"];
-pub const OMO_PROBE_ARGS: &[&str] = &["--list-models"];
+pub const MAHO_PROBE_ARGS: &[&str] = &["--mode", "rpc", "--no-session", "--no-mcp"];
+/// `omo` has no `--no-mcp` flag and exits on it.
+pub const OMO_PROBE_ARGS: &[&str] = &["--mode", "rpc", "--no-session"];
+/// Stdin for the `mhc` and `omo` probes; the CLI answers, reads end of input and exits.
+pub const PI_PROBE_STDIN: &str =
+    "{\"id\":\"ferryx-list-models\",\"type\":\"get_available_models\"}\n";
 pub const OPENCODE_PROBE_ARGS: &[&str] = &["models"];
+pub const ANTIGRAVITY_PROBE_ARGS: &[&str] = &["models"];
 
 /// Stdin for the Claude probe. The request id is [`CLAUDE_LIST_MODELS_REQUEST_ID`].
 pub fn claude_probe_stdin() -> String {
@@ -862,48 +868,36 @@ fn label_part(part: &str) -> String {
     out
 }
 
-pub fn parse_maho_list_models(stdout: &str) -> Result<DiscoveredModels, DiscoveryError> {
+/// The one `get_available_models` answer in the RPC stream of `mhc` or `omo`. Other lines are
+/// extension events. Unlike `--list-models`, which prints the whole catalog, this answer holds only
+/// the models whose provider has credentials, each with the thinking levels it accepts.
+pub fn parse_pi_available_models(stdout: &str) -> Result<DiscoveredModels, DiscoveryError> {
     if stdout.len() > TABLE_DISCOVERY_STDOUT_LIMIT {
         return Err(DiscoveryError::Oversized);
     }
-    let thinking = vec![
-        "off".to_string(),
-        "minimal".to_string(),
-        "low".to_string(),
-        "medium".to_string(),
-        "high".to_string(),
-        "xhigh".to_string(),
-        "max".to_string(),
-    ];
+    let listed = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|record| record["type"] == "response" && record["command"] == "get_available_models")
+        .ok_or(DiscoveryError::Empty)?;
     let mut models = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut saw_table_header = false;
-    for raw_line in stdout.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with("---") {
+    for model in listed["data"]["models"].as_array().into_iter().flatten() {
+        let (Some(provider), Some(name)) = (model["provider"].as_str(), model["id"].as_str())
+        else {
             continue;
-        }
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 2
-            && cols[0].eq_ignore_ascii_case("provider")
-            && cols[1].eq_ignore_ascii_case("model")
-        {
-            saw_table_header = true;
-            continue;
-        }
-        if !saw_table_header {
-            continue;
-        }
-        let id = if cols.len() >= 2 && !cols[0].contains('/') && !cols[1].starts_with('(') {
-            format!("{}/{}", cols[0], cols[1])
-        } else {
-            cols[0].to_string()
         };
+        let id = format!("{provider}/{name}");
         if seen.insert(id.clone()) {
             models.push(DiscoveredModel {
                 label: id.clone(),
                 id,
-                efforts: thinking.clone(),
+                efforts: model["supportedThinkingLevels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|level| level.as_str().map(str::to_string))
+                    .collect(),
             });
         }
     }
@@ -933,6 +927,51 @@ pub fn parse_opencode_models(stdout: &str) -> Result<DiscoveredModels, Discovery
                 id: line.to_string(),
                 label: line.to_string(),
                 efforts: Vec::new(),
+            });
+        }
+    }
+    if models.is_empty() {
+        return Err(DiscoveryError::Empty);
+    }
+    Ok(DiscoveredModels {
+        current: None,
+        models,
+        slash_commands: Vec::new(),
+    })
+}
+
+pub fn parse_antigravity_models(stdout: &str) -> Result<DiscoveredModels, DiscoveryError> {
+    let stdout = bounded(stdout)?;
+    let mut models = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line == "Fetching available models..." {
+            continue;
+        }
+        let Some((raw_id, raw_label)) = line.split_once('\t') else {
+            continue;
+        };
+        let id = raw_id.trim();
+        let label = raw_label.trim();
+        if id.is_empty() || label.is_empty() {
+            continue;
+        }
+        if seen.insert(id.to_string()) {
+            let efforts = if id.starts_with("claude") {
+                vec!["low".to_string(), "medium".to_string(), "high".to_string()]
+            } else {
+                vec![
+                    "low".to_string(),
+                    "medium".to_string(),
+                    "high".to_string(),
+                    "xhigh".to_string(),
+                ]
+            };
+            models.push(DiscoveredModel {
+                id: id.to_string(),
+                label: label.to_string(),
+                efforts,
             });
         }
     }
@@ -1230,35 +1269,33 @@ mod tests {
 
     #[test]
     fn maho_and_opencode_model_parsers_handle_real_output_and_limits() {
-        let maho_out = "provider   model\n---\nmahoquot   claude-opus-5-5\nopenai/gpt-5\n";
-        let maho = parse_maho_list_models(maho_out).expect("maho models");
+        let maho_out = concat!(
+            r#"{"type":"settings_source_selected","reason":"json-only"}"#,
+            "\n",
+            r#"{"type":"extension_ui_request","id":"1","method":"setStatus","statusText":null}"#,
+            "\n",
+            r#"{"id":"1","type":"response","command":"get_available_models","success":true,"data":{"models":[{"id":"gpt-6-luna","name":"GPT 6 Luna","provider":"mahoquot","supportedThinkingLevels":["off","low","high"]},{"id":"deepseek/deepseek-v4","provider":"mahoquot"},{"id":"gpt-6-luna","provider":"mahoquot"}]}}"#,
+            "\n",
+        );
+        let maho = parse_pi_available_models(maho_out).expect("maho models");
         assert_eq!(maho.models.len(), 2);
-        assert_eq!(maho.models[0].id, "mahoquot/claude-opus-5-5");
-        assert_eq!(maho.models[0].efforts.len(), 7);
-        assert_eq!(maho.models[1].id, "openai/gpt-5");
-        assert_eq!(
-            parse_maho_list_models("No models available. Run mhc auth login.\n"),
-            Err(DiscoveryError::Empty)
-        );
-        assert_eq!(parse_maho_list_models(""), Err(DiscoveryError::Empty));
-        assert_eq!(
-            parse_maho_list_models(&table_oversized()),
-            Err(DiscoveryError::Oversized)
-        );
-
-        let mut large_maho = String::from("provider                    model                                                           context  max-out  thinking  images\n");
-        for i in 0..2200 {
-            large_maho.push_str(&format!(
-                "alibaba-token-plan          model-catalog-entry-{i:04}-long-name-for-size-check               1M       131.1K   yes       yes   \n"
-            ));
+        assert_eq!(maho.models[0].id, "mahoquot/gpt-6-luna");
+        assert_eq!(maho.models[0].efforts, ["off", "low", "high"]);
+        assert_eq!(maho.models[1].id, "mahoquot/deepseek/deepseek-v4");
+        assert!(maho.models[1].efforts.is_empty());
+        for nothing in [
+            "",
+            "No models available. Run mhc auth login.\n",
+            r#"{"type":"response","command":"get_available_models","success":true,"data":{"models":[]}}"#,
+        ] {
+            assert_eq!(
+                parse_pi_available_models(nothing),
+                Err(DiscoveryError::Empty)
+            );
         }
-        assert!(large_maho.len() > DISCOVERY_STDOUT_LIMIT);
-        assert!(large_maho.len() <= TABLE_DISCOVERY_STDOUT_LIMIT);
-        let parsed_large_maho = parse_maho_list_models(&large_maho).expect("large maho catalog");
-        assert_eq!(parsed_large_maho.models.len(), 2200);
         assert_eq!(
-            parsed_large_maho.models[2199].id,
-            "alibaba-token-plan/model-catalog-entry-2199-long-name-for-size-check"
+            parse_pi_available_models(&table_oversized()),
+            Err(DiscoveryError::Oversized)
         );
 
         let oc_out = "anthropic/claude-sonnet-4\nopenai/gpt-5\nnot-a-model-header\n";
@@ -1282,5 +1319,24 @@ mod tests {
         assert!(large_oc.len() <= TABLE_DISCOVERY_STDOUT_LIMIT);
         let parsed_large_oc = parse_opencode_models(&large_oc).expect("large opencode catalog");
         assert_eq!(parsed_large_oc.models.len(), 4500);
+
+        let agy_out = "Fetching available models...\n\
+            gemini-helium-low\tGemini Helium (Low)\n\
+            gemini-helium-medium\tGemini Helium (Medium)\n\
+            gemini-pro-orchestrator\tGemini Pro Orchestrator\n\
+            claude-opus-5-5-thinking\tClaude Opus 5.5\n";
+        let agy = parse_antigravity_models(agy_out).expect("antigravity models");
+        assert_eq!(agy.models.len(), 4);
+        assert_eq!(agy.models[0].id, "gemini-helium-low");
+        assert_eq!(agy.models[0].label, "Gemini Helium (Low)");
+        assert_eq!(agy.models[0].efforts, ["low", "medium", "high", "xhigh"]);
+        assert_eq!(agy.models[2].id, "gemini-pro-orchestrator");
+        assert_eq!(agy.models[3].id, "claude-opus-5-5-thinking");
+        assert_eq!(agy.models[3].efforts, ["low", "medium", "high"]);
+        assert_eq!(parse_antigravity_models(""), Err(DiscoveryError::Empty));
+        assert_eq!(
+            parse_antigravity_models("Fetching available models...\n"),
+            Err(DiscoveryError::Empty)
+        );
     }
 }

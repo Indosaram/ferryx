@@ -70,7 +70,7 @@ export const ComposerStopButton: React.FC<{
         stopping
           ? "cursor-wait bg-chat-surface-raised text-chat-foreground-secondary opacity-80"
           : stopArmed
-            ? "bg-chat-danger text-chat-screen ring-2 ring-chat-danger/40 ring-offset-1 ring-offset-chat-composer-surface"
+            ? "!w-auto gap-1.5 bg-chat-danger px-3 text-chat-screen ring-2 ring-chat-danger/40 ring-offset-1 ring-offset-chat-composer-surface"
             : "bg-chat-foreground text-chat-screen hover:bg-chat-foreground/90",
       )}
     >
@@ -79,6 +79,7 @@ export const ComposerStopButton: React.FC<{
       ) : (
         <Square aria-hidden="true" className={cn(dc.composerStopIcon, "fill-current")} />
       )}
+      {stopArmed && !stopping ? <span className="whitespace-nowrap text-xs font-medium">{tr("Tap again", "한 번 더 탭")}</span> : null}
     </button>
   );
 };

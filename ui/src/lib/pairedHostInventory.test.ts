@@ -203,6 +203,32 @@ it("recovers paired machine features on window focus after startup missed the da
   expect(store.getState().hosts[hostId].online).toBe(true);
   unsubscribe();
 });
+it("a host event during the first read does not leave paired machine features off", async () => {
+  const { inventory, store, commands } = fixture();
+  const first = deferred<HostView[]>();
+  vi.mocked(commands.list).mockReturnValueOnce(first.promise);
+  const starting = inventory.refresh();
+  await inventory.handleNativeEvent({ type: "update", hostId, generation: "9", host: { ...view, online: false } });
+  first.resolve([view]);
+  await starting;
+  expect(store.getState().nativeStatus).toBe("ready");
+  expect(store.getState().machineFeaturesEnabled).toBe(true);
+});
+it("a first read that fails during a host event is still asked again on focus", async () => {
+  const { inventory, store, commands } = fixture();
+  const entered = deferred<void>();
+  let fail!: (error: Error) => void;
+  vi.mocked(commands.capabilities).mockImplementationOnce(() => {
+    entered.resolve();
+    return new Promise((_, reject) => { fail = reject; });
+  });
+  const starting = inventory.refresh();
+  await entered.promise;
+  await inventory.handleNativeEvent({ type: "update", hostId, generation: "9", host: view });
+  fail(new Error("daemon unavailable"));
+  await starting;
+  expect(store.getState().nativeStatus).toBe("unavailable");
+});
 it("out-of-order refresh cannot replace a newer response", async () => {
   const { inventory, store, commands } = fixture(); const old = deferred<HostView[]>();
   vi.mocked(commands.list).mockReturnValueOnce(old.promise);

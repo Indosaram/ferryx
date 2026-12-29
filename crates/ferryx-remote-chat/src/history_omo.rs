@@ -16,7 +16,8 @@
 //! process/session evidence selects a unique transcript under `<its agent dir>/sessions/
 //! <cwd-slug>/`. It writes omp's session shape, so `parseOmpTranscript` reads it."
 //! `conversation.ts` therefore dispatches `omo-transcript` through `parseTurns`'s
-//! non-Claude/non-Codex arm with `toolImages: false` and the caller's `taskTitles`.
+//! non-Claude/non-Codex arm with `toolImages: false` and the caller's `taskTitles`. Ferryx passes
+//! `true`: omo keeps its images inline, and `transcript_image` answers their refs.
 //!
 //! What this lane does NOT own: which file a pane's session lives in (that is the
 //! resolver's job — task 3 — and `omo.ts`'s `omoCandidates` / `heldSessionIds` /
@@ -42,10 +43,12 @@ use super::history_parse::{
     reference_parent_call_id, reference_push_orphan_result, reference_stamp_tool_call,
     reference_usage_from_object,
 };
+use super::history_pi::PI_USER_IMAGE_PREFIX;
+use super::prompt_omo::without_answer_frame;
 use super::types::{
-    ReferenceImageRef, ReferenceNativeHistoryKind, ReferencePart, ReferenceSkillActivity,
-    ReferenceSkillEvidence, ReferenceSkillStatus, ReferenceTaskResult, ReferenceTurn,
-    ReferenceTurnRole, ReferenceTurnSource,
+    ReferenceImageRef, ReferenceNativeHistoryKind, ReferencePart, ReferenceSessionSelection,
+    ReferenceSkillActivity, ReferenceSkillEvidence, ReferenceSkillStatus, ReferenceTaskResult,
+    ReferenceTurn, ReferenceTurnRole, ReferenceTurnSource,
 };
 
 /// Enough turns for a conversation. Upstream `MAX_TURNS`; a page reader passes `usize::MAX`
@@ -306,7 +309,7 @@ pub struct OmoToolResult {
 }
 
 /// The image of a result block, when it is one a chat shows.
-fn omo_image_of(value: &Value) -> Option<(String, String)> {
+fn omo_image_of(value: &Value) -> Option<String> {
     let image = Row::of(value);
     if image.string("type") != Some("image") {
         return None;
@@ -316,7 +319,7 @@ fn omo_image_of(value: &Value) -> Option<(String, String)> {
     {
         return None;
     }
-    Some((media_type.to_string(), image.string("data")?.to_string()))
+    Some(media_type.to_string())
 }
 
 /// One entry's tool results, with the images each carries.
@@ -345,13 +348,7 @@ pub fn omo_pi_results(message: &Value) -> Vec<OmoToolResult> {
             let id = block.string("toolCallId")?;
             let images = block
                 .array("content")
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(omo_image_of)
-                        .map(|(media_type, _)| media_type)
-                        .collect()
-                })
+                .map(|items| items.iter().filter_map(omo_image_of).collect())
                 .unwrap_or_default();
             Some(OmoToolResult {
                 id: id.to_string(),
@@ -841,9 +838,9 @@ fn runtime_turn(timestamp: Option<&str>, parts: Vec<ReferencePart>) -> Reference
 ///
 /// A direct port of upstream `parseOmpTranscript` with the arguments
 /// `conversation.ts`'s `parseTurns` uses for `omo-transcript`: `maxTurns` from the caller,
-/// `tool_images` false (only pi keeps a tool's images in the entry as base64; omo would
-/// carry refs nothing can answer), and `task_titles` as the caller's map so a title seen on
-/// an earlier page still names a task that ends on this one.
+/// `tool_images` as the caller's choice (a reader that can fetch image refs asks for them), and
+/// `task_titles` as the caller's map so a title seen on an earlier page still names a task that
+/// ends on this one.
 ///
 /// Adjacent assistant messages merge into one turn and toolCall parts adopt the output of
 /// the toolResult entry that answers them. An assistant message that stopped for good
@@ -939,8 +936,8 @@ pub fn parse_omo_transcript(
                     .join("\n"),
                 _ => String::new(),
             };
-            // image-only user parts have no text to show
-            if prompt.is_empty() {
+            let images = omo_user_images(&entry, &message);
+            if prompt.is_empty() && images.is_empty() {
                 continue;
             }
             // A skill invocation reads as what the user asked, the skill as a chip on it: not
@@ -956,13 +953,18 @@ pub fn parse_omo_transcript(
                     .map(|skill| format!("/skill:{}", skill.name))
                     .collect::<Vec<_>>()
                     .join(" "),
-                None => prompt.clone(),
+                None => without_answer_frame(&prompt).to_string(),
             };
-            let mut turn_parts = vec![ReferencePart::Text {
-                text: asked,
-                phase: None,
-                id: None,
-            }];
+            let asked = without_image_markers(asked, images.len());
+            let mut turn_parts = Vec::new();
+            if !asked.is_empty() {
+                turn_parts.push(ReferencePart::Text {
+                    text: asked,
+                    phase: None,
+                    id: None,
+                });
+            }
+            turn_parts.extend(images);
             if let Some(invocation) = &invocation {
                 turn_parts.extend(
                     invocation
@@ -1120,11 +1122,11 @@ pub fn omo_line_opens_turn(line: &str) -> bool {
     let Some(message) = omo_pi_message(&entry) else {
         return false;
     };
-    let message = Row::of(&message);
-    if message.string("role") != Some("user") {
+    let row = Row::of(&message);
+    if row.string("role") != Some("user") {
         return false;
     }
-    message
+    let has_text = row
         .array("content")
         .map(|items| {
             items.iter().any(|item| {
@@ -1133,7 +1135,76 @@ pub fn omo_line_opens_turn(line: &str) -> bool {
                     && part.string("text").is_some_and(|text| !text.is_empty())
             })
         })
-        .unwrap_or(false)
+        .unwrap_or(false);
+    has_text || !omo_user_images(&entry, &message).is_empty()
+}
+
+/// The text without the `[Image #n]` marks the TUI leaves where its pasted images were.
+fn without_image_markers(text: String, images: usize) -> String {
+    if images == 0 {
+        return text;
+    }
+    let marks = Regex::new(r"[ \t]*\[Image #\d+\][ \t]?").expect("static pattern");
+    marks.replacen(&text, images, "").trim().to_string()
+}
+
+/// The images a user pasted into one message, as refs the owning host resolves by entry id.
+fn omo_user_images(entry: &Value, message: &Value) -> Vec<ReferencePart> {
+    let Some(id) = Row::of(entry).string("id").filter(|id| !id.is_empty()) else {
+        return Vec::new();
+    };
+    Row::of(message)
+        .array("content")
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(omo_image_of)
+                .enumerate()
+                .map(|(index, media_type)| ReferencePart::Image {
+                    media_type,
+                    r#ref: format!("pi:{PI_USER_IMAGE_PREFIX}{id}:{index}"),
+                    id: None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The model and thinking level a session's newest records name.
+///
+/// A `/model` or `/thinking` writes its own record, and every answer repeats what it ran at, so
+/// the newest record that names one is what the session stands at.
+pub fn omo_session_selection(text: &str) -> ReferenceSessionSelection {
+    let mut selection = ReferenceSessionSelection::default();
+    for line in text.lines().rev() {
+        if selection.model.is_some() && selection.effort.is_some() {
+            break;
+        }
+        if !line.contains("_change\"") && !line.contains("\"assistant\"") {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let row = Row::of(&entry);
+        let (source, model_key) = match row.string("type") {
+            Some("model_change" | "thinking_level_change") => (row, "modelId"),
+            Some("message") if row.row("message").string("role") == Some("assistant") => {
+                (row.row("message"), "model")
+            }
+            _ => continue,
+        };
+        if selection.model.is_none() {
+            selection.model = source
+                .string("provider")
+                .zip(source.string(model_key))
+                .map(|(provider, model)| format!("{provider}/{model}"));
+        }
+        if selection.effort.is_none() {
+            selection.effort = source.string("thinkingLevel").map(str::to_string);
+        }
+    }
+    selection
 }
 
 /// The OmO history family entry point: bytes in, turns out.
@@ -1157,7 +1228,7 @@ pub fn parse_omo_history(
         ));
     }
     let mut titles: HashMap<String, String> = HashMap::new();
-    Ok(parse_omo_transcript(text, usize::MAX, false, &mut titles))
+    Ok(parse_omo_transcript(text, usize::MAX, true, &mut titles))
 }
 
 /// The frozen lane signature, so a dispatcher can hold the omo family as a value.
@@ -1941,6 +2012,77 @@ mod tests {
                 media_type: "image/png".into(),
                 r#ref: "pi:call-img:0".into()
             }]
+        );
+    }
+
+    #[test]
+    fn pasted_images_are_refs_and_an_image_only_prompt_opens_a_turn() {
+        let line = json!({
+            "type": "message", "id": "entry-1",
+            "message": {"role": "user", "content": [
+                {"type": "image", "mimeType": "image/svg+xml", "data": "AAA"},
+                {"type": "image", "mimeType": "image/png", "data": "AAA"}
+            ]}
+        })
+        .to_string();
+        let image = ReferencePart::Image {
+            media_type: "image/png".into(),
+            r#ref: "pi:user-message/entry-1:0".into(),
+            id: None,
+        };
+
+        assert!(omo_line_opens_turn(&line));
+        let turns = parse_omo_history(ReferenceNativeHistoryKind::Omo, &line).unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].role, ReferenceTurnRole::User);
+        assert_eq!(turns[0].parts, vec![image]);
+    }
+
+    #[test]
+    fn a_pasted_image_leaves_no_marker_in_the_text_and_plain_text_keeps_it() {
+        let text_of = |content: Value| {
+            let line = json!({
+                "type": "message", "id": "entry-1",
+                "message": {"role": "user", "content": content}
+            })
+            .to_string();
+            let turns = parse_omo_history(ReferenceNativeHistoryKind::Omo, &line).unwrap();
+            match &turns[0].parts[0] {
+                ReferencePart::Text { text, .. } => text.clone(),
+                other => panic!("expected text, got {other:?}"),
+            }
+        };
+        let image = json!({"type": "image", "mimeType": "image/png", "data": "AAA"});
+        assert_eq!(
+            text_of(json!([{"type": "text", "text": "what is this?[Image #1]"}, image])),
+            "what is this?"
+        );
+        assert_eq!(
+            text_of(json!([{"type": "text", "text": "print [Image #1]"}])),
+            "print [Image #1]"
+        );
+        assert_eq!(
+            text_of(json!([{"type": "text", "text": "[Answer to question call-1]\nPlan: Gamma"}])),
+            "Plan: Gamma"
+        );
+    }
+
+    #[test]
+    fn the_newest_record_names_the_session_model_and_thinking_level() {
+        let answered = r#"{"type":"message","message":{"role":"assistant","provider":"mahoquot","model":"old","thinkingLevel":"low","content":[]}}"#;
+        let model = r#"{"type":"model_change","provider":"mahoquot","modelId":"new"}"#;
+        let level = r#"{"type":"thinking_level_change","thinkingLevel":"high"}"#;
+
+        let selection = omo_session_selection(&[answered, model].join("\n"));
+        assert_eq!(selection.model.as_deref(), Some("mahoquot/new"));
+        assert_eq!(selection.effort.as_deref(), Some("low"));
+
+        let selection = omo_session_selection(&[answered, level].join("\n"));
+        assert_eq!(selection.model.as_deref(), Some("mahoquot/old"));
+        assert_eq!(selection.effort.as_deref(), Some("high"));
+        assert_eq!(
+            omo_session_selection(""),
+            ReferenceSessionSelection::default()
         );
     }
 

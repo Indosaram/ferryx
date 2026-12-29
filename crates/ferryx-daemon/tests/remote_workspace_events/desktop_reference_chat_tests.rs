@@ -243,6 +243,10 @@ async fn desktop_plain_shell_submit_is_refused_until_an_agent_is_present() {
         "{:?}",
         refused_released.body
     );
+    assert_eq!(
+        refused_released.body["error"]["details"]["cause"],
+        "noAgent"
+    );
 
     state
         .terminal_service

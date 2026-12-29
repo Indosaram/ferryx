@@ -1138,6 +1138,7 @@ async fn submit(
         request_id,
         payload: &payload,
         bracketed_paste: &bracketed,
+        pasted_images: &[],
         blocked_prompt: None,
         arrived_at_ms: clock.now_ms(),
         last_typed_at_ms: None,

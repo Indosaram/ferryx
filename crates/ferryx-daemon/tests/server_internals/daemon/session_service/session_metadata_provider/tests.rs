@@ -70,11 +70,12 @@ fn machine_admission_covers_process_bound_discovery_only() {
         "droid",
         "cline",
         "crush",
+        "antigravity",
     ] {
         assert!(machine_admits_agent(agent), "{agent} must be admitted");
     }
     // CWD/newest-transcript guesses, and agents with no discovery adapter at all.
-    for agent in ["antigravity", "opencode", "pi", "aider", ""] {
+    for agent in ["opencode", "pi", "aider", ""] {
         assert!(
             !machine_admits_agent(agent),
             "{agent} must stay unsupported"

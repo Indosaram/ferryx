@@ -337,7 +337,22 @@ pub fn adopt(
     request: NewPendingInput,
     now: u64,
 ) -> Result<PendingInput, String> {
-    open_new(existing, request, now, true)
+    open_new(existing.map(reopen_seen_again), request, now, true)
+}
+
+/// A card nobody tried to answer that was settled as gone, and that a read finds on the pane
+/// again, is the same open question: another reader of the pane missed it for one read. Left
+/// settled, no answer to it could ever be delivered.
+fn reopen_seen_again(mut record: PendingInput) -> PendingInput {
+    if record.attempt.is_none()
+        && record
+            .resolution
+            .as_ref()
+            .is_some_and(|resolution| resolution.outcome == "gone")
+    {
+        record.resolution = None;
+    }
+    record
 }
 
 /// Stamp the attempt for `request_id`, or say why this caller may not deliver.
