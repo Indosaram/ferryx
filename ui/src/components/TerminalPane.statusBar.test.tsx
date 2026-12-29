@@ -389,6 +389,18 @@ describe("TerminalPane docked status bar", () => {
     expect(screen.getAllByRole("button")).toEqual([screen.getByRole("button", { name: "Open new shell" })]);
   });
 
+  it.each([
+    ["spawnFailed", "This terminal could not be started again."],
+    ["processSurvived", "The previous process of this terminal is still running."],
+  ])("says an SSH pane its machine could not restore was not restored, and why (%s)", (reason, notice) => {
+    render(<TerminalPane session={heldPane({}, { ...heldSsh, lifecycle: "exited", remoteConnectionState: "expired",
+      continuity: { state: "failed", owned: true, reason } })} active onOpenNewShell={vi.fn()} />);
+    expect(screen.getByRole("heading")).toHaveTextContent("Session can't be restored");
+    expect(screen.getByTestId("pane-restore-failed")).toHaveTextContent(notice);
+    expect(screen.queryByText(/no longer running|another device/i)).toBeNull();
+    expect(screen.getAllByRole("button")).toEqual([screen.getByRole("button", { name: "Open new shell" })]);
+  });
+
   it("keeps the ordinary block for a machine that offers no takeover, and says so plainly for an SSH target", () => {
     const onRefresh = vi.fn((..._args: unknown[]) => () => undefined);
     const view = render(<TerminalPane session={heldPane({})} active onRefreshSessionIdentity={onRefresh} />);

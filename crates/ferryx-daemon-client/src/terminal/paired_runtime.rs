@@ -89,6 +89,9 @@ pub struct PairedSessionStatus {
     /// client may resume it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_on_target: Option<TargetPaneEnd>,
+    /// Set when the target still lists the pane but could not restore it, with the reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuity: Option<crate::daemon::protocol::PaneContinuity>,
 }
 
 /// What a target that restores its panes recorded about one it no longer has.
@@ -125,6 +128,7 @@ impl PairedSessionStatus {
             )),
             replacement: None,
             ended_on_target: None,
+            continuity: None,
         }
     }
 }
@@ -152,6 +156,7 @@ impl From<&PairedRecoveryOutcome> for PairedSessionStatus {
             failure,
             replacement: None,
             ended_on_target: None,
+            continuity: None,
         }
     }
 }

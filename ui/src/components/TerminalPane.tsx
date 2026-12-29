@@ -269,6 +269,8 @@ export function TerminalPane({
   const isSshDisconnected = isSshAutoRetryPaused ||
     (isSshSession && !isStartFailed && recoveryState?.phase !== "recovering" && recoveryState?.phase !== "blocked" && recoveryState?.phase !== "exited" && !isSpawning && (remoteState === "disconnected" || remoteState === "missing" || (!remoteState && (session.backendSessionId === null || session.lifecycle === "exited"))));
   const isSshExpired = isSshSession && recoveryState?.phase !== "recovering" && recoveryState?.phase !== "blocked" && !isSpawning && remoteState === "expired";
+  // The notice at the top of the pane says why.
+  const isSshRestoreFailed = isSshExpired && session.lifecycle === "exited" && isPaneEnded(session.continuity);
   const isSshLegacyLost = isSshSession && recoveryState?.phase !== "recovering" && recoveryState?.phase !== "blocked" && recoveryState?.phase !== "exited" && !isSpawning && remoteState === "legacyLost";
   const isRecoveryRecovering = recoveryState?.phase === "recovering";
   const isRecoveryBlocked = recoveryState?.phase === "blocked";
@@ -338,7 +340,7 @@ export function TerminalPane({
   const rawDescription =
     replacementError ??
     (isSshSession
-      ? isRecoveryBlocked || isSshReconnecting ? null : recoveryState?.reason ?? session.remoteFailure?.message ?? null
+      ? isRecoveryBlocked || isSshReconnecting || isSshRestoreFailed ? null : recoveryState?.reason ?? session.remoteFailure?.message ?? null
       : isRecoveryBlocked || isLocalReconnecting
         ? null
         : isAgentSession
@@ -1037,6 +1039,8 @@ export function TerminalPane({
                     ? "Remote session exited"
                     : isSshReconnecting
                   ? sshInstallTitle(sshInstallPhase) ?? "Reconnecting..."
+                  : isSshRestoreFailed
+                    ? "Session can't be restored"
                   : isSshExpired
                     ? "Remote session ended"
                     : isSshLegacyLost
@@ -1194,9 +1198,11 @@ export function TerminalPane({
                   </>
                 ) : isSshExpired ? (
                   <>
-                    <p className="min-w-0 break-words text-[12px] text-muted-foreground">
-                      The process is no longer running on the host.
-                    </p>
+                    {isSshRestoreFailed ? null : (
+                      <p className="min-w-0 break-words text-[12px] text-muted-foreground">
+                        The process is no longer running on the host.
+                      </p>
+                    )}
                     {onOpenNewShell ? (
                       <Button
                         type="button"

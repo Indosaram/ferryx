@@ -1,5 +1,5 @@
 import { getTerminalRemoteStatus, isStructuredIpcError, listTerminalSessions, onPairedHostPanesChanged, onTerminalRemoteStatus, retryTerminalRemoteSession } from "./tauri";
-import type { RemoteSessionStatusResponse, SshRecoveryStatus, TerminalRemoteStatus, TerminalSession } from "./types";
+import type { PairedSessionStatus, RemoteSessionStatusResponse, SshRecoveryStatus, TerminalRemoteStatus, TerminalSession } from "./types";
 import type { WorkspaceAction } from "../state/workspaceStore";
 import {
   RecoveryScheduler,
@@ -11,6 +11,17 @@ import {
   type RecoveryOutcome,
 } from "./sessionRecovery";
 import { noteRecovery } from "./recoveryPerf";
+
+/** The status of a paired proxy pane, with why its owner could not restore it. */
+export function pairedRecoveryStatus(sessionId: string, paired: PairedSessionStatus): SshRecoveryStatus {
+  // Only an owner that restores its panes answers `expired` with a `disconnected` failure. Without
+  // a recorded end the restore failed, and an older daemon does not say why.
+  const restoreFailed = paired.state === "expired" && paired.failure?.kind === "disconnected" && !paired.endedOnTarget;
+  return {
+    sessionId, state: paired.state, generation: paired.generation, failure: paired.failure, replayGap: null,
+    ...(restoreFailed ? { continuity: paired.continuity ?? { state: "failed", owned: true } } : {}),
+  };
+}
 
 /**
  * Consecutive failed automatic attempts after which SSH recovery stops fast-dialing a session.
@@ -142,7 +153,7 @@ export function startSshRecovery(options: {
     result.details
       ? { sessionId, state: result.details.state, generation: result.details.generation, failure: result.details.failure, replayGap: result.details.replayGap }
       : result.paired
-        ? { sessionId, state: result.paired.state, generation: result.paired.generation, failure: result.paired.failure, replayGap: null }
+        ? pairedRecoveryStatus(sessionId, result.paired)
         : { sessionId, state: result.legacyDirectSsh ? "legacyLost" : "missing", generation: 0, failure: null, replayGap: null };
   const noteProbe = (sessionId: string, result: RemoteSessionStatusResponse) =>
     noteRecovery(sessionId, "probe", { state: toStatus(sessionId, result).state, failureKind: toStatus(sessionId, result).failure?.kind });
