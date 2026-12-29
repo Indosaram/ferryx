@@ -1337,18 +1337,7 @@ impl PaneSessions {
                 row.title
             ),
         );
-        // Boxed as a `dyn Future + Send`: the alert runs the report gate, whose judge may start a
-        // model process, and `ensure` is awaited under Stop, owner commands and every messenger
-        // loop; inlined, that type nests past the compiler's Send check (E0275). Nothing here
-        // leads back into the message route, so this is depth, not recursion.
-        let alert: std::pin::Pin<
-            Box<dyn std::future::Future<Output = crate::error::Result<bool>> + Send + '_>,
-        > = Box::pin(crate::owner_alert::notify_owner(
-            &self.pool,
-            &self.owner_session,
-            &text,
-        ));
-        let told = alert.await;
+        let told = crate::owner_alert::notify_owner(&self.pool, &self.owner_session, &text).await;
         if !matches!(told, Ok(true)) {
             // Not taken (or not stored): the next look at the pane tells it again.
             self.told_dialogs
