@@ -358,7 +358,7 @@ async fn an_approval_kind_dialog_in_front_of_queued_work_is_a_start_dialog() {
     );
     tokio::time::pause();
     let began = tokio::time::Instant::now();
-    let ended = pane.follow(Some(START_DIALOG_BOUND * 3)).await.unwrap();
+    let ended = pane.follow(None).await.unwrap();
     let Ended::StartDialog(why) = ended else {
         panic!("the follow did not end on the dialog: {ended:?}");
     };
