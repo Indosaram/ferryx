@@ -1,6 +1,17 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { hideRolePane, parseRolePane, readHiddenRolePanes, rolePaneKey, rolePaneLabel, rolePanesBlockDelete, rolePanesKeepWorking, showRolePane } from "./rolePanes";
+import {
+  hideRolePane,
+  parseRolePane,
+  readHiddenRolePanes,
+  rememberRolePaneTitles,
+  resetRolePaneTitlesForTest,
+  rolePaneKey,
+  rolePaneLabel,
+  rolePanesBlockDelete,
+  rolePanesKeepWorking,
+  showRolePane,
+} from "./rolePanes";
 import { ROLE_PANES_HIDDEN_STORAGE_KEY } from "./storageKeys";
 
 describe("parseRolePane", () => {
@@ -79,5 +90,16 @@ describe("role panes in a worktree that is filed away or deleted", () => {
     expect(rolePanesBlockDelete(["Worker: a"], "ko")).toContain("작업이 끝난 뒤 삭제하세요");
     expect(rolePaneLabel({ role: "supervisor" }, null, "ko")).toBe("수퍼바이저");
     expect(rolePaneLabel({ role: "worker" }, "Studio", "ko")).toBe("워커 · Studio");
+  });
+});
+
+describe("readable channel names", () => {
+  beforeEach(() => resetRolePaneTitlesForTest());
+
+  it("names a channel pane by the title the hub's session list gives its address", () => {
+    expect(rolePaneLabel({ role: "channel", name: "slack:#eng" })).toBe("slack:#eng");
+    rememberRolePaneTitles([{ session: "eng", address: "slack:#eng", title: "#eng · Engineering" }]);
+    expect(rolePaneLabel({ role: "channel", name: "slack:#eng" })).toBe("#eng · Engineering");
+    expect(rolePaneLabel({ role: "supervisor" })).not.toBe("#eng · Engineering");
   });
 });

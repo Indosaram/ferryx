@@ -29,6 +29,7 @@ import {
 } from "../../lib/supervisorPaneChat";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { setSupervisorChatLink, useSupervisorChatLink } from "../../lib/supervisorChatLink";
+import { rememberRolePaneTitles } from "../../lib/rolePanes";
 import { SUPERVISOR_SERVED_BY } from "../../remote/chat/composer/draftStorage";
 import { resolveMailLanguage } from "../../mail/app/i18n/language";
 import { ChatDensityProvider } from "../../remote/chat/ChatDensityContext";
@@ -193,6 +194,7 @@ export function SupervisorChatSurface({
       const outdated = !list.ok && holderLacksPaneChat(list.error);
       if (list.ok) {
         setSessions(list.value.sessions);
+        rememberRolePaneTitles(list.value.sessions);
         const next = list.value.files ?? "older";
         setFiles((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
         await flushHeldMessages(client, language);

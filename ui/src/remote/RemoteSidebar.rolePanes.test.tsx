@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { RolePane } from "../lib/rolePanes";
+import { rememberRolePaneTitles, resetRolePaneTitlesForTest, type RolePane } from "../lib/rolePanes";
 import { phoneRolePaneKey } from "./phoneRolePanes";
 import { pinnedSupervisor, RemoteSidebar } from "./RemoteSidebar";
 import { sidebarModelFixture } from "./remoteSidebarTestUtils";
@@ -28,7 +28,10 @@ function machine(machineId: string, sessions: RemoteSessionInventoryEntry[]): Re
   };
 }
 
-afterEach(() => cleanup());
+afterEach(() => {
+  cleanup();
+  resetRolePaneTitlesForTest();
+});
 
 describe("pinnedSupervisor", () => {
   it("pins the running supervisor of the hub's computer under its worktree", () => {
@@ -108,6 +111,23 @@ describe("phone home role panes", () => {
     const sheet = screen.getByTestId("remote-worktree-actions-sheet");
     fireEvent.click(within(sheet).getByTestId("remote-worktree-action-reset-agent-state"));
     expect(onResetAgentState).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ machineId: "hub-mac" }), ["plain"]);
+  });
+});
+
+describe("channel names on the phone", () => {
+  it("names a channel row by the title the hub's session list gives it", () => {
+    rememberRolePaneTitles([{ session: "ops", address: "slack:#ops", title: "#ops · Operations" }]);
+    const hub = machine("hub-mac", [
+      session("hub-mac", "sup", { role: "supervisor" }),
+      session("hub-mac", "chan", { role: "channel", name: "slack:#ops" }),
+    ]);
+    render(<RemoteSidebar sections={[hub]} density="touch" groupedTouch pending={null} onSelect={() => undefined}
+      onSelectSession={() => undefined} view="worktrees"
+      rolePanes={{ supervisorMachineId: "hub-mac", onStopSupervisor: vi.fn() }} />);
+
+    const rows = screen.getAllByTestId("remote-sidebar-row").map((row) => row.textContent ?? "");
+    expect(rows.some((text) => text.includes("#ops · Operations"))).toBe(true);
+    expect(rows.some((text) => text.includes("slack:#ops"))).toBe(false);
   });
 });
 
