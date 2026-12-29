@@ -478,9 +478,16 @@ async fn the_owners_own_question_is_answerable_while_another_card_is_open() {
     assert_eq!(owner_cards(&rig.pool, "1. ALPHA").await, 1);
 
     route.submit(owner_says("o1", "1")).await.unwrap();
-    assert!(answers(&rig).is_empty(), "a \"1\" that fits both is asked back");
+    assert!(
+        answers(&rig).is_empty(),
+        "a \"1\" that fits both is asked back"
+    );
     let asked = route.message("o1").await.unwrap().unwrap();
-    assert_eq!(asked.state, MessageState::Cancelled, "it never runs as a turn");
+    assert_eq!(
+        asked.state,
+        MessageState::Cancelled,
+        "it never runs as a turn"
+    );
     let detail = asked.detail.expect("he is asked back");
     assert!(detail.contains("Which option do you choose"), "{detail}");
     let line = detail
@@ -525,7 +532,11 @@ async fn the_owners_own_question_is_answerable_while_another_card_is_open() {
     route.submit(owner_says("o3", "dev")).await.unwrap();
     assert_eq!(
         answers(&rig).last(),
-        Some(&("own2".to_owned(), json!({"optionIndex": 1}), "o3".to_owned()))
+        Some(&(
+            "own2".to_owned(),
+            json!({"optionIndex": 1}),
+            "o3".to_owned()
+        ))
     );
 }
 

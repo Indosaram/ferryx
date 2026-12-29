@@ -543,12 +543,19 @@ pub fn state_hash(state: &str) -> String {
 /// an earlier report of the same turn has a transport receipt, so the owner who asked always
 /// receives one real reply, never a made-up one. An unsolicited report that repeats what the
 /// owner session was last told ([`Report::repeats`]) is a duplicate whatever its topic.
+/// The topic prefix of an owner approval card ([`decide`] lets no rule hold one back).
+pub const APPROVAL_TOPIC: &str = "approval:";
+
 pub fn decide(
     report: &Report,
     prior: Option<&TopicRow>,
     rule: Option<RuleEffect>,
     stale: bool,
 ) -> Decision {
+    // An approval card holds a turn until the owner answers it, and the turn is marked as
+    // having shown it: no rule may mute it or put it off to the digest, or the work waits on a
+    // card he never got.
+    let rule = rule.filter(|_| !report.topic_key.starts_with(APPROVAL_TOPIC));
     if rule == Some(RuleEffect::Mute) {
         return Decision::Muted;
     }
@@ -3018,6 +3025,34 @@ mod tests {
                     .unwrap();
             assert_eq!(destination, (session.clone(), "discord".to_owned()));
         }
+    }
+
+    /// An approval card the hub recorded as shown to the owner is sent whatever rule matches it:
+    /// on the old code a mute or digest rule over the hub's reports held it back, and the turn
+    /// waited on a card the owner never got.
+    #[test]
+    fn no_rule_holds_back_an_approval_card() {
+        let card = Report::new(
+            "r-card",
+            "hub",
+            format!("{APPROVAL_TOPIC}s-1:p-1"),
+            Salience::Decision,
+            "Approval asked in Team by ada:\nRun rm -rf build?\n1. Yes\n2. No",
+        );
+        for rule in [RuleEffect::Mute, RuleEffect::Digest] {
+            assert_eq!(decide(&card, None, Some(rule), false), Decision::Sent);
+        }
+        let other = Report::new(
+            "r-other",
+            "hub",
+            "question:s-1",
+            Salience::Decision,
+            "Approval asked in Team by ada:\nRun rm -rf build?\n1. Yes\n2. No",
+        );
+        assert_eq!(
+            decide(&other, None, Some(RuleEffect::Mute), false),
+            Decision::Muted
+        );
     }
 
     #[test]

@@ -736,6 +736,7 @@ impl Finisher {
             permission: None,
             resume: None,
             reuse: None,
+            queued: None,
             goal_id: Some(goal.goal_id.clone()),
         };
         let finisher = self.clone();

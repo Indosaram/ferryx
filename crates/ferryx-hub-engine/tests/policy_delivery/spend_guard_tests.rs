@@ -1118,7 +1118,11 @@ fn only_an_offer_of_paid_credits_is_a_purchase() {
         "Top up your balance to keep working?",
         "Purchase 500 API credits?",
     ] {
-        assert_eq!(classify(&offer("d-2", words)), Some(Refusal::CreditPurchase), "{words}");
+        assert_eq!(
+            classify(&offer("d-2", words)),
+            Some(Refusal::CreditPurchase),
+            "{words}"
+        );
     }
     for words in [
         "Should I add a Credits section to the README?",

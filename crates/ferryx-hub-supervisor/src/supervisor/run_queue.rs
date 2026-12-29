@@ -52,6 +52,10 @@ pub const RUN_FAILED: &str = "RUN_FAILED";
 pub const RUN_NEEDS_ANSWER: &str = "RUN_NEEDS_ANSWER";
 /// A run left by an earlier process could not be confirmed stopped.
 pub const RUN_UNCONFIRMED: &str = "RUN_UNCONFIRMED";
+
+/// What a run continues of its goal's latest attempt ([`RunQueue::continued`]): the kept pane
+/// (session, guard), the conversation for a new pane, and the request that pane still holds.
+type Continued = (Option<(String, String)>, Option<String>, Option<String>);
 /// Marks the failure that used up a goal's retries; counting starts again after it.
 const EXHAUSTED: &str = "EXHAUSTED: ";
 
@@ -891,7 +895,7 @@ impl RunQueue {
         // The daemon names the pane to `lane_report` and `lane_ask` (`FERRYX_SESSION_ID`, its own
         // session id), which the run records as its pane before the work is handed over.
         let env: BTreeMap<String, String> = run.account_env.iter().cloned().collect();
-        let (reuse, resume) = self.continued(run).await?;
+        let (reuse, resume, queued) = self.continued(run).await?;
         let owner_ordered = vault_for(&self.pool, &run.goal.goal_id).await?;
         let spec = pane::WorkerSpec {
             request_id: run.run_id.clone(),
@@ -908,30 +912,30 @@ impl RunQueue {
             permission: None,
             resume,
             reuse,
+            queued,
             goal_id: Some(run.goal.goal_id.clone()),
         };
         Ok((spec, prompt))
     }
 
-    /// What the run continues of the goal's latest attempt, when that ran on the same harness and
-    /// the harness can continue a conversation: its kept pane while the agent is still in it
-    /// (session and guard), else its conversation in a new pane.
-    async fn continued(
-        &self,
-        run: &AdmittedRun,
-    ) -> Result<(Option<(String, String)>, Option<String>), SupervisorError> {
-        if !run.harness.resume {
-            return Ok((None, None));
-        }
+    /// What the run continues of the goal's latest attempt, when that ran on the same harness: its
+    /// kept pane while the agent is still in it (session and guard), else its conversation in a
+    /// new pane, both only on a harness that can continue a conversation; and, when that attempt
+    /// ended on a start dialog, the request its kept pane still holds queued, which this run
+    /// follows instead of handing the work again (on any harness: it is the same pane).
+    async fn continued(&self, run: &AdmittedRun) -> Result<Continued, SupervisorError> {
         type Last = (
             String,
             Option<String>,
             Option<String>,
             Option<String>,
             Option<String>,
+            String,
+            Option<String>,
         );
         let last: Option<Last> = sqlx::query_as(
-            "SELECT harness_id, fap_thread, pane_guard, pane_conversation, pane_state
+            "SELECT harness_id, fap_thread, pane_guard, pane_conversation, pane_state,
+                    COALESCE(pane_request, run_id), failure
                FROM supervisor_goal_runs
               WHERE goal_id = ? AND run_id <> ? AND state <> 'queued'
                 AND instr(run_id, 'review:') <> 1
@@ -941,16 +945,29 @@ impl RunQueue {
         .bind(&run.run_id)
         .fetch_optional(&self.pool)
         .await?;
-        let Some((harness, session, guard, conversation, state)) = last else {
-            return Ok((None, None));
+        let Some((harness, session, guard, conversation, state, request, failure)) = last else {
+            return Ok((None, None, None));
         };
         if harness != run.harness.id {
-            return Ok((None, None));
+            return Ok((None, None, None));
         }
-        if let (Some("kept"), Some(session), Some(guard)) = (state.as_deref(), session, guard) {
-            return Ok((Some((session, guard)), None));
+        let kept = match (state.as_deref(), session, guard) {
+            (Some("kept"), Some(session), Some(guard)) => Some((session, guard)),
+            _ => None,
+        };
+        let on_dialog = failure
+            .as_deref()
+            .is_some_and(|failure| failure.contains(pane::PANE_START_DIALOG));
+        if kept.is_some() && on_dialog {
+            return Ok((kept, None, Some(request)));
         }
-        Ok((None, conversation))
+        if !run.harness.resume {
+            return Ok((None, None, None));
+        }
+        if kept.is_some() {
+            return Ok((kept, None, None));
+        }
+        Ok((None, conversation, None))
     }
 
     /// Brings the work of the parts this part waited for into its own checkout `tree` and tells
@@ -1010,6 +1027,7 @@ impl RunQueue {
                 "the launch was not recorded: {error}"
             )));
         }
+        let queued = spec.queued.clone();
         let start = match pane::open(&launcher, spec).await {
             Ok(opened) => {
                 // A hub that stops from here on finds the pane by its record ([`Self::recover`]).
@@ -1030,7 +1048,10 @@ impl RunQueue {
                     opened.discard().await;
                     return Some(Outcome::Stopped(error.to_string()));
                 }
-                pane::hand(opened, &prompt).await
+                match &queued {
+                    Some(request) => pane::follow_queued(opened, request.clone()),
+                    None => pane::hand(opened, &prompt).await,
+                }
             }
             Err(start) => start,
         };
@@ -1220,7 +1241,8 @@ impl RunQueue {
               WHERE run_id = ?",
         )
         .bind(pane::launch_request(&run.run_id))
-        .bind(&run.run_id)
+        // A run that follows the request its kept pane still holds is that request's.
+        .bind(spec.queued.as_deref().unwrap_or(&run.run_id))
         .bind(&spec.cwd)
         .bind(&run.run_id)
         .execute(&self.pool)

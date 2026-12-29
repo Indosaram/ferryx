@@ -455,22 +455,38 @@ async fn a_stop_that_leaves_background_work_restarts_the_pane_and_the_next_messa
     assert_eq!(state_of(&route, "o2").await, MessageState::Typed);
 }
 
-/// A turn the keys end with the pane idle keeps its process: nothing of it runs on.
+/// B-B1: the keys ended the turn and the agent reports itself idle (maho and claude do at every
+/// turn's end) while a command the turn moved to the background runs on. Nothing the hub reads
+/// tells that command apart, so Stop restarts the pane anyway: the command ends with the old
+/// process and the conversation is resumed. This test replaced one that pinned the old rule (an
+/// idle report keeps the process), which is the defect: that rule left the work running.
 #[tokio::test]
-async fn a_stop_that_leaves_the_pane_idle_keeps_its_process() {
+async fn a_stop_ends_background_work_the_idle_agent_does_not_report() {
     let rig = rig(true).await;
     let route = route_of(&rig);
     route.submit(owner_says("o1", "do the work")).await.unwrap();
     route.tick().await.unwrap();
     let message = route.message("o1").await.unwrap().unwrap();
+    let pane = rig
+        .sessions
+        .load(&message.session)
+        .await
+        .unwrap()
+        .pane
+        .expect("the typed turn's pane");
     let launches = rig.host.state().launches.len();
 
     let owner = SenderIn::Person(OWNER.to_owned());
     route.stop(&message.session, &owner).await.unwrap();
 
     assert_eq!(state_of(&route, "o1").await, MessageState::Cancelled);
-    assert!(rig.host.state().stopped.is_empty());
-    assert_eq!(rig.host.state().launches.len(), launches);
+    assert_eq!(rig.host.state().stopped, vec![pane], "closed as a stop");
+    let relaunched = rig.host.state().launches.clone();
+    assert_eq!(relaunched.len(), launches + 1, "a fresh process");
+    assert!(
+        relaunched.last().unwrap().resume.is_some(),
+        "that resumes the conversation"
+    );
 }
 
 /// Stop everything gives each running supervisor turn the single Stop.

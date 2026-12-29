@@ -41,7 +41,7 @@ use tokio::sync::{broadcast, Notify};
 use super::admission::{self, AdmissionError};
 use super::held_work::{self, Admission};
 use super::pane_context::{self, Compaction, PaneMessage};
-use super::pane_host::{Handover, PaneActivity, TurnOutcome};
+use super::pane_host::{Handover, TurnOutcome};
 use super::pane_session::{
     Demand, LivePane, NewSession, PaneSessions, SessionChoice, SessionError, SessionKind,
     SessionRow, DEFAULT_SESSION, SESSION_RETIRED, SESSION_STOPPED,
@@ -1562,7 +1562,11 @@ impl Messages {
         let report = crate::report_gate::Report::new(
             uuid::Uuid::new_v4().to_string(),
             "hub",
-            format!("approval:{}", owner_card_tag(&leader.session, &prompt.id)),
+            format!(
+                "{}{}",
+                crate::report_gate::APPROVAL_TOPIC,
+                owner_card_tag(&leader.session, &prompt.id)
+            ),
             crate::report_gate::Salience::Decision,
             &card,
         );
@@ -1723,7 +1727,10 @@ impl Messages {
             return Ok(None);
         }
         if let Some(own) = self.own_question(row).await? {
-            if !open.iter().any(|card| card.leader.session == own.leader.session) {
+            if !open
+                .iter()
+                .any(|card| card.leader.session == own.leader.session)
+            {
                 open.push(own);
             }
         }
@@ -1745,7 +1752,8 @@ impl Messages {
             .iter()
             .filter(|question| named.as_deref().is_none_or(|tag| question.tag() == tag))
             .filter_map(|question| {
-                super::pane_prompt::answer_of(&question.prompt, words).map(|answer| (question, answer))
+                super::pane_prompt::answer_of(&question.prompt, words)
+                    .map(|answer| (question, answer))
             })
             .collect();
         let origin = row.origin()?;
@@ -1806,7 +1814,11 @@ impl Messages {
                     "It is unclear which question this answers, so it was not run. Answer again with its tag (for example #tag 1):",
                 );
                 for question in &open {
-                    ask.push_str(&format!("\n#{} {}", question.tag(), question.prompt.question));
+                    ask.push_str(&format!(
+                        "\n#{} {}",
+                        question.tag(),
+                        question.prompt.question
+                    ));
                 }
                 self.tell_sender(row, &origin, &ask).await?;
                 self.cancel_answer(row).await?;
@@ -2089,11 +2101,10 @@ impl Messages {
     }
 
     /// [`Self::stop`] under the session's step lock, held by the caller. Stop means the turn
-    /// ends: the agent's own interrupt key first (its launch profile's), and when the pane still
-    /// works after [`STOP_SETTLE_WAIT`] or reports itself working once the turn ended (an agent
-    /// that ignores the key, or a command it moved to
-    /// the background), the session's process is ended and started again resuming its
-    /// conversation, which ends every process that turn started and keeps the conversation. The
+    /// ends: the agent's own interrupt key first (its launch profile's), a wait of up to
+    /// [`STOP_SETTLE_WAIT`] for the turn to settle, and then the session's process is ended and
+    /// started again resuming its conversation ([`Self::end_stopped_turn`]), which ends every
+    /// process the pane runs and keeps the conversation. The
     /// message reads "stopping" until then and is settled as stopped; a late answer of the turn is
     /// never posted as its answer. A pane that is closed right after (`pane_closes`) is settled at
     /// once.
@@ -2202,9 +2213,16 @@ impl Messages {
         Ok(())
     }
 
-    /// Ends a stopped turn in `pane`: the keys' result when they ended it within the wait and the
-    /// agent no longer works, otherwise a fresh process resuming the conversation, closed as a
-    /// stop.
+    /// Ends a stopped turn in `pane`: the keys' result once they ended it within the wait, and
+    /// always a fresh process resuming the conversation, closed as a stop.
+    ///
+    /// The rule (B-B1): Stop ends everything that runs in the hub's own pane of the session, the
+    /// stopped turn and whatever it or an earlier turn left running there (a background command,
+    /// a monitor, a dev server); the conversation is kept. It never touches the owner's own panes,
+    /// nor workers' and jobs' panes (their own Stop closes them, [`super::run_queue`]). Neither
+    /// the agent's self-report nor the hub can tell which turn started a process (maho and claude
+    /// report idle at the end of a turn whatever runs on), so a narrower rule would leave work
+    /// running after Stop; work meant to outlive a turn belongs in a job or the owner's pane.
     async fn end_stopped_turn(
         &self,
         session: &str,
@@ -2212,22 +2230,12 @@ impl Messages {
         request_id: &str,
         keyed: bool,
     ) -> Result<TurnOutcome, MessageError> {
+        let mut outcome = TurnOutcome::Stopped;
         if keyed {
             let host = self.sessions.launcher().host();
             match host.wait_result(pane, request_id, STOP_SETTLE_WAIT).await {
                 Ok(TurnOutcome::Running) => {}
-                // A turn the keys ended can leave work it started running in the background (a
-                // command the agent moved there). The agent then goes on reporting itself
-                // working, which holds every later message in the daemon's queue, and that work
-                // is part of what Stop ends.
-                Ok(outcome)
-                    if !host.read(pane).await?.is_some_and(|reading| {
-                        reading.agent_alive() && reading.activity == PaneActivity::Working
-                    }) =>
-                {
-                    return Ok(outcome)
-                }
-                Ok(_) => {}
+                Ok(ended) => outcome = ended,
                 Err(error) => {
                     tracing::warn!(%error, session, "a stopped turn could not be read; the pane is restarted")
                 }
@@ -2240,7 +2248,7 @@ impl Messages {
             stop: true,
         };
         self.sessions.ensure(session, restart).await?;
-        Ok(TurnOutcome::Stopped)
+        Ok(outcome)
     }
 
     /// The owner's "stop everything" for the supervisor sessions: every running turn gets the

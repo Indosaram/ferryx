@@ -11,9 +11,13 @@
 //!   agent is gone, or the caller's deadline passes (then the turn is interrupted).
 //! - **Start dialog.** A message the pane queued (the agent not ready for it) while the agent
 //!   stands on a dialog of its own (a first-run question such as maho's "Trust project folder?")
-//!   that stays open [`START_DIALOG_BOUND`] without the agent ever working ends the follow with
-//!   [`Ended::StartDialog`]: no message can pass such a dialog, so the work is never left waiting
-//!   on it silently.
+//!   that stays open [`START_DIALOG_BOUND`] ends the follow with [`Ended::StartDialog`]: no
+//!   message can pass such a dialog, so the work is never left waiting on it silently. Only
+//!   positive evidence counts: the daemon's queue, asked again for the same message, still holds
+//!   it untyped. A sampled reading proves nothing (M2: an agent that took the work and asked a
+//!   question between two samples is working, not stopped on a dialog). A later attempt on the
+//!   same kept pane follows that queued message instead of handing the work again
+//!   ([`follow_queued`]), so the work runs once.
 //! - **Steer** types a correction into the running turn under its own request id, which becomes
 //!   the one whose result counts.
 //! - **Stop** is the agent's interrupt, then the pane's exit. A failed pane is kept for the owner.
@@ -83,6 +87,9 @@ pub struct WorkerSpec {
     /// The live pane of the previous attempt on the same agent, and its guard: the work is handed
     /// to it instead of a new pane.
     pub reuse: Option<(String, String)>,
+    /// The request of the previous attempt that `reuse`'s pane still holds in its queue (that
+    /// attempt ended on a start dialog): it is followed instead of the work being handed again.
+    pub queued: Option<String>,
     /// The goal a worker works for; its branch rules hold between turns.
     pub goal_id: Option<String>,
 }
@@ -123,6 +130,9 @@ pub struct WorkerPane {
     closed: AtomicBool,
     /// The work waits in the pane's queue: the agent has not been seen working since.
     waiting: bool,
+    /// The message handed while the agent was not ready, as it was handed (request, text,
+    /// conversation): asking the queue for it again tells whether it is still untyped.
+    queued: Option<(String, String, Option<String>)>,
     /// Since when a dialog has been open while the work waits.
     dialog_since: Option<tokio::time::Instant>,
 }
@@ -224,6 +234,7 @@ pub async fn open(launcher: &Arc<PaneLauncher>, spec: WorkerSpec) -> Result<Open
         live,
         closed: AtomicBool::new(false),
         waiting: false,
+        queued: None,
         dialog_since: None,
     };
     Ok(Opened { pane, fresh })
@@ -247,6 +258,11 @@ pub async fn hand(opened: Opened, prompt: &str) -> Start {
         Handover::Queued { .. } => {
             let mut pane = opened.pane;
             pane.waiting = true;
+            pane.queued = Some((
+                pane.request.clone(),
+                prompt.to_owned(),
+                pane.conversation.clone(),
+            ));
             Start::Started(pane)
         }
         Handover::Refused { code, message } => {
@@ -259,6 +275,16 @@ pub async fn hand(opened: Opened, prompt: &str) -> Start {
             why: format!("{code}: {message}"),
         },
     }
+}
+
+/// Takes `opened`, the kept pane of an attempt that ended on a start dialog, for the work's
+/// message `request` its queue still holds: the work is followed under that request and never
+/// handed again, so answering the dialog and resuming runs it once.
+pub fn follow_queued(opened: Opened, request: String) -> Start {
+    let mut pane = opened.pane;
+    *pane.live.lock().unwrap_or_else(PoisonError::into_inner) = Some(request.clone());
+    pane.request = request;
+    Start::Started(pane)
 }
 
 enum LaunchFailure {
@@ -315,6 +341,7 @@ impl WorkerPane {
             live,
             closed: AtomicBool::new(false),
             waiting: false,
+            queued: None,
             dialog_since: None,
         };
         (pane, live_request)
@@ -360,7 +387,7 @@ impl WorkerPane {
                 if let Some(conversation) = reading.conversation.clone() {
                     self.conversation = Some(conversation);
                 }
-                if let Some(dialog) = self.start_dialog(&reading) {
+                if let Some(dialog) = self.start_dialog(&reading).await {
                     return Ok(Some(Ended::StartDialog(dialog)));
                 }
                 (!reading.agent_alive())
@@ -379,8 +406,12 @@ impl WorkerPane {
     }
 
     /// What the agent's own dialog says once it has stood open [`START_DIALOG_BOUND`] while the
-    /// work still waits for the agent; `None` before that, and for good once the agent worked.
-    fn start_dialog(&mut self, reading: &super::super::pane_host::PaneReading) -> Option<String> {
+    /// daemon's queue still holds the work untyped; `None` before that, and for good once the
+    /// agent worked or the queue no longer holds it.
+    async fn start_dialog(
+        &mut self,
+        reading: &super::super::pane_host::PaneReading,
+    ) -> Option<String> {
         if reading.activity == super::super::pane_host::PaneActivity::Working {
             self.waiting = false;
         }
@@ -398,6 +429,12 @@ impl WorkerPane {
         if now.duration_since(since) < START_DIALOG_BOUND {
             return None;
         }
+        if !self.still_queued().await {
+            // The agent took the work: the dialog is its turn's own.
+            self.waiting = false;
+            self.dialog_since = None;
+            return None;
+        }
         let question = reading
             .prompt
             .as_ref()
@@ -409,6 +446,26 @@ impl WorkerPane {
             self.session_id,
             START_DIALOG_BOUND.as_secs()
         ))
+    }
+
+    /// Whether the daemon's queue still holds the current request untyped: the same message asked
+    /// for again is answered with what became of it, and only `Queued` says it was never typed.
+    /// Anything else (typed, refused, not known, or a request that was not queued here) is no
+    /// proof that the agent never took it.
+    async fn still_queued(&self) -> bool {
+        let Some((request, text, conversation)) = &self.queued else {
+            return false;
+        };
+        if *request != self.request {
+            return false;
+        }
+        let asked = self
+            .launcher
+            .host()
+            .hand_over(&self.session_id, request, text, conversation.as_deref())
+            .await;
+        // A row being typed this instant is answered as queued "DISPATCHING": not untyped.
+        matches!(asked, Handover::Queued { reason } if reason != "DISPATCHING")
     }
 
     /// One reading for a caller that also waits on other things: `Ok(None)` while the turn runs,
