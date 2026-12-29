@@ -1061,7 +1061,10 @@ impl DaemonSessionService {
                         _ => return local,
                     }
                 } else {
-                    tracing::warn!(workspace_id, "The tabs kept for an SSH target do not fit its layout");
+                    tracing::warn!(
+                        workspace_id,
+                        "The tabs kept for an SSH target do not fit its layout"
+                    );
                 }
             }
         }
@@ -1744,8 +1747,7 @@ impl DaemonSessionService {
         read: Vec<m::PaneMarkRead>,
     ) -> BoxFuture<'a, Result<m::WorkspaceView, ViewPutError>> {
         Box::pin(async move {
-            let local =
-                |order, read| self.put_local_view(workspace_id, base_revision, order, read);
+            let local = |order, read| self.put_local_view(workspace_id, base_revision, order, read);
             let target = match self.ssh_target(workspace_id).await {
                 Forwarded::Answer(target) => target,
                 Forwarded::Local => return local(worktree_order, read).await,
