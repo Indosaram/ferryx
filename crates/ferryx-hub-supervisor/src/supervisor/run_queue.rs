@@ -223,6 +223,22 @@ pub const GUARD_WAIT: &str = "the command guard is not ready yet; the goal waits
 /// How long a goal waits after [`GUARD_WAIT`] before it is started again.
 const GUARD_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Whether a run that ended with `failure` at `ended_at` was given up within [`GUARD_RETRY`] for
+/// want of a command guard: its work starts again only after that pause.
+pub(super) fn guard_paused(failure: Option<&str>, ended_at: Option<&str>) -> bool {
+    let (Some(failure), Some(ended_at)) = (failure, ended_at) else {
+        return false;
+    };
+    if !failure.starts_with(GUARD_WAIT) {
+        return false;
+    }
+    let Ok(ended_at) = chrono::DateTime::parse_from_rfc3339(ended_at) else {
+        return false;
+    };
+    let since = chrono::Utc::now().signed_duration_since(ended_at);
+    since.to_std().map_or(true, |since| since < GUARD_RETRY)
+}
+
 enum Outcome {
     /// With the harness's final response.
     Succeeded(String),
@@ -667,17 +683,9 @@ impl RunQueue {
         .bind(goal_id)
         .fetch_optional(&self.pool)
         .await?;
-        let Some((Some(failure), Some(ended_at))) = ended else {
-            return Ok(false);
-        };
-        if !failure.starts_with(GUARD_WAIT) {
-            return Ok(false);
-        }
-        let Ok(ended_at) = chrono::DateTime::parse_from_rfc3339(&ended_at) else {
-            return Ok(false);
-        };
-        let since = chrono::Utc::now().signed_duration_since(ended_at);
-        Ok(since.to_std().map_or(true, |since| since < GUARD_RETRY))
+        Ok(ended.is_some_and(|(failure, ended_at)| {
+            guard_paused(failure.as_deref(), ended_at.as_deref())
+        }))
     }
 
     /// A running sibling of the same parent whose write scope overlaps this goal's.

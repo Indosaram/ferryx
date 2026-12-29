@@ -37,14 +37,12 @@ pub const PANE_GONE: &str = "PANE_GONE";
 pub const PANE_RESULT_UNREADABLE: &str = "PANE_RESULT_UNREADABLE";
 
 /// Whether `failure` says the agent cannot run here at all, so the same agent is not tried again.
+/// A command guard that is not armed yet (`GUARD_UNAVAILABLE`, a hub still starting) says nothing
+/// about the agent: the work waits and runs on the same agent ([`super::GUARD_WAIT`]).
 pub fn refused_agent(failure: &str) -> bool {
-    [
-        AGENT_UNSUPPORTED,
-        LAUNCH_CHOICE_UNSUPPORTED,
-        GUARD_UNAVAILABLE,
-    ]
-    .iter()
-    .any(|code| failure.contains(code))
+    [AGENT_UNSUPPORTED, LAUNCH_CHOICE_UNSUPPORTED]
+        .iter()
+        .any(|code| failure.contains(code))
 }
 
 /// The daemon spawn request id of the launch of `request_id`.
@@ -245,7 +243,7 @@ enum LaunchFailure {
 }
 
 /// One launch request, asked again while the daemon's answer is not known. The checks before the
-/// spawn (agent, choice, guard) refuse for good.
+/// spawn (agent, choice, guard) refuse at once: nothing was started.
 async fn launch_once(
     launcher: &Arc<PaneLauncher>,
     launch: PaneLaunch,
@@ -262,7 +260,7 @@ async fn launch_once(
             .await
         {
             Ok(launched) => return Ok((launched.pane.session_id, launched.guard_id)),
-            Err(error) if refused_agent(&error.code) => {
+            Err(error) if refused_agent(&error.code) || error.code == GUARD_UNAVAILABLE => {
                 return Err(LaunchFailure::Refused(error));
             }
             Err(error) => last = error.to_string(),

@@ -24,6 +24,8 @@ struct State {
     interrupts: Vec<(String, String)>,
     closed: Vec<String>,
     lose_handovers: usize,
+    /// Every launch is refused with this code while set.
+    refuse_launches: Option<String>,
 }
 
 impl State {
@@ -81,6 +83,12 @@ impl AgentPanes {
     /// The next `count` hand-overs reach the pane, but their answer is lost.
     pub fn lose_handovers(&self, count: usize) {
         self.state().lose_handovers = count;
+    }
+
+    /// Refuses every launch with `code` (as the launcher does without a command guard, say) until
+    /// called with `None`.
+    pub fn refuse_launches(&self, code: Option<&str>) {
+        self.state().refuse_launches = code.map(str::to_owned);
     }
 
     /// Ends the pane as if its process exited.
@@ -180,6 +188,9 @@ impl PaneHost for AgentPanes {
     async fn launch(&self, launch: &PaneLaunch) -> Result<LaunchedPane, PaneError> {
         let mut state = self.state();
         state.launches.push(launch.clone());
+        if let Some(code) = &state.refuse_launches {
+            return Err(PaneError::new(code, "the launch was refused"));
+        }
         if let Some(pane) = state.by_request.get(&launch.launch_request) {
             return Ok(LaunchedPane {
                 session_id: pane.clone(),

@@ -769,6 +769,45 @@ async fn a_start_refused_for_want_of_a_guard_waits_without_using_up_a_retry() {
     assert_eq!(request.harness_id, "alpha");
 }
 
+/// A launch refused because the hub's command guard is not armed yet (a hub still starting) is
+/// "not yet", never "this agent cannot work": the run is stopped without a failed attempt, the
+/// goal stays ready, and once the guard is there the same agent takes the work.
+#[tokio::test]
+async fn a_launch_refused_for_want_of_a_guard_is_not_yet_and_the_same_agent_starts_later() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    f.panes
+        .refuse_launches(Some(ferryx_hub_engine::supervisor::pane_host::GUARD_UNAVAILABLE));
+
+    f.dispatcher.drain().await;
+    next(&mut f.ended).await;
+
+    let (state, failure): (String, Option<String>) = sqlx::query_as(
+        "SELECT state, failure FROM supervisor_goal_runs WHERE goal_id = ? ORDER BY attempt DESC LIMIT 1",
+    )
+    .bind(&goal)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "stopped", "{failure:?}");
+    assert!(failure.as_deref().is_some_and(|why| why.starts_with(GUARD_WAIT)), "{failure:?}");
+    let waiting = goal_of(&f.pool, &goal).await.unwrap().unwrap();
+    assert_eq!(waiting.run_state, RunState::Ready);
+    assert!(f.runs.try_recv().is_err(), "nothing reached an agent");
+
+    // The guard is armed; after the pause the work starts on the agent it was meant for.
+    f.panes.refuse_launches(None);
+    sqlx::query("UPDATE supervisor_goal_runs SET ended_at = ? WHERE goal_id = ?")
+        .bind((chrono::Utc::now() - chrono::TimeDelta::minutes(1)).to_rfc3339())
+        .bind(&goal)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.dispatcher.drain().await;
+    let (request, _) = next(&mut f.runs).await;
+    assert_eq!(request.harness_id, "alpha");
+}
+
 #[tokio::test]
 async fn a_launch_whose_pane_is_not_known_holds_the_goal_for_the_owner() {
     let f = fixture().await;

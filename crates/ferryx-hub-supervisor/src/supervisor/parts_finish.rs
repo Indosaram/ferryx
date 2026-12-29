@@ -593,8 +593,8 @@ impl Finisher {
         };
         let head = head_of(&tree).await?;
         let prefix = review_prefix(goal, &head, round);
-        let rows: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
-            "SELECT run_id, state, failure, harness_id FROM supervisor_goal_runs
+        let rows: Vec<(String, String, Option<String>, String, Option<String>)> = sqlx::query_as(
+            "SELECT run_id, state, failure, harness_id, ended_at FROM supervisor_goal_runs
               WHERE goal_id = ? AND instr(run_id, ?) = 1 ORDER BY attempt",
         )
         .bind(&goal.goal_id)
@@ -604,7 +604,11 @@ impl Finisher {
         let mut unanswered = Vec::new();
         let mut tried = Vec::new();
         let mut attempts = 0;
-        for (run_id, state, failure, harness) in &rows {
+        let mut guard_paused = false;
+        for (run_id, state, failure, harness, ended_at) in &rows {
+            // A review whose pane had no command guard yet (a hub still starting) used up nothing;
+            // the next one waits out the pause.
+            guard_paused = super::run_queue::guard_paused(failure.as_deref(), ended_at.as_deref());
             let failure = failure.as_deref().unwrap_or_default();
             match state.as_str() {
                 "succeeded" => return Ok(Review::Passed),
@@ -634,6 +638,9 @@ impl Finisher {
         }
         if attempts >= REVIEW_ATTEMPTS {
             return Ok(Review::Unavailable(unanswered.join("; ")));
+        }
+        if guard_paused {
+            return Ok(Review::Pending);
         }
         let stopped: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_stop)")
             .fetch_one(&self.pool)
@@ -735,6 +742,7 @@ impl Finisher {
                     "failed",
                     Some(format!("{DEFECTS}{}", serde_json::json!(verdict.defects))),
                 ),
+                Err(why) if why.starts_with(super::run_queue::GUARD_WAIT) => ("stopped", Some(why)),
                 Err(why) => ("failed", Some(why)),
             };
             if let Err(error) = finisher.end(&run_id, state, failure.as_deref()).await {
@@ -865,6 +873,9 @@ impl Finisher {
         };
         let mut pane = match worker::start(&launcher, spec, &prompt).await {
             worker::Start::Started(pane) => pane,
+            worker::Start::Refused(error) if error.code == super::pane_host::GUARD_UNAVAILABLE => {
+                return Err(format!("{}{error}", super::run_queue::GUARD_WAIT));
+            }
             worker::Start::Refused(error) => {
                 let why = error.to_string();
                 return Err(self.failed(&harness, &error.message, why).await);
