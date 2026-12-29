@@ -22,10 +22,24 @@
 //! The reapers hold neither the pane's terminal nor a pipe once the program has started and
 //! reported, and each exits when it has no descendant left.
 //!
-//! Killing a reaper from inside the pane does not free its descendants: if the inner reaper dies
-//! by a signal, its orphans are reparented to the outer one, which kills every process below it;
-//! if the outer one dies, the inner one is told (`PR_SET_PDEATHSIG`) and kills every process below
-//! itself. Only both killed in the same instant leave orphans to init; that is not caught.
+//! Killing one reaper from inside the pane does not free its descendants: if the inner reaper
+//! dies by a signal, its orphans are reparented to the outer one, which kills every process below
+//! it; if the outer one dies, the inner one is told (`PR_SET_PDEATHSIG`) and kills every process
+//! below itself. Killing both in the same instant would leave orphans to init, so the program and
+//! every process it starts run under a seccomp filter ([`guard`]) that refuses to signal either
+//! reaper or its process group, by any call that names a pid (`kill`, `kill(-1)`, `tkill`,
+//! `tgkill`, `rt_[tg]sigqueueinfo`, `pidfd_open`, `F_SETOWN` with a signal) or a pidfd
+//! (`pidfd_send_signal`, whose pidfd may also be an opened `/proc/<pid>`), and to lower their
+//! resource limits. A filter is inherited across `fork`, `execve` and `setsid` and can never be
+//! removed. The reapers are not dumpable, so `ptrace` and `/proc/<pid>` writes already fail.
+//!
+//! A filter needs `no_new_privs` (`PR_SET_NO_NEW_PRIVS`), which the program and its descendants
+//! then keep: in such a pane `sudo`, `su`, `pkexec` and file capabilities do not raise privileges
+//! (`sudo` answers that the "no new privileges" flag is set). Only vault-off panes on hosts with no
+//! writable cgroup run this way; a host whose kernel has no seccomp filters refuses those panes
+//! (`VAULT_OFF_UNMARKABLE`). Not covered: a process the pane has another service of the user
+//! start (`systemd-run --user`, a tmux server started elsewhere, cron) runs outside the pane, as
+//! it does outside a cgroup or a macOS seatbelt profile.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -34,12 +48,20 @@ use std::path::PathBuf;
 pub const SUBCOMMAND: &str = "__ferryx-pane-reaper";
 
 /// The mark of a vault-off pane that runs below a reaper which records itself in `record`, or
-/// `None` when this executable cannot be named.
+/// `None` when the reapers cannot be guarded ([`guard::available`]).
+///
+/// The stand-in is this process's own image (`/proc/self/exe`, resolved by the forked child at
+/// `execve`), not the path it was started from: an update replaces that path while the daemon
+/// runs, and the replaced file is gone (`current_exe` then names `<path> (deleted)`) or holds
+/// another build.
 pub(crate) fn mark(record: PathBuf) -> Option<portable_pty::cmdbuilder::InheritedMark> {
     // Keeps the constructor below linked into every binary that can start a reaper pane.
     let _linked: fn() = reaper_entry;
+    if !guard::available() {
+        return None;
+    }
     Some(portable_pty::cmdbuilder::InheritedMark::Reaper {
-        program: std::env::current_exe().ok()?,
+        program: PathBuf::from("/proc/self/exe"),
         args: vec![SUBCOMMAND.into()],
         record,
     })
@@ -249,13 +271,20 @@ fn inner_reaper(
         unsafe { libc::_exit(1) }
     }
     use std::os::unix::process::CommandExt as _;
-    let started = std::process::Command::new(&program[0])
+    // SAFETY: getpid has no preconditions.
+    let filter = guard::filter(outer, unsafe { libc::getpid() });
+    let mut command = std::process::Command::new(&program[0]);
+    command
         .arg0(&program[1])
         .args(&program[2..])
         .env_remove(portable_pty::cmdbuilder::PANE_REAPER_RECORD_ENV)
         // The pane's process group, which the terminal's job control and hangup address.
-        .process_group(stand_in)
-        .spawn();
+        .process_group(stand_in);
+    // SAFETY: the closure only makes two prctl calls on a filter built before the fork.
+    unsafe {
+        command.pre_exec(move || guard::install(&filter));
+    }
+    let started = command.spawn();
     let child = match started {
         Ok(child) => child.id() as libc::pid_t,
         Err(_) => {
@@ -296,6 +325,231 @@ fn inner_reaper(
     }
     // SAFETY: ends this process without running the parent's exit handlers.
     unsafe { libc::_exit(0) }
+}
+
+/// The seccomp filter that keeps a pane's processes from signalling its two reapers.
+mod guard {
+    /// `AUDIT_ARCH_*` of the architectures the filter is written for.
+    #[cfg(target_arch = "x86_64")]
+    const ARCH: Option<u32> = Some(0xc000_003e);
+    #[cfg(target_arch = "aarch64")]
+    const ARCH: Option<u32> = Some(0xc000_00b7);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    const ARCH: Option<u32> = None;
+    /// x32 system calls on x86_64 carry this bit and the native architecture.
+    const X32_BIT: u32 = 0x4000_0000;
+    const F_SETOWN: u32 = 8;
+    const F_SETOWN_EX: u32 = 15;
+    const FIOSETOWN: u32 = 0x8901;
+    const SIOCSPGRP: u32 = 0x8902;
+    /// `struct seccomp_data`: the call number, the architecture, then the six arguments as
+    /// 64-bit words from offset 16. Only the low word of an argument is read: the kernel takes
+    /// pids, commands and resources as 32-bit ints, so the high word cannot change the call.
+    const NR: u32 = 0;
+    const ARCH_OFFSET: u32 = 4;
+    const fn arg(index: u32) -> u32 {
+        16 + 8 * index
+    }
+
+    /// Whether this kernel applies seccomp filters that answer with an errno, on an architecture
+    /// the filter is written for.
+    pub(super) fn available() -> bool {
+        let action = libc::SECCOMP_RET_ERRNO;
+        // SAFETY: SECCOMP_GET_ACTION_AVAIL reads one u32 the pointer names.
+        ARCH.is_some()
+            && unsafe {
+                libc::syscall(
+                    libc::SYS_seccomp,
+                    libc::SECCOMP_GET_ACTION_AVAIL,
+                    0,
+                    &action as *const u32,
+                )
+            } == 0
+    }
+
+    #[derive(Clone, Copy)]
+    enum Op {
+        Load(u32),
+        Return(u32),
+        /// Jump to the first label when the accumulator equals `k`, else to the second.
+        Equal(u32, usize, usize),
+        /// Jump to the first label when the accumulator has any bit of `k`, else to the second.
+        Bits(u32, usize, usize),
+        Label(usize),
+    }
+
+    /// The filter for a program below the reapers `outer` and `inner`: refuses (EPERM) every call
+    /// that would signal either of them or its process group, or lower their limits; answers
+    /// `pidfd_send_signal` with ENOSYS, so callers fall back to `kill`; and refuses every call of
+    /// another architecture or ABI, which the filter does not read.
+    pub(super) fn filter(outer: libc::pid_t, inner: libc::pid_t) -> Vec<libc::sock_filter> {
+        let deny = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+        let pids = [outer as u32, inner as u32];
+        let groups = [
+            outer as u32,
+            inner as u32,
+            outer.wrapping_neg() as u32,
+            inner.wrapping_neg() as u32,
+            u32::MAX, // -1: every process the caller may signal
+        ];
+        const DENY: usize = 0;
+        const ALLOW: usize = 1;
+        const ENOSYS: usize = 2;
+        let mut next_label = 3;
+        let mut label = || {
+            next_label += 1;
+            next_label - 1
+        };
+        let mut ops = vec![Op::Load(ARCH_OFFSET)];
+        let native = label();
+        ops.push(Op::Equal(ARCH.unwrap_or(0), native, DENY));
+        ops.push(Op::Label(native));
+        ops.push(Op::Load(NR));
+        if cfg!(target_arch = "x86_64") {
+            let plain = label();
+            ops.push(Op::Bits(X32_BIT, DENY, plain));
+            ops.push(Op::Label(plain));
+        }
+        // (call, [(argument, refused values)]): refused when any argument holds one of its values.
+        let calls: [(libc::c_long, Vec<(u32, &[u32])>); 7] = [
+            (libc::SYS_kill, vec![(0, &groups[..])]),
+            (libc::SYS_tkill, vec![(0, &pids[..])]),
+            (libc::SYS_tgkill, vec![(0, &pids[..]), (1, &pids[..])]),
+            (libc::SYS_rt_sigqueueinfo, vec![(0, &groups[..])]),
+            (libc::SYS_rt_tgsigqueueinfo, vec![(0, &pids[..]), (1, &pids[..])]),
+            (libc::SYS_pidfd_open, vec![(0, &pids[..])]),
+            (libc::SYS_prlimit64, vec![(0, &pids[..])]),
+        ];
+        for (call, arguments) in calls {
+            let other = label();
+            let here = label();
+            ops.push(Op::Equal(call as u32, here, other));
+            ops.push(Op::Label(here));
+            for (index, values) in arguments {
+                ops.push(Op::Load(arg(index)));
+                for value in values {
+                    let not = label();
+                    ops.push(Op::Equal(*value, DENY, not));
+                    ops.push(Op::Label(not));
+                }
+            }
+            ops.push(Op::Return(libc::SECCOMP_RET_ALLOW));
+            ops.push(Op::Label(other));
+            ops.push(Op::Load(NR));
+        }
+        // fcntl(F_SETOWN, pid or -group) aims a later SIGIO, or any signal F_SETSIG names, at a
+        // process; F_SETOWN_EX and the ioctls take the target through a pointer the filter
+        // cannot read, so they are refused whole.
+        let not_fcntl = label();
+        let fcntl = label();
+        let setown = label();
+        ops.push(Op::Equal(libc::SYS_fcntl as u32, fcntl, not_fcntl));
+        ops.push(Op::Label(fcntl));
+        ops.push(Op::Load(arg(1)));
+        let not_ex = label();
+        ops.push(Op::Equal(F_SETOWN_EX, DENY, not_ex));
+        ops.push(Op::Label(not_ex));
+        ops.push(Op::Equal(F_SETOWN, setown, ALLOW));
+        ops.push(Op::Label(setown));
+        ops.push(Op::Load(arg(2)));
+        for value in &groups {
+            let not = label();
+            ops.push(Op::Equal(*value, DENY, not));
+            ops.push(Op::Label(not));
+        }
+        ops.push(Op::Return(libc::SECCOMP_RET_ALLOW));
+        ops.push(Op::Label(not_fcntl));
+        ops.push(Op::Load(NR));
+        let not_ioctl = label();
+        let ioctl = label();
+        ops.push(Op::Equal(libc::SYS_ioctl as u32, ioctl, not_ioctl));
+        ops.push(Op::Label(ioctl));
+        ops.push(Op::Load(arg(1)));
+        let not_fio = label();
+        ops.push(Op::Equal(FIOSETOWN, DENY, not_fio));
+        ops.push(Op::Label(not_fio));
+        ops.push(Op::Equal(SIOCSPGRP, DENY, ALLOW));
+        ops.push(Op::Label(not_ioctl));
+        ops.push(Op::Load(NR));
+        let other = label();
+        ops.push(Op::Equal(libc::SYS_pidfd_send_signal as u32, ENOSYS, other));
+        ops.push(Op::Label(other));
+        ops.push(Op::Label(ALLOW));
+        ops.push(Op::Return(libc::SECCOMP_RET_ALLOW));
+        ops.push(Op::Label(DENY));
+        ops.push(Op::Return(deny));
+        ops.push(Op::Label(ENOSYS));
+        ops.push(Op::Return(libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32));
+        assemble(&ops)
+    }
+
+    /// Resolves the labels into forward jumps.
+    fn assemble(ops: &[Op]) -> Vec<libc::sock_filter> {
+        let mut at = std::collections::HashMap::new();
+        let mut position = 0usize;
+        for op in ops {
+            match op {
+                Op::Label(label) => {
+                    at.insert(*label, position);
+                }
+                _ => position += 1,
+            }
+        }
+        let offset = |from: usize, label: &usize| -> u8 {
+            let target = at[label];
+            u8::try_from(target - from - 1).expect("the filter's jumps are short")
+        };
+        let mut program = Vec::new();
+        for op in ops {
+            let here = program.len();
+            let (code, jt, jf, k) = match op {
+                Op::Label(_) => continue,
+                Op::Load(k) => (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, *k),
+                Op::Return(k) => (libc::BPF_RET | libc::BPF_K, 0, 0, *k),
+                Op::Equal(k, yes, no) => (
+                    libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                    offset(here, yes),
+                    offset(here, no),
+                    *k,
+                ),
+                Op::Bits(k, yes, no) => (
+                    libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K,
+                    offset(here, yes),
+                    offset(here, no),
+                    *k,
+                ),
+            };
+            program.push(libc::sock_filter {
+                code: code as u16,
+                jt,
+                jf,
+                k,
+            });
+        }
+        program
+    }
+
+    /// Installs `filter` on this process, for good. Runs between fork and exec: two prctl calls
+    /// on memory allocated before the fork.
+    pub(super) fn install(filter: &[libc::sock_filter]) -> std::io::Result<()> {
+        let program = libc::sock_fprog {
+            len: filter.len() as libc::c_ushort,
+            filter: filter.as_ptr().cast_mut(),
+        };
+        // SAFETY: plain prctl calls; `program` and the filter it points at outlive them.
+        unsafe {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER,
+                    &program as *const libc::sock_fprog,
+                ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Makes this process a child subreaper that no process of the same user may trace or read, in a
@@ -610,5 +864,107 @@ mod tests {
                 "reaper {pid} lingers"
             );
         }
+    }
+
+    /// sps N2: a leaver that kills both reapers back to back, before the outer one sees the
+    /// inner one die, would be an unmarked orphan of init. The pane's filter refuses both
+    /// signals: the reapers live on and the leaver stays below the inner one. On 44433dd01 the
+    /// pane had no filter, both reapers died and the leaver was reparented away.
+    #[test]
+    fn a_leaver_cannot_kill_both_reapers() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let record = dir.path().join("pane.reaper");
+        let leaver_file = dir.path().join("leaver");
+        let kill_status = dir.path().join("kill");
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .expect("a pty");
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg(format!(
+            "(trap '' HUP; sleep 300 </dev/null >/dev/null 2>&1 & echo $! > '{leaver}'); \
+             pids=$(cut -d' ' -f1 '{record}' | tr '\\n' ' '); \
+             kill -KILL $pids 2>/dev/null; echo $? > '{status}'; exit 7",
+            leaver = leaver_file.display(),
+            record = record.display(),
+            status = kill_status.display(),
+        ));
+        cmd.set_inherited_mark(super::mark(record.clone()));
+        let mut child = pair.slave.spawn_command(cmd).expect("the pane starts");
+        drop(pair.slave);
+        assert_eq!(child.wait().expect("the pane ends").exit_code(), 7);
+
+        let refused: i32 = std::fs::read_to_string(&kill_status)
+            .expect("the kill's status")
+            .trim()
+            .parse()
+            .expect("a status");
+        assert_ne!(refused, 0, "the pane signalled its reapers");
+        let reapers = super::read_record(&record);
+        assert_eq!(reapers.len(), 2);
+        for (pid, started) in &reapers {
+            assert_eq!(
+                ferryx_foundation::util::process_start_time(*pid),
+                *started,
+                "reaper {pid} was killed from inside the pane"
+            );
+        }
+        let leaver: u32 = std::fs::read_to_string(&leaver_file)
+            .expect("the leaver's pid")
+            .trim()
+            .parse()
+            .expect("a pid");
+        assert_eq!(parent(leaver), Some(reapers[1].0), "the leaver left its reaper");
+
+        // From outside the pane a reaper can still be killed, and the leaver dies with it.
+        // SAFETY: a plain signal to a pid this test started.
+        unsafe { libc::kill(reapers[1].0 as libc::pid_t, libc::SIGKILL) };
+        assert!(ends_within(leaver, std::time::Duration::from_secs(10)));
+    }
+
+    /// Set in the copy of this test binary that [`a_reaper_pane_starts_after_its_binary_is_replaced`]
+    /// runs.
+    const DELETED_SELF_ENV: &str = "FERRYX_TEST_REAPER_DELETED_SELF";
+
+    /// sps N3: an update replaces the daemon's executable while it runs. The reaper starts from
+    /// the running image, so a pane still starts after the file it was started from is gone.
+    /// The test runs a copy of this binary that deletes itself first. On 44433dd01 the reaper
+    /// was `current_exe()`, which then names `<copy> (deleted)`, and the pane failed to start.
+    #[test]
+    fn a_reaper_pane_starts_after_its_binary_is_replaced() {
+        let name = "pane_reaper::tests::a_reaper_pane_starts_after_its_binary_is_replaced";
+        if std::env::var_os(DELETED_SELF_ENV).is_some() {
+            let exe = std::env::current_exe().expect("this test binary");
+            std::fs::remove_file(&exe).expect("the copy deletes itself");
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let record = dir.path().join("pane.reaper");
+            let pair = portable_pty::native_pty_system()
+                .openpty(portable_pty::PtySize::default())
+                .expect("a pty");
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.arg("-c");
+            cmd.arg("exit 7");
+            cmd.set_inherited_mark(super::mark(record.clone()));
+            let mut child = pair.slave.spawn_command(cmd).expect("the pane starts");
+            drop(pair.slave);
+            assert_eq!(child.wait().expect("the pane ends").exit_code(), 7);
+            assert_eq!(super::read_record(&record).len(), 2, "the reapers ran");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let copy = dir.path().join("reaper-test-copy");
+        std::fs::copy(std::env::current_exe().expect("this test binary"), &copy)
+            .expect("a copy of this test binary");
+        let output = std::process::Command::new(&copy)
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env(DELETED_SELF_ENV, "1")
+            .output()
+            .expect("the copy runs");
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "the copy: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

@@ -134,8 +134,13 @@ export function useHeldRequestIds(botId: string | undefined, session: string): R
 /** Held messages handed to the holder right now, and those of them cancelled meanwhile. */
 const handing = new Set<string>();
 const cancelledWhileHanding = new Set<string>();
-/** Held messages cancelled while they were being handed over, which the holder took anyway. */
+/**
+ * Held messages cancelled while they were being handed over, which the holder took anyway or may
+ * have taken (the hand-over got no answer).
+ */
 const sentDespiteCancel = new Set<string>();
+/** The holder kept the message and its turn goes on; the wait for its reply ended in an update. */
+const REPLY_HANDED_OVER = "SUPERVISOR_REPLY_HANDED_OVER";
 
 /**
  * Drops a message held on this device. One already being handed to the holder cannot be called
@@ -511,7 +516,15 @@ export async function flushHeldMessages(client: SupervisorChatClient, language: 
       const answer = await client.supervisorPane(item.session, item.request).finally(() => handing.delete(id));
       // A cancel during the hand-over already removed the row; it never comes back.
       const cancelled = cancelledWhileHanding.delete(id);
-      if (!answer.ok && unanswered(answer.error.status)) return;
+      // No answer: the holder may have taken it. A cancelled one is gone from the held rows, so it
+      // is listed as possibly sent rather than shown as cancelled while it may run.
+      if (!answer.ok && unanswered(answer.error.status)) {
+        if (cancelled) {
+          sentDespiteCancel.add(id);
+          hold(client, heldRows(client));
+        }
+        return;
+      }
       const outdated = answer.ok ? bareMissingRoute(answer.value) : holderLacksPaneChat(answer.error);
       const reply = outdated
         ? { ok: false as const, message: FILE_COPY[language].chatOutdated }
@@ -519,8 +532,10 @@ export async function flushHeldMessages(client: SupervisorChatClient, language: 
           ? desktopChatReply<unknown>(item.request, answer.value)
           : { ok: false as const, message: answer.error.message };
       const rest = heldRows(client).filter((row) => row.request.requestId !== id);
-      if (cancelled && reply.ok) sentDespiteCancel.add(id);
-      hold(client, reply.ok || cancelled ? rest : [...rest, { ...item, reason: reply.message }]);
+      // Kept by the holder with its reply wait ended in an update: taken, as a reply would say.
+      const taken = reply.ok || ("code" in reply && reply.code === REPLY_HANDED_OVER);
+      if (cancelled && taken) sentDespiteCancel.add(id);
+      hold(client, taken || cancelled || reply.ok ? rest : [...rest, { ...item, reason: reply.message }]);
     }
   } finally {
     flushing.delete(bot);
@@ -580,8 +595,13 @@ export function supervisorPaneTransport(client: SupervisorChatClient, session: s
       );
       return data({ rows: rows() });
     }
+    const sends = input.kind === "submit" || (input.kind === "queue" && params.action === "enqueue");
+    // The holder stored the message and its turn goes on; only the wait for the reply ran out
+    // across a daemon update. It is sent: a failed bubble would invite a resend under a new
+    // request id, which is a second turn. The reply comes with the transcript.
+    const kept = () => data(input.kind === "queue" ? { rows: rows() } : null);
     if (!answer.ok) {
-      const sends = input.kind === "submit" || (input.kind === "queue" && params.action === "enqueue");
+      if (sends && answer.error.code === REPLY_HANDED_OVER) return kept();
       if (unanswered(answer.error.status)) {
         if (sends) {
           // A retry of a held message carries its request id and replaces it; the same text sent
@@ -600,6 +620,7 @@ export function supervisorPaneTransport(client: SupervisorChatClient, session: s
       return { ok: false, code: "SUPERVISOR_HOLDER_OUTDATED", message: FILE_COPY[language].chatOutdated };
     }
     const reply = desktopChatReply<T>(input, answer.value);
+    if (!reply.ok && sends && reply.code === REPLY_HANDED_OVER) return kept();
     if (!reply.ok) return worded(reply);
     if (input.kind !== "queue") return reply;
     return data({ rows: [...(reply.data as { readonly rows: readonly unknown[] }).rows, ...rows()] });

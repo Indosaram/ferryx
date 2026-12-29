@@ -1431,8 +1431,13 @@ impl AgentEventBus {
     /// agent's transcript ends it (its final answer, or the interrupt) and only work it left in
     /// the background goes on. Agents such as maho keep reporting working while a background
     /// shell or monitor runs, which held every message for as long as that work ran. The proof
-    /// covers that working episode (its `state_since_ms`), and the reading is sent again so every
-    /// waiter re-judges the pane.
+    /// covers that working episode (its `state_since_ms`) until the next turn can have begun:
+    /// input reaching the pane ([`Self::note_input`]), a new report of the agent's own
+    /// ([`Self::end_turn_over`]), or any reading that is not working. An agent that goes from one
+    /// turn to the next without reporting idle keeps the same `state_since_ms`, so the episode
+    /// alone cannot tell the turns apart. A reading taken before the pane's newest input may
+    /// predate the turn that input started, so it proves nothing. The reading is sent again so
+    /// every waiter re-judges the pane.
     pub fn note_turn_over(&self, reading: &AgentObservation) {
         let Some(since) = reading.state_since_ms else {
             return;
@@ -1442,13 +1447,32 @@ impl AgentEventBus {
         {
             return;
         }
-        let previous = self
-            .turn_over
+        // Held across the input check: `note_input` removes the proof under this lock after its
+        // mark is issued, so a proof is either refused here or removed there.
+        let mut turn_over = self.turn_over.lock();
+        let input_after = self
+            .inputs
             .lock()
-            .insert(reading.session_id.clone(), since);
+            .sessions
+            .get(&reading.session_id)
+            .and_then(|session| session.last)
+            .is_some_and(|last| reading.sequence <= last.head);
+        if input_after {
+            return;
+        }
+        let previous = turn_over.insert(reading.session_id.clone(), since);
+        drop(turn_over);
         if previous != Some(since) {
             let _ = self.tx.send(reading.clone());
         }
+    }
+
+    /// Ends the turn-over proof of `session_id`: the agent reported its own state again while the
+    /// proof stood, which is a new turn (a background job woke it) unless the report says
+    /// otherwise, and an agent that reports working twice without idle gives nothing else to
+    /// tell the turns apart ([`Self::note_turn_over`]).
+    pub fn end_turn_over(&self, session_id: &str) {
+        self.turn_over.lock().remove(session_id);
     }
 
     /// Whether `reading` is a working report of a turn its transcript showed over
@@ -1961,15 +1985,20 @@ impl AgentEventBus {
         // Read after the mark exists, so a reading allocated before the input went out is never
         // newer than it. Until this lands the mark counts as unobserved, which is conservative.
         let head = self.head();
-        let mut ledger = self.inputs.lock();
-        if let Some(last) = ledger
-            .sessions
-            .get_mut(session_id)
-            .and_then(|session| session.last.as_mut())
-            .filter(|last| last.mark == mark)
         {
-            last.head = head;
+            let mut ledger = self.inputs.lock();
+            if let Some(last) = ledger
+                .sessions
+                .get_mut(session_id)
+                .and_then(|session| session.last.as_mut())
+                .filter(|last| last.mark == mark)
+            {
+                last.head = head;
+            }
         }
+        // The input may start the next turn, which a turn-over proof must not cover. Removed
+        // after the mark, so `note_turn_over` either sees the mark or loses its proof here.
+        self.turn_over.lock().remove(session_id);
     }
 
     /// Whether the newest input that reached `session_id` (any request, raw keys included) can
@@ -3339,6 +3368,39 @@ mod tests {
         assert!(bus.episode_id("s").is_none() && bus.completion("s").is_none());
         assert!(bus.completed_at_ms("s").is_none());
         assert!(!bus.inputs.lock().sessions.contains_key("s"));
+    }
+
+    /// sps N1: an agent that goes from one turn to the next without reporting idle keeps the
+    /// working episode's `state_since_ms`. Input into the pane can start that next turn, so it
+    /// ends the proof; and a turn-over seen on a reading taken before the input is no proof.
+    #[tokio::test]
+    async fn input_into_the_pane_ends_the_turn_over_proof() {
+        let (bus, clock) = clocked_bus();
+        let working = |revision: &str| ObservationDraft {
+            state_source: AgentStateSource::Provider,
+            tier: AgentTier::Native,
+            ..revised("s", AgentControlState::Working, revision)
+        };
+        let turn_a = bus.publish(working("a"));
+        bus.note_turn_over(&turn_a);
+        assert!(bus.turn_over_covers(&turn_a));
+
+        // Message B is typed; its turn runs Working with the same since.
+        bus.note_input("s", Some("b"));
+        clock.fetch_add(10, std::sync::atomic::Ordering::SeqCst);
+        let turn_b = bus.publish(working("b"));
+        assert_eq!(turn_b.state_since_ms, turn_a.state_since_ms);
+        assert!(!bus.turn_over_covers(&turn_b), "turn b is running");
+
+        // A late judgement of turn a, from the reading before B's input, proves nothing.
+        bus.note_turn_over(&turn_a);
+        assert!(!bus.turn_over_covers(&turn_b));
+
+        // B's own end, seen on a reading taken after its input, still counts.
+        bus.note_turn_over(&turn_b);
+        assert!(bus.turn_over_covers(&turn_b));
+        bus.end_turn_over("s");
+        assert!(!bus.turn_over_covers(&turn_b), "a new report of its own ends it");
     }
 
     #[test]

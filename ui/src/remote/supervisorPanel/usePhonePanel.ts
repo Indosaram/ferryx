@@ -107,19 +107,30 @@ function refusalCodes(body: Uint8Array | string): string[] {
   return [error?.code, error?.details?.code].filter((code): code is string => typeof code === "string");
 }
 
-type Sent = { readonly result: PanelActionResult; readonly handover: boolean; readonly unreachable: boolean };
+/**
+ * `stored`: the refusal says the holder kept the message and its turn goes on; only the wait for
+ * the reply ended (`SUPERVISOR_REPLY_HANDED_OVER`).
+ */
+type Sent = {
+  readonly result: PanelActionResult;
+  readonly handover: boolean;
+  readonly unreachable: boolean;
+  readonly stored: boolean;
+};
 
 async function postOnce(fetchLike: SupervisorFetch, path: string, body?: unknown): Promise<Sent> {
   try {
     const res = await fetchLike(path, jsonPost(body));
     if (res.status >= 200 && res.status < 300) {
       const reply = parseConverseReply(decode(res.body));
-      return { result: reply ? { ok: true, reply } : { ok: true }, handover: false, unreachable: false };
+      return { result: reply ? { ok: true, reply } : { ok: true }, handover: false, unreachable: false, stored: false };
     }
-    const handover = res.status === 503 && refusalCodes(res.body).some((code) => HANDOVER_RETRY_CODES.has(code));
+    const codes = res.status === 503 ? refusalCodes(res.body) : [];
+    const handover = codes.some((code) => HANDOVER_RETRY_CODES.has(code));
     return {
       handover,
       unreachable: false,
+      stored: codes.includes("SUPERVISOR_REPLY_HANDED_OVER"),
       result: {
         ok: false,
         stale: res.status === 409,
@@ -136,6 +147,7 @@ async function postOnce(fetchLike: SupervisorFetch, path: string, body?: unknown
       result: { ok: false, stale: false, message: "This computer is not reachable right now." },
       handover: false,
       unreachable: true,
+      stored: false,
     };
   }
 }
@@ -152,12 +164,19 @@ export async function postThroughHandover(
   options: { readonly sameRequest: boolean; readonly wait: (attempt: number) => Promise<void> },
 ): Promise<PanelActionResult> {
   let handedOver = false;
+  let stored = false;
   for (let attempt = 0; ; attempt += 1) {
     const sent = await postOnce(fetchLike, path, body);
     handedOver ||= sent.handover;
+    stored ||= sent.stored;
     const again = sent.handover || (options.sameRequest && handedOver && sent.unreachable);
     if (!again || attempt + 1 >= HANDOVER_RETRY_ATTEMPTS) {
-      return again ? { ok: false, stale: false, message: "Ferryx is updating on this computer. Try again in a moment." } : sent.result;
+      if (!again) return sent.result;
+      // The holder kept the message and its turn goes on: it is sent, and its reply comes with
+      // the transcript. A failure here would invite a resend under a new request id, which is a
+      // second turn.
+      if (options.sameRequest && stored) return { ok: true };
+      return { ok: false, stale: false, message: "Ferryx is updating on this computer. Try again in a moment." };
     }
     await options.wait(attempt + 1);
   }

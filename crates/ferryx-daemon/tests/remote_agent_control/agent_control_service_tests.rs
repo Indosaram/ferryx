@@ -5973,14 +5973,16 @@ async fn observe_entry_surfaces_triage_prompt_action_and_inbox_ask_secret() {
             }),
         }
     }
-    // Wait until open_ask_items reflects the open ask.
-    for _ in 0..50 {
-        if team.open_ask_items.lock().contains_key(session_id) {
-            break;
+    // Wait until open_ask_items reflects the open ask. The cache has no change signal; the bound
+    // is a ceiling for a missing ask, not a guess at how long the write takes (500 ms raced the
+    // background task on a loaded runner, run 52599270292).
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !team.open_ask_items.lock().contains_key(session_id) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(team.open_ask_items.lock().contains_key(session_id));
+    })
+    .await
+    .expect("the open ask reaches open_ask_items");
 
     // 2. Seed an episode, triage mark, and PromptAction.
     state.agent_events.publish(reading(

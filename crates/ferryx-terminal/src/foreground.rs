@@ -1053,8 +1053,8 @@ mod platform {
         session: &PtySession,
         snapshot: &ProcessSnapshot,
     ) -> Option<(String, bool)> {
-        let shell = session.pid()?;
         let group = session.foreground_process_group().ok()??;
+        let (shell, _) = pane_program(&snapshot.processes, &snapshot.index, session.pid()?);
         let rows = snapshot.index.by_group.get(&group)?;
         let mut members = rows.iter().map(|row| &snapshot.processes[*row]);
         let process = members
@@ -1098,16 +1098,65 @@ mod platform {
         classify_indexed(processes, &ListingIndex::new(processes), shell, group, tty)
     }
 
-    /// Classifies the pane whose shell is `shell`, whose foreground group is `group` and whose
+    /// The pane's program and the processes the pane runs it through, for the pane child `child`.
+    /// A pane reaper's stand-in (Linux, [`crate::pane_reaper`]) is the child of a vault-off pane
+    /// on a host without a writable cgroup, and its program runs three levels below it: stand-in,
+    /// outer reaper, inner reaper, program (the inner reaper's oldest child; a process that left
+    /// the pane is reparented to it later). An interactive shell there makes its own process
+    /// group, so read through the stand-in it was the foreground `Other`, and the reapers, which
+    /// keep the pane as their controlling terminal, kept it from ever reading alone.
+    #[cfg(target_os = "linux")]
+    fn pane_program(processes: &[Process], index: &ListingIndex, child: u32) -> (u32, Vec<u32>) {
+        let row = |pid: u32| {
+            index
+                .by_group
+                .get(&pid)
+                .into_iter()
+                .flatten()
+                .map(|row| &processes[*row])
+                .find(|process| process.pid == Some(pid))
+        };
+        let children = |pid: u32| {
+            index
+                .by_parent
+                .get(&pid)
+                .into_iter()
+                .flatten()
+                .map(|row| &processes[*row])
+        };
+        let stand_in = row(child).is_some_and(|process| {
+            command_tokens(process.command()).get(1).copied() == Some(crate::pane_reaper::SUBCOMMAND)
+        });
+        let program = stand_in
+            .then(|| {
+                let outer = children(child).find_map(|process| process.pid)?;
+                let inner = children(outer).find_map(|process| process.pid)?;
+                let program = children(inner)
+                    .filter(|process| process.pid.is_some())
+                    .min_by_key(|process| process.started.unwrap_or(u64::MAX))?
+                    .pid?;
+                Some((program, vec![child, outer, inner]))
+            })
+            .flatten();
+        program.unwrap_or((child, Vec::new()))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn pane_program(_: &[Process], _: &ListingIndex, child: u32) -> (u32, Vec<u32>) {
+        (child, Vec::new())
+    }
+
+    /// Classifies the pane whose child is `child`, whose foreground group is `group` and whose
     /// terminal is the device `tty`. Only the rows in the group, under the shell or on the
     /// terminal can change the answer, so only those are visited.
     fn classify_indexed(
         processes: &[Process],
         index: &ListingIndex,
-        shell: u32,
+        child: u32,
         group: u32,
         tty: Option<u64>,
     ) -> Option<Observation> {
+        let (shell, between) = pane_program(processes, index, child);
         let mut shell_foreground = false;
         // The foreground group always has a member; a shared listing taken before the group
         // formed has none, and that mixed snapshot is unknown rather than an Other edge.
@@ -1126,6 +1175,9 @@ mod platform {
             .map(|row| &processes[row])
         {
             let (pid, parent, pgid) = (process.pid, process.parent, process.pgid);
+            if pid.is_some_and(|pid| between.contains(&pid)) {
+                continue;
+            }
             group_listed |= pgid == Some(group);
             let on_pane = tty.is_some() && process.tty == tty;
             accompanied |=
@@ -1246,6 +1298,47 @@ mod platform {
                 })
             );
             assert_eq!(classify(&prompt, 100, 500, pane), None);
+        }
+
+        /// sps n2: in a vault-off pane on a host without a writable cgroup the pane child is a
+        /// pane reaper's stand-in, and the interactive shell runs below the two reapers in a group
+        /// of its own. At its prompt the pane reads as its shell, alone; read through the stand-in
+        /// (44433dd01) it was `Other` and never alone, the reapers holding the pane's terminal.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_shell_below_pane_reapers_is_the_panes_shell() {
+            let pane = Some(PTS3);
+            let stand_in = format!("/proc/self/exe {} -- /bin/bash -bash", crate::pane_reaper::SUBCOMMAND);
+            let mut listing = vec![
+                row(1, 0, 1, None, "init"),
+                row(100, 1, 100, pane, &stand_in),
+                row(101, 100, 101, pane, &stand_in),
+                row(102, 101, 102, pane, &stand_in),
+                row(103, 102, 103, pane, "-bash"),
+            ];
+            assert_eq!(
+                classify(&listing, 100, 103, pane),
+                Some(Observation {
+                    foreground: Foreground::Shell,
+                    shell_alone: true,
+                })
+            );
+            // A job of the shell keeps it accompanied, and a program in front is not the shell.
+            listing.push(row(104, 103, 104, pane, "vim"));
+            assert_eq!(
+                classify(&listing, 100, 104, pane),
+                Some(Observation {
+                    foreground: Foreground::Other,
+                    shell_alone: false,
+                })
+            );
+            assert_eq!(
+                classify(&listing, 100, 103, pane),
+                Some(Observation {
+                    foreground: Foreground::Shell,
+                    shell_alone: false,
+                })
+            );
         }
 
         /// A live agent that is not in front (suspended, or its group not in front yet) is still
