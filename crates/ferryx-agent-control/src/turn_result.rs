@@ -46,10 +46,10 @@ pub struct TypedTurn {
     /// The observer run `cursor` belongs to.
     pub instance: String,
     pub cursor: u64,
-    /// The bus's input mark before the first byte; input after it that is not this request's is
-    /// somebody else's.
-    /// Wall clock before the first byte: the message's own user turn is not older.
-    pub typed_at_ms: u64,
+    /// Where the conversation stood before the first byte: the message's own user turn is the
+    /// first one typed after it. Read from the transcript, so no two clocks are compared.
+    #[serde(default)]
+    pub anchor: TurnAnchor,
     /// The input step reported that the bytes went out (or may have). Until then the record is
     /// only prepared.
     pub confirmed: bool,
@@ -130,10 +130,86 @@ pub enum LocatedTurn {
     Uncertain,
 }
 
-/// Finds `sent`, typed at `typed_at_ms`, in `turns`, the newest page of its conversation.
-/// `has_more` says older turns exist before the page.
+/// Where a conversation stood before a message was typed: the newest message anybody had typed
+/// in it, by its own transcript stamp and text (an identity, never compared as a time).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum TurnAnchor {
+    /// The conversation could not be read before typing (or was recorded by an older build):
+    /// no turn can be attributed to the message.
+    #[default]
+    Unread,
+    /// Nobody had typed anything in the conversation yet.
+    Empty,
+    /// The newest typed message before this one.
+    After { started_at: String, text: String },
+}
+
+impl TurnAnchor {
+    /// The anchor of `turns`, the newest page of a conversation read before typing. `has_more`
+    /// says older turns exist before the page.
+    pub fn of(turns: &[ReferenceTurn], has_more: bool) -> Self {
+        match turns.iter().rev().find(|turn| typed_by_a_user(turn)) {
+            Some(turn) => match &turn.started_at {
+                Some(started_at) => Self::After {
+                    started_at: started_at.clone(),
+                    text: normalize(&user_text(turn)),
+                },
+                // An unstamped turn cannot be told from a later one with the same text.
+                None => Self::Unread,
+            },
+            None if has_more => Self::Unread,
+            None => Self::Empty,
+        }
+    }
+
+    /// Positions in `users` (indices of typed turns in `turns`) after the anchor, or `None`
+    /// when the page cannot say which turns came after it.
+    fn later<'a>(
+        &self,
+        turns: &[ReferenceTurn],
+        users: &'a [usize],
+        has_more: bool,
+    ) -> Option<&'a [usize]> {
+        match self {
+            Self::Unread => None,
+            // Turns dropped off the page may have come after an empty conversation.
+            Self::Empty => (!has_more).then_some(users),
+            Self::After { started_at, text } => {
+                let position = users.iter().rposition(|index| {
+                    let turn = &turns[*index];
+                    turn.started_at.as_deref() == Some(started_at.as_str())
+                        && normalize(&user_text(turn)) == *text
+                })?;
+                Some(&users[position + 1..])
+            }
+        }
+    }
+}
+
+/// Whether `written`, a user turn of the transcript, is the message `sent`. A mention of a
+/// staged file (`@name`) may be rewritten by the agent into a path or an attachment, so it may
+/// differ; every other word must be there, in order.
+fn same_message(sent: &str, written: &str) -> bool {
+    if normalize(sent) == normalize(written) {
+        return true;
+    }
+    let words: Vec<&str> = sent.split_whitespace().collect();
+    if !words.iter().any(|word| word.starts_with('@')) {
+        return false;
+    }
+    let mut kept = words.iter().filter(|word| !word.starts_with('@')).peekable();
+    if kept.peek().is_none() {
+        return false;
+    }
+    let mut written = written.split_whitespace();
+    kept.all(|word| written.any(|candidate| candidate == *word))
+}
+
+/// Finds `sent` in `turns`, the newest page of its conversation: the one message typed after
+/// `anchor`. `has_more` says older turns exist before the page.
 pub fn locate_turn(
-    typed_at_ms: u64,
+    anchor: &TurnAnchor,
     sent: &str,
     turns: &[ReferenceTurn],
     has_more: bool,
@@ -141,22 +217,18 @@ pub fn locate_turn(
     let users: Vec<usize> = (0..turns.len())
         .filter(|index| typed_by_a_user(&turns[*index]))
         .collect();
-    let older = users
-        .iter()
-        .rposition(|index| stamp_ms(&turns[*index]).is_some_and(|at| at < typed_at_ms));
-    let later = &users[older.map_or(0, |position| position + 1)..];
+    let Some(later) = anchor.later(turns, &users, has_more) else {
+        return LocatedTurn::Uncertain;
+    };
     let Some(&index) = later.first() else {
         return LocatedTurn::NotWritten;
     };
-    // Any other user turn since typing, an unstamped one, or a page that may have dropped one
-    // means the reply may not be this message's.
+    // Any other message typed since, or one that is not this message, means the reply may not be
+    // this message's.
     let Some(at_ms) = stamp_ms(&turns[index]) else {
         return LocatedTurn::Uncertain;
     };
-    if later.len() != 1
-        || (has_more && older.is_none())
-        || normalize(&user_text(&turns[index])) != normalize(sent)
-    {
+    if later.len() != 1 || !same_message(sent, &user_text(&turns[index])) {
         return LocatedTurn::Uncertain;
     }
     let compacted = turns[index + 1..].iter().any(|turn| {
@@ -285,8 +357,9 @@ pub struct TurnEvidence<'a> {
     pub fault_is_final: bool,
     /// The pane reads working or blocked now.
     pub working: bool,
-    /// When input other than this request's first reached the pane after it was typed.
-    pub foreign_input_ms: Option<u64>,
+    /// The message is a command the agent runs itself (Claude's `/name`), which may write no
+    /// turn of its own.
+    pub slash_command: bool,
     pub agent_gone: bool,
 }
 
@@ -320,20 +393,27 @@ pub fn judge_turn(sent: &str, typed: &TypedTurn, evidence: &TurnEvidence<'_>) ->
     }
     let located = evidence
         .page
-        .map(|(turns, has_more)| locate_turn(typed.typed_at_ms, sent, turns, has_more));
+        .map(|(turns, has_more)| locate_turn(&typed.anchor, sent, turns, has_more));
     if located == Some(LocatedTurn::Uncertain) {
         return unattributable();
     }
-    let row_ms = match &located {
-        Some(LocatedTurn::Open { at_ms } | LocatedTurn::Answer { at_ms, .. }) => Some(*at_ms),
-        _ => None,
-    };
-    // Input after the message's own row cannot precede it: another person's message has a row
-    // of its own, and approvals, answers and terminal replies change no one's message.
-    let foreign = evidence
-        .foreign_input_ms
-        .is_some_and(|at| row_ms.is_none_or(|row| at <= row));
-    if row_ms.is_some() {
+    // A command the agent ran itself wrote no message: once its turn is over, nothing will.
+    if evidence.slash_command
+        && matches!(located, None | Some(LocatedTurn::NotWritten))
+        && (ended || !evidence.working || evidence.agent_gone)
+    {
+        return TurnVerdict::Settle(TurnResult::Unknown {
+            reason: Some(SLASH_COMMAND.to_string()),
+        });
+    }
+    // Input from anyone else since the anchor is a message of its own in the transcript (then
+    // the page is uncertain above) or changed this one's text (then it is not this message), so
+    // nothing outside the transcript is consulted.
+    let row_seen = matches!(
+        located,
+        Some(LocatedTurn::Open { .. } | LocatedTurn::Answer { .. })
+    );
+    if row_seen {
         if evidence.end == Some(TurnEnd::Interrupted) {
             return TurnVerdict::Settle(TurnResult::Stopped);
         }
@@ -352,16 +432,12 @@ pub fn judge_turn(sent: &str, typed: &TypedTurn, evidence: &TurnEvidence<'_>) ->
     {
         let closed = ended || !evidence.working || evidence.agent_gone;
         if evidence.end == Some(TurnEnd::Completed) && closed {
-            return if foreign {
-                unknown()
-            } else {
-                TurnVerdict::Settle(TurnResult::Finished { text, truncated })
-            };
+            return TurnVerdict::Settle(TurnResult::Finished { text, truncated });
         }
     }
     if evidence.agent_gone {
         exited()
-    } else if foreign || ended {
+    } else if ended {
         TurnVerdict::Pending(TurnResult::unknown())
     } else if typed.busy && !evidence.working {
         TurnVerdict::Pending(TurnResult::Unknown {
@@ -371,6 +447,9 @@ pub fn judge_turn(sent: &str, typed: &TypedTurn, evidence: &TurnEvidence<'_>) ->
         TurnVerdict::Pending(TurnResult::Running)
     }
 }
+
+/// Why a command the agent ran itself has no result.
+pub const SLASH_COMMAND: &str = "a Claude slash command starts no turn to report on";
 
 const BUSY_WITHOUT_COMPLETION: &str =
     "typed while a turn was running, and the transcript records no completion for it";
@@ -636,7 +715,6 @@ mod tests {
 
     const KINDS: [Kind; 3] = [Kind::Claude, Kind::Codex, Kind::Omo];
     /// 2026-12-29T10:00:00Z; row `n` of a fixture is stamped `n` seconds later.
-    const EPOCH_MS: u64 = 1_798_538_400_000;
 
     #[derive(Clone, Copy)]
     enum Row<'a> {
@@ -719,12 +797,12 @@ mod tests {
         dispatch_reference_history(kind, text.join("\n").as_bytes()).expect("fixture parses")
     }
 
-    /// A message typed right before row `row` was written.
-    fn typed(row: u64) -> TypedTurn {
+    /// A message typed into a conversation nobody had typed in yet.
+    fn typed() -> TypedTurn {
         TypedTurn {
             instance: "run-1".into(),
             cursor: 10,
-            typed_at_ms: EPOCH_MS + row * 1_000,
+            anchor: TurnAnchor::Empty,
             confirmed: true,
             busy: false,
             conversation_id: Some("conv-1".into()),
@@ -763,8 +841,12 @@ mod tests {
     fn each_provider_returns_only_the_answer_to_this_message() {
         for kind in KINDS {
             let before = transcript(kind, &[Row::User("ping"), Row::Answer("pong-1")]);
+            // Typed after the first "ping": the anchor is read from the transcript then.
+            let mut again = typed();
+            again.anchor = TurnAnchor::of(&before, false);
+            assert!(matches!(again.anchor, TurnAnchor::After { .. }), "{kind:?}");
             assert_eq!(
-                judge_turn("ping", &typed(2), &evidence(&before)),
+                judge_turn("ping", &again, &evidence(&before)),
                 TurnVerdict::Pending(TurnResult::Running),
                 "{kind:?}: the earlier identical message is not this one"
             );
@@ -778,8 +860,16 @@ mod tests {
                 ],
             );
             assert_eq!(
-                judge_turn("ping", &typed(2), &evidence(&after)),
+                judge_turn("ping", &again, &evidence(&after)),
                 finished("pong-2"),
+                "{kind:?}"
+            );
+            // An anchor that could not be read attributes nothing.
+            let mut unread = again.clone();
+            unread.anchor = TurnAnchor::Unread;
+            assert_eq!(
+                judge_turn("ping", &unread, &evidence(&after)),
+                unknown(),
                 "{kind:?}"
             );
         }
@@ -789,8 +879,7 @@ mod tests {
     fn finished_needs_the_transcripts_end_of_turn() {
         for kind in KINDS {
             let turns = transcript(kind, &[Row::User("go"), Row::Answer("partial")]);
-            let row = EPOCH_MS;
-            let mut idle = typed(0);
+            let mut idle = typed();
             (idle.started, idle.ended) = (true, true);
             let open = TurnEvidence {
                 end: Some(TurnEnd::Open),
@@ -803,7 +892,6 @@ mod tests {
             );
             let interrupted = TurnEvidence {
                 end: Some(TurnEnd::Interrupted),
-                foreign_input_ms: Some(row),
                 ..evidence(&turns)
             };
             assert_eq!(
@@ -811,14 +899,9 @@ mod tests {
                 TurnVerdict::Settle(TurnResult::Stopped),
                 "{kind:?}"
             );
-            let foreign = TurnEvidence {
-                foreign_input_ms: Some(row),
-                ..evidence(&turns)
-            };
-            assert_eq!(judge_turn("go", &typed(0), &foreign), unknown(), "{kind:?}");
             let tool = transcript(kind, &[Row::User("go"), Row::Answer("let me"), Row::Tool]);
             assert_eq!(
-                judge_turn("go", &typed(0), &evidence(&tool)),
+                judge_turn("go", &typed(), &evidence(&tool)),
                 TurnVerdict::Pending(TurnResult::Running),
                 "{kind:?}: interim prose before a tool call is not the answer"
             );
@@ -826,29 +909,54 @@ mod tests {
     }
 
     #[test]
-    fn input_counts_as_foreign_only_up_to_the_messages_own_row() {
-        let turns = transcript(Kind::Claude, &[Row::User("go"), Row::Answer("done")]);
-        let after_typing = |request: Option<&str>, at_ms: u64| {
-            let bus = crate::events::AgentEventBus::new(8);
-            bus.watch_input("s", "r");
-            // More marks of its own than the ledger keeps, then the other input.
-            for _ in 0..64 {
-                bus.note_input_at("s", Some("r"), EPOCH_MS);
-            }
-            bus.note_input_at("s", request, at_ms);
-            let seen = TurnEvidence {
-                foreign_input_ms: bus.first_foreign_input_ms("s", "r"),
-                ..evidence(&turns)
-            };
-            judge_turn("go", &typed(0), &seen)
+    fn a_slash_command_settles_only_when_its_turn_wrote_no_message() {
+        let empty = transcript(Kind::Claude, &[]);
+        let mut running = typed();
+        running.started = true;
+        let command = TurnEvidence {
+            slash_command: true,
+            working: true,
+            ..evidence(&empty)
         };
-        // An Answer and a raw terminal reply in mid-turn.
         assert_eq!(
-            after_typing(Some("answer-1"), EPOCH_MS + 500),
-            finished("done")
+            judge_turn("/compact", &running, &command),
+            TurnVerdict::Pending(TurnResult::Running)
         );
-        assert_eq!(after_typing(None, EPOCH_MS + 500), finished("done"));
-        assert_eq!(after_typing(None, EPOCH_MS), unknown());
+        let over = TurnEvidence {
+            working: false,
+            ..command.clone()
+        };
+        assert_eq!(
+            judge_turn("/compact", &running, &over),
+            TurnVerdict::Settle(TurnResult::Unknown {
+                reason: Some(SLASH_COMMAND.into())
+            })
+        );
+        // A text that only looks like a command and becomes a turn is judged like any other.
+        let prompt = transcript(Kind::Claude, &[Row::User("/hello there"), Row::Answer("hi")]);
+        let looks = TurnEvidence {
+            slash_command: true,
+            ..evidence(&prompt)
+        };
+        assert_eq!(judge_turn("/hello there", &typed(), &looks), finished("hi"));
+    }
+
+    #[test]
+    fn other_input_is_judged_from_the_transcript_alone() {
+        // Somebody's keys typed into the same input box change the message's own text.
+        let merged = transcript(Kind::Claude, &[Row::User("xgo"), Row::Answer("done")]);
+        let mut ended = typed();
+        ended.ended = true;
+        assert_eq!(judge_turn("go", &ended, &evidence(&merged)), unknown());
+        // A staged file mention may be rewritten into its path.
+        let rewritten = transcript(
+            Kind::Claude,
+            &[Row::User("look at /tmp/x/shot.png please"), Row::Answer("seen")],
+        );
+        assert_eq!(
+            judge_turn("look at @shot.png please", &typed(), &evidence(&rewritten)),
+            finished("seen")
+        );
         // Another person's message after the row has a row of its own.
         let both = transcript(
             Kind::Claude,
@@ -858,7 +966,7 @@ mod tests {
                 Row::Answer("for theirs"),
             ],
         );
-        let mut ended = typed(0);
+        let mut ended = typed();
         ended.ended = true;
         assert_eq!(judge_turn("go", &ended, &evidence(&both)), unknown());
     }
@@ -866,7 +974,7 @@ mod tests {
     #[test]
     fn a_message_typed_into_a_running_turn_settles_only_from_the_transcript() {
         let turns = transcript(Kind::Claude, &[Row::User("go"), Row::Answer("done")]);
-        let mut busy = typed(0);
+        let mut busy = typed();
         (busy.busy, busy.ended) = (true, true);
         assert_eq!(judge_turn("go", &busy, &evidence(&turns)), finished("done"));
         let gone = TurnEvidence {
@@ -892,7 +1000,7 @@ mod tests {
             ..evidence(&turns)
         };
         assert_eq!(
-            judge_turn("go", &typed(0), &interrupted),
+            judge_turn("go", &typed(), &interrupted),
             TurnVerdict::Settle(TurnResult::Stopped)
         );
     }
@@ -909,7 +1017,7 @@ mod tests {
                     Row::Answer("for both"),
                 ],
             );
-            let mut ended = typed(0);
+            let mut ended = typed();
             ended.ended = true;
             assert_eq!(
                 judge_turn("first", &ended, &evidence(&during)),
@@ -922,7 +1030,7 @@ mod tests {
                 kind,
                 &[Row::User("first"), Row::Compact, Row::Answer("after")],
             );
-            let mut ended = typed(0);
+            let mut ended = typed();
             ended.ended = true;
             assert_eq!(
                 judge_turn("first", &ended, &evidence(&compacted)),
@@ -931,7 +1039,7 @@ mod tests {
             );
         }
         let turns = transcript(Kind::Claude, &[Row::User("hi"), Row::Answer("yes")]);
-        let mut rotated = typed(0);
+        let mut rotated = typed();
         rotated.conversation_id = Some("conv-0".into());
         assert_eq!(judge_turn("hi", &rotated, &evidence(&turns)), unknown());
     }
@@ -945,7 +1053,7 @@ mod tests {
             &[Row::User("first"), Row::Compact, Row::Answer("after")],
         );
         assert_eq!(
-            judge_turn("first", &typed(0), &evidence(&turns)),
+            judge_turn("first", &typed(), &evidence(&turns)),
             finished("after")
         );
     }
@@ -962,7 +1070,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            judge_turn("go", &typed(0), &evidence(&turns)),
+            judge_turn("go", &typed(), &evidence(&turns)),
             finished("done")
         );
     }
@@ -972,7 +1080,7 @@ mod tests {
         let long = "a".repeat(MAX_TURN_RESULT_TEXT_CHARS + 1);
         let turns = transcript(Kind::Claude, &[Row::User("go"), Row::Answer(&long)]);
         assert!(matches!(
-            judge_turn("go", &typed(0), &evidence(&turns)),
+            judge_turn("go", &typed(), &evidence(&turns)),
             TurnVerdict::Settle(TurnResult::Finished { text, truncated: true })
                 if text.len() == MAX_TURN_RESULT_TEXT_CHARS
         ));
@@ -986,13 +1094,13 @@ mod tests {
                 agent_gone: true,
                 ..evidence(&turns)
             };
-            assert_eq!(judge_turn("go", &typed(0), &gone), finished("done"));
+            assert_eq!(judge_turn("go", &typed(), &gone), finished("done"));
             let cut = TurnEvidence {
                 end: Some(TurnEnd::Open),
                 ..gone
             };
             assert!(matches!(
-                judge_turn("go", &typed(0), &cut),
+                judge_turn("go", &typed(), &cut),
                 TurnVerdict::Settle(TurnResult::Failed { code, .. })
                     if code == TURN_RESULT_AGENT_EXITED_CODE
             ));
@@ -1019,7 +1127,7 @@ mod tests {
             lease_expires_at_ms: None,
             read: false,
         };
-        let mut turn = typed(0);
+        let mut turn = typed();
         let ignored = [
             reading(9, Working, Provider),
             reading(11, Idle, Provider),
@@ -1071,11 +1179,11 @@ mod tests {
         assert!(reloaded.unpublished().is_empty());
     }
 
-    fn typed(mut held: TurnRecord) -> TurnRecord {
+    fn typed_record(mut held: TurnRecord) -> TurnRecord {
         held.typed = Some(TypedTurn {
             instance: "run-1".into(),
             cursor: 0,
-            typed_at_ms: 1,
+            anchor: TurnAnchor::Empty,
             confirmed: true,
             busy: false,
             conversation_id: None,
@@ -1113,9 +1221,9 @@ mod tests {
     fn a_typed_message_never_moves_to_another_pane() {
         let dir = tempfile::tempdir().expect("temp dir");
         let mut store = TurnResultStore::open(dir.path().join("turns.json")).expect("open");
-        store.record(typed(record("r", "s", "hi"))).expect("typed");
+        store.record(typed_record(record("r", "s", "hi"))).expect("typed");
         assert!(matches!(
-            store.record(typed(record("r", "t", "hi"))),
+            store.record(typed_record(record("r", "t", "hi"))),
             Err(TurnStoreError::RequestConflict)
         ));
         assert!(matches!(

@@ -239,8 +239,8 @@ pub struct QueuedSend {
     /// The directories of those files on this machine, emptied once they are removed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub staged_dirs: Vec<PathBuf>,
-    /// Queued from a pane's chat: an unconfirmed one holds the chat rows behind it, and a
-    /// paired device's needs the permission that typing in chat needs.
+    /// Queued from a pane's chat: a paired device's needs the permission that typing in chat
+    /// needs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chat: bool,
     /// "Send now": typed without waiting for the pane to be idle.
@@ -250,6 +250,10 @@ pub struct QueuedSend {
     /// pane reported: while the pane reports another, the row is held instead of failed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub late_bound: bool,
+    /// The agent that held the pane when the row was written ([`AgentEventBus::agent_mark`]).
+    /// An unbound row is never typed to another agent: its conversation started after the row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_mark: Option<String>,
     /// The agent the sender named for the pane, for a pane whose agent this host cannot see.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry_id: Option<String>,
@@ -267,6 +271,8 @@ pub struct ChatSend {
     pub staged_dirs: Vec<PathBuf>,
     /// An earlier attempt may have typed it: it is held for the person and never sent by itself.
     pub unconfirmed: bool,
+    /// The agent holding the pane as it was queued ([`AgentEventBus::agent_mark`]).
+    pub agent_mark: Option<String>,
 }
 
 fn valid_text(text: &str) -> bool {
@@ -306,8 +312,17 @@ fn needs_drain(row: &QueuedSend) -> bool {
 }
 
 /// Whether a late-bound row waits for its conversation to come back to the pane.
-fn conversation_changed(row: &QueuedSend, current: Option<&str>) -> bool {
-    row.late_bound && current.is_some() && row.expected_conversation_id.as_deref() != current
+/// Whether the conversation a row was meant for is gone: a late-bound row's pane reports another
+/// conversation, or an unbound row's pane is held by an agent that arrived after it was queued
+/// (its conversation started after the row, so the row was never meant for it).
+fn conversation_changed(row: &QueuedSend, current: Option<&str>, agent: Option<&str>) -> bool {
+    let rebound =
+        row.late_bound && current.is_some() && row.expected_conversation_id.as_deref() != current;
+    let new_agent = row.expected_conversation_id.is_none()
+        && agent.is_some()
+        && row.agent_mark.is_some()
+        && row.agent_mark.as_deref() != agent;
+    rebound || new_agent
 }
 
 /// Whether a row that is no longer waiting on anything may lose its files.
@@ -319,7 +334,11 @@ fn abandoned(status: &SendStatus) -> bool {
 /// is passed over. A send whose outcome is unknown holds the pane's whole queue, whatever its
 /// place and kind ("Send now" included), until the person resolves it: what is typed next could
 /// otherwise land on top of it.
-fn next_queued<'a>(rows: &'a [QueuedSend], current: Option<&str>) -> Option<&'a QueuedSend> {
+fn next_queued<'a>(
+    rows: &'a [QueuedSend],
+    current: Option<&str>,
+    agent: Option<&str>,
+) -> Option<&'a QueuedSend> {
     if rows
         .iter()
         .any(|row| matches!(row.status, SendStatus::Unknown { .. }))
@@ -327,7 +346,7 @@ fn next_queued<'a>(rows: &'a [QueuedSend], current: Option<&str>) -> Option<&'a 
         return None;
     }
     rows.iter().find(|row| {
-        matches!(row.status, SendStatus::Queued { .. }) && !conversation_changed(row, current)
+        matches!(row.status, SendStatus::Queued { .. }) && !conversation_changed(row, current, agent)
     })
 }
 
@@ -550,6 +569,7 @@ impl SendQueueStore {
             chat: false,
             immediate: false,
             late_bound: false,
+            agent_mark: None,
             registry_id: None,
         };
         let row = self.store.update(now_ms, |state| {
@@ -629,6 +649,7 @@ impl SendQueueStore {
             chat: false,
             immediate: false,
             late_bound: false,
+            agent_mark: None,
             registry_id: None,
         };
         let row = self.store.update(now_ms, |state| {
@@ -861,6 +882,7 @@ impl SendQueueStore {
             chat: true,
             immediate: false,
             late_bound: false,
+            agent_mark: send.agent_mark,
             registry_id: send.registry_id,
         };
         let queued = self.store.update(now_ms, |state| {
@@ -1077,13 +1099,17 @@ impl SendQueueStore {
         &self,
         session_id: &str,
         conversation: &str,
+        agent: Option<&str>,
         now_ms: u64,
     ) -> Result<(), SendQueueError> {
         Ok(self.store.update(now_ms, |state| {
             for mut row in rows_of(state)? {
+                // A row queued under another agent is not this conversation's to take.
+                let same_agent = row.agent_mark.is_none() || row.agent_mark.as_deref() == agent;
                 if row.session_id == session_id
                     && row.chat
                     && row.expected_conversation_id.is_none()
+                    && same_agent
                     && matches!(row.status, SendStatus::Queued { .. })
                 {
                     row.expected_conversation_id = Some(conversation.to_string());
@@ -1630,6 +1656,14 @@ impl SendQueueWorker {
         if abandoned {
             return Ok(());
         }
+        // The verdict refreshes which agent holds the pane (and drops the conversation of one
+        // that left) before anything is bound to it.
+        delivery::pane_verdict(
+            &self.bus,
+            session_id,
+            &self.dispatcher.occupant(session_id, None),
+        );
+        let agent = self.bus.agent_mark(session_id);
         let current = self
             .bus
             .provider_session_id(session_id)
@@ -1643,8 +1677,11 @@ impl SendQueueWorker {
             {
                 let session = session_id.to_string();
                 let now = self.now();
-                self.blocking(move |queue| queue.bind_conversation(&session, &conversation, now))
-                    .await?;
+                let mark = agent.clone();
+                self.blocking(move |queue| {
+                    queue.bind_conversation(&session, &conversation, mark.as_deref(), now)
+                })
+                .await?;
                 let mut fresh = self.blocking(|queue| queue.rows()).await?;
                 fresh.retain(|row| row.session_id == session_id && needs_drain(row));
                 bound = fresh;
@@ -1653,14 +1690,14 @@ impl SendQueueWorker {
         }
         for held in rows.iter().filter(|row| {
             matches!(row.status, SendStatus::Queued { .. })
-                && conversation_changed(row, current.as_deref())
+                && conversation_changed(row, current.as_deref(), agent.as_deref())
         }) {
             let id = held.request_id.clone();
             let now = self.now();
             self.blocking(move |queue| queue.hold(&id, QueueReason::ConversationChanged, now))
                 .await?;
         }
-        let Some(row) = next_queued(rows, current.as_deref()) else {
+        let Some(row) = next_queued(rows, current.as_deref(), agent.as_deref()) else {
             return Ok(());
         };
         let now = self.now();
@@ -2630,6 +2667,7 @@ mod tests {
             attachment_ids: Vec::new(),
             staged_dirs: Vec::new(),
             unconfirmed: false,
+            agent_mark: None,
         }
     }
 
@@ -2764,6 +2802,108 @@ mod tests {
         }
         assert!(matches!(fx.row("c-1").status, SendStatus::Unknown { .. }));
         assert!(fx.deliveries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn drain_refuses_a_pane_whose_agent_returned_to_shell() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        queue.enqueue_chat(chat("c-1", "hello"), None, 10).unwrap();
+        *fx.fake.occupant.lock() = delivery::PaneOccupant::Shell;
+        fx.read(AgentControlState::Idle);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert!(fx.deliveries().is_empty());
+        assert_eq!(
+            fx.row("c-1").status,
+            SendStatus::Queued {
+                reason: QueueReason::NoAgent
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn immediate_send_waits_for_the_typing_gate() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        queue.enqueue_chat(chat("c-1", "now"), None, 10).unwrap();
+        queue.send_now(SESSION, "c-1", 11).unwrap().unwrap();
+        // "Send now" may type while the agent works, never over an open prompt.
+        let mut blocked = reading(SESSION, AgentControlState::Blocked);
+        blocked.prompt_id = Some("permission".into());
+        let observation = fx.bus.publish(blocked);
+        fx.worker.observe(&observation);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert!(fx.deliveries().is_empty());
+        assert_eq!(
+            fx.row("c-1").status,
+            SendStatus::Queued {
+                reason: QueueReason::PromptOpen
+            }
+        );
+        fx.read(AgentControlState::Working);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert_eq!(fx.deliveries(), ["c-1"]);
+    }
+
+    #[tokio::test]
+    async fn launch_prompt_waits_for_explicit_idle_after_boot() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        // An agent without its own hook: only an idle reading after it arrived proves it booted.
+        *fx.fake.occupant.lock() = delivery::PaneOccupant::Agent {
+            registry: "omo".into(),
+            reported: false,
+        };
+        fx.read(AgentControlState::Idle);
+        queue.enqueue_chat(chat("c-1", "first prompt"), None, 10).unwrap();
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert!(fx.deliveries().is_empty());
+        assert_eq!(
+            fx.row("c-1").status,
+            SendStatus::Queued {
+                reason: QueueReason::AgentBooting
+            }
+        );
+        fx.read(AgentControlState::Idle);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert_eq!(fx.deliveries(), ["c-1"]);
+    }
+
+    #[tokio::test]
+    async fn late_bound_row_does_not_bind_to_a_conversation_started_after_enqueue() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        fx.bus.note_agent(SESSION, true, true);
+        let mut send = chat("c-1", "for the first agent");
+        send.agent_mark = fx.bus.agent_mark(SESSION);
+        queue.enqueue_chat(send, None, 10).unwrap();
+        // The agent quits and another starts a new conversation in the same pane.
+        fx.bus.agent_left(SESSION);
+        fx.bus.note_agent(SESSION, true, true);
+        fx.bus.set_provider_session_id(SESSION, Some("conv-new"));
+        fx.read(AgentControlState::Idle);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert!(fx.deliveries().is_empty());
+        let row = fx.row("c-1");
+        assert_eq!(row.expected_conversation_id, None);
+        assert_eq!(
+            row.status,
+            SendStatus::Queued {
+                reason: QueueReason::ConversationChanged
+            }
+        );
     }
 
     #[test]

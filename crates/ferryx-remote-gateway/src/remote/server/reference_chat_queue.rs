@@ -294,15 +294,22 @@ async fn apply(
                 }
                 let held = HeldFiles::hold(queue, target, &text, &[], !migrated).await?;
                 let (attachment_ids, staged_dirs) = held.files.iter().cloned().unzip();
+                // The conversation and agent the pane shows now are what the row is meant for:
+                // it is never bound later to a conversation an agent started after it.
+                let bus_conversation = state.agent_events.provider_session_id(session_id);
                 let send = ChatSend {
                     request_id: request_id.clone(),
                     session_id: session.clone(),
                     text,
-                    expected_conversation_id: body.provider_session_id.or(host_conversation),
+                    expected_conversation_id: body
+                        .provider_session_id
+                        .or(host_conversation)
+                        .or(bus_conversation),
                     registry_id: registry.map(str::to_string),
                     attachment_ids,
                     staged_dirs,
                     unconfirmed,
+                    agent_mark: state.agent_events.agent_mark(session_id),
                 };
                 if let Err(error) = stored(queue, move |queue| {
                     queue.enqueue_chat(send, submitted_by, now)
@@ -400,6 +407,7 @@ pub(crate) async fn hold_unknown_send(
         attachment_ids: Vec::new(),
         staged_dirs: Vec::new(),
         unconfirmed: true,
+        agent_mark: state.agent_events.agent_mark(&session),
     };
     let now = reference_input::SystemReferenceClock.now_ms();
     stored(team.worker.store(), move |queue| {

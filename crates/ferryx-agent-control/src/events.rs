@@ -628,9 +628,6 @@ struct InputLedger {
 struct SessionInputs {
     /// (mark, request id of the input; `None` when it had none).
     marks: VecDeque<(u64, Option<String>)>,
-    /// Per watched request, when the first input other than its own reached the pane, in epoch
-    /// ms. Kept apart from `marks`, so no amount of input can push the answer out.
-    watches: HashMap<String, Option<u64>>,
     /// Highest mark that fell out of `marks`.
     evicted_through: u64,
     /// The newest mark of any request, raw keys included. Never evicted.
@@ -726,6 +723,8 @@ struct AgentPresence {
     /// The agent's own hook or extension reports its state, so only its own idle proves it booted.
     reports: bool,
     booted: bool,
+    /// Which arrival on this bus this is: a later agent in the same pane has a higher one.
+    arrival: u64,
 }
 
 /// Retained agent-control observations. Publishing also forwards a slim machine event when the
@@ -738,6 +737,8 @@ pub struct AgentEventBus {
     provider_sessions: Mutex<HashMap<String, String>>,
     /// The agent each pane holds now, as the daemon last said, with whether it finished starting.
     agents: Mutex<HashMap<String, AgentPresence>>,
+    /// Counts agent arrivals, so each one is told apart from the next in the same pane.
+    arrivals: std::sync::atomic::AtomicU64,
     /// Latest structured child result report per session (including 3-way exit classifications).
     child_results: Mutex<HashMap<String, ChildResultReport>>,
     /// Broadcast channel for structured child result reports so multi-session waiters wake
@@ -991,6 +992,7 @@ impl AgentEventBus {
             leases: Mutex::new(HashMap::new()),
             provider_sessions: Mutex::new(HashMap::new()),
             agents: Mutex::new(HashMap::new()),
+            arrivals: std::sync::atomic::AtomicU64::new(0),
             child_results: Mutex::new(HashMap::new()),
             child_result_tx,
         }
@@ -1052,12 +1054,24 @@ impl AgentEventBus {
         let mut agents = self.agents.lock();
         let presence = agents
             .entry(session_id.to_string())
-            .or_insert(AgentPresence {
+            .or_insert_with(|| AgentPresence {
                 since,
                 reports: false,
                 booted: false,
+                arrival: self
+                    .arrivals
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    .saturating_add(1),
             });
         presence.reports |= reports;
+    }
+
+    /// Names the agent holding `session_id` now, as this bus run saw it arrive. A send queued
+    /// under one mark is never bound to the conversation of an agent with another: that agent
+    /// started after the send was written.
+    pub fn agent_mark(&self, session_id: &str) -> Option<String> {
+        let arrival = self.agents.lock().get(session_id)?.arrival;
+        Some(format!("{}:{arrival}", self.instance()))
     }
 
     /// The agent of `session_id` left the pane, or its process ended: forget it and its
@@ -1781,15 +1795,6 @@ impl AgentEventBus {
     /// writer calls it right before its bytes go out: the per-target input queue's writer for
     /// chat, agent-control and phone input, and each raw write path for keystrokes and pastes.
     pub fn note_input(&self, session_id: &str, request_id: Option<&str>) {
-        let at_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_millis() as u64)
-            .unwrap_or(0);
-        self.note_input_at(session_id, request_id, at_ms);
-    }
-
-    /// [`Self::note_input`] at the wall time `at_ms`.
-    pub fn note_input_at(&self, session_id: &str, request_id: Option<&str>, at_ms: u64) {
         let at = tokio::time::Instant::now();
         let mark = {
             let mut guard = self.inputs.lock();
@@ -1797,11 +1802,6 @@ impl AgentEventBus {
             ledger.issued = ledger.issued.saturating_add(1);
             let mark = ledger.issued;
             let session = ledger.sessions.entry(session_id.to_string()).or_default();
-            for (watched, first) in &mut session.watches {
-                if request_id != Some(watched.as_str()) {
-                    first.get_or_insert(at_ms);
-                }
-            }
             session
                 .marks
                 .push_back((mark, request_id.map(str::to_string)));
@@ -1828,31 +1828,6 @@ impl AgentEventBus {
             .filter(|last| last.mark == mark)
         {
             last.head = head;
-        }
-    }
-
-    /// Starts noting input other than `request_id`'s on `session_id`. Watching again keeps
-    /// what was noted.
-    pub fn watch_input(&self, session_id: &str, request_id: &str) {
-        self.inputs
-            .lock()
-            .sessions
-            .entry(session_id.to_string())
-            .or_default()
-            .watches
-            .entry(request_id.to_string())
-            .or_insert(None);
-    }
-
-    /// When the first foreign input since [`Self::watch_input`] reached the pane.
-    pub fn first_foreign_input_ms(&self, session_id: &str, request_id: &str) -> Option<u64> {
-        let ledger = self.inputs.lock();
-        *ledger.sessions.get(session_id)?.watches.get(request_id)?
-    }
-
-    pub fn unwatch_input(&self, session_id: &str, request_id: &str) {
-        if let Some(session) = self.inputs.lock().sessions.get_mut(session_id) {
-            session.watches.remove(request_id);
         }
     }
 
@@ -3032,6 +3007,24 @@ mod tests {
             hit.is_none(),
             "the in-flight reading must not satisfy a wait from head"
         );
+    }
+
+    #[test]
+    fn provider_conversation_is_cleared_on_agent_exit() {
+        let bus = AgentEventBus::new(8);
+        bus.note_agent("s", true, true);
+        let first = bus.agent_mark("s").expect("an agent holds the pane");
+        bus.set_provider_session_id("s", Some("conv-a"));
+        // A shell verdict and an exit both take the conversation with the agent.
+        bus.note_agent("s", false, false);
+        assert_eq!(bus.provider_session_id("s"), None);
+        assert_eq!(bus.agent_mark("s"), None);
+        bus.note_agent("s", true, true);
+        bus.set_provider_session_id("s", Some("conv-b"));
+        bus.agent_left("s");
+        assert_eq!(bus.provider_session_id("s"), None);
+        bus.note_agent("s", true, false);
+        assert_ne!(bus.agent_mark("s").expect("a new agent"), first);
     }
 
     fn clocked_bus() -> (AgentEventBus, Arc<std::sync::atomic::AtomicI64>) {

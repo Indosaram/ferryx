@@ -10,8 +10,8 @@ use super::*;
 use crate::agent_control::delivery::pane_ready;
 use crate::agent_control::events::AgentReplay;
 use crate::agent_control::turn_result::{
-    exit_result, judge_turn, locate_turn, LocatedTurn, TurnEnd, TurnEvidence, TurnRecord,
-    TurnResultStore, TurnStoreError, TurnVerdict, TypedTurn,
+    exit_result, judge_turn, locate_turn, LocatedTurn, TurnAnchor, TurnEnd, TurnEvidence,
+    TurnRecord, TurnResultStore, TurnStoreError, TurnVerdict, TypedTurn, SLASH_COMMAND,
 };
 use crate::remote::reference_chat::turn_fault::{turn_end, turn_fault};
 use ferryx_agent_control_proto::{
@@ -35,7 +35,6 @@ const PROMPT_NOT_DELIVERED: &str = "PROMPT_NOT_DELIVERED";
 /// Why a message recorded by an earlier daemon run cannot be told apart from a later one.
 const INTERRUPTED_BY_RESTART: &str = "the daemon restarted while the message was being delivered";
 
-const SLASH_COMMAND: &str = "a Claude slash command starts no turn to report on";
 
 /// How many newest turn boundaries are read to find a message's turn.
 const TRANSCRIPT_TURNS: usize = 64;
@@ -302,9 +301,6 @@ async fn settle(
         // Another caller may have settled it first; its outcome stands.
         Ok((held, fresh)) => {
             if let Some(record) = fresh {
-                state
-                    .agent_events
-                    .unwatch_input(&record.session_id, &record.request_id);
                 publish(state, tracker, record).await;
             }
             Ok(held.unwrap_or(result))
@@ -522,12 +518,6 @@ async fn evaluate(
             settle(state, tracker, record.request_id, restarted()).await
         };
     }
-    if is_claude_slash_command(&record.agent, &record.text) {
-        let result = TurnResult::Unknown {
-            reason: Some(SLASH_COMMAND.to_string()),
-        };
-        return settle(state, tracker, record.request_id, result).await;
-    }
     let cursor = if typed.instance == instance {
         typed.cursor
     } else {
@@ -563,7 +553,7 @@ async fn evaluate(
     let binds = typed.conversation_id.is_none()
         && page.is_some_and(|(turns, has_more)| {
             matches!(
-                locate_turn(typed.typed_at_ms, &record.text, turns, has_more),
+                locate_turn(&typed.anchor, &record.text, turns, has_more),
                 LocatedTurn::Open { .. } | LocatedTurn::Answer { .. }
             )
         });
@@ -614,14 +604,7 @@ async fn evaluate(
         // Codex has no failure hook: its failure record is what ends the turn.
         fault_is_final: !working || record.agent == "codex",
         working,
-        // The input ledger is this run's; an earlier run's input shows as a user turn.
-        foreign_input_ms: (typed.instance == instance)
-            .then(|| {
-                state
-                    .agent_events
-                    .first_foreign_input_ms(&record.session_id, &record.request_id)
-            })
-            .flatten(),
+        slash_command: is_claude_slash_command(&record.agent, &record.text),
         agent_gone: gone,
     };
     match judge_turn(&record.text, &typed, &evidence) {
@@ -778,8 +761,6 @@ pub(super) struct Recorded {
     tracker: Arc<Tracker>,
     request_id: String,
     previous: Option<TurnRecord>,
-    /// The pane whose input is watched for this message.
-    watched: Option<(Arc<events::AgentEventBus>, String)>,
 }
 
 impl Recorded {
@@ -800,12 +781,7 @@ impl Recorded {
             tracker,
             request_id,
             previous,
-            watched,
         } = self;
-        let typed_before = previous.as_ref().is_some_and(|held| held.typed.is_some());
-        if let Some((bus, session_id)) = watched.filter(|_| !typed_before) {
-            bus.unwatch_input(&session_id, &request_id);
-        }
         let id = request_id.clone();
         if let Err(error) = tracker
             .with(move |store| store.restore(&id, previous))
@@ -858,7 +834,6 @@ async fn insert(tracker: Arc<Tracker>, record: TurnRecord) -> Result<Option<Reco
                 tracker,
                 request_id,
                 previous,
-                watched: None,
             }))
         }
         Err(error @ TurnStoreError::RequestConflict) => Err(reference_chat_scope(
@@ -909,8 +884,43 @@ pub(super) async fn record_queued(
     insert(tracker, record).await
 }
 
-/// Records, under the pane's input step and before the first byte, what the pane held. Reads no
-/// transcript: the step runs against the submit deadline.
+/// How long the transcript may take to read before a message is typed. A read that takes longer
+/// leaves the message unanchored (its result is unknown), never late.
+const ANCHOR_READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+/// Where the conversation stands before a message is typed into it. A pane that names no
+/// conversation yet has none: its first message is the first one typed. A transcript that
+/// cannot be read in time anchors nothing.
+async fn read_anchor(
+    state: &Arc<RemoteGatewayState>,
+    session_id: &str,
+    agent: Option<&str>,
+    conversation: Option<&str>,
+    path: Option<&str>,
+) -> TurnAnchor {
+    let Some(conversation) = conversation else {
+        return TurnAnchor::Empty;
+    };
+    let Some(agent) = agent.filter(|agent| !agent.is_empty()) else {
+        return TurnAnchor::Unread;
+    };
+    let read = read_transcript(state, session_id, agent, conversation, path, false);
+    match tokio::time::timeout(ANCHOR_READ_BUDGET, read).await {
+        Ok(Transcript {
+            page: Some(page),
+            unreadable: None,
+            ..
+        }) => TurnAnchor::of(&page.turns, page.has_more),
+        Ok(_) => TurnAnchor::Unread,
+        Err(_) => {
+            tracing::warn!(session_id, "the transcript was not read in time; the turn is unanchored");
+            TurnAnchor::Unread
+        }
+    }
+}
+
+/// Records, under the pane's input step and before the first byte, what the pane held and where
+/// its conversation stood (read within [`ANCHOR_READ_BUDGET`]).
 pub(super) async fn record_typing(
     state: &Arc<RemoteGatewayState>,
     session_id: &str,
@@ -923,8 +933,6 @@ pub(super) async fn record_typing(
     };
     let bus = &state.agent_events;
     let cursor = bus.head();
-    bus.watch_input(session_id, request_id);
-    let typed_at_ms = reference_input::SystemReferenceClock.now_ms();
     let (session, id, run) = (
         session_id.to_string(),
         request_id.to_string(),
@@ -949,12 +957,20 @@ pub(super) async fn record_typing(
                 Some(AgentControlState::Working | AgentControlState::Blocked)
             ));
     let (conversation_id, transcript_path) = current_conversation(state, session_id);
+    let anchor = read_anchor(
+        state,
+        session_id,
+        agent,
+        conversation_id.as_deref(),
+        transcript_path.as_deref(),
+    )
+    .await;
     let mut record = new_record(state, request_id, session_id, text);
     record.agent = agent.unwrap_or_default().to_string();
     record.typed = Some(TypedTurn {
         instance: bus.instance().to_string(),
         cursor,
-        typed_at_ms,
+        anchor,
         confirmed: false,
         busy,
         conversation_id,
@@ -962,11 +978,7 @@ pub(super) async fn record_typing(
         started: false,
         ended: false,
     });
-    let recorded = insert(tracker, record).await?;
-    Ok(recorded.map(|mut recorded| {
-        recorded.watched = Some((Arc::clone(bus), session_id.to_string()));
-        recorded
-    }))
+    insert(tracker, record).await
 }
 
 /// `Stop` reached the pane: its typed, unsettled messages are stopped. The keys are already out,
@@ -1334,7 +1346,7 @@ mod tests {
                     typed: Some(TypedTurn {
                         instance: "old-run".to_string(),
                         cursor: 0,
-                        typed_at_ms: 1,
+                        anchor: TurnAnchor::Empty,
                         confirmed,
                         busy: false,
                         conversation_id: Some(CONVERSATION.to_string()),
