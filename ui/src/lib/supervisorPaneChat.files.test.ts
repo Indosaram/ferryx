@@ -169,7 +169,7 @@ describe("supervisor pane files", () => {
     });
     let next = before;
     const { client, ops } = clientAnswering((op) => {
-      const kind = (op as Extract<ChatOp, { op: "supervisorPane" }>).request.kind;
+      const kind = (op as unknown as { readonly request: { readonly kind: string } }).request.kind;
       const data = kind === "fileKeep" ? { files: [] } : staged(next);
       return { ok: true, value: { status: 200, body: { ok: true, data } } };
     });
@@ -180,7 +180,7 @@ describe("supervisor pane files", () => {
     expect(moved.restoreKey).not.toBe(supervisorPaneFileStaging(client, "default", LIMITS, "ko", "mach-a").restoreKey);
     const draft = `look @.ferryx-reference-chat-files/${before}/shot.png and @.ferryx-reference-chat-files/${gone}/old.png done`;
     const restored = await moved.restore?.(target, draft);
-    const stages = ops.filter((op) => (op as Extract<ChatOp, { op: "supervisorPane" }>).request.kind === "fileStage");
+    const stages = ops.filter((op) => (op as unknown as { readonly request: { readonly kind: string } }).request.kind === "fileStage");
     expect(stages).toHaveLength(2);
     expect(stages[1]).toMatchObject({ request: { params: payload } });
     expect(restored?.files.map((entry) => entry.receipt.attachmentId)).toEqual([after]);
