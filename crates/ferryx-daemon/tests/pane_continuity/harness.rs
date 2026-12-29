@@ -12,8 +12,8 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 pub const CHILD_ENV: &str = "PCH_CHILD";
@@ -30,9 +30,16 @@ pub const WORKSPACE: &str = "continuity";
 /// Lines of a daemon's log printed when a scenario fails.
 const LOG_TAIL: usize = 80;
 
+/// Prints the step reached, with the seconds since this process's first step: a runner shows the
+/// output only at the end, so its own timestamps do not tell a slow step from a hang.
+pub fn step(what: &str) {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    eprintln!("step +{:.1}s: {what}", START.elapsed().as_secs_f32());
+}
+
 /// Every wait of the harness: bounded, and named both as the step reached and on timeout.
 pub async fn bounded<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
-    eprintln!("step: {what}");
+    step(what);
     tokio::time::timeout(WAIT, future)
         .await
         .unwrap_or_else(|_| panic!("timed out after {WAIT:?} waiting for {what}"))
@@ -204,7 +211,7 @@ impl Stubs {
     }
 
     pub async fn until(&self, what: &str, done: impl Fn(&[Stub]) -> bool) {
-        eprintln!("step: {what}");
+        step(what);
         let mut changed = self.changed.clone();
         tokio::time::timeout(WAIT, async {
             while !done(&self.all()) {
@@ -284,6 +291,20 @@ impl Drop for Stubs {
 struct Process {
     child: Child,
     ready: Value,
+}
+
+impl Process {
+    /// Waits, bounded, until the OS has ended this process after `cause`.
+    fn reap(mut self, cause: &str) {
+        let (sender, exited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(self.child.wait());
+        });
+        exited
+            .recv_timeout(WAIT)
+            .unwrap_or_else(|_| panic!("timed out waiting for the daemon to exit on {cause}"))
+            .unwrap();
+    }
 }
 
 impl Drop for Process {
@@ -451,14 +472,16 @@ impl Machine {
 
     pub async fn start(&mut self) {
         assert!(self.process.is_none(), "daemon already running");
-        eprintln!("step: start daemon {}", self.root.display());
+        step(&format!("start daemon {}", self.root.display()));
         self.process = Some(Self::launch(self.command()).await);
     }
 
     /// SIGKILL on Unix, TerminateProcess on Windows.
     pub fn kill(&mut self) {
-        eprintln!("step: kill daemon {}", self.root.display());
-        drop(self.process.take().expect("a running daemon"));
+        step(&format!("kill daemon {}", self.root.display()));
+        let mut process = self.process.take().expect("a running daemon");
+        process.child.kill().unwrap();
+        process.reap("a kill");
     }
 
     pub fn reboot_clock(&mut self) {
@@ -479,16 +502,7 @@ impl Machine {
         let process = self.process.take().expect("a running daemon");
         // SAFETY: signals the child this harness spawned and has not reaped.
         unsafe { libc::kill(process.child.id() as i32, libc::SIGTERM) };
-        let (sender, exited) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut process = process;
-            let status = process.child.wait();
-            let _ = sender.send(status);
-        });
-        exited
-            .recv_timeout(WAIT)
-            .expect("timed out waiting for the daemon to exit on SIGTERM")
-            .unwrap();
+        process.reap("SIGTERM");
     }
 
     /// Starts a successor that takes the running daemon's sessions over.
@@ -496,7 +510,7 @@ impl Machine {
     pub async fn handover(&mut self) {
         // As an update does: the running daemon prepares first, and refuses while a restore is
         // spawning, which is retried.
-        eprintln!("step: prepare the handover");
+        step("prepare the handover");
         let mut tick = tokio::time::interval(Duration::from_millis(50));
         let legacy_socket = tokio::time::timeout(WAIT, async {
             loop {
