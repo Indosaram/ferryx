@@ -1,7 +1,6 @@
 //! Messenger adapters (Slack, Discord, Telegram) and the owner's chat surfaces. Every module of
 //! the lower crates is reachable here under the same path.
 #![deny(clippy::print_stdout)]
-#![recursion_limit = "256"]
 
 pub use ferryx_hub_supervisor::*;
 #[cfg(feature = "hub-voice")]
