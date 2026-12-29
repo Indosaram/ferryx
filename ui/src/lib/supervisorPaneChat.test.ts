@@ -13,15 +13,11 @@ const record = (requestId: string, text: string, surface: string): SupervisorMes
 });
 
 describe("supervisor pane chat", () => {
-  it("gives equal texts their own origins, newest to newest", () => {
-    const rows = [
-      { id: "a", role: "user", content: "status?" },
-      { id: "b", role: "assistant", content: "fine" },
-      { id: "c", role: "user", content: "status?" },
-    ];
-    const found = recordsByRow(rows, [record("1", "status?", "slack"), record("2", "status?", "phone")]);
+  it("labels rows by request id only", () => {
+    const rows = [{ id: "a", requestId: "1" }, { id: "b" }];
+    const found = recordsByRow(rows, [record("1", "status?", "slack")]);
     expect(found.get("a")?.requestId).toBe("1");
-    expect(found.get("c")?.requestId).toBe("2");
+    expect(found.has("b")).toBe(false);
   });
 
   it("files drafts by serving computer and bot", () => {

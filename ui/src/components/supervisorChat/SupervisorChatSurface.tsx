@@ -191,7 +191,7 @@ export function SupervisorChatSurface({
   }, [terminal]);
 
   const decorate = useCallback(
-    <Row extends { readonly id: string; readonly role: string; readonly content: string; readonly timestamp?: number | string }>(
+    <Row extends { readonly id: string; readonly role: string; readonly content: string; readonly requestId?: string; readonly timestamp?: number | string }>(
       rows: readonly Row[],
     ) => {
       const sent = recordsByRow(rows, records);

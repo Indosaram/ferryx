@@ -72,26 +72,16 @@ export function originLabel(surface: string): string {
   return SURFACES[surface] ?? surface;
 }
 
-/**
- * The record behind each user row of the transcript, by its text, newest first: a message sent
- * twice keeps each sending's own origin.
- */
-export function recordsByRow<Row extends { readonly id: string; readonly role: string; readonly content: string }>(
-  rows: readonly Row[],
+/** The record behind each row the hub typed. A row without a request id gets none. */
+export function recordsByRow(
+  rows: readonly { readonly id: string; readonly requestId?: string }[],
   records: readonly SupervisorMessageRecord[],
 ): ReadonlyMap<string, SupervisorMessageRecord> {
-  const left = [...records];
+  const byRequest = new Map(records.map((record) => [record.requestId, record]));
   const found = new Map<string, SupervisorMessageRecord>();
-  for (let index = rows.length - 1; index >= 0; index -= 1) {
-    const row = rows[index]!;
-    if (row.role !== "user") continue;
-    const text = row.content.trim();
-    for (let at = left.length - 1; at >= 0; at -= 1) {
-      if (left[at]!.text.trim() !== text) continue;
-      found.set(row.id, left[at]!);
-      left.splice(at, 1);
-      break;
-    }
+  for (const row of rows) {
+    const record = row.requestId === undefined ? undefined : byRequest.get(row.requestId);
+    if (record) found.set(row.id, record);
   }
   return found;
 }
