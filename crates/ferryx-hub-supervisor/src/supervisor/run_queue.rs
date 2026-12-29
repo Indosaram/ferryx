@@ -1093,7 +1093,10 @@ impl RunQueue {
                 // Once he answers it in the pane the queue types the work, which is followed
                 // and settled here: it runs once, and the goal needs no resume.
                 Ok(Ok(Some(pane::Ended::StartDialog(why)))) => {
-                    let question = format!("{why}. The task starts by itself once it is answered.");
+                    let question = crate::locale::text(
+                        &format!("워커가 작업을 받기 전에 에이전트 자체의 확인 창에서 멈췄습니다. 이 컴퓨터의 Ferryx에서 그 터미널을 열어 답해 주세요. 답하면 작업이 자동으로 시작됩니다.\n({why})"),
+                        &format!("{why}. The task starts by itself once it is answered."),
+                    );
                     if let Err(error) = self
                         .ask_owner(&run.run_id, &run.goal.goal_id, &question)
                         .await
