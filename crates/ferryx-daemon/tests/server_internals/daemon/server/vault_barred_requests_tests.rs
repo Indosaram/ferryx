@@ -138,6 +138,15 @@ fn a_vault_off_pane_whose_own_pane_is_not_known_reaches_no_pane() {
         Some(&scope(&["mine"]))
     ));
     assert!(!DaemonServer::open_to_vault_barred(
+        &DaemonRequest::RemoteDesktopAgent {
+            host: None,
+            controller_id: "mine".into(),
+            controller_label: "mine".into(),
+            op: ferryx_daemon_protocol::protocol::RdAgentOp::Status,
+        },
+        Some(&scope(&["mine"]))
+    ));
+    assert!(!DaemonServer::open_to_vault_barred(
         &DaemonRequest::AgentMemoryBlock {
             cwd: "/".into(),
             session_id: Some("mine".into()),

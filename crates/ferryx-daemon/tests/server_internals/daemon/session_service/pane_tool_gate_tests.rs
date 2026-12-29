@@ -21,6 +21,7 @@ const REPORT: &str = "PROBE_REPORT_SOCKET";
 const OWN: &str = "PROBE_OWN_CREDENTIAL";
 const OTHER: &str = "PROBE_OTHER_CREDENTIAL";
 const DAEMON_TOKEN: &str = "PROBE_DAEMON_TOKEN";
+const RD_ONLY: &str = "PROBE_RD_ONLY";
 const WAIT: Duration = Duration::from_secs(60);
 
 fn probe_name() -> String {
@@ -62,11 +63,16 @@ async fn tool_probe() {
         .unwrap();
     let token = profile_var(DAEMON_TOKEN);
     let mut codes = serde_json::Map::new();
+    // Outside a pane only the remote desktop request is sent: nothing gates the others there.
+    let in_pane = profile_var(RD_ONLY).is_none();
     for (name, credential) in [
         ("own", profile_var(OWN)),
         ("other", profile_var(OTHER)),
         ("plain", None),
-    ] {
+    ]
+    .into_iter()
+    .filter(|_| in_pane)
+    {
         let mut frame = json!({
             "type": "supervisorRequestV1", "cli": true, "mcp": true,
             "envelope": tool_call(credential.as_deref()),
@@ -86,6 +92,27 @@ async fn tool_probe() {
         let code = answer["code"].as_str().unwrap_or("ok").to_owned();
         codes.insert(name.to_owned(), json!(code));
     }
+    // A remote desktop agent operation, as the hub's `rd.*` tools send it through `ferryx-cli rd`.
+    let mut frame = json!({
+        "type": "remoteDesktopAgent", "controllerId": "probe", "controllerLabel": "probe",
+        "op": {"op": "status"},
+    });
+    if let Some(token) = &token {
+        frame["token"] = json!(token);
+    }
+    let stream = tokio::net::UnixStream::connect(&daemon).await.unwrap();
+    let (read, mut write) = stream.into_split();
+    write
+        .write_all(format!("{frame}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(read).read_line(&mut line).await.unwrap();
+    let answer: Value = serde_json::from_str(line.trim()).unwrap();
+    codes.insert(
+        "rd".to_owned(),
+        json!(answer["code"].as_str().unwrap_or("ok")),
+    );
     report_write
         .write_all(Value::Object(codes).to_string().as_bytes())
         .await
@@ -242,8 +269,57 @@ async fn a_pane_calls_its_tools_with_its_own_credential_only() {
             .map_err(|error| error.to_string())
             .unwrap();
     }
+    // The hub's own `rd_bridge` child: a process the daemon starts and still parents, in no pane.
+    let child_dir = root.path().join("hub-child");
+    fs::create_dir_all(&child_dir).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", &probe_name(), "--nocapture"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut vars = vec![
+        (DAEMON, daemon_socket.to_string_lossy().into_owned()),
+        (REPORT, root.path().join("r.sock").to_string_lossy().into_owned()),
+        (RD_ONLY, "1".to_owned()),
+    ];
+    if let Some(token) = server.transport_token() {
+        vars.push((DAEMON_TOKEN, token.to_string()));
+    }
+    for (name, value) in vars {
+        let file = child_dir.join(name);
+        fs::write(&file, value).unwrap();
+        child.env(format!("{name}_FILE"), file);
+    }
+    let mut child = child.spawn().unwrap();
+    let hub_child = tokio::time::timeout(WAIT, async {
+        let (stream, _) = reports.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        write.write_all(b"go\n").await.unwrap();
+        let mut text = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut BufReader::new(read), &mut text)
+            .await
+            .unwrap();
+        serde_json::from_str::<Value>(&text).unwrap()
+    })
+    .await
+    .expect("the hub's own child reports");
+    let _ = child.wait();
     pane_host::install(None);
     accept.abort();
+
+    // `rd.*` (remote desktop) is refused to every vault-off pane (channel, person, webhook and
+    // vault-off job panes are all launched vault-off), and not to the hub's own bridge child.
+    let rd = hub_child["rd"].as_str().unwrap();
+    assert!(rd != "denied" && rd != "FORBIDDEN", "the hub's own child: {hub_child}");
+    for (name, codes) in &outcomes {
+        let rd = codes["rd"].as_str().unwrap();
+        if *name == "barred" {
+            assert_eq!(rd, "denied", "{codes}");
+        } else {
+            assert_ne!(rd, "denied", "{codes}");
+        }
+    }
 
     for (name, codes) in outcomes {
         let own = codes["own"].as_str().unwrap();

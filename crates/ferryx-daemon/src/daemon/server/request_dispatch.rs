@@ -220,10 +220,12 @@ impl DaemonServer {
                 | Op::Stop { session_id, .. } => barred(session_id),
                 _ => false,
             },
-            // The owner's memory, mail and browser, whichever pane the request names.
+            // The owner's memory, mail, browser and remote desktop (the hub's `rd.*` tools),
+            // whichever pane the request names.
             DaemonRequest::AgentMemoryBlock { .. }
             | DaemonRequest::Mail { .. }
-            | DaemonRequest::Browser { .. } => false,
+            | DaemonRequest::Browser { .. }
+            | DaemonRequest::RemoteDesktopAgent { .. } => false,
             _ => request_session_id(request).is_some_and(barred),
         }
     }
