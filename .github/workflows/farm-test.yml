@@ -86,7 +86,7 @@ on:
       use_container:
         description: 'Use pre-baked GHCR Ubuntu 24.04 CI container (0s apt/rustup/zig/bun/mold/nextest setup)'
         required: false
-        default: false
+        default: true
         type: boolean
 
 permissions:
@@ -96,7 +96,7 @@ permissions:
 jobs:
   farm-test:
     name: Farm Test (${{ inputs.runner }})
-    if: ${{ inputs.bundle == '' && inputs.runner != 'ubuntu-24.04-arm' && !(inputs.use_container && startsWith(inputs.runner, 'ubuntu-')) }}
+    if: ${{ inputs.bundle == '' && inputs.runner != 'ubuntu-24.04-arm' && !(inputs.use_container && startsWith(inputs.runner, 'ubuntu-') && !(inputs.mode == 'js' || inputs.mode == 'fmt' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+')))) }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 120
     steps:
@@ -265,10 +265,11 @@ jobs:
   # Zig 0.17.0, Bun, sccache 0.21.0, and cargo-nextest are already installed in the image.
   farm-test-container:
     name: Farm Test Container (${{ inputs.runner }})
-    if: ${{ inputs.bundle == '' && inputs.use_container && startsWith(inputs.runner, 'ubuntu-') }}
+    if: ${{ inputs.bundle == '' && inputs.use_container && startsWith(inputs.runner, 'ubuntu-') && inputs.runner != 'ubuntu-24.04-arm' && !(inputs.mode == 'js' || inputs.mode == 'fmt' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
     runs-on: ${{ inputs.runner }}
     container:
       image: ghcr.io/indosaram/ferryx-ci:ubuntu-24.04
+      options: --shm-size=1g
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -281,25 +282,34 @@ jobs:
           submodules: false
           persist-credentials: false
 
-      # The workspace belongs to the runner's user, not the container's, and checkout only trusts it for its own step.
+      # The workspace belongs to the runner's user, not the container's, and tests override HOME
+      # via hermetic_home (hiding ~/.gitconfig), so trust it in system /etc/gitconfig too.
       - name: Trust the mounted checkout
         shell: bash
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+        run: |
+          git config --system --add safe.directory '*'
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory '*'
 
       - name: Verify pre-baked Rust toolchain
-        if: ${{ !(inputs.mode == 'js' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
         shell: bash
         run: |
           pin=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
           if ! rustc --version 2>/dev/null | grep -qF "rustc $pin "; then
-            rustup toolchain install "$pin" --profile minimal -c rustfmt -c clippy
+            rustup toolchain install "$pin" --profile minimal -c rustfmt -c clippy -c llvm-tools
+          else
+            sysroot=$(rustc --print sysroot 2>/dev/null || true)
+            if [ -z "$sysroot" ] || ! compgen -G "$sysroot/lib/rustlib/*/bin/llvm-objcopy*" >/dev/null; then
+              rustup component add llvm-tools >/dev/null
+            fi
           fi
           rustc --version
 
       # actions/cache stores paths relative to the workspace, and the container's home is elsewhere, so
       # these keys must never be shared with the jobs that run directly on the runner.
+      # Jobs that use swatinem/rust-cache@v2 below restore ~/.cargo from it directly.
       - name: Cache Cargo registry and git index
-        if: ${{ !(inputs.mode == 'js' || inputs.mode == 'fmt' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
+        if: ${{ !(inputs.job == 'lib-build' || startsWith(inputs.job, 'itest-') || inputs.job == 'check' || inputs.job == 'bins' || inputs.job == 'clippy' || (inputs.job == '' && (inputs.mode == 'full' || inputs.mode == 'auto'))) }}
         uses: actions/cache@v4
         with:
           path: |
@@ -311,7 +321,7 @@ jobs:
             ctr-cargo-reg-v1-${{ runner.os }}-
 
       - name: Cache Bun packages
-        if: ${{ inputs.mode == 'js' || inputs.mode == 'full' || inputs.mode == 'auto' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || startsWith(inputs.job, 'ui-test-') }}
+        if: ${{ inputs.mode == 'full' || inputs.mode == 'auto' }}
         uses: actions/cache@v4
         with:
           path: ~/.bun/install/cache
@@ -320,7 +330,6 @@ jobs:
             ctr-bun-cache-v1-${{ runner.os }}-
 
       - name: Configure sccache
-        if: ${{ !(inputs.mode == 'js' || inputs.mode == 'fmt' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
         uses: ./.github/actions/configure-sccache
         with:
           access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
@@ -328,26 +337,37 @@ jobs:
           endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
 
       - name: Require the shared cache
-        if: ${{ !(inputs.mode == 'js' || inputs.mode == 'fmt' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
         shell: bash
         run: |
           [ -n "${SCCACHE_BUCKET:-}" ] || { echo "::error::farm-test is not on the shared sccache bucket"; exit 1; }
 
-      - name: Cache Ghostty Zig packages
-        if: ${{ !(inputs.mode == 'js' || inputs.mode == 'fmt' || inputs.mode == 'pure-rust' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+')) || (startsWith(inputs.job, 'ferryx-hub') && !contains(inputs.job, 'runtime') && !contains(inputs.job, '+'))) }}
-        uses: actions/cache@v4
-        with:
-          path: src-tauri/vendor/ghostty/zig-pkg
-          key: ctr-farm-zig-pkg-v1-${{ hashFiles('src-tauri/vendor/ghostty/build.zig.zon') }}
-
       - name: Cache prebuilt libghostty-vt
-        if: ${{ !(inputs.mode == 'js' || inputs.mode == 'fmt' || inputs.mode == 'pure-rust' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+')) || (startsWith(inputs.job, 'ferryx-hub') && !contains(inputs.job, 'runtime') && !contains(inputs.job, '+'))) }}
+        id: ghostty_vt_cache
+        if: ${{ !(inputs.mode == 'pure-rust' || (startsWith(inputs.job, 'ferryx-hub') && !contains(inputs.job, 'runtime') && !contains(inputs.job, '+'))) }}
         uses: actions/cache@v4
         with:
           path: ~/.build-farm/ghostty-vt-cache
           key: ctr-ghostty-vt-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/native_terminal/build_ghostty.rs') }}
           restore-keys: |
             ctr-ghostty-vt-v2-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Cache Ghostty Zig packages
+        if: ${{ steps.ghostty_vt_cache.outputs.cache-hit != 'true' && !(inputs.mode == 'pure-rust' || (startsWith(inputs.job, 'ferryx-hub') && !contains(inputs.job, 'runtime') && !contains(inputs.job, '+'))) }}
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/vendor/ghostty/zig-pkg
+          key: ctr-farm-zig-pkg-v1-${{ hashFiles('src-tauri/native_terminal/build_ghostty.rs') }}
+
+      # External deps already in target/ cost nothing; sccache hits still cost ~2k downloads and
+      # build-script/proc-macro runs. Keys stay separate from host runners because container paths
+      # (/__w/ferryx/ferryx, /github/home/.cargo) differ from /home/runner/work/ferryx/ferryx.
+      - name: Cache compiled Linux src-tauri dependencies
+        if: ${{ inputs.job == 'lib-build' || startsWith(inputs.job, 'itest-') || inputs.job == 'check' || inputs.job == 'bins' || inputs.job == 'clippy' || (inputs.job == '' && (inputs.mode == 'full' || inputs.mode == 'auto')) }}
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+          shared-key: ${{ startsWith(inputs.job, 'itest-') && 'ctr-linux-itest-v1' || 'ctr-linux-src-tauri-v1' }}
+          save-if: ${{ inputs.job == 'lib-build' || inputs.job == 'itest-0' || inputs.job == '' }}
 
       - name: Run farm-test
         shell: bash
@@ -374,7 +394,7 @@ jobs:
   # scripts/test-fleet/fleet.mjs, which merges the results.
   fleet-run:
     name: Fleet shards ${{ inputs.index }} (${{ inputs.runner }})
-    if: ${{ inputs.bundle != '' && !(inputs.use_container && startsWith(inputs.runner, 'ubuntu-')) }}
+    if: ${{ inputs.bundle != '' && !(inputs.use_container && startsWith(inputs.runner, 'ubuntu-') && inputs.runner != 'ubuntu-24.04-arm') }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 60
     steps:
@@ -439,10 +459,11 @@ jobs:
 
   fleet-run-container:
     name: Fleet shards Container ${{ inputs.index }} (${{ inputs.runner }})
-    if: ${{ inputs.bundle != '' && inputs.use_container && startsWith(inputs.runner, 'ubuntu-') }}
+    if: ${{ inputs.bundle != '' && inputs.use_container && startsWith(inputs.runner, 'ubuntu-') && inputs.runner != 'ubuntu-24.04-arm' }}
     runs-on: ${{ inputs.runner }}
     container:
       image: ghcr.io/indosaram/ferryx-ci:ubuntu-24.04
+      options: --shm-size=1g
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -454,10 +475,14 @@ jobs:
           submodules: false
           persist-credentials: false
 
-      # The workspace belongs to the runner's user, not the container's, and checkout only trusts it for its own step.
+      # The workspace belongs to the runner's user, not the container's, and tests override HOME
+      # via hermetic_home (hiding ~/.gitconfig), so trust it in system /etc/gitconfig too.
       - name: Trust the mounted checkout
         shell: bash
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+        run: |
+          git config --system --add safe.directory '*'
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory '*'
 
       - name: Fetch the bundle
         shell: bash
@@ -475,6 +500,7 @@ jobs:
         shell: bash
         env:
           SHARDS: ${{ inputs.shards }}
+          BF_CMD: ${{ inputs.cmd }}
           INDEX: ${{ inputs.index }}
           FLEET_MACHINE: gha-${{ inputs.runner }}
         run: |
@@ -487,6 +513,12 @@ jobs:
           git config --global init.defaultBranch main
           mkdir -p "$RUNNER_TEMP/fleet-tmp"
           export TMPDIR="$RUNNER_TEMP/fleet-tmp" GIT_CEILING_DIRECTORIES="$RUNNER_TEMP/fleet-tmp"
+          if [ -n "$BF_CMD" ]; then
+            start=$(date +%s); rc=0
+            bash -euo pipefail -c "$BF_CMD" || rc=$?
+            echo "== farm-test cmd_seconds=$(( $(date +%s) - start )) exit=$rc"
+            exit "$rc"
+          fi
           bun scripts/test-fleet/shard.mjs run --from fleet-out --shards "$SHARDS" --index "$INDEX" --out fleet-results
 
       - name: Upload shard results

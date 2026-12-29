@@ -9,7 +9,7 @@ for _d in /usr/local/cargo/bin "$HOME/.cargo/bin"; do
 done
 export PATH
 [ -d /usr/local/rustup ] && export RUSTUP_HOME="${RUSTUP_HOME:-/usr/local/rustup}"
-[ -d /usr/local/cargo ] && export CARGO_HOME="${CARGO_HOME:-/usr/local/cargo}"
+[ "${FERRYX_CI_IMAGE:-0}" != "1" ] && [ -d /usr/local/cargo ] && export CARGO_HOME="${CARGO_HOME:-/usr/local/cargo}"
 unset _d
 
 os() {
@@ -118,7 +118,9 @@ ensure_windows_toolchain_env() {
 }
 
 ensure_rustup() {
-  export PATH="$HOME/.cargo/bin:$PATH"
+  if ! command -v rustup >/dev/null; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+  fi
   if ! command -v rustup >/dev/null; then
     curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1 >/dev/null
     export PATH="$HOME/.cargo/bin:$PATH"
@@ -151,7 +153,9 @@ ensure_protoc() {
 }
 
 ensure_bun() {
-  export PATH="$HOME/.bun/bin:$PATH"
+  if ! command -v bun >/dev/null; then
+    export PATH="$HOME/.bun/bin:$PATH"
+  fi
   if ! command -v bun >/dev/null; then
     if [ "$(os)" = windows ]; then
       powershell -NoProfile -Command "irm bun.sh/install.ps1 | iex" >/dev/null || {
@@ -279,7 +283,7 @@ ensure_ghostty_submodule() {
     aside=$(mktemp -d "$ghostty-zig-pkg.XXXXXX") || return
     mv "$ghostty/zig-pkg" "$aside/zig-pkg" || return
   fi
-  git submodule update --init --recursive --depth 1 || status=$?
+  git submodule update --init --depth 1 -- "$ghostty" || status=$?
   if [ -n "$aside" ]; then
     mkdir -p "$ghostty" && mv "$aside/zig-pkg" "$ghostty/zig-pkg" && rmdir "$aside" || return
   fi
