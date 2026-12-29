@@ -167,7 +167,7 @@ async fn a_queued_message_behind_a_running_turn_still_gets_its_60s_line() {
     }
     assert_eq!(
         recorder.last_text.lock().unwrap().as_deref(),
-        Some("메시지 받았어요. 앞의 대화를 마치는 대로 바로 답할게요."),
+        Some("메시지 받았어요. 답을 준비하는 대로 바로 보낼게요."),
         "the queued message's own holding line"
     );
     assert!(
@@ -204,10 +204,7 @@ async fn an_app_message_gets_its_60s_line_in_the_app_transcript() {
     .unwrap();
     let (role, text) = row.expect("a holding line in the app transcript");
     assert_eq!(role, "supervisor");
-    assert_eq!(
-        text,
-        "메시지 받았어요. 앞의 대화를 마치는 대로 바로 답할게요."
-    );
+    assert_eq!(text, "메시지 받았어요. 답을 준비하는 대로 바로 보낼게요.");
     task.abort();
 }
 

@@ -199,8 +199,8 @@ fn short(text: &str, limit: usize) -> String {
 }
 
 /// The holding line of an owner message nothing has answered yet: what is happening, in the
-/// owner's language. `turn_status` is the obligation's own status (`queued` while the message
-/// waits behind another turn); `goal` is the work the message admitted, when it did.
+/// owner's language. `turn_status` is the obligation's own status (`queued` until a turn takes
+/// the message); `goal` is the work the message admitted, when it did.
 pub fn holding_line(
     language: OwnerLanguage,
     turn_status: &str,
@@ -225,14 +225,15 @@ pub fn holding_line(
             }
         };
     }
+    // `queued` is also the status of a message nothing has picked up yet, so the line claims
+    // nothing about a conversation ahead of it (LV-3).
     match (language, turn_status) {
         (OwnerLanguage::Korean, "queued") => {
-            "메시지 받았어요. 앞의 대화를 마치는 대로 바로 답할게요.".to_owned()
+            "메시지 받았어요. 답을 준비하는 대로 바로 보낼게요.".to_owned()
         }
         (OwnerLanguage::Korean, _) => "생각 중이에요. 정리되는 대로 바로 답할게요.".to_owned(),
         (OwnerLanguage::English, "queued") => {
-            "Got your message. I'll answer as soon as the conversation ahead of it is done."
-                .to_owned()
+            "Got your message. I'll answer as soon as I can.".to_owned()
         }
         (OwnerLanguage::English, _) => {
             "Still thinking about it. I'll answer as soon as I have it.".to_owned()

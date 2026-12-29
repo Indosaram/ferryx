@@ -414,13 +414,14 @@ impl PaneTools {
             }
         } else {
             let inserted = sqlx::query(
-                "INSERT INTO supervisor_pane_turns (request_id, session, requester_kind, requester)
-                 VALUES (?, ?, ?, ?)",
+                "INSERT INTO supervisor_pane_turns (request_id, session, requester_kind, requester, hub_event)
+                 VALUES (?, ?, ?, ?, ?)",
             )
             .bind(turn.request_id)
             .bind(turn.session)
             .bind(kind)
             .bind(principal)
+            .bind(turn.hub_event)
             .execute(&self.pool)
             .await;
             match inserted {
