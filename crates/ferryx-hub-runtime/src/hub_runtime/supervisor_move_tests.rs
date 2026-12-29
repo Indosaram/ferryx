@@ -110,3 +110,14 @@ fn a_refused_move_names_every_pane_that_kept_running() {
     assert!(refused.message.contains("s-1 (close failed)"));
     assert!(refused.message.contains("s-2 (still runs)"));
 }
+
+#[test]
+fn a_hub_start_never_resumes_a_session_the_owner_stopped() {
+    use ferryx_hub::supervisor::pane_session::SessionState;
+    assert!(!resumes_at_start(true, SessionState::Stopped));
+    assert!(!resumes_at_start(true, SessionState::Retired));
+    assert!(!resumes_at_start(true, SessionState::Refused));
+    assert!(!resumes_at_start(false, SessionState::Live));
+    assert!(resumes_at_start(true, SessionState::Live));
+    assert!(resumes_at_start(true, SessionState::Failing));
+}

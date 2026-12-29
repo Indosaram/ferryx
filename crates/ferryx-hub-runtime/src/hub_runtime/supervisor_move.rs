@@ -149,7 +149,7 @@ pub fn fence_until_stopped(unstopped: Vec<(String, String)>) {
 pub async fn resume_role_panes(
     sessions: Arc<ferryx_hub::supervisor::pane_session::PaneSessions>,
 ) {
-    use ferryx_hub::supervisor::pane_session::{Demand, SessionState};
+    use ferryx_hub::supervisor::pane_session::Demand;
     let rows = match sessions.list().await {
         Ok(rows) => rows,
         Err(error) => {
@@ -158,12 +158,7 @@ pub async fn resume_role_panes(
         }
     };
     for row in rows {
-        if row.pane.is_none()
-            || matches!(
-                row.state,
-                SessionState::Retired | SessionState::Refused | SessionState::Stopped
-            )
-        {
+        if !resumes_at_start(row.pane.is_some(), row.state) {
             continue;
         }
         let resumed = sessions
@@ -186,6 +181,20 @@ pub async fn resume_role_panes(
             }
         }
     }
+}
+
+/// Whether a hub start resumes a session: it had a pane, and nobody ended it on purpose. A
+/// session the owner stopped starts only by his Start or his own message (decision M).
+pub fn resumes_at_start(
+    had_pane: bool,
+    state: ferryx_hub::supervisor::pane_session::SessionState,
+) -> bool {
+    use ferryx_hub::supervisor::pane_session::SessionState;
+    had_pane
+        && !matches!(
+            state,
+            SessionState::Retired | SessionState::Refused | SessionState::Stopped
+        )
 }
 
 #[cfg(test)]
