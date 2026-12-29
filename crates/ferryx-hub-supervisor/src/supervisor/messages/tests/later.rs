@@ -9,7 +9,9 @@ fn owner_dm_origin() -> Origin {
     Origin {
         surface: ChannelProvider::messenger("slack"),
         place: Place::Private,
-        reply: Reply::Messenger { session: owner_dm() },
+        reply: Reply::Messenger {
+            session: owner_dm(),
+        },
     }
 }
 
@@ -44,10 +46,7 @@ async fn ran_then_said(
     route.submit(submission).await.unwrap();
     route.tick().await.unwrap();
     settle(route, &rig.host, &request_id, outcome).await;
-    rig.host
-        .state()
-        .later
-        .insert(request_id.clone(), answers);
+    rig.host.state().later.insert(request_id.clone(), answers);
     let row = route.row(&request_id).await.unwrap().unwrap();
     route.deliver_later_of(&row).await.unwrap();
     route.deliver_later_of(&row).await.unwrap();

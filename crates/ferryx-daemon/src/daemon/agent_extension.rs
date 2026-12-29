@@ -750,9 +750,13 @@ mod install_tests {
     async fn with_no_agent_running_it_installs_at_once_and_a_closed_feed_gives_up() {
         let installs = AtomicUsize::new(0);
         let (_changes, changed) = tokio::sync::mpsc::channel(1);
-        super::install_once_no_agent_runs(|| false, changed, || {
-            installs.fetch_add(1, Ordering::SeqCst);
-        })
+        super::install_once_no_agent_runs(
+            || false,
+            changed,
+            || {
+                installs.fetch_add(1, Ordering::SeqCst);
+            },
+        )
         .await;
         assert_eq!(installs.load(Ordering::SeqCst), 1);
 

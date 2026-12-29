@@ -733,11 +733,14 @@ pub struct LaterAnswer {
 pub fn later_answers(entries: &[WorkEntry], typed: &[(usize, &TurnRecord)]) -> Vec<LaterAnswer> {
     let texts = text_owners(entries);
     let stamp_before = |entry: usize| {
-        entries[..entry].iter().rev().find_map(|earlier| match earlier {
-            WorkEntry::Typed { started_at, .. } => stamp_of(started_at.as_deref()),
-            WorkEntry::Text { at, .. } => stamp_of(at.as_deref()),
-            WorkEntry::Started { .. } | WorkEntry::Notice { .. } => None,
-        })
+        entries[..entry]
+            .iter()
+            .rev()
+            .find_map(|earlier| match earlier {
+                WorkEntry::Typed { started_at, .. } => stamp_of(started_at.as_deref()),
+                WorkEntry::Text { at, .. } => stamp_of(at.as_deref()),
+                WorkEntry::Started { .. } | WorkEntry::Notice { .. } => None,
+            })
     };
     let mut later = Vec::new();
     for text in &texts {
@@ -757,8 +760,7 @@ pub fn later_answers(entries: &[WorkEntry], typed: &[(usize, &TurnRecord)]) -> V
                         .rev()
                         .find(|own| {
                             own.owner == text.owner
-                                && truncate_chars(&own.text, MAX_TURN_RESULT_TEXT_CHARS)
-                                    == *settled
+                                && truncate_chars(&own.text, MAX_TURN_RESULT_TEXT_CHARS) == *settled
                         })
                         .is_some_and(|answer| text.entry > answer.entry),
                     Some(TurnResult::Unknown { reason })

@@ -1966,7 +1966,7 @@ impl AgentEventBus {
     /// Record that input under `request_id` (`None`: raw keys) is reaching `session_id`. Every
     /// writer calls it right before its bytes go out: the per-target input queue's writer for
     /// chat, agent-control and phone input, and each raw write path for keystrokes and pastes.
-/// The transcript shows the turn of `request_id`'s input begun and over. When that input is
+    /// The transcript shows the turn of `request_id`'s input begun and over. When that input is
     /// still the newest one that reached the pane, it no longer waits for a reading allocated
     /// after it: an agent whose reporter stopped publishing (a reload of its extension,
     /// sps-fix3-queue: the provider reading stayed idle from before the input) otherwise held
@@ -3654,7 +3654,11 @@ mod tests {
             8,
             Box::new(move || clock.load(std::sync::atomic::Ordering::SeqCst)),
         );
-        assert_eq!(bus.input_between("pane", 500, 2_000), None, "before the bus ran");
+        assert_eq!(
+            bus.input_between("pane", 500, 2_000),
+            None,
+            "before the bus ran"
+        );
         assert_eq!(bus.input_between("pane", 1_000, 2_000), Some(false));
         now.store(1_500, std::sync::atomic::Ordering::SeqCst);
         bus.note_input("pane", None);
@@ -3680,7 +3684,10 @@ mod tests {
         let horizon = std::time::Duration::from_secs(3);
         bus.note_input("pane", Some("probe"));
         tokio::time::advance(horizon * 2).await;
-        assert!(!bus.input_observed("pane", 0, horizon), "an old reading covers no new input");
+        assert!(
+            !bus.input_observed("pane", 0, horizon),
+            "an old reading covers no new input"
+        );
 
         bus.note_input_answered("pane", "probe");
         assert!(bus.input_observed("pane", 0, horizon));

@@ -1251,7 +1251,11 @@ mod private_panes {
         #[test]
         fn only_a_pane_launched_with_a_private_folder_syncs_at_its_close_once() {
             super::launched("pane-private", "home-v1".into());
-            assert_eq!(super::closed("pane-owner"), None, "an owner pane never syncs");
+            assert_eq!(
+                super::closed("pane-owner"),
+                None,
+                "an owner pane never syncs"
+            );
             assert_eq!(super::closed("pane-private"), Some("home-v1".into()));
             assert_eq!(
                 super::closed("pane-private"),

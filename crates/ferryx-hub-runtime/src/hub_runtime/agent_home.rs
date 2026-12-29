@@ -82,9 +82,11 @@ impl PrivateAgent {
             return None;
         }
         Some(Self {
-            home: role_root
-                .join(AGENT_HOME_DIR)
-                .join(format!("{}-{}", launch.agent, content_version()?)),
+            home: role_root.join(AGENT_HOME_DIR).join(format!(
+                "{}-{}",
+                launch.agent,
+                content_version()?
+            )),
             owner: ferryx_hub::meta::supervisor::agent_dir()?,
         })
     }
@@ -469,7 +471,13 @@ mod tests {
         names.sort();
         assert_eq!(
             names,
-            ["auth.json", "extensions", "models.json", "panes", "settings.json"]
+            [
+                "auth.json",
+                "extensions",
+                "models.json",
+                "panes",
+                "settings.json"
+            ]
         );
         let extensions: Vec<String> = std::fs::read_dir(agent.home.join("extensions"))
             .unwrap()
@@ -564,7 +572,10 @@ mod tests {
         PrivateAgent::release(&old.home, "pane-old");
         let mut unused = new.unused_versions();
         unused.sort();
-        assert_eq!(unused, [(legacy, None), (old.home.clone(), Some(Vec::new()))]);
+        assert_eq!(
+            unused,
+            [(legacy, None), (old.home.clone(), Some(Vec::new()))]
+        );
     }
 
     /// Preparing the folder again for the next pane writes nothing a running pane loaded.
@@ -581,10 +592,18 @@ mod tests {
             "extensions/{}",
             ferryx_scope::agent_extension::EXTENSION_FILE_NAME
         );
-        let before = (inode("settings.json"), inode(&reporter), inode("models.json"));
+        let before = (
+            inode("settings.json"),
+            inode(&reporter),
+            inode("models.json"),
+        );
         agent.prepare("/work/channel", None).unwrap();
         assert_eq!(
-            (inode("settings.json"), inode(&reporter), inode("models.json")),
+            (
+                inode("settings.json"),
+                inode(&reporter),
+                inode("models.json")
+            ),
             before
         );
     }

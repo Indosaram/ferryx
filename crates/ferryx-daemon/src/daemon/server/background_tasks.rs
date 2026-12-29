@@ -134,7 +134,9 @@ impl DaemonServer {
                 .iter()
                 .any(|session_id| sessions.session_agent_type(session_id).is_some())
         };
-        tracing::info!("Handover successor: the agent integrations are installed once no agent runs");
+        tracing::info!(
+            "Handover successor: the agent integrations are installed once no agent runs"
+        );
         drop(ferryx_foundation::task::spawn(
             crate::daemon::agent_extension::install_once_no_agent_runs(
                 agent_runs,

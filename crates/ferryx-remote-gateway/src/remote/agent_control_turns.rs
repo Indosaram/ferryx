@@ -11,9 +11,8 @@ use crate::agent_control::delivery::pane_ready;
 use crate::agent_control::events::AgentReplay;
 use crate::agent_control::turn_result::{
     exit_result, judge_turn, later_answers, locate_turn, typed_entry, work_entries, LocatedTurn,
-    TurnAnchor, TurnEnd,
-    TurnEvidence, TurnRecord, TurnResultStore, TurnStoreError, TurnVerdict, TypedTurn, WorkEntry,
-    SLASH_COMMAND,
+    TurnAnchor, TurnEnd, TurnEvidence, TurnRecord, TurnResultStore, TurnStoreError, TurnVerdict,
+    TypedTurn, WorkEntry, SLASH_COMMAND,
 };
 use crate::remote::reference_chat::turn_fault::{turn_end, turn_fault};
 use ferryx_agent_control_proto::{
@@ -700,7 +699,11 @@ fn typed_but_never_taken(
     let bound = i64::try_from(TYPED_NOT_TAKEN_BOUND.as_millis()).unwrap_or(i64::MAX);
     let typed_at = i64::try_from(record.created_at_ms).unwrap_or(i64::MAX);
     let ready_since = reading.state_since_ms.unwrap_or(typed_at).max(typed_at);
-    state.agent_events.lease_deadline(0).saturating_sub(ready_since) >= bound
+    state
+        .agent_events
+        .lease_deadline(0)
+        .saturating_sub(ready_since)
+        >= bound
 }
 
 /// How long an agent may stay ready for input after a message was typed into it, with no turn
@@ -891,7 +894,10 @@ async fn later_in_conversation(
     };
     let held = {
         let conversation = conversation.clone();
-        match tracker.read(move |store| store.settled_in(&conversation)).await {
+        match tracker
+            .read(move |store| store.settled_in(&conversation))
+            .await
+        {
             Ok(held) => held,
             Err(error) => {
                 tracing::error!(%error, "turn records were not read for later answers");
