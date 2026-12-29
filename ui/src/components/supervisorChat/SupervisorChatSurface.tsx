@@ -122,18 +122,22 @@ export function SupervisorChatSurface({
   const language = resolveMailLanguage();
   const labels = LABELS[language];
   const [sessions, setSessions] = useState<readonly SupervisorSession[]>([]);
-  const [selected, setSelected] = useState(DEFAULT_PANE_SESSION);
+  const linked = threadId?.startsWith("pane:") ? threadId.slice(5).split("/") : null;
+  const [selected, setSelected] = useState(linked?.[0] ?? DEFAULT_PANE_SESSION);
+  const focusRequest = linked?.[1] ?? null;
   const [records, setRecords] = useState<readonly SupervisorMessageRecord[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
-  const [historyOpen, setHistoryOpen] = useState(Boolean(threadId));
+  const [historyOpen, setHistoryOpen] = useState(Boolean(threadId) && linked === null);
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [harnesses, setHarnesses] = useState<readonly HarnessView[]>([]);
   const [favorites, setFavorites] = useState<readonly string[]>(readModelFavorites);
 
   useEffect(() => {
-    if (threadId) setHistoryOpen(true);
+    if (!threadId) return;
+    if (threadId.startsWith("pane:")) setSelected(threadId.slice(5).split("/")[0]!);
+    setHistoryOpen(!threadId.startsWith("pane:"));
   }, [threadId]);
 
   useEffect(() => {
@@ -202,7 +206,7 @@ export function SupervisorChatSurface({
         return {
           ...row,
           footerSlot: (
-            <span data-testid="chat-message-origin" className="self-end px-1 text-[11px] text-chat-foreground-secondary">
+            <span data-testid="chat-message-origin" ref={record.requestId === focusRequest ? (node) => node?.scrollIntoView?.({ block: "center" }) : undefined} className="self-end px-1 text-[11px] text-chat-foreground-secondary">
               {labels.via} {originLabel(record.origin.surface)}
               {note ? ` · ${note}` : ""}
             </span>
@@ -229,7 +233,7 @@ export function SupervisorChatSurface({
       }
       return merged as Row[];
     },
-    [feed, labels, records],
+    [feed, focusRequest, labels, records],
   );
 
   const openSession = async () => {
