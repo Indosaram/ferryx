@@ -53,6 +53,7 @@ import {
   verifyChecksums,
 } from "./release-provenance.mjs";
 import { assertReleaseTag } from "./release-tag-policy.mjs";
+import { mainVersionFailure } from "./lib/main-version.mjs";
 import { parseReleaseTag, toAppVersion, toMsixVersion } from "./sync-version.mjs";
 
 function assertNotInCI(stageName) {
@@ -1347,6 +1348,10 @@ export async function publishRelease({
   survivalWaiver = null,
   ghCommand = "gh",
   lsRemoteFn = null,
+  gitFn = (cmd, args) => {
+    const result = spawnSync(cmd, args, { encoding: "utf8" });
+    return { exit: result.status ?? 1, out: result.stdout ?? "" };
+  },
   env = process.env,
   keeperLedgerPath = KEEPER_LEDGER_PATH,
 }) {
@@ -1374,6 +1379,10 @@ export async function publishRelease({
   // and a mismatched dSYM was refused. Unlike the survival gate there is no waiver: an operator
   // cannot assert a dSYM works, it either names a frame or it does not.
   assertSymbolicationGate({ releaseDir: resolvedRunDir });
+
+  // 0c. The released version must already be on main, or later builds from main report an older one.
+  const behind = mainVersionFailure({ version: plan.appVersion, exec: gitFn });
+  if (behind) throw new Error(behind);
 
   // 1. Verify remote tag matches plan commitSha
   let lsRemoteOut = "";

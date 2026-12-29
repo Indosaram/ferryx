@@ -626,6 +626,7 @@ process.exit(1);
       approvePublish: true,
       ghCommand: fakeGhPath,
       lsRemoteFn: mockLsRemote,
+      gitFn: (_cmd, args) => ({ exit: 0, out: args[0] === "show" ? JSON.stringify({ version: plan.appVersion }) : "" }),
       env: { FERRYX_APPROVE_PUBLISH: "1" },
     }));
 

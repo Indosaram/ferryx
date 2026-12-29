@@ -19,6 +19,7 @@ const VOICE_READY = "voice.cp=/bin/cp\nvoice.meson=1.9.1\nvoice.ninja=1.13.0\nvo
 function fakeHost({
   version = "2026.1022.6",
   installed = "2026.1022.5",
+  onMain = version,
   dirty = "",
   identity = true,
   envText = `TAURI_SIGNING_PRIVATE_KEY=${SECRET}\nTAURI_SIGNING_PRIVATE_KEY_PASSWORD=pw\n`,
@@ -44,7 +45,8 @@ function fakeHost({
       calls.push([cmd, ...args].join(" "));
       if (cmd === "cargo" && args[0] === "tauri") return { exit: tauri, out: "" };
       if (cmd === "bash") return { exit: 0, out: voice };
-      if (cmd === "git") return { exit: 0, out: dirty };
+      if (cmd === "git" && args[0] === "show") return { exit: 0, out: JSON.stringify({ version: onMain }) };
+      if (cmd === "git") return { exit: 0, out: args[0] === "status" ? dirty : "" };
       if (cmd === "plutil") return { exit: 0, out: `${installed}\n` };
       if (cmd === "security") {
         return { exit: 0, out: identity ? `  1) ABC "${DEFAULT_SIGNING_IDENTITY}"\n` : "0 valid identities found\n" };
@@ -69,6 +71,11 @@ test("an equal or older version than the installed app fails before the build", 
   assert.match(older.failures.join("\n"), /older than the installed version/);
   const fresh = preflight(fakeHost({ installed: null }));
   assert.equal(fresh.ok, true, "no installed app is fine");
+});
+
+test("a version that is not on origin/main yet fails before the build", () => {
+  assert.match(preflight(fakeHost({ onMain: "2026.1022.5" })).failures.join("\n"), /push the bump to main first/);
+  assert.equal(preflight(fakeHost({ onMain: "2026.1023.1" })).ok, true, "main may be ahead");
 });
 
 test("each missing prerequisite is named", () => {
@@ -105,12 +112,14 @@ test("the updater key value never appears in preflight output", () => {
 const APP = "/tmp/fixture/Ferryx.app";
 
 /** A spawn stub that records every call and answers the codesign/spctl/security probes. */
-function recordingSpawn({ cargoTauriBuild = 0 } = {}) {
+function recordingSpawn({ cargoTauriBuild = 0, onMain = "9999.999.9" } = {}) {
   const calls = [];
   const spawn = (cmd, args) => {
     calls.push([cmd, ...args].join(" "));
     if (cmd === "cargo" && args[0] === "tauri" && args[1] === "build") return { status: cargoTauriBuild, stdout: "", stderr: "" };
     if (cmd === "bash") return { status: 0, stdout: VOICE_READY, stderr: "" };
+    if (cmd === "git" && args[0] === "show") return { status: 0, stdout: JSON.stringify({ version: onMain }), stderr: "" };
+    if (cmd === "plutil") return { status: 0, stdout: "2026.1022.6\n", stderr: "" };
     if (cmd === "security") return { status: 0, stdout: `  1) ABC "${DEFAULT_SIGNING_IDENTITY}"\n`, stderr: "" };
     if (cmd === "spctl") return { status: 0, stdout: "", stderr: "accepted\nsource=Notarized Developer ID\n" };
     return { status: 0, stdout: "", stderr: "" };
@@ -188,6 +197,16 @@ test("--finalize-only signs the copied bundle and never spawns a compiler", asyn
     !calls.some((call) => /\btauri build\b/.test(call)),
     "skips the preflight and the tauri build step",
   );
+});
+
+test("--finalize-only refuses a bundle whose version is not on origin/main", async () => {
+  const { appPath, ffmpegPayload } = finalizeFixture();
+  const { spawn } = recordingSpawn({ onMain: "2026.1022.5" });
+  const errors = [];
+  const deps = finalizeDeps({ error: (message) => errors.push(String(message)) });
+  assert.equal(await main(["--finalize-only", appPath, "--ffmpeg-payload", ffmpegPayload], { ...deps, spawn }), 1);
+  assert.match(errors.join("\n"), /push the bump to main first/);
+  assert.equal(deps.seen.finalize, 0, "nothing is signed or notarized");
 });
 
 test("the build mode does spawn cargo tauri build, so the spy is not vacuous", async () => {

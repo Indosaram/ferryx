@@ -20,7 +20,7 @@
  *
  * A preflight runs first and fails in seconds instead of after the 20-minute build:
  * clean worktree, version newer than the installed app (an equal version never triggers
- * the daemon handover), the updater key is in
+ * the daemon handover) and already pushed to origin/main, the updater key is in
  * .env (its value is never printed), the signing identity is in the keychain, and the
  * build tools are on PATH, including what the WebRTC echo cancellation build needs. `--check` runs only the preflight.
  *
@@ -31,7 +31,8 @@
  *   bun scripts/build-notarized-local.mjs --finalize-only <Ferryx.app> --ffmpeg-payload <payload-dir>
  *
  * `--finalize-only` skips steps 1-2 and the build preflight entirely: it never runs
- * `bun install`, a fetch script, or `cargo tauri build`. It runs steps 3, 3b (copy the
+ * `bun install`, a fetch script, or `cargo tauri build`. It refuses a bundle whose version is
+ * newer than the one on origin/main, then runs steps 3, 3b (copy the
  * FFmpeg runtime into Contents/Frameworks), 3c (sign the dylibs) and 4 on the bundle that
  * was compiled on the build host and copied here. <payload-dir> is that host's
  * src-tauri/resources/ffmpeg/payload/aarch64-apple-darwin, i.e. the directory holding
@@ -46,6 +47,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { evaluateVersionProgression, VERSION_REUSE_OVERRIDE_ENV } from "./install-macos-app.mjs";
+import { mainVersionFailure } from "./lib/main-version.mjs";
 import { assertDsymGate, isFile, produceDsymFromSlices, strippedForShipping } from "./lib/release-dsym.mjs";
 import { voiceBuildProbePosix, voiceBuildReport } from "./lib/release-platforms.mjs";
 import { buildDsymArchiveManifest, writeDsymArchiveManifest } from "./lib/release-symbolication.mjs";
@@ -114,6 +116,8 @@ export function preflight({
       reuseOverride: env[VERSION_REUSE_OVERRIDE_ENV] === "1",
     });
     failures.push(...progression.failures);
+    const behind = mainVersionFailure({ version, exec: (cmd, args) => exec(cmd, args, { cwd: worktree }) });
+    if (behind) failures.push(behind);
     notes.push(`version ${version}${installedVersion ? ` (installed ${installedVersion})` : ""}`);
   }
 
@@ -383,6 +387,14 @@ async function finalizeOnlyMain({ cli, signingIdentity, repoDir, spawn, env, log
       throw new Error(`signing identity not in the keychain: ${signingIdentity}`);
     }
   }
+
+  const plist = run("plutil", ["-extract", "CFBundleShortVersionString", "raw", path.join(appPath, "Contents/Info.plist")], {}, { capture: true });
+  if (plist.exit !== 0) throw new Error(`cannot read the version of ${appPath}`);
+  const behind = mainVersionFailure({
+    version: plist.out.trim(),
+    exec: (cmd, args) => run(cmd, args, {}, { capture: true, cwd: repoDir }),
+  });
+  if (behind) throw new Error(behind);
 
   const runDir = env.FERRYX_NOTARY_RUN_DIR || path.join(tmpdir(), "ferryx-notary-run");
   const outcome = await finalizeLocally({

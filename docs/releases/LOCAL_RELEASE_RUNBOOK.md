@@ -287,6 +287,16 @@ env -u TAURI_SIGNING_PRIVATE_KEY \
 
 ## Per-release procedure
 
+The version goes to `main` before anything ships, including builds installed only on this Mac:
+
+```bash
+bun scripts/sync-version.mjs --tag vYYYY.MMDD.N   # Cargo.toml, tauri.conf.json, Cargo.lock
+git commit -am "chore(release): bump the app version to YYYY.MMDD.N" && git push origin HEAD:main
+```
+
+`build-notarized-local.mjs` (with and without `--finalize-only`) and `release-local.mjs publish`
+refuse a version newer than the one on `origin/main`.
+
 Run all coordinator commands from the configured Ferryx repository on `macbook`. Choose paths
 that are new and dedicated to this release:
 
