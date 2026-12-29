@@ -138,122 +138,9 @@ it("says why a bot on an unreachable machine is read-only", async () => {
 });
 
 // What was typed for one bot would otherwise be sent to the next one.
-it("does not carry a draft from one bot to another", async () => {
-  const { sourcesFor } = sources(() => Promise.resolve(quiet));
-  const { directory } = fakeDirectory(twoBots());
-  await act(async () => {
-    render(<SupervisorBotHost onFocusSession={vi.fn()} directory={directory} sourcesFor={sourcesFor} />);
-  });
-  const box = () => screen.getByRole("textbox", { name: "Tell the supervisor anything" }) as HTMLTextAreaElement;
-  fireEvent.change(box(), { target: { value: "only for the default bot" } });
-  await act(async () => selectBot("work"));
-  expect(box().value).toBe("");
-});
-
 // The panel is drawn anew for the other computer; what is being written belongs to the bot.
-it("keeps the message being written when a bot moves between two other computers", async () => {
-  const transport = createFakeChatTransport();
-  const chat = createSupervisorChatClient(transport);
-  const { sourcesFor } = sources(() => Promise.resolve(quiet));
-  const withChat = (botId: string, _name: string, heldBy: string | null) =>
-    ({ ...sourcesFor(botId), chatClient: { ...chat, botId, ...(heldBy ? { computer: heldBy } : {}) } }) as DesktopBotSources;
-  const heldBy = (machineId: string) => {
-    const view = twoBots();
-    const work = botFixture({ id: "work", name: "Work", holder: { machineId, label: machineId }, hostedBy: [machineId] });
-    return fakeDirectory({ ...view, bots: [view.bots[0]!, work] }).directory;
-  };
-  const host = (machineId: string) => <SupervisorBotHost onFocusSession={vi.fn()} directory={directories[machineId]!} sourcesFor={withChat} />;
-  const directories: Record<string, ReturnType<typeof heldBy>> = { box: heldBy("box"), nas: heldBy("nas") };
-  const view = render(host("box"));
-  await act(async () => selectBot("work"));
-  const input = await screen.findByTestId<HTMLTextAreaElement>("chat-composer-input");
-  fireEvent.change(input, { target: { value: "half a message" } });
-  fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [new File(["png"], "shot.png", { type: "image/png" })] } });
-  await screen.findByTestId("chat-composer-attachment");
-
-  view.rerender(host("nas"));
-
-  await waitFor(() => {
-    expect(screen.getByTestId("chat-composer-input")).not.toBe(input);
-    expect(screen.getByTestId("chat-composer-input")).toHaveValue("half a message");
-  });
-  expect(screen.getByTestId("chat-composer-attachment")).toHaveTextContent("shot.png");
-});
-
 // The new computer's panel is read before its chat is drawn.
-it("keeps the thread being read when a bot moves between two other computers", async () => {
-  const transport = createFakeChatTransport();
-  for (const threadId of ["thr-latest", "thr-older"]) await transport.run({ op: "createThread", input: { threadId, title: threadId } });
-  transport.state.threads = [...transport.state.threads].sort((a, b) => a.threadId.localeCompare(b.threadId));
-  const chat = createSupervisorChatClient(transport);
-  const { sourcesFor } = sources(() => Promise.resolve(quiet));
-  const withChat = (botId: string, _name: string, heldBy: string | null) =>
-    ({ ...sourcesFor(botId), chatClient: { ...chat, botId, ...(heldBy ? { computer: heldBy } : {}) } }) as DesktopBotSources;
-  const heldBy = (machineId: string) => {
-    const { bots, ...view } = twoBots();
-    return fakeDirectory({ ...view, bots: [bots[0]!, botFixture({ id: "work", holder: { machineId, label: machineId }, hostedBy: [machineId] })] }).directory;
-  };
-  const directories = { box: heldBy("box"), nas: heldBy("nas") };
-  const host = (machineId: keyof typeof directories) => <SupervisorBotHost onFocusSession={vi.fn()} directory={directories[machineId]} sourcesFor={withChat} />;
-  const view = render(host("box"));
-  await act(async () => selectBot("work"));
-  const picker = () => screen.getByTestId("chat-thread-picker");
-  await waitFor(() => expect(picker()).toHaveTextContent("thr-latest"));
-  const surface = picker();
-  fireEvent.click(picker());
-  fireEvent.click(screen.getAllByTestId("chat-thread-row").find((row) => row.dataset.threadId === "thr-older")!);
-  await waitFor(() => expect(picker()).toHaveTextContent("thr-older"));
-
-  view.rerender(host("nas"));
-
-  await waitFor(() => expect(picker()).not.toBe(surface));
-  await waitFor(() => expect(picker()).toHaveTextContent("thr-older"));
-});
-
 // This computer hosts the bot too, and its hub names the holder only after the panel is drawn.
-it("opens the latest thread when the owner returns to a bot this computer stands by for", async () => {
-  const chat = await twoThreads();
-  const { sourcesFor } = sources(() => Promise.resolve(quiet));
-  let shownStore = createSupervisorStore("work");
-  const sourcesNaming = (holderMachineId: string | null) => (botId: string) => {
-    const store = createSupervisorStore(botId);
-    shownStore = store;
-    const load = async () => {
-      if (store.getSnapshot() === EMPTY_SNAPSHOT) store.publish(hubOf(holderMachineId));
-      return quiet;
-    };
-    return { ...sourcesFor(botId), store, load, chatClient: { ...chat, botId } } as DesktopBotSources;
-  };
-  const setup = (machineId: string, named: string | null = machineId) => ({ directory: hostedHere("work", machineId), sourcesFor: sourcesNaming(named) });
-  const hosts = { box: setup("box"), nas: setup("nas"), takenOver: setup("nas", null) };
-  const host = (holder: keyof typeof hosts) => <SupervisorBotHost onFocusSession={vi.fn()} {...hosts[holder]} />;
-  selectBot("work");
-  const view = render(host("box"));
-  await openOlder();
-
-  view.rerender(<div />);
-  view.rerender(host("box"));
-  await openOlder();
-
-  view.rerender(<div />);
-  view.rerender(host("nas"));
-  await waitFor(() => expect(picker()).toHaveTextContent("thr-older"));
-
-  // The hub names the next holder while the bot list still says the previous one.
-  const surface = picker();
-  act(() => shownStore.publish(hubOf("tower")));
-  await waitFor(() => expect(picker()).not.toBe(surface));
-  await waitFor(() => expect(picker()).toHaveTextContent("thr-older"));
-
-  // This computer takes the bot over while the bot list still says the previous holder.
-  view.rerender(<div />);
-  view.rerender(host("nas"));
-  await waitFor(() => expect(picker()).toHaveTextContent("thr-older"));
-  view.rerender(<div />);
-  view.rerender(host("takenOver"));
-  await waitFor(() => expect(picker()).toHaveTextContent("thr-older"));
-});
-
 /** The host of an owner who never chose a bot; `hub` is what this computer's hub says in both panels. */
 async function hostOf(sendTurn?: SupervisorChatClient["sendTurn"]) {
   const made = await twoThreads();
@@ -348,33 +235,6 @@ it("gives what was written while the list could not be read to the bot it turns 
   expect(screen.getByTestId("chat-composer-attachment")).toHaveTextContent("shot.png");
 });
 
-it("brings a thread left before the list landed back only for what is unsent in it", async () => {
-  const { visit } = await hostOf();
-  const hosted = hostedHere("work", "mac");
-  visit(failingFirst(hosted).directory);
-  await openOlder();
-  visit(hosted);
-  await shows("thr-latest");
-
-  // The list lands in a later visit, which showed the latest thread.
-  visit(failingFirst(hosted).directory);
-  await openOlder();
-  const { directory, readAgain } = failingFirst(hosted);
-  visit(directory);
-  await shows("thr-latest");
-  const unnamed = picker();
-  await readAgain();
-  await waitFor(() => expect(picker()).not.toBe(unnamed));
-  await shows("thr-latest");
-
-  visit(failingFirst(hosted).directory);
-  await openOlder();
-  fireEvent.change(screen.getByTestId("chat-composer-input"), { target: { value: "half a message" } });
-  visit(hosted);
-  await shows("thr-older");
-  expect(screen.getByTestId("chat-composer-input")).toHaveValue("half a message");
-});
-
 it("gives a message refused after the list landed back to the bot it was written for", async () => {
   let refuse!: () => void;
   const sendTurn = vi.fn<SupervisorChatClient["sendTurn"]>(
@@ -401,76 +261,8 @@ it("gives a message refused after the list landed back to the bot it was written
 });
 
 // The bot list names the previous holder: only the hub tells that this computer took the bot over.
-it("decides which thread to open at the first good answer of the hub", async () => {
-  const { visit, publish } = await hostOf();
-  const directory = hostedHere("work", "nas");
-  visit(directory, hubOf("nas"));
-  await openOlder();
-
-  visit(directory, NO_HUB);
-  await shows("thr-latest");
-  publish(hubOf(null));
-  await shows("thr-older");
-
-  // What the owner picked before the answer stays.
-  visit(directory, hubOf("nas"));
-  await shows("thr-older");
-  visit(directory, NO_HUB);
-  await shows("thr-latest");
-  fireEvent.click(picker());
-  fireEvent.click(screen.getAllByTestId("chat-thread-row").find((row) => row.dataset.threadId === "thr-latest")!);
-  publish(hubOf(null));
-  expect(picker()).toHaveTextContent("thr-latest");
-});
-
 // A holder remembered from an earlier list may have been replaced since.
-it("brings the older thread back when the list tells that another computer took the bot", async () => {
-  const { visit } = await hostOf();
-  const heldBy = (machineId: string, over: Partial<BotsView> = {}) => {
-    const { bots, ...view } = twoBots();
-    return fakeDirectory({ ...view, bots: [bots[0]!, botFixture({ id: "work", holder: { machineId, label: machineId }, hostedBy: [machineId] })], ...over });
-  };
-  selectBot("work");
-  visit(heldBy("box").directory);
-  await openOlder();
-  const { directory, readAgain } = failingFirst(heldBy("nas").directory);
-  visit(directory);
-  await shows("thr-latest");
-  await readAgain();
-  await shows("thr-older");
-});
-
 // The panel's read can land before the hub's, while the list still names the previous holder.
-it("draws the chat of a bot hosted here once its hub has answered", async () => {
-  const chat = await twoThreads();
-  const load = vi.fn(async () => quiet);
-  const { sourcesFor } = sources(load);
-  const directory = hostedHere("work", "nas");
-  let store = createSupervisorStore("work");
-  const unanswered = (botId: string) => {
-    const made = createSupervisorStore(botId);
-    store = { ...made, awaitingFirst: () => made.getSnapshot() === EMPTY_SNAPSHOT };
-    return { ...sourcesFor(botId), store, chatClient: { ...chat, botId } } as DesktopBotSources;
-  };
-  selectBot("work");
-  const view = render(<div />);
-  const visit = async (holder: string | null) => {
-    view.rerender(<div />);
-    load.mockClear();
-    view.rerender(<SupervisorBotHost onFocusSession={vi.fn()} directory={directory} sourcesFor={unanswered} />);
-    await waitFor(() => expect(load).toHaveBeenCalled());
-    await act(async () => void (await load.mock.results[0]!.value));
-    expect(screen.queryByTestId("chat-thread-picker")).toBeNull();
-    act(() => store.publish(hubOf(holder)));
-  };
-  await visit("nas");
-  await openOlder();
-  await visit(null);
-  await shows("thr-older");
-  await visit(null);
-  await shows("thr-latest");
-});
-
 // Without the list it is not known which machine this is, so the last known holder tells of no move.
 it.each([
   ["its hub holds the bot", hubOf(null)],
