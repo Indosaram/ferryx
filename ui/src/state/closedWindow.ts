@@ -29,6 +29,8 @@ function withFreeId(session: TerminalSession, taken: WorkspaceState["sessions"])
 export type MoveOptions = {
   /** The list as it is now; a project removed from it keeps none of its panes. */
   projects: readonly RegisteredProject[];
+  /** The project this window shows; asked again after every wait, because the user may switch. */
+  openWorkspaceId: () => string;
   /** The paired twin an SSH project was folded into: folding took it off the list, nobody removed it. */
   duplicateOf?: (project: RegisteredProject) => string | undefined;
   /** Set for a file left by an earlier close: asks which of its sessions are still there. */
@@ -43,15 +45,16 @@ export type MoveOptions = {
  *
  * With `listTerminalSessions` (a file left by an earlier close) only panes their owner lists as running, restoring or
  * resumable move.
- * `unknown` means an owner could not say: nothing moved, and the file must stay.
+ * `unknown` means an owner could not say: nothing moved, and the file must stay. With `unread` it is
+ * the open project, whose own tabs have to be restored first.
  */
 export async function moveClosedWindowPanes(
   closed: PersistedWorkspaceSession,
   /** This window's own saved session, for a project it has not read yet. */
   loadOwn: () => Promise<PersistedWorkspaceSession | null>,
   dispatch: (workspaceId: string, action: WorkspaceAction) => void,
-  { projects, duplicateOf, listTerminalSessions }: MoveOptions,
-): Promise<{ changed: string[]; named: Set<string>; unknown: boolean; folded: RegisteredProject[] }> {
+  { projects, openWorkspaceId, duplicateOf, listTerminalSessions }: MoveOptions,
+): Promise<{ changed: string[]; named: Set<string>; unknown: boolean; unread?: string; folded: RegisteredProject[] }> {
   /** Folded projects whose panes move here; the caller lists them again. */
   const folded: RegisteredProject[] = [];
   const project = (workspaceId: string) => projects.find((candidate) => candidate.workspaceId === workspaceId);
@@ -102,17 +105,32 @@ export async function moveClosedWindowPanes(
     }
     if (open.length > 0) found.push({ workspaceId, saved, open });
   }
+  // The mounted store ignores a snapshot written here, so panes added to the open project before its
+  // own tabs are restored would be saved over them.
+  const unreadOpen = () => {
+    const open = openWorkspaceId();
+    return found.some(({ workspaceId }) => workspaceId === open) && isWorkspaceUnread(open) ? open : undefined;
+  };
+  let unread = unreadOpen();
+  if (unread) return { changed, named, unknown: true, unread, folded };
+  const needsOwn = (workspaceId: string) => !getWorkspaceSnapshot(workspaceId) || isWorkspaceUnread(workspaceId);
+  const ownStates = new Map<string, WorkspaceState | null>();
+  for (const { workspaceId } of found) {
+    if (!needsOwn(workspaceId)) continue;
+    const own = await loadOwn();
+    ownStates.set(workspaceId, own ? await readSavedWorkspace(workspaceId, own) : null);
+  }
+  // That was the last wait: from here on nothing else can change a workspace or the open project.
+  unread = unreadOpen();
+  if (unread || found.some(({ workspaceId }) => needsOwn(workspaceId) && !ownStates.has(workspaceId))) {
+    return { changed, named, unknown: true, unread, folded };
+  }
   for (const { workspaceId, saved, open } of found) {
-    if (!getWorkspaceSnapshot(workspaceId) || isWorkspaceUnread(workspaceId)) {
-      const own = await loadOwn();
-      const ownState = own ? await readSavedWorkspace(workspaceId, own) : null;
-      const here = getWorkspaceSnapshot(workspaceId);
-      if (!here || (ownState && isWorkspaceUnread(workspaceId))) {
-        setWorkspaceSnapshot(workspaceId, ownState ? prepareDiskRestoredState(workspaceId, ownState)
-          : { ...saved, workspaceId, sessions: {}, layout: createLayoutState(), worktreeLayouts: {}, activityBySessionId: {} });
-      }
+    const ownState = ownStates.get(workspaceId);
+    if (!getWorkspaceSnapshot(workspaceId) || (ownState && isWorkspaceUnread(workspaceId))) {
+      setWorkspaceSnapshot(workspaceId, ownState ? prepareDiskRestoredState(workspaceId, ownState)
+        : { ...saved, workspaceId, sessions: {}, layout: createLayoutState(), worktreeLayouts: {}, activityBySessionId: {} });
     }
-    // Read once, after the last wait: nothing else can change the workspace until the loop is done.
     const here = getWorkspaceSnapshot(workspaceId)!;
     const shownHere = shownPanes(here);
     const moving: ShownPane[] = open

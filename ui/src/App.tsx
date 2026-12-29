@@ -5831,7 +5831,8 @@ function WorkspaceApp({
   const takenRequestRef = useRef(0);
   const takingOverRef = useRef(false);
   const takeoverWaitingRef = useRef(false);
-  const waitsForRestoreRef = useRef(false);
+  /** The open project whose own tabs a waiting file needs restored first. */
+  const waitsForRestoreRef = useRef<string | null>(null);
   const orphanedSessionIdsRef = useRef<string[]>([]);
   const retryTakeover = useCallback(() => {
     if (takeoverWaitingRef.current) setTakeoverRequest((request) => request + 1);
@@ -5864,10 +5865,12 @@ function WorkspaceApp({
   }, [isNativeRuntime, retryTakeover]);
   useEffect(retryTakeover, [accountProjects.ownProjects, accountProjects.projects, retryTakeover]);
   useEffect(() => {
-    if (!waitsForRestoreRef.current || isWorkspaceUnread(activeProject.workspaceId)) return;
-    waitsForRestoreRef.current = false;
+    const awaited = waitsForRestoreRef.current;
+    if (!awaited || (awaited === activeProject.workspaceId && isWorkspaceUnread(awaited))) return;
+    waitsForRestoreRef.current = null;
     retryTakeover();
-  }, [activeProject.workspaceId, retryTakeover, workspaceRestoreStatus]);
+    // `takeoverDone`: the restore may have finished before the takeover said that it waits.
+  }, [activeProject.workspaceId, retryTakeover, takeoverDone, workspaceRestoreStatus]);
   useEffect(() => {
     if (!isNativeRuntime || takingOverRef.current || takenRequestRef.current === takeoverRequest) return;
     // The open project restores first. One that cannot open now (its machine is offline, or its
@@ -5888,12 +5891,6 @@ function WorkspaceApp({
       if (!saved) return void toast.warning("The terminals of a closed window could not be read.");
       const account = accountProjectsRef.current;
       if (accountDocumentIsSource() && account.ownProjects === null) return wait(label);
-      // Panes added before the open project's own tabs are read would take their place.
-      const open = activeProjectRef.current.workspaceId;
-      if (saved.workspaces[open] && isWorkspaceUnread(open)) {
-        waitsForRestoreRef.current = true;
-        return wait(label);
-      }
       // The stored list, not this window's copy: another window may have removed a project.
       const registered = account.active && account.projects ? account.projects : loadProjects();
       const project = (workspaceId: string) => registered.find((candidate) => candidate.workspaceId === workspaceId);
@@ -5901,9 +5898,12 @@ function WorkspaceApp({
         saved,
         async () => cachedLoadedSessionRef.current ?? await loadSession(),
         dispatchToWorkspace,
-        { projects: registered, duplicateOf: pairedDuplicateMatcher(registered, sshHostsRef.current, remoteHostStore.getState()), listTerminalSessions: closedNow ? undefined : listTerminalInventory },
+        { projects: registered, openWorkspaceId: () => activeProjectRef.current.workspaceId, duplicateOf: pairedDuplicateMatcher(registered, sshHostsRef.current, remoteHostStore.getState()), listTerminalSessions: closedNow ? undefined : listTerminalInventory },
       );
-      if (moved.unknown) return wait(label);
+      if (moved.unknown) {
+        if (moved.unread) waitsForRestoreRef.current = moved.unread;
+        return wait(label);
+      }
       moved.named.forEach((sessionId) => named.add(sessionId));
       for (const workspaceId of moved.changed) {
         const owner = project(workspaceId) ?? moved.folded.find((candidate) => candidate.workspaceId === workspaceId)!;

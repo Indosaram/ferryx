@@ -4469,6 +4469,50 @@ describe("App project workspace flow", () => {
     }
   });
 
+  it("keeps the file when the user switches to its unread project during the takeover", async () => {
+    const { claim, load, discard } = await closedWindowMocks();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([
+      { workspaceId: "default", repoRoot: "/repo/main" }, { workspaceId: "other", repoRoot: "/repo/other" },
+    ]));
+    let register!: (project: RegisteredProject) => void;
+    const registered = new Promise<RegisteredProject>((resolve) => { register = resolve; });
+    native.registerProject.mockImplementation(async ({ workspaceId, repoPath }: { workspaceId: string; repoPath: string }) =>
+      workspaceId === "other" ? registered : { workspaceId, repoRoot: repoPath });
+    // The start cannot read the saved tabs, so "other" is not loaded.
+    native.loadSession.mockRejectedValue(new Error("disk is not ready"));
+    let answer!: (sessions: never[]) => void;
+    claim.mockResolvedValue([{ label: "ws-gone", closedNow: true }]);
+    load.mockImplementation(async () => closedWindowFile({ other: "still-running" }));
+    load.mockImplementationOnce(async () => {
+      native.listTerminalSessions.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+      return closedWindowFile({ other: "still-running" });
+    });
+    try {
+      render(<App />);
+      await waitFor(() => expect(answer).toBeTypeOf("function"));
+      fireEvent.click(screen.getByRole("button", { name: "Root worktree other" }));
+      await waitFor(() => expect(screen.getByText("Active project other")).toBeInTheDocument());
+
+      native.loadSession.mockResolvedValue(closedWindowFile({ other: "own-pane" }));
+      native.listTerminalSessions.mockResolvedValue([]);
+      await act(async () => { answer([]); });
+      await waitFor(() => expect(warn).toHaveBeenCalledWith("window-takeover-waiting", "ws-gone", ""));
+      expect(workspace.dispatchWorkspaceAction).not.toHaveBeenCalledWith(movedPane("still-running"));
+      expect(discard).not.toHaveBeenCalled();
+
+      await act(async () => { register({ workspaceId: "other", repoRoot: "/repo/other" }); });
+      await waitFor(() => expect(discard).toHaveBeenCalledWith("ws-gone"));
+      expect(workspace.dispatchWorkspaceAction).toHaveBeenCalledWith(movedPane("still-running"));
+    } finally {
+      cleanup();
+      claim.mockResolvedValue([]);
+      load.mockResolvedValue(null);
+      clearWorkspaceSnapshot();
+      warn.mockRestore();
+    }
+  });
+
   it("looks for closed windows' files from a secondary window once it listens for closes", async () => {
     const { claim } = await closedWindowMocks();
     const url = window.location.href;
