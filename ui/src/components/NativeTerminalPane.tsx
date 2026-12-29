@@ -624,6 +624,8 @@ const NATIVE_TERMINAL_SCROLLBAR_MIN_THUMB_PX = 20;
 const UNPRESENTED_FRAME_RETRIES = 5;
 const UNPRESENTED_MAX_RETRIES = 10;
 const COMPOSITION_TAIL_WINDOW_MS = 30;
+/** How long input typed into a pane that is still attaching waits for it before it is reported as not sent. */
+const HELD_INPUT_MAX_WAIT_MS = 10_000;
 
 export function nativeScrollbarThumb(metrics: ScrollbarMetrics | null): {
   visible: boolean;
@@ -1026,6 +1028,38 @@ export function NativeTerminalPane({
     surfaceOwnerRef.current = visible && targetSessionId ? { sessionId: targetSessionId } : null;
     return () => { surfaceOwnerRef.current = null; };
   }, [bindingKey, targetSessionId, visible]);
+  /** Set while the pane's own attach is still being retried, so an unsent key can wait for it. */
+  const attachPendingRef = useRef(false);
+  const heldInputWaitersRef = useRef(new Set<(attached: boolean) => void>());
+  const settleAttachPending = useCallback((attached: boolean) => {
+    attachPendingRef.current = false;
+    for (const settle of [...heldInputWaitersRef.current]) settle(attached);
+  }, []);
+  /** Whether the pane is attached in time; false at once when nothing is going to attach it. */
+  const waitForPendingAttach = useCallback(() => new Promise<boolean>((resolve) => {
+    if (!attachPendingRef.current) {
+      resolve(false);
+      return;
+    }
+    const waiters = heldInputWaitersRef.current;
+    const settle = (attached: boolean) => {
+      clearTimeout(timer);
+      waiters.delete(settle);
+      resolve(attached);
+    };
+    const timer = setTimeout(() => settle(false), HELD_INPUT_MAX_WAIT_MS);
+    waiters.add(settle);
+  }), []);
+  // Unlike the surface owner this outlives a new binding of the same session, which is how a
+  // refused attach is repaired. Hiding the pane or giving it another session ends it.
+  const heldInputOwnerRef = useRef<object | null>(null);
+  useLayoutEffect(() => {
+    heldInputOwnerRef.current = visible && targetSessionId ? {} : null;
+    return () => {
+      heldInputOwnerRef.current = null;
+      settleAttachPending(false);
+    };
+  }, [settleAttachPending, targetSessionId, visible]);
   const previousTargetSessionIdRef = useRef(targetSessionId);
   const isBackendRebind = previousTargetSessionIdRef.current === null && targetSessionId !== null;
   // Attach completes asynchronously, so the focus decision reads the pane's active state at
@@ -1887,6 +1921,15 @@ export function NativeTerminalPane({
     let capturedInputTuple = getDurableNativeBinding(currentSessionId);
     const owner = surfaceOwnerRef.current;
     const isCurrentOwner = () => owner !== null && owner.sessionId === currentSessionId && surfaceOwnerRef.current === owner;
+    const heldOwner = heldInputOwnerRef.current;
+    const typedIncarnation = sessionRef.current?.incarnation ?? null;
+    /** Whether the pane is still the one the input was typed into, and nobody refused it since. */
+    const mayDeliverHeld = () => {
+      const current = sessionRef.current;
+      return heldOwner !== null && heldInputOwnerRef.current === heldOwner &&
+        quarantinedBindingRef.current?.sessionId !== currentSessionId && current?.recoveryState?.phase !== "blocked" &&
+        (typedIncarnation === null || (current?.incarnation ?? null) === typedIncarnation);
+    };
     const generation = isRemote ? session?.remoteGeneration ?? null : null;
     const payloadBytes = estimateInputBytes(input);
     const controlInput = "text" in input
@@ -1924,9 +1967,14 @@ export function NativeTerminalPane({
       try {
         await shared;
       } catch (recoveryError: unknown) {
+        // The pane may still be getting a binding its daemon accepts. The input keeps its place at
+        // the head of the queue until then; attaching again for every key would lose each of them.
+        if (await waitForPendingAttach() && mayDeliverHeld()) return true;
         recovery.failure = { error: recoveryError };
         throw recoveryError;
       }
+      // The attach above was given up because the pane was bound anew meanwhile.
+      if (!isCurrentOwner() && await waitForPendingAttach()) return mayDeliverHeld();
       if (!isCurrentOwner() || quarantinedBindingRef.current?.sessionId === currentSessionId) return false;
       restoreFocusRef.current();
       return true;
@@ -2107,7 +2155,7 @@ export function NativeTerminalPane({
     };
 
     void executeInput();
-  }, [bindingKey, paneIdentity, performAttach, remoteConnectionState, remoteGeneration, targetSessionId, visible]);
+  }, [bindingKey, paneIdentity, performAttach, remoteConnectionState, remoteGeneration, targetSessionId, visible, waitForPendingAttach]);
 
   const sendCtrlC = useCallback(() => {
     sendInput({
@@ -3670,6 +3718,7 @@ export function NativeTerminalPane({
             // Blocked and exited are final for this attachment, so the pane must say so with
             // a clickable error instead of sitting blank.
             refreshBlocked = true;
+            settleAttachPending(false);
             refreshBlockedReason =
               result.kind === "blocked"
                 ? (result.reason === "identity_conflict" ? "identity_conflict" : "blocked")
@@ -3690,6 +3739,7 @@ export function NativeTerminalPane({
           if (retained.incarnation != null && refreshed.incarnation !== retained.incarnation) {
             refreshBlocked = true;
             refreshBlockedReason = "identity_conflict";
+            settleAttachPending(false);
             setError("Native terminal identity conflict");
             return false;
           }
@@ -3764,6 +3814,7 @@ export function NativeTerminalPane({
           if (quarantinedBindingRef.current?.sessionId === targetSessionId) return;
 
           isAttached = true;
+          settleAttachPending(true);
           forceReattachOnWake = false;
           pendingConnectedWake = false;
           setStreamEndCause(null);
@@ -3822,6 +3873,7 @@ export function NativeTerminalPane({
           // No GPU adapter: retrying can never present. Hand the pane to the DOM renderer.
           if (isStructuredIpcError(error) && error.code === NATIVE_RENDERER_UNAVAILABLE) {
             cancelRetry();
+            settleAttachPending(false);
             markNativeRendererUnavailable();
             return;
           }
@@ -3872,6 +3924,7 @@ export function NativeTerminalPane({
               if (bindingKey) {
                 quarantinedBindingRef.current = { sessionId: targetSessionId, bindingKey };
               }
+              settleAttachPending(false);
               cancelRetry();
               setError(null);
               void appendNativeRecoveryEvent({
@@ -4068,6 +4121,7 @@ export function NativeTerminalPane({
     });
       return streamRegistration;
     };
+    attachPendingRef.current = attachmentOwnerRef.current?.live === true;
     void attemptAttach(0);
 
     return () => {
@@ -4152,7 +4206,7 @@ export function NativeTerminalPane({
           reportNativeTerminalIpcFailure("cmd_native_terminal_detach", error);
         });
     };
-  }, [measureGeometry, performAttach, sessionId, paneIdentity, surfaceSessionId, surfaceVisible, bindingKey]);
+  }, [measureGeometry, performAttach, sessionId, paneIdentity, settleAttachPending, surfaceSessionId, surfaceVisible, bindingKey]);
 
   // `bindingKey` stays invariant across remote transport state changes so an already-attached
   // surface is never torn down on a reconnect blip; if this pane mounted during an outage and is

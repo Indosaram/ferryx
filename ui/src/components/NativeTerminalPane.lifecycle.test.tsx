@@ -798,6 +798,65 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
     vi.useRealTimers();
   });
 
+  it.each([
+    ["is written in order once the pane is attached", "ready", ["a", "bc"]],
+    ["is written in order when the pane is bound anew", "rebound", ["a", "bc"]],
+    ["is never written once the machine refused the pane", "blocked", []],
+    ["is never written once the pane was hidden", "hidden", []],
+  ] as const)("text typed while a stale binding is still being repaired %s", async (_what, outcome, written) => {
+    vi.useFakeTimers();
+    // Given: a restored pane without its daemon's epoch, so its attach is refused until it is refreshed.
+    let attached = false;
+    const sent: unknown[] = [];
+    tauriInvoke.mockImplementation(async (command, args) => {
+      if (command === "cmd_native_terminal_attach") {
+        if (args.attachTuple.daemonEpoch !== "epoch-new") {
+          throw { code: "SESSION_NOT_FOUND", message: "Native terminal session 'held-input' is detached" };
+        }
+        attached = true;
+      }
+      if (command === "cmd_native_terminal_send_input") {
+        if (!attached) throw { code: "SESSION_NOT_FOUND", message: "no attached surface", details: { inputWritten: false } };
+        sent.push([args.sessionId, args.input.text]);
+      }
+      return command === "cmd_native_terminal_set_bounds" ? PRESENTED : undefined;
+    });
+    const stale = { ...session("held-input"), incarnation: "inc-1" };
+    const fresh = { ...stale, daemonEpoch: "epoch-new" };
+    let rebind = () => {};
+    const onRefreshSessionIdentity = vi.fn((_id: string, result: (value: import("../state/workspaceStore").LocalRecoveryAdmissionResult) => void) => {
+      if (outcome === "blocked") result({ kind: "blocked", reason: "CONTROL_CONFLICT" });
+      else if (outcome === "rebound") { rebind(); result({ kind: "rebound" }); }
+      else result({ kind: "ready", session: fresh });
+      return () => {};
+    });
+    const pane = (shown: TerminalSession, visible = true) => <NativeTerminalVisibilityProvider visible={visible}>
+      <NativeTerminalPane session={shown} onRefreshSessionIdentity={onRefreshSessionIdentity} />
+    </NativeTerminalVisibilityProvider>;
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const view = render(pane(stale));
+      rebind = () => view.rerender(pane(fresh));
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+      // When: the user types before the pane's own attach is retried.
+      const sink = view.getByTestId("native-terminal-focus-sink");
+      for (const value of ["a", "b", "c"]) {
+        await act(async () => { fireEvent.input(sink, { target: { value } }); });
+      }
+      expect(sent).toEqual([]);
+      if (outcome === "hidden") await act(async () => { view.rerender(pane(stale, false)); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+
+      // Then
+      expect(sent).toEqual(written.map((text) => ["held-input", text]));
+      await act(async () => { view.unmount(); });
+    } finally {
+      consoleError.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("negative control: stale or failing onRefreshSessionIdentity does not spawn new shell or lose session identity", async () => {
     let ended: ((event: { payload: { sessionId: string } }) => void) | undefined;
     tauriListen.mockImplementation(async (event, handler) => {
