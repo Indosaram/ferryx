@@ -40,6 +40,10 @@ export const DAEMON_CONNECTION_COPY: Readonly<Record<string, { readonly title: s
     title: "Ferryx can't start its background service here",
     body: "Ferryx was launched in a way that would close terminals with the window. Start Ferryx from the Start menu or Explorer, then retry.",
   },
+  DAEMON_ACCESS_DENIED: {
+    title: "Ferryx isn't allowed to use its background service",
+    body: "The service is running, but its socket belongs to another user or has the wrong permissions. Nothing was started or replaced; your terminals are kept.",
+  },
   DAEMON_PROTOCOL_MISMATCH: {
     title: "The background service is from a different Ferryx version",
     body: "Running terminals are kept. Quit and reopen Ferryx to finish the update.",
