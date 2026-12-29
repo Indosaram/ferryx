@@ -473,48 +473,68 @@ pub struct DashboardTurn {
     pub text: String,
 }
 
-/// One turn of the dashboard message `request_id`.
+/// The dashboard message `request_id`: one of the owner's direct commands is carried out by the
+/// hub; any other message goes to the supervisor's message route as the owner's, in his default
+/// session. A Slack session's reply is posted in its thread; a web session's is read by the
+/// dashboard from the route. Returns the command's reply, or what the owner is told when the
+/// message was not taken; empty once the route has it.
 pub async fn run_dashboard(
     pool: &SqlitePool,
     key: &crate::chat::session::SessionKey,
     request_id: &str,
     text: &str,
 ) -> String {
-    let app = crate::supervisor::app_work::APP_CHANNEL;
-    let message = OwnerMessage::new(pool, APP_TURNS, key.clone(), request_id, app, text)
-        .in_exchange(Exchange {
-            pool,
-            adapter: ChannelProvider::DESKTOP,
-            conversation_id: app.to_owned(),
-            source_message_id: request_id.to_owned(),
-            channel_id: None,
-            thread_id: None,
-            text,
-            transcript: key.storage_key(),
-            bot: String::new(),
-            // The dashboard streams the transcript; a Slack session also reads it in its thread.
-            reply: (key.platform == super::slack_turn::PLATFORM)
-                .then(|| reply_session(&key.channel_id, key.thread_id.as_deref())),
-        });
-    let request = message
-        .exchange
-        .open(Some(&Resume::Dashboard(Resume::stored(&DashboardTurn {
-            key: key.clone(),
-            request_id: request_id.to_owned(),
-            text: text.to_owned(),
-        }))))
-        .await;
-    let engine = owner_turn::engine();
-    // An owner command waits for no turn and needs no engine.
-    let outcome = match message.command(&request, engine.as_deref()).await {
-        Some(outcome) => outcome,
-        None => match engine {
-            Some(engine) => message.answer(&request, engine.as_ref(), None).await,
-            None => message.unavailable(&request).await,
-        },
+    let Some(owner) = owner_turn::owner_principal(pool).await else {
+        return crate::locale::text(
+            crate::config::SLACK_NO_OWNER_HINT.0,
+            crate::config::SLACK_NO_OWNER_HINT.1,
+        );
+    };
+    let runtime = owner_turn::engine().map(|engine| engine.runtime());
+    let held = owner_commands::hold_questions(text);
+    if let Some(reply) =
+        owner_turn::hub_command(pool, runtime.as_deref(), None, Some(&owner), text).await
+    {
+        drop(held);
+        Box::pin(crate::supervisor::obligations::show_reopened(pool)).await;
+        crate::runtime_signals::notify_messages_changed();
+        return reply;
+    }
+    drop(held);
+    use crate::supervisor::messages::{Origin, Place, Reply, SenderIn, Submission};
+    let reply = if key.platform == super::slack_turn::PLATFORM {
+        Reply::Messenger {
+            session: reply_session(&key.channel_id, key.thread_id.as_deref()),
+        }
+    } else {
+        Reply::App {
+            client: key.storage_key(),
+        }
+    };
+    let submitted = match super::intake::supervisor_route() {
+        Ok(route) => {
+            route
+                .submit(Submission {
+                    request_id: request_id.to_owned(),
+                    sender: SenderIn::Person(owner),
+                    origin: Origin {
+                        surface: ChannelProvider::DESKTOP,
+                        place: Place::Private,
+                        reply,
+                    },
+                    text: text.to_owned(),
+                    session: None,
+                    cwd: None,
+                })
+                .await
+        }
+        Err(error) => Err(error),
     };
     crate::runtime_signals::notify_messages_changed();
-    outcome.text
+    match submitted {
+        Ok(_) => String::new(),
+        Err(error) => super::intake::refusal_text(&error),
+    }
 }
 
 /// Answers an owner message the supervisor owns ([`route`]: the owner, a DM or bound channel)

@@ -714,7 +714,8 @@ pub async fn spawn_generation(
         Arc::clone(&supervisor),
         ferryx_hub::supervisor::core_tools::hub(),
         data_dir.join("secrets").join("core-tools").join("sessions"),
-    );
+    )
+    .with_admission(Arc::new(ferryx_hub::chat::intake::admits_principal));
     if let Err(failure) = ferryx_hub::supervisor::pane_tools::install(pane_tools).await {
         tracing::error!(code = %failure.code, message = %failure.message, "the pane session tools did not start; pane sessions can call no supervisor tool");
     }

@@ -2283,53 +2283,268 @@ pub async fn handle(config: &SlackTurnConfig, pool: &SqlitePool, admitted: Admit
     true
 }
 
-/// The agent turn of an admitted message: the supervisor's conversation or an omo turn.
+/// The agent turn of an admitted message. One of the owner's direct commands is carried out by
+/// the hub itself; every other message goes to the supervisor's message route
+/// ([`super::intake::to_supervisor`]): the owner's direct messages to the default session, every
+/// admitted message in a shared channel (the owner's included) to that channel's session, and
+/// another person's direct messages to theirs. The route posts the reply to the message's thread.
 pub async fn run_admitted_turn(config: &SlackTurnConfig, pool: &SqlitePool, admitted: Admitted) {
-    // The owner's DM and the channels/threads the owner bound to the supervisor are the
-    // supervisor's conversation once its engine is ready; every other message keeps the omo
-    // app-server turn.
-    let engine = super::owner_turn::engine();
-    let (text, thread_root) = if engine.is_some() {
-        Box::pin(prepare_supervised_prompt(pool, &admitted)).await
-    } else {
-        (Box::pin(prepare_prompt(pool, &admitted)).await, None)
-    };
-    let supervised = match engine {
-        Some(conversation) => Box::pin(super::slack_supervisor::try_handle(
-            config,
-            pool,
-            &admitted,
-            &text,
-            thread_root.as_ref(),
-            conversation.as_ref(),
-        ))
-        .await
-        .is_some(),
-        // The owner's messages belong to the supervisor; with no ready engine they get an
-        // explicit unavailable reply, never an omo turn. Other users keep their omo turn.
-        None => super::slack_supervisor::refuse_without_engine(pool, &admitted).await,
-    };
-    if supervised {
-        return;
+    let owner = is_owner(config, pool, &admitted.user).await;
+    if owner {
+        if let Some(reply) = Box::pin(owner_command(pool, &admitted)).await {
+            let thread = admitted.reply_thread.as_deref().or(Some(&admitted.message_ts));
+            say(pool, &admitted.channel, thread, &reply).await;
+            return;
+        }
     }
-    // The owner is never answered by omo: a message of his that the supervisor did not take (no
-    // supervisor owner set up for him) gets a typed refusal instead.
-    if is_owner(config, pool, &admitted.user).await {
-        super::slack_supervisor::refuse_owner_route(pool, &admitted).await;
-        return;
-    }
-    Box::pin(run_session_turn(
-        config,
+    Box::pin(submit_admitted(pool, &admitted)).await;
+}
+
+/// The owner's message when it is a command the hub carries out itself (a thread hold, a stop,
+/// a setting): its reply. `None` for every other message.
+async fn owner_command(pool: &SqlitePool, admitted: &Admitted) -> Option<String> {
+    let principal = sender_principal(pool, admitted).await;
+    let runtime = super::owner_turn::engine().map(|engine| engine.runtime());
+    let thread = reply_thread_ts(&admitted.event).map(|thread| (admitted.channel.as_str(), thread));
+    let held = crate::supervisor::owner_commands::hold_questions(&admitted.text);
+    let reply = super::owner_turn::hub_command(
         pool,
-        SessionTurn {
-            key: admitted.key,
-            reply_channel: Some(admitted.channel),
-            reply_thread: admitted.reply_thread,
-            status_ts: Some(admitted.message_ts),
-            text,
-        },
-    ))
+        runtime.as_deref(),
+        thread,
+        Some(&principal),
+        &admitted.text,
+    )
     .await;
+    drop(held);
+    if reply.is_some() {
+        // A stopped turn may have given a question back while the command was on its way.
+        Box::pin(crate::supervisor::obligations::show_reopened(pool)).await;
+    }
+    reply
+}
+
+/// The principal the supervisor knows `admitted`'s sender by: the owner's identity principal,
+/// else `slack:<team>:<user>`.
+async fn sender_principal(pool: &SqlitePool, admitted: &Admitted) -> String {
+    let team = super::slack_supervisor::team_of(admitted);
+    match super::slack_supervisor::owner_principal(pool, team.as_deref(), &admitted.user).await {
+        Some(owner) => owner,
+        None => format!("slack:{}:{}", team.unwrap_or_default(), admitted.user),
+    }
+}
+
+/// The sender's name as the message carries it: Slack's profile on the event, else the user id.
+fn sender_name(admitted: &Admitted) -> String {
+    let profile = admitted.event.get("user_profile");
+    ["display_name", "real_name", "name"]
+        .iter()
+        .find_map(|field| {
+            profile
+                .and_then(|profile| profile.get(*field))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        })
+        .map_or_else(|| admitted.user.clone(), |name| format!("{name} ({})", admitted.user))
+}
+
+/// What the session reads: which conversation and thread the message is in and who sent it,
+/// then the message with its Slack context.
+fn labelled(admitted: &Admitted, prepared: &str) -> String {
+    let place = if admitted.dm {
+        "slack direct message".to_owned()
+    } else {
+        let thread = admitted.reply_thread.as_deref().unwrap_or(&admitted.message_ts);
+        format!("slack channel {} thread {thread}", admitted.channel)
+    };
+    format!("[{place} | from {}]\n{prepared}", sender_name(admitted))
+}
+
+/// Hands an admitted message to the supervisor's message route and acknowledges it. The same
+/// delivery again (live and backfill both saw it, or Slack redelivered it) is the same message:
+/// nothing runs twice. A refusal is told in the message's thread.
+async fn submit_admitted(pool: &SqlitePool, admitted: &Admitted) {
+    Box::pin(hand_over(pool, admitted, false)).await;
+}
+
+/// `/omo-steer`: `admitted` is typed into the running turn of its session when its sender has
+/// at least that turn's rights; else it waits as an ordinary message.
+pub async fn steer_admitted(pool: &SqlitePool, admitted: Admitted) {
+    Box::pin(hand_over(pool, &admitted, true)).await;
+}
+
+/// The supervisor session a Slack conversation's messages go to, as the message route names it,
+/// and the principal `user` is known by there. `None` while that session does not exist yet.
+async fn conversation_session(
+    route: &crate::supervisor::messages::Messages,
+    pool: &SqlitePool,
+    admitted: &Admitted,
+) -> std::result::Result<(Option<String>, String), crate::supervisor::messages::MessageError> {
+    let principal = sender_principal(pool, admitted).await;
+    let team = super::slack_supervisor::team_of(admitted);
+    let address = if !admitted.dm {
+        super::intake::channel_address(PLATFORM, team.as_deref(), &admitted.channel)
+    } else if super::slack_supervisor::owner_principal(pool, team.as_deref(), &admitted.user)
+        .await
+        .is_some()
+    {
+        return Ok((
+            Some(crate::supervisor::pane_session::DEFAULT_SESSION.to_owned()),
+            principal,
+        ));
+    } else {
+        format!("person:{principal}")
+    };
+    let session = route.sessions().by_address(&address).await?;
+    Ok((session.map(|row| row.session), principal))
+}
+
+/// `/omo-stop`: stops the running turn of the supervisor session `admitted`'s conversation
+/// belongs to. Only the owner and the person whose turn runs may. Returns the stopped message's
+/// request id, `None` when no turn runs.
+pub async fn stop_conversation(
+    pool: &SqlitePool,
+    admitted: &Admitted,
+) -> std::result::Result<Option<String>, crate::supervisor::messages::MessageError> {
+    let route = super::intake::supervisor_route()?;
+    let (session, principal) = conversation_session(&route, pool, admitted).await?;
+    let Some(session) = session else {
+        return Ok(None);
+    };
+    route
+        .stop(
+            &session,
+            &crate::supervisor::messages::SenderIn::Person(principal),
+        )
+        .await
+}
+
+/// [`submit_admitted`], or with `steer` typed into the session's running turn.
+async fn hand_over(pool: &SqlitePool, admitted: &Admitted, steer: bool) {
+    let prepared = prepare_prompt(pool, admitted).await;
+    let thread = if admitted.dm {
+        admitted.reply_thread.clone()
+    } else {
+        Some(
+            admitted
+                .reply_thread
+                .clone()
+                .unwrap_or_else(|| admitted.message_ts.clone()),
+        )
+    };
+    let channel = (!admitted.dm).then(|| {
+        let team = super::slack_supervisor::team_of(admitted);
+        super::intake::channel_address(PLATFORM, team.as_deref(), &admitted.channel)
+    });
+    let cwd = if admitted.dm {
+        Ok(None)
+    } else {
+        super::intake::channel_folder(pool, crate::chat::slack::PROVIDER, &admitted.channel).await
+    };
+    let cwd = match cwd {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            tracing::warn!(%error, "the folder of a slack channel's session was not read");
+            let refused = crate::supervisor::messages::MessageError::new(
+                crate::supervisor::messages::MESSAGE_STORE,
+                error.to_string(),
+            );
+            say(pool, &admitted.channel, thread.as_deref(), &super::intake::refusal_text(&refused)).await;
+            return;
+        }
+    };
+    let message = super::intake::ToSupervisor {
+        surface: crate::chat::slack::PROVIDER,
+        request_id: super::intake::message_request_id(
+            PLATFORM,
+            &admitted.channel,
+            &admitted.message_ts,
+        ),
+        principal: sender_principal(pool, admitted).await,
+        channel,
+        reply: reply_session(&admitted.channel, thread.as_deref()),
+        text: labelled(admitted, &prepared),
+        cwd,
+    };
+    let submitted = if steer {
+        super::intake::steer_supervisor(message).await
+    } else {
+        super::intake::to_supervisor(message).await
+    };
+    match submitted {
+        Ok(accepted) => {
+            if !accepted.repeated {
+                // The bot now talks in this thread: unmentioned follow-ups are admitted.
+                super::slack_supervisor::persist_session(pool, &admitted.key).await;
+                react(&admitted.channel, &admitted.message_ts, "eyes", true).await;
+            }
+        }
+        Err(error) => {
+            tracing::warn!(code = %error.code, message = %error.message, "a slack message was not taken by the supervisor");
+            say(
+                pool,
+                &admitted.channel,
+                thread.as_deref(),
+                &super::intake::refusal_text(&error),
+            )
+            .await;
+        }
+    }
+}
+
+/// Retires the supervisor sessions of Slack people and channels this bot no longer admits: a
+/// person left out of the admission, a channel now ignored or outside the allowed channels. Their
+/// turns end, their credentials and panes go, and a later message starts a new session. Returns
+/// the retired sessions.
+pub async fn retire_removed(
+    sessions: &crate::supervisor::pane_session::PaneSessions,
+    config: &SlackTurnConfig,
+) -> std::result::Result<Vec<String>, crate::supervisor::pane_session::SessionError> {
+    use crate::supervisor::pane_session::SessionState;
+    let mut retired = Vec::new();
+    for row in sessions.list().await? {
+        if row.state == SessionState::Retired {
+            continue;
+        }
+        let Some(address) = row.address.as_deref() else {
+            continue;
+        };
+        if !slack_session_removed(config, row.kind, address) {
+            continue;
+        }
+        sessions.retire(&row.session).await?;
+        retired.push(row.session);
+    }
+    if !retired.is_empty() {
+        tracing::info!(sessions = ?retired, "retired the supervisor sessions of removed slack people and channels");
+    }
+    Ok(retired)
+}
+
+/// Whether the session of `kind` serving `address` belongs to a Slack person or channel
+/// `config` no longer admits.
+fn slack_session_removed(
+    config: &SlackTurnConfig,
+    kind: crate::supervisor::pane_session::SessionKind,
+    address: &str,
+) -> bool {
+    use crate::supervisor::pane_session::SessionKind;
+    match kind {
+        SessionKind::Person => address
+            .strip_prefix("person:slack:")
+            .and_then(|rest| rest.split_once(':'))
+            .is_some_and(|(_team, user)| !config.admits(user)),
+        SessionKind::Channel => match SessionKey::from_storage_key(address) {
+            Ok(key) if key.platform == PLATFORM => {
+                let channel = key.channel_id.as_str();
+                config.ignored_channels.iter().any(|id| id == channel)
+                    || !(config.allowed_channels.is_empty()
+                        || config.allowed_channels.iter().any(|id| id == channel))
+            }
+            _ => false,
+        },
+        SessionKind::Owner => false,
+    }
 }
 
 /// The hub owner: the configured one, never just whoever is listed first beside it.
@@ -3532,6 +3747,28 @@ mod tests {
             json!({"type":"message","channel_type":"im","user":"UOWNER","channel":"D1","ts":"1.6","text":"yo"}),
         );
         assert!(admit(&c, &dm, "UBOT", false).is_none());
+    }
+
+    #[test]
+    fn sessions_of_removed_people_and_channels_are_found() {
+        use crate::supervisor::pane_session::SessionKind;
+        let mut c = config();
+        c.allowed_users = vec!["UOWNER".into(), "UMEMBER".into()];
+        c.ignored_channels = vec!["CGONE".into()];
+        assert!(slack_session_removed(&c, SessionKind::Person, "person:slack:T1:USTRANGER"));
+        assert!(!slack_session_removed(&c, SessionKind::Person, "person:slack:T1:UMEMBER"));
+        // Another platform's person is not Slack's to judge.
+        assert!(!slack_session_removed(&c, SessionKind::Person, "person:telegram:7"));
+        let gone = super::super::intake::channel_address(PLATFORM, Some("T1"), "CGONE");
+        let kept = super::super::intake::channel_address(PLATFORM, Some("T1"), "CHOME");
+        assert!(slack_session_removed(&c, SessionKind::Channel, &gone));
+        assert!(!slack_session_removed(&c, SessionKind::Channel, &kept));
+        c.allowed_channels = vec!["COTHER".into()];
+        assert!(slack_session_removed(&c, SessionKind::Channel, &kept));
+        // Everyone admitted: nobody's direct messages are removed.
+        c.allow_all_users = true;
+        assert!(!slack_session_removed(&c, SessionKind::Person, "person:slack:T1:USTRANGER"));
+        assert!(!slack_session_removed(&c, SessionKind::Owner, "anything"));
     }
 
     #[test]

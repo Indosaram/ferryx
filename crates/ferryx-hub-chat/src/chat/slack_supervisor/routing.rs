@@ -10,7 +10,7 @@ pub struct Routed {
     pub scope: ConversationScope,
 }
 
-pub(super) fn team_of(admitted: &Admitted) -> Option<String> {
+pub(in crate::chat) fn team_of(admitted: &Admitted) -> Option<String> {
     admitted
         .key
         .guild_id
@@ -258,7 +258,7 @@ pub(super) fn conversation_message(
 /// Writes the session row of a supervised Slack turn, as the omo path does, so the owner's
 /// unmentioned follow-ups in its thread are admitted (`slack_turn::known_thread`). An existing
 /// row keeps its state: only its `updated_at` moves (the backfill's session window).
-pub(super) async fn persist_session(pool: &SqlitePool, key: &crate::chat::session::SessionKey) {
+pub(in crate::chat) async fn persist_session(pool: &SqlitePool, key: &crate::chat::session::SessionKey) {
     let state = serde_json::to_string(&crate::chat::session::SessionState::default())
         .unwrap_or_else(|_| "{}".into());
     let saved = sqlx::query(

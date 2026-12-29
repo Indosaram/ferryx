@@ -829,6 +829,10 @@ pub enum Handled {
     Conversed { posted: bool },
     /// A conversation turn whose answer was a silence token: nothing was posted.
     Silent,
+    /// One of the owner's direct commands, carried out by the hub and answered.
+    Command,
+    /// Handed to the supervisor's message route, which posts the reply when the turn ends.
+    Submitted,
     /// An approval click answered its prompt.
     Answered,
     /// An approval click that could not be answered; the owner was told why.
@@ -953,7 +957,6 @@ fn current_bot() -> String {
 /// An owner message whose request is stored and that nothing has carried out yet.
 pub struct Queued {
     message: OwnerText,
-    request: OpenRequest,
 }
 
 enum Accepted {
@@ -997,7 +1000,7 @@ impl Telegram {
     pub async fn handle_update(&self, update: Update) -> Result<Handled> {
         match self.accept(update).await? {
             Accepted::Done(handled) => Ok(handled),
-            Accepted::Turn(queued) => Ok(self.carry_out(queued).await),
+            Accepted::Turn(queued) => Ok(self.run(queued).await),
             Accepted::Unstored => Err(not_stored()),
         }
     }
@@ -1062,27 +1065,13 @@ impl Telegram {
                     reply_to: message.reply_to,
                     bot,
                 };
-                let id = message.turn_id();
-                let turn = self.owner_message(&message, &id);
-                if owner_turn::already_owned(
-                    &self.pool,
-                    crate::chat::telegram::PROVIDER,
-                    &turn.exchange.source_message_id,
-                )
-                .await
-                {
-                    super::intake::keep(&self.pool, PLATFORM, &message.chat, &id).await;
-                    return done(Handled::Ignored);
-                }
                 acknowledge_receipt(&message.bot, &message.chat, message.message_id).await;
-                let request = self.open(&turn, &message).await;
-                let queued = Queued { message, request };
-                if queued.request.recorded() {
-                    Ok(Accepted::Turn(queued))
-                } else {
-                    super::intake::release(&self.pool, PLATFORM, &queued.message.chat, &id);
-                    Ok(Accepted::Unstored)
+                // A reply to a notice goes to that notice's pane, which can take long: it waits in
+                // the queue ([`Self::run`]) and never holds up the poller.
+                if self.replies_to_notice(&message).await {
+                    return Ok(Accepted::Turn(Queued { message }));
                 }
+                Ok(self.submit(&message).await)
             }
             Update::Callback {
                 id, from_id, data, ..
@@ -1099,106 +1088,147 @@ impl Telegram {
         }
     }
 
-    fn owner_message<'a>(
-        &'a self,
-        message: &'a OwnerText,
-        message_id: &'a str,
-    ) -> OwnerMessage<'a> {
-        let channel = if message.owner_authored {
-            owner_channel(&message.chat)
-        } else {
-            quoted_channel(&message.chat)
-        };
-        let mut turn = OwnerMessage::new(
-            &self.pool,
-            channel,
-            Self::session(&message.chat),
-            message_id,
-            &message.chat,
-            &message.text,
-        )
-        .with_files(&message.files)
-        .replying_to(message.reply_to.as_deref());
-        // A request stored before its bot was recorded had its message stored under the bot too.
-        if message.bot.is_empty() {
-            turn.exchange.bot = current_bot();
-        }
-        turn
-    }
-
-    /// Opens the message's request; once stored, a redelivery is not taken again.
-    async fn open(&self, turn: &OwnerMessage<'_>, message: &OwnerText) -> OpenRequest {
-        let request = turn
-            .exchange
-            .open(Some(&Resume::Telegram(Resume::stored(message))))
-            .await;
-        if request.recorded() {
-            super::intake::keep(&self.pool, PLATFORM, &message.chat, turn.message_id).await;
-        }
-        request
-    }
-
     /// The owner's private chat, as an outbox session: the chat id is the owner's user id.
     pub fn session(chat: &str) -> SessionKey {
         SessionKey::new(PLATFORM, None::<String>, chat, None::<String>, chat)
     }
 
-    /// The chat's binding to the owner's supervisor, created on first contact.
-    async fn binding(&self, chat: &str) -> Option<String> {
-        let address = crate::supervisor::ChannelAddress {
-            provider: crate::chat::telegram::PROVIDER,
-            workspace_id: String::new(),
-            account_id: String::new(),
-            channel_id: chat.to_owned(),
-            thread_id: String::new(),
-            owner_principal: owner_turn::owner_principal(&self.pool).await?,
+    /// Whether `message` is the owner's reply to one of the hub's notices.
+    async fn replies_to_notice(&self, message: &OwnerText) -> bool {
+        let Some(notice) = message
+            .reply_to
+            .as_deref()
+            .filter(|_| message.owner_authored)
+        else {
+            return false;
         };
-        owner_turn::bind(&self.pool, &address).await
-    }
-
-    /// Carries out an accepted message: a command at once, any other as a turn.
-    async fn carry_out(&self, queued: Queued) -> Handled {
-        match self.command(&queued).await {
-            Some(handled) => handled,
-            None => self.run(queued).await,
+        match crate::report_feedback::binding_for_thread(&self.pool, PLATFORM, &message.chat, notice)
+            .await
+        {
+            Ok(binding) => binding.is_some(),
+            Err(error) => {
+                tracing::warn!(%error, "the notice a telegram message replies to was not read; it goes to the supervisor");
+                false
+            }
         }
     }
 
-    /// Carries out an accepted message that is one of the owner's direct commands; `None` leaves
-    /// it to [`Self::run`]. It waits for no turn of the chat, but "stop everything" waits for the
-    /// turns it ends.
-    async fn command(&self, queued: &Queued) -> Option<Handled> {
-        let id = queued.message.turn_id();
-        let turn = self.owner_message(&queued.message, &id);
-        let engine = self.engine.resolve();
-        let outcome = turn.command(&queued.request, engine.as_deref()).await?;
-        Some(handled(outcome.ended))
+    /// The owner's message when it is a command the hub carries out itself: its reply.
+    async fn command(&self, message: &OwnerText) -> Option<String> {
+        if !message.owner_authored {
+            return None;
+        }
+        let principal = owner_turn::owner_principal(&self.pool).await;
+        let runtime = self.engine.resolve().map(|engine| engine.runtime());
+        let thread = message
+            .reply_to
+            .as_deref()
+            .map(|replied| (message.chat.as_str(), replied));
+        let held = crate::supervisor::owner_commands::hold_questions(&message.text);
+        let reply = owner_turn::hub_command(
+            &self.pool,
+            runtime.as_deref(),
+            thread,
+            principal.as_deref(),
+            &message.text,
+        )
+        .await;
+        drop(held);
+        if reply.is_some() {
+            // A stopped turn may have given a question back while the command was on its way.
+            Box::pin(obligations::show_reopened(&self.pool)).await;
+        }
+        reply
     }
 
-    /// Runs an accepted message in the chat's conversation ([`super::owner_turn`]).
-    pub async fn run(&self, queued: Queued) -> Handled {
-        let Queued { message, request } = queued;
+    /// Carries out the owner's message: one of his direct commands at once, any other through the
+    /// supervisor's message route into his default session, which posts the reply to this chat.
+    /// Once the route stored it (or the owner was answered) it is not taken again; a message the
+    /// route could not store is given back, so Telegram delivers it again.
+    async fn submit(&self, message: &OwnerText) -> Accepted {
         let id = message.turn_id();
-        let turn = self.owner_message(&message, &id);
-        if self.answered_notice(&message).await {
-            let nothing = Ok(owner_turn::Reply {
-                text: String::new(),
-                silent: true,
-            });
-            turn.exchange.settle(&request, &nothing).await;
+        let answered = |handled| async move {
             super::intake::keep(&self.pool, PLATFORM, &message.chat, &id).await;
+            Accepted::Done(handled)
+        };
+        if let Some(reply) = self.command(message).await {
+            super::notice_reply::post_reply(PLATFORM, &message.chat, &message.turn_id(), &reply)
+                .await;
+            return answered(Handled::Command).await;
+        }
+        let Some(owner) = owner_turn::owner_principal(&self.pool).await else {
+            super::notice_reply::post_reply(
+                PLATFORM,
+                &message.chat,
+                &message.turn_id(),
+                owner_turn::NO_OWNER_NOTICE,
+            )
+            .await;
+            return answered(Handled::Unavailable).await;
+        };
+        let text = match super::adapter::adapter_for(PLATFORM) {
+            Some(messenger) => {
+                owner_turn::name_files(messenger, message.text.clone(), &message.files, &message.turn_id())
+                    .await
+            }
+            None => message.text.clone(),
+        };
+        let submitted = super::intake::to_supervisor(super::intake::ToSupervisor {
+            surface: PROVIDER,
+            request_id: super::intake::message_request_id(PLATFORM, &message.chat, &message.turn_id()),
+            principal: owner,
+            channel: None,
+            reply: Self::session(&message.chat),
+            text,
+            cwd: None,
+        })
+        .await;
+        match submitted {
+            Ok(_) => answered(Handled::Submitted).await,
+            Err(error) if error.code == crate::supervisor::messages::MESSAGE_STORE => {
+                tracing::warn!(code = %error.code, message = %error.message, "a telegram message was not stored; it is taken when it is delivered again");
+                super::intake::release(&self.pool, PLATFORM, &message.chat, &message.turn_id());
+                Accepted::Unstored
+            }
+            Err(error) => {
+                tracing::warn!(code = %error.code, message = %error.message, "a telegram message was not taken by the supervisor");
+                super::notice_reply::post_reply(
+                    PLATFORM,
+                    &message.chat,
+                    &message.turn_id(),
+                    &super::intake::refusal_text(&error),
+                )
+                .await;
+                answered(Handled::Refused).await
+            }
+        }
+    }
+
+    /// Carries out a queued owner reply to a notice: that notice's pane takes it; when the notice
+    /// no longer has one, it goes to the supervisor like any message.
+    pub async fn run(&self, queued: Queued) -> Handled {
+        let Queued { message } = queued;
+        if self.answered_notice(&message).await {
+            super::intake::keep(&self.pool, PLATFORM, &message.chat, &message.turn_id()).await;
             return Handled::NoticeReply;
         }
-        let Some(engine) = self.engine.resolve() else {
-            turn.unavailable(&request).await;
-            return Handled::Unavailable;
-        };
-        let binding = self.binding(&message.chat).await;
-        let ended = turn.answer(&request, engine.as_ref(), binding).await.ended;
-        if !request.recorded() {
-            super::intake::keep(&self.pool, PLATFORM, &message.chat, &id).await;
+        match self.submit(&message).await {
+            Accepted::Done(handled) => handled,
+            // The update's offset is already stored: Telegram will not deliver it again.
+            Accepted::Turn(_) | Accepted::Unstored => {
+                super::notice_reply::post_reply(
+                    PLATFORM,
+                    &message.chat,
+                    &message.turn_id(),
+                    &crate::locale::text(
+                        "이 메시지를 저장하지 못했습니다. 다시 보내 주세요.",
+                        "This message could not be stored. Please send it again.",
+                    ),
+                )
+                .await;
+                Handled::Refused
+            }
         }
-        handled(ended)
     }
 
     /// Whether the message was the owner's reply to a notice and went to that notice's pane.
@@ -1270,13 +1300,6 @@ fn not_stored() -> HubError {
     HubError::message("an owner message was not stored; it is taken when it is delivered again")
 }
 
-fn handled(ended: Ended) -> Handled {
-    match ended {
-        Ended::Answered { posted } | Ended::Failed { posted } => Handled::Conversed { posted },
-        Ended::Silent | Ended::Nothing | Ended::Stopped => Handled::Silent,
-        Ended::NoOwner => Handled::Unavailable,
-    }
-}
 
 /// A parsed message update in the neutral inbound form.
 #[allow(clippy::too_many_arguments)]
@@ -1330,11 +1353,10 @@ fn attachments_of(message: &Value) -> Vec<Attachment> {
 /// Runs the owner's message again: its earlier turn failed or was cut off.
 pub async fn resume(pool: &SqlitePool, control: Arc<dyn AgentControl>, message: &OwnerText) {
     let telegram = Telegram::new(pool.clone(), control, &message.chat, Engine::Installed);
-    let id = message.turn_id();
-    let turn = telegram.owner_message(message, &id);
-    let request = telegram.open(&turn, message).await;
-    let message = message.clone();
-    telegram.carry_out(Queued { message, request }).await;
+    // The same message id is the same message: a request the route already has is not run again.
+    if let Accepted::Unstored = telegram.submit(message).await {
+        tracing::warn!("a resumed telegram message was not stored; it is resumed again later");
+    }
 }
 
 /// Posts every due Telegram outbox row: rows queued without a post of their own (system-turn
@@ -2303,27 +2325,17 @@ impl Telegram {
     /// Telegram's `retry_after`) and tries again; HTTP 409 means another poller or a webhook
     /// holds this bot's updates, which is a warning, never a crash.
     ///
-    /// The owner's messages queue in arrival order and are taken one at a time inside this
-    /// future, never on a task of their own: a hub stop or handover that drops it cancels the
-    /// turn in flight too. A command overtakes the turns before it, but no message overtakes a
-    /// command: what follows "stop everything" or "resume" finds it carried out and answered.
+    /// Commands are carried out and messages handed to the supervisor as they are read, in
+    /// `update_id` order. Owner replies to notices queue and go to their panes one at a time
+    /// inside this future, never on a task of their own, so a slow pane never holds up the poller.
     pub async fn poll_forever(self, backoff: fn(u32) -> std::time::Duration) {
-        let (accepted, mut incoming) = tokio::sync::mpsc::unbounded_channel();
-        let (queue, mut messages) = tokio::sync::mpsc::unbounded_channel();
-        let commands = async {
-            while let Some(queued) = incoming.recv().await {
-                if self.command(&queued).await.is_none() {
-                    // The receiver lives as long as this future.
-                    let _ = queue.send(queued);
-                }
-            }
-        };
-        let turns = async {
-            while let Some(queued) = messages.recv().await {
+        let (accepted, mut replies) = tokio::sync::mpsc::unbounded_channel();
+        let notice_replies = async {
+            while let Some(queued) = replies.recv().await {
                 self.run(queued).await;
             }
         };
-        tokio::join!(self.poll_into(accepted, backoff), commands, turns);
+        tokio::join!(self.poll_into(accepted, backoff), notice_replies);
     }
 
     async fn poll_into(

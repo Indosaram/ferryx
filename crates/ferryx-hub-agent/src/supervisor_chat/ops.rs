@@ -340,6 +340,52 @@ fn to_value<T: Serialize>(value: &T) -> Result<Value, RequestFailure> {
     serde_json::to_value(value).map_err(|error| RequestFailure::new("INTERNAL", error.to_string()))
 }
 
+/// A webhook delivery: its text is not a person's. It goes to the supervisor's message route as
+/// the webhook's own message, which runs it read-only in that source's own pane with an agent
+/// whose read-only launch is proven, or refuses it with the reason. It orders nothing and
+/// reaches no vault. Its reply is read by the chat thread the webhook targets.
+async fn webhook_message(
+    thread_id: &str,
+    input: super::SendTurnInput,
+    hook_id: &str,
+) -> Result<Value, RequestFailure> {
+    use crate::supervisor::messages::{Origin, Place, Reply, SenderIn, Submission};
+    require_holder()?;
+    let request_id = input
+        .request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            RequestFailure::new("INVALID_REQUEST", "a webhook delivery needs its request id")
+        })?;
+    let route = crate::supervisor::messages::installed().ok_or_else(|| {
+        RequestFailure::new(
+            "SUPERVISOR_UNAVAILABLE",
+            "the supervisor is not running on this computer",
+        )
+    })?;
+    let accepted = route
+        .submit(Submission {
+            request_id,
+            sender: SenderIn::Webhook(hook_id.to_owned()),
+            origin: Origin {
+                surface: crate::supervisor::ChannelProvider::SYSTEM,
+                place: Place::Private,
+                reply: Reply::App {
+                    client: thread_id.to_owned(),
+                },
+            },
+            text: input.prompt,
+            session: None,
+            cwd: None,
+        })
+        .await
+        .map_err(|error| RequestFailure::new(&error.code, error.message))?;
+    to_value(&accepted)
+}
+
 /// Runs one chat op on this hub. Every entry point reaches the hub through here.
 pub async fn run_op(
     pool: &SqlitePool,
@@ -432,21 +478,17 @@ pub async fn run_op(
             .map_err(hub_failure)?;
             Ok(json!({ "events": events }))
         }
-        ChatOp::SendTurn {
-            thread_id,
-            mut input,
-        } => {
-            let (origin, is_webhook) = match caller {
-                ChatCaller::PeerMachine(machine_id) => (machine_id, false),
-                ChatCaller::Device(device_id) => (device_origin(&device_id), false),
-                ChatCaller::Owner => (installed_machine_id(), false),
+        ChatOp::SendTurn { thread_id, input } => {
+            let origin = match caller {
+                ChatCaller::PeerMachine(machine_id) => machine_id,
+                ChatCaller::Device(device_id) => device_origin(&device_id),
+                ChatCaller::Owner => installed_machine_id(),
                 ChatCaller::Webhook { hook_id } => {
-                    input.permission_override = Some(PermissionMode::Supervised);
-                    (format!("webhook:{hook_id}"), true)
+                    return webhook_message(&thread_id, input, &hook_id).await;
                 }
             };
             to_value(
-                &super::send_turn_for_caller(pool, memory, &thread_id, input, &origin, is_webhook)
+                &super::send_turn_for_caller(pool, memory, &thread_id, input, &origin, false)
                     .await?,
             )
         }

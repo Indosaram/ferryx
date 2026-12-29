@@ -730,7 +730,7 @@ fn files_dir() -> PathBuf {
 }
 
 /// Saves the message's files where the turn can read them and names each after `prompt`.
-async fn name_files(
+pub async fn name_files(
     messenger: &dyn ChannelAdapter,
     mut prompt: String,
     files: &[Attachment],

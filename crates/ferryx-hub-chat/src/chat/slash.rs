@@ -203,85 +203,43 @@ const THREAD_ONLY: (&str, &str) = (
     "Run this command inside a conversation thread. A channel's top level does not start a new channel session.",
 );
 
-/// Which session a stop or steer means. Inside a thread or DM it is that session. At a
-/// channel's top level Slack sends no thread, so it is the one thread with a live turn there.
-fn live_turn_target(
-    invocation: &SlashInvocation,
-    key: &SessionKey,
-) -> std::result::Result<Option<String>, &'static str> {
-    let storage = key.storage_key();
-    if super::turns::is_active(&storage) {
-        return Ok(Some(storage));
-    }
-    if invocation.is_dm() || invocation.thread_ts.is_some() {
-        return Ok(None);
-    }
-    let mut candidates = super::turns::active_in_channel(&invocation.channel_id);
-    match candidates.len() {
-        0 => Err(crate::locale::current().pick(
-            "이 채널에 진행 중인 대화가 없습니다.",
-            "No conversation is running in this channel.",
-        )),
-        1 => Ok(candidates.pop()),
-        _ => Err(crate::locale::current().pick(
-            "진행 중인 대화가 여러 개입니다. 멈추거나 거절할 대화의 스레드 안에서 실행해 주세요.",
-            "Several conversations are running. Run this inside the thread of the one to stop or decline.",
-        )),
-    }
-}
-
-/// `/omo-stop`: interrupts the session's running omo turn (`turn/interrupt`) and marks the
-/// session suspended. Without the mhc RPC path, the meta pane is stopped instead.
+/// `/omo-stop`: stops the running turn of the supervisor session this conversation belongs to
+/// (a channel's one session, the owner's default session, or another person's). Only the owner
+/// and the person whose turn runs may stop it.
 async fn stop(
     env: &SlashEnv<'_>,
     invocation: &SlashInvocation,
     key: &SessionKey,
 ) -> Result<SlashReply> {
-    let target = match live_turn_target(invocation, key) {
-        Ok(target) => target,
-        Err(message) if omo_turns_enabled() => return Ok(SlashReply::private(message)),
-        Err(_) => None,
+    let admitted = super::slack_turn::Admitted {
+        key: key.clone(),
+        channel: invocation.channel_id.clone(),
+        reply_thread: invocation.thread_ts.clone(),
+        message_ts: format!("stop-{}", uuid::Uuid::new_v4()),
+        user: invocation.user_id.clone(),
+        text: String::new(),
+        files: Vec::new(),
+        event: serde_json::json!({"team": invocation.team_id}),
+        dm: invocation.is_dm(),
+        bot_user: String::new(),
     };
-    let session = target.clone().unwrap_or_else(|| key.storage_key());
-    let interrupted = target.as_deref().is_some_and(super::turns::stop);
-    remember(env.pool, &format!("suspended:{session}"), "1").await?;
-    if interrupted {
-        return Ok(SlashReply::private(
-            "🛑 Stopped active turn and marked session suspended.",
-        ));
-    }
-    if omo_turns_enabled() {
-        return Ok(SlashReply::private(
-            "🛑 No active turn running; session marked suspended.",
-        ));
-    }
-    env.control
-        .execute(
-            None,
-            AgentOp::Stop {
-                session_id: env.meta_session_id.to_owned(),
-                request_id: format!("omo-stop-{}", invocation.user_id),
-            },
-        )
-        .await?;
-    Ok(SlashReply::private(
-        "🛑 Stopped active turn and marked session suspended.",
-    ))
+    let text = match super::slack_turn::stop_conversation(env.pool, &admitted).await {
+        Ok(Some(_)) => crate::locale::text("🛑 진행 중인 턴을 멈췄습니다.", "🛑 Stopped the running turn."),
+        Ok(None) => crate::locale::text(
+            "🛑 이 대화에서 진행 중인 턴이 없습니다.",
+            "🛑 No turn is running in this conversation.",
+        ),
+        Err(error) => crate::locale::text(
+            &format!("멈추지 못했습니다: {}", error.message),
+            &format!("Could not stop it: {}", error.message),
+        ),
+    };
+    Ok(SlashReply::private(text))
 }
 
-fn omo_turns_enabled() -> bool {
-    #[cfg(feature = "hub-slack")]
-    {
-        super::slack_turn::installed().is_some()
-    }
-    #[cfg(not(feature = "hub-slack"))]
-    {
-        false
-    }
-}
 
-/// `/omo-steer`: guidance goes into the running turn (`turn/steer`); with no turn running, or
-/// one the engine will not steer, it starts the session's next turn instead (omo-gateway).
+/// `/omo-steer`: guidance goes into the running turn of the conversation's supervisor session
+/// when the sender has at least that turn's rights; else it waits as the session's next message.
 async fn steer(
     env: &SlashEnv<'_>,
     invocation: &SlashInvocation,
@@ -289,83 +247,51 @@ async fn steer(
     text: &str,
 ) -> Result<SlashReply> {
     let prompt = format!("[Steering] {}", text.trim());
-    #[cfg(feature = "hub-slack")]
-    if let Some(config) = super::slack_turn::installed() {
-        let owner = super::slack_turn::is_owner(&config, env.pool, &invocation.user_id).await;
-        let target = match live_turn_target(invocation, key) {
-            Ok(Some(target)) => target,
-            Ok(None) if invocation.is_dm() || invocation.thread_ts.is_some() => key.storage_key(),
-            _ => {
-                return Ok(SlashReply::private(crate::locale::text(
-                    THREAD_ONLY.0,
-                    THREAD_ONLY.1,
-                )))
-            }
-        };
-        // Only the owner steers his own turn: guidance from anybody else would act with his rights.
-        let running = super::turns::thread(&target).filter(|(_, owners)| owner || !owners);
-        if let (Some((thread, _)), Some(core)) =
-            (running, crate::supervisor::core_agent::installed())
-        {
-            match core.host().steer(&thread, &prompt).await {
-                Ok(()) => {
-                    return Ok(SlashReply::private(format!(
-                        "🎯 Steering guidance applied to the running turn: `{text}`"
-                    )))
-                }
-                Err(error) => tracing::warn!(%error, "steer failed; queuing a new turn"),
-            }
+    if super::slack_turn::installed().is_some() {
+        // A reply needs a thread to land in: at a channel's top level there is none.
+        if !invocation.is_dm() && invocation.thread_ts.is_none() {
+            return Ok(SlashReply::private(crate::locale::text(
+                THREAD_ONLY.0,
+                THREAD_ONLY.1,
+            )));
         }
-        let session = SessionKey::from_storage_key(&target)
-            .map_err(|error| crate::error::HubError::message(error.to_string()))?;
         let admitted = super::slack_turn::Admitted {
-            channel: session.channel_id.clone(),
-            reply_thread: session.thread_id.clone(),
+            channel: key.channel_id.clone(),
+            reply_thread: key.thread_id.clone(),
             message_ts: format!("steer-{}", uuid::Uuid::new_v4()),
             user: invocation.user_id.clone(),
             text: prompt,
-            key: session,
+            key: key.clone(),
             files: Vec::new(),
-            event: serde_json::Value::Null,
-            dm: false,
+            event: serde_json::json!({"team": invocation.team_id}),
+            dm: invocation.is_dm(),
             bot_user: String::new(),
         };
-        start_turn(config, env.pool.clone(), admitted, owner);
+        // Typed into the session's running turn when the sender has at least that turn's
+        // rights, else queued after it: the message route decides, never this command.
+        let pool = env.pool.clone();
+        super::slack::spawn_carrying_test_api(async move {
+            super::slack_turn::steer_admitted(&pool, admitted).await;
+        });
         return Ok(SlashReply::private(format!(
-            "🎯 Steering guidance queued: `{text}`"
+            "🎯 Steering guidance sent: `{text}`"
         )));
     }
-    let _ = key;
-    env.control
-        .execute(
-            None,
-            AgentOp::Send {
-                session_id: env.meta_session_id.to_owned(),
-                text: prompt,
-                request_id: format!("omo-steer-{}", invocation.user_id),
-            },
-        )
-        .await?;
-    Ok(SlashReply::private(format!(
-        "🎯 Steering guidance applied to the running turn: `{text}`"
+    Ok(SlashReply::private(crate::locale::text(
+        "Slack 대화가 실행 중이 아니라서 전달하지 못했습니다.",
+        "Slack conversations are not running, so the guidance was not sent.",
     )))
 }
 
-/// Starts the turn a slash command asks for: the owner's in his supervisor conversation,
-/// anybody else's as a restricted turn.
-#[cfg(feature = "hub-slack")]
+/// Starts the message a slash command asks for, as any admitted Slack message: it goes to the
+/// supervisor session of its conversation.
 fn start_turn(
     config: std::sync::Arc<super::slack_turn::SlackTurnConfig>,
     pool: SqlitePool,
     admitted: super::slack_turn::Admitted,
-    owner: bool,
 ) {
     super::slack::spawn_carrying_test_api(async move {
-        if owner {
-            super::slack_turn::run_dashboard_turn(&pool, admitted.key, admitted.text).await;
-        } else {
-            super::slack_turn::handle(&config, &pool, admitted).await;
-        }
+        super::slack_turn::handle(&config, &pool, admitted).await;
     });
 }
 
@@ -492,8 +418,7 @@ async fn thread(
                 dm: false,
                 bot_user: String::new(),
             };
-            let owner = super::slack_turn::is_owner(&config, env.pool, &invocation.user_id).await;
-            start_turn(config, env.pool.clone(), admitted, owner);
+            start_turn(config, env.pool.clone(), admitted);
         }
         Ok(SlashReply::public(format!("🧵 Created thread {link}.")))
     }
@@ -1385,47 +1310,10 @@ mod tests {
     }
 
     #[test]
-    fn a_top_level_stop_picks_the_one_live_thread_in_the_channel() {
-        let top = SlashInvocation {
-            channel_id: "C-live".into(),
-            ..invocation("/omo-stop", "")
-        };
-        let key = session_key(&top, "B1");
-        assert_eq!(
-            live_turn_target(&top, &key),
-            Err("이 채널에 진행 중인 대화가 없습니다.")
-        );
-        let thread_key = SessionKey {
-            thread_id: Some("1.1".into()),
-            ..key.clone()
-        };
-        let guard = super::super::turns::begin(&thread_key.storage_key(), "C-live");
-        assert_eq!(
-            live_turn_target(&top, &key),
-            Ok(Some(thread_key.storage_key()))
-        );
-        let other = super::super::turns::begin("other-live-thread", "C-live");
-        assert!(
-            live_turn_target(&top, &key).is_err(),
-            "two live threads are ambiguous"
-        );
-        drop((guard, other));
+    fn a_muted_rule_reads_as_not_sent_in_english() {
         crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
-            assert_eq!(
-                live_turn_target(&top, &key),
-                Err("No conversation is running in this channel.")
-            );
             assert_eq!(effect_ko(crate::report_rules::Effect::Mute), "not sent");
         });
-        let in_thread = SlashInvocation {
-            channel_id: "C-live".into(),
-            thread_ts: Some("1.1".into()),
-            ..invocation("/omo-stop", "")
-        };
-        assert_eq!(
-            live_turn_target(&in_thread, &session_key(&in_thread, "B1")),
-            Ok(None)
-        );
     }
 
     #[tokio::test]
