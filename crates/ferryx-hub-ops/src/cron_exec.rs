@@ -1293,7 +1293,9 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("missing command"), "{error}");
         assert_eq!(
-            run_script("printf fine", 10, None, None, None).await.unwrap(),
+            run_script("printf fine", 10, None, None, None)
+                .await
+                .unwrap(),
             "fine"
         );
     }
@@ -1485,7 +1487,9 @@ mod tests {
         // full 60s after the run was already recorded as failed.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            // An exited child whose new parent never reaps it (PID 1 of a container without an
+            // init) still answers signal 0 as a zombie; it is gone all the same.
+            let alive = unsafe { libc::kill(pid, 0) } == 0 && !exited_unreaped(pid);
             if !alive {
                 break;
             }
@@ -1496,6 +1500,20 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whether `pid` exited and only waits to be reaped (state `Z` in `/proc`). Always false
+    /// where there is no `/proc`.
+    #[cfg(unix)]
+    fn exited_unreaped(pid: i32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                // The command name in parentheses may hold spaces; the state follows its end.
+                let state = stat.rsplit_once(')')?.1.trim_start().chars().next()?;
+                Some(state == 'Z')
+            })
+            .unwrap_or(false)
     }
 
     struct Capture(std::sync::Mutex<String>);

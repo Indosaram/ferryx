@@ -600,6 +600,9 @@ async fn loopback_relay_round_trips_agent_control_list_send_and_read() {
             "the created pane is visible over agent control: {listed}"
         );
 
+        // The pane runs a plain shell, which the one typing gate refuses on every path (no chat
+        // input is typed into a shell, sps root audit D1): the refusal crosses the relay as the
+        // host's `UNSUPPORTED` under the caller's request id, and is audited under the device.
         let sent = machine_client
             .execute(
                 &fixture.paired_service,
@@ -617,14 +620,13 @@ async fn loopback_relay_round_trips_agent_control_list_send_and_read() {
                     },
                 },
             )
-            .await
-            .map_err(|error| anyhow::anyhow!("agent send: {error:?}"))?;
-        match sent.result {
-            OperationResult::AgentControl(value) => {
-                assert_eq!(value["receipt"]["stage"], "accepted", "{value}");
-            }
-            other => anyhow::bail!("expected agent send, got {other:?}"),
-        }
+            .await;
+        let refused = match sent {
+            Err(error) => error,
+            Ok(sent) => anyhow::bail!("a send into a plain shell was typed: {:?}", sent.result),
+        };
+        assert_eq!(refused.code, "UNSUPPORTED", "{refused:?}");
+        assert_eq!(refused.request_id.as_deref(), Some("relay-agent-send-1"));
 
         let read = machine_client
             .execute(
@@ -652,8 +654,10 @@ async fn loopback_relay_round_trips_agent_control_list_send_and_read() {
         assert!(
             audit
                 .iter()
-                .any(|record| record.op == "send" && record.device_id != "owner"),
-            "the remote send is audited with the paired device id: {audit:?}"
+                .any(|record| record.op == "send"
+                    && record.device_id != "owner"
+                    && record.code == "UNSUPPORTED"),
+            "the refused remote send is audited with the paired device id: {audit:?}"
         );
         Ok::<_, anyhow::Error>(())
     }

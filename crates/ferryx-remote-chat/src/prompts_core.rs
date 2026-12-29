@@ -98,17 +98,16 @@ use super::prompt_codex::{
 };
 use super::prompt_omo::{
     omo_answer_plan, omo_approval_card, omo_card_for_screen, omo_dialog_on_screen,
-    omo_form_is_trusted, omo_form_on_screen, omo_reads_forms, omo_runtime_agent, omo_verified_agent,
-    open_omo_asks,
-    pending_omo_ask, OmoCard, OmoResponder,
+    omo_form_is_trusted, omo_form_on_screen, omo_reads_forms, omo_runtime_agent,
+    omo_verified_agent, open_omo_asks, pending_omo_ask, OmoCard, OmoResponder,
 };
 use super::prompt_omp::{detect_omp_prompt_card, remember_omp_prompt, OmpPromptCard};
 use super::prompt_pi::{
     parse_pi_prompt, pi_answer_error_code, pi_prompt_cursor, plan_pi_answer, PI_AGENT,
 };
 use super::types::{
-    ReferenceKeyStep, ReferencePrompt, ReferencePromptAnswer, ReferencePromptDetector,
-    PendingPermission, ReferencePromptKind, ReferencePromptOption,
+    PendingPermission, ReferenceKeyStep, ReferencePrompt, ReferencePromptAnswer,
+    ReferencePromptDetector, ReferencePromptKind, ReferencePromptOption,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -1036,8 +1035,9 @@ pub fn omo_card(
     screen: &str,
     session: &ReferencePromptSession<'_>,
 ) -> Option<OmoCard> {
-    // A pane with no agent name is not verified as anything, so it gets no card.
-    if agent.is_empty() || !omo_reads_forms(agent) {
+    // An unnamed pane reads OmO's question forms as on origin/main, with the call on screen as
+    // the evidence; only an approval card needs a verified agent (below).
+    if !omo_reads_forms(agent) {
         return None;
     }
     if omo_verified_agent(agent) {
@@ -1084,7 +1084,11 @@ pub const REFERENCE_PROMPT_TERMINAL_ONLY: &str = "terminalOnly";
 
 fn terminal_only_prompt(agent: &str, screen: &str) -> ReferencePrompt {
     let digest = Sha256::digest(screen.as_bytes());
-    let id: String = digest.iter().take(6).map(|byte| format!("{byte:02x}")).collect();
+    let id: String = digest
+        .iter()
+        .take(6)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     let text = "Answer this dialog in the terminal".to_string();
     ReferencePrompt {
         id: format!("terminal-{id}"),

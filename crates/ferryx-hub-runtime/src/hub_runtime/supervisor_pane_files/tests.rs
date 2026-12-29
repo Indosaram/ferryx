@@ -219,9 +219,20 @@ fn a_waiting_message_naming_files_this_computer_lacks_is_found() {
     let base = base_of(&root, "default");
     let id = receipt.receipt.attachment_id.clone();
     let here = agent_text_in(&base, &format!("see {}", receipt.mention_text.trim_end()));
-    assert!(!names_missing_in(&root, "default", &here), "a local path that is here");
-    assert!(!names_missing_in(&root, "default", receipt.mention_text.trim_end()));
-    assert!(!names_missing_in(&root, "default", "plain text, @someone and .ferryx-reference-chat-files"));
+    assert!(
+        !names_missing_in(&root, "default", &here),
+        "a local path that is here"
+    );
+    assert!(!names_missing_in(
+        &root,
+        "default",
+        receipt.mention_text.trim_end()
+    ));
+    assert!(!names_missing_in(
+        &root,
+        "default",
+        "plain text, @someone and .ferryx-reference-chat-files"
+    ));
 
     let other = uuid::Uuid::new_v4();
     for stranded in [
@@ -308,7 +319,11 @@ fn the_composers_mention_becomes_the_local_path_and_stays_it() {
     let id = uuid::Uuid::new_v4().to_string();
     let sent = format!("see @.ferryx-reference-chat-files/{id}/a.png please");
     let local = agent_text_in(base, &sent);
-    assert_eq!(local, format!("see @{}/{id}/a.png please", base.display()));
+    // The local path uses this computer's separators (`\` on Windows); it is read back either way.
+    assert_eq!(
+        local,
+        format!("see @{} please", base.join(&id).join("a.png").display())
+    );
     assert_eq!(agent_text_in(base, &local), local);
     let named: Vec<_> = mentions(base, &local)
         .into_iter()

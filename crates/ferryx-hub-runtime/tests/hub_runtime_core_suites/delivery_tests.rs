@@ -398,11 +398,14 @@ async fn deliver_one(
     .await
 }
 
-/// The observer saw the pane idle with no prompt: ready for a delivery.
+/// The pane's agent reported itself idle with no prompt: ready for a delivery. This gateway
+/// cannot see the pane's process, so a screen-only idle reading would count only after the
+/// screen stayed quiet for `UNVERIFIED_BOOT_QUIET`; an agent's own report counts at once.
 fn ready_pane(state: &Arc<RemoteGatewayState>, session_id: &str) {
-    state
-        .agent_events
-        .publish(draft(session_id, AgentControlState::Idle));
+    let mut reported = draft(session_id, AgentControlState::Idle);
+    reported.state_source = AgentStateSource::Provider;
+    reported.tier = AgentTier::Native;
+    state.agent_events.publish(reported);
 }
 
 fn run_id(state: &Arc<RemoteGatewayState>, session_id: &str, sequence: u64) -> String {
@@ -742,9 +745,11 @@ async fn a_pane_idle_after_other_input_is_delivered_to_once_the_observer_settles
         .agent_events
         .input_settles_at(session_id, input_settle_horizon())
         .expect("the other message was marked");
-    // The observer reads the pane idle after that message, but within its settle horizon.
+    // The agent reports the pane idle after that message, but within the settle horizon.
     let mut after = draft(session_id, AgentControlState::Idle);
     after.screen_revision = Some("rev-after-the-phone-message".into());
+    after.state_source = AgentStateSource::Provider;
+    after.tier = AgentTier::Native;
     state.agent_events.publish(after);
 
     let report = deliver_one(&state, session_id, "sv-goal-r1-d10")
@@ -809,6 +814,10 @@ async fn an_input_queued_ahead_and_typed_after_the_readiness_check_keeps_the_del
     // readiness check before the cursor passes; the Enter ahead is still to come.
     let mut after = draft(session_id, AgentControlState::Idle);
     after.screen_revision = Some("rev-composer-filled".into());
+    // The agent's own idle report: a pane this gateway cannot see is otherwise judged by its
+    // screen, which went quiet only now (UNVERIFIED_BOOT_QUIET).
+    after.state_source = AgentStateSource::Provider;
+    after.tier = AgentTier::Native;
     state.agent_events.publish(after);
     tokio::time::advance(input_settle_horizon()).await;
 
@@ -831,10 +840,13 @@ async fn an_input_queued_ahead_and_typed_after_the_readiness_check_keeps_the_del
 
     assert_eq!(
         delivery.await.expect("typed"),
+        // The agent's own idle report is older than the Enter ahead, so under the step the
+        // agent is taken to be working on it (a screen-only reading would say the input is not
+        // settled yet; this gateway judges such a reading only once its screen stayed quiet).
         not_ready_report(
             session_id,
             "sv-goal-r1-d7",
-            Some("the pane reads idle but newer input to it is not settled yet")
+            Some("the agent is working; nothing was typed")
         ),
         "the Enter ahead reached the pane after the readiness check: under the step the \
          pane is no longer observed ready, so nothing is typed"

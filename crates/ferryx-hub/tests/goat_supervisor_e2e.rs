@@ -1,7 +1,7 @@
 //! End-to-end live TCP HTTP verification for the GOAT-inspired supervisor backbone:
-//! G1 (BYOK + BYO harness + RuntimeStamp) + G2 (multi-machine FTS5 memory & session sync)
-//! + G3 (unified Supervisor Chat API; the standalone `GET /supervisor` page is removed)
-//! + holder-only execution with idempotent `requestId` turns.
+//! G1 (BYO harness registration) + G2 (multi-machine FTS5 memory & session sync)
+//! + G3 (Supervisor Chat threads; the old chat turn route and the standalone `GET /supervisor`
+//! page are removed, a harness chat is an agent pane now).
 //!
 //! Unix only: the BYO harness under test is `/bin/sh` and the requests go through `curl`.
 #![cfg(unix)]
@@ -212,157 +212,29 @@ async fn live_tcp_curl_end_to_end_goat_supervisor() {
         .expect("threadId")
         .to_owned();
 
-    // 6. Send chat turn (exercises G1 BYO harness + G2 memory recall + RuntimeStamp + session sync)
-    let turn_payload = serde_json::json!({
-        "prompt": "Verify GOAT supervisor pipeline"
-    })
-    .to_string();
-    let r6 = run_curl(&[
+    // 6. The thread stays readable, and the old chat turn route is gone with the chat turns
+    //    (todo 23 of the supervisor pane session plan, commit eef239373): a chat with a harness
+    //    is an agent pane now, whose turns the pane suites cover. Older apps and peers get
+    //    `CHAT_TURN_RETIRED` on their own routes; this router no longer has the turn route.
+    let r6 = run_curl(&[&format!("{base}/api/supervisor/chat/threads/{tid}")]);
+    record("GET /api/supervisor/chat/threads/{id}", &r6);
+    assert!(r6.starts_with("HTTP/1.1 200"), "{r6}");
+    let r7 = run_curl(&[
         "-X",
         "POST",
         "-H",
         "content-type: application/json",
         "-d",
-        &turn_payload,
+        &serde_json::json!({ "prompt": "Verify GOAT supervisor pipeline" }).to_string(),
         &format!("{base}/api/supervisor/chat/threads/{tid}/turns"),
     ]);
-    record("POST /api/supervisor/chat/threads/{id}/turns", &r6);
-    assert!(r6.starts_with("HTTP/1.1 200"));
-    let turn_json = json_body(&r6);
-    let reply = turn_json["assistantTurn"]["content"]
-        .as_str()
-        .unwrap_or_default();
-    assert!(reply.contains("[SUPERVISOR_MEMORY_CONTEXT]"));
-    assert!(reply.contains("clippy print_stdout"));
-    assert!(reply.contains("Verify GOAT supervisor pipeline"));
-    assert_eq!(turn_json["stamp"]["harnessId"], "e2e-byo-sh");
-    assert_eq!(turn_json["stamp"]["byok"]["envVar"], "FERRYX_E2E_BYOK_KEY");
+    record("POST /api/supervisor/chat/threads/{id}/turns", &r7);
+    assert!(r7.starts_with("HTTP/1.1 404"), "{r7}");
 
-    // 7. Verify RuntimeStamps and synced session events via HTTP
-    let r7 = run_curl(&[&format!(
-        "{base}/api/supervisor/runtime-stamps?threadId={tid}"
-    )]);
-    record("GET /api/supervisor/runtime-stamps", &r7);
-    assert!(r7.starts_with("HTTP/1.1 200"));
-    assert!(r7.contains("e2e-byo-sh"));
-
-    let r8 = run_curl(&[&format!("{base}/api/supervisor/chat/threads/{tid}/events")]);
-    record("GET /api/supervisor/chat/threads/{id}/events", &r8);
-    assert!(r8.starts_with("HTTP/1.1 200"));
-    let evts = json_body(&r8)["events"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    assert_eq!(evts.len(), 2);
-
-    // 8. The standalone page is gone: GET /supervisor is 404.
+    // 7. The standalone page is gone: GET /supervisor is 404.
     let r9 = run_curl(&[&format!("{base}/supervisor")]);
     record("GET /supervisor", &r9);
     assert!(r9.starts_with("HTTP/1.1 404"), "{r9}");
-
-    // 9. Idempotent turns on the holder: one requestId runs the harness once, the stamp names the
-    //    holder's machine id even though the request names another host.
-    let holder_header = format!("{MACHINE_HEADER}: mach-e2e-holder");
-    let r10 = run_curl(&[
-        "-X",
-        "POST",
-        "-H",
-        "content-type: application/json",
-        "-H",
-        &holder_header,
-        "-d",
-        &serde_json::json!({"title": "Idempotent", "harnessId": "e2e-byo-sh"}).to_string(),
-        &format!("{base}/api/supervisor/chat/threads"),
-    ]);
-    record(
-        "POST /api/supervisor/chat/threads (idempotency thread)",
-        &r10,
-    );
-    assert!(r10.starts_with("HTTP/1.1 201"), "{r10}");
-    let idem_tid = json_body(&r10)["threadId"]
-        .as_str()
-        .expect("threadId")
-        .to_owned();
-    let idem_payload = serde_json::json!({
-        "prompt": "run me once",
-        "requestId": "req-e2e-once",
-        "hostId": "somewhere-else",
-        "recallMemories": false
-    })
-    .to_string();
-    let turns_url = format!("{base}/api/supervisor/chat/threads/{idem_tid}/turns");
-    let send_once = || {
-        run_curl(&[
-            "-X",
-            "POST",
-            "-H",
-            "content-type: application/json",
-            "-H",
-            &holder_header,
-            "-d",
-            &idem_payload,
-            &turns_url,
-        ])
-    };
-    let r11 = send_once();
-    record("POST turns requestId=req-e2e-once (first)", &r11);
-    assert!(r11.starts_with("HTTP/1.1 200"), "{r11}");
-    let first = json_body(&r11);
-    assert_eq!(first["status"], "completed");
-    assert_eq!(first["replayed"], false);
-    assert_eq!(first["requestId"], "req-e2e-once");
-    assert_eq!(first["stamp"]["hostId"], "mach-e2e-holder");
-
-    let r12 = send_once();
-    record("POST turns requestId=req-e2e-once (repeat)", &r12);
-    assert!(r12.starts_with("HTTP/1.1 200"), "{r12}");
-    let second = json_body(&r12);
-    assert_eq!(second["replayed"], true);
-    assert_eq!(
-        second["assistantTurn"]["turnId"],
-        first["assistantTurn"]["turnId"]
-    );
-    assert_eq!(second["stamp"]["stampId"], first["stamp"]["stampId"]);
-
-    let r13 = run_curl(&[&format!(
-        "{base}/api/supervisor/runtime-stamps?threadId={idem_tid}"
-    )]);
-    record(
-        "GET /api/supervisor/runtime-stamps (idempotency thread)",
-        &r13,
-    );
-    assert!(r13.starts_with("HTTP/1.1 200"), "{r13}");
-    let stamps = json_body(&r13)["runtimeStamps"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    assert_eq!(stamps.len(), 1, "the harness ran once: {stamps:?}");
-
-    // 10. A standby-scoped request is refused before it writes anything.
-    let standby_header = format!("{STANDBY_HEADER}: 1");
-    let r14 = run_curl(&[
-        "-X",
-        "POST",
-        "-H",
-        "content-type: application/json",
-        "-H",
-        &standby_header,
-        "-d",
-        &serde_json::json!({"prompt": "on standby", "requestId": "req-e2e-standby"}).to_string(),
-        &turns_url,
-    ]);
-    record("POST turns on a standby", &r14);
-    assert!(r14.starts_with("HTTP/1.1 409"), "{r14}");
-    assert_eq!(json_body(&r14)["code"], "SUPERVISOR_STANDBY");
-
-    let r15 = run_curl(&[&format!("{base}/api/supervisor/chat/threads/{idem_tid}")]);
-    record("GET idempotency thread after the standby send", &r15);
-    assert!(r15.starts_with("HTTP/1.1 200"), "{r15}");
-    let turns = json_body(&r15)["turns"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    assert_eq!(turns.len(), 2, "the standby send wrote no turn: {turns:?}");
 
     if let Ok(path) = std::env::var("FERRYX_E2E_EVIDENCE_PATH") {
         if !path.trim().is_empty() {
