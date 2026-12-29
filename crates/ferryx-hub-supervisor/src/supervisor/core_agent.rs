@@ -402,6 +402,13 @@ pub struct AgentCore {
     catalogs: tokio::sync::Mutex<HashMap<String, (tokio::time::Instant, Vec<ListedModel>)>>,
 }
 
+/// Where what a run reports goes as it is collected.
+struct RunSink<'a> {
+    events: Option<&'a mpsc::Sender<RunEvent>>,
+    state: Option<&'a mut ScopeState>,
+    log: &'a mut CallLog,
+}
+
 impl AgentCore {
     pub fn new(
         pool: SqlitePool,
@@ -953,16 +960,13 @@ impl AgentCore {
         let scope_key = turn.scope.key();
         state.running = Some(running);
         let events = turn.request.events.as_ref();
-        self.collect(
-            &scope_key,
-            run_id,
-            receiver,
-            turn.deadline,
+        let sink = RunSink {
             events,
-            Some(state),
+            state: Some(state),
             log,
-        )
-        .await
+        };
+        self.collect(&scope_key, run_id, receiver, turn.deadline, sink)
+            .await
     }
 
     async fn close(&self, thread: &str) {
@@ -981,10 +985,13 @@ impl AgentCore {
         run_id: &str,
         mut receiver: mpsc::Receiver<RunEvent>,
         deadline: tokio::time::Instant,
-        events: Option<&mpsc::Sender<RunEvent>>,
-        mut state: Option<&mut ScopeState>,
-        log: &mut CallLog,
+        sink: RunSink<'_>,
     ) -> std::result::Result<Reply, Failure> {
+        let RunSink {
+            events,
+            mut state,
+            log,
+        } = sink;
         let mut thread = String::new();
         let mut acted = false;
         let mut question = None;
@@ -1329,7 +1336,12 @@ impl SupervisorCore for AgentCore {
                     let id = request.run_id.clone();
                     match self.host.run_with_mcp(request, &[]).await {
                         Ok(receiver) => {
-                            self.collect(&key, &id, receiver, deadline, None, None, &mut log)
+                            let sink = RunSink {
+                                events: None,
+                                state: None,
+                                log: &mut log,
+                            };
+                            self.collect(&key, &id, receiver, deadline, sink)
                                 .await
                         }
                         Err(error) => {
@@ -2026,7 +2038,10 @@ mod tests {
             ..TurnRequest::new("do it")
         };
         let first = core.turn(&scope, 2, again()).await.expect("turn");
-        assert_eq!(*host.stopped.lock().expect("lock"), [thread.clone()]);
+        assert_eq!(
+            *host.stopped.lock().expect("lock"),
+            std::slice::from_ref(&thread)
+        );
         let continued = host.requests.lock().expect("lock")[1].thread.clone();
         assert_eq!(continued, Some(thread));
         let second = core.turn(&scope, 3, again()).await.expect("turn");

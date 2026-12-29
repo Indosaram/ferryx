@@ -173,7 +173,7 @@ fn normalized(text: &str) -> String {
 
 /// The row id of `text`: the sha256 of its normalized, lowercased form.
 pub fn memory_id(text: &str) -> String {
-    crate::usage::sha256_hex(&normalized(text).to_lowercase())
+    crate::usage::sha256_hex(normalized(text).to_lowercase())
 }
 
 /// Whether owner text states a standing preference ([`PREFERENCE_MARKERS`]).
@@ -876,7 +876,7 @@ pub async fn digest_if_due(
         items.push((source, body));
     }
     let ids: Vec<String> = items.iter().map(|(source, _)| source.clone()).collect();
-    let source_id = format!("digest:{}", crate::usage::sha256_hex(&ids.join("\u{0}")));
+    let source_id = format!("digest:{}", crate::usage::sha256_hex(ids.join("\u{0}")));
     report.items = items.len();
     report.source_id = Some(source_id.clone());
     if state.day.as_deref() != Some(today.as_str()) {
