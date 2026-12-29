@@ -3420,13 +3420,14 @@ mod tests {
             .and_then(listing::pane_tty)
             .expect("pane terminal");
         // The exec follows the marker by microseconds: re-list until it has happened. Each pass
-        // is a fresh listing, so this waits for the state itself, bounded. The wait reads only
-        // what the listing itself recorded: the command line is read later and must not decide
-        // which listing is used.
+        // is a fresh listing, so this waits for the state itself, bounded. Linux names the process
+        // before its arguments can be read, so the exec is over only once they can. Which they
+        // are is left to the assertions.
         let snapshot = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                let snapshot = ferryx_foundation::blocking::run_blocking(|| {
-                    Ok(capture_process_snapshot().unwrap())
+                let (snapshot, arguments) = ferryx_foundation::blocking::run_blocking(move || {
+                    let snapshot = capture_process_snapshot().unwrap();
+                    Ok((snapshot, listing::command_line(group)))
                 })
                 .await
                 .unwrap();
@@ -3434,7 +3435,7 @@ mod tests {
                     .processes
                     .iter()
                     .any(|row| row.pid == Some(group) && row.name == "sleep");
-                if execed {
+                if execed && arguments.is_some() {
                     return snapshot;
                 }
                 tokio::task::yield_now().await;
