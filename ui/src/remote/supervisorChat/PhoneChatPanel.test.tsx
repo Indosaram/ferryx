@@ -2,28 +2,19 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { SupervisorChatSurfaceProps } from "../../components/supervisorChat/SupervisorChatSurface";
-import type { SyncedMemoryDrawerProps } from "../../components/supervisorChat/SyncedMemoryDrawer";
-import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
 import { PhoneChatPanel } from "./PhoneChatPanel";
-import { chatInputs, fakeMachine, json, THREAD } from "./phoneChatTestUtils";
+import { chatInputs, fakeMachine, json } from "./phoneChatTestUtils";
 
 const surface = vi.hoisted(() => ({ props: [] as SupervisorChatSurfaceProps[] }));
-const drawer = vi.hoisted(() => ({ props: [] as SyncedMemoryDrawerProps[] }));
 
 vi.mock("../../components/supervisorChat/SupervisorChatSurface", () => ({
   SupervisorChatSurface: (props: SupervisorChatSurfaceProps) => {
     surface.props.push(props);
     return (
-      <div data-testid="chat-surface" data-thread={props.threadId ?? ""} data-queue={props.queueMachineLabel ?? ""}>
+      <div data-testid="chat-surface" data-thread={props.threadId ?? ""}>
         {props.headerActions}
       </div>
     );
-  },
-}));
-vi.mock("../../components/supervisorChat/SyncedMemoryDrawer", () => ({
-  SyncedMemoryDrawer: (props: SyncedMemoryDrawerProps) => {
-    drawer.props.push(props);
-    return <div data-testid="memory-drawer" />;
   },
 }));
 
@@ -32,7 +23,6 @@ const lastSurface = () => surface.props[surface.props.length - 1];
 afterEach(() => {
   cleanup();
   surface.props.length = 0;
-  drawer.props.length = 0;
 });
 
 const DETAIL = "GET /api/v1/supervisor/chat/threads/thr-123";
@@ -59,7 +49,6 @@ describe("PhoneChatPanel", () => {
       await lastSurface().client.outboxList();
     });
     expect(screen.getByTestId("phone-chat-route")).toHaveTextContent("Studio unreachable · 1 queued on Laptop");
-    expect(screen.getByTestId("chat-surface")).toHaveAttribute("data-queue", "Laptop");
   });
 
   it("lists harnesses read-only", async () => {
@@ -86,6 +75,4 @@ describe("PhoneChatPanel", () => {
     expect(row).toHaveTextContent("ANTHROPIC_API_KEY set");
     expect(within(screen.getByTestId("phone-chat-harness-sheet")).queryByRole("textbox")).toBeNull();
   });
-
-  // The wide column fits few buttons: one more would push the menu, and Pause in it, out of the header.
 });

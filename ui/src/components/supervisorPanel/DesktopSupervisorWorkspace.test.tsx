@@ -7,7 +7,6 @@ import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { PanelSnapshot, WorkItem } from "../../lib/supervisorPanel/contract";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import type { SessionTriageApi } from "../../lib/supervisorPanel/usePanelAttention";
-import type { VoiceCallPort } from "../../lib/voiceCall";
 import { revokeDrafts } from "../../remote/chat/composer/draftStorage";
 import { DesktopSupervisorWorkspace } from "./DesktopSupervisorWorkspace";
 import { PanelSurface } from "./PanelSurface";

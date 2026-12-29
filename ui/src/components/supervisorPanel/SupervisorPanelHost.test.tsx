@@ -9,7 +9,6 @@ import { emptyPanelSnapshot } from "../../lib/supervisorPanel/emptySnapshot";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import { EMPTY_SNAPSHOT, resetLastUnifiedSupervisorForTest, setSupervisorSnapshotForTest } from "../../lib/supervisor";
 import * as tauri from "../../lib/tauri";
-import type { VoiceCallPort } from "../../lib/voiceCall";
 import { SupervisorPanelHost, type SupervisorPanelHostProps } from "./SupervisorPanelHost";
 
 afterEach(cleanup);

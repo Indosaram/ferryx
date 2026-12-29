@@ -373,3 +373,28 @@ fn queue_rows(recent: &[Message]) -> Vec<Value> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_composer_queues_steers_and_offers_no_typed_model() {
+        let mut page = json!({ "composer": { "models": [{ "id": "a" }], "slashCommands": ["/x"] } });
+        set_composer(&mut page);
+        assert_eq!(page["composer"]["models"], Value::Null);
+        assert_eq!(page["composer"]["slashCommands"], json!(["/x"]));
+        assert_eq!(
+            page["composer"]["followUp"],
+            json!({ "queue": true, "steer": true })
+        );
+    }
+
+    #[test]
+    fn session_without_a_pane_reads_as_not_started() {
+        let page = empty_page();
+        assert_eq!(page["availability"], "notStarted");
+        assert_eq!(page["turns"], json!([]));
+        assert_eq!(page["composer"]["followUp"]["queue"], true);
+    }
+}

@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createSupervisorStore, EMPTY_SNAPSHOT, setSupervisorSnapshotForTest, type SupervisorSnapshot } from "../../lib/supervisor";
 import { createSupervisorChatClient, type SupervisorChatClient } from "../../lib/supervisorChat";
 import { createFakeChatTransport } from "../../lib/supervisorChatFake";
-import { resetSelectedBotForTest, selectBot, type BotDirectory, type BotsView } from "../../lib/supervisorBots";
+import { resetSelectedBotForTest, selectBot, type BotDirectory } from "../../lib/supervisorBots";
 import type { DesktopBotSources } from "../../lib/supervisorDesktopBot";
 import type { PanelSnapshot } from "../../lib/supervisorPanel/contract";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
@@ -177,7 +177,6 @@ function failingFirst(directory: BotDirectory) {
 }
 
 const loadingBot = () => screen.queryByTestId("supervisor-bot-loading");
-const NO_HUB: SupervisorSnapshot = { ...EMPTY_SNAPSHOT, hub: { available: false, running: false, error: "no answer" } };
 
 // A panel under a guessed name would keep the conversation under another bot than the one it is.
 it.each(["default", "work"])("shows no panel until the list names the hosted bot (%s)", async (botId) => {
