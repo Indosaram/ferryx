@@ -2225,14 +2225,14 @@ async fn deliver_spawn_prompt(
                 .scope(
                     authorize,
                     crate::agent_control::delivery::deliver(
-                        state, session_id, prompt, request_id, deadline, None,
+                        state, session_id, prompt, request_id.clone(), deadline, None,
                     ),
                 )
                 .await
         }
         None => {
             crate::agent_control::delivery::deliver(
-                state, session_id, prompt, request_id, deadline, None,
+                state, session_id, prompt, request_id.clone(), deadline, None,
             )
             .await
         }
