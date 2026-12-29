@@ -253,11 +253,16 @@ pub async fn to_supervisor(
     let route = supervisor_route()?;
     let message = answering(&route, message).await;
     let reply = message.reply.clone();
+    let asked = message.clone();
+    channel_profile(&route, &message).await;
     let accepted = if message.forwarded {
         route.submit_quoted(submission(message)).await?
     } else {
         route.submit(submission(message)).await?
     };
+    if !accepted.repeated {
+        note_answered(&route, &asked).await;
+    }
     super::turn_signs::show_typing(&route, &accepted, &reply);
     Ok(accepted)
 }
@@ -274,11 +279,16 @@ pub async fn steer_supervisor(
     let route = supervisor_route()?;
     let message = answering(&route, message).await;
     let reply = message.reply.clone();
+    let asked = message.clone();
+    channel_profile(&route, &message).await;
     let accepted = if message.forwarded {
         route.submit_quoted(submission(message)).await?
     } else {
         route.steer(submission(message)).await?
     };
+    if !accepted.repeated {
+        note_answered(&route, &asked).await;
+    }
     super::turn_signs::show_typing(&route, &accepted, &reply);
     Ok(accepted)
 }
@@ -353,6 +363,56 @@ async fn answering(
         message.text = answer;
     }
     message
+}
+
+/// The owner's stored message answers the open question of its conversation it is bound to: a
+/// failed turn of it shows him that question again ([`crate::supervisor::questions::note_answer`]).
+/// Nobody else's message, and nothing he forwarded, answers his questions.
+async fn note_answered(route: &crate::supervisor::messages::Messages, message: &ToSupervisor) {
+    use crate::supervisor::message_answers::{self, Place};
+    use crate::supervisor::questions::Reference;
+    let pool = route.pool();
+    let Some(owner) = super::owner_turn::owner_principal(pool).await else {
+        return;
+    };
+    if message.principal != owner || message.forwarded {
+        return;
+    }
+    let key = &message.reply;
+    let channel_key = format!("{}:{}", key.platform, key.channel_id);
+    let channel = crate::supervisor::app_work::OwnerChannel {
+        channel_key: channel_key.clone().into(),
+        adapter: message.surface,
+        owner_authored: true,
+    };
+    let actor = channel.actor(&owner, &message.request_id, message.text.trim());
+    let place = Place {
+        owner: &owner,
+        adapter: message.surface,
+        conversation_id: &channel_key,
+        channel_id: &key.channel_id,
+        thread_id: key.thread_id.as_deref(),
+    };
+    let reference = message.reply_to.clone().map(Reference::Message);
+    message_answers::note_answered(pool, &place, &actor, reference.as_ref()).await;
+}
+
+/// Records the persona and model the owner set for a shared channel's bot for its session, before
+/// the message that may create it is stored: its pane is launched with them
+/// ([`crate::supervisor::channel_profile`]).
+async fn channel_profile(route: &crate::supervisor::messages::Messages, message: &ToSupervisor) {
+    use crate::supervisor::channel_profile;
+    let Some(address) = &message.channel else {
+        return;
+    };
+    let pool = route.pool();
+    let recorded = match channel_profile::of_chat(pool, &message.reply).await {
+        Ok(profile) => channel_profile::remember(pool, address, &profile).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = recorded {
+        tracing::warn!(%error, "a channel's persona and model were not recorded");
+    }
 }
 
 fn submission(message: ToSupervisor) -> crate::supervisor::messages::Submission {

@@ -496,7 +496,7 @@ fn escalation() -> ferryx_hub_proto::supervisor::panel_contract::Escalation {
             options: vec!["Allow".into(), "Deny".into()],
             screen_revision: Some("r1".into()),
         },
-        recommended_index: 1,
+        recommended_index: Some(1),
         reason: "Not a local database".into(),
         created_at_ms: 1,
     }

@@ -355,8 +355,7 @@ export function DecisionCard({
   if (
     !recommendation ||
     recommendation.reason.trim() === "" ||
-    recommendation.index < 0 ||
-    recommendation.index >= options.length
+    (recommendation.index !== null && (recommendation.index < 0 || recommendation.index >= options.length))
   ) {
     return null;
   }
@@ -375,7 +374,7 @@ export function DecisionCard({
     if (locked) return;
     // A focused button handles its own Enter; the card's Enter means the recommended option.
     const onButton = event.target instanceof HTMLElement && event.target.tagName === "BUTTON";
-    if (event.key === "Enter" && !event.shiftKey && !onButton) {
+    if (event.key === "Enter" && !event.shiftKey && !onButton && recommendation.index !== null) {
       event.preventDefault();
       onAnswer(recommendation.index);
       return;
@@ -436,7 +435,7 @@ export function DecisionCard({
       {guard ? <GuardBanner guard={guard} touch={touch} /> : null}
       <p className={cn("leading-snug", touch ? "text-phone-body text-chat-foreground-secondary" : inShelf ? "text-xs text-chat-foreground-secondary" : "text-xs text-muted-foreground")}>
         <span className={cn("font-medium", touch || inShelf ? "text-chat-foreground" : "text-foreground")}>
-          {`Recommended: ${recommendation.index + 1}. `}
+          {recommendation.index === null ? "No recommendation. " : `Recommended: ${recommendation.index + 1}. `}
         </span>
         {recommendation.reason}
       </p>

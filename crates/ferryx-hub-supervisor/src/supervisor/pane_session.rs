@@ -22,7 +22,7 @@
 //!   ([`PaneTools::set_pane`]) and arms the command guard ([`PaneLauncher`]). Retiring a session
 //!   ends its credential ([`PaneTools::retire`]) and closes its pane.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -101,6 +101,22 @@ pub async fn supervisor_panes(
 /// Whether `pane` is one the supervisor's own sessions run in.
 pub async fn is_supervisor_pane(pool: &SqlitePool, pane: &SessionRef) -> Result<bool, sqlx::Error> {
     Ok(supervisor_panes(pool).await?.contains(pane.as_str()))
+}
+
+/// Whether the hub opened `pane`: one of its own sessions (the supervisor's, a channel's, a
+/// person's or a webhook's), a worker's run or a scheduled job's run. Every other pane is the
+/// owner's own.
+pub async fn is_hub_pane(pool: &SqlitePool, pane: &SessionRef) -> Result<bool, sqlx::Error> {
+    if is_supervisor_pane(pool, pane).await? {
+        return Ok(true);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs WHERE fap_thread = ?1)
+             OR EXISTS(SELECT 1 FROM cron_runs WHERE pane_session = ?1)",
+    )
+    .bind(pane.backend_session_id())
+    .fetch_one(pool)
+    .await
 }
 
 /// Who a session serves. Stored at creation, never changed.
@@ -480,6 +496,11 @@ impl PaneSessions {
         &self.tools
     }
 
+    /// The hub generation's runtime the sessions report to.
+    pub fn runtime(&self) -> &Arc<SupervisorRuntime> {
+        &self.runtime
+    }
+
     fn lock_of(&self, session: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(locks.entry(session.to_owned()).or_default())
@@ -598,6 +619,7 @@ impl PaneSessions {
     /// Stores what the owner picked; it is applied when the session is next idle. A session
     /// refused for its old choice may be tried again with the new one.
     pub async fn choose(&self, session: &str, choice: &SessionChoice) -> Result<(), SessionError> {
+        super::registered_harness::check(&self.pool, choice).await?;
         let updated = sqlx::query(
             "UPDATE supervisor_pane_sessions
                 SET wanted_agent = ?, wanted_model = ?, wanted_effort = ?, updated_at = ?,
@@ -721,16 +743,17 @@ impl PaneSessions {
             }
         }
         let wanted = row.wanted.clone();
+        let resolved = super::registered_harness::resolve(&self.pool, &wanted).await?;
         if let Err(refusal) = self.launcher.host().check_agent(
-            &wanted.agent,
-            wanted.model.as_deref(),
+            &resolved.agent,
+            resolved.model.as_deref(),
             wanted.effort.as_deref(),
         ) {
             self.refuse(&row, &refusal).await?;
             return Err(refusal.into());
         }
         if row.kind == SessionKind::Webhook {
-            if let Err(refusal) = self.launcher.host().check_read_only(&wanted.agent) {
+            if let Err(refusal) = self.launcher.host().check_read_only(&resolved.agent) {
                 self.refuse(&row, &refusal).await?;
                 return Err(refusal.into());
             }
@@ -955,14 +978,38 @@ impl PaneSessions {
         choice: &SessionChoice,
         resume: Option<String>,
     ) -> Result<(LaunchedGuarded, Option<String>), SessionError> {
-        let instructions =
-            instructions::write_launch_instructions(&self.data_dir, row.kind.instructions())
+        // A channel's bot persona is part of its session's instructions, and its route's model
+        // is the launch model unless the owner chose one (`channel_profile`).
+        let profile = match (&row.kind, &row.address) {
+            (SessionKind::Channel, Some(address)) => {
+                super::channel_profile::at(&self.pool, address)
+                    .await
+                    .map_err(|error| SessionError::new(SESSION_STORE, error.to_string()))?
+            }
+            _ => super::channel_profile::ChannelProfile::default(),
+        };
+        let instructions = match (&profile.persona, &row.address) {
+            (Some(persona), Some(address)) => {
+                instructions::write_persona_instructions(
+                    &self.data_dir,
+                    row.kind.instructions(),
+                    address,
+                    persona,
+                )
                 .await
-                .map_err(|error| SessionError::new(SESSION_STORE, error.to_string()))?;
+            }
+            _ => {
+                instructions::write_launch_instructions(&self.data_dir, row.kind.instructions())
+                    .await
+            }
+        }
+        .map_err(|error| SessionError::new(SESSION_STORE, error.to_string()))?;
+        // A registered harness runs as its pane agent, with its model and its own key.
+        let harness = super::registered_harness::resolve(&self.pool, choice).await?;
         let webhook = row.kind == SessionKind::Webhook;
         let mcp_servers = if webhook {
             // Webhook text orders nothing: no tools entry, and the agent runs read-only.
-            self.launcher.host().check_read_only(&choice.agent)?;
+            self.launcher.host().check_read_only(&harness.agent)?;
             Vec::new()
         } else {
             self.tools
@@ -976,7 +1023,7 @@ impl PaneSessions {
         let resume = if webhook { None } else { resume };
         let base = PaneLaunch {
             launch_request: String::new(),
-            agent: choice.agent.clone(),
+            agent: harness.agent.clone(),
             cwd: row.cwd.clone(),
             role: row.kind.role(),
             title: row.title.clone(),
@@ -987,11 +1034,12 @@ impl PaneSessions {
             } else {
                 PanePermission::Auto
             }),
-            env: BTreeMap::new(),
+            // The registered harness's own key; the hub's tools carry none in the environment.
+            env: harness.env.clone(),
             vault: row.kind.vault(),
             memory: row.kind.memory(&row.session),
-            args: Vec::new(),
-            model: choice.model.clone(),
+            args: harness.args.clone(),
+            model: harness.model.clone().or(profile.model),
             effort: choice.effort.clone(),
             resume: None,
             prompt: None,

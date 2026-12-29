@@ -69,6 +69,26 @@ pub async fn take_answer(
     answer
 }
 
+/// Records that `actor`'s stored message in `place` answers the open question it is bound to
+/// ([`questions::note_answer`]), so that a failed turn of it shows him that question again.
+pub async fn note_answered(
+    pool: &SqlitePool,
+    place: &Place<'_>,
+    actor: &ActorContext,
+    reference: Option<&Reference>,
+) {
+    let conversation = match place.conversation(pool).await {
+        Ok(conversation) => conversation,
+        Err(error) => {
+            tracing::warn!(%error, "the questions of an owner chat were not read");
+            return;
+        }
+    };
+    if let Err(error) = questions::note_answer(pool, actor, &conversation, reference).await {
+        tracing::warn!(%error, "the question an owner message answers was not recorded");
+    }
+}
+
 async fn core_answer(
     pool: &SqlitePool,
     actor: &ActorContext,

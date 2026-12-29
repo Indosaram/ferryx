@@ -312,11 +312,13 @@ const formatMinutes = elapsedLabel;
 
 export function validateEscalation(escalation: Escalation): string | null {
   const index: unknown = escalation.recommendedIndex;
-  if (typeof index !== "number" || !Number.isInteger(index)) {
-    return "missing recommendedIndex";
-  }
-  if (index < 0 || index >= escalation.prompt.options.length) {
-    return "recommendedIndex out of range";
+  if (index !== undefined) {
+    if (typeof index !== "number" || !Number.isInteger(index)) {
+      return "invalid recommendedIndex";
+    }
+    if (index < 0 || index >= escalation.prompt.options.length) {
+      return "recommendedIndex out of range";
+    }
   }
   const reason: unknown = escalation.reason;
   if (typeof reason !== "string" || reason.trim() === "") {
@@ -327,7 +329,7 @@ export function validateEscalation(escalation: Escalation): string | null {
 
 function orderedOptions(
   prompt: PendingPrompt,
-  recommendedIndex: number,
+  recommendedIndex: number | undefined,
 ): DecisionOptionView[] {
   const all = prompt.options.map((label, index) => ({
     index,

@@ -156,8 +156,11 @@ export interface ActionEntry {
 export interface Escalation {
   sessionRef: SessionRef;
   prompt: PendingPrompt;
-  /** Mandatory: index into `prompt.options`. */
-  recommendedIndex: number;
+  /**
+   * Index into `prompt.options`; absent when the supervisor recommends none (a spend offer with
+   * no option that declines it). Then nothing answers it in one tap.
+   */
+  recommendedIndex?: number;
   reason: string;
   createdAtMs: number;
 }

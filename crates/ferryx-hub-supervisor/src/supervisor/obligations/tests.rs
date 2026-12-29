@@ -649,58 +649,6 @@ async fn a_thread_gets_at_most_one_progress_line_per_15_minutes() {
     );
 }
 
-async fn unanswered(
-    pool: &SqlitePool,
-    conversation: &str,
-    source: &str,
-    minutes_ago: i64,
-    text: &str,
-) -> i64 {
-    let id = open_owner_request(
-        pool,
-        &OwnerRequest {
-            adapter: "telegram",
-            conversation_id: conversation,
-            source_message_id: source,
-            channel_id: Some("42"),
-            thread_id: None,
-            text,
-            resume: None,
-        },
-    )
-    .await
-    .unwrap();
-    let at = (Utc::now() - chrono::Duration::minutes(minutes_ago)).to_rfc3339();
-    sqlx::query("UPDATE owner_answer_obligations SET admitted_at = ? WHERE id = ?")
-        .bind(at)
-        .bind(id)
-        .execute(pool)
-        .await
-        .unwrap();
-    OpenRequest::hold(pool, "telegram", source)
-        .settle(None, TurnEnd::Nothing)
-        .await;
-    id
-}
-
-/// Only the 200 newest obligations are reported, so a backlog never dredges up old work.
-#[tokio::test]
-async fn only_the_200_newest_obligations_count() {
-    let pool = memory_pool_long_timeout().await;
-    unanswered(&pool, "telegram:42", "telegram:42:oldest", 20, "the oldest").await;
-    for n in 0..KEEP_NEWEST {
-        open_obligation(&pool, "slack", "C1", &format!("C1/{n}"), Some("C1"), None)
-            .await
-            .unwrap();
-    }
-    assert!(
-        take_continuation(&pool, "telegram", "telegram:42", None, Utc::now())
-            .await
-            .unwrap()
-            .is_none()
-    );
-}
-
 /// `owner_messages_answered_60s` counts the owner's messages from every surface.
 #[tokio::test]
 async fn owner_messages_answered_within_60s_count_on_every_adapter() {

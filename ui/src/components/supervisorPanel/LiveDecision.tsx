@@ -62,7 +62,7 @@ export function LiveDecision({
       question={decision.question}
       command={decision.command}
       options={options}
-      recommendation={recommended ? { index: recommended.index, reason: decision.reason } : null}
+      recommendation={{ index: recommended?.index ?? null, reason: decision.reason }}
       onAnswer={(index) => answer(index)}
       {...(takesText ? { allowFreeText: true, replyLabel, onReply: (text: string) => answer(custom, text) } : {})}
       onOpenTerminal={() => actions.openSession(decision.sessionRef)}

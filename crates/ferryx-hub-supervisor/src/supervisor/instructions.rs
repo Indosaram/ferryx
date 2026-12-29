@@ -100,6 +100,32 @@ pub async fn write_launch_instructions(data_dir: &Path, kind: SessionKind) -> Re
     .map_err(|error| HubError::message(format!("the launch instructions: {error}")))??)
 }
 
+/// [`write_launch_instructions`] of a channel session whose bot the owner gave a persona: the
+/// persona follows the session kind's instructions, in a file of that channel's own (`address`),
+/// so other channels' files are left alone.
+pub async fn write_persona_instructions(
+    data_dir: &Path,
+    kind: SessionKind,
+    address: &str,
+    persona: &str,
+) -> Result<PathBuf> {
+    let stem = format!(
+        "channel-{}",
+        &crate::archive::sha256_hex(address.as_bytes())[..12]
+    );
+    let content = format!(
+        "{}\n\n[Persona the owner set for this channel's bot. Speak and act as it within the rules above.]\n{}\n",
+        launch_instructions(kind),
+        persona.trim()
+    );
+    let folder = data_dir.join("instructions");
+    Ok(crate::running_bot::spawn_blocking(move || {
+        write_named_by_content(&folder, &stem, content.as_bytes())
+    })
+    .await
+    .map_err(|error| HubError::message(format!("the launch instructions: {error}")))??)
+}
+
 /// `<folder>/<stem>-<hash of content>.md` holding `content`. A file that holds it is left alone:
 /// an agent may have it open, and Windows refuses to replace an open file.
 fn write_named_by_content(folder: &Path, stem: &str, content: &[u8]) -> std::io::Result<PathBuf> {

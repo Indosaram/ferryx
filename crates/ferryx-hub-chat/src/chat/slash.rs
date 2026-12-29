@@ -152,9 +152,9 @@ pub async fn execute(env: &SlashEnv<'_>, invocation: &SlashInvocation) -> Result
         SlackCommand::Memory { action, arg } => memory(env, &key, &action, arg.as_deref()).await,
         SlackCommand::Cron { action } => cron(env, &action).await,
         SlackCommand::Steer(text) => steer(env, invocation, &key, &text).await,
-        SlackCommand::Undo => undo(env, &key).await,
-        SlackCommand::Retry => retry(env, &key).await,
-        SlackCommand::Compress => compress(env, &key).await,
+        SlackCommand::Undo => undo().await,
+        SlackCommand::Retry => retry(env, invocation, &key).await,
+        SlackCommand::Compress => compress().await,
         SlackCommand::Title(text) => title(env, invocation, &text).await,
         SlackCommand::Thread { name, message } => {
             thread(env, invocation, &key, &name, message).await
@@ -888,28 +888,30 @@ async fn memory(
     }
 }
 
-async fn undo(env: &SlashEnv<'_>, key: &SessionKey) -> Result<SlashReply> {
-    let row: Option<(String, String)> = sqlx::query_as(
-        "SELECT id, content FROM messages WHERE session_key = ? AND role = 'user' ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(key.storage_key())
-    .fetch_optional(env.pool)
-    .await?;
-    let Some((id, content)) = row else {
-        return Ok(SlashReply::public("No conversation history to undo."));
-    };
-    sqlx::query("DELETE FROM messages WHERE id = ?")
-        .bind(&id)
-        .execute(env.pool)
-        .await?;
-    Ok(SlashReply::public(format!(
-        "↩️ *Undid last message*:\n• *User:* `{content}`"
+/// What `/omo-undo` and `/omo-compress` answer: the supervisor's conversation runs in an agent
+/// pane, which the hub cannot take messages out of or summarize, so nothing is changed and the
+/// command says so instead of reporting success.
+const PANE_CONVERSATION: (&str, &str) = (
+    "수퍼바이저 대화는 에이전트 창에서 진행되어 여기서 되돌리거나 압축할 수 없습니다. 아무것도 바꾸지 않았습니다.",
+    "The supervisor's conversation runs in an agent pane, which cannot be undone or compressed from here. Nothing was changed.",
+);
+
+async fn undo() -> Result<SlashReply> {
+    Ok(SlashReply::public(crate::locale::text(
+        PANE_CONVERSATION.0,
+        PANE_CONVERSATION.1,
     )))
 }
 
-async fn retry(env: &SlashEnv<'_>, key: &SessionKey) -> Result<SlashReply> {
+/// Sends the last message of this conversation (from its transcript) to the supervisor again,
+/// as a new message of whoever runs the command: the message route decides where it goes.
+async fn retry(
+    env: &SlashEnv<'_>,
+    invocation: &SlashInvocation,
+    key: &SessionKey,
+) -> Result<SlashReply> {
     let row: Option<(String,)> = sqlx::query_as(
-        "SELECT content FROM messages WHERE session_key = ? AND role = 'user' ORDER BY created_at DESC LIMIT 1",
+        "SELECT content FROM messages WHERE session_key = ? AND role = 'user' ORDER BY sequence DESC LIMIT 1",
     )
     .bind(key.storage_key())
     .fetch_optional(env.pool)
@@ -919,18 +921,39 @@ async fn retry(env: &SlashEnv<'_>, key: &SessionKey) -> Result<SlashReply> {
             "No previous user message found to retry.",
         ));
     };
-    env.control
-        .execute(
-            None,
-            AgentOp::Send {
-                session_id: env.meta_session_id.to_owned(),
-                text: content.clone(),
-                request_id: format!("omo-retry-{}", key.storage_key()),
-            },
-        )
-        .await?;
-    Ok(SlashReply::private(format!(
-        "🔄 Retrying last message: `{content}`"
+    #[cfg(not(feature = "hub-slack"))]
+    let _ = (invocation, content);
+    #[cfg(feature = "hub-slack")]
+    if super::slack_turn::installed().is_some() {
+        if !invocation.is_dm() && invocation.thread_ts.is_none() {
+            return Ok(SlashReply::private(crate::locale::text(
+                THREAD_ONLY.0,
+                THREAD_ONLY.1,
+            )));
+        }
+        let admitted = super::slack_turn::Admitted {
+            channel: key.channel_id.clone(),
+            reply_thread: key.thread_id.clone(),
+            message_ts: format!("retry-{}", uuid::Uuid::new_v4()),
+            user: invocation.user_id.clone(),
+            text: content.clone(),
+            key: key.clone(),
+            files: Vec::new(),
+            event: serde_json::json!({"team": invocation.team_id}),
+            dm: invocation.is_dm(),
+            bot_user: String::new(),
+        };
+        let pool = env.pool.clone();
+        super::slack::spawn_carrying_test_api(async move {
+            super::slack_turn::submit_admitted(&pool, &admitted).await;
+        });
+        return Ok(SlashReply::private(format!(
+            "🔄 Retrying last message: `{content}`"
+        )));
+    }
+    Ok(SlashReply::private(crate::locale::text(
+        SLACK_NOT_RUNNING.0,
+        SLACK_NOT_RUNNING.1,
     )))
 }
 
@@ -1077,46 +1100,11 @@ async fn sessions(env: &SlashEnv<'_>, command: SessionsCommand) -> Result<SlashR
     }
 }
 
-async fn compress(env: &SlashEnv<'_>, key: &SessionKey) -> Result<SlashReply> {
-    let Some(model) = env.model else {
-        return Ok(SlashReply::public(
-            "❌ Compression requires a configured LLM client; history left untouched.",
-        ));
-    };
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT role, content FROM messages WHERE session_key = ? ORDER BY created_at, id",
-    )
-    .bind(key.storage_key())
-    .fetch_all(env.pool)
-    .await?;
-    if rows.is_empty() {
-        return Ok(SlashReply::public("No history to compress."));
-    }
-    let transcript = rows
-        .iter()
-        .map(|(role, content)| format!("{role}: {content}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let summary = model
-        .complete(&format!(
-            "Summarize this session in one paragraph:\n{transcript}"
-        ))
-        .await?;
-    sqlx::query("DELETE FROM messages WHERE session_key = ?")
-        .bind(key.storage_key())
-        .execute(env.pool)
-        .await?;
-    sqlx::query(
-        "INSERT INTO messages(id, session_key, role, content, created_at) VALUES(?,?,?,?,?)",
-    )
-    .bind(format!("compress-{}", uuid::Uuid::new_v4()))
-    .bind(key.storage_key())
-    .bind("system")
-    .bind(&summary)
-    .bind(now_rfc3339())
-    .execute(env.pool)
-    .await?;
-    Ok(SlashReply::public(format!("Compressed history: {summary}")))
+async fn compress() -> Result<SlashReply> {
+    Ok(SlashReply::public(crate::locale::text(
+        PANE_CONVERSATION.0,
+        PANE_CONVERSATION.1,
+    )))
 }
 
 async fn answer_session(
@@ -1197,6 +1185,49 @@ pub fn invocation_from_payload(payload: &Value) -> SlashInvocation {
 mod tests {
     use super::*;
     use crate::agent_control::RecordingControl;
+
+    /// P9: undo and compress cannot act on a pane conversation, so they change nothing and say so;
+    /// retry reads the last message the route wrote to the transcript.
+    #[tokio::test]
+    async fn undo_and_compress_say_they_changed_nothing_and_retry_finds_the_last_message() {
+        let pool = crate::storage::memory().await.unwrap();
+        let control = RecordingControl::default();
+        let env = SlashEnv {
+            pool: &pool,
+            owner_id: "UOWNER",
+            bot_user_id: "B1",
+            control: &control,
+            meta_session_id: "meta",
+            huddle_enabled: false,
+            model: None,
+        };
+        let key = SessionKey::new("slack", Some("T1"), "C1", Some("1.1"), "UOWNER");
+        let inv = invocation("/omo-retry", "");
+        assert!(retry(&env, &inv, &key)
+            .await
+            .unwrap()
+            .text
+            .contains("No previous"));
+        for (role, text) in [
+            ("user", "first ask"),
+            ("assistant", "an answer"),
+            ("user", "second ask"),
+        ] {
+            crate::chat::transcript::record(&pool, &key.storage_key(), role, text)
+                .await
+                .unwrap();
+        }
+        let nothing = crate::locale::text(PANE_CONVERSATION.0, PANE_CONVERSATION.1);
+        assert_eq!(undo().await.unwrap().text, nothing);
+        assert_eq!(compress().await.unwrap().text, nothing);
+        let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(kept, 3, "nothing was taken out of the transcript");
+        let retried = retry(&env, &inv, &key).await.unwrap();
+        assert!(!retried.text.contains("No previous"), "{}", retried.text);
+    }
 
     fn invocation(command: &str, text: &str) -> SlashInvocation {
         SlashInvocation {

@@ -613,11 +613,8 @@ async fn an_outage_past_the_budget_escalates_once_with_a_recommendation() {
     );
     let opened = rig.opened();
     assert_eq!(opened.len(), 1, "{opened:?}");
-    assert_eq!(opened[0].recommended_index, 0);
-    assert_eq!(
-        opened[0].prompt.options[opened[0].recommended_index],
-        "Keep retrying"
-    );
+    assert_eq!(opened[0].recommended_index, Some(0));
+    assert_eq!(opened[0].prompt.options[0], "Keep retrying");
     assert!(!opened[0].reason.is_empty());
     assert!(
         opened[0].prompt.question.contains("20 minutes"),
@@ -854,7 +851,9 @@ async fn a_repeated_stall_cancels_and_resumes_once_then_escalates_once() {
     assert_eq!(rig.world.ops().len(), 2, "resumed once only");
     let opened = rig.opened();
     assert_eq!(opened.len(), 1, "{opened:?}");
-    assert!(opened[0].recommended_index < opened[0].prompt.options.len());
+    assert!(opened[0]
+        .recommended_index
+        .is_some_and(|index| index < opened[0].prompt.options.len()));
     assert!(!opened[0].reason.is_empty());
     assert_eq!(rig.rows().len(), 1);
 }

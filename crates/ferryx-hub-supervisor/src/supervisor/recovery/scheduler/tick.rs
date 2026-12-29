@@ -593,7 +593,7 @@ impl RecoveryScheduler {
                 // recovery card has no screen, so its id stands in and is never compared.
                 screen_revision: Some(format!("{CARD_PREFIX}{}", inc.key)),
             },
-            recommended_index: 0,
+            recommended_index: Some(0),
             reason,
             created_at_ms: now,
         });

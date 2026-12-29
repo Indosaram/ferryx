@@ -944,6 +944,24 @@ pub async fn hub_model_for(
     Ok(None)
 }
 
+/// What a harness question offers to spend, without recording it. A request to run something
+/// offers nothing, whatever words it holds.
+pub fn spend_offer(prompt: &serde_json::Value) -> Option<Refusal> {
+    if matches!(
+        prompt["request_kind"].as_str(),
+        Some("permission" | "approval")
+    ) {
+        return None;
+    }
+    let asked = serde_json::json!({
+        "type": "dialog",
+        "title": prompt["title"],
+        "message": prompt["message"],
+        "text": crate::supervisor::owner_text::question_text(prompt),
+    });
+    classify(&asked)
+}
+
 /// Records a harness question that offers to spend; the run that asked it must end with the
 /// returned refusal. A request to run something offers nothing, whatever words it holds.
 pub async fn observe_question(
@@ -952,19 +970,7 @@ pub async fn observe_question(
     request_id: &str,
     prompt: &serde_json::Value,
 ) -> Result<Option<Refusal>> {
-    if matches!(
-        prompt["request_kind"].as_str(),
-        Some("permission" | "approval")
-    ) {
-        return Ok(None);
-    }
-    let asked = serde_json::json!({
-        "type": "dialog",
-        "title": prompt["title"],
-        "message": prompt["message"],
-        "text": crate::supervisor::owner_text::question_text(prompt),
-    });
-    let Some(refusal) = classify(&asked) else {
+    let Some(refusal) = spend_offer(prompt) else {
         return Ok(None);
     };
     let now = chrono::Utc::now().timestamp_millis();

@@ -70,7 +70,7 @@ export function panelSections(snapshot: PanelSnapshot): PanelSections {
 }
 
 /** The recommended option first, then the rest in their own order. */
-export function orderedOptions(prompt: PendingPrompt, recommendedIndex: number): Array<{ index: number; label: string; recommended: boolean }> {
+export function orderedOptions(prompt: PendingPrompt, recommendedIndex: number | undefined): Array<{ index: number; label: string; recommended: boolean }> {
   const all = prompt.options.map((label, index) => ({ index, label, recommended: index === recommendedIndex }));
   return [...all.filter((option) => option.recommended), ...all.filter((option) => !option.recommended)];
 }

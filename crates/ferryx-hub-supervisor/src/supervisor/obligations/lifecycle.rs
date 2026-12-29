@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 
-use super::{Continuation, OwnerLanguage, STOPPED, UNANSWERED};
+use super::{OwnerLanguage, STOPPED, UNANSWERED};
 use crate::chat::adapter::adapter_for;
 use crate::chat::reply::{self, PostedMessage};
 use crate::chat::session::SessionKey;
@@ -185,18 +185,6 @@ impl OpenRequest {
             end,
         )
         .await
-    }
-}
-
-impl Continuation {
-    /// Ends the continuation, and with it every request it covers.
-    pub async fn settle(
-        &self,
-        pool: &SqlitePool,
-        session: &SessionKey,
-        end: TurnEnd<'_>,
-    ) -> Option<PostedMessage> {
-        settle(pool, &self.requests, Some(session), end).await
     }
 }
 
