@@ -74,7 +74,7 @@ async fn forward_panes(sink: GatewaySink) {
                 })
                 .await;
             }
-            Ok(MessageEvent::Progress(_) | MessageEvent::Claims(_)) => {}
+            Ok(MessageEvent::Progress(_)) => {}
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                 tracing::warn!(skipped, "supervisor pane push lagged");
             }

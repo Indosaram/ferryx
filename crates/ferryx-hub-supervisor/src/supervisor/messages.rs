@@ -312,27 +312,6 @@ pub struct Progress {
     pub state: MessageState,
 }
 
-/// One `[[measure ...]]` claim of a reply: its sentence, the read-only command that measures it
-/// and what the output must match.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReportClaim {
-    pub sentence: String,
-    pub argv: Vec<String>,
-    pub expect_regex: String,
-}
-
-/// The claims of a reply queued in the chat outbox row `outbox_id` for the chat `session_key`
-/// (a [`SessionKey`] storage key); `cwd` is the folder of the session that made them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReportClaims {
-    pub outbox_id: i64,
-    pub session_key: String,
-    pub cwd: String,
-    pub claims: Vec<ReportClaim>,
-}
-
 /// What [`Messages::subscribe`] yields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -340,8 +319,6 @@ pub enum MessageEvent {
     Progress(Progress),
     /// A settled message whose reply an app surface shows.
     Delivered(Delivery),
-    /// Report claims of a reply queued for a messenger, for the messenger side to re-measure.
-    Claims(ReportClaims),
 }
 
 /// Why a message was not taken or a turn not stopped.
@@ -2758,7 +2735,7 @@ impl Messages {
         if ran {
             self.observe_spend(leader, &outcome, &harness).await;
         }
-        self.pass_claims(&outcome, &posted, session_row.as_ref());
+        self.pass_claims(&outcome, &posted).await;
         // The next waiting message is handed over now, not at the next tick.
         self.wake.notify_one();
         self.after_commit(&leader.session, posted).await
@@ -2768,40 +2745,14 @@ impl Messages {
     /// messenger side for each chat it was queued for: the marker never reaches the chat, and the
     /// claim is re-measured there and corrected in the thread when it no longer holds, as on
     /// origin/main.
-    fn pass_claims(
-        &self,
-        outcome: &TurnOutcome,
-        posted: &[(i64, SessionKey)],
-        session: Option<&SessionRow>,
-    ) {
+    async fn pass_claims(&self, outcome: &TurnOutcome, posted: &[(i64, SessionKey)]) {
         let TurnOutcome::Finished { text, .. } = outcome else {
             return;
         };
-        if posted.is_empty() || !crate::chat::claims::report_claims_enabled() {
-            return;
-        }
-        let (_, claims) = crate::chat::claims::strip_and_extract_claims(text);
-        if claims.is_empty() {
-            return;
-        }
-        let claims: Vec<ReportClaim> = claims
-            .into_iter()
-            .map(|claim| ReportClaim {
-                sentence: claim.sentence,
-                argv: claim.argv,
-                expect_regex: claim.expect_regex,
-            })
-            .collect();
-        for (outbox_id, key) in posted {
-            let event = MessageEvent::Claims(ReportClaims {
-                outbox_id: *outbox_id,
-                session_key: key.storage_key(),
-                cwd: session.map(|row| row.cwd.clone()).unwrap_or_default(),
-                claims: claims.clone(),
-            });
-            if self.results.send(event).is_err() {
-                tracing::debug!(outbox_id, "nobody re-measures report claims now; they are not checked");
-            }
+        for (_, key) in posted {
+            crate::ports::ports()
+                .measure_reply_claims(&self.pool, key, text)
+                .await;
         }
     }
 
