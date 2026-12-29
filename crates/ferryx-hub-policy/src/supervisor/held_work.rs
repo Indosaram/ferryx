@@ -108,7 +108,8 @@ mod tests {
     }
 
     async fn told(pool: &SqlitePool) -> i64 {
-        sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox WHERE text LIKE '%limit%' OR text LIKE '%한도%'")
+        sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox WHERE session_key = ?")
+            .bind(OWNER)
             .fetch_one(pool)
             .await
             .unwrap()

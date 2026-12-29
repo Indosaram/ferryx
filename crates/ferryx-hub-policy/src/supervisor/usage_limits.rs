@@ -175,6 +175,9 @@ struct Reached {
     /// The `hub_meta` key under which the owner is told of it once; a new limit is told again.
     told_key: String,
     why: String,
+    /// What the owner is told when internal work is held at it, in his language only: a line
+    /// with another language's prose in it is not posted.
+    held_line: String,
 }
 
 async fn reached(pool: &SqlitePool, goal_id: &str) -> Result<Option<Reached>> {
@@ -190,6 +193,10 @@ async fn reached(pool: &SqlitePool, goal_id: &str) -> Result<Option<Reached>> {
             return Ok(Some(Reached {
                 told_key: format!("{WARNED_PREFIX}day:held:{}", day_start(now).to_rfc3339()),
                 why: format!("the daily usage limit is reached ({used} of {max} tokens{unknown})"),
+                held_line: crate::locale::text(
+                    &format!("오늘 사용량이 {used}/{max} 토큰으로 한도에 닿아 새 작업을 잠시 멈췄습니다. 한도가 풀리면 이어서 실행합니다."),
+                    &format!("Today's usage is {used} of {max} tokens, at the limit, so background work waits. It runs when the limit resets."),
+                ),
             }));
         }
     }
@@ -200,6 +207,10 @@ async fn reached(pool: &SqlitePool, goal_id: &str) -> Result<Option<Reached>> {
             return Ok(Some(Reached {
                 told_key: format!("{WARNED_PREFIX}goal:held:{root}"),
                 why: format!("this task's usage limit is reached ({used} of {max} tokens)"),
+                held_line: crate::locale::text(
+                    &format!("작업 {root}의 사용량이 {used}/{max} 토큰으로 한도에 닿아 이 작업을 잠시 멈췄습니다. 한도를 올리면 이어서 실행합니다."),
+                    &format!("Task {root} has used {used} of {max} tokens, at its limit, so it waits. It runs when the limit is raised."),
+                ),
             }));
         }
     }
@@ -219,17 +230,8 @@ pub async fn tell_held_once(pool: &SqlitePool, owner_session: &str, goal_id: &st
     if told {
         return Ok(());
     }
-    let why = &reached.why;
     // Kept in the outbox and retried there; marked only once it is queued.
-    crate::owner_alert::notify_owner(
-        pool,
-        owner_session,
-        &crate::locale::text(
-            &format!("사용량 한도 때문에 내부 작업을 보류했습니다: {why}\n한도가 풀리면 이어서 실행합니다."),
-            &format!("Internal work is on hold: {why}\nIt runs when the limit resets."),
-        ),
-    )
-    .await?;
+    crate::owner_alert::notify_owner(pool, owner_session, &reached.held_line).await?;
     sqlx::query("INSERT OR IGNORE INTO hub_meta(key, value) VALUES(?, ?)")
         .bind(&reached.told_key)
         .bind(now_rfc3339())
