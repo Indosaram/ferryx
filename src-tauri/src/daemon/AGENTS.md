@@ -65,7 +65,11 @@ Standalone background daemon managing persistent terminal PTY processes, session
   an unreachable older daemon means `interrupted` with Retry, never a resume. After a handover,
   queued `restoring` records continue under their planned id.
 - **Ended panes**: `closing`, `closed` and `exited` are never restored automatically; an abnormal
-  exit within the shutdown window becomes `interrupted`. `hibernated` wakes only on request.
+  exit, or an agent's end, within 30 s before the shutdown marker, a reboot or the daemon's last sign
+  of life becomes `interrupted`. The last one counts when a cold start finds neither marker nor
+  reboot (a kill of the whole process group): it is the records file's date, which each record sync
+  pass renews once it is 10 s old. An idle daemon makes a pass per 60 s, so an ordinary failed exit up
+  to about 90 s before a kill is kept too. `hibernated` wakes only on request.
 - **Survivors**: starting a conversation whose agent still runs is refused with
   `AGENT_SESSION_CONFLICT` (`AGENT_CONTINUE_CONFLICT` for a local continue) and
   `details.survivorPid`, `details.survivorCommand`; Retry on that pane is refused with

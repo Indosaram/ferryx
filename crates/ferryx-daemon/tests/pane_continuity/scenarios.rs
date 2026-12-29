@@ -733,27 +733,7 @@ async fn scenario_d_closed_and_exited_panes_stay_gone() {
         !matches!(response, DaemonResponse::Error { .. }),
         "{response:?}"
     );
-    let exit_pid = exited.pid;
-    #[cfg(not(windows))]
-    pair.stubs.tell(exit_pid, "exit 0");
-    // A real shell takes it on its terminal: base64 of "exit 0\r".
-    #[cfg(windows)]
-    {
-        let response = pair
-            .owner
-            .request(json!({"type": "write", "sessionId": exited.session,
-                "data": "ZXhpdCAwDQ=="}))
-            .await;
-        assert!(
-            !matches!(response, DaemonResponse::Error { .. }),
-            "{response:?}"
-        );
-    }
-    pair.stubs
-        .until("exit 0", |stubs| {
-            stubs.iter().all(|stub| stub.pid != exit_pid || !stub.alive)
-        })
-        .await;
+    end_shell(&pair, &exited, 0).await;
     owner_layout_until(&pair, "daemon to see the close and the exit", |tabs| {
         leaves(tabs).iter().all(|row| row.2 != closed.session)
     })
@@ -789,6 +769,146 @@ async fn scenario_d_closed_and_exited_panes_stay_gone() {
     })
     .await;
     assert_eq!(pair.stubs.starts(&quit_conversation), 1, "resumed, {row}");
+}
+
+/// The whole process group is killed, the panes a moment before the daemon, which still records
+/// their ends. No marker, no reboot.
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_d_panes_killed_with_the_daemon_keep_their_tabs() {
+    let mut pair = Pair::start().await;
+    let agent = spawn(&pair, "agent", Some(1)).await;
+    let killed = spawn(&pair, "killed", None).await;
+    let done = spawn(&pair, "done", None).await;
+    let closed = spawn(&pair, "closed", None).await;
+    publish_from_owner(
+        &pair,
+        json!([
+            tab("a", "terminal", leaf(&agent)),
+            tab("b", "terminal", leaf(&killed)),
+            tab("c", "terminal", leaf(&done)),
+            tab("d", "terminal", leaf(&closed))
+        ]),
+    )
+    .await;
+    record_until(
+        &pair,
+        "the agent to be observed",
+        &agent.session,
+        |record| {
+            record["processes"]
+                .as_array()
+                .is_some_and(|list| list.len() > 1)
+        },
+    )
+    .await;
+    let response = pair
+        .owner
+        .request(json!({"type": "close", "sessionId": closed.session, "removePanes": true}))
+        .await;
+    assert!(
+        !matches!(response, DaemonResponse::Error { .. }),
+        "{response:?}"
+    );
+    end_shell(&pair, &done, 0).await;
+    record_until(&pair, "the exit to be recorded", &done.session, |record| {
+        record["state"] == "exited"
+    })
+    .await;
+    // The agent first: the daemon may take half a minute to see that it left its pane.
+    #[cfg(unix)]
+    let kill = |pid: u64| {
+        // SAFETY: signals a stub process of this test.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    };
+    #[cfg(unix)]
+    kill(agent.pid);
+    #[cfg(windows)]
+    pair.stubs.tell(agent.pid, "exit 1");
+    record_until(
+        &pair,
+        "the agent's end to be recorded",
+        &agent.session,
+        |record| record["agentEndedAtMs"].is_number() || record["state"] == "exited",
+    )
+    .await;
+    #[cfg(unix)]
+    kill(killed.pid);
+    #[cfg(windows)]
+    end_shell(&pair, &killed, 1).await;
+    record_until(
+        &pair,
+        "the kill to be recorded",
+        &killed.session,
+        |record| record["state"] == "exited",
+    )
+    .await;
+    pair.owner.kill();
+    panes_hung_up(&pair).await;
+    pair.restart_owner().await;
+
+    for pane in [&agent, &killed] {
+        session_row_until(&pair, &pane.session, |row| {
+            row["continuity"]["state"] == "interrupted"
+        })
+        .await;
+    }
+    // On the owner, and on the other machine that shows its tabs.
+    let kept =
+        |tabs: &Value| -> Vec<String> { leaves(tabs).into_iter().map(|row| row.1).collect() };
+    assert_eq!(
+        kept(&owner_layout(&pair, None).await.1),
+        ["agent", "killed"]
+    );
+    assert_eq!(
+        kept(&viewer_layout(&pair, None).await.1),
+        ["agent", "killed"]
+    );
+    assert_eq!(pair.stubs.starts(&pair.conversation(1)), 1, "not resumed");
+
+    for pane in [&agent, &killed] {
+        let response = pair
+            .owner
+            .request(json!({"type": "retryPaneRestore", "sessionId": pane.session}))
+            .await;
+        assert!(
+            matches!(response, DaemonResponse::RetryPaneRestoreOk),
+            "{response:?}"
+        );
+    }
+    let id = pair.conversation(1);
+    pair.stubs
+        .until("the agent to be resumed once", |stubs| {
+            stubs
+                .iter()
+                .any(|stub| stub.alive && stub.args.contains(&id))
+        })
+        .await;
+    assert_eq!(pair.stubs.starts(&id), 2);
+}
+
+/// Ends the shell of `pane` with `code` and waits until it is gone.
+async fn end_shell(pair: &Pair, pane: &Pane, code: i32) {
+    #[cfg(not(windows))]
+    pair.stubs.tell(pane.pid, &format!("exit {code}"));
+    // A real shell takes it on its terminal.
+    #[cfg(windows)]
+    {
+        use base64::Engine as _;
+        let line = base64::engine::general_purpose::STANDARD.encode(format!("exit {code}\r"));
+        let response = pair
+            .owner
+            .request(json!({"type": "write", "sessionId": pane.session, "data": line}))
+            .await;
+        assert!(
+            !matches!(response, DaemonResponse::Error { .. }),
+            "{response:?}"
+        );
+    }
+    pair.stubs
+        .until(&format!("exit {code}"), |stubs| {
+            stubs.iter().all(|stub| stub.pid != pane.pid || !stub.alive)
+        })
+        .await;
 }
 
 #[cfg(unix)]

@@ -1,6 +1,7 @@
 //! The plan a start makes for the panes of an earlier daemon.
 use ferryx_daemon::daemon::pane_continuity::generation::{
-    read_generation, DaemonStart, GenerationStart, PreviousOwner, OLDER_VERSION_RAN,
+    read_generation, DaemonStart, Generation, GenerationGap, GenerationStart, PreviousOwner,
+    OLDER_VERSION_RAN,
 };
 use ferryx_daemon::daemon::pane_continuity::records::mark_awaiting_exit;
 use ferryx_daemon::daemon::pane_continuity::records::SpawnedPane;
@@ -93,6 +94,15 @@ fn pane(session_id: &str, cwd: &Path) -> PaneRecord {
         restore: None,
     }
     .into_record()
+}
+
+/// What a daemon left that wrote `previous` and nothing that tells when it was last alive.
+pub(super) fn left(previous: PaneRecordsHeader) -> Generation {
+    Generation {
+        gap: GenerationGap::None,
+        previous,
+        last_alive_ms: None,
+    }
 }
 
 fn conversation(id: &str) -> AgentProviderSession {
@@ -199,7 +209,7 @@ impl Daemon {
 
     async fn plan_after(&self, handover: bool, previous: PaneRecordsHeader) -> Vec<QueuedRestore> {
         self.service
-            .plan_pane_recovery(handover, Some(previous))
+            .plan_pane_recovery(handover, Some(left(previous)))
             .await;
         std::iter::from_fn(|| self.service.recovery.take_next()).collect()
     }
@@ -900,7 +910,7 @@ async fn a_fourth_restore_waits_until_one_of_three_ends() {
     }));
     daemon
         .service
-        .plan_pane_recovery(false, Some(PaneRecordsHeader::default()))
+        .plan_pane_recovery(false, Some(left(PaneRecordsHeader::default())))
         .await;
     let recovery = &daemon.service.recovery;
     assert_eq!(recovery.queue_len(), 5);
@@ -1680,6 +1690,155 @@ async fn a_signal_exit_just_before_a_reboot_is_interrupted() {
             Some(REASON_ENDED_AT_SHUTDOWN)
         )
     );
+}
+
+/// systemd-oomd kills the daemon and its panes at once, and an exit can still reach the disk.
+/// Everything here happened an hour ago: the start that follows a kill may be late.
+#[tokio::test]
+async fn ends_just_before_a_kill_of_the_daemon_are_interrupted() {
+    let host = Host::new();
+    let daemon = host.start();
+    let killed_at = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let killed_at_ms = killed_at
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let exited = |id: &str, code: Option<i32>, before_ms: u64| {
+        let mut record = host.pane(id);
+        record.state = PaneState::Exited;
+        record.exit_code = code;
+        record.updated_at_ms = killed_at_ms - before_ms;
+        record
+    };
+    let quit = |id: &str, before_ms: u64| {
+        let mut record = host.pane(id);
+        record.agent_type = Some("claude".into());
+        record.provider_session = Some(conversation(id));
+        record.agent_ended_at_ms = Some(killed_at_ms - before_ms);
+        record.updated_at_ms = killed_at_ms - before_ms;
+        record
+    };
+    let mut closed = exited("closed", None, 40);
+    closed.state = PaneState::Closed;
+    daemon
+        .seed(vec![
+            exited("signalled", None, 40),
+            exited("failed", Some(137), 30),
+            quit("agent", 20),
+            exited("done", Some(0), 40),
+            closed,
+            exited("failed-before", Some(1), 300_000),
+            quit("quit-before", 300_000),
+        ])
+        .await;
+    daemon
+        .publish(tabs(&[
+            "signalled",
+            "failed",
+            "agent",
+            "done",
+            "closed",
+            "failed-before",
+            "quit-before",
+        ]))
+        .await;
+    std::fs::File::options()
+        .write(true)
+        .open(host.root.path().join(PANE_RECORDS_FILE_NAME))
+        .unwrap()
+        .set_modified(killed_at)
+        .unwrap();
+    drop(daemon);
+
+    let next = host.start();
+    let start = GenerationStart {
+        epoch: next.service.epoch,
+        start: DaemonStart::Cold,
+        crash_log: None,
+        remote_sessions: host.root.path().join("remote_sessions.json"),
+        previous_owner: None,
+        held: Default::default(),
+        predecessor_pids: Vec::new(),
+    };
+    let pending = Arc::new(read_generation(&next.service.pane_continuity, start));
+    let generation = next.service.open_pane_generation_or_defer(pending).await;
+    assert!(generation.is_some());
+    next.service.plan_pane_recovery(false, generation).await;
+
+    for id in ["signalled", "failed", "agent"] {
+        assert_eq!(
+            continuity(&next.record(id)),
+            (
+                PaneState::NotRunning,
+                PaneContinuityState::Interrupted,
+                Some(REASON_ENDED_AT_SHUTDOWN)
+            ),
+            "{id}"
+        );
+    }
+    assert_eq!(next.record("agent").kind, PaneKind::Agent);
+    assert_eq!(next.record("done").state, PaneState::Exited);
+    assert_eq!(next.record("closed").state, PaneState::Closed);
+    assert_eq!(next.record("failed-before").state, PaneState::Exited);
+    // Its agent quit long before the kill: the shell that was left comes back as a shell.
+    let shell = next.replacement("quit-before");
+    assert_eq!(next.record(&shell).kind, PaneKind::Shell);
+    assert_eq!(
+        sessions(&next.layout()),
+        ["signalled", "failed", "agent", shell.as_str()]
+    );
+}
+
+/// Without it, the last write of an idle daemon would be an exit of long ago.
+#[tokio::test]
+async fn a_living_daemon_dates_its_records_until_it_hands_over() {
+    let host = Host::new();
+    let daemon = host.start();
+    daemon.seed(vec![host.pane("a")]).await;
+    let epoch = daemon.service.epoch;
+    let Ok(()) = daemon
+        .service
+        .pane_continuity
+        .update_records_blocking(|file| {
+            file.header.daemon_epoch = epoch;
+            Ok::<_, Infallible>(())
+        })
+        .unwrap();
+    let path = host.root.path().join(PANE_RECORDS_FILE_NAME);
+    let content = std::fs::read(&path).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let age = || {
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        std::fs::metadata(&path).unwrap().modified().unwrap()
+    };
+    let pass = || async {
+        let mut passes = daemon.service.pane_records.sync_passes();
+        let ended = passes.borrow_and_update().1;
+        daemon.service.spawn_pane_record_sync();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            passes.wait_for(|passes| passes.1 > ended),
+        )
+        .await
+        .expect("a pass in time")
+        .unwrap();
+    };
+
+    let aged = age();
+    pass().await;
+    let dated = std::fs::metadata(&path).unwrap().modified().unwrap();
+    assert!(dated > aged + std::time::Duration::from_secs(3000));
+    assert_eq!(std::fs::read(&path).unwrap(), content);
+
+    daemon.service.pane_continuity.set_writes_closed(true);
+    let aged = age();
+    pass().await;
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), aged);
 }
 
 #[tokio::test]
