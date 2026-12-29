@@ -621,3 +621,25 @@ async fn a_refused_submit_names_no_work() {
         .unwrap();
     assert_eq!(recorded, 0);
 }
+
+#[tokio::test]
+async fn the_owners_member_turn_gets_only_a_members_tools() {
+    let root = root();
+    let hub = hub_on(&owned_pool().await, &root.0).await;
+    let secret = credential(&hub.tools.issue("default").await.unwrap());
+    hub.tools
+        .open_member_turn(opened("default", "req-1", owner()))
+        .await
+        .unwrap();
+    let tools = call(&hub, &secret, None, Value::Null).await.unwrap();
+    assert_eq!(listed(&tools), MEMBER_TOOLS);
+    let refused = call(
+        &hub,
+        &secret,
+        Some("supervisor_remember"),
+        json!({"text": "likes tea"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "FORBIDDEN");
+}
