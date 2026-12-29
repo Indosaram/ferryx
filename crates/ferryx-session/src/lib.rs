@@ -2018,6 +2018,21 @@ fn preserve_corrupt_session(path: &Path) -> Result<Preservation, IpcError> {
     Ok(Preservation::Quarantined(backup))
 }
 
+/// Removes a corrupt session file that no window will save over, once `backup` holds its bytes.
+/// A file that changed since, or a backup that cannot be read, leaves it in place.
+pub fn clear_preserved_session(path: &Path, backup: &Path) -> Result<(), IpcError> {
+    try_with_session_path_lock(path, || {
+        match (read_regular_file(path), read_regular_file(backup)) {
+            (EntryRead::Bytes(bytes), EntryRead::Bytes(kept))
+                if path != backup && bytes == kept =>
+            {
+                clear_session_from_path_locked(path)
+            }
+            _ => Ok(()),
+        }
+    })
+}
+
 pub fn clear_session_from_path(path: &Path) -> Result<(), IpcError> {
     // A clear on a fresh install has nothing to remove, and taking the lock would first try to
     // create the lock file in a directory that does not exist - turning a successful no-op into an
