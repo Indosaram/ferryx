@@ -649,7 +649,19 @@ async fn evaluate(
         return settle(state, tracker, record.request_id, result).await;
     }
     match judge_turn(&record.text, &typed, &evidence) {
-        TurnVerdict::Settle(result) => settle(state, tracker, record.request_id, result).await,
+        TurnVerdict::Settle(result) => {
+            if matches!(
+                located,
+                Some(LocatedTurn::Open { .. } | LocatedTurn::Answer { .. })
+            ) && !matches!(result, TurnResult::Running)
+                && (evidence.end.is_some() || matches!(result, TurnResult::Finished { .. }))
+            {
+                state
+                    .agent_events
+                    .note_input_answered(&record.session_id, &record.request_id);
+            }
+            settle(state, tracker, record.request_id, result).await
+        }
         TurnVerdict::Pending(result) => Ok(result),
     }
 }

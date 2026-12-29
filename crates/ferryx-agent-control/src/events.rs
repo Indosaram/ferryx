@@ -1959,6 +1959,29 @@ impl AgentEventBus {
     /// Record that input under `request_id` (`None`: raw keys) is reaching `session_id`. Every
     /// writer calls it right before its bytes go out: the per-target input queue's writer for
     /// chat, agent-control and phone input, and each raw write path for keystrokes and pastes.
+/// The transcript shows the turn of `request_id`'s input begun and over. When that input is
+    /// still the newest one that reached the pane, it no longer waits for a reading allocated
+    /// after it: an agent whose reporter stopped publishing (a reload of its extension,
+    /// sps-fix3-queue: the provider reading stayed idle from before the input) otherwise held
+    /// every later message `AGENT_BUSY` for ever. Any newer input (another request, raw keys)
+    /// keeps its own mark, so nothing is typed into a turn that input may have started.
+    pub fn note_input_answered(&self, session_id: &str, request_id: &str) {
+        let mut ledger = self.inputs.lock();
+        let Some(session) = ledger.sessions.get_mut(session_id) else {
+            return;
+        };
+        let Some(last) = session.last else {
+            return;
+        };
+        let own = session
+            .marks
+            .iter()
+            .any(|(mark, id)| *mark == last.mark && id.as_deref() == Some(request_id));
+        if own {
+            session.last = None;
+        }
+    }
+
     pub fn note_input(&self, session_id: &str, request_id: Option<&str>) {
         let at = tokio::time::Instant::now();
         let mark = {
@@ -3590,6 +3613,27 @@ mod tests {
             bus.foreign_input_since("busy", cursor, "mine"),
             "a mark evicted after the cursor can no longer be attributed"
         );
+    }
+
+    /// sps-fix3-queue: maho's reporter stopped publishing after a reload, its idle reading
+    /// predated every later input, and each message after the next waited `AGENT_BUSY` for ever.
+    #[tokio::test(start_paused = true)]
+    async fn an_input_whose_turn_the_transcript_shows_over_needs_no_later_reading() {
+        let bus = AgentEventBus::new(8);
+        let horizon = std::time::Duration::from_secs(3);
+        bus.note_input("pane", Some("probe"));
+        tokio::time::advance(horizon * 2).await;
+        assert!(!bus.input_observed("pane", 0, horizon), "an old reading covers no new input");
+
+        bus.note_input_answered("pane", "probe");
+        assert!(bus.input_observed("pane", 0, horizon));
+
+        // A newer input keeps its own mark: its turn may run.
+        bus.note_input("pane", Some("first"));
+        bus.note_input("pane", None);
+        bus.note_input_answered("pane", "first");
+        tokio::time::advance(horizon * 2).await;
+        assert!(!bus.input_observed("pane", 0, horizon));
     }
 
     #[tokio::test(start_paused = true)]
