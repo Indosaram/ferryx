@@ -750,12 +750,6 @@ mod slack {
         pool
     }
 
-    pub(super) fn direct(channel: &str, ts: &str, text: &str) -> Value {
-        json!({"team_id": "T1", "authorizations": [{"user_id": "UBOT"}], "event": {
-            "type": "message", "channel_type": "im", "team": "T1", "user": "UOWNER",
-            "channel": channel, "ts": ts, "text": text}})
-    }
-
     fn mention(channel: &str, ts: &str, text: &str) -> Value {
         json!({"team_id": "T1", "authorizations": [{"user_id": "UBOT"}], "event": {
             "type": "app_mention", "team": "T1", "user": "UOWNER",

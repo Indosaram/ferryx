@@ -250,10 +250,6 @@ fn row_to_turn_at(
     }
 }
 
-fn row_to_turn(row: TurnRow, stamp: Option<RuntimeStamp>) -> SupervisorTurn {
-    row_to_turn_at(row, stamp, None)
-}
-
 /// Creates a new supervisor chat thread (or delegated child thread when `parent_thread_id` is set).
 pub async fn create_thread(
     pool: &SqlitePool,

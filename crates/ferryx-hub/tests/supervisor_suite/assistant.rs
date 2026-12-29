@@ -19,7 +19,6 @@ use ferryx_hub::secretary::{runner, BriefTarget, Deps, Settings};
 use ferryx_hub::supervisor::assistant::{
     self, AssistantBrief, AssistantLoop, Outcome, BRIEF_TAG, WAKE_TAG,
 };
-use ferryx_hub::supervisor::core_agent::AgentCore;
 use ferryx_hub::supervisor::fake_core_host::{self, DataDir, FakeCoreHost};
 use ferryx_hub::supervisor::panel_contract::FleetSession;
 use ferryx_hub::supervisor::pr_lane::{CheckState, PrLane, PrLaneKind, PullRequest};
@@ -92,7 +91,6 @@ struct Rig {
     pool: SqlitePool,
     project: String,
     host: Arc<FakeCoreHost>,
-    core: Arc<AgentCore>,
     /// The core's data folder, held for the rig's life.
     _data: DataDir,
     fleet: Arc<Fleet>,
@@ -136,7 +134,6 @@ async fn rig() -> Rig {
         pool,
         project,
         host,
-        core,
         _data: data,
         fleet,
         prs,
