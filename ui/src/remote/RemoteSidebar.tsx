@@ -2,7 +2,7 @@
 // model that machine's desktop published. The remote adds only what the desktop cannot know:
 // which groups this browser folded and which row is being attached right now.
 import { isTauri } from "@tauri-apps/api/core";
-import { ChevronDown, ChevronRight, Eye, GitBranch, LoaderCircle, SquarePen, Terminal } from "lucide-react";
+import { ChevronDown, ChevronRight, Eye, GitBranch, LoaderCircle, Pin, SquarePen, Terminal } from "lucide-react";
 import { Fragment, useEffect, useId, useRef, useState, type ComponentProps, type MouseEvent, type ReactNode } from "react";
 import { SidebarHoverCardProvider, sidebarActivityLabel, useSidebarHoverCardTrigger } from "../components/sidebar/SidebarHoverCard";
 
@@ -19,6 +19,7 @@ import { cn } from "../lib/cn";
 import { openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../lib/contextMenu";
 import { openExternalUrl } from "../lib/browserTauri";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../lib/agentIcon";
+import { rolePaneLabel } from "../lib/rolePanes";
 import { isAbsoluteRemotePath, isPathWithinWorktree, normalizeRemotePath, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import { sessionLabels } from "./sessionLabel";
 import { HOST_UNKNOWN, userFacingError } from "./userFacingError";
@@ -84,6 +85,15 @@ export type RemoteSidebarPending = {
   readonly worktreePath?: string | null;
 };
 
+/** The supervisor's role panes on the home list. */
+export type RemoteRolePanes = {
+  /** The computer whose hub runs the supervisor: its supervisor pane is pinned on top, and role
+   *  panes of every other computer are labelled with that computer. Null while unknown. */
+  readonly supervisorMachineId: string | null;
+  /** The owner's Stop supervisor; it asks before it stops. Absent hides it. */
+  readonly onStopSupervisor?: () => void;
+};
+
 export type RemoteSidebarProps = {
   readonly sections: readonly RemoteSidebarSection[];
   readonly density: SidebarDensity;
@@ -110,6 +120,7 @@ export type RemoteSidebarProps = {
   readonly supervisor?: { readonly content: ReactNode };
   /** Account inventory loading/offline rows, shown above the tree. */
   readonly status?: ReactNode;
+  readonly rolePanes?: RemoteRolePanes;
 };
 
 function isPendingRow(pending: RemoteSidebarPending | null, machineId: string, node: SidebarWorktreeNode): boolean {
@@ -328,7 +339,42 @@ function compactAge(atMs: number, now: number): string {
 }
 
 function isAgentSession(entry: RemoteSessionInventoryEntry): boolean {
-  return Boolean(entry.agentType && entry.agentType.trim());
+  // A role pane is an agent's pane even before its agent is detected.
+  return Boolean(entry.rolePane) || Boolean(entry.agentType && entry.agentType.trim());
+}
+
+/**
+ * The supervisor pane pinned on top of the home list, with the worktree row it would otherwise be
+ * listed under: the running supervisor pane of the computer that runs the hub, or, while that
+ * computer is unknown, the only running supervisor pane there is. It is listed only here.
+ */
+export function pinnedSupervisor(
+  sections: readonly RemoteSidebarSection[],
+  supervisorMachineId: string | null,
+): (RemoteSidebarSessionTarget & { readonly section: RemoteSidebarSection }) | null {
+  const found = sections.flatMap((section) =>
+    (section.sessions ?? [])
+      .filter((entry) => entry.running && entry.rolePane?.role === "supervisor")
+      .map((entry) => ({ section, entry })));
+  const chosen = supervisorMachineId
+    ? found.filter(({ section }) => section.machineId === supervisorMachineId)
+    : found;
+  if (chosen.length !== 1) return null;
+  const { section, entry } = chosen[0]!;
+  if (!section.model) return null;
+  const nodes = section.model.projects.flatMap((project) => project.worktrees.map((node) => ({ project, node })));
+  const owned = assignSessionsToWorktrees([entry], nodes.map(({ node }) => node));
+  for (const { project, node } of nodes) {
+    if (owned.get(node.key)?.length) return { section, machineId: section.machineId, project, node, session: entry };
+  }
+  return null;
+}
+
+/** A role pane's row name; one on a computer other than the hub's names that computer. */
+function rolePaneRowLabel(entry: RemoteSessionInventoryEntry, section: RemoteSidebarSection, sidebar: RemoteSidebarProps): string | null {
+  if (!entry.rolePane) return null;
+  const hub = sidebar.rolePanes?.supervisorMachineId ?? null;
+  return rolePaneLabel(entry.rolePane, hub && hub !== section.machineId ? section.label : null);
 }
 
 function pathBasename(path: string): string {
@@ -576,7 +622,7 @@ function PhoneWorktreeRows({ section, sidebar, project, projectLabel, node, runn
           {agents.map((session, index) => {
             const status = sessionStatus(session);
             const logo = resolveAgentLogo(session.agentType);
-            const rowTitle = labels[index]!;
+            const rowTitle = rolePaneRowLabel(session, section, sidebar) ?? labels[index]!;
             const showNodeLabel = Boolean(nodeLabel) && nodeLabel !== projectLabel && nodeLabel !== rowTitle;
             return (
               <Fragment key={session.sessionId}>
@@ -648,11 +694,13 @@ function PhoneWorktreeRows({ section, sidebar, project, projectLabel, node, runn
 }
 
 /** One machine's projects as folder headings over flat thread rows; folds are this browser's. */
-function PhoneMachineProjects({ section, model, sidebar, query, dimmed }: {
+function PhoneMachineProjects({ section, model, sidebar, query, dimmed, pinnedSessionId = null }: {
   readonly section: RemoteSidebarSection;
   readonly model: SidebarModel;
   readonly sidebar: RemoteSidebarProps;
   readonly query: string;
+  /** The supervisor pane pinned on top: listed there, not again under its worktree. */
+  readonly pinnedSessionId?: string | null;
   /** An offline machine's last list: shown for reference, nothing opens. */
   readonly dimmed: boolean;
 }) {
@@ -669,7 +717,10 @@ function PhoneMachineProjects({ section, model, sidebar, query, dimmed }: {
   if (!live) return null;
   const locked = sidebar.pending !== null || dimmed;
   const now = Date.now();
-  const owned = assignSessionsToWorktrees(section.sessions, effectiveModel.projects.flatMap((project) => project.worktrees));
+  const listed = pinnedSessionId && section.sessions
+    ? section.sessions.filter((entry) => entry.sessionId !== pinnedSessionId)
+    : section.sessions;
+  const owned = assignSessionsToWorktrees(listed, effectiveModel.projects.flatMap((project) => project.worktrees));
 
   return (
     <>
@@ -741,6 +792,51 @@ function PhoneMachineProjects({ section, model, sidebar, query, dimmed }: {
 }
 
 /**
+ * The supervisor's own pane, pinned above every project and labelled "Supervisor". It opens like
+ * any agent pane (terminal or chat). Stop supervisor asks first and goes to the hub's computer.
+ */
+function PinnedSupervisorRow({ pinned, sidebar, locked }: {
+  readonly pinned: RemoteSidebarSessionTarget & { readonly section: RemoteSidebarSection };
+  readonly sidebar: RemoteSidebarProps;
+  readonly locked: boolean;
+}) {
+  const { section, session } = pinned;
+  const status = sessionStatus(session);
+  const hub = sidebar.rolePanes?.supervisorMachineId ?? null;
+  const computer = hub && hub !== section.machineId ? section.label : null;
+  const subtitle = [computer, phoneProjectLabel(pinned.project).name].filter(Boolean).join(" · ");
+  const stop = sidebar.rolePanes?.onStopSupervisor;
+  return (
+    <div className="flex items-center border-b border-chat-border/60" data-testid="remote-sidebar-pinned-supervisor" data-session-id={session.sessionId} data-machine-id={section.machineId}>
+      <button
+        type="button"
+        aria-disabled={locked ? "true" : undefined}
+        onClick={() => { if (!locked) sidebar.onSelectSession?.(pinned); }}
+        className={THREAD_ROW_CLASS}
+      >
+        <ThreadRowBody
+          leading={status ? <span aria-hidden="true" className={cn("size-2 rounded-full", status.dot)} /> : <Pin aria-hidden="true" className="size-4 text-chat-foreground-tertiary" />}
+          title={rolePaneLabel({ role: "supervisor" })}
+          subtitle={subtitle}
+          active={false}
+          trailing={status ? <StatusText status={status} /> : null}
+        />
+      </button>
+      {stop ? (
+        <button
+          type="button"
+          data-testid="remote-sidebar-stop-supervisor"
+          onClick={stop}
+          className="mr-2.5 inline-flex min-h-9 shrink-0 items-center rounded-md px-2 text-[13px] font-medium text-chat-foreground-tertiary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          Stop
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+/**
  * The phone Worktrees home: one flat scroller of thread rows under project headings. Machines
  * that cannot be reached collapse into one Offline row at the bottom instead of inline cards.
  */
@@ -754,10 +850,13 @@ function PhoneThreadList({ sections, sidebar, query }: {
   const reachable = sections.filter((section) => section.state !== "loading" && !isOfflineSection(section));
   const listed = reachable.filter(hasProjects);
   const empty = reachable.length > 0 && listed.length === 0 && !sections.some((section) => section.state === "loading");
+  const pinned = sidebar.onSelectSession ? pinnedSupervisor(reachable, sidebar.rolePanes?.supervisorMachineId ?? null) : null;
+  const pinnedSessionId = pinned?.session.sessionId ?? null;
 
   return (
     <>
       {sidebar.status}
+      {pinned ? <PinnedSupervisorRow pinned={pinned} sidebar={sidebar} locked={sidebar.pending !== null} /> : null}
       {sections.map((section) => {
         if (section.state === "loading") {
           return (
@@ -786,6 +885,7 @@ function PhoneThreadList({ sections, sidebar, query }: {
               model={section.model}
               sidebar={sidebar}
               query={query}
+              pinnedSessionId={pinnedSessionId}
               dimmed={false}
             />
           </section>
@@ -832,6 +932,7 @@ function PhoneThreadList({ sections, sidebar, query }: {
                       model={section.model}
                       sidebar={sidebar}
                       query={query}
+                      pinnedSessionId={pinnedSessionId}
                       dimmed
                     />
                   ) : null}
