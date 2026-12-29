@@ -23,6 +23,7 @@ export type GridRun = {
 export type GridLine = {
   readonly index: number;
   readonly runs: readonly GridRun[];
+  readonly wrapped?: boolean;
 };
 
 type GridFrameBase = {
@@ -30,6 +31,9 @@ type GridFrameBase = {
   readonly rows: number;
   readonly cursor: GridCursor;
   readonly lines: readonly GridLine[];
+  readonly bracketedPaste?: boolean;
+  /** The socket answers `search` and `searchJump`. */
+  readonly search?: boolean;
 };
 
 export type FullGridFrame = GridFrameBase & { readonly type: "grid" };
@@ -41,7 +45,52 @@ export type TerminalGridState = {
   readonly rows: number;
   readonly cursor: GridCursor;
   readonly lines: readonly GridLine[];
+  readonly bracketedPaste?: boolean;
+  readonly search?: boolean;
 };
+
+/** A match in the host's screen and scrollback; columns are inclusive grid cells. */
+export type TerminalSearchMatch = {
+  readonly row: number;
+  readonly startCol: number;
+  readonly endCol: number;
+  readonly text: string;
+};
+
+export type TerminalSearchMessage =
+  | {
+      readonly type: "searchResult";
+      readonly id: number;
+      readonly matches: readonly TerminalSearchMatch[];
+      readonly truncated: boolean;
+    }
+  | { readonly type: "searchView"; readonly row: number | null; readonly viewportRow: number | null };
+
+export function parseSearchMessage(value: unknown): TerminalSearchMessage | null {
+  if (!isRecord(value)) return null;
+  if (value.type === "searchView") {
+    return {
+      type: "searchView",
+      row: isNonNegativeInteger(value.row) ? value.row : null,
+      viewportRow: isNonNegativeInteger(value.viewportRow) ? value.viewportRow : null,
+    };
+  }
+  if (value.type !== "searchResult" || !isNonNegativeInteger(value.id) || !Array.isArray(value.matches)) return null;
+  const matches: TerminalSearchMatch[] = [];
+  for (const item of value.matches) {
+    if (
+      !isRecord(item) ||
+      !isNonNegativeInteger(item.row) ||
+      !isNonNegativeInteger(item.startCol) ||
+      !isNonNegativeInteger(item.endCol) ||
+      typeof item.text !== "string"
+    ) {
+      return null;
+    }
+    matches.push({ row: item.row, startCol: item.startCol, endCol: item.endCol, text: item.text });
+  }
+  return { type: "searchResult", id: value.id, matches, truncated: value.truncated === true };
+}
 
 export type DecodedGridAttrs = {
   readonly bold: boolean;
@@ -127,6 +176,8 @@ export function parseGridFrame(text: string): GridFrame | null {
     rows: value.rows,
     cursor,
     lines,
+    ...(typeof value.bracketedPaste === "boolean" ? { bracketedPaste: value.bracketedPaste } : {}),
+    ...(typeof value.search === "boolean" ? { search: value.search } : {}),
   };
 }
 
@@ -148,7 +199,19 @@ export function applyGridFrame(state: TerminalGridState | null, frame: GridFrame
     rows: frame.rows,
     cursor: frame.cursor,
     lines,
+    ...carriedFlag("bracketedPaste", state, frame),
+    ...carriedFlag("search", state, frame),
   };
+}
+
+/** A diff without the flag keeps the previous one; a full frame without it clears it. */
+function carriedFlag(
+  key: "bracketedPaste" | "search",
+  state: TerminalGridState | null,
+  frame: GridFrame,
+): { bracketedPaste?: boolean; search?: boolean } {
+  const value = frame[key] ?? (frame.type === "gridDiff" ? state?.[key] : undefined);
+  return value === undefined ? {} : { [key]: value };
 }
 
 function blankLines(rows: number): GridLine[] {
@@ -185,7 +248,7 @@ function parseLines(value: unknown): GridLine[] | null {
       if (!run) return null;
       runs.push(run);
     }
-    lines.push({ index: item.index, runs });
+    lines.push(item.wrapped === true ? { index: item.index, runs, wrapped: true } : { index: item.index, runs });
   }
   return lines;
 }

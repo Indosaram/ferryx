@@ -9,10 +9,10 @@ pub use ferryx_foundation::attach_identity;
 pub use ferryx_power::activity_lease;
 pub use ferryx_reference_chat::{mirror, protocol};
 pub use ferryx_remote_core::{
-    account_grants, account_protocol, approval_receipts, attach_client, attach_crypto, auth,
-    browser_security, companion_state, design_mode, device_key, direct_lease, local_hostname,
-    push_seal, relay_mux, resume_pipe, sealed_offer, security_settings, session_transport,
-    sync_gate, tcp_keepalive, terminal_wire, viewer_outbox,
+    account_grants, account_protocol, attach_client, attach_crypto, auth, browser_security,
+    companion_state, design_mode, device_key, direct_lease, local_hostname, push_seal, relay_mux,
+    resume_pipe, sealed_offer, security_settings, session_transport, sync_gate, tcp_keepalive,
+    terminal_wire, viewer_outbox,
 };
 pub use ferryx_remote_direct::discovery;
 pub use ferryx_remote_push::{apns, push};
@@ -47,6 +47,7 @@ pub mod repo_discovery;
 pub mod resources_api;
 pub mod server;
 pub mod session_api;
+pub mod shown_path;
 pub mod ssh;
 pub mod ssh_server;
 pub mod state;

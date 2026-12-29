@@ -31,8 +31,6 @@ pub mod limits {
     pub const IMAGE_MAX_AXIS: u32 = 16_384;
     /// Bytes inspected for image signature/dimension headers (covers EXIF-heavy JPEGs).
     pub const IMAGE_HEADER_PROBE: usize = 64 * 1024;
-    /// Markdown child image handles per main handle.
-    pub const MAX_CHILD_HANDLES: usize = 32;
     /// Concurrent capability media requests before HTTP 429.
     pub const MAX_CONCURRENT_MEDIA_REQUESTS: usize = 8;
     /// HTTP streaming chunk size; no whole-file allocation.

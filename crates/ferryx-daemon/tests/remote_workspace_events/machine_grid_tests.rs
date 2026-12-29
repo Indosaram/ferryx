@@ -719,6 +719,73 @@ async fn machine_terminal_preserves_raw_mode_and_rejects_scroll() {
     fixture.stop().await;
 }
 
+async fn read_json_of_type<S>(stream: &mut S, kind: &str) -> serde_json::Value
+where
+    S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    tokio::time::timeout(DEADLINE, async {
+        while let Some(msg) = stream.next().await {
+            if let Message::Text(text) = msg.expect("ws stream message") {
+                let value: serde_json::Value = serde_json::from_str(&text).expect("json frame");
+                if value["type"] == kind {
+                    return value;
+                }
+            }
+        }
+        panic!("stream ended without a {kind} frame");
+    })
+    .await
+    .expect("bounded frame read")
+}
+
+#[tokio::test]
+async fn machine_terminal_search_needs_the_read_access_and_generation_of_its_socket() {
+    let fixture = MachineTestFixture::new().await;
+    fixture
+        .owner
+        .terminal_service()
+        .output_hub()
+        .publish(&fixture.session_id, b"\r\nSEARCH_TARGET\r\n".to_vec())
+        .expect("publish output");
+    let path = format!(
+        "/api/v1/terminal/{}?daemonEpoch={}&render=grid",
+        fixture.session_id, fixture.epoch
+    );
+    assert_eq!(ws_status(fixture.server.addr, &path, None).await, 401);
+
+    let mut socket = open_ws(fixture.server.addr, &path, Some(&fixture.token)).await;
+    let Attached::Attached { generation, .. } = read_attached_frame(&mut socket).await;
+    let search = |generation: u64| {
+        Message::Text(
+            serde_json::json!({
+                "type": "search",
+                "generation": generation.to_string(),
+                "id": 7,
+                "query": "search_target",
+            })
+            .to_string()
+            .into(),
+        )
+    };
+    socket
+        .send(search(generation.0 + 1))
+        .await
+        .expect("send stale search");
+    let error = read_error_control_matching(&mut socket).await;
+    assert_eq!(error["code"], "INVALID_CONTROL_OR_GENERATION");
+
+    socket
+        .send(search(generation.0))
+        .await
+        .expect("send search");
+    let result = read_json_of_type(&mut socket, "searchResult").await;
+    assert_eq!(result["id"], 7);
+    assert_eq!(result["matches"][0]["text"], "SEARCH_TARGET");
+
+    let _ = socket.close(None).await;
+    fixture.stop().await;
+}
+
 #[tokio::test]
 async fn machine_terminal_tags_only_acknowledgement_rejections() {
     let fixture = MachineTestFixture::new().await;

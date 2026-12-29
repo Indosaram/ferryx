@@ -74,6 +74,13 @@ export const REFERENCE_FILE_ROUTE_SUFFIX = "files";
 /** Longest accepted staged file name, in bytes (the scoped attachment rule). */
 export const REFERENCE_FILE_MAX_NAME_BYTES = 255;
 
+/** The sentence both chat surfaces show for a file over a limit or of a refused kind; null for any other refusal. */
+export function referenceFileLimitMessage(code: unknown): string | null {
+  if (code === "PAYLOAD_TOO_LARGE") return "That file is over the size limit for one message, so it wasn't attached.";
+  if (code === "UNSUPPORTED_MEDIA_TYPE") return "That kind of file can't be attached here.";
+  return null;
+}
+
 /** The frozen media types a staged file may declare, as the scoped attachment contract has them. */
 export const REFERENCE_ALLOWED_MEDIA_TYPES: readonly AttachmentMediaType[] = [
   "image/png",

@@ -23,6 +23,16 @@ const MERGED_ROUTERS: [&str; 2] = [
     "crate::remote::attach_router::attach_router",
 ];
 
+/// Removed git writes: mounted only to answer 410 to an older phone, so not advertised.
+const REMOVED_ROUTES: [&str; 6] = [
+    "/api/v1/worktrees/commit",
+    "/api/v1/worktrees/push",
+    "/api/v1/worktrees/land",
+    "/api/v1/github/pr/create",
+    "/api/v1/github/pr/merge",
+    "/api/v1/approvals/issue",
+];
+
 type RouteSet = BTreeSet<(String, String)>;
 
 /// The body of `create_remote_router` without its `//` comment lines, so a comment that
@@ -163,6 +173,13 @@ fn router_and_catalog_mount_the_same_routes() {
     mounted.extend(mounted_routes(ATTACH_ROUTER_RS));
     #[cfg(feature = "remote-desktop")]
     mounted.extend(mounted_routes(REMOTE_DESKTOP_RS));
+
+    for path in REMOVED_ROUTES {
+        assert!(
+            mounted.remove(&("POST".to_string(), path.to_string())),
+            "{path} no longer answers an older phone"
+        );
+    }
 
     let catalog = catalog_routes();
     assert_eq!(

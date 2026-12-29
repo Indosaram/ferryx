@@ -9,6 +9,7 @@ import { IconButton } from "../components/ui/IconButton";
 import { buildRemoteInventory, declaresOwnProperty, type RemoteInventoryModel } from "./remoteInventoryView";
 import { isPathWithinWorktree, normalizeRemotePath } from "./remoteSessionInventory";
 import { RemoteSidebar, type RemoteRolePanes, type RemoteSidebarPending, type RemoteSidebarSessionTarget, type RemoteSidebarTarget } from "./RemoteSidebar";
+import type { RemoteWorktreeRowActions } from "./useRemoteWorktreeActions";
 import { RemoteTerminalTabStrip, stripTabs, type RemoteStripTab } from "./RemoteTerminalTabStrip";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
 import { useOverlayHistory } from "./home/usePhoneNavigation";
@@ -653,6 +654,8 @@ type RemoteWorkspaceMirrorProps = {
   onCreateWorktree?: () => void;
   /** Phone home rows: Delete on managed worktrees; absent hides it. */
   onDeleteWorktree?: (target: RemoteSidebarTarget) => void;
+  /** Phone home: lane lifecycle, agent state reset and project menu. */
+  worktreeActions?: RemoteWorktreeRowActions;
   /** Phone: the no-terminal state offers a way back to the chat view. */
   onBackToChat?: () => void;
   creationError?: string | null;
@@ -954,6 +957,7 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
   onCreateTerminal,
   onCreateWorktree,
   onDeleteWorktree,
+  worktreeActions,
   onBackToChat,
   creationError,
   activeMachineId = null,
@@ -1170,6 +1174,7 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
           {...(supervisor && !inline && !phoneDrawer ? { supervisor } : {})}
           {...(onRetrySection ? { onRetrySection } : {})}
           {...(inline && onDeleteWorktree ? { onDeleteWorktree } : {})}
+          {...(inline && worktreeActions ? { worktreeActions } : {})}
           {...(onViewConnectionDetails ? { onViewConnectionDetails } : {})}
           {...(onSelectedMachineChange ? { onSelectedMachineChange } : {})}
           {...(externalFilter ? { externalFilter } : {})}

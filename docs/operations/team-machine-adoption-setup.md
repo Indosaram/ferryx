@@ -324,8 +324,6 @@ Where the phone reaches these:
 * **Dev-server preview:** a session's Actions sheet has *Preview dev server*. The companion
   allocates its attach session (or uses the direct route it won) and mints a single-use ticket
   for `PREVIEW_FORWARD_TARGET`.
-* **Git writes:** the same sheet has *Create pull request*, *Squash merge* and *Land* while the
-  E2E channel is up and a managed worktree is selected (§11.5).
 * **Fleet:** the phone home has a *Fleet* tab next to Supervisor and Worktrees that reads each
   account computer's `GET /api/v1/resources` over that computer's own tunnel (§10). A computer
   that cannot answer is shown as offline or needing an update, never idle.
@@ -505,54 +503,16 @@ a streaming copy on Windows, across devices or on non-CoW filesystems. Absolute 
 `.git` and negations are rejected; symlinks are never followed; existing files are never
 overwritten; the primary checkout is only read.
 
-### 11.5 `gh` setup and PR writes
+### 11.5 `gh` setup
 
 Install the GitHub CLI and run `gh auth login`. Without it, PR views report
-`ToolMissing` or `Unauthenticated` (never "no PR" or "checks passing"); local diff and commit
-keep working.
+`ToolMissing` or `Unauthenticated` (never "no PR" or "checks passing").
+Ferryx only reads pull requests: it has no commit, push, pull request create,
+merge or Land action on any client. Ask an agent or use a terminal.
 
-PR writes live in `ipc/github_pr_write.rs` (the read-only `ipc/github_pr.rs` is unchanged) and
-use fixed argument arrays only:
+### 11.6 Custody commands
 
-```text
-gh pr create --repo github.com/<owner>/<name> --head <branch> --base <branch> --title ... --body-file ...
-gh pr merge <n> --repo github.com/<owner>/<name> --squash --match-head-commit <sha>
-```
-
-Every write is bound to a `WriteConfirmation` whose digest covers repo, head, base, expected
-head SHA, action and request id. Hub autonomy (`HubAutonomous`) can never create, merge or land.
-A phone caller needs a durable approval for that exact digest. A write whose outcome is unknown
-is reported as `OPERATION_OUTCOME_UNKNOWN` and never re-run.
-
-Phone routes (`F-W78-4`): `POST /api/v1/worktrees/land`, `POST /api/v1/github/pr/create` and
-`POST /api/v1/github/pr/merge` are mounted on the gateway, reachable only inside the E2E
-tunnel, and checked against a fail-closed `CompanionApprovalLedger`.
-
-Approval receipts: `POST /api/v1/approvals/issue` with `{ op, targetDigest, worktreePath }`
-(`op` is `land`, `pr_create` or `pr_merge`; the confirmation's own `prCreate` and
-`prMergeSquash` are accepted) answers `{ receiptId, op, targetDigest, expiresAtMs }`. A receipt
-is bound to the calling device, the op and exactly that confirmation digest, expires after
-5 minutes and is consumed by the first write that presents it; `worktreePath` is recorded for
-audit only and never resolved. Receipts are kept in `approval-receipts.v1.json` beside the
-gateway's auth store. Issuing needs a `Control` device. A missing, forged, expired, replayed or mismatched receipt, or a
-ledger that cannot be read, is refused with `APPROVAL_RECEIPT_INVALID`.
-
-On the phone, `RemoteGitConfirmSheet` reads the worktree's HEAD, branch and checkout path from
-the computer's own worktree listing, shows the confirmation, and on Confirm first requests a
-receipt for exactly the digest shown, then sends the write with `approvalReceiptId`. A refused
-or lost receipt request sends no write and can simply be retried.
-
-### 11.6 Isolated Land
-
-Land replays the agent branch onto fresh `origin/<base>` in a temporary
-`git clone --reference <common-git-dir> --dissociate --no-checkout` under
-`<managed-root>/.land-tmp/<id>` (same volume), removed on every exit path. It never reads or
-writes the primary checkout's working tree or index. The push is
-`git push --atomic origin HEAD:refs/heads/<base>`: never `--force`, never a `+` refspec,
-never notes or checkpoint refs. A clean non-fast-forward is re-fetched and replayed at most twice.
-
-PR creation, squash merge and Land are served only by the phone API routes; the desktop has no
-commands for them. The desktop registers the checkpoint and custody commands (`cmd_worktree_checkpoint_*`,
+The desktop registers the checkpoint and custody commands (`cmd_worktree_checkpoint_*`,
 `cmd_worktree_restore_retired`, `cmd_worktree_preview_purge_retired`,
 `cmd_worktree_purge_retired`). Panes take managed-worktree custody when they spawn and release
 it when they exit; at start the daemon releases custody that panes of an earlier run recorded
@@ -627,7 +587,7 @@ Not yet run, so no figures are claimed:
 * The consolidated remote gate for the Wave 7 integration (todos 37, 39, 40). The wiring is in
   this revision; the gate has not run.
 * Wave 8 matrices: fault injection (`tm_fault_injection`), security and privacy
-  (`tm_security_privacy`), worktree/Land races (`tm_worktree_land_races`), mobile/PWA matrix
+  (`tm_security_privacy`), mobile/PWA matrix
   (`tmMobileMatrix.test.tsx`).
 * macOS arm64 desktop gate on Codemagic (`clonefile`, sysctl memory pressure, app build).
 * Windows host runtime checks, including the PowerShell 5.1 execution-policy caveat (F-W6-6).

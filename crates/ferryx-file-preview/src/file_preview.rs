@@ -25,8 +25,8 @@
 //! nothing here reads a file on the async reactor.
 pub use crate::contract::FilePreviewTarget;
 use crate::contract::{
-    limits, preview_error, FilePreviewChildAsset, FilePreviewEncoding, FilePreviewErrorReason,
-    FilePreviewKind, FilePreviewPayload, FilePreviewResolved,
+    limits, preview_error, FilePreviewEncoding, FilePreviewErrorReason, FilePreviewKind,
+    FilePreviewPayload, FilePreviewResolved,
 };
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, State};
@@ -37,6 +37,7 @@ use axum::Router;
 use ferryx_foundation::blocking::run_blocking;
 pub use ferryx_foundation::file_preview_text::{count_lines, decode_text, is_binary_plist};
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
+use ferryx_foundation::preview_assets::{read_asset, resolve_asset_chain, AssetBody, AssetError};
 use parking_lot::Mutex;
 use serde_json::json;
 use std::collections::HashMap;
@@ -540,13 +541,9 @@ struct HandleRecord {
 #[derive(Default)]
 struct WindowSlot {
     main: Option<String>,
-    children: Vec<String>,
     /// Monotonic open generation per window. A late registration whose epoch
     /// is stale is discarded instead of revoking the newer preview.
     epoch: u64,
-    /// Child opens currently in flight, counted atomically with the budget
-    /// check so concurrent child requests cannot exceed the bound.
-    pending_children: usize,
 }
 
 #[derive(Default)]
@@ -742,75 +739,17 @@ impl FilePreviewService {
             Ok(opened) => opened,
             Err(error) => {
                 let mut registry = self.registry.lock();
-                if registry.windows.get(&slot).is_some_and(|owner| {
-                    owner.epoch == epoch
-                        && owner.main.is_none()
-                        && owner.children.is_empty()
-                        && owner.pending_children == 0
-                }) {
+                if registry
+                    .windows
+                    .get(&slot)
+                    .is_some_and(|owner| owner.epoch == epoch && owner.main.is_none())
+                {
                     registry.windows.remove(&slot);
                 }
                 return Err(error);
             }
         };
         self.register_main(&slot, opened, epoch)
-    }
-
-    /// Markdown child image: a bounded, contained sibling asset of the open
-    /// document. Returns a capability with no body in the IPC reply.
-    pub async fn open_child_image(
-        &self,
-        window_label: &str,
-        parent_handle: &str,
-        relative_path: &str,
-    ) -> Result<FilePreviewChildAsset, IpcError> {
-        ensure_trusted_window_with(window_label, self.is_app_window)?;
-        let slot = self.parent_slot_key(window_label, parent_handle)?;
-        let boundary = self.markdown_parent_dir(window_label, parent_handle)?;
-        // R4: reserve a child slot atomically with the budget check so
-        // concurrent child opens cannot oversubscribe the bound.
-        let reservation = self.reserve_child_slot(&slot)?;
-        let relative = relative_path.to_string();
-        let boundary_for_io = boundary.clone();
-        let opened = run_blocking(move || {
-            let path = resolve_contained_child(&boundary_for_io, &relative)?;
-            let opened = open_blocking_path(&path, None, None)?;
-            if opened.kind != FilePreviewKind::Image {
-                return Err(preview_error(
-                    FilePreviewErrorReason::UnsupportedFormat,
-                    "markdown child assets must be images",
-                    Some(json!({ "displayName": opened.display_name })),
-                ));
-            }
-            Ok(opened)
-        })
-        .await;
-        let opened = match opened {
-            Ok(opened) => opened,
-            Err(error) => {
-                self.refund_child_slot(&slot, reservation);
-                return Err(error);
-            }
-        };
-        // R5: the boundary directory must still be the same object it was at
-        // open time; a rename+symlink swap during the awaited I/O is refused.
-        if !boundary_identity_holds_after_io(&boundary) {
-            self.refund_child_slot(&slot, reservation);
-            return Err(outside_boundary(relative_path));
-        }
-
-        let media_type = opened.media_type.unwrap_or("application/octet-stream");
-        let byte_length = opened.byte_length;
-        let display_name = opened.display_name.clone();
-        let handle = self.register_child(&slot, parent_handle, opened, reservation)?;
-        Ok(FilePreviewChildAsset {
-            handle: handle.clone(),
-            display_name,
-            kind: FilePreviewKind::Image,
-            byte_length,
-            media_type: media_type.to_string(),
-            media_url: format!("{}/{handle}", self.origin),
-        })
     }
 
     /// Markdown document link: an explicit preview request for another document
@@ -850,6 +789,59 @@ impl FilePreviewService {
         self.register_main(&slot, opened, epoch)
     }
 
+    /// An image, stylesheet, font, script or media file the open document references, or
+    /// references through its stylesheets (`chain`). The document is parsed here, so the
+    /// webview cannot name a file the document does not.
+    pub async fn open_asset(
+        &self,
+        window_label: &str,
+        parent_handle: &str,
+        chain: Vec<String>,
+    ) -> Result<AssetBody, IpcError> {
+        ensure_trusted_window_with(window_label, self.is_app_window)?;
+        self.parent_slot_key(window_label, parent_handle)?;
+        let (document, identity) = {
+            let registry = self.registry.lock();
+            let record = registry.handles.get(parent_handle).ok_or_else(|| {
+                preview_error(
+                    FilePreviewErrorReason::ExpiredHandle,
+                    "preview handle is unknown or has been revoked",
+                    None,
+                )
+            })?;
+            (record.resolved_path.clone(), record.parent_identity)
+        };
+        run_blocking(move || {
+            let dir = document
+                .parent()
+                .ok_or_else(|| outside_boundary("asset"))?
+                .to_path_buf();
+            let boundary = ChildBoundary {
+                dir: dir.clone(),
+                identity,
+            };
+            if !boundary_identity_holds_after_io(&boundary) {
+                return Err(outside_boundary("asset"));
+            }
+            resolve_asset_chain(&document, &dir, true, &chain)
+                .and_then(|asset| read_asset(&asset))
+                .map_err(|error| {
+                    let reason = match error {
+                        AssetError::Missing => FilePreviewErrorReason::MissingFile,
+                        AssetError::TooLarge => FilePreviewErrorReason::TooLarge,
+                        AssetError::Type | AssetError::Cycle => {
+                            FilePreviewErrorReason::UnsupportedFormat
+                        }
+                        AssetError::Unreferenced | AssetError::Outside | AssetError::Sensitive => {
+                            FilePreviewErrorReason::PermissionDenied
+                        }
+                    };
+                    preview_error(reason, "this document asset cannot be shown", None)
+                })
+        })
+        .await
+    }
+
     /// Revokes one handle owned by `window_label`. Idempotent, and a window can
     /// never revoke another window's capability.
     pub fn close(&self, window_label: &str, handle: &str) {
@@ -858,9 +850,7 @@ impl FilePreviewService {
             if !window_owns_key(window_label, key) {
                 return None;
             }
-            if slot.main.as_deref() == Some(handle)
-                || slot.children.iter().any(|child| child == handle)
-            {
+            if slot.main.as_deref() == Some(handle) {
                 Some(key.clone())
             } else {
                 None
@@ -872,21 +862,7 @@ impl FilePreviewService {
             return;
         };
         if slot.main.as_deref() == Some(handle) {
-            let children = std::mem::take(&mut slot.children);
-            slot.main = None;
-            // An idle owner (a closed tab) keeps nothing worth a slot; only an
-            // open still in flight needs its epoch to stay comparable.
-            if slot.pending_children == 0 {
-                registry.windows.remove(&key);
-            }
-            for child in children {
-                registry.revoke(&child);
-            }
-            registry.revoke(handle);
-            return;
-        }
-        if let Some(index) = slot.children.iter().position(|child| child == handle) {
-            slot.children.remove(index);
+            registry.windows.remove(&key);
             registry.revoke(handle);
         }
     }
@@ -905,7 +881,7 @@ impl FilePreviewService {
             let Some(slot) = registry.windows.remove(&key) else {
                 continue;
             };
-            for handle in slot.children.into_iter().chain(slot.main) {
+            if let Some(handle) = slot.main {
                 registry.revoke(&handle);
             }
         }
@@ -917,9 +893,7 @@ impl FilePreviewService {
         let (path, byte_length, modified) = {
             let registry = self.registry.lock();
             let is_owned = registry.windows.iter().any(|(key, slot)| {
-                window_owns_key(window_label, key)
-                    && (slot.main.as_deref() == Some(handle)
-                        || slot.children.iter().any(|c| c == handle))
+                window_owns_key(window_label, key) && slot.main.as_deref() == Some(handle)
             });
             let record = registry.handles.get(handle);
             match (is_owned, record) {
@@ -1005,34 +979,6 @@ impl FilePreviewService {
         }
     }
 
-    /// R4: atomically counts this open against the child budget. The slot is
-    /// refunded on failure and consumed at registration.
-    fn reserve_child_slot(&self, window_label: &str) -> Result<ChildReservation, IpcError> {
-        let mut registry = self.registry.lock();
-        let slot = registry
-            .windows
-            .entry(window_label.to_string())
-            .or_default();
-        let used = slot.children.len() + slot.pending_children;
-        if used >= limits::MAX_CHILD_HANDLES {
-            return Err(preview_error(
-                FilePreviewErrorReason::TooLarge,
-                "this document already holds the maximum number of image capabilities",
-                Some(json!({ "limit": limits::MAX_CHILD_HANDLES })),
-            ));
-        }
-        slot.pending_children += 1;
-        Ok(ChildReservation)
-    }
-
-    fn refund_child_slot(&self, window_label: &str, reservation: ChildReservation) {
-        let _ = reservation;
-        let mut registry = self.registry.lock();
-        if let Some(slot) = registry.windows.get_mut(window_label) {
-            slot.pending_children = slot.pending_children.saturating_sub(1);
-        }
-    }
-
     fn begin_main_open(&self, window_label: &str) -> u64 {
         let mut registry = self.registry.lock();
         registry.last_epoch += 1;
@@ -1086,9 +1032,8 @@ impl FilePreviewService {
         }
         previous.epoch = epoch;
         let stale_main = previous.main.take();
-        let stale_children = std::mem::take(&mut previous.children);
         previous.main = Some(handle.clone());
-        for stale in stale_children.into_iter().chain(stale_main) {
+        if let Some(stale) = stale_main {
             registry.revoke(&stale);
         }
         registry
@@ -1097,48 +1042,13 @@ impl FilePreviewService {
         Ok(payload)
     }
 
-    fn register_child(
-        &self,
-        window_label: &str,
-        parent_handle: &str,
-        opened: OpenedFile,
-        reservation: ChildReservation,
-    ) -> Result<String, IpcError> {
-        let handle = new_handle();
-        let mut registry = self.registry.lock();
-        let slot = registry
-            .windows
-            .entry(window_label.to_string())
-            .or_default();
-        // R4: consume the reservation and re-verify the parent is still the
-        // window's current main; a late child never attaches to a replaced
-        // document.
-        if slot.main.as_deref() != Some(parent_handle) {
-            slot.pending_children = slot.pending_children.saturating_sub(1);
-            drop(opened);
-            return Err(preview_error(
-                FilePreviewErrorReason::ExpiredHandle,
-                "the parent preview was replaced before the child could load",
-                None,
-            ));
-        }
-        slot.pending_children = slot.pending_children.saturating_sub(1);
-        let _ = reservation;
-        slot.children.push(handle.clone());
-        registry
-            .handles
-            .insert(handle.clone(), record_of(opened, self.started_at));
-        Ok(handle)
-    }
-
     /// R6: revokes capabilities whose lease expired without any request.
     fn revoke_expired(&self) {
         self.revoke_expired_at(self.started_at.elapsed().as_millis() as u64);
     }
 
     /// Selects and revokes under one lock, so a lease renewed between the two
-    /// steps is never revoked. An expired document takes its image children
-    /// with it, exactly as `close` does.
+    /// steps is never revoked.
     fn revoke_expired_at(&self, now_ms: u64) {
         let ttl_ms = HANDLE_TTL.as_millis() as u64;
         let mut registry = self.registry.lock();
@@ -1151,18 +1061,12 @@ impl FilePreviewService {
             .map(|(handle, _)| handle.clone())
             .collect();
         for handle in expired {
-            let mut orphaned = Vec::new();
             for slot in registry.windows.values_mut() {
                 if slot.main.as_deref() == Some(handle.as_str()) {
                     slot.main = None;
-                    orphaned.append(&mut slot.children);
                 }
-                slot.children.retain(|child| child != &handle);
             }
             registry.revoke(&handle);
-            for child in orphaned {
-                registry.revoke(&child);
-            }
         }
     }
 }
@@ -1206,9 +1110,6 @@ struct ChildBoundary {
     dir: PathBuf,
     identity: Option<(u64, u64)>,
 }
-
-/// A counted reservation of one child-handle budget slot.
-struct ChildReservation;
 
 /// Re-checks the boundary directory identity after awaited I/O. This closes
 /// the rename+symlink swap window that path-only containment leaves open.
@@ -1563,10 +1464,7 @@ fn open_blocking_path(
                 },
                 // R5: retain the boundary directory's (dev, inode) identity
                 // so later child resolution can detect a swapped path.
-                parent_identity: match kind {
-                    FilePreviewKind::Markdown => canonical.parent().and_then(directory_identity),
-                    _ => None,
-                },
+                parent_identity: canonical.parent().and_then(directory_identity),
                 text: Some(text),
                 encoding: Some(encoding),
                 line_count: Some(line_count),

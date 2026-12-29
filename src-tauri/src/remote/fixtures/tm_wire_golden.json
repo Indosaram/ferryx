@@ -10,11 +10,11 @@
     "schemaGateV1",
     "deviceLogsV1",
     "historySearchV1",
+    "historyReadV1",
     "commitAttributionV1",
     "accountProfilesV1",
     "resourcePressureV1",
     "worktreeCustodyV1",
-    "worktreeLandV1",
     "previewLoopbackV1"
   ],
   "agentStateReport": {
@@ -96,17 +96,6 @@
       "message": "disk full",
       "rollbackRevision": 41
     }
-  },
-  "gitWriteReceipt": {
-    "requestId": "r-3",
-    "op": "push",
-    "repoId": "repo-1",
-    "branch": "ferryx/ws-1/feat",
-    "expectedHead": "1111111111111111111111111111111111111111",
-    "resultingHead": "2222222222222222222222222222222222222222",
-    "remoteRef": "refs/heads/ferryx/ws-1/feat",
-    "status": "applied",
-    "recordedAtMs": 1765400000000
   },
   "canonicalDeliveryStates": [
     { "state": "sent", "receipt": { "requestId": "r-4", "sessionId": "pty-1", "runId": "run-1" } },

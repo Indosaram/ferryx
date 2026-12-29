@@ -120,6 +120,9 @@ pub struct RemoteGridRun {
 pub struct RemoteGridLine {
     pub index: u16,
     pub runs: Vec<RemoteGridRun>,
+    /// The terminal soft-wrapped this row into the next one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wrapped: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +134,16 @@ pub enum RemoteGridFrame {
         rows: u16,
         cursor: RemoteGridCursor,
         lines: Vec<RemoteGridLine>,
+        /// Whether the application has bracketed paste (DEC 2004) on. Absent from older hosts.
+        #[serde(
+            rename = "bracketedPaste",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        bracketed_paste: Option<bool>,
+        /// The socket that sent this frame answers `search` and `searchJump` controls.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search: Option<bool>,
     },
     #[serde(rename = "gridDiff")]
     GridDiff {
@@ -138,5 +151,41 @@ pub enum RemoteGridFrame {
         rows: u16,
         cursor: RemoteGridCursor,
         lines: Vec<RemoteGridLine>,
+        /// Whether the application has bracketed paste (DEC 2004) on. Absent from older hosts.
+        #[serde(
+            rename = "bracketedPaste",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        bracketed_paste: Option<bool>,
+        /// The socket that sent this frame answers `search` and `searchJump` controls.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search: Option<bool>,
     },
+}
+
+#[cfg(test)]
+mod grid_frame_compat_tests {
+    use super::*;
+
+    #[test]
+    fn grid_frames_from_older_hosts_parse_without_the_new_fields() {
+        let json = r#"{"type":"gridDiff","cols":8,"rows":2,"cursor":{"x":0,"y":0,"visible":true,"blinking":false,"wideTail":false,"visualStyle":"block"},"lines":[{"index":0,"runs":[]}]}"#;
+        let frame: RemoteGridFrame = serde_json::from_str(json).expect("older frame");
+        let RemoteGridFrame::GridDiff {
+            lines,
+            bracketed_paste,
+            search,
+            ..
+        } = &frame
+        else {
+            panic!("expected a diff");
+        };
+        assert!(!lines[0].wrapped);
+        assert_eq!((*bracketed_paste, *search), (None, None));
+        let encoded = serde_json::to_string(&frame).expect("encode");
+        for absent in ["wrapped", "bracketedPaste", "search"] {
+            assert!(!encoded.contains(absent), "{encoded}");
+        }
+    }
 }

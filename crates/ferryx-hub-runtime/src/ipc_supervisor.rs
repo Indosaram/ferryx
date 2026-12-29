@@ -526,6 +526,7 @@ fn validate_hub_cron_route(
         ("POST", ["api", "cron", "jobs", job_id, "trigger" | "pause" | "resume"]) => {
             is_valid_cron_segment(job_id)
         }
+        ("DELETE", ["api", "cron", "jobs", job_id]) => is_valid_cron_segment(job_id),
         ("GET", ["api", "cron", "runs"]) => true,
         _ => false,
     };
@@ -2123,6 +2124,7 @@ mod tests {
             ("POST", "/api/cron/jobs/preset:pr-triage/trigger"),
             ("POST", "/api/cron/jobs/job-1/pause"),
             ("POST", "/api/cron/jobs/job-1/resume"),
+            ("DELETE", "/api/cron/jobs/preset:pr-triage"),
             ("GET", "/api/cron/runs"),
             ("GET", "/api/cron/runs?limit=25"),
         ] {

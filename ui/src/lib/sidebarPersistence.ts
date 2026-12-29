@@ -110,7 +110,13 @@ export type LaneLifecycleSection = { workspaceId: string; rows: LaneLifecycleVie
  * The server-owned model: sections by workspace, rows already in render order. `keyFormat` is 2
  * when the holder stores machine-qualified keys; an older holder omits it.
  */
-export type LaneLifecycleModel = { sections: LaneLifecycleSection[]; revision: number; keyFormat?: number };
+export type LaneLifecycleModel = {
+  sections: LaneLifecycleSection[];
+  /** Rows outside the rendered order; absent from a holder that predates them. */
+  archived?: LaneLifecycleView[];
+  revision: number;
+  keyFormat?: number;
+};
 
 /** The key format a holder that stores machine-qualified keys advertises (`lifecycle::KEY_FORMAT`). */
 export const QUALIFIED_LANE_KEY_FORMAT = 2;
@@ -120,19 +126,20 @@ export function isLaneLifecycleModel(value: unknown): value is LaneLifecycleMode
   if (!value || typeof value !== "object") return false;
   const model = value as Partial<LaneLifecycleModel>;
   const states: readonly unknown[] = ["active", "pinned", "settled", "snoozed", "archived"];
+  const isRow = (row: LaneLifecycleView | null | undefined, workspaceId: unknown): boolean => {
+    if (!row || typeof row.worktreeKey !== "string" || !/^[wp]:[^/]*\/.+/.test(row.worktreeKey) ||
+        typeof row.workspaceId !== "string" || row.workspaceId !== workspaceId || typeof row.worktreePath !== "string" ||
+        !states.includes(row.state) || !states.includes(row.effectiveState) ||
+        !Array.isArray(row.pinnedTabs) || !row.pinnedTabs.every((tab) => typeof tab === "string") ||
+        !Number.isSafeInteger(row.revision) || !Number.isFinite(row.position) || typeof row.updatedAt !== "string") return false;
+    const pr = row.pullRequest;
+    return pr == null || (typeof pr.laneKey === "string" && typeof pr.repo === "string" && Number.isSafeInteger(pr.prNumber) &&
+      ["open", "closed", "merged"].includes(pr.state) && typeof pr.url === "string" && typeof pr.title === "string" &&
+      typeof pr.headBranch === "string" && typeof pr.observedAt === "string");
+  };
   return Number.isSafeInteger(model.revision) && Array.isArray(model.sections) && model.sections.every((section) =>
-    section && typeof section.workspaceId === "string" && Array.isArray(section.rows) && section.rows.every((row) => {
-      if (!row || typeof row.worktreeKey !== "string" || !/^[wp]:[^/]*\/.+/.test(row.worktreeKey) ||
-          typeof row.workspaceId !== "string" || row.workspaceId !== section.workspaceId || typeof row.worktreePath !== "string" ||
-          !states.includes(row.state) || !states.includes(row.effectiveState) ||
-          !Array.isArray(row.pinnedTabs) || !row.pinnedTabs.every((tab) => typeof tab === "string") ||
-          !Number.isSafeInteger(row.revision) || !Number.isFinite(row.position) || typeof row.updatedAt !== "string") return false;
-      const pr = row.pullRequest;
-      return pr == null || (typeof pr.laneKey === "string" && typeof pr.repo === "string" && Number.isSafeInteger(pr.prNumber) &&
-        ["open", "closed", "merged"].includes(pr.state) && typeof pr.url === "string" && typeof pr.title === "string" &&
-        typeof pr.headBranch === "string" && typeof pr.observedAt === "string");
-    }),
-  );
+    section && typeof section.workspaceId === "string" && Array.isArray(section.rows) && section.rows.every((row) => isRow(row, section.workspaceId)),
+  ) && (model.archived === undefined || (Array.isArray(model.archived) && model.archived.every((row) => isRow(row, row?.workspaceId))));
 }
 
 export type LaneLifecycleWrite = {

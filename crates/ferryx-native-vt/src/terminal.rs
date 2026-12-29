@@ -641,6 +641,12 @@ impl NativeTerminal {
         selection::screen_row_text(self.handle, row)
     }
 
+    /// Whether the terminal soft-wrapped one screen row (scrollback first) into the next.
+    pub fn screen_row_wraps(&self, row: usize) -> Result<bool, NativeTerminalError> {
+        let row = u32::try_from(row).map_err(|_| NativeTerminalError::LimitExceeded)?;
+        selection::screen_row_wraps(self.handle, row)
+    }
+
     /// Search through libghostty-vt's `ghostty_search`. Accepts only queries for which
     /// `ghostty_search_eligible` holds and then returns what `search_grid` returns.
     /// Evaluation path: the production search still goes through `search_grid`.

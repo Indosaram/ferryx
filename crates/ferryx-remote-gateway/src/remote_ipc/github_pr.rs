@@ -152,8 +152,37 @@ fn current_branch(repo_root: &Path) -> Result<String, IpcError> {
     validate_branch(branch)
 }
 
+const BRANCH_MAX_CHARS: usize = 255;
+
 /// A branch name that is safe to hand to `gh` as one argument.
-pub use ferryx_worktree::write_guard::validate_branch;
+pub fn validate_branch(raw: &str) -> Result<String, IpcError> {
+    let branch = raw.trim();
+    let invalid = || {
+        IpcError::new(
+            IpcErrorCode::InvalidArgument,
+            "The lane branch is not a usable Git branch name.",
+        )
+    };
+    if branch.is_empty()
+        || branch.chars().count() > BRANCH_MAX_CHARS
+        || branch.starts_with('-')
+        || branch.starts_with('/')
+        || branch.ends_with('/')
+        || branch.ends_with(".lock")
+        || branch.contains("..")
+        || branch.contains("//")
+        || branch.contains("@{")
+        || branch
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+        || !branch
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | '+'))
+    {
+        return Err(invalid());
+    }
+    Ok(branch.to_string())
+}
 
 /// The exact argument array handed to `gh`. Every element is either a constant or a value that
 /// passed [`validate_branch`] / GitHub's own `owner/repository` charset, so no caller text can

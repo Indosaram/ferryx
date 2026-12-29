@@ -46,6 +46,20 @@ describe("terminal grid protocol", () => {
     expect(parseGridFrame('{"type":"notice","message":"connected"}')).toBeNull();
   });
 
+  it("reads the optional wrap, paste-mode and search fields and keeps the flags across diffs", () => {
+    const full = parseGridFrame(JSON.stringify({
+      type: "grid", cols: 8, rows: 2, cursor, bracketedPaste: true, search: true,
+      lines: [{ index: 0, runs: [], wrapped: true }],
+    }));
+    expect(full).toMatchObject({ bracketedPaste: true, search: true, lines: [{ index: 0, wrapped: true }] });
+
+    const diff = parseGridFrame(JSON.stringify({
+      type: "gridDiff", cols: 8, rows: 2, cursor, bracketedPaste: false, lines: [],
+    }));
+    const next = applyGridFrame(applyGridFrame(null, full!), diff!);
+    expect(next).toMatchObject({ bracketedPaste: false, search: true });
+  });
+
   it("patches only named lines in a diff frame and always adopts its cursor", () => {
     const full: FullGridFrame = {
       type: "grid",

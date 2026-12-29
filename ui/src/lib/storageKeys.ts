@@ -60,6 +60,7 @@ export const REMOTE_PHONE_ALERTS_PREFIX = "ferryx.remote.phoneAlerts.";
 export const VOICE_DICTIONARY_HINTS_STORAGE_KEY = "ferryx.voice.dictionaryHints";
 /** Remote terminal typing surface: "direct" (keystrokes stream) or "line" (edit, then send). */
 export const REMOTE_TERMINAL_INPUT_MODE_STORAGE_KEY = "ferryx.remote.terminalInputMode";
+export const REMOTE_TERMINAL_FONT_SIZE_STORAGE_KEY = "ferryx.remote.terminalFontSize";
 /** Customizable mobile terminal key dock favorites and packs (JSON). */
 export const MOBILE_KEY_DOCK_CONFIG_STORAGE_KEY = "ferryx.mobile.keyDockConfig:v1";
 /** Web/mobile WebRTC direct path to an account machine: "0" turns it off; on when unset. */

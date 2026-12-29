@@ -74,7 +74,6 @@ describe("FilePreviewPane openWith and print", () => {
         col: null,
       },
       payload,
-      remainingChildHandles: 32,
       notice: null,
     };
   }

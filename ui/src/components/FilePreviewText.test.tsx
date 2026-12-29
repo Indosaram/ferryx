@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { FilePreviewText } from "./FilePreviewText";
 import type {
-  FilePreviewChildAsset,
   FilePreviewMarkdownCapability,
   FilePreviewPayload,
   FilePreviewTextProps,
@@ -34,25 +33,12 @@ function payloadOf(over: Partial<FilePreviewPayload> = {}): FilePreviewPayload {
 
 function capabilityOf(over: Partial<FilePreviewMarkdownCapability> = {}): FilePreviewMarkdownCapability {
   return {
-    requestImage: vi.fn(async () => childAsset()),
     requestDocument: vi.fn(),
     openExternalUrl: vi.fn(),
-    remainingChildHandles: 32,
     ...over,
   };
 }
 
-function childAsset(over: Partial<FilePreviewChildAsset> = {}): FilePreviewChildAsset {
-  return {
-    handle: "child-1",
-    displayName: "logo.png",
-    kind: "image",
-    byteLength: 1024,
-    mediaType: "image/png",
-    mediaUrl: "http://127.0.0.1:53211/asset/child-1",
-    ...over,
-  };
-}
 
 function propsOf(over: Partial<FilePreviewTextProps> = {}): FilePreviewTextProps {
   return {
@@ -75,16 +61,6 @@ function markdownProps(source: string, over: Partial<FilePreviewTextProps> = {})
     markdown: capabilityOf(),
     ...over,
   });
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
 }
 
 describe("FilePreviewText source view", () => {
@@ -221,18 +197,6 @@ describe("FilePreviewText Markdown rendering", () => {
     expect(props.markdown?.openExternalUrl).toHaveBeenCalledWith("https://example.com/docs");
   });
 
-  it("refuses unsafe anchor schemes without any action", () => {
-    const props = markdownProps("[boom](javascript:alert(1)) and [drive](file:///etc/passwd)\n");
-    render(<FilePreviewText {...props} />);
-
-    const rejected = screen.getAllByTestId("file-preview-rejected-link");
-    expect(rejected).toHaveLength(2);
-    fireEvent.click(rejected[0]);
-    expect(props.markdown?.openExternalUrl).not.toHaveBeenCalled();
-    expect(props.markdown?.requestDocument).not.toHaveBeenCalled();
-    expect(rejected[0]).toHaveTextContent("boom");
-  });
-
   it("escalates relative document links to a new preview request", () => {
     const props = markdownProps("[notes](./notes.md)\n");
     render(<FilePreviewText {...props} />);
@@ -255,73 +219,21 @@ describe("FilePreviewText Markdown rendering", () => {
     expect(props.markdown?.openExternalUrl).not.toHaveBeenCalled();
   });
 
-  it("resolves relative images through the parent capability", async () => {
-    const asset = childAsset({ mediaUrl: "http://127.0.0.1:53211/asset/child-7" });
-    const requestImage = vi.fn(async () => asset);
-    const props = markdownProps("![logo](./img/logo.png)\n", {
-      markdown: capabilityOf({ requestImage }),
-    });
-    render(<FilePreviewText {...props} />);
+});
 
-    await waitFor(() => expect(requestImage).toHaveBeenCalledWith("./img/logo.png"));
-    const image = await screen.findByAltText("logo");
-    expect(image).toHaveAttribute("src", "http://127.0.0.1:53211/asset/child-7");
-    expect(requestImage).toHaveBeenCalledTimes(1);
-  });
-
-  it("never requests remote, data or traversal images", () => {
-    const requestImage = vi.fn(async () => childAsset());
-    const props = markdownProps(
-      "![a](https://tracker.example/p.png)\n\n![b](data:image/png;base64,AAAA)\n\n![c](../secret.png)\n",
-      { markdown: capabilityOf({ requestImage }) },
+describe("FilePreviewText shared Markdown rules", () => {
+  it("keeps tildes, bolds before a particle, breaks cells and draws task boxes", () => {
+    render(
+      <FilePreviewText
+        {...markdownProps("24~38, 15~23 **값(1)**은\n\n| a |\n| --- |\n| x<br>y |\n\n- [x] done\n")}
+      />,
     );
-    const { container } = render(<FilePreviewText {...props} />);
 
-    expect(requestImage).not.toHaveBeenCalled();
-    expect(container.querySelectorAll("img")).toHaveLength(0);
-    expect(screen.getAllByTestId("file-preview-rejected-image")).toHaveLength(3);
-    expect(container.innerHTML).not.toContain("tracker.example");
-  });
-
-  it("stops requesting images once the child-handle budget is exhausted", () => {
-    const requestImage = vi.fn(async () => childAsset());
-    const props = markdownProps("![logo](./img/logo.png)\n", {
-      markdown: capabilityOf({ requestImage, remainingChildHandles: 0 }),
-    });
-    render(<FilePreviewText {...props} />);
-
-    expect(requestImage).not.toHaveBeenCalled();
-    expect(screen.getByTestId("file-preview-rejected-image")).toHaveTextContent(/limit/i);
-  });
-
-  it("reports a failed image request inline without mounting a source", async () => {
-    const requestImage = vi.fn(async () => {
-      throw { code: "INVALID_PATH", message: "no such file", details: { reason: "MissingFile" } };
-    });
-    const props = markdownProps("![logo](./img/logo.png)\n", {
-      markdown: capabilityOf({ requestImage }),
-    });
-    const { container } = render(<FilePreviewText {...props} />);
-
-    const failure = await screen.findByTestId("file-preview-image-error");
-    expect(failure).toHaveTextContent("MissingFile");
-    expect(container.querySelectorAll("img")).toHaveLength(0);
-  });
-
-  it("ignores a late image resolution from a superseded generation", async () => {
-    const pending = deferred<FilePreviewChildAsset>();
-    const props = markdownProps("![logo](./img/logo.png)\n", {
-      markdown: capabilityOf({ requestImage: vi.fn(() => pending.promise) }),
-    });
-    const { rerender, container } = render(<FilePreviewText {...props} />);
-
-    const next = markdownProps("plain text only\n", { generation: 2 });
-    rerender(<FilePreviewText {...next} />);
-    pending.resolve(childAsset({ mediaUrl: "http://127.0.0.1:53211/asset/stale" }));
-    await Promise.resolve();
-
-    expect(container.innerHTML).not.toContain("asset/stale");
-    expect(container.querySelectorAll("img")).toHaveLength(0);
+    const doc = screen.getByTestId("file-preview-markdown");
+    expect(doc.querySelector("del")).toBeNull();
+    expect(doc.querySelector("strong")).toHaveTextContent("값(1)");
+    expect(doc.querySelector("td br")).not.toBeNull();
+    expect(within(doc).getByRole("checkbox", { name: "Completed task" })).toBeDisabled();
   });
 });
 

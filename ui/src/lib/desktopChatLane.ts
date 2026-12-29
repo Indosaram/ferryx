@@ -41,6 +41,7 @@ import {
   DESKTOP_CHAT_AMBIGUOUS,
   DESKTOP_CHAT_EXITED,
   DESKTOP_CHAT_HELD,
+  CHAT_ALLOW_RESEND_LABEL,
   DESKTOP_CHAT_NO_TARGET,
   DESKTOP_CHAT_OUTCOME_UNKNOWN,
   DESKTOP_CHAT_PROMPT_CHANGED,
@@ -68,6 +69,7 @@ import type { TerminalSession } from "./types";
 import { chatHostRefusalOf, sameChatHostRefusal, type ChatHostRefusal } from "./chatHostRefusal";
 import {
   ReferenceFileError,
+  referenceFileLimitMessage,
   stageReferenceChatFile,
   referenceMentionInsertion,
   referenceMentionPathOf,
@@ -76,6 +78,17 @@ import {
 } from "../remote/chat/referenceFiles";
 import type { ReferenceFileReceipt } from "../remote/chat/referenceTypes";
 import type { AttachmentMediaType, TargetRef } from "./scopedContracts";
+
+/**
+ * A file refusal as the person reads it: the surface's own wording when it has one (the
+ * supervisor pane names its holder's limits), else the sentence both chat clients show for a file
+ * over a limit or of a refused kind. Code and details stay, so a host refusal is still recognised.
+ */
+export function describeFileRefusal(staging: Pick<DesktopChatFileStaging, "describe">, refusal: ReferenceFileError): ReferenceFileError {
+  if (staging.describe) return staging.describe(refusal);
+  const limit = referenceFileLimitMessage(refusal.code);
+  return limit === null ? refusal : new ReferenceFileError(refusal.code, limit, refusal.retryable, refusal.details);
+}
 
 /** Reuse the owning host's advertised upload capability and existing staging adapter. */
 export interface DesktopChatFileStaging {
@@ -682,7 +695,7 @@ export function useDesktopChat({
     } catch (error) {
       const refusal = error instanceof ReferenceFileError
         ? error : new ReferenceFileError("UNSUPPORTED", error instanceof Error ? error.message : "File staging failed.");
-      patch(key, (prev) => ({ ...prev, attachError: staging.describe?.(refusal) ?? refusal }));
+      patch(key, (prev) => ({ ...prev, attachError: describeFileRefusal(staging, refusal) }));
     } finally {
       attachingKeys.current.delete(key);
       patch(key, (prev) => ({ ...prev, attaching: false }));
@@ -706,7 +719,7 @@ export function useDesktopChat({
     } catch (error) {
       const refusal = error instanceof ReferenceFileError
         ? error : new ReferenceFileError("UNSUPPORTED", error instanceof Error ? error.message : "File removal failed.");
-      patch(key, (prev) => ({ ...prev, attachError: staging.describe?.(refusal) ?? refusal }));
+      patch(key, (prev) => ({ ...prev, attachError: describeFileRefusal(staging, refusal) }));
     }
   }, [patch]);
 
@@ -1326,7 +1339,7 @@ export function useDesktopChat({
         : unknownHeld
           ? DESKTOP_CHAT_OUTCOME_UNKNOWN
           : null,
-    composerWarningAction: unknownHeld && !exited ? { label: "Allow sending again", onAction: releaseUnknown } : null,
+    composerWarningAction: unknownHeld && !exited ? { label: CHAT_ALLOW_RESEND_LABEL, onAction: releaseUnknown } : null,
     hostRefusal: live.hostRefusal ?? chatHostRefusalOf(live.attachError),
     historyLoaded: live.page !== null,
     retryHost,

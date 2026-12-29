@@ -340,13 +340,11 @@ describe("pinned T3 ThemeFile boundaries and bridge", () => {
     saveAppearanceSettings({
       customThemes: [alphaTheme.doc],
       activeCustomThemeId: alphaTheme.doc.id,
-      glassOpacity: 62,
       appearanceContrast: 140,
     });
     applyAppearanceSettings(loadAppearanceSettings());
 
     expect(document.documentElement.dataset.themeId).toBe("liquid-parity");
-    expect(document.documentElement.style.getPropertyValue("--glass-opacity")).toBe("62%");
     expect(document.documentElement.style.getPropertyValue("--glass-blur")).toBe("16px");
     expect(document.documentElement.style.getPropertyValue("--appearance-contrast-base")).toBe("100%");
     expect(document.documentElement.style.getPropertyValue("--appearance-contrast-boost")).toBe("40%");

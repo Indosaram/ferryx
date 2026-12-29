@@ -2519,6 +2519,66 @@ impl TerminalOutputHub {
         Ok(subscriber.frame(frame))
     }
 
+    /// The session's bracketed paste mode, for a viewer whose rows are held in history.
+    pub fn bracketed_paste(&self, session_id: &str) -> Option<bool> {
+        let session_hub = self.sessions.read().get(session_id).cloned()?;
+        let hub = session_hub.read();
+        let screen = hub.screen.as_ref()?.lock();
+        screen.bracketed_paste_enabled().ok()
+    }
+
+    /// Searches the session's shared screen mirror without moving any reader's viewport.
+    pub fn search_screen(
+        &self,
+        session_id: &str,
+        query: &str,
+        case_sensitive: bool,
+    ) -> Result<super::screen_mirror::MirrorSearch, String> {
+        self.with_screen(session_id, |screen| screen.search(query, case_sensitive))
+    }
+
+    /// The scroll offset from the live bottom that centres a searched row in a viewport of
+    /// `rows`, and the viewport row it lands on. `None` once the row has left the mirror.
+    pub fn search_view(
+        &self,
+        session_id: &str,
+        row: u32,
+        text: &str,
+        rows: u16,
+    ) -> Result<Option<(usize, u16)>, String> {
+        self.with_screen(session_id, |screen| {
+            let Some(found) = screen.locate_search_row(row, text)? else {
+                return Ok(None);
+            };
+            let top = screen.grid_history_rows()?;
+            let back = top.saturating_sub(found.saturating_sub(usize::from(rows / 2)));
+            let viewport_row = u16::try_from(found + back - top).unwrap_or(u16::MAX);
+            Ok(Some((back, viewport_row)))
+        })
+    }
+
+    fn with_screen<T>(
+        &self,
+        session_id: &str,
+        read: impl FnOnce(
+            &mut super::screen_mirror::ScreenMirror,
+        ) -> Result<T, ferryx_native_vt::NativeTerminalError>,
+    ) -> Result<T, String> {
+        let session_hub = self
+            .sessions
+            .read()
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| "Session not found".to_string())?;
+        let hub = session_hub.read();
+        let mut screen = hub
+            .screen
+            .as_ref()
+            .ok_or_else(|| "Screen mirror unavailable".to_string())?
+            .lock();
+        read(&mut screen).map_err(|error| error.to_string())
+    }
+
     /// The screen the hub's shared mirror renders for this session, plus its title.
     ///
     /// This is the read the reference-chat screen cache serves for a hub-owned session: no
