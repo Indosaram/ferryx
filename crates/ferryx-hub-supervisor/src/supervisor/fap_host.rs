@@ -24,16 +24,12 @@ use tokio::sync::mpsc;
 
 use super::command_guard::{self, RunGuard, GUARD_RUN_ENV};
 use super::fap_assets::{fap_assets, FapAssets, FapAssetsError};
-use super::orchestration::{AgentAccounts, AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
+use super::harness_bins::{current_bins, load_bins, BUNDLED_BIN};
+use super::orchestration::{
+    AgentAccounts, AgentHost, HarnessInfo, McpServer, RunEnd, RunEvent, RunRequest,
+};
 use crate::error::{HubError, Result};
 use crate::vault_pass::{RunPass, ThreadPasses};
-
-/// The `hub_meta` key of the owner's binary per harness id.
-pub const HARNESS_BINS_KEY: &str = "supervisor_harness_bins";
-
-/// A configured binary of this value is the agent runtime that ships with the hub, wherever this
-/// install put it.
-pub(super) const BUNDLED_BIN: &str = "@bundled";
 
 /// The error code of a thread refused because its agent takes no MCP server.
 pub const MCP_UNSUPPORTED: &str = "HARNESS_MCP_UNSUPPORTED";
@@ -75,18 +71,6 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(150);
 /// A message longer than this goes in a file the agent is told to read (fap's limit is 32768).
 const MAX_MESSAGE_BYTES: usize = 32_000;
 const STDERR_TAIL_BYTES: usize = 2_000;
-
-/// The owner's binary per harness id. This is how a harness compatible with a built-in driver is
-/// registered.
-pub async fn load_bins(pool: &SqlitePool) -> Result<BTreeMap<String, String>> {
-    Ok(super::core_agent::read_meta(pool, HARNESS_BINS_KEY)
-        .await?
-        .unwrap_or_default())
-}
-
-pub async fn save_bins(pool: &SqlitePool, bins: &BTreeMap<String, String>) -> Result<()> {
-    super::core_agent::write_meta(pool, HARNESS_BINS_KEY, bins).await
-}
 
 #[derive(Debug, Clone)]
 pub struct FapHostConfig {
@@ -157,36 +141,6 @@ async fn turn_amount(totals: &Path, thread: &str, total: u64) -> std::io::Result
     Ok(total.checked_sub(last).unwrap_or(total))
 }
 
-/// [`BUNDLED_BIN`] entries as the runtime's path; without one the entry is dropped and the driver
-/// locates a binary itself.
-fn resolve_bins(
-    mut bins: BTreeMap<String, String>,
-    bundled: impl FnOnce() -> Option<String>,
-) -> BTreeMap<String, String> {
-    if bins.values().any(|bin| bin == BUNDLED_BIN) {
-        let bundled = bundled();
-        bins.retain(|_, bin| match (bin.as_str(), &bundled) {
-            (BUNDLED_BIN, Some(path)) => {
-                bin.clone_from(path);
-                true
-            }
-            (BUNDLED_BIN, None) => false,
-            _ => true,
-        });
-    }
-    bins
-}
-
-/// The configured binaries as they are now, so one installed after the hub started is used.
-pub(crate) async fn current_bins(pool: &SqlitePool) -> Result<BTreeMap<String, String>> {
-    let bins = load_bins(pool).await?;
-    crate::running_bot::spawn_blocking(move || {
-        resolve_bins(bins, crate::meta::supervisor::local_mhc_bin)
-    })
-    .await
-    .map_err(|error| failure("HARNESS_HOST_FAILED", error.to_string()))
-}
-
 /// The model the owner configured in the agent settings, which only the bundled runtime reads.
 async fn bundled_default_model(pool: &SqlitePool, harness: &str) -> Option<String> {
     let bins = match load_bins(pool).await {
@@ -251,17 +205,6 @@ fn child_path(bun: &Path, search_path: &OsString) -> Result<OsString> {
         .chain(std::env::split_paths(search_path));
     std::env::join_paths(folders)
         .map_err(|error| failure("HARNESS_HOST_UNAVAILABLE", format!("PATH: {error}")))
-}
-
-/// An MCP server a thread's agent connects to (stdio). `command` must be absolute.
-#[derive(Clone, PartialEq, Eq)]
-pub struct McpServer {
-    pub name: String,
-    pub command: String,
-    pub args: Vec<String>,
-    /// Secrets of the server's process. fap keeps them off disk, so a continued thread is handed
-    /// the same values again.
-    pub env: Vec<(String, String)>,
 }
 
 /// An [`AgentHost`] that can also hand a new thread MCP servers, which only the core gets.
@@ -1197,19 +1140,6 @@ impl EventReader {
             }
             _ => Vec::new(),
         }
-    }
-}
-
-#[cfg(test)]
-mod bin_tests {
-    use super::*;
-
-    #[test]
-    fn a_runtime_installed_later_is_used_by_the_next_call() {
-        let bins = BTreeMap::from([("core".to_owned(), BUNDLED_BIN.to_owned())]);
-        assert!(resolve_bins(bins.clone(), || None).is_empty());
-        let installed = resolve_bins(bins, || Some("/opt/agent".to_owned()));
-        assert_eq!(installed["core"], "/opt/agent");
     }
 }
 

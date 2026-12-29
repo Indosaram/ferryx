@@ -7,11 +7,13 @@ use std::sync::Arc;
 use sqlx::SqlitePool;
 
 use ferryx_hub::agent_control::{
-    pty_run_id, AgentOp, FixedLauncher, RecordingControl, LOCAL_HOST_ID,
+    pty_run_id, AgentOp, RecordingControl, LOCAL_HOST_ID,
 };
 use ferryx_hub::goals::contract::RequirementSpec;
 use ferryx_hub::goals::types::SendOutcome;
-use ferryx_hub::paired_lane::{fake::FakeHost, scoped, HostRefusal, PAIRED_HOST_UNREACHABLE};
+use ferryx_hub::paired_lane::{
+    fake::FakeHost, scoped, HostRefusal, PairedLaneHost, PAIRED_HOST_UNREACHABLE,
+};
 use ferryx_hub::supervisor::admission::{
     submit_work, ActorContext, OperationClass, OwnerChoices, SubmitOutcome, SubmitWork,
 };
@@ -111,7 +113,10 @@ fn dispatcher(pool: &SqlitePool, control: Arc<RecordingControl>) -> Dispatcher {
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         control,
-        Arc::new(FixedLauncher::new("never-launched")),
+        ferryx_hub::supervisor::run_queue::RunQueue::new(
+            pool.clone(),
+            ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        ),
         LOCAL_HOST_ID,
     )
     .with_admission_limits(AdmissionLimits::default())
@@ -461,4 +466,199 @@ async fn a_started_run_whose_host_went_offline_is_watched_again_never_resent() {
     );
     assert!(sends(&control).is_empty());
     assert_eq!(dispatches_of(&pool, &goal_id).await.unwrap().len(), 1);
+}
+
+/// What the paired host does to the hub from inside its agent launch: after the claim, before
+/// the transmit.
+enum DuringLaunch {
+    /// The owner pauses the goal.
+    Pause(String),
+    /// A table the post-claim grant check reads breaks.
+    BreakStore,
+}
+
+/// [`FakeHost`] that acts on the hub while it launches the agent.
+struct ActingHost {
+    inner: Arc<FakeHost>,
+    pool: SqlitePool,
+    act: DuringLaunch,
+}
+
+#[async_trait::async_trait]
+impl PairedLaneHost for ActingHost {
+    async fn reach(&self, host_id: &str) -> ferryx_hub::paired_lane::HostReach {
+        self.inner.reach(host_id).await
+    }
+
+    async fn resolve_host(&self, name: &str) -> Result<Option<String>, HostRefusal> {
+        self.inner.resolve_host(name).await
+    }
+
+    async fn readings(&self, host_id: &str, cwd: &str) -> Result<HostReadings, HostRefusal> {
+        self.inner.readings(host_id, cwd).await
+    }
+
+    async fn create_worktree(
+        &self,
+        host_id: &str,
+        checkout: &str,
+        lane_key: &str,
+    ) -> Result<ferryx_hub::paired_lane::RemoteWorktree, HostRefusal> {
+        self.inner.create_worktree(host_id, checkout, lane_key).await
+    }
+
+    async fn launch_agent_pane(
+        &self,
+        host_id: &str,
+        cwd: &str,
+        lane: &ferryx_hub::agent_control::LaneLaunch,
+    ) -> Result<ferryx_hub::agent_control::LaunchedAgent, HostRefusal> {
+        match &self.act {
+            DuringLaunch::Pause(goal_id) => {
+                let goal = goal_of(&self.pool, goal_id).await.unwrap().unwrap();
+                transition_goal(
+                    &self.pool,
+                    &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+                    goal_id,
+                    goal.revision,
+                    RunState::Dispatching,
+                    RunState::Paused,
+                    Some("owner pause"),
+                )
+                .await
+                .unwrap();
+            }
+            DuringLaunch::BreakStore => {
+                sqlx::query(
+                    "ALTER TABLE supervisor_project_hosts RENAME TO supervisor_project_hosts_gone",
+                )
+                .execute(&self.pool)
+                .await
+                .unwrap();
+            }
+        }
+        self.inner.launch_agent_pane(host_id, cwd, lane).await
+    }
+
+    async fn check_capability(&self, host_id: &str) -> Result<(), HostRefusal> {
+        self.inner.check_capability(host_id).await
+    }
+
+    async fn run_command(
+        &self,
+        host_id: &str,
+        cwd: &str,
+        argv: &[String],
+        timeout: std::time::Duration,
+    ) -> Result<ferryx_hub::paired_lane::CommandRun, HostRefusal> {
+        self.inner.run_command(host_id, cwd, argv, timeout).await
+    }
+
+    async fn read_file(
+        &self,
+        host_id: &str,
+        cwd: &str,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, HostRefusal> {
+        self.inner.read_file(host_id, cwd, path, max_bytes).await
+    }
+}
+
+async fn dispatch_state(pool: &SqlitePool, request_id: &str) -> String {
+    sqlx::query_scalar("SELECT state FROM supervisor_dispatches WHERE request_id = ?")
+        .bind(request_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// An owner pause that lands while the host opens the agent pane: the claim is released and
+/// nothing is typed, then or on a later pass.
+#[tokio::test]
+async fn an_owner_pause_between_claim_and_transmit_sends_nothing() {
+    let pool = owner_pool().await;
+    let (goal_id, request_id, _) = admit(&pool, "m-1").await;
+    let control = Arc::new(RecordingControl::observing());
+    let host = Arc::new(ActingHost {
+        inner: self::host(),
+        pool: pool.clone(),
+        act: DuringLaunch::Pause(goal_id.clone()),
+    });
+    let dispatcher = dispatcher(&pool, control.clone());
+    let drained = scoped(host.clone(), dispatcher.drain()).await;
+    assert!(
+        matches!(drained.as_slice(), [DispatchResult::Released { code, .. }] if code == "SUPERSEDED"),
+        "{drained:?}"
+    );
+    assert!(sends(&control).is_empty(), "a paused goal is never transmitted to");
+    assert_eq!(dispatch_state(&pool, &request_id).await, "released");
+    let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
+    assert_eq!(goal.run_state, RunState::Paused);
+    assert!(scoped(host, dispatcher.drain()).await.is_empty());
+    assert!(sends(&control).is_empty());
+}
+
+/// A store error after the claim and before the transmit releases the claim, holds the goal
+/// and sends nothing.
+#[tokio::test]
+async fn a_store_error_after_the_claim_releases_it_and_sends_nothing() {
+    use ferryx_hub::supervisor::dispatcher::DISPATCH_FAILED;
+    let pool = owner_pool().await;
+    let (goal_id, request_id, _) = admit(&pool, "m-1").await;
+    let control = Arc::new(RecordingControl::observing());
+    let host = Arc::new(ActingHost {
+        inner: self::host(),
+        pool: pool.clone(),
+        act: DuringLaunch::BreakStore,
+    });
+    let drained = scoped(host, dispatcher(&pool, control.clone()).drain()).await;
+    assert!(
+        matches!(
+            drained.as_slice(),
+            [DispatchResult::Held { state: RunState::Degraded, detail, .. }]
+                if detail.starts_with(DISPATCH_FAILED)
+        ),
+        "{drained:?}"
+    );
+    assert!(sends(&control).is_empty());
+    assert_eq!(
+        dispatch_state(&pool, &request_id).await,
+        "released",
+        "no claim is left behind"
+    );
+    let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
+    assert_eq!(goal.run_state, RunState::Degraded);
+}
+
+/// A pane that opened on the host but must not get its brief (an unanswerable trust dialog,
+/// an unverified model) is bound to the goal, so it is not launched again, and nothing is
+/// typed into it.
+#[tokio::test]
+async fn a_lane_held_after_its_pane_opened_binds_the_pane_and_types_nothing() {
+    let pool = owner_pool().await;
+    let (goal_id, request_id, _) = admit(&pool, "m-1").await;
+    let control = Arc::new(RecordingControl::observing());
+    let host = host();
+    *host.hold.lock().unwrap() =
+        Some("the trust dialog names /elsewhere, not the hub's worktree".into());
+    let drained = scoped(host, dispatcher(&pool, control.clone()).drain()).await;
+    assert!(
+        matches!(
+            drained.as_slice(),
+            [DispatchResult::Held { state: RunState::AwaitingOwner, detail, .. }]
+                if detail.starts_with(ferryx_hub::agent_control::LANE_LAUNCH_HELD)
+                    && detail.contains("names /elsewhere")
+                    && detail.contains("remote-pane")
+        ),
+        "{drained:?}"
+    );
+    assert!(sends(&control).is_empty(), "nothing is typed into a held pane");
+    assert_eq!(dispatch_state(&pool, &request_id).await, "released");
+    assert_eq!(
+        goal_of(&pool, &goal_id).await.unwrap().unwrap().run_state,
+        RunState::AwaitingOwner
+    );
+    let binding = execution_binding_of(&pool, &goal_id).await.unwrap().unwrap();
+    assert_eq!(binding.provider_session_id.as_deref(), Some("remote-pane"));
 }

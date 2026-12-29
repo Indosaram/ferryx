@@ -1,61 +1,29 @@
-// External mood store keyed by supervisorId, updated from live ChatEvents and decision counts.
+// External mood store keyed by supervisorId, updated from stored chat turns and decision counts.
 // Consumers subscribe via `useSyncExternalStore`.
 import { useSyncExternalStore } from "react";
 
-import { isStandalonePost, type ActivityState, type ChatEvent } from "./supervisorChatTypes";
+import { isStandalonePost, type ChatEvent } from "./supervisorChatTypes";
 
 export type SupervisorMood = "blocked" | "working" | "thinking" | "done" | "idle";
 
 interface MoodRecord {
   pendingDecisions: number;
   handlingCount: number;
-  activityState: ActivityState;
-  activeToolCallIds: Set<string>;
-  isStreaming: boolean;
+  /** A person's message is stored and its reply is not yet. */
+  awaitingReply: boolean;
   settledDone: boolean;
-  /** The turn last seen streaming; a failed turn's end names only its request. */
-  liveTurn: { readonly requestId: string; readonly turnId: string } | null;
-  settledTurnIds: Set<string>;
 }
 
 function emptyRecord(): MoodRecord {
-  return {
-    pendingDecisions: 0,
-    handlingCount: 0,
-    activityState: "idle",
-    activeToolCallIds: new Set(),
-    isStreaming: false,
-    settledDone: false,
-    liveTurn: null,
-    settledTurnIds: new Set(),
-  };
-}
-
-function settleTurns(record: MoodRecord, ...turnIds: readonly (string | undefined)[]): void {
-  if (record.settledTurnIds.size >= 64) record.settledTurnIds.clear();
-  for (const turnId of turnIds) {
-    if (turnId) record.settledTurnIds.add(turnId);
-  }
+  return { pendingDecisions: 0, handlingCount: 0, awaitingReply: false, settledDone: false };
 }
 
 function deriveMood(record: MoodRecord | undefined): SupervisorMood {
   if (!record) return "idle";
-  if (record.pendingDecisions > 0 || record.activityState === "waiting_for_input") {
-    return "blocked";
-  }
-  if (
-    record.activityState === "running_tool" ||
-    record.activeToolCallIds.size > 0 ||
-    record.handlingCount > 0
-  ) {
-    return "working";
-  }
-  if (record.activityState === "thinking" || record.isStreaming) {
-    return "thinking";
-  }
-  if (record.settledDone) {
-    return "done";
-  }
+  if (record.pendingDecisions > 0) return "blocked";
+  if (record.handlingCount > 0) return "working";
+  if (record.awaitingReply) return "thinking";
+  if (record.settledDone) return "done";
   return "idle";
 }
 
@@ -86,73 +54,26 @@ function recomputeAndEmit(supervisorId: string): void {
   notify();
 }
 
-/** Update live mood state for `supervisorId` from an incoming `ChatEvent`. */
+/** Update the mood of `supervisorId` from an incoming `ChatEvent`. */
 export function observeSupervisorChatEvent(supervisorId: string, event: ChatEvent): void {
   if (!supervisorId || isStandalonePost(event)) return;
   const rec = getOrCreate(supervisorId);
-
-  // A frame of a turn that is over must not show the supervisor busy again.
-  if (event.kind === "turnDelta" || event.kind === "toolCallUpdated" || event.kind === "activityChanged") {
-    if (rec.settledTurnIds.has(event.turnId)) return;
-    if (event.kind !== "activityChanged") rec.liveTurn = { requestId: event.requestId, turnId: event.turnId };
-  }
-
   switch (event.kind) {
-    case "turnDelta":
-      rec.isStreaming = true;
+    case "turnUser":
+      rec.awaitingReply = true;
       rec.settledDone = false;
-      if (rec.activityState === "idle") rec.activityState = "thinking";
-      break;
-    case "toolCallUpdated":
-      rec.isStreaming = true;
-      rec.settledDone = false;
-      if (event.status === "running" || event.status === "pending" || event.status === "in_progress") {
-        rec.activeToolCallIds.add(event.callId);
-        rec.activityState = "running_tool";
-      } else {
-        rec.activeToolCallIds.delete(event.callId);
-        if (rec.activeToolCallIds.size === 0 && rec.activityState === "running_tool") {
-          rec.activityState = "thinking";
-        }
-      }
-      break;
-    case "activityChanged":
-      rec.activityState = event.state;
-      if (event.state === "idle") {
-        rec.isStreaming = false;
-        rec.activeToolCallIds.clear();
-      } else {
-        rec.settledDone = false;
-      }
       break;
     case "turnAssistant":
-      settleTurns(rec, event.turnId);
-      rec.isStreaming = false;
-      rec.activityState = "idle";
-      rec.activeToolCallIds.clear();
+      rec.awaitingReply = false;
       rec.settledDone = true;
       break;
     case "turnError":
-    case "turnCancelled":
-      settleTurns(
-        rec,
-        event.turnId,
-        event.kind === "turnCancelled" ? event.assistantTurnId : undefined,
-        event.requestId && rec.liveTurn?.requestId === event.requestId ? rec.liveTurn.turnId : undefined,
-      );
-      rec.isStreaming = false;
-      rec.activityState = "idle";
-      rec.activeToolCallIds.clear();
+      rec.awaitingReply = false;
       rec.settledDone = false;
       break;
-    case "turnUser":
-      rec.settledDone = false;
-      break;
-    case "outboxChanged":
     case "memoryChanged":
       return;
   }
-
   recomputeAndEmit(supervisorId);
 }
 
@@ -171,16 +92,6 @@ export function setSupervisorDecisions(
   recomputeAndEmit(supervisorId);
 }
 
-/** Reset stale live streaming/tool activity back to idle (e.g. after a reconnect snapshot confirms idle). */
-export function resetSupervisorStreaming(supervisorId: string): void {
-  const rec = records.get(supervisorId);
-  if (!rec) return;
-  rec.isStreaming = false;
-  rec.activityState = "idle";
-  rec.activeToolCallIds.clear();
-  recomputeAndEmit(supervisorId);
-}
-
 export function getSupervisorMood(supervisorId: string): SupervisorMood {
   return derivedCache.get(supervisorId) ?? deriveMood(records.get(supervisorId));
 }
@@ -192,7 +103,7 @@ export function subscribeSupervisorMood(listener: () => void): () => void {
   };
 }
 
-/** React hook backed by `useSyncExternalStore` for one supervisor's live mood. */
+/** React hook backed by `useSyncExternalStore` for one supervisor's mood. */
 export function useSupervisorMood(supervisorId: string): SupervisorMood {
   return useSyncExternalStore(
     subscribeSupervisorMood,

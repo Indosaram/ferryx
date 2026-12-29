@@ -236,6 +236,63 @@ fn only_this_daemons_own_process_is_this_daemon() {
     assert!(!is_this_daemon(PeerOrigin::TokenAuthenticated));
 }
 
+/// The daemon's own connection to its owner socket, as the scheduler's bridge makes it, is told
+/// apart by the kernel's peer pid: unix reads the socket's peer credentials.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_connection_from_this_process_is_this_daemon_on_unix() {
+    use std::os::unix::io::AsRawFd;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+    let _client = tokio::net::UnixStream::connect(&path).await.expect("connect");
+    let (accepted, _) = listener.accept().await.expect("accept");
+    let pid = crate::daemon::supervisor_peer::peer_pid(accepted.as_raw_fd());
+    let origin = tokio::task::spawn_blocking(move || crate::daemon::supervisor_peer::identify(pid))
+        .await
+        .expect("identify");
+    assert!(is_this_daemon(origin), "{origin:?}");
+}
+
+/// On Windows the loopback connection's owner comes from the kernel's TCP table; the daemon's own
+/// connection is found there under its own pid.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_connection_from_this_process_is_this_daemon_on_windows() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let _client = tokio::net::TcpStream::connect(address).await.expect("connect");
+    let (accepted, peer) = listener.accept().await.expect("accept");
+    let listening = accepted.local_addr().expect("local address");
+    let origin = tokio::task::spawn_blocking(move || {
+        crate::daemon::supervisor_peer_win::sys::identify(peer, listening)
+    })
+    .await
+    .expect("identify");
+    assert!(is_this_daemon(origin), "{origin:?}");
+}
+
+/// A lookup that is not sure refuses: two rows that could own the connection name no owner, and
+/// a peer known only by the transport token is not this daemon.
+#[test]
+fn an_unsure_owner_lookup_is_not_this_daemon() {
+    use crate::daemon::supervisor_peer::PeerOrigin;
+    use crate::daemon::supervisor_peer_win::{owning_pid, TcpRow, TCP_STATE_ESTABLISHED};
+    let peer: std::net::SocketAddr = "127.0.0.1:50001".parse().expect("peer");
+    let listening: std::net::SocketAddr = "127.0.0.1:40000".parse().expect("listening");
+    let row = |pid| TcpRow {
+        local: peer,
+        remote: listening,
+        state: TCP_STATE_ESTABLISHED,
+        pid,
+    };
+    let own = std::process::id();
+    assert_eq!(owning_pid(&[row(own)], peer, listening), Some(own));
+    assert_eq!(owning_pid(&[row(own), row(own.wrapping_add(1))], peer, listening), None);
+    assert!(!is_this_daemon(PeerOrigin::TokenAuthenticated));
+    assert!(!is_this_daemon(PeerOrigin::Unknown));
+}
+
 #[tokio::test]
 async fn a_resume_takes_the_session_of_the_pane_it_replaces() {
     let _alone = ADMIT.lock().await;

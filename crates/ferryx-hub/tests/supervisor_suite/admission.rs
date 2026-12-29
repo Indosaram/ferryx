@@ -4,7 +4,6 @@
 //! legacy goal, goals on one project start in their own worktrees, and every effect is fenced
 //! by the claim. Signals are awaited with a bounded deadline; nothing waits on wall-clock time.
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,8 +14,8 @@ use tokio::sync::{mpsc, Notify};
 use tokio::time::timeout;
 
 use ferryx_hub::agent_control::{
-    pty_run_id, AgentControl, AgentOp, Delivery, FixedLauncher, RecordingControl, StartReceipt,
-    TaskLauncher, WorkerSend, AGENT_LAUNCH_UNAVAILABLE,
+    pty_run_id, AgentControl, AgentOp, Delivery, RecordingControl, StartReceipt, TaskLauncher,
+    WorkerSend,
 };
 use ferryx_hub::goals::contract::{
     contract_of, set_contract, set_mode, set_proposal_state, RequirementSpec,
@@ -30,7 +29,7 @@ use ferryx_hub::supervisor::admission::{
     WORKER_CONTRACT,
 };
 use ferryx_hub::supervisor::dispatcher::{
-    DispatchResult, Dispatcher, DISPATCH_FAILED, GRANT_REVOKED, OWNER_APPROVAL_REQUIRED,
+    DispatchResult, Dispatcher, GRANT_REVOKED, OWNER_APPROVAL_REQUIRED,
     REFUSED_RETRY_DELAY, REFUSED_RETRY_LIMIT, SEND_REFUSED, SEND_REFUSED_RETRY,
 };
 use ferryx_hub::supervisor::{
@@ -203,18 +202,13 @@ async fn goal_read(pool: &SqlitePool, lane_key: &str) -> Option<LegacyGoalRead> 
     Some(contract.map(|contract| (contract.revision, contract.turns_used)))
 }
 
+/// The dispatcher of `HOST`, typing each goal into `PANE`. Launches are tested on the run queue
+/// (`run_queue_tests`) and on a paired host (`paired_lane`, and [`paired_dispatcher`] here).
 fn dispatcher(
     pool: &SqlitePool,
     control: Arc<dyn AgentControl>,
-    launcher: Arc<dyn TaskLauncher>,
-) -> Dispatcher {
-    Dispatcher::new(
-        pool.clone(),
-        ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        control,
-        launcher,
-        HOST,
-    )
+) -> super::pane_dispatch::PaneDispatcher {
+    super::pane_dispatch::PaneDispatcher::new(pool, control, HOST, PANE)
 }
 
 /// (host, session, request id) of every send the control received.
@@ -332,128 +326,6 @@ async fn assert_legacy_goal_actions_refused(pool: &SqlitePool, lane_key: &str) {
         .expect("show is never fenced");
 }
 
-/// Pauses the goal from inside the pane launch, i.e. after the claim and before transmit.
-struct PausingLauncher {
-    pool: SqlitePool,
-    goal_id: String,
-}
-
-#[async_trait]
-impl TaskLauncher for PausingLauncher {
-    async fn launch_pane(
-        &self,
-        _cwd: &str,
-        _command: &[String],
-    ) -> ferryx_hub::error::Result<String> {
-        self.hold().await
-    }
-
-    async fn launch_agent_pane(
-        &self,
-        _cwd: &str,
-    ) -> ferryx_hub::error::Result<ferryx_hub::agent_control::LaunchedAgent> {
-        Ok(ferryx_hub::agent_control::LaunchedAgent {
-            agent: "claude".into(),
-            session_id: self.hold().await?,
-            hold: None,
-        })
-    }
-}
-
-impl PausingLauncher {
-    async fn hold(&self) -> ferryx_hub::error::Result<String> {
-        let goal = goal_of(&self.pool, &self.goal_id).await.unwrap().unwrap();
-        transition_goal(
-            &self.pool,
-            &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-            &self.goal_id,
-            goal.revision,
-            RunState::Dispatching,
-            RunState::Paused,
-            Some("owner pause"),
-        )
-        .await
-        .unwrap();
-        Ok(PANE.to_owned())
-    }
-}
-
-/// Launches `pane-1`, `pane-2`, ... so each goal gets its own pane, and records each cwd.
-#[derive(Default)]
-struct SequenceLauncher {
-    launched: AtomicUsize,
-    cwds: Mutex<Vec<String>>,
-}
-
-#[async_trait]
-impl TaskLauncher for SequenceLauncher {
-    async fn launch_pane(
-        &self,
-        cwd: &str,
-        _command: &[String],
-    ) -> ferryx_hub::error::Result<String> {
-        Ok(self.next(cwd))
-    }
-
-    async fn launch_agent_pane(
-        &self,
-        cwd: &str,
-    ) -> ferryx_hub::error::Result<ferryx_hub::agent_control::LaunchedAgent> {
-        Ok(ferryx_hub::agent_control::LaunchedAgent {
-            agent: "claude".into(),
-            session_id: self.next(cwd),
-            hold: None,
-        })
-    }
-}
-
-impl SequenceLauncher {
-    fn next(&self, cwd: &str) -> String {
-        self.cwds.lock().unwrap().push(cwd.to_owned());
-        let number = self.launched.fetch_add(1, Ordering::SeqCst) + 1;
-        format!("pane-{number}")
-    }
-}
-
-/// Breaks a table the post-claim grant check reads, from inside the pane launch: a store
-/// error after the claim and before the transmit.
-struct BreakingLauncher {
-    pool: SqlitePool,
-}
-
-#[async_trait]
-impl TaskLauncher for BreakingLauncher {
-    async fn launch_pane(
-        &self,
-        _cwd: &str,
-        _command: &[String],
-    ) -> ferryx_hub::error::Result<String> {
-        self.break_table().await;
-        Ok(PANE.to_owned())
-    }
-
-    async fn launch_agent_pane(
-        &self,
-        _cwd: &str,
-    ) -> ferryx_hub::error::Result<ferryx_hub::agent_control::LaunchedAgent> {
-        self.break_table().await;
-        Ok(ferryx_hub::agent_control::LaunchedAgent {
-            agent: "claude".into(),
-            session_id: PANE.to_owned(),
-            hold: None,
-        })
-    }
-}
-
-impl BreakingLauncher {
-    async fn break_table(&self) {
-        sqlx::query("ALTER TABLE supervisor_project_hosts RENAME TO supervisor_project_hosts_gone")
-            .execute(&self.pool)
-            .await
-            .unwrap();
-    }
-}
-
 /// Reports every transmitted request id on a channel the test awaits, and answers with the
 /// target's start receipt for exactly that request.
 struct SignalControl {
@@ -545,23 +417,13 @@ async fn one_request_admits_one_goal_and_starts_one_worker_without_a_drive_call(
     )));
 
     let control = Arc::new(RecordingControl::observing());
-    let launcher = Arc::new(FixedLauncher::new(PANE));
-    let dispatcher = dispatcher(&pool, control.clone(), launcher.clone());
+    let dispatcher = dispatcher(&pool, control.clone());
     assert_eq!(
         dispatcher.drain().await,
         vec![DispatchResult::Transmitted {
             request_id: request_id.clone(),
             outcome: SendOutcome::Started,
         }]
-    );
-    assert_eq!(
-        launcher.agents.lock().unwrap().clone(),
-        vec![REPO.to_owned()],
-        "the lane pane runs an agent, and no bare shell pane is launched for it"
-    );
-    assert!(
-        launcher.launched.lock().unwrap().is_empty(),
-        "a supervisor worker instruction is never typed into a plain shell pane"
     );
     assert_eq!(
         sends(&control),
@@ -620,8 +482,7 @@ async fn a_replayed_source_message_returns_the_same_receipt_and_starts_no_second
         .unwrap(),
     );
     let control = Arc::new(RecordingControl::observing());
-    let launcher = Arc::new(FixedLauncher::new(PANE));
-    let dispatcher = dispatcher(&pool, control.clone(), launcher.clone());
+    let dispatcher = dispatcher(&pool, control.clone());
 
     let before = admitted(
         submit_work(
@@ -652,11 +513,6 @@ async fn a_replayed_source_message_returns_the_same_receipt_and_starts_no_second
     assert!(dispatcher.drain().await.is_empty());
 
     assert_eq!(sends(&control).len(), 1);
-    assert_eq!(launcher.agents.lock().unwrap().len(), 1);
-    assert!(
-        launcher.launched.lock().unwrap().is_empty(),
-        "the worker pane is an agent session, not a shell"
-    );
     assert_eq!(
         count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
         1
@@ -681,7 +537,7 @@ async fn a_changed_body_for_the_same_source_is_a_conflict_and_starts_nothing() {
         .unwrap(),
     );
     let control = Arc::new(RecordingControl::observing());
-    let dispatcher = dispatcher(&pool, control.clone(), Arc::new(FixedLauncher::new(PANE)));
+    let dispatcher = dispatcher(&pool, control.clone());
     assert_eq!(dispatcher.drain().await.len(), 1);
 
     let edited = actor("m-1", "Create result.txt containing DONE instead.");
@@ -895,273 +751,6 @@ async fn the_first_instruction_carries_the_worker_contract_once() {
 }
 
 #[tokio::test]
-async fn two_goals_on_one_project_start_in_their_own_worktrees_not_the_checkout() {
-    ferryx_hub::lanes::worktree::isolate_test_env();
-    let (base, root) = git_repo("two-goals");
-    let checkout = root.to_string_lossy().into_owned();
-    let pool = ferryx_hub::storage::memory().await.unwrap();
-    let identity = ensure_identity(&pool, OWNER).await.unwrap();
-    let project = create_project(
-        &pool,
-        &identity.supervisor_id,
-        "app",
-        "github.com/example/app",
-    )
-    .await
-    .unwrap();
-    bind_project_host(
-        &pool,
-        &project.project_id,
-        HOST,
-        &format!("{checkout}/.git"),
-    )
-    .await
-    .unwrap();
-    let first = admitted(
-        submit_work(
-            &pool,
-            &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-            &actor("m-1", BODY),
-            &work(),
-        )
-        .await
-        .unwrap(),
-    );
-    let second = admitted(
-        submit_work(
-            &pool,
-            &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-            &actor("m-2", "Create notes.txt containing DONE."),
-            &work(),
-        )
-        .await
-        .unwrap(),
-    );
-
-    let control = Arc::new(RecordingControl::observing());
-    let launcher = Arc::new(SequenceLauncher::default());
-    let results = dispatcher(&pool, control.clone(), launcher.clone())
-        .drain()
-        .await;
-    assert_eq!(results.len(), 2, "{results:?}");
-    assert!(
-        results.iter().all(|result| matches!(
-            result,
-            DispatchResult::Transmitted {
-                outcome: SendOutcome::Started,
-                ..
-            }
-        )),
-        "{results:?}"
-    );
-    let lanes_dir = root.parent().unwrap().join("app-lanes");
-    let mut expected: Vec<String> = [&first, &second]
-        .iter()
-        .map(|goal| {
-            lanes_dir
-                .join(&goal.receipt.lane_key)
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    expected.sort();
-    let mut launched = launcher.cwds.lock().unwrap().clone();
-    launched.sort();
-    assert_eq!(
-        launched, expected,
-        "each goal starts in its own task-owned worktree"
-    );
-    assert!(
-        !launched.contains(&checkout),
-        "no worker starts in the owner's checkout"
-    );
-    for goal in [&first, &second] {
-        let cwd: String = sqlx::query_scalar("SELECT cwd FROM lanes WHERE key = ?")
-            .bind(&goal.receipt.lane_key)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(
-            Path::new(&cwd),
-            lanes_dir.join(&goal.receipt.lane_key),
-            "the lane records its worktree"
-        );
-    }
-    let _ = std::fs::remove_dir_all(&base);
-}
-
-/// Two build goals already work on this machine: a third is not claimed and waits with its
-/// reason on the goal and its lane, keeps its intent ready (no retry budget is spent), and
-/// launches on the first pass after a slot frees.
-#[tokio::test]
-async fn a_third_local_build_goal_waits_for_a_slot_without_spending_retries() {
-    ferryx_hub::lanes::worktree::isolate_test_env();
-    let (base, root) = git_repo("build-cap");
-    let checkout = root.to_string_lossy().into_owned();
-    let pool = ferryx_hub::storage::memory().await.unwrap();
-    let identity = ensure_identity(&pool, OWNER).await.unwrap();
-    let project = create_project(
-        &pool,
-        &identity.supervisor_id,
-        "app",
-        "github.com/example/app",
-    )
-    .await
-    .unwrap();
-    bind_project_host(
-        &pool,
-        &project.project_id,
-        HOST,
-        &format!("{checkout}/.git"),
-    )
-    .await
-    .unwrap();
-    let runtime = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
-    let mut goals = Vec::new();
-    for (id, body) in [
-        ("b-1", "Run cargo build --release and fix the errors."),
-        ("b-2", "Run cargo test for the app and fix failures."),
-        ("b-3", "Run cargo clippy and fix the warnings."),
-    ] {
-        goals.push(admitted(
-            submit_work(&pool, &runtime, &actor(id, body), &work())
-                .await
-                .unwrap(),
-        ));
-    }
-    let control = Arc::new(RecordingControl::observing());
-    let launcher = Arc::new(SequenceLauncher::default());
-    let dispatcher = dispatcher(&pool, control.clone(), launcher.clone());
-    let results = dispatcher.drain().await;
-    let held: Vec<_> = results
-        .iter()
-        .filter(|result| {
-            matches!(result, DispatchResult::Skipped { code, .. } if code == ferryx_hub::lanes::guard::BUILD_LANES_FULL)
-        })
-        .collect();
-    assert_eq!(held.len(), 1, "{results:?}");
-    assert_eq!(
-        launcher.cwds.lock().unwrap().len(),
-        2,
-        "two build lanes launched"
-    );
-    let (waiting_goal, waiting_lane): (String, String) =
-        sqlx::query_as("SELECT goal_id, lane_key FROM supervisor_goals WHERE run_state = 'ready'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    let detail: Option<String> =
-        sqlx::query_scalar("SELECT state_detail FROM supervisor_goals WHERE goal_id = ?")
-            .bind(&waiting_goal)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert!(
-        detail
-            .as_deref()
-            .is_some_and(|detail| detail.starts_with(ferryx_hub::lanes::guard::BUILD_LANES_FULL)),
-        "{detail:?}"
-    );
-    let reason: Option<String> =
-        sqlx::query_scalar("SELECT queued_reason FROM lanes WHERE key = ?")
-            .bind(&waiting_lane)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(reason, detail, "the lane shows why it is queued");
-    assert_eq!(
-        ferryx_hub::supervisor::auto_retry_count(&pool, &waiting_goal)
-            .await
-            .unwrap(),
-        0,
-        "waiting for a slot spends no launch retry"
-    );
-    // A later pass while both still work changes nothing.
-    assert!(dispatcher
-        .drain()
-        .await
-        .iter()
-        .all(|result| !matches!(result, DispatchResult::Transmitted { .. })));
-    // One build goal finishes: the waiting goal launches on the next pass.
-    let other = goals
-        .iter()
-        .map(|goal| goal.receipt.lane_key.clone())
-        .find(|lane| *lane != waiting_lane)
-        .unwrap();
-    let finished = goals
-        .iter()
-        .find(|goal| goal.receipt.lane_key == other)
-        .unwrap();
-    let current = goal_of(&pool, &finished.receipt.goal_id)
-        .await
-        .unwrap()
-        .unwrap();
-    ferryx_hub::supervisor::transition_goal(
-        &pool,
-        &runtime,
-        &current.goal_id,
-        current.revision,
-        current.run_state,
-        RunState::Paused,
-        Some("the owner paused it"),
-    )
-    .await
-    .unwrap();
-    let results = dispatcher.drain().await;
-    assert!(
-        results
-            .iter()
-            .any(|result| matches!(result, DispatchResult::Transmitted { .. })),
-        "{results:?}"
-    );
-    assert_eq!(launcher.cwds.lock().unwrap().len(), 3);
-    let reason: Option<String> =
-        sqlx::query_scalar("SELECT queued_reason FROM lanes WHERE key = ?")
-            .bind(&waiting_lane)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(reason, None, "a launched lane has no queued reason");
-    let _ = std::fs::remove_dir_all(&base);
-}
-
-#[tokio::test]
-async fn a_store_error_after_the_claim_releases_it_and_sends_nothing() {
-    let pool = owner_pool().await;
-    let work = admitted(
-        submit_work(
-            &pool,
-            &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-            &actor("m-1", BODY),
-            &work(),
-        )
-        .await
-        .unwrap(),
-    );
-    let control = Arc::new(RecordingControl::observing());
-    let launcher = Arc::new(BreakingLauncher { pool: pool.clone() });
-    let results = dispatcher(&pool, control.clone(), launcher).drain().await;
-    assert!(
-        matches!(
-            &results[..],
-            [DispatchResult::Held { state: RunState::Degraded, detail, .. }]
-                if detail.starts_with(DISPATCH_FAILED)
-        ),
-        "{results:?}"
-    );
-    assert!(sends(&control).is_empty());
-    assert_eq!(
-        dispatch_state(&pool, &work.receipt.dispatch_request_id).await,
-        "released",
-        "no claim is left behind"
-    );
-    assert_eq!(
-        run_state(&pool, &work.receipt.goal_id).await,
-        RunState::Degraded
-    );
-}
-
-#[tokio::test]
 async fn an_ordinary_question_creates_no_goal() {
     let pool = owner_pool().await;
     let question = actor("m-q", "What can you do?");
@@ -1197,7 +786,7 @@ async fn an_ordinary_question_creates_no_goal() {
 
     let control = Arc::new(RecordingControl::observing());
     assert!(
-        dispatcher(&pool, control.clone(), Arc::new(FixedLauncher::new(PANE)))
+        dispatcher(&pool, control.clone())
             .drain()
             .await
             .is_empty()
@@ -1269,11 +858,9 @@ async fn a_scope_beyond_the_grant_waits_for_the_owner_and_dispatches_nothing() {
     );
 
     let control = Arc::new(RecordingControl::observing());
-    let launcher = Arc::new(FixedLauncher::new(PANE));
-    let dispatcher = dispatcher(&pool, control.clone(), launcher.clone());
+    let dispatcher = dispatcher(&pool, control.clone());
     assert!(dispatcher.drain().await.is_empty());
     assert!(control.ops().is_empty());
-    assert!(launcher.launched.lock().unwrap().is_empty());
     assert_eq!(
         dispatch_state(&pool, &held.receipt.dispatch_request_id).await,
         "superseded"
@@ -1328,47 +915,6 @@ async fn a_scope_beyond_the_grant_waits_for_the_owner_and_dispatches_nothing() {
 }
 
 #[tokio::test]
-async fn an_owner_pause_between_claim_and_transmit_sends_nothing() {
-    let pool = owner_pool().await;
-    let work = admitted(
-        submit_work(
-            &pool,
-            &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-            &actor("m-1", BODY),
-            &work(),
-        )
-        .await
-        .unwrap(),
-    );
-    let control = Arc::new(RecordingControl::observing());
-    let launcher = Arc::new(PausingLauncher {
-        pool: pool.clone(),
-        goal_id: work.receipt.goal_id.clone(),
-    });
-    let results = dispatcher(&pool, control.clone(), launcher).drain().await;
-    assert_eq!(results.len(), 1);
-    assert!(
-        matches!(&results[0], DispatchResult::Released { code, .. } if code == "SUPERSEDED"),
-        "{results:?}"
-    );
-    assert!(
-        sends(&control).is_empty(),
-        "a paused goal is never transmitted to"
-    );
-    assert_eq!(
-        dispatch_state(&pool, &work.receipt.dispatch_request_id).await,
-        "released"
-    );
-    assert_eq!(
-        run_state(&pool, &work.receipt.goal_id).await,
-        RunState::Paused
-    );
-    let again = dispatcher(&pool, control.clone(), Arc::new(FixedLauncher::new(PANE)));
-    assert!(again.drain().await.is_empty());
-    assert!(sends(&control).is_empty());
-}
-
-#[tokio::test]
 async fn a_committed_ready_intent_is_drained_exactly_once_across_dispatchers() {
     let pool = owner_pool().await;
     let work = admitted(
@@ -1382,9 +928,8 @@ async fn a_committed_ready_intent_is_drained_exactly_once_across_dispatchers() {
         .unwrap(),
     );
     let control = Arc::new(RecordingControl::observing());
-    let launcher = Arc::new(FixedLauncher::new(PANE));
-    let first = dispatcher(&pool, control.clone(), launcher.clone());
-    let second = dispatcher(&pool, control.clone(), launcher.clone());
+    let first = dispatcher(&pool, control.clone());
+    let second = dispatcher(&pool, control.clone());
     let (one, two) = tokio::join!(first.drain(), second.drain());
     let transmitted = one
         .iter()
@@ -1400,104 +945,8 @@ async fn a_committed_ready_intent_is_drained_exactly_once_across_dispatchers() {
             work.receipt.dispatch_request_id.clone()
         )]
     );
-    assert_eq!(launcher.agents.lock().unwrap().len(), 1);
     assert!(first.drain().await.is_empty());
     assert!(second.drain().await.is_empty());
-}
-
-#[tokio::test]
-async fn a_pty_dispatch_launches_an_agent_pane_not_a_shell() {
-    let pool = owner_pool().await;
-    let work = admitted(
-        submit_work(
-            &pool,
-            &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-            &actor("m-1", BODY),
-            &work(),
-        )
-        .await
-        .unwrap(),
-    );
-    let control = Arc::new(RecordingControl::observing());
-    let launcher = Arc::new(FixedLauncher::new(PANE));
-    let results = dispatcher(&pool, control.clone(), launcher.clone())
-        .drain()
-        .await;
-    assert_eq!(
-        results,
-        vec![DispatchResult::Transmitted {
-            request_id: work.receipt.dispatch_request_id.clone(),
-            outcome: SendOutcome::Started,
-        }]
-    );
-    assert_eq!(
-        launcher.agents.lock().unwrap().clone(),
-        vec![REPO.to_owned()],
-        "the pane is opened through the agent launch, in the lane's worktree"
-    );
-    assert!(
-        launcher.launched.lock().unwrap().is_empty(),
-        "no shell pane is opened for a supervisor worker"
-    );
-    let binding = execution_binding_of(&pool, &work.receipt.goal_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(binding.provider_session_id.as_deref(), Some(PANE));
-    assert_eq!(
-        sends(&control).len(),
-        1,
-        "the instruction is typed only after the agent pane exists"
-    );
-}
-
-#[tokio::test]
-async fn a_lane_with_no_installed_agent_is_held_and_types_nothing() {
-    let pool = owner_pool().await;
-    let work = admitted(
-        submit_work(
-            &pool,
-            &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-            &actor("m-1", BODY),
-            &work(),
-        )
-        .await
-        .unwrap(),
-    );
-    let control = Arc::new(RecordingControl::observing());
-    let launcher = Arc::new(FixedLauncher::without_agent(
-        PANE,
-        format!("{AGENT_LAUNCH_UNAVAILABLE}: no coding agent is installed"),
-    ));
-    let results = dispatcher(&pool, control.clone(), launcher.clone())
-        .drain()
-        .await;
-    assert!(
-        matches!(
-            &results[..],
-            [DispatchResult::Held { state: RunState::Degraded, detail, .. }]
-                if detail.starts_with("LAUNCH_FAILED_CONFIG:") && detail.contains(AGENT_LAUNCH_UNAVAILABLE)
-        ),
-        "{results:?}"
-    );
-    assert!(
-        sends(&control).is_empty(),
-        "nothing is typed when the pane is not an agent session"
-    );
-    assert!(launcher.agents.lock().unwrap().is_empty());
-    assert!(launcher.launched.lock().unwrap().is_empty());
-    assert_eq!(
-        run_state(&pool, &work.receipt.goal_id).await,
-        RunState::Degraded
-    );
-    let binding = execution_binding_of(&pool, &work.receipt.goal_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        binding.provider_session_id, None,
-        "no pane is bound to the goal, so a later turn cannot be typed into one"
-    );
 }
 
 /// A transport that refuses every send with one pre-write code. Nothing is typed.
@@ -1542,7 +991,6 @@ async fn a_refusal_hold_names_the_target_reason() {
             "INVALID_REQUEST",
             "blocked prompt: trust dialog",
         )),
-        Arc::new(FixedLauncher::new(PANE)),
     );
     let results = refusing.drain().await;
     assert!(
@@ -1660,7 +1108,6 @@ async fn a_busy_pane_refusal_is_resent_with_a_new_request_only_after_the_delay()
     let refusing = dispatcher(
         &pool,
         Arc::new(RefusingControl),
-        Arc::new(FixedLauncher::new(PANE)),
     );
     let results = refusing.drain().await;
     assert!(
@@ -1702,7 +1149,7 @@ async fn a_busy_pane_refusal_is_resent_with_a_new_request_only_after_the_delay()
 
     // Inside the delay nothing is claimed, launched or typed.
     let control = Arc::new(RecordingControl::observing());
-    let early = dispatcher(&pool, control.clone(), Arc::new(FixedLauncher::new(PANE)));
+    let early = dispatcher(&pool, control.clone());
     assert_eq!(
         early.drain().await,
         vec![DispatchResult::Skipped {
@@ -1750,7 +1197,6 @@ async fn busy_pane_refusals_past_the_limit_hold_the_goal_for_the_owner() {
     let refusing = dispatcher(
         &pool,
         Arc::new(RefusingControl),
-        Arc::new(FixedLauncher::new(PANE)),
     );
     for attempt in 1..=REFUSED_RETRY_LIMIT {
         if attempt > 1 {
@@ -1790,7 +1236,7 @@ async fn busy_pane_refusals_past_the_limit_hold_the_goal_for_the_owner() {
         "nothing is resent on its own"
     );
     let control = Arc::new(RecordingControl::observing());
-    let again = dispatcher(&pool, control.clone(), Arc::new(FixedLauncher::new(PANE)));
+    let again = dispatcher(&pool, control.clone());
     assert!(again.drain().await.is_empty());
     assert!(
         sends(&control).is_empty(),
@@ -1814,7 +1260,6 @@ async fn another_refusal_code_is_held_for_the_owner_and_never_resent() {
     let refusing = dispatcher(
         &pool,
         Arc::new(RefusingWith("INVALID_REQUEST")),
-        Arc::new(FixedLauncher::new(PANE)),
     );
     let results = refusing.drain().await;
     assert!(
@@ -1841,7 +1286,7 @@ async fn another_refusal_code_is_held_for_the_owner_and_never_resent() {
     );
     assert_eq!(refused_record(&pool, &work.receipt.goal_id).await, None);
     let control = Arc::new(RecordingControl::observing());
-    let again = dispatcher(&pool, control.clone(), Arc::new(FixedLauncher::new(PANE)));
+    let again = dispatcher(&pool, control.clone());
     assert!(again.drain().await.is_empty());
     assert!(
         sends(&control).is_empty(),
@@ -1868,7 +1313,6 @@ async fn a_refusal_of_a_request_the_owner_revoked_is_not_resent() {
         Arc::new(RevokedWhileWaiting(Arc::clone(
             ferryx_hub::supervisor::SupervisorRuntime::of_test_thread().revocations(),
         ))),
-        Arc::new(FixedLauncher::new(PANE)),
     );
     let results = revoked.drain().await;
     assert!(
@@ -1905,6 +1349,7 @@ async fn the_dispatcher_drains_at_start_and_subscribes_before_the_next_trigger()
         .await
         .unwrap(),
     );
+    super::pane_dispatch::bind_ready(&pool, HOST, PANE).await;
     let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
     let (probe_tx, mut probe_rx) = mpsc::unbounded_channel();
     let wake = Arc::new(Notify::new());
@@ -1912,7 +1357,10 @@ async fn the_dispatcher_drains_at_start_and_subscribes_before_the_next_trigger()
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         Arc::new(SignalControl { sent: sent_tx }),
-        Arc::new(SequenceLauncher::default()),
+        ferryx_hub::supervisor::run_queue::RunQueue::new(
+            pool.clone(),
+            ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        ),
         HOST,
     )
     // The rescan is an hour away, so only the wake can deliver the second intent in time.
@@ -1944,6 +1392,7 @@ async fn the_dispatcher_drains_at_start_and_subscribes_before_the_next_trigger()
         .await
         .unwrap(),
     );
+    super::pane_dispatch::bind_ready(&pool, HOST, PANE).await;
     wake.notify_one();
     let sent = timeout(DEADLINE, sent_rx.recv())
         .await
@@ -2005,7 +1454,10 @@ async fn a_claim_left_by_a_stopped_dispatcher_is_held_uncertain_and_never_resent
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         Arc::new(SignalControl { sent: sent_tx }),
-        Arc::new(SequenceLauncher::default()),
+        ferryx_hub::supervisor::run_queue::RunQueue::new(
+            pool.clone(),
+            ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        ),
         HOST,
     )
     .with_rescan(Duration::from_secs(3600))
@@ -2042,7 +1494,7 @@ async fn a_claim_left_by_a_stopped_dispatcher_is_held_uncertain_and_never_resent
         ("uncertain", Some(CLAIM_UNCONFIRMED_AT_RESTART))
     );
     let control = Arc::new(RecordingControl::observing());
-    let again = dispatcher(&pool, control.clone(), Arc::new(FixedLauncher::new(PANE)));
+    let again = dispatcher(&pool, control.clone());
     assert!(again.drain().await.is_empty());
     assert!(sends(&control).is_empty());
 }
@@ -2155,7 +1607,7 @@ async fn adopting_a_legacy_lane_keeps_its_terms_and_happens_once() {
     assert_eq!(error.code(), "INVALID_REQUEST");
 
     let control = Arc::new(RecordingControl::observing());
-    let dispatcher = dispatcher(&pool, control.clone(), Arc::new(FixedLauncher::new(PANE)));
+    let dispatcher = dispatcher(&pool, control.clone());
     assert!(
         dispatcher.drain().await.is_empty(),
         "a held adoption is not dispatched"
@@ -2333,10 +1785,7 @@ async fn an_unreadable_operation_grant_holds_the_goal_and_sends_nothing() {
         .await
         .unwrap();
     let control = Arc::new(RecordingControl::default());
-    let launcher = Arc::new(FixedLauncher::new(PANE));
-    let results = dispatcher(&pool, control.clone(), launcher.clone())
-        .drain()
-        .await;
+    let results = dispatcher(&pool, control.clone()).drain().await;
     assert!(
         matches!(
             &results[..],
@@ -2346,14 +1795,6 @@ async fn an_unreadable_operation_grant_holds_the_goal_and_sends_nothing() {
         "{results:?}"
     );
     assert!(sends(&control).is_empty());
-    assert!(
-        launcher.launched.lock().unwrap().is_empty(),
-        "no pane is launched"
-    );
-    assert!(
-        launcher.agents.lock().unwrap().is_empty(),
-        "no agent pane is launched"
-    );
     assert_eq!(
         dispatch_state(&pool, &work.receipt.dispatch_request_id).await,
         "superseded"
@@ -2802,7 +2243,7 @@ async fn an_adoption_during_a_legacy_launch_wins_and_the_legacy_drive_sends_noth
         .take()
         .expect("the adoption committed");
     let worker = Arc::new(RecordingControl::observing());
-    let dispatcher = dispatcher(&pool, worker.clone(), Arc::new(FixedLauncher::new(PANE)));
+    let dispatcher = dispatcher(&pool, worker.clone());
     assert_eq!(dispatcher.drain().await.len(), 1);
     assert_eq!(
         sends(&worker),
@@ -2911,7 +2352,7 @@ async fn an_adopted_lane_is_not_reopened_or_sent_to_by_the_legacy_paths() {
 
     // The adopting goal is the one worker.
     let worker = Arc::new(RecordingControl::observing());
-    let dispatcher = dispatcher(&pool, worker.clone(), Arc::new(FixedLauncher::new(PANE)));
+    let dispatcher = dispatcher(&pool, worker.clone());
     assert_eq!(dispatcher.drain().await.len(), 1);
     assert_eq!(
         sends(&worker),
@@ -3488,237 +2929,3 @@ async fn a_second_submit_in_a_bound_thread_with_live_work_names_the_running_goal
     );
 }
 
-/// A lane pane learns what the hub knows about it: the worktree the hub created for it, from
-/// which repository, and that the owner registered that repository on this host.
-#[tokio::test]
-async fn a_lane_pane_is_told_its_hub_worktree_and_registered_repository() {
-    ferryx_hub::lanes::worktree::isolate_test_env();
-    let (base, root) = git_repo("lane-context");
-    let checkout = root.to_string_lossy().into_owned();
-    let pool = ferryx_hub::storage::memory().await.unwrap();
-    let identity = ensure_identity(&pool, OWNER).await.unwrap();
-    let project = create_project(
-        &pool,
-        &identity.supervisor_id,
-        "app",
-        "github.com/example/app",
-    )
-    .await
-    .unwrap();
-    bind_project_host(
-        &pool,
-        &project.project_id,
-        HOST,
-        &format!("{checkout}/.git"),
-    )
-    .await
-    .unwrap();
-    let goal = admitted(
-        submit_work(
-            &pool,
-            &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-            &actor("m-1", BODY),
-            &work(),
-        )
-        .await
-        .unwrap(),
-    );
-    let control = Arc::new(RecordingControl::observing());
-    let launcher = Arc::new(FixedLauncher::new(PANE));
-    let results = dispatcher(&pool, control.clone(), launcher.clone())
-        .drain()
-        .await;
-    assert!(
-        matches!(&results[..], [DispatchResult::Transmitted { .. }]),
-        "{results:?}"
-    );
-    let tree = root
-        .parent()
-        .unwrap()
-        .join("app-lanes")
-        .join(&goal.receipt.lane_key)
-        .to_string_lossy()
-        .into_owned();
-    assert_eq!(
-        launcher.lanes.lock().unwrap().clone(),
-        vec![ferryx_hub::agent_control::LaneLaunch {
-            owned_worktree: Some(ferryx_hub::agent_control::OwnedWorktree {
-                path: tree.clone(),
-                repo: checkout.clone(),
-                host_id: None,
-            }),
-            registered_project: true,
-            model: None,
-        }]
-    );
-    let lane = launcher.lanes.lock().unwrap()[0].clone();
-    assert!(ferryx_hub::supervisor::lane_launch::auto_trust(&lane, &tree, false).is_ok());
-    let _ = std::fs::remove_dir_all(&base);
-}
-
-/// A lane pane outside any hub worktree (the lane's cwd is not a repository root) carries no
-/// worktree, so its trust dialog is never answered for it.
-#[tokio::test]
-async fn a_lane_pane_outside_a_hub_worktree_is_told_none() {
-    let pool = owner_pool().await;
-    admitted(
-        submit_work(
-            &pool,
-            &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-            &actor("m-1", BODY),
-            &work(),
-        )
-        .await
-        .unwrap(),
-    );
-    let launcher = Arc::new(FixedLauncher::new(PANE));
-    dispatcher(
-        &pool,
-        Arc::new(RecordingControl::observing()),
-        launcher.clone(),
-    )
-    .drain()
-    .await;
-    let lanes = launcher.lanes.lock().unwrap().clone();
-    assert_eq!(lanes.len(), 1);
-    assert_eq!(lanes[0].owned_worktree, None);
-    assert!(!lanes[0].registered_project);
-}
-
-/// A pane that opened but did not check out (an unanswerable trust dialog, an unverified
-/// model) is bound to the goal, so it is not launched again, and nothing is typed into it.
-#[tokio::test]
-async fn a_lane_held_after_its_pane_opened_binds_the_pane_and_types_nothing() {
-    let pool = owner_pool().await;
-    let goal = admitted(
-        submit_work(
-            &pool,
-            &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-            &actor("m-1", BODY),
-            &work(),
-        )
-        .await
-        .unwrap(),
-    );
-    let control = Arc::new(RecordingControl::observing());
-    let launcher = Arc::new(FixedLauncher::new(PANE));
-    *launcher.hold.lock().unwrap() =
-        Some("the trust dialog names /elsewhere, not the hub's worktree".into());
-    let results = dispatcher(&pool, control.clone(), launcher.clone())
-        .drain()
-        .await;
-    assert!(
-        matches!(
-            &results[..],
-            [DispatchResult::Held { state: RunState::AwaitingOwner, detail, .. }]
-                if detail.starts_with(ferryx_hub::agent_control::LANE_LAUNCH_HELD)
-                    && detail.contains("names /elsewhere")
-                    && detail.contains(PANE)
-        ),
-        "{results:?}"
-    );
-    assert!(
-        sends(&control).is_empty(),
-        "nothing is typed into a held pane"
-    );
-    assert_eq!(
-        dispatch_state(&pool, &goal.receipt.dispatch_request_id).await,
-        "released"
-    );
-    assert_eq!(
-        run_state(&pool, &goal.receipt.goal_id).await,
-        RunState::AwaitingOwner
-    );
-    let binding = execution_binding_of(&pool, &goal.receipt.goal_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(binding.provider_session_id.as_deref(), Some(PANE));
-}
-
-fn ample() -> ferryx_hub::supervisor::lane_admission::HostReadings {
-    ferryx_hub::supervisor::lane_admission::HostReadings {
-        disk_free_bytes: Some(500_000_000_000),
-        memory_total_bytes: Some(64_000_000_000),
-        memory_available_bytes: Some(32_000_000_000),
-    }
-}
-
-/// The resource bar is checked before anything is claimed: a host short of disk or memory, or
-/// whose readings are unknown, keeps the goal queued with the reason and starts it by itself
-/// once that clears.
-#[tokio::test]
-async fn a_host_short_of_resources_keeps_the_goal_queued() {
-    use ferryx_hub::supervisor::lane_admission::{
-        AdmissionLimits, FixedReadings, HostReadings, LANE_RESOURCES_LOW, LANE_RESOURCES_UNKNOWN,
-    };
-    for (readings, code) in [
-        (
-            HostReadings {
-                disk_free_bytes: Some(10_000_000_000),
-                ..ample()
-            },
-            LANE_RESOURCES_LOW,
-        ),
-        (
-            HostReadings {
-                memory_available_bytes: Some(1_000_000_000),
-                ..ample()
-            },
-            LANE_RESOURCES_LOW,
-        ),
-        (
-            HostReadings {
-                memory_total_bytes: None,
-                ..ample()
-            },
-            LANE_RESOURCES_UNKNOWN,
-        ),
-    ] {
-        let pool = owner_pool().await;
-        let goal = admitted(
-            submit_work(
-                &pool,
-                &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-                &actor("m-1", BODY),
-                &work(),
-            )
-            .await
-            .unwrap(),
-        );
-        let control = Arc::new(RecordingControl::observing());
-        let launcher = Arc::new(FixedLauncher::new(PANE));
-        let results = dispatcher(&pool, control.clone(), launcher.clone())
-            .with_resource_probe(Arc::new(FixedReadings(readings)))
-            .with_admission_limits(AdmissionLimits::default())
-            .drain()
-            .await;
-        assert!(
-            matches!(&results[..], [DispatchResult::Skipped { code: held, .. }] if held == code),
-            "{readings:?}: {results:?}"
-        );
-        assert!(launcher.agents.lock().unwrap().is_empty(), "no pane opened");
-        assert!(sends(&control).is_empty());
-        assert_eq!(
-            dispatch_state(&pool, &goal.receipt.dispatch_request_id).await,
-            "ready"
-        );
-        let stored = goal_of(&pool, &goal.receipt.goal_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.run_state, RunState::Ready);
-        assert!(stored.state_detail.unwrap_or_default().starts_with(code));
-
-        let results = dispatcher(&pool, control.clone(), launcher.clone())
-            .with_resource_probe(Arc::new(FixedReadings(ample())))
-            .with_admission_limits(AdmissionLimits::default())
-            .drain()
-            .await;
-        assert!(
-            matches!(&results[..], [DispatchResult::Transmitted { .. }]),
-            "{results:?}"
-        );
-        assert_eq!(launcher.agents.lock().unwrap().len(), 1);
-    }
-}

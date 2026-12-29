@@ -579,12 +579,10 @@ pub async fn run_admitted_turn(config: &SlackTurnConfig, pool: &SqlitePool, admi
 /// a setting): its reply. `None` for every other message.
 async fn owner_command(pool: &SqlitePool, admitted: &Admitted) -> Option<String> {
     let principal = sender_principal(pool, admitted).await;
-    let runtime = super::owner_turn::engine().map(|engine| engine.runtime());
     let thread = reply_thread_ts(&admitted.event).map(|thread| (admitted.channel.as_str(), thread));
     let held = crate::supervisor::owner_commands::hold_questions(&admitted.text);
     let reply = super::owner_turn::hub_command(
         pool,
-        runtime.as_deref(),
         thread,
         Some(&principal),
         &admitted.text,

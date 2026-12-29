@@ -38,20 +38,14 @@ describe("PhoneChatPanel", () => {
     expect(panel.textContent ?? "").not.toMatch(/move here/i);
   });
 
-  it("names the standby holding the queue once the holder is unreachable", async () => {
-    const holder = fakeMachine("mach-holder", "Studio", { [DETAIL]: () => "throw", "GET /api/v1/supervisor/chat/outbox": () => "throw" });
-    const standby = fakeMachine("mach-standby", "Laptop", {
-      "GET /api/v1/supervisor/chat/outbox": () =>
-        json(200, { machineId: "mach-standby", entries: [{ requestId: "r", threadId: "thr-123", prompt: "p", originMachineId: "m", createdAt: "x", state: "queued" }] }),
-    });
+  it("says the holder is unreachable once a read finds it so", async () => {
+    const holder = fakeMachine("mach-holder", "Studio", { [DETAIL]: () => "throw" });
+    const standby = fakeMachine("mach-standby", "Laptop", {});
     render(<PhoneChatPanel chat={chatInputs([holder, standby], "mach-holder")} threadId="thr-123" variant="phone" />);
 
     await waitFor(() => expect(screen.getByTestId("phone-chat-route")).toHaveTextContent("Studio unreachable"));
     expect(lastSurface().holderUnavailableReason).toMatch(/Studio is unreachable/);
-    await act(async () => {
-      await lastSurface().client.outboxList();
-    });
-    expect(screen.getByTestId("phone-chat-route")).toHaveTextContent("Studio unreachable · 1 queued on Laptop");
+    expect(standby.requests).toEqual([]);
   });
 
   it("lists harnesses read-only", async () => {
@@ -91,12 +85,12 @@ describe("PhoneChatPanel", () => {
   });
 
   it("tells in the chat that the holder is out of reach, and hands the surface the shown bot's client", async () => {
-    const holder = fakeMachine("mach-holder", "Studio", { "GET /api/v1/supervisor/chat/outbox": () => "throw" });
+    const holder = fakeMachine("mach-holder", "Studio", { [DETAIL]: () => "throw" });
     render(<PhoneChatPanel chat={{ ...chatInputs([holder], "mach-holder"), botId: "work" }} variant="phone" fill active={false} />);
     expect(lastSurface().client.botId).toBe("work");
     expect(lastSurface().active).toBe(false);
     await act(async () => {
-      await lastSurface().client.outboxList();
+      await lastSurface().client.threadDetail("thr-123");
     });
     await waitFor(() => expect(lastSurface().feed?.map((entry) => entry.key)).toContain("route"));
     expect(lastSurface().holderUnavailableReason).not.toBeNull();
@@ -119,12 +113,17 @@ describe("PhoneChatPanel", () => {
     expect(standby.requests).toEqual([memories]);
   });
 
-  it("counts the messages held on this device with the standby's queue", async () => {
+  it("counts the messages held on this device", async () => {
     const held = { session: "default", text: "ship it", request: { kind: "submit", requestId: "h1", params: { text: "ship it" } } };
     window.localStorage.setItem("ferryx.supervisorPane.outbox.default", JSON.stringify([held]));
-    const holder = fakeMachine("mach-holder", "Studio", { "GET /api/v1/supervisor/chat/outbox": () => "throw" });
-    const presence = renderHook(() => usePhoneChatPresence());
-    render(<PhoneChatPanel chat={chatInputs([holder], "mach-holder")} variant="phone" />);
-    await waitFor(() => expect(presence.result.current).toMatchObject({ queued: 1, queueMachineLabel: null }));
+    try {
+      const holder = fakeMachine("mach-holder", "Studio", { [DETAIL]: () => "throw" });
+      const presence = renderHook(() => usePhoneChatPresence());
+      render(<PhoneChatPanel chat={chatInputs([holder], "mach-holder")} threadId="thr-123" variant="phone" />);
+      await waitFor(() => expect(presence.result.current).toMatchObject({ queued: 1 }));
+      await waitFor(() => expect(screen.getByTestId("phone-chat-route")).toHaveTextContent("Studio unreachable · 1 waiting here"));
+    } finally {
+      window.localStorage.removeItem("ferryx.supervisorPane.outbox.default");
+    }
   });
 });

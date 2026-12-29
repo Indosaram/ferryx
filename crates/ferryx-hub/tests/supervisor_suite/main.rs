@@ -33,6 +33,7 @@ mod finish;
 mod lifecycle;
 mod memory;
 mod memory_import;
+mod pane_dispatch;
 mod paired_lane;
 mod receipts;
 mod recovery;

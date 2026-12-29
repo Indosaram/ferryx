@@ -94,18 +94,11 @@ pub async fn http_peer_chat(
 }
 
 /// Runs `op` on `backend` as the peer machine `machine_id`. Memory ops are allowed for the
-/// hosted bot (D18); outbox ops stay machine-local (`INVALID_REQUEST`).
+/// hosted bot (D18). An older standby's chat turn, stream and outbox ops are refused
+/// `410 CHAT_TURN_RETIRED` here and never reach the hub.
 pub async fn run_for_peer(backend: &dyn ChatBackend, machine_id: String, op: ChatOp) -> Response {
-    if op.is_outbox() {
-        return supervisor_api::service_refusal(
-            &ferryx_hub::supervisor::request::RequestFailure::new(
-                "INVALID_REQUEST",
-                format!(
-                    "{} is answered on each machine, never through supervisor/peer/chat",
-                    op.name()
-                ),
-            ),
-        );
+    if op.is_retired_chat_turn() {
+        return supervisor_api::service_refusal(&ferryx_hub::supervisor_chat::ops::turn_retired());
     }
     tracing::info!(%machine_id, op = op.name(), "supervisor peer chat");
     match backend.run(op, ChatCaller::PeerMachine(machine_id)).await {

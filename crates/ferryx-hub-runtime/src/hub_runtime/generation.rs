@@ -91,15 +91,6 @@ impl Generation {
         self.supervisor.cancel_generation();
         // A command waiting for the owner is refused now, not after its wait ran out.
         ferryx_hub::supervisor::command_guard::end_owner_waits();
-        let cancelled = ferryx_hub::supervisor_chat::cancel::cancel_all_active();
-        if !ferryx_hub::supervisor_chat::drain_in_flight_turns(std::time::Duration::from_secs(5))
-            .await
-        {
-            tracing::warn!(
-                cancelled,
-                "supervisor chat in-flight turns did not finish draining within 5s during generation teardown"
-            );
-        }
         for task in &self.tasks {
             task.abort();
         }
@@ -239,22 +230,23 @@ pub fn spawn_supervisor_dispatcher(
         launch.bridge.gateway.clone(),
     );
     slot_set(&FENCE_GATE, Some(Arc::clone(&fence_gate)));
-    let mut dispatcher = ferryx_hub::supervisor::dispatcher::Dispatcher::new(
+    // Local work runs in worker panes on the agents the pane host lists; with none usable the goal
+    // waits with the reason.
+    let queue = ferryx_hub::supervisor::run_queue::RunQueue::new(
+        launch.hub.pool.clone(),
+        Arc::clone(supervisor),
+    );
+    ferryx_hub::supervisor::owner_commands::install_run_queue(queue.clone());
+    let dispatcher = ferryx_hub::supervisor::dispatcher::Dispatcher::new(
         launch.hub.pool.clone(),
         Arc::clone(supervisor),
         launch.bridge.clone(),
-        launch.bridge.clone(),
+        queue,
         ferryx_hub::agent_control::LOCAL_HOST_ID,
     )
     .with_idle_ledger(idle)
     .with_fence_gate(fence_gate)
     .with_resource_probe(Arc::new(lane_launch::DaemonResourceProbe));
-    // Local work runs in worker panes on the agents the pane host lists; with none usable the goal
-    // waits with the reason.
-    let queue =
-        ferryx_hub::supervisor::run_queue::RunQueue::new(launch.hub.pool.clone(), Arc::clone(supervisor));
-    ferryx_hub::supervisor::owner_commands::install_run_queue(queue.clone());
-    dispatcher = dispatcher.with_run_queue(queue);
     // Lanes on a paired host are launched, checked and overseen through that host.
     ferryx_hub::paired_lane::install(Arc::new(paired_lane::PairedLanes(launch.bridge.clone())));
     let wake = supervisor.dispatch_wake();
@@ -455,22 +447,6 @@ async fn chat_runtime_on_generation_open(
             tracing::debug!(code = %failure.code, "interrupted supervisor chat turns not swept")
         }
     }
-    let reap_pool = launch.hub.pool.clone();
-    tasks.push(ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            match ferryx_hub::supervisor_chat::reap_stale_turns(&reap_pool).await {
-                Ok(0) => {}
-                Ok(reaped) => tracing::info!(reaped, "stale supervisor chat turns reaped"),
-                Err(failure) => {
-                    tracing::debug!(code = %failure.code, "stale supervisor chat turns not reaped")
-                }
-            }
-        }
-    })));
     let memory = super::memory_sync::on_generation_open(&launch.hub.pool, bot).await;
     tasks.push(super::chat_events::spawn(Arc::clone(
         launch.server.remote_state(),

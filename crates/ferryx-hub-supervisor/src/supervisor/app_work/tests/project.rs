@@ -666,58 +666,6 @@ async fn a_number_is_read_as_of_its_receipt() {
     }
 }
 
-/// An app turn that fails after its core started work answers with that work, not with a failure
-/// that asks the owner to send the message again.
-#[tokio::test]
-async fn a_failed_app_turn_names_the_work_it_started() {
-    use crate::supervisor::fake_core_host;
-    use crate::supervisor::transcript::{converse, Converse, ConverseInput, CoreAppTurn, Flights};
-    let pool = owner_pool().await;
-    let (core, host, _data) = fake_core_host::core(&pool).await;
-    host.hold("README");
-    let input = ConverseInput {
-        text: "fix the README".into(),
-        mentions: Vec::new(),
-        request_id: "req-broken1".into(),
-        question_id: None,
-    };
-    let engine = CoreAppTurn {
-        core,
-        pool: pool.clone(),
-        input: input.clone(),
-    };
-    let flights = Flights::default();
-    let ctx = Converse {
-        pool: &pool,
-        engine: &engine,
-        adapter: ChannelProvider::PHONE,
-        rules: None,
-        flights: &flights,
-        now: &|| 7_i64,
-        changed: &|| {},
-        learning: None,
-    };
-    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
-    let tools = t21_tools(&pool);
-    let breaks = async {
-        host.asked().await;
-        let turn = runtime.turns().only_live();
-        let submitted = tools.handle(app(Some(turn), submit())).await.unwrap();
-        host.fail_held();
-        submitted["receipt"]["goal_id"].as_str().unwrap().to_owned()
-    };
-    let (done, goal_id) = tokio::join!(converse(&ctx, &input), breaks);
-    let done = done.unwrap();
-    assert!(done["reply"].to_string().contains(&goal_id), "{done}");
-    let open: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM owner_answer_obligations WHERE answered_at IS NULL",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(open, 0, "it does not run again");
-}
-
 /// A turn that asked the owner something and is run again asks anew: the core does not return the
 /// reply that showed the question its first run took back.
 #[tokio::test]

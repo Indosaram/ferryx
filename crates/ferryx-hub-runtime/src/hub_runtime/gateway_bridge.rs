@@ -352,19 +352,15 @@ impl SupervisorGatewayBridge for HubSupervisorGatewayBridge {
             )
             .route(
                 "/api/v1/supervisor/chat/threads/{id}/stream",
-                get(supervisor_chat_api::http_resume_stream),
+                get(supervisor_chat_api::http_chat_turn_retired),
             )
             .route(
                 "/api/v1/supervisor/chat/threads/{id}/turns",
-                post(supervisor_chat_api::http_send_turn).layer(
-                    axum::extract::DefaultBodyLimit::max(
-                        ferryx_hub_proto::supervisor_chat::SEND_TURN_BODY_MAX,
-                    ),
-                ),
+                post(supervisor_chat_api::http_chat_turn_retired),
             )
             .route(
                 "/api/v1/supervisor/chat/threads/{id}/turns/{requestId}/cancel",
-                post(supervisor_chat_api::http_cancel_turn),
+                post(supervisor_chat_api::http_chat_turn_retired),
             )
             .route(
                 "/api/v1/supervisor/chat/threads/{id}/continue",
@@ -372,7 +368,7 @@ impl SupervisorGatewayBridge for HubSupervisorGatewayBridge {
             )
             .route(
                 "/api/v1/supervisor/chat/outbox",
-                get(supervisor_chat_api::http_outbox_list),
+                get(supervisor_chat_api::http_chat_turn_retired),
             )
             .route(
                 "/api/v1/supervisor/chat/pane",
@@ -384,7 +380,7 @@ impl SupervisorGatewayBridge for HubSupervisorGatewayBridge {
             )
             .route(
                 "/api/v1/supervisor/chat/outbox/{requestId}",
-                delete(supervisor_chat_api::http_outbox_discard),
+                delete(supervisor_chat_api::http_chat_turn_retired),
             )
             .route(
                 "/api/v1/supervisor/harnesses",

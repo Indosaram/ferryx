@@ -1007,7 +1007,7 @@ mod tests {
         }
         let answer = view(&pool, Ok(harnesses.to_vec())).await.unwrap();
         assert_eq!(answer["bins"], json!([]));
-        let left = crate::supervisor::fap_host::load_bins(&pool).await.unwrap();
+        let left = crate::supervisor::harness_bins::load_bins(&pool).await.unwrap();
         assert_eq!(left.keys().collect::<Vec<_>>(), [shipped]);
     }
 

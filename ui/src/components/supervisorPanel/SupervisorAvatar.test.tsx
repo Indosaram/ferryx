@@ -34,14 +34,15 @@ describe("SupervisorAvatar", () => {
 
     act(() => {
       observeSupervisorChatEvent("bot-live", {
-        kind: "activityChanged",
+        kind: "turnUser",
         threadId: "t1",
         turnId: "u1",
-        state: "running_tool",
-        label: "bash",
+        requestId: "r1",
+        content: "status?",
+        createdAt: "2026-12-25T00:00:00Z",
       });
     });
-    expect(screen.getByTestId("supervisor-avatar")).toHaveAttribute("data-mood", "working");
+    expect(screen.getByTestId("supervisor-avatar")).toHaveAttribute("data-mood", "thinking");
   });
 
   it("shares a single requestAnimationFrame clock and parks offscreen avatars via IntersectionObserver", () => {

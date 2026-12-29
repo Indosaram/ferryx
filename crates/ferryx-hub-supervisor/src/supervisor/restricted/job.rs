@@ -60,7 +60,7 @@ pub async fn job_program(pool: &SqlitePool) -> Option<(String, String)> {
         }
     };
     let harness = ferryx_hub_proto::harness::host_harness(&agent);
-    let registered = match crate::supervisor::fap_host::current_bins(pool).await {
+    let registered = match crate::supervisor::harness_bins::current_bins(pool).await {
         Ok(bins) => bins.get(&harness).cloned(),
         Err(error) => {
             tracing::warn!(%error, "the registered agent programs were not read");

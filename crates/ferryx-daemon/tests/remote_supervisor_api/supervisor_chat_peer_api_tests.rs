@@ -262,25 +262,28 @@ async fn a_standby_answers_supervisor_standby_naming_its_holder() {
 }
 
 #[tokio::test]
-async fn a_malformed_body_or_a_per_machine_op_is_400() {
+async fn a_malformed_body_is_400_and_an_outbox_op_is_retired() {
     let gateway = Gateway::start().await;
     serve_test_hub().await;
     let token = gateway.machine_peer_token("mach-standby");
 
     let mut answers = Vec::new();
-    for body in [
-        "not json",
-        r#"{"op":"explode"}"#,
-        r#"{"op":"outboxList"}"#,
-        r#"{"op":"outboxDiscard","requestId":"req-1"}"#,
+    for (body, want) in [
+        ("not json", (400, "INVALID_REQUEST")),
+        (r#"{"op":"explode"}"#, (400, "INVALID_REQUEST")),
+        (r#"{"op":"outboxList"}"#, (410, ferryx_hub::supervisor_chat::ops::CHAT_TURN_RETIRED)),
+        (
+            r#"{"op":"outboxDiscard","requestId":"req-1"}"#,
+            (410, ferryx_hub::supervisor_chat::ops::CHAT_TURN_RETIRED),
+        ),
     ] {
-        answers.push((body, gateway.post(&token, body).await));
+        answers.push((body, want, gateway.post(&token, body).await));
     }
     crate::hub_runtime::chat_dispatch::use_test_stores(None);
 
-    for (body, (status, _, answer)) in answers {
-        assert_eq!(status, 400, "{body}: {answer}");
-        assert_eq!(answer["error"]["code"], "INVALID_REQUEST", "{body}");
+    for (body, (want_status, want_code), (status, _, answer)) in answers {
+        assert_eq!(status, want_status, "{body}: {answer}");
+        assert_eq!(answer["error"]["code"], want_code, "{body}");
     }
     gateway.stop().await;
 }
@@ -340,12 +343,15 @@ async fn peer_chat_accepts_memory_ops_for_hosted_bot_and_refuses_foreign_bot_409
         .await;
     assert_eq!(status, 200, "{forgotten}");
 
-    // Outbox ops are still refused on `/peer/chat` for the hosted bot.
+    // An outbox op is refused as retired on `/peer/chat` for the hosted bot too.
     let (status, _, outbox_refusal) = gateway
         .post(&token, r#"{"op":"outboxList","supervisorId":"work"}"#)
         .await;
-    assert_eq!(status, 400, "{outbox_refusal}");
-    assert_eq!(outbox_refusal["error"]["code"], "INVALID_REQUEST");
+    assert_eq!(status, 410, "{outbox_refusal}");
+    assert_eq!(
+        outbox_refusal["error"]["code"],
+        ferryx_hub::supervisor_chat::ops::CHAT_TURN_RETIRED
+    );
 
     // Omitted `supervisorId` on peer routes addresses `"default"` -> refused 409 SUPERVISOR_NOT_HOSTED
     // when machine hosts `work`.
@@ -390,19 +396,41 @@ async fn peer_chat_accepts_memory_ops_for_hosted_bot_and_refuses_foreign_bot_409
 #[tokio::test]
 async fn the_holder_runs_a_peer_op_as_the_calling_machine() {
     let backend = Recording::default();
-    let op: ChatOp = serde_json::from_value(json!({
-        "op": "sendTurn",
-        "threadId": "thr-1",
-        "input": {"prompt": "hi", "requestId": "r-1"},
-    }))
-    .expect("op");
+    let op: ChatOp = serde_json::from_value(json!({"op": "listThreads"})).expect("op");
     let response = run_for_peer(&backend, "mach-standby".into(), op).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         *backend.0.lock().unwrap(),
         vec![(
-            "sendTurn".to_owned(),
+            "listThreads".to_owned(),
             ChatCaller::PeerMachine("mach-standby".into())
         )]
     );
+}
+
+/// An older standby's chat turn, stop, stream and outbox ops get the typed refusal and never
+/// reach the holder's hub.
+#[tokio::test]
+async fn an_older_standbys_turn_ops_are_refused_as_retired() {
+    let backend = Recording::default();
+    for raw in [
+        json!({"op": "sendTurn", "threadId": "thr-1", "input": {"prompt": "hi", "requestId": "r-1"}}),
+        json!({"op": "cancelTurn", "threadId": "thr-1", "requestId": "r-1"}),
+        json!({"op": "resumeStream", "threadId": "thr-1"}),
+        json!({"op": "outboxList"}),
+        json!({"op": "outboxDiscard", "requestId": "r-1"}),
+    ] {
+        let op: ChatOp = serde_json::from_value(raw.clone()).expect("op");
+        let response = run_for_peer(&backend, "mach-standby".into(), op).await;
+        assert_eq!(response.status(), StatusCode::GONE, "{raw}");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert!(
+            value.to_string().contains(ferryx_hub::supervisor_chat::ops::CHAT_TURN_RETIRED),
+            "{value}"
+        );
+    }
+    assert!(backend.0.lock().unwrap().is_empty());
 }

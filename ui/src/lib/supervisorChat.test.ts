@@ -9,7 +9,6 @@ import {
   createSupervisorChatClient,
   desktopChatTransport,
   encodeTurnAttachment,
-  isDeferredTurn,
   newRequestId,
   parseChatEvent,
   phoneChatRoute,
@@ -17,7 +16,6 @@ import {
   SUPERVISOR_CHAT_COMMAND,
   SUPERVISOR_CHAT_EVENT,
   SUPERVISOR_STANDBY,
-  TURN_IN_PROGRESS,
   type ChatEvent,
   type ChatOp,
 } from "./supervisorChat";
@@ -49,7 +47,7 @@ describe("desktop transport", () => {
       throw { code: "CONFLICT", message: "standby", details: { code: SUPERVISOR_STANDBY, message: "held elsewhere", holderMachineId: "m2", holderLabel: "Studio" } };
     });
     const transport = desktopChatTransport({ invoke, listen: fakeListen().listen });
-    const result = await transport.run({ op: "sendTurn", threadId: "t1", input: { prompt: "hi", requestId: "r1" } });
+    const result = await transport.run({ op: "threadDetail", threadId: "t1" });
     expect(result).toEqual({
       ok: false,
       error: { code: SUPERVISOR_STANDBY, message: "held elsewhere", status: null, holderMachineId: "m2", holderLabel: "Studio" },
@@ -109,36 +107,33 @@ describe("phone transport", () => {
       [{ op: "listThreads", query: { projectBinding: "p 1", limit: 5 } }, "GET", "/api/v1/supervisor/chat/threads?projectBinding=p+1&limit=5"],
       [{ op: "createChildThread", parentThreadId: "a/b", input: {} }, "POST", "/api/v1/supervisor/chat/threads/a%2Fb/children"],
       [{ op: "threadEvents", threadId: "t1", sinceRevision: 3 }, "GET", "/api/v1/supervisor/chat/threads/t1/events?sinceRevision=3"],
-      [{ op: "sendTurn", threadId: "t1", input: { prompt: "x" } }, "POST", "/api/v1/supervisor/chat/threads/t1/turns"],
       [{ op: "discoverHarnesses" }, "GET", "/api/v1/supervisor/harnesses/discover"],
       [{ op: "forgetMemory", memoryId: "m1" }, "DELETE", "/api/v1/supervisor/memories/m1"],
-      [{ op: "outboxDiscard", requestId: "r1" }, "DELETE", "/api/v1/supervisor/chat/outbox/r1"],
-      [{ op: "cancelTurn", threadId: "t 1", requestId: "r/1" }, "POST", "/api/v1/supervisor/chat/threads/t%201/turns/r%2F1/cancel"],
     ];
     for (const [op, method, path] of cases) expect(phoneChatRoute(op)).toMatchObject({ method, path });
     expect(phoneChatRoute({ op: "deleteHarness", harnessId: "h" })).toBeNull();
   });
 
   it("posts JSON and decodes a byte body", async () => {
-    const fetch = vi.fn<SupervisorFetch>(async () => ({ status: 202, body: new TextEncoder().encode('{"status":"running","requestId":"r1"}') }));
-    const client = createSupervisorChatClient(phoneChatTransport({ fetch, machineId: "m1", bus: createSupervisorFrameBus() }));
-    const result = await client.sendTurn("t1", { prompt: "go", requestId: "r1" });
-    expect(fetch).toHaveBeenCalledWith("/api/v1/supervisor/chat/threads/t1/turns", {
+    const fetch = vi.fn<SupervisorFetch>(async () => ({ status: 200, body: new TextEncoder().encode('{"threadId":"t1"}') }));
+    const transport = phoneChatTransport({ fetch, machineId: "m1", bus: createSupervisorFrameBus() });
+    const result = await transport.run({ op: "createThread", input: { title: "Plan" } });
+    expect(fetch).toHaveBeenCalledWith("/api/v1/supervisor/chat/threads", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt: "go", requestId: "r1" }),
+      body: JSON.stringify({ title: "Plan" }),
     });
-    expect(result.ok && isDeferredTurn(result.value)).toBe(true);
+    expect(result.ok && result.value.threadId).toBe("t1");
   });
 
   it("parses the error envelope by code and keeps the HTTP status", async () => {
     const transport = phoneChatTransport({
-      fetch: fetchReturning(409, { error: { code: TURN_IN_PROGRESS, message: "busy", details: { holderMachineId: "m9" } } }),
+      fetch: fetchReturning(409, { error: { code: SUPERVISOR_STANDBY, message: "standby", details: { holderMachineId: "m9" } } }),
       machineId: "m1",
       bus: createSupervisorFrameBus(),
     });
-    const result = await transport.run({ op: "sendTurn", threadId: "t1", input: { prompt: "x", requestId: "r" } });
-    expect(result).toEqual({ ok: false, error: { code: TURN_IN_PROGRESS, message: "busy", status: 409, holderMachineId: "m9", holderLabel: null } });
+    const result = await transport.run({ op: "threadDetail", threadId: "t1" });
+    expect(result).toEqual({ ok: false, error: { code: SUPERVISOR_STANDBY, message: "standby", status: 409, holderMachineId: "m9", holderLabel: null } });
   });
 
   it("names an unparsable refusal by status and refuses unrouted ops without fetching", async () => {
@@ -196,27 +191,24 @@ describe("phone transport", () => {
 
   it("reports a thrown fetch as OFFLINE", async () => {
     const transport = phoneChatTransport({ fetch: async () => Promise.reject(new Error("relay down")), machineId: "m1", bus: createSupervisorFrameBus() });
-    const result = await transport.run({ op: "outboxList" });
+    const result = await transport.run({ op: "listHarnesses" });
     expect(result).toMatchObject({ ok: false, error: { code: CHAT_OFFLINE, message: "Could not reach the supervisor." } });
   });
 });
 
 describe("fake transport", () => {
-  it("echoes a send, emits both turns and replays a repeated requestId", async () => {
+  it("creates a thread, reads it back and tells its watchers of its turns", async () => {
     const fake = createFakeChatTransport();
     const client = createSupervisorChatClient(fake);
-    const created = await client.createThread({ title: "Plan" });
+    const created = await fake.run({ op: "createThread", input: { title: "Plan" } });
     if (!created.ok) throw new Error(created.error.message);
     const seen = vi.fn();
     client.watchThread(created.value.threadId, seen);
-    const requestId = newRequestId();
-    const first = await client.sendTurn(created.value.threadId, { prompt: "hello", requestId });
-    const again = await client.sendTurn(created.value.threadId, { prompt: "hello", requestId });
-    expect(first.ok && !isDeferredTurn(first.value) && first.value.assistantTurn?.content).toBe("echo: hello");
-    expect(again.ok && !isDeferredTurn(again.value) && again.value.replayed).toBe(true);
-    expect(seen).toHaveBeenCalledTimes(2);
+    fake.emit({ kind: "turnUser", threadId: created.value.threadId, turnId: "u1", requestId: newRequestId(), createdAt: "2026-12-16T00:00:00Z" });
+    fake.emit({ kind: "turnUser", threadId: "another", turnId: "u2", createdAt: "2026-12-16T00:00:00Z" });
+    expect(seen).toHaveBeenCalledTimes(1);
     const detail = await client.threadDetail(created.value.threadId);
-    expect(detail.ok && detail.value.turns.length).toBe(2);
+    expect(detail.ok && detail.value.thread.title).toBe("Plan");
   });
 
   it("fails the next call once with the given code", async () => {
@@ -236,26 +228,10 @@ describe("turn attachments", () => {
     await expect(encodeTurnAttachment(file)).resolves.toEqual({ name: "shot.png", mime: "image/png", data: btoa("PNG") });
   });
 
-  it("refuses more images than the hub takes, and a file that is not an image, like the hub", async () => {
-    const fake = createFakeChatTransport();
-    await fake.run({ op: "createThread", input: { threadId: "t1" } });
-    const png = { name: "a.png", mime: "image/png", data: btoa("PNG") };
-    const tooMany = await fake.run({ op: "sendTurn", threadId: "t1", input: { prompt: "x", attachments: Array(9).fill(png) } });
-    expect(tooMany.ok ? null : tooMany.error.code).toBe("INVALID_REQUEST");
-    const pdf = await fake.run({
-      op: "sendTurn",
-      threadId: "t1",
-      input: { prompt: "x", attachments: [{ name: "a.pdf", mime: "application/pdf", data: "" }] },
-    });
-    expect(pdf.ok ? null : pdf.error.code).toBe("INVALID_REQUEST");
-    const one = await fake.run({ op: "sendTurn", threadId: "t1", input: { prompt: "x", effortOverride: "high", attachments: [png] } });
-    expect(one.ok).toBe(true);
-  });
-
   it("never passes a bare code on as the sentence to show", async () => {
     const missing = { status: 404, body: JSON.stringify({ error: { code: "NOT_FOUND", message: "NOT_FOUND" } }) };
     const transport = phoneChatTransport({ fetch: async () => missing, machineId: "m1", bus: createSupervisorFrameBus() });
-    const result = await transport.run({ op: "outboxList" });
+    const result = await transport.run({ op: "listHarnesses" });
     expect(result).toMatchObject({
       ok: false,
       error: { code: "NOT_FOUND", status: 404, message: "The supervisor couldn't answer that. Try again." },
@@ -263,26 +239,7 @@ describe("turn attachments", () => {
   });
 });
 
-describe("wave 0 streaming, cancel, and staging contracts", () => {
-  it("parses and routes turnDelta and activityChanged events", () => {
-    const delta = parseChatEvent({ kind: "turnDelta", threadId: "t1", turnId: "u1", requestId: "r1", delta: "hi", seq: 1 });
-    const activity = parseChatEvent({ kind: "activityChanged", threadId: "t1", turnId: "u1", state: "running_tool", label: "bash" });
-    expect(delta).toMatchObject({ kind: "turnDelta", seq: 1 });
-    expect(activity).toMatchObject({ kind: "activityChanged", state: "running_tool", label: "bash" });
-    expect(delta && chatEventTouchesThread(delta, "t1")).toBe(true);
-    expect(delta && chatEventTouchesThread(delta, "t2")).toBe(false);
-    expect(activity && chatEventTouchesThread(activity, "t1")).toBe(true);
-    expect(activity && chatEventTouchesThread(activity, "t2")).toBe(false);
-  });
-
-  it("answers cancelTurn", async () => {
-    const fake = createFakeChatTransport();
-    const fakeClient = createSupervisorChatClient(fake);
-    await expect(fakeClient.cancelTurn("t1", "r1")).resolves.toEqual({ ok: true, value: { cancelled: false, status: "not_running" } });
-  });
-});
-
-describe("wave 1 and wave 4 contracts (resumeStream, MCP, turnCancelled, toolCallUpdated, ErrorAction)", () => {
+describe("MCP, retired chat events and ErrorAction contracts", () => {
   it("extracts userMessage and structured ErrorAction from desktop IPC and phone HTTP errors", async () => {
     const action = { kind: "openSettings", section: "harnesses", label: "Open settings" } as const;
     const invoke = vi.fn(async () => {
@@ -339,11 +296,7 @@ describe("wave 1 and wave 4 contracts (resumeStream, MCP, turnCancelled, toolCal
     });
   });
 
-  it("maps resumeStream and listMcpServers onto camelCase phone routes and forbids phone MCP writes", () => {
-    expect(phoneChatRoute({ op: "resumeStream", threadId: "t/1", afterSeq: 7, supervisorId: "bot-a" })).toEqual({
-      method: "GET",
-      path: "/api/v1/supervisor/chat/threads/t%2F1/stream?afterSeq=7&supervisorId=bot-a",
-    });
+  it("maps listMcpServers onto a camelCase phone route and forbids phone MCP writes", () => {
     expect(phoneChatRoute({ op: "listMcpServers", supervisorId: "bot-a" })).toEqual({
       method: "GET",
       path: "/api/v1/supervisor/mcp-servers?supervisorId=bot-a",
@@ -357,46 +310,21 @@ describe("wave 1 and wave 4 contracts (resumeStream, MCP, turnCancelled, toolCal
     expect(phoneChatRoute({ op: "deleteMcpServer", id: "mcp-1" })).toBeNull();
   });
 
-  it("parses and routes turnCancelled and toolCallUpdated events", () => {
-    const cancelled = parseChatEvent({
-      kind: "turnCancelled",
-      threadId: "t1",
-      parentThreadId: "p1",
-      turnId: "u1",
-      assistantTurnId: "a1",
-      requestId: "r1",
-      partialContent: "partial",
-      createdAt: "2026-12-25T00:00:00Z",
-    });
-    const tool = parseChatEvent({
-      kind: "toolCallUpdated",
-      threadId: "t1",
-      turnId: "a1",
-      requestId: "r1",
-      callId: "c1",
-      name: "bash",
-      status: "running",
-      summary: "cargo test",
-      seq: 2,
-    });
-    expect(cancelled).toMatchObject({ kind: "turnCancelled", assistantTurnId: "a1" });
-    expect(tool).toMatchObject({ kind: "toolCallUpdated", callId: "c1", name: "bash" });
-    expect(cancelled && chatEventTouchesThread(cancelled, "t1")).toBe(true);
-    expect(cancelled && chatEventTouchesThread(cancelled, "p1")).toBe(true);
-    expect(cancelled && chatEventTouchesThread(cancelled, "other")).toBe(false);
-    expect(tool && chatEventTouchesThread(tool, "t1")).toBe(true);
-    expect(tool && chatEventTouchesThread(tool, "other")).toBe(false);
+  it("reads only stored turns and memory changes as chat events", () => {
+    for (const kind of ["turnDelta", "activityChanged", "turnCancelled", "toolCallUpdated", "outboxChanged"]) {
+      expect(parseChatEvent({ kind, threadId: "t1", turnId: "u1" })).toBeNull();
+    }
+    const error = parseChatEvent({ kind: "turnError", threadId: "t1", parentThreadId: "p1", error: "boom", createdAt: "2026-12-25T00:00:00Z" });
+    expect(error && chatEventTouchesThread(error, "t1")).toBe(true);
+    expect(error && chatEventTouchesThread(error, "p1")).toBe(true);
+    expect(error && chatEventTouchesThread(error, "other")).toBe(false);
+    const memory = parseChatEvent({ kind: "memoryChanged", applied: 1 });
+    expect(memory && chatEventTouchesThread(memory, "t1")).toBe(false);
   });
 
-  it("supports resumeStream and MCP server CRUD on fake transport", async () => {
+  it("supports MCP server CRUD on fake transport", async () => {
     const fake = createFakeChatTransport();
     const client = createSupervisorChatClient(fake);
-
-    const resume = await client.resumeStream("t1", 3);
-    expect(resume).toEqual({
-      ok: true,
-      value: { state: "idle", streamId: null, requestId: null, turnId: null, lastSeq: 3, frames: [], gap: false },
-    });
 
     const created = await client.upsertMcpServer({
       name: "linear",
