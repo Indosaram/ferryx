@@ -76,6 +76,7 @@ pub use setup::{
     SLACK_TEAM_UNRESOLVED,
 };
 
+pub mod agent_home;
 pub mod bridge;
 pub mod checkpoint;
 pub mod cli;

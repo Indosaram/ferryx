@@ -8,11 +8,12 @@
 //! repository) keeps the agent's own question.
 //!
 //! B2-2: a pane run for someone other than the owner starts with none of the owner's own agent
-//! configuration beyond the login (his global MCP servers, extensions, skills); an agent that
-//! cannot keep the hub's own MCP servers that way is refused, never started with his.
+//! configuration beyond the login (his global MCP servers, extensions, skills): maho on the hub's
+//! private agent folder, with the hub's own MCP servers and its conversations where the owner's
+//! are kept.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ferryx_hub::supervisor::pane_host::{
@@ -21,8 +22,9 @@ use ferryx_hub::supervisor::pane_host::{
 use ferryx_hub_runtime::hub_runtime::pane_profile;
 use ferryx_hub_supervisor::supervisor::pane_host::tests::FakeHost;
 use ferryx_hub::supervisor::orchestration::McpServer;
+use ferryx_hub_runtime::hub_runtime::agent_home::AGENT_HOME_DIR;
 use ferryx_terminal_runtime::launch_startup::{
-    launch_capability_for_agent, translate_launch_profile, AGENT_LAUNCH_UNSUPPORTED,
+    launch_capability_for_agent, translate_launch_profile,
 };
 
 fn launch(cwd: &Path, role: PaneRole, memory: AgentMemory) -> PaneLaunch {
@@ -46,20 +48,22 @@ fn launch(cwd: &Path, role: PaneRole, memory: AgentMemory) -> PaneLaunch {
     }
 }
 
-/// What the daemon starts maho with for `launch`.
-fn maho_launch(launch: &PaneLaunch) -> Result<Vec<String>, &'static str> {
+/// What the daemon starts maho with for `launch`: its arguments and its variables.
+fn maho_launch(launch: &PaneLaunch) -> (Vec<String>, BTreeMap<String, String>) {
     let profile = pane_profile(launch).expect("a role pane has a launch profile");
     let record = launch_capability_for_agent("maho").expect("maho was probed");
-    translate_launch_profile(
+    let args = translate_launch_profile(
         "maho",
         &profile,
         Some(&record),
         Some(Path::new("/hub/mcp.json")),
     )
+    .expect("maho starts with this profile");
+    (args, profile.env)
 }
 
 fn maho_args(launch: &PaneLaunch) -> Vec<String> {
-    maho_launch(launch).expect("maho starts with this profile")
+    maho_launch(launch).0
 }
 
 #[tokio::test]
@@ -92,6 +96,23 @@ async fn a_pane_in_a_folder_the_hub_made_starts_without_the_folder_question() {
         PaneRole::Worker,
         AgentMemory::Folder,
     ));
+    // B2-2: a channel session with the hub's tools, and the owner's own work beside it.
+    let channel_folder = role_root.join("channels").join("c1");
+    let mut channel = launch(
+        &channel_folder,
+        PaneRole::Channel,
+        AgentMemory::Session("channel:C1".to_owned()),
+    );
+    channel.mcp_servers = vec![McpServer {
+        name: "ferryx-supervisor".to_owned(),
+        command: "/hub/ferryx".to_owned(),
+        args: Vec::new(),
+        env: Vec::new(),
+    }];
+    let (channel_args, channel_env) = maho_launch(&channel);
+    let mut owner_work = launch(&root.path().join("repo"), PaneRole::Worker, AgentMemory::Folder);
+    owner_work.mcp_servers = channel.mcp_servers.clone();
+    let (owner_args, owner_env) = maho_launch(&owner_work);
     pane_host::install(None);
 
     // `--approve`: maho's per-run trust, observed to start it in such a folder without the
@@ -110,36 +131,30 @@ async fn a_pane_in_a_folder_the_hub_made_starts_without_the_folder_question() {
         !worker.iter().any(|arg| arg == "--approve"),
         "a pane in the owner's own folder keeps the agent's question: {worker:?}"
     );
+
+    // The channel pane starts with the hub's tools on the private agent folder, where the
+    // owner's global MCP servers, extensions and skills do not exist, and keeps its conversations
+    // where the owner's are, so every transcript reader finds them.
+    let private = role_root.join(AGENT_HOME_DIR).join("maho");
+    let owner_agent = ferryx_hub::meta::supervisor::agent_dir().expect("the owner's agent folder");
+    let folder = |name: &str| channel_env.get(name).map(PathBuf::from);
+    for name in ["MAHO_CODING_AGENT_DIR", "SENPI_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR"] {
+        assert_eq!(folder(name), Some(private.clone()), "{name}: {channel_env:?}");
+    }
+    assert_eq!(
+        folder("MAHO_CODING_AGENT_SESSION_DIR"),
+        Some(ferryx_scope::agent_discovery::pi_session_dir(
+            &owner_agent,
+            &channel_folder.to_string_lossy()
+        ))
+    );
+    assert!(
+        channel_args.iter().any(|arg| arg == "--no-approve")
+            && channel_args.iter().any(|arg| arg == "--mcp-config"),
+        "{channel_args:?}"
+    );
+    // The owner's own work keeps his configuration.
+    assert!(!owner_env.contains_key("MAHO_CODING_AGENT_DIR"), "{owner_env:?}");
+    assert!(!owner_args.iter().any(|arg| arg == "--no-approve"), "{owner_args:?}");
 }
 
-#[test]
-fn a_pane_for_someone_else_starts_without_the_owners_own_agent_configuration() {
-    let root = tempfile::tempdir().unwrap();
-    // A webhook session: no tools, no memory that outlives the pane.
-    let webhook = maho_args(&launch(root.path(), PaneRole::Channel, AgentMemory::Off));
-    for flag in ["--no-mcp", "--no-extensions", "--no-skills"] {
-        assert!(
-            webhook.iter().any(|arg| arg == flag),
-            "the owner's global {flag} stays out of a webhook pane: {webhook:?}"
-        );
-    }
-    // A channel session with the hub's tools: maho cannot keep them while leaving out the owner's
-    // global MCP servers, so it is refused rather than started with his.
-    let mut channel = launch(
-        root.path(),
-        PaneRole::Channel,
-        AgentMemory::Session("channel:C1".to_owned()),
-    );
-    channel.mcp_servers = vec![McpServer {
-        name: "ferryx-supervisor".to_owned(),
-        command: "/hub/ferryx".to_owned(),
-        args: Vec::new(),
-        env: Vec::new(),
-    }];
-    assert_eq!(maho_launch(&channel), Err(AGENT_LAUNCH_UNSUPPORTED));
-    // The owner's own work keeps his configuration.
-    let mut owner = launch(root.path(), PaneRole::Worker, AgentMemory::Folder);
-    owner.mcp_servers = channel.mcp_servers.clone();
-    let args = maho_args(&owner);
-    assert!(!args.iter().any(|arg| arg == "--no-mcp"), "{args:?}");
-}
