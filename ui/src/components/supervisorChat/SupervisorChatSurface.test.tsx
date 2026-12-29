@@ -142,7 +142,7 @@ it("changes the open session's model from the header picker", async () => {
             images: true, models: [{ id: "a/one", name: "One" }, { id: "a/two", name: "Two" }],
           },
         ];
-        return { ok: true, value: { harnesses } } as ChatResult<ChatAnswer<O>>;
+        return { ok: true, value: { harnesses } } as unknown as ChatResult<ChatAnswer<O>>;
       }
       return holder.transport.run(op);
     },
