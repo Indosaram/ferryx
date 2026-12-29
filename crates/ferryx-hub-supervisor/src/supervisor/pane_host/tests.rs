@@ -45,6 +45,10 @@ pub struct FakeState {
     pub scripted: Option<Script>,
     /// The agent goes on working after its interrupt key: the turn does not end by it.
     pub interrupt_ignored: bool,
+    /// The interrupt call itself fails (a control conflict, a menu the observer cannot read).
+    pub interrupt_fails: bool,
+    /// The open question changes just before an answer reaches it, so the answer is refused.
+    pub prompt_changes_on_answer: bool,
 }
 
 /// A scripted pane agent: the outcome of one handed message's text.
@@ -275,6 +279,16 @@ impl PaneHost for FakeHost {
         request_id: &str,
     ) -> Result<(), PaneError> {
         let mut state = self.state();
+        if state.prompt_changes_on_answer {
+            // The agent replaced its question between the read and the answer.
+            if let Some(open) = state
+                .panes
+                .get_mut(session_id)
+                .and_then(|reading| reading.prompt.as_mut())
+            {
+                open.id = format!("{}-next", open.id);
+            }
+        }
         let reading = state
             .panes
             .get_mut(session_id)
@@ -297,6 +311,12 @@ impl PaneHost for FakeHost {
         state
             .interrupts
             .push((session_id.to_owned(), request_id.to_owned()));
+        if state.interrupt_fails {
+            return Err(PaneError::new(
+                "CONTROL_CONFLICT",
+                "the pane refused the stop",
+            ));
+        }
         if !state.interrupt_ignored {
             state
                 .results

@@ -195,6 +195,16 @@ async fn closing_twice_closes_once() {
     );
 }
 
+/// M1: a worker whose interrupt call fails is still closed as a stop.
+#[tokio::test]
+async fn a_worker_whose_interrupt_fails_is_still_closed_as_a_stop() {
+    let (launcher, host, _dir) = setup().await;
+    let pane = started(start(&launcher, spec("run-1"), "do it").await);
+    host.state().interrupt_fails = true;
+    pane.stop().await.unwrap();
+    assert_eq!(host.state().stopped, [pane.session_id().to_owned()]);
+}
+
 /// A worker stop is a stop of the pane's work: the close asks the daemon to end what the agent
 /// started too, while a finished pane closes as an ordinary close.
 #[tokio::test]

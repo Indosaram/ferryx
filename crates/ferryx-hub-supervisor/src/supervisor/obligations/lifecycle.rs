@@ -572,7 +572,7 @@ async fn give_up_spent(pool: &SqlitePool, now: DateTime<Utc>) -> Result<()> {
     let spent: Vec<super::Obligation> = sqlx::query_as(
         "SELECT * FROM owner_answer_obligations
           WHERE answered_at IS NULL AND resume_json IS NOT NULL
-            AND turn_status IN (?, 'queued', 'running')
+            AND turn_status IN (?, 'queued', 'running', 'question')
             AND julianday(retry_at) <= julianday(?)
             AND (attempts >= ? OR julianday(admitted_at) <= julianday(?))
           ORDER BY id",
@@ -631,7 +631,7 @@ pub async fn settle_cut_off(pool: &SqlitePool) -> Result<()> {
     let rows: Vec<RequestId> = sqlx::query_as(
         "SELECT adapter, source_message_id FROM owner_answer_obligations
           WHERE answered_at IS NULL AND resume_json IS NOT NULL
-            AND turn_status IN ('queued', 'running')",
+            AND turn_status IN ('queued', 'running', 'question')",
     )
     .fetch_all(pool)
     .await?;
@@ -661,7 +661,7 @@ async fn claim(pool: &SqlitePool, now: DateTime<Utc>, commands_only: bool) -> Re
                 request_text, resume_json
            FROM owner_answer_obligations
           WHERE answered_at IS NULL AND resume_json IS NOT NULL
-            AND turn_status IN (?, 'queued', 'running')
+            AND turn_status IN (?, 'queued', 'running', 'question')
             AND julianday(retry_at) <= julianday(?) AND julianday(admitted_at) > julianday(?)
           ORDER BY id",
     )

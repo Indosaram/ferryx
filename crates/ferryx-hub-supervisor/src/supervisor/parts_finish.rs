@@ -816,14 +816,15 @@ impl Finisher {
                 super::run_queue::NO_PANES
             ));
         };
-        let stopped = match launcher
+        // Keys that could not be sent leave the close to end the work.
+        if let Err(error) = launcher
             .host()
             .interrupt(&session, &format!("{run_id}:stop"))
             .await
         {
-            Ok(()) => launcher.stop(&session).await,
-            Err(error) => Err(error),
-        };
+            tracing::warn!(%error, run_id, "a left run's interrupt failed; its pane is closed anyway");
+        }
+        let stopped = launcher.stop(&session).await;
         Ok(match stopped {
             Ok(()) => {
                 self.note_state(run_id, "closed").await?;

@@ -406,11 +406,14 @@ impl RunQueue {
         .await
         .map_err(|error| error.to_string())?;
         let request = request.unwrap_or_else(|| session.to_owned());
-        launcher
+        // Keys that could not be sent leave the close to end the work.
+        if let Err(error) = launcher
             .host()
             .interrupt(session, &format!("{request}:stop"))
             .await
-            .map_err(|error| error.to_string())?;
+        {
+            tracing::warn!(%error, session, "a worker's interrupt failed; its pane is closed anyway");
+        }
         launcher
             .stop(session)
             .await
@@ -1792,14 +1795,15 @@ impl RunQueue {
         };
         let ended = match outcome {
             TurnOutcome::Running => {
-                let stopped = match launcher
+                // Keys that could not be sent leave the close to end the work.
+                if let Err(error) = launcher
                     .host()
                     .interrupt(session, &format!("{request}:stop"))
                     .await
                 {
-                    Ok(()) => launcher.stop(session).await,
-                    Err(error) => Err(error),
-                };
+                    tracing::warn!(%error, run_id, "a left run's interrupt failed; its pane is closed anyway");
+                }
+                let stopped = launcher.stop(session).await;
                 if let Err(error) = stopped {
                     tracing::warn!(%error, run_id, "a run left by an earlier process was not stopped");
                     return self.unconfirmed_left(run_id, goal_id).await;
