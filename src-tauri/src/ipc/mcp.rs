@@ -636,12 +636,17 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                                 format!("browser tab `{browser_id}` not found"),
                             )
                         })?;
-                    let overview = crate::browser::agent::service::agent_overview();
-                    let reclaimed = overview.reclaimed_tabs.iter().any(|id| id == &browser_id);
-                    let leased = overview
-                        .leases
-                        .iter()
-                        .any(|lease| lease.browser_id == browser_id);
+                    crate::browser::agent::service::ensure_loaded()
+                        .await
+                        .map_err(ipc_to_mcp)?;
+                    let (reclaimed, leased) = {
+                        let service = crate::browser::agent::service::SERVICE.lock();
+                        let now = std::time::Instant::now();
+                        (
+                            service.state.is_reclaimed(&browser_id),
+                            service.state.lease_holder(&browser_id, now).is_some(),
+                        )
+                    };
                     let status = if reclaimed { "pending" } else { "idle" };
                     Ok(McpToolCallResult::ok_json(&json!({
                         "browserId": session.browser_id,
@@ -1046,7 +1051,7 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                             Ok(Ok(resp)) => resp,
                             Ok(Err(err)) => {
                                 return Err(crate::mcp::tools_ask_user::map_ask_user_error(
-                                    &err.code,
+                                    &err.code.to_string(),
                                     err.message,
                                 ));
                             }
@@ -1059,7 +1064,7 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                         }
                     } else {
                         daemon.send_request_one_shot(req).await.map_err(|err| {
-                            crate::mcp::tools_ask_user::map_ask_user_error(&err.code, err.message)
+                            crate::mcp::tools_ask_user::map_ask_user_error(&err.code.to_string(), err.message)
                         })?
                     };
                     match resp {
@@ -1070,7 +1075,7 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                             Ok(McpToolCallResult::ok_json(&formatted))
                         }
                         DaemonResponse::Error { code, message, .. } => Err(
-                            crate::mcp::tools_ask_user::map_ask_user_error(&code, message),
+                            crate::mcp::tools_ask_user::map_ask_user_error(code.as_deref().unwrap_or_default(), message),
                         ),
                         _ => Err(McpToolError::internal(
                             "UNEXPECTED_RESPONSE",
