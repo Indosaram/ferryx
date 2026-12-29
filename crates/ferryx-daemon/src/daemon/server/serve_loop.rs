@@ -1497,9 +1497,6 @@ impl DaemonServer {
             }
         }
 
-        // Until the role panes an earlier run left are known, every pane counts as one the hub
-        // may resume: no queued send fails as if its pane were gone.
-        ferryx_agent_control::resume_hold::holds().begin_loading();
         if handover_from.is_none() {
             self.restore_remote_sessions_at(self.remote_sessions_path.clone())
                 .await?;
@@ -1529,6 +1526,9 @@ impl DaemonServer {
         for session_id in self.terminal_service.list_sessions() {
             self.remote_state.agent_events.note_adopted(&session_id);
         }
+        // Until the role panes an earlier run left are known, every pane counts as one the hub
+        // may resume: no queued send fails as if its pane were gone.
+        ferryx_agent_control::resume_hold::holds().begin_loading();
         self.session_service.hold_role_panes_for_resume().await;
 
         // Both platform listeners share this call site: unix binds the socket path, every other

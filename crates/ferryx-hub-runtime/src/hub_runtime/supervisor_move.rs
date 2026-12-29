@@ -21,6 +21,21 @@ pub const ROLE_PANES_RUNNING: &str = "ROLE_PANES_RUNNING";
 /// How often a fenced holder tries again to stop the role panes that would not stop.
 pub const FENCE_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// What stopping the role panes answers on this test thread, in place of the daemon.
+#[cfg(any(test, feature = "test-support"))]
+pub type TestStop = Arc<dyn Fn() -> Vec<(String, String)> + Send + Sync>;
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static TEST_STOP: std::cell::RefCell<Option<TestStop>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Replaces the daemon's role pane stop on this test thread (`None` restores it).
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_test_stop(stop: Option<TestStop>) {
+    TEST_STOP.with(|slot| *slot.borrow_mut() = stop);
+}
+
 fn role_pane_host() -> Option<Arc<dyn ferryx_remote_gateway::machine_backend::MachineDaemonBackend>> {
     let launch = supervisor_launch()?;
     let services = launch.server.remote_state().machine_services.clone()?;
@@ -30,6 +45,10 @@ fn role_pane_host() -> Option<Arc<dyn ferryx_remote_gateway::machine_backend::Ma
 /// Stops every role pane of this daemon and keeps new ones from starting. Returns the panes that
 /// still run, with why.
 pub async fn stop_role_panes() -> Vec<(String, String)> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(stop) = TEST_STOP.with(|stop| stop.borrow().clone()) {
+        return stop();
+    }
     let Some(host) = role_pane_host() else {
         return Vec::new();
     };
@@ -121,12 +140,13 @@ pub fn fence_until_stopped(unstopped: Vec<(String, String)>) {
     }));
 }
 
-/// What a hub start does for the pane sessions a previous hub process or daemon left: their
-/// guards are taken over and renewed for this hub, and each session whose pane is gone is resumed
-/// from its stored conversation (in the pane's own session id, see the daemon's `role_panes`).
-/// Returns the sessions that could not be resumed now, with why; each is retried by its next
-/// message under the session's backoff, and its owner is told after repeated failures. `Err`:
-/// the stored sessions could not be read, and none was resumed.
+/// What a hub generation does at its start, once its pane sessions exist (decision A: SpsCore
+/// calls it after the reconcile): the guards of the panes an earlier hub process or daemon
+/// launched are taken over and renewed for this hub, and each session whose pane is gone is
+/// resumed from its stored conversation (into the pane's own session id, see the daemon's
+/// `role_panes`) or, failing that, started seeded from its records. A live pane is left as it
+/// is. Returns the sessions not resumed now, with why; the next message retries each under the
+/// session's backoff. `Err`: the stored sessions could not be read, and none was resumed.
 pub async fn resume_role_panes(
     sessions: &ferryx_hub::supervisor::pane_session::PaneSessions,
 ) -> Result<
@@ -134,17 +154,15 @@ pub async fn resume_role_panes(
     ferryx_hub::supervisor::pane_session::SessionError,
 > {
     use ferryx_hub::supervisor::pane_session::{Demand, SessionState};
+    // Each returned session is logged by `adopt_guards`; its next message starts a new guard.
+    sessions.adopt_guards().await?;
     let mut failed = Vec::new();
-    for session in sessions.adopt_guards().await? {
-        tracing::warn!(%session, "a supervisor pane's guard was not renewed; its governed commands stay refused");
-    }
-    for (pane, error) in sessions.launcher().renew_all().await {
-        tracing::warn!(%pane, %error, "a supervisor pane's guard was not renewed");
-    }
-    let rows = sessions.list().await?;
-    for row in rows {
+    for row in sessions.list().await? {
         if row.pane.is_none()
-            || matches!(row.state, SessionState::Retired | SessionState::Refused)
+            || matches!(
+                row.state,
+                SessionState::Retired | SessionState::Refused | SessionState::Stopped
+            )
         {
             continue;
         }
@@ -152,8 +170,9 @@ pub async fn resume_role_panes(
             .ensure(
                 &row.session,
                 Demand {
-                    idle: true,
+                    idle: false,
                     fresh_process: false,
+                    start: false,
                 },
             )
             .await;

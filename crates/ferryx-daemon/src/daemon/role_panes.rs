@@ -25,7 +25,7 @@ use ferryx_agent_control_proto::LaunchRole;
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use sha2::{Digest as _, Sha256};
 
-use crate::daemon::launch_profiles::{conversation_file, conversation_of};
+use crate::daemon::launch_profiles::{conversation_file, conversation_of, startup_agent_id};
 use crate::daemon::protocol::TerminalStartup;
 use crate::daemon::proxy::legacy_peer_liveness::{probe_process, Liveness};
 
@@ -68,6 +68,39 @@ tokio::task_local! {
 /// conversation. The hub's `PaneHost` wraps every launch in it.
 pub async fn hub_launch<F: std::future::Future>(spawn: F) -> F::Output {
     HUB_LAUNCH.scope((), spawn).await
+}
+
+/// Whether `request` is the supervisor's launch of one of its panes: only the hub builds a spawn
+/// with a role profile (`DaemonBridge::launch`). The UI's resume of an exited pane carries none.
+pub fn is_role_launch(request: &ferryx_agent_control_proto::AgentControlOp) -> bool {
+    matches!(
+        request,
+        ferryx_agent_control_proto::AgentControlOp::Spawn {
+            profile: Some(profile),
+            ..
+        } if is_role(profile.role)
+    )
+}
+
+/// The agent and conversation `startup` resumes: a resume startup, or a launch whose arguments
+/// begin with the agent's own resume arguments and the conversation (`DaemonBridge::launch`).
+pub fn resumed_conversation(startup: Option<&TerminalStartup>) -> Option<(String, String)> {
+    let startup = startup?;
+    if let Some((agent, id)) = conversation_of(startup) {
+        return Some((agent.to_owned(), id.to_owned()));
+    }
+    let TerminalStartup::AgentLaunch { args, .. } = startup else {
+        return None;
+    };
+    let agent = startup_agent_id(Some(startup))?;
+    let spec = crate::agent_detect::registry::by_id(agent)?;
+    let flags = spec.resume_args.len();
+    let resumes = args.len() > flags
+        && args
+            .iter()
+            .zip(spec.resume_args)
+            .all(|(arg, flag)| arg == flag);
+    resumes.then(|| (agent.to_owned(), args[flags].clone()))
 }
 
 fn is_hub_launch() -> bool {
@@ -289,9 +322,11 @@ impl RolePanes {
     /// The session id a resume of `startup`'s conversation takes: that of the recorded pane it
     /// replaces, so what was queued for that pane reaches it.
     pub async fn resume_session_id(&self, startup: Option<&TerminalStartup>) -> Option<String> {
-        let key = startup
-            .and_then(conversation_of)
-            .map(|(agent, id)| conversation_file(agent, id))?;
+        if !is_hub_launch() {
+            return None;
+        }
+        let key = resumed_conversation(startup)
+            .map(|(agent, id)| conversation_file(&agent, &id))?;
         let panes = self.clone();
         let records = ferryx_foundation::blocking::run_blocking(move || {
             panes
@@ -320,7 +355,7 @@ impl RolePanes {
         let Some(role) = role.filter(|role| is_role(*role)) else {
             return Ok(None);
         };
-        let resumed = startup.and_then(conversation_of);
+        let resumed = resumed_conversation(startup);
         if resumed.is_some() && !is_hub_launch() {
             return Err(refused(
                 ROLE_PANE_HUB_ONLY,
@@ -333,7 +368,7 @@ impl RolePanes {
                 "this computer does not run the supervisor now",
             ));
         }
-        let agent = crate::daemon::launch_profiles::startup_agent_id(startup)
+        let agent = startup_agent_id(startup)
             .ok_or_else(|| refused(ROLE_PANE_HUB_ONLY, "this startup names no known agent"))?
             .to_owned();
         let Some((_, id)) = resumed else {
@@ -345,7 +380,7 @@ impl RolePanes {
                 claim: None,
             }));
         };
-        let key = conversation_file(&agent, id);
+        let key = conversation_file(&agent, &id);
         let claim = (self.root.clone(), key.clone());
         if !claims().lock().insert(claim.clone()) {
             return Err(refused(
@@ -357,7 +392,7 @@ impl RolePanes {
             panes: self.clone(),
             role,
             agent,
-            conversation: Some(id.to_owned()),
+            conversation: Some(id),
             claim: Some(claim),
         };
         let panes = self.clone();
@@ -514,7 +549,7 @@ impl Drop for RoleSpawn {
 }
 
 impl RolePanes {
-/// Holds the panes [`RolePanes::boot`] found until the hub resumes them, at most for
+    /// Holds the panes [`RolePanes::boot`] found until the hub resumes them, at most for
 /// [`RESUME_WAIT`]. A pane still not running then releases its queued sends to fail, and the
 /// record of one whose process was gone goes: it is not resumed into that session any more.
 /// Call it after `ResumeHolds::begin_loading`.

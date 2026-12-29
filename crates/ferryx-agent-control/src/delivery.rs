@@ -972,6 +972,58 @@ mod tests {
     }
 
     #[test]
+    fn an_unrecorded_pane_whose_screen_just_went_quiet_may_still_be_booting() {
+        let reading = |state, source, changed: Option<i64>| AgentObservation {
+            sequence: 1,
+            session_id: "s".into(),
+            state,
+            state_source: source,
+            tier: AgentTier::Screen,
+            prompt_id: None,
+            kind: None,
+            screen_revision: Some("rev".into()),
+            state_since_ms: None,
+            screen_changed_at_ms: changed,
+            read: false,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
+        };
+        let quiet = i64::try_from(UNVERIFIED_BOOT_QUIET.as_millis()).expect("quiet");
+        let now = 100_000;
+        let fresh = reading(AgentControlState::Idle, AgentStateSource::Screen, Some(now - 10));
+        let settled = reading(
+            AgentControlState::Idle,
+            AgentStateSource::Screen,
+            Some(now - quiet),
+        );
+        let reported = reading(
+            AgentControlState::Idle,
+            AgentStateSource::Provider,
+            Some(now - 10),
+        );
+        let working = reading(
+            AgentControlState::Working,
+            AgentStateSource::Screen,
+            Some(now - 10),
+        );
+        assert!(unverified_may_be_booting(Some(&fresh), now));
+        assert!(!unverified_may_be_booting(Some(&settled), now));
+        assert!(!unverified_may_be_booting(Some(&reported), now));
+        assert!(!unverified_may_be_booting(Some(&working), now));
+        assert!(!unverified_may_be_booting(None, now));
+    }
+
+    #[test]
+    fn a_pane_held_for_its_resume_accepts_no_input() {
+        let bus = AgentEventBus::new(16);
+        assert!(matches!(
+            pane_verdict(&bus, "s", &PaneOccupant::Resuming),
+            PaneVerdict::Booting { registry: None }
+        ));
+    }
+
+    #[test]
     fn scope_codes_map_to_their_wire_strings() {
         assert_eq!(
             wire_code(ScopeErrorCode::ControlConflict),
