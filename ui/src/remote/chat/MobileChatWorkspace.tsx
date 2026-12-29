@@ -1349,7 +1349,7 @@ const MobileChatWorkspaceBody: React.FC<
             onContinue={onContinueInNewPane}
           />
           {decisionItems.length > 0 ? (
-            <div data-testid="chat-decision-dock" className={dc.decisionDock}>
+            <div data-testid="chat-decision-dock" className={cn("max-h-[30dvh] shrink overflow-y-auto overscroll-contain", dc.decisionDock)}>
               <DockedDecisionShelf items={decisionItems} />
             </div>
           ) : null}
