@@ -25,6 +25,10 @@ use tokio::sync::broadcast;
 pub mod session_metadata_events;
 pub mod session_metadata_provider;
 
+#[cfg(unix)]
+mod launch_profile_tests;
+#[cfg(unix)]
+mod vault_gate_tests;
 mod layout_store_tests;
 mod machine_tests;
 mod pane_custody_tests;

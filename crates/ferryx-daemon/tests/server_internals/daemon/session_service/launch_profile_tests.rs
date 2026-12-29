@@ -1,0 +1,511 @@
+use std::os::unix::fs::PermissionsExt as _;
+
+use ferryx_agent_control_proto::{LaunchMcpServer, LaunchProfile, LaunchRole};
+use ferryx_daemon::daemon::launch_profiles::LaunchProfileStore;
+use ferryx_daemon::daemon::server::DaemonServer;
+use ferryx_daemon::terminal::launch_startup::{AgentCapabilityEntry, AgentLaunchCapabilityRecord};
+use ferryx_vault::VaultBrokerHost;
+use keyferryx_core::service::{agent, Envelope, Principal};
+use serde_json::json;
+
+use super::*;
+
+const CHILD_ROOT: &str = "FERRYX_LAUNCH_RESUME_ROOT";
+const WAIT: Duration = Duration::from_secs(30);
+
+fn capability() -> AgentLaunchCapabilityRecord {
+    AgentLaunchCapabilityRecord {
+        per_launch_mcp: AgentCapabilityEntry {
+            supported: true,
+            argv: vec!["--mcp-config".into()],
+        },
+        ..Default::default()
+    }
+}
+
+fn profile(out: &Path, vault: bool) -> LaunchProfile {
+    LaunchProfile {
+        role: LaunchRole::Worker,
+        instructions_file: None,
+        mcp_servers: vec![LaunchMcpServer {
+            name: "core".into(),
+            command: "core-mcp".into(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::from([("TOKEN".into(), "server-secret".into())]),
+        }],
+        permission: None,
+        env: std::collections::BTreeMap::from([(
+            "STANDIN_OUT".into(),
+            out.to_string_lossy().into_owned(),
+        )]),
+        vault,
+    }
+}
+
+fn resume(conversation: &str, profile: Option<LaunchProfile>) -> TerminalStartup {
+    TerminalStartup::AgentResume {
+        agent_type: "claude".into(),
+        provider_session: crate::daemon::protocol::AgentProviderSession {
+            launcher: None,
+            key: AgentProviderSessionKey::SessionId,
+            id: conversation.into(),
+            transcript_path: None,
+        },
+        profile,
+    }
+}
+
+async fn server(root: &Path) -> Arc<DaemonServer> {
+    let (config, auth) = (root.join("config"), root.join("auth"));
+    let server =
+        tokio::task::spawn_blocking(move || DaemonServer::new_with_paths(Some(config), Some(auth)))
+            .await
+            .unwrap();
+    Arc::new(server)
+}
+
+fn repository(root: &Path) -> PathBuf {
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let _ = std::process::Command::new("git")
+        .arg("init")
+        .current_dir(&repo)
+        .output();
+    repo
+}
+
+fn executable(path: &Path, script: &str) {
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+async fn spawn(
+    server: &DaemonServer,
+    request: &str,
+    startup: TerminalStartup,
+) -> Result<String, SpawnError> {
+    server
+        .handle_spawn(
+            request,
+            "profiled",
+            SpawnOptions {
+                worktree: None,
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                shell: None,
+            },
+            Some(startup),
+        )
+        .await
+}
+
+/// Waits for the stand-in agent to have written what it received.
+async fn started(server: &DaemonServer, session: &str) {
+    let (mut seen, mut output) = server.terminal_service.attach(session).unwrap();
+    tokio::time::timeout(WAIT, async {
+        while !seen.windows(13).any(|window| window == b"STANDIN-READY") {
+            seen.extend_from_slice(&output.recv().await.unwrap().bytes);
+        }
+    })
+    .await
+    .expect("the stand-in agent starts");
+}
+
+struct Received {
+    argv: Vec<String>,
+    env: std::collections::BTreeMap<String, String>,
+    mcp: String,
+}
+
+fn received(out: &Path) -> Received {
+    let read = |suffix: &str| {
+        let path = out.with_extension(suffix);
+        let text = fs::read_to_string(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        text
+    };
+    let argv: Vec<String> = read("argv").lines().map(str::to_string).collect();
+    let env = read("env")
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    let mcp = fs::read_to_string(&argv[3]).unwrap();
+    Received { argv, env, mcp }
+}
+
+async fn pane_principal(
+    server: &DaemonServer,
+    token: &str,
+) -> (Arc<keyferryx_core::service::Broker>, Principal) {
+    let broker = server.vault.try_broker().expect("broker");
+    let mut principal = Principal::Anonymous;
+    agent::dispatch(
+        &broker,
+        &mut principal,
+        &Envelope {
+            id: "hello".into(),
+            method: "hello".into(),
+            params: json!({ "capability": token }),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    (broker, principal)
+}
+
+/// Runs [`resume_child`] in its own process, whose PATH holds only the stand-in agent: the
+/// daemon resolves a resumed agent from the login PATH, which is read once per process.
+#[tokio::test]
+async fn a_resumed_pane_gets_the_same_launch_and_still_no_vault() {
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    executable(
+        &bin.join("claude"),
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$STANDIN_OUT.argv\"\nenv > \"$STANDIN_OUT.env\"\n\
+         printf 'STANDIN-READY\\n'\nexec sleep 60\n",
+    );
+    let shell = bin.join("sh");
+    executable(
+        &shell,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = -lic ]; then printf %s '{path}'; else exec /bin/sh \"$@\"; fi\n"
+        ),
+    );
+    let child = module_path!()
+        .split_once("::")
+        .expect("test module path")
+        .1;
+    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("{child}::resume_child"), "--nocapture"])
+        .env(CHILD_ROOT, root.path())
+        .env("PATH", &path)
+        .env("SHELL", &shell)
+        .env("HOME", root.path())
+        .env("FERRYX_RUNTIME_DIR", root.path().join("runtime"))
+        .env("FERRYX_DATA_DIR", root.path().join("data"))
+        .env("FERRYX_VAULT_CANARY", "inherited")
+        .env("KEYFERRYX_CANARY", "inherited")
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(Duration::from_secs(120), output)
+        .await
+        .expect("the child is bounded")
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{text}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn resume_child() {
+    let Some(root) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) else {
+        return;
+    };
+    let server = server(&root).await;
+    let vault_runtime = root.join("runtime");
+    let vault_home = root.join("vault");
+    fs::create_dir_all(&vault_runtime).unwrap();
+    fs::create_dir_all(&vault_home).unwrap();
+    let host = VaultBrokerHost::start_in_with_identity(
+        vault_home,
+        vault_runtime,
+        Arc::new(keyferryx_core::presence::ScriptedPresence::new(Vec::new())),
+        Duration::ZERO,
+        Arc::new(keyferryx_core::identity::MemoryStore::default()),
+    )
+    .await;
+    server.vault.publish(host).await;
+    assert!(server.vault.is_ready());
+    server
+        .handle_register_workspace("profiled", repository(&root).to_str().unwrap())
+        .unwrap();
+    *server.launch_capability_override.lock() = Some(capability());
+    let out = root.join("standin");
+
+    let requested = resume("conversation-1", Some(profile(&out, false)));
+    let first = spawn(&server, "first", requested)
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap();
+    started(&server, &first).await;
+    let launched = received(&out);
+    server
+        .handle_close(&first)
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap();
+
+    let second = spawn(&server, "second", resume("conversation-1", None))
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap();
+    started(&server, &second).await;
+    let resumed = received(&out);
+
+    assert_eq!(resumed.argv.len(), 4, "{:?}", resumed.argv);
+    assert_eq!(resumed.argv[..3], launched.argv[..3]);
+    assert_eq!(resumed.argv[..3], ["--resume", "conversation-1", "--mcp-config"]);
+    assert_eq!(resumed.mcp, launched.mcp);
+    for pane in [&launched, &resumed] {
+        assert_eq!(pane.env.get("STANDIN_OUT").map(String::as_str), out.to_str());
+        let vault_keys: Vec<&String> = pane
+            .env
+            .keys()
+            .filter(|key| key.starts_with("FERRYX_VAULT_") || key.starts_with("KEYFERRYX_"))
+            .collect();
+        assert!(vault_keys.is_empty(), "{vault_keys:?}");
+    }
+    assert!(server.vault.minted_principals().is_empty());
+    let (broker, mut anonymous) = pane_principal(&server, "").await;
+    assert_eq!(anonymous.as_str(), "anonymous");
+    let lease = agent::dispatch(
+        &broker,
+        &mut anonymous,
+        &Envelope {
+            id: "lease".into(),
+            method: "request_lease".into(),
+            params: json!({}),
+        },
+        None,
+    )
+    .await;
+    assert!(lease.is_err());
+
+    // The same daemon does mint for a pane whose profile allows it.
+    let allowed_out = root.join("allowed");
+    let allowed = spawn(
+        &server,
+        "allowed",
+        resume("conversation-2", Some(profile(&allowed_out, true))),
+    )
+    .await
+    .map_err(|error| error.to_string())
+    .unwrap();
+    started(&server, &allowed).await;
+    let token = received(&allowed_out).env["KEYFERRYX_SESSION_TOKEN"].clone();
+    let (_broker, principal) = pane_principal(&server, &token).await;
+    assert_eq!(
+        server.vault.minted_principals(),
+        [principal.as_str().to_string()]
+    );
+
+    for session in [second, allowed] {
+        server
+            .handle_close(&session)
+            .await
+            .map_err(|error| error.to_string())
+            .unwrap();
+    }
+    server.vault.stop().await;
+}
+
+#[tokio::test]
+async fn a_profiled_pane_stores_no_secret_in_its_metadata() {
+    let root = tempfile::tempdir().unwrap();
+    let server = server(root.path()).await;
+    server
+        .handle_register_workspace("profiled", repository(root.path()).to_str().unwrap())
+        .unwrap();
+    let agent = root.path().join("claude");
+    executable(&agent, "#!/bin/sh\nexec sleep 60\n");
+    *server.launch_capability_override.lock() = Some(capability());
+    let profile = profile(&root.path().join("out"), false);
+
+    let session = spawn(
+        &server,
+        "stored",
+        TerminalStartup::AgentLaunch {
+            command: agent.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            account_id: None,
+            profile: Some(profile.clone()),
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())
+    .unwrap();
+
+    let meta = server
+        .session_metadata
+        .read()
+        .get(&session)
+        .cloned()
+        .expect("metadata");
+    assert_eq!(
+        meta.launch_profile.as_ref().expect("stored").profile,
+        profile.redacted()
+    );
+    let text = serde_json::to_string(&meta).unwrap();
+    assert!(!text.contains("server-secret"), "{text}");
+    server
+        .handle_close(&session)
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap();
+
+    // What an older build wrote has no profile key at all.
+    let mut old = meta;
+    old.launch_profile = None;
+    let old = serde_json::to_value(&old).unwrap();
+    let keys = old.as_object().unwrap();
+    assert!(!keys.contains_key("launch_profile") && !keys.contains_key("launchProfile"));
+    let decoded: StoredSessionMeta = serde_json::from_value(old).unwrap();
+    assert!(decoded.launch_profile.is_none());
+}
+
+#[tokio::test]
+async fn an_unreadable_conversation_record_refuses_the_resume() {
+    let root = tempfile::tempdir().unwrap();
+    let server = server(root.path()).await;
+    server
+        .handle_register_workspace("profiled", repository(root.path()).to_str().unwrap())
+        .unwrap();
+    *server.launch_capability_override.lock() = Some(capability());
+    let store = LaunchProfileStore::beside(&server.remote_sessions_path);
+    let launch = store
+        .prepare(
+            "claude",
+            profile(&root.path().join("out"), false),
+            Some(&capability()),
+        )
+        .unwrap();
+    let stored = launch.commit(None).unwrap();
+    store
+        .bind(&stored.record, "claude", "conversation-1")
+        .unwrap();
+    let conversations = server
+        .remote_sessions_path
+        .with_file_name("launch-profiles")
+        .join("conversations");
+    for entry in fs::read_dir(conversations).unwrap() {
+        fs::write(entry.unwrap().path(), b"{").unwrap();
+    }
+
+    let refused = spawn(&server, "unreadable", resume("conversation-1", None)).await;
+
+    assert!(
+        matches!(
+            &refused,
+            Err(SpawnError::Structured(error)) if error.message.contains("LAUNCH_PROFILE_PARSE")
+        ),
+        "{:?}",
+        refused.map_err(|error| error.to_string())
+    );
+    assert!(server.terminal_service.list_sessions().is_empty());
+}
+
+#[tokio::test]
+async fn an_ssh_project_refuses_a_launch_profile() {
+    let root = tempfile::tempdir().unwrap();
+    let server = server(root.path()).await;
+
+    let requested = profile(&root.path().join("out"), false);
+    let refused = spawn_on(&server, "ssh:abcd", requested).await;
+
+    assert!(
+        matches!(
+            &refused,
+            Err(SpawnError::Structured(error)) if error.message.contains("SSH project")
+        ),
+        "{:?}",
+        refused.map_err(|error| error.to_string())
+    );
+}
+
+async fn spawn_on(
+    server: &DaemonServer,
+    workspace: &str,
+    profile: LaunchProfile,
+) -> Result<String, SpawnError> {
+    server
+        .handle_spawn(
+            "remote",
+            workspace,
+            SpawnOptions {
+                worktree: None,
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                shell: None,
+            },
+            Some(resume("conversation-1", Some(profile))),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn an_adopted_pane_that_exits_loses_its_secret_files() {
+    let root = tempfile::tempdir().unwrap();
+    let predecessor = server(&root.path().join("old")).await;
+    let successor = server(&root.path().join("new")).await;
+    let id = "adopted-profiled".to_string();
+    let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+    command.args(["-c", "read line"]);
+    let manager = predecessor.terminal_service.pty_manager();
+    let _predecessor_output = manager.spawn_with_id(id.clone(), command, 80, 24).unwrap();
+    let export = manager.export_session_off_runtime(&id).await.unwrap();
+    let (master, snapshot) = export.into_parts();
+    let adopter = successor.terminal_service.pty_manager();
+    adopter.expect_transferred_owner(snapshot.clone()).unwrap();
+    let output = adopter.adopt_transferred_session(master, snapshot).unwrap();
+
+    let store = LaunchProfileStore::beside(&successor.remote_sessions_path);
+    let launch = store
+        .prepare(
+            "claude",
+            profile(&root.path().join("out"), false),
+            Some(&capability()),
+        )
+        .unwrap();
+    let secrets = PathBuf::from(&launch.args[1]);
+    let stored = launch.commit(adopter.get_session(&id).unwrap().pid()).unwrap();
+    successor.session_metadata.write().insert(
+        id.clone(),
+        StoredSessionMeta {
+            launch_profile: Some(stored),
+            lineage: None,
+            spawned_agent: None,
+            client_request_id: "adopted".into(),
+            machine_session: None,
+            workspace_id: "profiled".into(),
+            worktree: None,
+            cwd: root.path().to_path_buf(),
+            provider_claim: None,
+            spawn_fingerprint: SpawnRequestFingerprint {
+                workspace_id: "profiled".into(),
+                worktree: None,
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                shell: None,
+                provider_claim: None,
+                startup: None,
+                requested_session_id: None,
+            },
+        },
+    );
+    let ended = successor
+        .terminal_service
+        .pump_adopted_output(id.clone(), output);
+    let cleanup = successor
+        .session_service
+        .watch_adopted_launch_profile(id.clone(), ended)
+        .expect("an adopted profiled pane is watched");
+    assert!(secrets.exists());
+
+    adopter.write_input(&id, b"\n").unwrap();
+
+    tokio::time::timeout(WAIT, cleanup)
+        .await
+        .expect("the exit is observed")
+        .unwrap();
+    assert!(!secrets.exists());
+}

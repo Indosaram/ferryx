@@ -878,6 +878,7 @@ async fn recover_keeper_session(
                 provider_claim: None,
                 startup: None,
             },
+            launch_profile: None,
         },
     );
     assert!(

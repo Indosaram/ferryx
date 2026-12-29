@@ -1538,6 +1538,31 @@ const REFERENCE_CHAT_FILE_REQUEST_TIMEOUT: std::time::Duration = std::time::Dura
 /// A layout long-poll parks for 25 s in the daemon; the reply must outlast that park.
 const LAYOUT_LONG_POLL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
 
+fn carries_launch_profile(request: &DaemonRequest) -> bool {
+    use crate::daemon::protocol::TerminalStartup;
+    matches!(
+        request,
+        DaemonRequest::Spawn {
+            startup: Some(
+                TerminalStartup::AgentLaunch {
+                    profile: Some(_),
+                    ..
+                } | TerminalStartup::AgentResume {
+                    profile: Some(_),
+                    ..
+                }
+            ),
+            ..
+        } | DaemonRequest::AgentControl {
+            request: ferryx_agent_control_proto::AgentControlOp::Spawn {
+                profile: Some(_),
+                ..
+            },
+            ..
+        }
+    )
+}
+
 /// Whether the daemon answers only after a model turn or an equally long supervisor action: the
 /// requests of the chat-turn, supervisor-goal and setup-run timeout classes that change something.
 fn answered_after_a_turn(request: &DaemonRequest) -> bool {
@@ -2630,6 +2655,21 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                     .as_millis(),
             )
             .unwrap_or(u64::MAX);
+        }
+        // Every daemon new enough to know a launch profile lists all capabilities in its
+        // handshake.
+        if carries_launch_profile(&request)
+            && !connection.has_capability(crate::daemon::protocol::AGENT_LAUNCH_PROFILE_CAPABILITY)
+        {
+            return Err(split_transport_error(
+                IpcError::new(
+                    IpcErrorCode::Unsupported,
+                    "The running Ferryx daemon does not support agent launch profiles",
+                ),
+                Some(identity),
+                "handshake",
+                SplitDelivery::NotSent,
+            ));
         }
         let response = split_exchange_until(
             &mut connection.reader,
@@ -4303,7 +4343,27 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             return self.send_request_one_shot(req).await;
         }
         self.prepare_supervisor_bot_request(&mut req).await?;
+        if carries_launch_profile(&req) {
+            return self.send_with_launch_profile(req).await;
+        }
         self.send_on_connection(&self.connection, req).await
+    }
+
+    /// An older daemon drops a launch profile it does not know and would start the pane without
+    /// its restrictions, so the profile is sent only on a connection that advertises it.
+    async fn send_with_launch_profile(
+        &self,
+        request: DaemonRequest,
+    ) -> Result<DaemonResponse, IpcError> {
+        let capability = crate::daemon::protocol::AGENT_LAUNCH_PROFILE_CAPABILITY;
+        self.negotiated_optional_request(capability, request)
+            .await?
+            .ok_or_else(|| {
+                IpcError::new(
+                    IpcErrorCode::Unsupported,
+                    format!("The running Ferryx daemon does not support {capability}"),
+                )
+            })
     }
 
     /// Negotiate on the very connection that sends the optional operation. A predecessor
@@ -4457,6 +4517,9 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         mut req: DaemonRequest,
     ) -> Result<DaemonResponse, IpcError> {
         self.prepare_supervisor_bot_request(&mut req).await?;
+        if carries_launch_profile(&req) {
+            return self.send_with_launch_profile(req).await;
+        }
         let retry_safe = request_is_retry_safe(&req);
         let restart_deadline = if retry_safe {
             self.existing_only
@@ -4939,6 +5002,9 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     }
 
     async fn send_on_spawn_pool(&self, req: DaemonRequest) -> Result<DaemonResponse, IpcError> {
+        if carries_launch_profile(&req) {
+            return self.send_with_launch_profile(req).await;
+        }
         let _permit = self
             .spawn_connections
             .permits
@@ -8070,6 +8136,75 @@ mod desktop_presence_tests {
     }
 
     #[tokio::test]
+    async fn a_daemon_without_the_capability_never_receives_a_launch_profile() {
+        for one_shot in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let socket = root.path().join("profile.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let client = DaemonClient::<TestLifecycle>::new_with_socket(socket);
+            let peer = async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                lines.next_line().await.unwrap().unwrap();
+                let ok = json!({
+                    "type": "handshakeOk", "version": DAEMON_PROTOCOL_VERSION,
+                    "pid": 1, "epoch": 1, "capabilities": [HANDSHAKE_FULL_CAPABILITIES_V1],
+                });
+                writer
+                    .write_all(format!("{ok}\n").as_bytes())
+                    .await
+                    .unwrap();
+                assert_eq!(lines.next_line().await.unwrap(), None, "nothing was sent");
+            };
+            let request = DaemonRequest::AgentControl {
+                request: ferryx_agent_control_proto::AgentControlOp::Spawn {
+                    agent: "claude".into(),
+                    cwd: "/repo".into(),
+                    workspace_id: None,
+                    parent_session_id: None,
+                    name: None,
+                    prompt: None,
+                    command: None,
+                    args: Vec::new(),
+                    profile: Some(ferryx_agent_control_proto::LaunchProfile {
+                        role: ferryx_agent_control_proto::LaunchRole::Worker,
+                        instructions_file: None,
+                        mcp_servers: Vec::new(),
+                        permission: None,
+                        env: Default::default(),
+                        vault: false,
+                    }),
+                    request_id: "profiled".into(),
+                },
+                host_id: None,
+                supervisor_fence: None,
+                supervisor_account: None,
+                supervisor_id: None,
+            };
+            let send = async {
+                if one_shot {
+                    client.send_request_one_shot(request).await
+                } else {
+                    client.send_request(request).await
+                }
+            };
+
+            let (sent, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(send, peer)
+            })
+            .await
+            .expect("the exchange is bounded");
+
+            assert_eq!(
+                sent.expect_err("refused").code,
+                IpcErrorCode::Unsupported,
+                "one-shot {one_shot}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn update_desktop_presence_uses_new_request_and_falls_back_on_legacy_daemon() {
         for legacy in [false, true] {
             let root = tempfile::tempdir().unwrap();
@@ -8253,6 +8388,7 @@ mod daemon_restart_tolerance_tests {
             command: None,
             args: Vec::new(),
             request_id: "req-spawn-1".into(),
+            profile: None,
         })));
         assert!(!request_is_retry_safe(&wrap(AgentControlOp::Stop {
             session_id: "s1".into(),

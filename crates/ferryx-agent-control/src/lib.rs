@@ -623,6 +623,7 @@ pub fn parse_agents_command(args: &[String]) -> Result<ParsedAgentsCommand, Usag
                 request_id: request_id
                     .clone()
                     .unwrap_or_else(|| format!("agent-spawn-{}", uuid::Uuid::new_v4())),
+                profile: None,
             }
         }
         _ => return Err(UsageError(AGENTS_USAGE.into())),
@@ -1422,6 +1423,7 @@ mod tests {
             args,
             request_id,
             workspace_id,
+            ..
         } = parsed.op
         else {
             panic!("not a spawn");

@@ -343,6 +343,9 @@ pub fn control_wire_code(error: &ScopeError) -> &'static str {
 fn detail_wire_code(code: &str) -> Option<&'static str> {
     [
         ferryx_agent_control_proto::SPAWN_LIMIT_CODE,
+        ferryx_agent_control_proto::LAUNCH_PROFILE_REMOTE_REFUSED_CODE,
+        crate::terminal::launch_startup::AGENT_LAUNCH_UNSUPPORTED,
+        crate::terminal::launch_startup::LAUNCH_PROFILE_EXPIRED,
         ferryx_agent_control_proto::AGENT_NOT_INSTALLED_CODE,
         ferryx_agent_control_proto::CONVERSATION_MISMATCH_CODE,
         ferryx_agent_control_proto::CONVERSATION_IDENTITY_UNKNOWN_CODE,
@@ -1518,6 +1521,11 @@ pub async fn dispatch(
     actor: &str,
     authorize: Option<AsyncAuthorizer>,
 ) -> Result<serde_json::Value, ScopeError> {
+    // Only this computer's owner and hub set a launch profile; every other actor is a device or
+    // a paired caller.
+    if actor != "owner" && matches!(&op, AgentControlOp::Spawn { profile: Some(_), .. }) {
+        return Err(refused_launch_profile());
+    }
     // A scheduled send types later, from the queue: the row keeps the device that queued it, so
     // its drain re-checks that device and the switch instead of trusting this moment's check.
     if let AgentControlOp::ScheduledSend(payload) = op {
@@ -1803,6 +1811,7 @@ pub async fn dispatch_with_runtime(
             prompt,
             command,
             args,
+            profile,
             request_id,
         } => {
             spawn_agent(
@@ -1816,6 +1825,7 @@ pub async fn dispatch_with_runtime(
                     prompt,
                     command,
                     args,
+                    profile,
                     request_id,
                 },
                 authorize,
@@ -1872,6 +1882,14 @@ async fn stop_pane(
     outcome_result(reference_chat_runtime().input.stop(&stop, &writer).await)
 }
 
+fn refused_launch_profile() -> ScopeError {
+    coded(
+        ScopeErrorCode::Unsupported,
+        ferryx_agent_control_proto::LAUNCH_PROFILE_REMOTE_REFUSED_CODE,
+        "a launch profile is not accepted from a remote device or paired caller".to_string(),
+    )
+}
+
 /// Desktop event a spawned agent pane is announced with; the desktop adopts the live session
 /// as a split beside its parent's pane (or as a tab when it has no parent here).
 pub const AGENT_SPAWNED_EVENT: &str = "agent_spawned";
@@ -1889,6 +1907,7 @@ struct SpawnRequest {
     prompt: Option<String>,
     command: Option<String>,
     args: Vec<String>,
+    profile: Option<ferryx_agent_control_proto::LaunchProfile>,
     request_id: String,
 }
 
@@ -1913,6 +1932,7 @@ async fn spawn_agent(
         prompt,
         command,
         args,
+        profile,
         request_id,
     } = request;
     if request_id.trim().is_empty() {
@@ -1972,6 +1992,9 @@ async fn spawn_agent(
         command: command.clone(),
         args: args.clone(),
         account_id: None,
+        profile: profile
+            .as_ref()
+            .map(ferryx_agent_control_proto::LaunchProfile::redacted),
     };
     if let Some(existing) = sessions.live_spawn_for_request(&request_id) {
         if !same_spawn(
@@ -2059,6 +2082,7 @@ async fn spawn_agent(
             cwd: cwd.clone(),
             command,
             args,
+            profile,
             lineage: lineage.clone(),
         })
         .await
@@ -4410,6 +4434,17 @@ pub async fn forward_daemon(
     op: AgentControlOp,
     fence: Option<ferryx_agent_control_proto::fence::SupervisorFence>,
 ) -> crate::daemon::protocol::DaemonResponse {
+    if matches!(&op, AgentControlOp::Spawn { profile: Some(_), .. }) {
+        record_audit(
+            state,
+            AuditRecord::for_op(
+                "owner",
+                &op,
+                ferryx_agent_control_proto::LAUNCH_PROFILE_REMOTE_REFUSED_CODE,
+            ),
+        );
+        return error_response(refused_launch_profile());
+    }
     let failure = match forward_once(hosts, &host_id, op.clone(), fence).await {
         Ok(result) => {
             record_audit(state, AuditRecord::for_op("owner", &op, "OK"));
@@ -5240,6 +5275,9 @@ pub struct SpawnBody {
     command: Option<String>,
     #[serde(default)]
     args: Vec<String>,
+    /// Read only to refuse it by name: a remote caller cannot set one.
+    #[serde(default)]
+    profile: Option<ferryx_agent_control_proto::LaunchProfile>,
     request_id: String,
     #[serde(default)]
     supervisor_fence: Option<u64>,
@@ -5285,6 +5323,7 @@ pub async fn http_spawn(
             prompt: body.prompt,
             command: body.command,
             args: body.args,
+            profile: body.profile,
             request_id: body.request_id,
         },
         &device.id,

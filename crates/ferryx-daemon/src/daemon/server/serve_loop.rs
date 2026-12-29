@@ -667,7 +667,14 @@ impl DaemonServer {
                         // Dropping it here marks the session's output channel closed, and the lifecycle
                         // watcher would then close the session -- terminating the very child this
                         // handover exists to preserve.
-                        self.terminal_service.pump_adopted_output(session_id, output_rx);
+                        let ended = self
+                            .terminal_service
+                            .pump_adopted_output(session_id.clone(), output_rx);
+                        // Detached: the task ends with the pane.
+                        drop(
+                            self.session_service
+                                .watch_adopted_launch_profile(session_id, ended),
+                        );
                     }
 
                     #[cfg(feature = "local-split-qa")]
@@ -1230,6 +1237,8 @@ impl DaemonServer {
                     self.remote_state.headless_browser(),
                     &self.vault,
                 ))));
+            // Before the first start: no agent connection is ever served ungated.
+            self.vault.set_peer_gate(Arc::new(self.vault_gate()));
             let vault_home = crate::vault::vault_home();
             self.vault
                 .restore_holder(&vault_home, &self.paired_hosts)
@@ -1521,6 +1530,7 @@ impl DaemonServer {
         // Crash recovery runs before readiness admits the first spawn: custody that panes of an
         // earlier run still hold in the ledger is released unless their session lives on.
         self.reconcile_pane_custody().await;
+        self.session_service.watch_launch_profiles();
         let agent_state_ingress = self.spawn_agent_state_listener();
         self.spawn_foreground_observer();
         // A pane spawned as another pane's child reports its block or stall to that parent.

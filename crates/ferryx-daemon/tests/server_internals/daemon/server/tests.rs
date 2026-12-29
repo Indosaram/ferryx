@@ -973,6 +973,7 @@ fn claude_resume_startup(id: &str) -> TerminalStartup {
             id: id.to_string(),
             transcript_path: None,
         },
+        profile: None,
     }
 }
 
@@ -986,6 +987,7 @@ fn test_agent_resume_startup(id: &str) -> TerminalStartup {
             id: id.to_string(),
             transcript_path: None,
         },
+        profile: None,
     }
 }
 
@@ -1083,6 +1085,7 @@ async fn test_agent_resume_idempotency_fingerprint_includes_full_startup_payload
             id: "same-provider-id".to_string(),
             transcript_path: Some(transcript_path.to_string()),
         },
+        profile: None,
     };
 
     let first = server
@@ -1262,6 +1265,7 @@ async fn test_omo_resume_cwd_cannot_escape_workspace() {
                     id: "provider-session".to_string(),
                     transcript_path: Some(transcript.to_string_lossy().into_owned()),
                 },
+                profile: None,
             }),
         )
         .await;

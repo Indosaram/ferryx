@@ -155,6 +155,7 @@ pub struct AgentPaneRequest<'a> {
     pub cwd: String,
     pub command: String,
     pub args: Vec<String>,
+    pub profile: Option<ferryx_agent_control_proto::LaunchProfile>,
     pub lineage: Option<Lineage>,
 }
 

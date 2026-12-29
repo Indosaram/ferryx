@@ -256,6 +256,7 @@ impl DaemonSessionService {
                     provider_claim: None,
                     startup: None,
                 },
+                launch_profile: None,
             };
             self.session_metadata.write().insert(session_id, meta);
             added += 1;

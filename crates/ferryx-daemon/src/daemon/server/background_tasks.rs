@@ -127,11 +127,20 @@ impl DaemonServer {
     /// `interval`, each workspace on a blocking worker.
     pub(super) fn spawn_trash_sweeper(&self, interval: Duration) {
         let registry = self.workspace_registry.clone();
+        let launch_profiles = self.session_service.launch_profile_store();
         drop(ferryx_foundation::task::spawn(async move {
             let mut ticks = tokio::time::interval(interval);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 ticks.tick().await;
+                let profiles = launch_profiles.clone();
+                let retired = ferryx_foundation::task::spawn_blocking(move || {
+                    profiles.sweep();
+                    profiles.retire_unused();
+                });
+                if let Err(error) = retired.await {
+                    tracing::warn!(%error, "Launch profile maintenance failed");
+                }
                 for (workspace_id, manager) in registry.list() {
                     let now_ms = crate::agent_accounts::now_ms();
                     if let Err(error) = ferryx_foundation::blocking::run_blocking(move || {

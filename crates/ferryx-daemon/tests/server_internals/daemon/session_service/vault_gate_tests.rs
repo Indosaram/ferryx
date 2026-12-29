@@ -1,0 +1,313 @@
+//! The vault's agent surface as real pane processes see it, with a rule that allows everyone.
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
+
+use ferryx_agent_control_proto::{LaunchProfile, LaunchRole};
+use ferryx_daemon::daemon::launch_profiles::LaunchProfileStore;
+use ferryx_daemon::daemon::server::DaemonServer;
+use ferryx_daemon::daemon::vault_gate::DaemonVaultGate;
+use ferryx_vault::VaultBrokerHost;
+use keyferryx_core::presence::{PresenceMethod, ScriptedPresence};
+use keyferryx_core::service::owner::ItemInput;
+use keyferryx_core::store::ItemKind;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+use super::*;
+
+const SOCKET: &str = "PROBE_VAULT_SOCKET";
+const REPORT: &str = "PROBE_REPORT_SOCKET";
+const ITEM: &str = "PROBE_ITEM";
+const TOKEN: &str = "PROBE_TOKEN";
+const DETACH: &str = "PROBE_DETACH";
+const WAIT: Duration = Duration::from_secs(60);
+
+fn probe_name() -> String {
+    let module = module_path!()
+        .split_once("::")
+        .expect("test module path")
+        .1;
+    format!("{module}::probe")
+}
+
+fn probe_command() -> std::process::Command {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", &probe_name(), "--nocapture"]);
+    command
+}
+
+/// The pane's program. Connects to the vault agent socket like any process could and reports
+/// what each request was answered with. Does nothing in the ordinary test run.
+#[tokio::test]
+async fn probe() {
+    let Ok(socket) = std::env::var(SOCKET) else {
+        return;
+    };
+    if std::env::var_os(DETACH).is_some() {
+        // Leave the pane: a new session without a terminal, outliving this process.
+        let mut command = probe_command();
+        command
+            .env_remove(DETACH)
+            .env("PROBE_ORPHAN", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        // SAFETY: setsid is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
+        // Keep the pipe open until this process exits; its end tells the orphan it is alone.
+        std::mem::forget(child);
+        return;
+    }
+    if std::env::var_os("PROBE_ORPHAN").is_some() {
+        let mut rest = Vec::new();
+        tokio::io::stdin().read_to_end(&mut rest).await.unwrap();
+    }
+    let token = std::env::var(TOKEN)
+        .or_else(|_| std::env::var("KEYFERRYX_SESSION_TOKEN"))
+        .ok();
+    let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    let (reader, mut writer) = stream.into_split();
+    let mut lines = BufReader::new(reader).lines();
+    let mut requests = Vec::new();
+    if let Some(token) = &token {
+        requests.push(("hello", json!({ "capability": token })));
+    }
+    requests.push((
+        "request_lease",
+        json!({
+            "item": std::env::var(ITEM).unwrap(),
+            "purpose": {"kind": "exec", "program_path": "/usr/bin/true", "interpreter": false},
+            "reason": "vault-off test",
+        }),
+    ));
+    requests.push(("list_items", json!({})));
+    // Registering waits for the owner unless the gate answers first.
+    if std::env::var_os("PROBE_REGISTER").is_some() {
+        requests.push(("agent.register", json!({ "name": "probe" })));
+    }
+    let mut replies = serde_json::Map::new();
+    for (method, params) in requests {
+        let line = json!({ "id": method, "method": method, "params": params });
+        writer
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        let reply: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let outcome = reply["error"]["code"].as_str().unwrap_or("ok");
+        replies.insert(method.to_string(), json!(outcome));
+    }
+    let report = json!({ "token": token, "replies": replies });
+    let mut out = tokio::net::UnixStream::connect(std::env::var(REPORT).unwrap())
+        .await
+        .unwrap();
+    out.write_all(report.to_string().as_bytes()).await.unwrap();
+}
+
+struct Vault {
+    server: Arc<DaemonServer>,
+    root: tempfile::TempDir,
+    reports: tokio::net::UnixListener,
+    socket: PathBuf,
+    item: String,
+}
+
+impl Vault {
+    async fn start() -> Self {
+        let root = tempfile::Builder::new()
+            .prefix("fxg")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let (config, auth) = (root.path().join("config"), root.path().join("auth"));
+        let server = tokio::task::spawn_blocking(move || {
+            Arc::new(DaemonServer::new_with_paths(Some(config), Some(auth)))
+        })
+        .await
+        .unwrap();
+        let repo = root.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let _ = std::process::Command::new("git")
+            .arg("init")
+            .current_dir(&repo)
+            .output();
+        server
+            .handle_register_workspace("gated", repo.to_str().unwrap())
+            .unwrap();
+        *server.launch_capability_override.lock() = Some(Default::default());
+        let (home, runtime) = (root.path().join("vault"), root.path().join("run"));
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&runtime).unwrap();
+        let gate = DaemonVaultGate {
+            terminal_service: Arc::clone(&server.terminal_service),
+            session_metadata: Arc::clone(&server.session_service.session_metadata),
+            launch_profiles: LaunchProfileStore::beside(&server.remote_sessions_path),
+            barred_spawns: server.vault.barred_spawns(),
+        };
+        let presence = ScriptedPresence::new([
+            Ok(PresenceMethod::Scripted),
+            Ok(PresenceMethod::Scripted),
+        ]);
+        let host = VaultBrokerHost::start_in_with_identity_gated(
+            home,
+            runtime.clone(),
+            Arc::new(presence),
+            Duration::ZERO,
+            Arc::new(keyferryx_core::identity::MemoryStore::default()),
+            Some(Arc::new(gate)),
+        )
+        .await;
+        server.vault.publish(host).await;
+        let broker = server.vault.try_broker().expect("broker");
+        let item = broker
+            .owner_item_add(&ItemInput {
+                id: None,
+                kind: ItemKind::ApiKey,
+                title: "gate test".into(),
+                username: None,
+                secret: "not-a-real-secret".into(),
+                origin: None,
+                tags: Vec::new(),
+            })
+            .unwrap();
+        broker
+            .owner_policy_apply(
+                "[[rule]]\naction = \"allow\"\n[rule.match]\nprincipal = \"*\"\n\
+                 machine = \"*\"\nitem = \"*\"\npurpose = \"exec\"\n",
+            )
+            .unwrap();
+        let reports = tokio::net::UnixListener::bind(root.path().join("report.sock")).unwrap();
+        Self {
+            server,
+            socket: runtime.join("vault-agent.sock"),
+            item: String::from(item),
+            root,
+            reports,
+        }
+    }
+
+    /// Starts a pane whose program is [`probe`].
+    async fn pane(&self, name: &str, vault: bool, extra: &[(&str, &str)]) -> String {
+        let dir = self.root.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let agent = dir.join("claude");
+        fs::write(
+            &agent,
+            format!(
+                "#!/bin/sh\n'{}' --exact '{}' --nocapture >/dev/null 2>&1\nexec sleep 60\n",
+                std::env::current_exe().unwrap().display(),
+                probe_name()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
+        let report = self.root.path().join("report.sock");
+        let mut env: std::collections::BTreeMap<String, String> = [
+            (SOCKET, self.socket.to_str().unwrap()),
+            (REPORT, report.to_str().unwrap()),
+            (ITEM, self.item.as_str()),
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+        env.insert("RUST_TEST_THREADS".into(), "1".into());
+        self.server
+            .handle_spawn(
+                name,
+                "gated",
+                SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
+                Some(TerminalStartup::AgentLaunch {
+                    command: agent.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    account_id: None,
+                    profile: Some(LaunchProfile {
+                        role: LaunchRole::Worker,
+                        instructions_file: None,
+                        mcp_servers: Vec::new(),
+                        permission: None,
+                        env,
+                        vault,
+                    }),
+                }),
+            )
+            .await
+            .map_err(|error| error.to_string())
+            .unwrap()
+    }
+
+    async fn report(&self) -> Value {
+        tokio::time::timeout(WAIT, async {
+            let (mut stream, _) = self.reports.accept().await.unwrap();
+            let mut text = String::new();
+            stream.read_to_string(&mut text).await.unwrap();
+            serde_json::from_str(&text).unwrap()
+        })
+        .await
+        .expect("the probe reports")
+    }
+
+    async fn close(self, sessions: &[String]) {
+        for session in sessions {
+            self.server
+                .handle_close(session)
+                .await
+                .map_err(|error| error.to_string())
+                .unwrap();
+        }
+        self.server.vault.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_barred_pane_is_denied_everything_and_a_permitted_pane_is_not() {
+    let vault = Vault::start().await;
+
+    let barred = vault.pane("barred", false, &[("PROBE_REGISTER", "1")]).await;
+    assert_eq!(
+        vault.report().await["replies"],
+        json!({"request_lease": "denied", "list_items": "denied", "agent.register": "denied"})
+    );
+
+    let permitted = vault.pane("permitted", true, &[]).await;
+    let report = vault.report().await;
+    assert_eq!(
+        report["replies"],
+        json!({"hello": "ok", "request_lease": "ok", "list_items": "ok"})
+    );
+    let token = report["token"].as_str().expect("capability").to_string();
+
+    // Another permitted pane may not use the first one's capability; what it then asks is its
+    // own, anonymous, request.
+    let thief = vault.pane("thief", true, &[(TOKEN, &token)]).await;
+    assert_eq!(
+        vault.report().await["replies"],
+        json!({"hello": "denied", "request_lease": "ok", "list_items": "ok"})
+    );
+
+    vault.close(&[barred, permitted, thief]).await;
+}
+
+#[tokio::test]
+async fn a_detached_descendant_of_a_barred_pane_is_never_silently_allowed() {
+    let vault = Vault::start().await;
+
+    let barred = vault.pane("detacher", false, &[(DETACH, "1")]).await;
+
+    assert_eq!(
+        vault.report().await["replies"],
+        json!({"request_lease": "denied", "list_items": "denied"})
+    );
+    vault.close(&[barred]).await;
+}

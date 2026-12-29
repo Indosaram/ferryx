@@ -192,6 +192,32 @@ pub fn apply_vault_env(cmd: &mut CommandBuilder, vault_env: Option<&VaultSession
     cmd.env("KEYFERRYX_SESSION_TOKEN", &env.token);
 }
 
+/// The environment of a pane started with a launch profile: its own variables, and without vault
+/// access none of the broker variables the daemon's environment may carry.
+pub fn apply_profile_env(
+    cmd: &mut CommandBuilder,
+    vault: bool,
+    env: &std::collections::BTreeMap<String, String>,
+) {
+    if !vault {
+        let inherited: Vec<std::ffi::OsString> = cmd
+            .iter_full_env_as_str()
+            .map(|(key, _)| std::ffi::OsString::from(key))
+            .chain(std::env::vars_os().map(|(key, _)| key))
+            .filter(|key| {
+                let upper = key.to_string_lossy().to_ascii_uppercase();
+                upper.starts_with("FERRYX_VAULT_") || upper.starts_with("KEYFERRYX_")
+            })
+            .collect();
+        for key in inherited {
+            cmd.env_remove(key);
+        }
+    }
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+}
+
 /// Strips the Windows verbatim prefix from a path handed to a child or shown as text.
 pub fn normalize_process_cwd(path: &Path) -> PathBuf {
     let Some(path_str) = path.to_str() else {
@@ -424,6 +450,23 @@ impl ResolvedSpawnContext {
 
 #[cfg(test)]
 mod vault_env_tests {
+    #[test]
+    fn a_profile_without_vault_leaves_no_broker_variable() {
+        let mut cmd = portable_pty::CommandBuilder::new("agent");
+        cmd.env("FERRYX_VAULT_JOIN_TOKEN", "inherited");
+        cmd.env("KEYFERRYX_SESSION_TOKEN", "inherited");
+
+        super::apply_profile_env(
+            &mut cmd,
+            false,
+            &std::collections::BTreeMap::from([("MODE".into(), "worker".into())]),
+        );
+
+        assert!(cmd.get_env("FERRYX_VAULT_JOIN_TOKEN").is_none());
+        assert!(cmd.get_env("KEYFERRYX_SESSION_TOKEN").is_none());
+        assert_eq!(cmd.get_env("MODE"), Some(std::ffi::OsStr::new("worker")));
+    }
+
     use super::*;
     use tokio::time::timeout;
 

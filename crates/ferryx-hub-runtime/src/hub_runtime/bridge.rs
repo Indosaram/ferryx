@@ -615,6 +615,7 @@ impl TaskLauncher for DaemonBridge {
             prompt: None,
             command: None,
             args,
+            profile: None,
             request_id: hub_spawn_request_id(),
         };
         let (supervisor_fence, supervisor_account, supervisor_id) =

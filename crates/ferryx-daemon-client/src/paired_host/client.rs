@@ -952,8 +952,15 @@ impl Operation {
                         }
                     }
                     ferryx_agent_control_proto::AgentControlOp::Spawn {
-                        parent_session_id, ..
+                        parent_session_id,
+                        profile,
+                        ..
                     } => {
+                        if profile.is_some() {
+                            return Err(ClientError::local(
+                                ferryx_agent_control_proto::LAUNCH_PROFILE_REMOTE_REFUSED_CODE,
+                            ));
+                        }
                         if parent_session_id.as_deref().is_some_and(|parent| {
                             !crate::agent_transcript::is_valid_session_id(parent)
                         }) {

@@ -116,6 +116,7 @@ impl DaemonServer {
         capabilities
             .push(crate::daemon::protocol::AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_PROFILE_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::SETUP_COMMAND_CAPABILITY.into());
         #[cfg(feature = "hub")]
         capabilities.push(crate::daemon::protocol::AGENT_MEMORY_BLOCK_CAPABILITY.into());

@@ -288,6 +288,7 @@ impl DaemonSessionService {
         let startup = TerminalStartup::AgentResume {
             agent_type: agent.into(),
             provider_session: provider.clone(),
+            profile: None,
         };
         let cwd = ferryx_foundation::util::process_cwd(pid).ok_or("CWD_UNAVAILABLE")?;
         if agent == "omo" {

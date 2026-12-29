@@ -194,6 +194,9 @@ impl DaemonServer {
                         .expect("daemon requires a private data directory")
                 })
                 .join("remote_sessions.json"),
+            launch_profiles_watched: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "test-support")]
+            launch_capability_override: Mutex::new(None),
             ssh_store_path: isolated_dir
                 .clone()
                 .map(|p| p.join("ssh_hosts.json"))
