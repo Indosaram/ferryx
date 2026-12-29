@@ -4348,9 +4348,8 @@ describe("App project workspace flow", () => {
       discard: tauri.discardWindowSession as unknown as ReturnType<typeof vi.fn>,
       orphaned: tauri.onWindowSessionsOrphaned as unknown as ReturnType<typeof vi.fn>,
     };
-    mocks.claim.mockClear();
-    mocks.load.mockClear();
-    mocks.discard.mockClear();
+    // Reset, not clear: an answer queued by a test that failed early must not reach the next one.
+    for (const mock of Object.values(mocks)) mock.mockReset();
     // The takeover is gated on the native runtime, which beforeEach stubs off.
     native.isTauriRuntime.mockReturnValue(true);
     native.registerProject.mockResolvedValue({ workspaceId: "default", repoRoot: "/repo/main" });
@@ -4417,7 +4416,8 @@ describe("App project workspace flow", () => {
       { workspaceId: "default", repoRoot: "/repo/main" }, { workspaceId: "other", repoRoot: "/repo/main" },
     ]));
     native.registerProject.mockImplementation(async ({ workspaceId }: { workspaceId: string }) => {
-      if (workspaceId === "default") throw new Error("missing volume");
+      // The shape every failed command has: `invokeCommand` turns whatever it caught into it.
+      if (workspaceId === "default") throw { code: "UNKNOWN", message: "missing volume", details: {} };
       return { workspaceId, repoRoot: "/repo/main" };
     });
     claim.mockResolvedValueOnce([{ label: "ws-gone", closedNow: true }]);
