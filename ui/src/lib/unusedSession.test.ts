@@ -212,57 +212,67 @@ describe("closeUnusedSession", () => {
       const elsewhere = { ...layout(proxy("here")), tabs: layout(proxy("here")).tabs.map((tab) => ({ ...tab, id: "another-tab" })) };
       type Row = NonNullable<Parameters<typeof serve>[0]["sessions"]>[number];
       type Cell = {
-        last?: string; rows: Row[]; document?: SharedLayout; workspaceDocument?: SharedLayout; neighbour?: SharedLayout;
+        last?: string; rows: Row[]; document?: SharedLayout; workspaceDocument?: SharedLayout; lookupFails?: boolean;
         sessions?: Record<string, TerminalSession>; partial?: boolean; noFerryx?: boolean; then: string;
       };
       const shell = "start a shell";
       const wait = "TERMINAL_STILL_STARTING";
       const unknown = "WORKTREE_PANES_UNKNOWN";
 
+      const lost = { ...here, continuity: { ...awaited, unclaimed: true } };
+
       it.each<[string, Cell]>([
-        ["its own terminal runs", { last: "own", rows: [here, own], then: "own" }],
+        ["its own terminal runs", { last: "own", rows: [lost, own], then: "own" }],
         ["its own terminal runs and the document shows it here", { last: "own", rows: [own], document: layout(proxy("own")), then: "own" }],
         ["its own terminal was never named", { last: "own", rows: [{ ...own, continuity: awaited }], then: "own" }],
         ["its own terminal works in another folder", { last: "own", rows: [{ ...own, cwd: "/other" }], then: "own" }],
         ["its own terminal was restored under a new id", { last: "own", rows: [restored], then: "again" }],
         ["its own terminal runs in an incomplete list", { last: "own", rows: [own], partial: true, then: "own" }],
-        ["its own terminal is being restored", { last: "own", rows: [restoring, here], then: wait }],
+        ["its own terminal is being restored", { last: "own", rows: [restoring, lost], then: wait }],
         ["its own terminal is shown by another pane", { last: "own", rows: [own], sessions: otherPane({ backendSessionId: proxy("own") }), then: shell }],
         ["its own terminal ended", { last: "own", rows: [{ ...own, running: false }], then: shell }],
         ["its own terminal is gone", { last: "own", rows: [], then: shell }],
-        ["its own terminal ended and another one is lost", { last: "own", rows: [here], then: "here" }],
-        ["its own terminal is missing from an incomplete list", { last: "own", rows: [here], partial: true, then: unknown }],
+        ["its own terminal ended and another one is lost", { last: "own", rows: [lost], then: "here" }],
+        ["its own terminal is missing from an incomplete list", { last: "own", rows: [lost], partial: true, then: unknown }],
         ["its own terminal was on a server without Ferryx", { last: "own", rows: [own], noFerryx: true, then: shell }],
-        ["the document shows a terminal in its place", { rows: [here, own], document: layout(proxy("own")), then: "own" }],
-        ["the document of the worktree names it elsewhere", { rows: [here], document: elsewhere, then: shell }],
-        ["the document of the workspace names it elsewhere", { rows: [here], workspaceDocument: elsewhere, then: shell }],
+        ["the document shows a terminal in its place", { rows: [lost, own], document: layout(proxy("own")), then: "own" }],
+        ["the document of the worktree names it elsewhere", { rows: [lost], document: elsewhere, then: shell }],
+        ["the document of the workspace names it elsewhere", { rows: [lost], workspaceDocument: elsewhere, then: shell }],
         ["the document names it while it had no process", {
-          rows: [here], document: { ...elsewhere, tabs: layout(`ssh-pending:${hostId.length}:${hostId}here`).tabs.map((tab) => ({ ...tab, id: "another-tab" })) }, then: shell,
+          rows: [lost], document: { ...elsewhere, tabs: layout(`ssh-pending:${hostId.length}:${hostId}here`).tabs.map((tab) => ({ ...tab, id: "another-tab" })) }, then: shell,
         }],
-        ["an overlapping project shows it", { rows: [here], neighbour: elsewhere, then: shell }],
-        ["another pane here shows it", { rows: [here], sessions: otherPane({ backendSessionId: proxy("here") }), then: shell }],
-        ["another pane here had it last", { rows: [here], sessions: otherPane({ lastBackendSessionId: proxy("here") }), then: shell }],
+        ["a desktop named it in another project", { rows: [here], then: shell }],
+        ["its own terminal is held as interrupted", { last: "own", rows: [{ ...restoring, continuity: { state: "interrupted", owned: true } }, lost], then: "TERMINAL_HELD" }],
+        ["its own terminal could not be restored", { last: "own", rows: [{ ...restoring, continuity: { state: "failed", owned: true } }], then: "TERMINAL_HELD" }],
+        ["its own terminal cannot be looked up", { last: "own", rows: [own], lookupFails: true, then: unknown }],
+        ["another pane here shows it", { rows: [lost], sessions: otherPane({ backendSessionId: proxy("here") }), then: shell }],
+        ["another pane here had it last", { rows: [lost], sessions: otherPane({ lastBackendSessionId: proxy("here") }), then: shell }],
         ["its desktop may still name it", { rows: [{ ...here, continuity: awaited }], then: wait }],
         ["its desktop never named it", { rows: [{ ...here, continuity: { ...awaited, unclaimed: true } }], then: "here" }],
-        ["a lost one runs beside one just opened", { rows: [{ ...own, continuity: awaited }, here], then: "here" }],
-        ["nobody shows it", { rows: [here], then: "here" }],
+        ["a lost one runs beside one just opened", { rows: [{ ...own, continuity: awaited }, lost], then: "here" }],
+        ["nobody shows it", { rows: [lost], then: "here" }],
         ["a supervisor runs it", { rows: [{ ...here, continuity: { state: "none", owned: true, background: true } }], then: shell }],
         ["nothing runs", { rows: [], then: shell }],
-        ["the list is incomplete", { rows: [here], partial: true, then: unknown }],
-        ["the server has no Ferryx", { rows: [here], noFerryx: true, then: shell }],
+        ["the list is incomplete", { rows: [lost], partial: true, then: unknown }],
+        ["the server has no Ferryx", { rows: [lost], noFerryx: true, then: shell }],
       ])("Retry when %s", async (_name, cell) => {
         connect({ ...listed, sessions: cell.rows, completeness: cell.partial ? "partial" : "complete" }, !cell.noFerryx);
-        setEffectiveProjects([sshWorkspace, ...(cell.neighbour ? ["ssh:overlapping"] : [])].map((workspaceId) =>
-          ({ workspaceId, repoRoot: workspaceId === sshWorkspace ? "/repo" : "/", target: { kind: "ssh", hostId: "server" } })));
+        if (cell.lookupFails) {
+          const answer = ipc.invoke.getMockImplementation()!;
+          ipc.invoke.mockImplementation(async (command: string, args: unknown) => {
+            if (command === "cmd_paired_session_owner") throw { code: "SESSION_NOT_FOUND", message: "", details: { reason: "pairedLookupFailed" } };
+            return answer(command, args);
+          });
+        }
         // Another desktop publishes while this one asks: only what is read after the list counts.
-        vi.mocked(layoutGetCurrent).mockImplementation(async (workspaceId, worktreeKey) => {
+        vi.mocked(layoutGetCurrent).mockImplementation(async (_workspaceId, worktreeKey) => {
           const hasListed = ipc.invoke.mock.calls.some(([, args]) => args?.request?.operation?.kind === "sessions");
-          const document = workspaceId !== sshWorkspace ? cell.neighbour : worktreeKey ? cell.document : cell.workspaceDocument;
+          const document = worktreeKey ? cell.document : cell.workspaceDocument;
           return (hasListed && document) || layout(null);
         });
         const outcome = await adopt(cell.sessions, cell.last ? proxy(cell.last) : null)
           .then((taken) => taken?.sessionId ?? shell, (error: { code: string }) => error.code);
-        const isTaken = ![shell, wait, unknown].includes(cell.then);
+        const isTaken = ![shell, wait, unknown, "TERMINAL_HELD"].includes(cell.then);
         expect(outcome).toBe(isTaken ? proxy(cell.then) : cell.then);
         // Only the terminal taken becomes one of the project's.
         const linked = ipc.invoke.mock.calls.filter(([command, args]) => command === "cmd_paired_terminal_reattach" && args.workspaceId);
@@ -271,7 +281,7 @@ describe("closeUnusedSession", () => {
       });
 
       it("describes the terminal it attaches to", async () => {
-        connect(listed);
+        connect({ ...listed, sessions: [lost] });
         await expect(adopt()).resolves.toMatchObject({ sessionId: "daemon-session:here", daemonEpoch: "7", session: { cwd: "/repo", running: true, incarnation: "life" } });
       });
 

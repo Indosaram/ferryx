@@ -1170,7 +1170,9 @@ impl DaemonSessionService {
                 && (record.unclaimed
                     || record
                         .awaited_since_ms
-                        .is_none_or(|since| now_ms().saturating_sub(since) >= TAB_GRACE_MS)),
+                        .and_then(|since| now_ms().checked_sub(since))
+                        // No start, or one after now: the clock was set back.
+                        .is_none_or(|age| age >= TAB_GRACE_MS)),
             background,
             may_return: None,
             reason: if saved {

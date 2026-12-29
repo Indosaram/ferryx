@@ -1122,7 +1122,7 @@ export function TerminalPane({
                   className="ml-auto h-7 shrink-0 text-[11px]"
                 >
                   {isPending ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : null}
-                  <span>{isAgentSession ? "Open new shell" : "Retry"}</span>
+                  <span>{!isAgentSession ? "Retry" : isSshSession ? "Reconnect or open shell" : "Open new shell"}</span>
                 </Button>
               ) : null
             ) : isSshSession && !holder ? (

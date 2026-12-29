@@ -167,6 +167,8 @@ export async function hasSharedTerminals(
   }
 }
 
+const TERMINAL_HELD_COPY =
+  "This pane's terminal stopped, but the server keeps it to resume later, so Ferryx didn't replace it. Try again later, or open a new terminal tab.";
 const TERMINAL_STILL_STARTING_COPY =
   "A terminal in this worktree is still starting on the server, so Ferryx didn't start another one. Try again in a few seconds.";
 /** How the background service names a pane of an SSH document whose session has no process now. */
@@ -190,13 +192,10 @@ async function linkedOwner(sshHostId: string): Promise<PairedDaemonProjectAdapte
 
 /** The owner's id of the terminal behind `id`; null when the local service no longer knows it. */
 async function ownerSessionIdOf(id: string): Promise<string | null> {
-  return invoke<string | null>("cmd_paired_session_owner", { sessionId: id }).catch(() => null);
-}
-
-/** Whether both folders can hold the same terminal: one of them is, or lies in, the other. */
-function overlaps(first: string, second: string): boolean {
-  const [one, other] = [first, second].map((path) => `${path.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()}/`);
-  return one.startsWith(other) || other.startsWith(one);
+  return invoke<string | null>("cmd_paired_session_owner", { sessionId: id }).catch((error: unknown) => {
+    if (toIpcError(error).details?.reason === "pairedSessionUnavailable") return null;
+    throw error;
+  });
 }
 
 type UnboundPane = SessionPlace & Partial<Pick<TerminalSession, "id" | "lastBackendSessionId">>;
@@ -227,8 +226,6 @@ export async function adoptUnshownTerminal(pane: UnboundPane, options: {
     { path: worktreePath ?? project.repoRoot, ...(pane.worktree ? { identity: pane.worktree } : {}) }, project.repoRoot,
   ) ?? "main";
   const lastId = pane.lastBackendSessionId ?? null;
-  const neighbours = listedProjects().filter(({ workspaceId, repoRoot, target }) => workspaceId !== pane.workspaceId
-    && target?.kind === "ssh" && target.hostId === hostId && overlaps(repoRoot, worktreePath ?? project.repoRoot));
   const ask = async () => {
     await layoutGetCurrent(pane.workspaceId, worktreeKey);
     const owner = await linkedOwner(hostId);
@@ -236,45 +233,43 @@ export async function adoptUnshownTerminal(pane: UnboundPane, options: {
     const listed = await owner.sessions();
     // Read after the list: a terminal that no longer waited for its tab there is named by now.
     // An older client publishes the workspace-level document only.
-    const [documents, others, lastOwnerId] = await Promise.all([
+    const [documents, lastOwnerId] = await Promise.all([
       Promise.all([worktreeKey, undefined].map((key) => layoutGetCurrent(pane.workspaceId, key))),
-      // A project that cannot be read must not keep this pane shut: its terminal is then shown twice at worst.
-      Promise.all(neighbours.flatMap(({ workspaceId }) => [...new Set([worktreeKey, "main", undefined])].map((key) =>
-        layoutGetCurrent(workspaceId, key).catch(() => null)))),
       lastId === null ? null : ownerSessionIdOf(lastId),
     ]);
-    return { owner, listed, documents, others, lastOwnerId };
+    return { owner, listed, documents, lastOwnerId };
   };
   let isStarting = false;
+  let isHeld = false;
   try {
     const answer = await withTimeout(ask(), WORKTREE_PANES_TIMEOUT_MS, "Terminal list read");
     if (!answer) return null;
-    const { owner, listed: { sessions, completeness }, documents, others, lastOwnerId } = answer;
+    const { owner, listed: { sessions, completeness }, documents, lastOwnerId } = answer;
     const leafHere = documents.flatMap((document) => document?.tabs ?? [])
       .find((tab) => tab.paneTree && tab.id === options.at?.tabId)?.paneTree ?? null;
     const candidates: { sessionId: string | null; index: number; isLast: boolean; isHere: boolean; isFree: boolean; isYoung: boolean }[] = [];
     const rows = ownerLayoutSessions(sessions, worktreeKey, project.repoRoot, worktreePath, options.worktreePaths);
     for (const [index, row] of rows.entries()) {
       const { target, continuity } = sessions[index];
-      const isRestoring = !row.running && continuity?.state === "restoring";
-      if (!row.running && !isRestoring) continue;
+      if (!row.running && !row.held) continue;
       const ownerIds = [row.sessionId, row.recoveredFrom].filter((id): id is string => Boolean(id));
       const isPending = (id: string) => id.startsWith(PENDING_PANE_PREFIX) && ownerIds.some((ownerId) => id.endsWith(ownerId));
       const wasShownHere = lastId !== null && (isPending(lastId) || (lastOwnerId !== null && ownerIds.includes(lastOwnerId)));
-      if (!wasShownHere && (!row.inWorktree || row.background)) continue;
-      const sessionId = isRestoring ? null : await pairedTerminalReattach({ ...owner.context, target });
+      if (!wasShownHere && (!row.running || !row.inWorktree || row.background)) continue;
+      const sessionId = !row.running ? null : await pairedTerminalReattach({ ...owner.context, target });
       if (sessionId !== null && isShownInPane(sessionId, options.getSessions())) continue;
       const isThis = (id: string) => id === sessionId || isPending(id);
       let isHere = false;
       if (leafHere) forEachSharedLeaf(leafHere, (leaf) => { isHere ||= leaf.leafId === options.at?.leafId && isThis(leaf.backendSessionId); });
-      const isNamed = [...documents, ...others].some((document) => document !== null && namesSession(document, isThis));
+      const isNamed = documents.some((document) => document !== null && namesSession(document, isThis));
       // That pane attaches to it on its own Retry.
       const isLastOfAnother = Object.values(options.getSessions()).some((session) =>
         session.id !== pane.id && !session.backendSessionId && Boolean(session.lastBackendSessionId && isThis(session.lastBackendSessionId)));
       candidates.push({
         sessionId, index, isLast: wasShownHere || (lastId !== null && isThis(lastId)), isHere,
-        isFree: !isNamed && !isLastOfAnother,
-        isYoung: isRestoring || Boolean(continuity?.awaitsTabIn && !continuity.unclaimed),
+        // One that waits for no tab was named by some desktop, or its owner cannot tell.
+        isFree: Boolean(continuity?.awaitsTabIn) && !isNamed && !isLastOfAnother,
+        isYoung: !continuity?.unclaimed,
       });
     }
     const own = candidates.find(({ isLast }) => isLast) ?? candidates.find(({ isHere }) => isHere);
@@ -292,11 +287,13 @@ export async function adoptUnshownTerminal(pane: UnboundPane, options: {
         session: { sessionId, cwd: cwd.startsWith("/") ? cwd : null, cols, rows: lines, running: true, incarnation },
       };
     }
+    if (own && own.sessionId === null && sessions[own.index].continuity?.state !== "restoring") isHeld = true;
     isStarting = own ? own.sessionId === null : free.some(({ isYoung }) => isYoung);
   } catch (error) {
     refuseUnlessOlderDaemon(error);
     return null;
   }
+  if (isHeld) throw { code: "TERMINAL_HELD", message: TERMINAL_HELD_COPY };
   if (isStarting) throw { code: "TERMINAL_STILL_STARTING", message: TERMINAL_STILL_STARTING_COPY };
   return null;
 }
