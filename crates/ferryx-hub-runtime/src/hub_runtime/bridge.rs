@@ -805,11 +805,10 @@ impl TaskLauncher for DaemonBridge {
             shell: None,
             opener: Some(m::SessionOpener::Supervisor),
         };
-        let created = create_opened_session(request, |operation| {
-            self.paired_operation(&host, operation)
-        })
-        .await
-        .map_err(|error| paired_error(&host, &error))?;
+        let created =
+            create_opened_session(request, |operation| self.paired_operation(&host, operation))
+                .await
+                .map_err(|error| paired_error(&host, &error))?;
         let OperationResult::CreateSession(session) = created else {
             return Err(HubError::message(
                 "the paired host answered create session with another result",

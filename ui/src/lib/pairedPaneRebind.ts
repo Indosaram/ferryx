@@ -3,7 +3,7 @@
  * one loss, so they all come through here and share one answer. Nothing is ever spawned.
  */
 import { remoteHostStore } from "../state/remoteHostStore";
-import type { WorkspaceAction, WorkspaceState } from "../state/workspaceStore";
+import type { LocalRecoveryAdmissionResult, WorkspaceAction, WorkspaceState } from "../state/workspaceStore";
 import { getInPlaceRestartStartup } from "./agentResumeAffordance";
 import {
   findReplacementRow,
@@ -15,7 +15,7 @@ import {
   paneContinuitySupport,
 } from "./paneContinuity";
 import { createPairedDaemonProjectAdapter, type PairedDaemonProjectAdapter } from "./pairedDaemonProject";
-import { isPairedProxySessionId, resolvePairedStartup } from "./remoteProject";
+import { isPairedProxySessionId, isPairedWorkspaceId, resolvePairedStartup } from "./remoteProject";
 import { coalesceListCalls } from "./sshRecovery";
 import { describeTerminal, pairedTerminalReattach, replacementSessionId, toIpcError } from "./tauri";
 import type { PaneContinuity, TerminalSession } from "./types";
@@ -58,6 +58,12 @@ export function ownerSessionIdOf(
   if (!session) return null;
   if (session.ownerSessionId) return session.ownerSessionId;
   return session.id.startsWith(LAYOUT_SYNC_PREFIX) ? session.id.slice(LAYOUT_SYNC_PREFIX.length) : null;
+}
+
+/** The pane is still bound to the owner's session id, which this computer's daemon cannot attach. */
+export function isUnadoptedPane(session: TerminalSession): boolean {
+  return !!session.backendSessionId && isPairedWorkspaceId(session.workspaceId) &&
+    ownerSessionIdOf(session) === session.backendSessionId;
 }
 
 function pairedOwner(hostId: string): PairedDaemonProjectAdapter | null {
@@ -168,6 +174,7 @@ export function pairedPaneRetry(
 
 /** A pane whose owner is still bringing it back, has not given it a process here yet, or gave up. */
 export function isAwaitingOwner(session: TerminalSession): boolean {
+  if (session.lifecycle !== "exited" && isUnadoptedPane(session)) return true;
   // Set waiting without a reason: the owner's next pane change can answer as well as a reconnect.
   if (!session.continuity) {
     return session.remoteConnectionState === "reconnecting" && !!ownerSessionIdOf(session) &&
@@ -283,6 +290,27 @@ export function followUnattachedPanes(
     } while (read.again);
   })().finally(() => ownerReads.delete(hostId));
   return read.done;
+}
+
+/** The user's Retry of a pane without a proxy: asks its owner again. Returns how to stop listening. */
+export function retryUnadoptedPane(
+  context: PairedPaneContext,
+  hostId: string,
+  listProjects: () => readonly PairedPaneProject[],
+  session: TerminalSession,
+  onResult: (result: LocalRecoveryAdmissionResult) => void,
+): () => void {
+  let waiting = true;
+  onResult({ kind: "pending" });
+  void followUnattachedPanes(context, hostId, listProjects)
+    .catch((error: unknown) => console.warn("Could not adopt a paired pane:", error))
+    .then(() => {
+      if (!waiting) return;
+      const latest = context.getState(session.workspaceId)?.sessions[session.id];
+      onResult({ kind: !latest || latest.lifecycle === "exited" ? "exited"
+        : latest.backendSessionId === session.backendSessionId ? "cancelled" : "rebound" });
+    });
+  return () => { waiting = false; };
 }
 
 async function readUnattachedPanes(

@@ -741,6 +741,13 @@ describe("App paired recovery boundary", () => {
     expect(reconnectPairedSession).not.toBeNull();
     expect(reconnectSshSession).not.toBe(reconnectPairedSession);
 
+    // The refusal was announced before this window listened, so only the daemon still knows the holder.
+    const conflict = { kind: "disconnected", message: "CONTROL_CONFLICT", holder: "Studio", takeover: true };
+    const invoke = vi.spyOn((window as any).__TAURI_INTERNALS__, "invoke").mockImplementation(async (...args: unknown[]) =>
+      args[0] === "cmd_terminal_remote_status"
+        ? { type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false, paired: { state: "disconnected", generation: 0, failure: conflict } }
+        : undefined);
+
     // When: the pane's Reconnect paired session action runs.
     let outcome!: { settled: "resolves" } | { settled: "rejects"; error: unknown };
     await act(async () => {
@@ -749,12 +756,18 @@ describe("App paired recovery boundary", () => {
         (error: unknown) => ({ settled: "rejects" as const, error }),
       );
     });
+    invoke.mockRestore();
 
     // Then: the paired owner's retry ran with the pane's tuple and the SSH retry never did.
     expect(native.retryPairedSession).toHaveBeenCalledExactlyOnceWith({ backendSessionId: "paired-proxy-123", daemonEpoch: "epoch-paired", incarnation: "inc-paired" });
     expect(native.retryTerminalRemoteSession).not.toHaveBeenCalled();
     expect(outcome.settled).toBe(expected);
-    if (outcome.settled === "rejects") expect(outcome.error).toMatchObject({ code: "CONTROL_CONFLICT" });
+    if (outcome.settled === "rejects") {
+      expect(outcome.error).toMatchObject({ code: "CONTROL_CONFLICT" });
+      expect(storeObservation.state?.sessions["paired-session"]).toMatchObject({
+        recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" }, remoteFailure: conflict,
+      });
+    }
     expect(native.spawnTerminal).not.toHaveBeenCalled();
     expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
   });

@@ -6,9 +6,9 @@ import { releaseFilePreview } from "../lib/filePreviewTabRegistry";
 import { mapLimit } from "../lib/mapLimit";
 import { isPaneEnded, NO_RECORD_REASON, onPaneContinuityGained, OWNER_ENDED_REASON, paneContinuitySupport, recordedEnd } from "../lib/paneContinuity";
 import { localPaneSessionId } from "../lib/localPaneRebind";
-import { followOwnerSession, ownerPaneState, ownerSessionIdOf } from "../lib/pairedPaneRebind";
+import { followOwnerSession, ownerPaneState, ownerSessionIdOf, settleLostPairedPane } from "../lib/pairedPaneRebind";
 import { owningBackendSessionId, pairedSessionOwnersVersion, subscribePairedSessionOwners } from "../lib/pairedSessionOwners";
-import { isPairedProxySessionId } from "../lib/remoteProject";
+import { isPairedProxySessionId, isPairedWorkspaceId } from "../lib/remoteProject";
 import { describeTerminal, layoutGet, layoutPut, listTerminalInventory, onLocalPanesChanged, onPairedHostPanesChanged, pairedTerminalReattach, toIpcError } from "../lib/tauri";
 import type { AgentProviderSession, PaneContinuity, RegisteredProject, TerminalSession } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
@@ -73,7 +73,8 @@ function findLiveConversationRow<Row extends { target: { sessionId: string }; ru
  * A pane for a leaf this window has never shown. Only the host identity and the conversation the
  * leaf names are known here; the host's session list fills in the rest (epoch, cwd, worktree) so
  * the ordinary attach path can admit it, and nothing is spawned: an unattachable leaf resolves to
- * a pane that says so.
+ * a pane that says so. A paired pane has nothing to attach to until this computer's daemon has a
+ * proxy of it, so it starts as reconnecting whether or not its machine ever answers.
  */
 function detachedSession(
   workspaceId: string,
@@ -91,6 +92,7 @@ function detachedSession(
     backendSessionId,
     lifecycle: "starting",
     processState: "standby",
+    ...(isPairedWorkspaceId(workspaceId) ? { remoteConnectionState: "reconnecting" } : {}),
   };
 }
 
@@ -425,6 +427,7 @@ export function useLayoutSync({
         const boundBackends = new Set(
           Object.values(initial.sessions).flatMap((session) => (session.backendSessionId ? [session.backendSessionId] : [])),
         );
+        const unlisted: Array<{ sessionId: string; backendSessionId: string }> = [];
         const picks: Array<{ id: string; mintedBackend: string | null | undefined; row: (typeof listed.sessions)[number]; rebound: boolean }> = [];
         for (const [id, mintedSession] of minted) {
           const session = initial.sessions[id] ?? mintedSession;
@@ -433,24 +436,41 @@ export function useLayoutSync({
           let row = session.backendSessionId ? rows.get(session.backendSessionId) : undefined;
           let rebound = false;
           if (!row) {
-            if (!session.providerSession) continue;
-            row = findLiveConversationRow(listed.sessions, session.providerSession, boundBackends);
-            if (!row) continue;
+            row = session.providerSession
+              ? findLiveConversationRow(listed.sessions, session.providerSession, boundBackends)
+              : undefined;
+            if (!row) {
+              if (session.backendSessionId) unlisted.push({ sessionId: id, backendSessionId: session.backendSessionId });
+              continue;
+            }
             boundBackends.add(row.target.sessionId);
             rebound = true;
           }
           picks.push({ id, mintedBackend: mintedSession.backendSessionId, row, rebound });
         }
+        // The list does not say what became of a pane it lacks; an owner that keeps records does.
+        if (hostId && paneContinuitySupport(hostId) === true) {
+          for (const pane of unlisted) {
+            void settleLostPairedPane({
+              getState: () => (stillCurrent() ? currentBase() : null),
+              dispatch: (_workspaceId, action) => dispatchRef.current(action),
+              ownerFor: () => adapter,
+            }, project, pane);
+          }
+        }
         if (picks.length === 0) return;
         // A paired window attaches through a local proxy of the host PTY: adopt one for each pane
         // (never spawning) so the ordinary attach path can show it. A pane whose adoption fails
-        // keeps the host identity and its unattached state.
+        // keeps the host identity, and the paired watcher adopts it later.
         const adoptions = await Promise.allSettled(
           // There is nothing to attach to while the owner keeps a pane without a process; the
           // paired watcher attaches it once the owner's row runs.
-          picks.map((pick) => pick.row.continuity && !pick.row.running
-            ? Promise.resolve(null)
-            : pairedTerminalReattach({ ...adapter.context, target: pick.row.target })),
+          picks.map(async (pick) => {
+            if (pick.row.continuity && !pick.row.running) return null;
+            const sessionId = await pairedTerminalReattach({ ...adapter.context, target: pick.row.target });
+            const details = await describeTerminal(sessionId).catch(() => null);
+            return { sessionId, incarnation: details?.incarnation ?? null };
+          }),
         );
         if (!stillCurrent()) return;
         const base = currentBase();
@@ -461,24 +481,36 @@ export function useLayoutSync({
           const adoption = adoptions[index];
           if (adoption.status === "rejected") errorRef.current?.(adoption.reason);
           const hostSessionId = pick.row.target.sessionId;
-          const proxySessionId = adoption.status === "fulfilled" ? adoption.value : null;
+          const proxy = adoption.status === "fulfilled" ? adoption.value : null;
+          const proxySessionId = proxy?.sessionId ?? null;
           if (proxySessionId) adoptedOwnersRef.current.set(proxySessionId, { workspaceId, owner: hostSessionId });
           const backendSessionId = proxySessionId ?? (pick.rebound ? hostSessionId : null);
           const row = pick.row;
           const epoch = /^(0|[1-9][0-9]*)$/.test(row.target.daemonEpoch) ? row.target.daemonEpoch : null;
           const providerSession = row.providerSession ?? session.providerSession ?? row.launchProviderSession;
+          // The store keeps a pane's binding through a restore, so the new one is dispatched by itself.
+          if (backendSessionId && backendSessionId !== session.backendSessionId) {
+            dispatchRef.current({
+              type: "REBIND_SESSION_BACKEND", sessionId: pick.id, backendSessionId, cwd: row.cwd,
+              daemonEpoch: row.target.daemonEpoch, incarnation: proxy?.incarnation ?? null, clearAgent: false,
+            });
+          }
           patched[pick.id] = {
             ...session,
             ...(backendSessionId ? { backendSessionId } : {}),
+            ...(proxy?.incarnation ? { incarnation: proxy.incarnation } : {}),
             cwd: row.cwd || session.cwd,
             worktree: row.worktree ?? session.worktree,
             ...(epoch ? { daemonEpoch: epoch } : {}),
             ...(providerSession ? { providerSession } : {}),
             ...(row.agentType ? { agentType: row.agentType } : {}),
-            ...(row.continuity ? { continuity: row.continuity, ownerSessionId: hostSessionId } : {}),
+            ...(row.continuity ? { continuity: row.continuity } : {}),
+            ...(row.continuity || !proxySessionId ? { ownerSessionId: hostSessionId } : {}),
             lifecycle: row.running ? "working" : row.continuity?.state === "restoring" ? "starting" : "exited",
             processState: row.running ? "running" : "standby",
-            remoteConnectionState: "disconnected",
+            // The proxy's own status corrects this; one that is attached already announces nothing.
+            remoteConnectionState: proxySessionId ? "connected"
+              : row.running || row.continuity?.state === "restoring" ? "reconnecting" : "disconnected",
           };
         });
         if (Object.keys(patched).length === 0) return;
