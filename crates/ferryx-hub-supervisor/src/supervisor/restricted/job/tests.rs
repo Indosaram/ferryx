@@ -163,6 +163,9 @@ async fn a_turn_past_the_jobs_ceiling_is_interrupted_and_fails() {
     let state = s.host.state();
     assert_eq!(state.interrupts.len(), 1);
     assert_eq!(state.interrupts[0].1, "run-1:stop");
+    assert_eq!(state.stopped.len(), 1, "the job's own pane closes as a stop");
+    drop(state);
+    assert_eq!(pane_of(&s.pool, "run-1").await.1.as_deref(), Some("closed"));
 }
 
 #[tokio::test]
@@ -299,8 +302,11 @@ async fn a_restart_interrupts_a_recovered_run_and_reconciles_its_pane() {
         .await
         .unwrap();
     assert!(failed.is_empty());
-    assert_eq!(pane_of(&s.pool, "run-1").await.1.as_deref(), Some("kept"));
+    // The job's own pane is stopped like a worker pane: interrupted, then closed as a stop, so
+    // what its turn started in the background ends too.
+    assert_eq!(pane_of(&s.pool, "run-1").await.1.as_deref(), Some("closed"));
     assert_eq!(s.host.state().interrupts[0].1, "run-1:stop");
+    assert_eq!(s.host.state().stopped.len(), 1);
 
     finish(&s.pool, "run-2", "succeeded").await;
     reconcile_job_panes(&s.pool, &s.launcher).await.unwrap();
