@@ -1485,14 +1485,19 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
             })?;
             let cwd = launch.cwd.clone();
             let resume = launch.resume.clone();
-            let logins = ferryx_foundation::blocking::run_blocking(move || {
+            let model = launch.model.clone();
+            let refusal = ferryx_foundation::blocking::run_blocking(move || {
                 let logins = private
                     .prepare(&cwd, resume.as_deref())
                     .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
                 // A refresh on either side reaches the other while the pane lives.
                 super::agent_login::watch(&private.owner, &private.home)
                     .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
-                Ok(logins)
+                Ok(super::agent_login::no_login(
+                    &logins,
+                    &private.home,
+                    model.as_deref(),
+                ))
             })
             .await
             .map_err(|error| {
@@ -1501,7 +1506,7 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
                     format!("the pane's private agent folder could not be made: {error}"),
                 )
             })?;
-            if let Some(reason) = super::agent_login::no_login(&logins) {
+            if let Some(reason) = refusal {
                 return Err(PaneError::new(AGENT_UNSUPPORTED, reason));
             }
         }

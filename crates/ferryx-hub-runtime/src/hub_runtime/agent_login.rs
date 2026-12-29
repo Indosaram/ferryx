@@ -39,8 +39,8 @@ const LOCK_MAX_DELAY: Duration = Duration::from_secs(1);
 enum Entry {
     /// An API key stored in the file: shared from the owner as it is.
     Key,
-    /// An API key the file only names the environment variable of: a pane for someone else gets
-    /// none of the owner's environment, so it is not shared.
+    /// An API key that comes from the owner's environment or a command (or is missing): a pane for
+    /// someone else gets none of his environment, so it is not shared.
     EnvKey,
     /// A rotating login refreshed until `expires` (the latest expiry of the entry and its accounts).
     Login(f64),
@@ -59,9 +59,14 @@ fn classify(entry: &Value) -> Entry {
             .filter(|at| at.is_finite())
     };
     match object.get("type").and_then(Value::as_str) {
-        Some("api_key") if object.get("key").and_then(Value::as_str).is_some() => Entry::Key,
-        Some("api_key") if object.get("env").is_some() => Entry::EnvKey,
-        Some("api_key") => Entry::Unknown,
+        Some("api_key") => match object.get("key").and_then(Value::as_str) {
+            Some(key) if key_stands_alone(key, object.get("env").and_then(Value::as_object)) => {
+                Entry::Key
+            }
+            // A command, a variable of the owner's environment, or no key (maho then reads the
+            // provider's own variable).
+            _ => Entry::EnvKey,
+        },
         Some("oauth") => {
             let Some(mut latest) = expires(entry) else {
                 return Entry::Unknown;
@@ -83,6 +88,96 @@ fn classify(entry: &Value) -> Entry {
         }
         _ => Entry::Unknown,
     }
+}
+
+/// Whether maho's value `key` (an `auth.json` key or a `models.json` `apiKey`) gives the key by
+/// itself in a pane that has none of the owner's environment, by maho's own rule
+/// (maho-core `resolve_config_value`): `!command` runs a command, `$NAME` and `${NAME}` read a
+/// variable (`$$` and `$!` are a plain `$` and `!`), anything else is literal. A variable the
+/// entry's own `env` map gives counts as given.
+fn key_stands_alone(key: &str, own: Option<&Map<String, Value>>) -> bool {
+    if key.is_empty() || key.starts_with('!') {
+        return false;
+    }
+    let given = |name: &str| {
+        own.and_then(|own| own.get(name))
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty())
+    };
+    let name_start = |c: char| c.is_ascii_alphabetic() || c == '_';
+    let name_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let chars: Vec<char> = key.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] != '$' {
+            index += 1;
+            continue;
+        }
+        match chars.get(index + 1) {
+            Some('$' | '!') => index += 2,
+            Some('{') => {
+                let Some(end) = chars[index + 2..].iter().position(|c| *c == '}') else {
+                    index += 1;
+                    continue;
+                };
+                let name: String = chars[index + 2..index + 2 + end].iter().collect();
+                let is_name = name.starts_with(name_start) && name.chars().all(name_char);
+                if is_name && !given(&name) {
+                    return false;
+                }
+                index += end + 3;
+            }
+            Some(c) if name_start(*c) => {
+                let name: String = chars[index + 1..]
+                    .iter()
+                    .take_while(|c| name_char(**c))
+                    .collect();
+                if !given(&name) {
+                    return false;
+                }
+                index += 1 + name.chars().count();
+            }
+            _ => index += 1,
+        }
+    }
+    true
+}
+
+/// The providers of `<agent folder>/models.json` that log in by themselves, and those that do not:
+/// a provider with an `apiKey` that stands alone ([`key_stands_alone`]), or a server with a
+/// `baseUrl` and no key or OAuth (a local one). Disabled providers are neither. A file that is
+/// missing or not plain JSON gives none.
+fn models_logins(agent: &Path) -> (Vec<String>, Vec<String>) {
+    let Some(models) = std::fs::read(agent.join("models.json"))
+        .ok()
+        .and_then(|text| serde_json::from_slice::<Value>(&text).ok())
+    else {
+        return Default::default();
+    };
+    let disabled: Vec<&str> = models
+        .get("disabledProviders")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let (mut usable, mut not) = (Vec::new(), Vec::new());
+    for (name, provider) in models
+        .get("providers")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        if disabled.contains(&name.as_str()) {
+            continue;
+        }
+        let alone = match provider.get("apiKey").and_then(Value::as_str) {
+            Some(key) => key_stands_alone(key, None),
+            None => provider.get("baseUrl").is_some() && provider.get("oauth").is_none(),
+        };
+        (if alone { &mut usable } else { &mut not }).push(name.clone());
+    }
+    (usable, not)
 }
 
 /// What one pass changed and what it kept from the pane.
@@ -247,33 +342,60 @@ pub fn sync(owner: &Path, pane: &Path) -> std::io::Result<SyncReport> {
     Ok(report)
 }
 
-/// The reason a pane for someone else cannot start on `report`: no login of the owner's could be
-/// shared with it. `None` when one could.
-pub fn no_login(report: &SyncReport) -> Option<String> {
-    if !report.shared.is_empty() {
-        return None;
+/// The reason a pane for someone else cannot start with its private agent folder `agent` after the
+/// pass `report`: the provider of `model` (`provider/model`, else the folder's `defaultProvider`)
+/// has no login there, or, with none named, no provider has. Logins count from `auth.json` (as
+/// shared) and from `models.json` providers that log in by themselves. `None` when it can start.
+pub fn no_login(report: &SyncReport, agent: &Path, model: Option<&str>) -> Option<String> {
+    let (from_models, models_not) = models_logins(agent);
+    let usable = |provider: &str| {
+        report.shared.iter().chain(&from_models).any(|name| name == provider)
+    };
+    let provider = model
+        .and_then(|model| model.split_once('/'))
+        .map(|(provider, _)| provider.to_owned())
+        .or_else(|| {
+            std::fs::read(agent.join("settings.json"))
+                .ok()
+                .and_then(|text| serde_json::from_slice::<Value>(&text).ok())
+                .and_then(|settings| settings.get("defaultProvider")?.as_str().map(str::to_owned))
+        });
+    match &provider {
+        Some(provider) if usable(provider.as_str()) => return None,
+        None if !report.shared.is_empty() || !from_models.is_empty() => return None,
+        _ => {}
     }
     let mut reasons = Vec::new();
+    if let Some(provider) = &provider {
+        reasons.push(format!(
+            "the model it would use is from {provider}, which has no login it can use"
+        ));
+    }
     if !report.withheld.is_empty() {
         reasons.push(format!(
             "the owner's login ({}) is in a form Ferryx cannot keep in step between his own agent and a pane for someone else, and sharing it could sign him out",
             report.withheld.join(", ")
         ));
     }
-    if !report.from_env.is_empty() {
+    let from_env: Vec<&str> = report
+        .from_env
+        .iter()
+        .chain(&models_not)
+        .map(String::as_str)
+        .collect();
+    if !from_env.is_empty() {
         reasons.push(format!(
-            "the owner's API key ({}) comes from an environment variable, and a pane for someone else gets none of his environment",
-            report.from_env.join(", ")
+            "the owner's API key ({}) comes from an environment variable or a command, and a pane for someone else gets none of his environment",
+            from_env.join(", ")
         ));
     }
-    Some(if reasons.is_empty() {
-        "the owner's agent has no login stored to share with a pane for someone else (an API key given only by an environment variable is not passed on); sign in to maho or store an API key in it on this computer first".to_owned()
-    } else {
-        format!(
-            "{}; store an API key login in maho on this computer to let such panes answer",
-            reasons.join("; ")
-        )
-    })
+    if reasons.is_empty() {
+        reasons.push("the owner's agent has no login stored to share with a pane for someone else (an API key given only by an environment variable is not passed on)".to_owned());
+    }
+    Some(format!(
+        "{}; store an API key in maho's auth.json or models.json on this computer to let such panes answer",
+        reasons.join("; ")
+    ))
 }
 
 /// The pairs of folders kept in step while this hub runs, each with its watcher.
@@ -444,7 +566,7 @@ mod tests {
             odd,
             "never replaced from the pane"
         );
-        let reason = no_login(&report).expect("no login to start on");
+        let reason = no_login(&report, &pane, None).expect("no login to start on");
         assert!(reason.contains("anthropic") && reason.contains("openai-codex"));
 
         put(
@@ -453,7 +575,7 @@ mod tests {
         );
         let report = sync(&owner, &pane).unwrap();
         assert_eq!(report.shared, ["openai"]);
-        assert_eq!(no_login(&report), None);
+        assert_eq!(no_login(&report, &pane, None), None);
     }
 
     /// An API key the owner's file only names the environment variable of is not passed to a pane
@@ -464,18 +586,18 @@ mod tests {
         let (_root, owner, pane) = folders();
         put(
             &owner,
-            json!({"anthropic": {"type": "api_key", "env": "ANTHROPIC_API_KEY"}}),
+            json!({"anthropic": {"type": "api_key", "key": "$ANTHROPIC_API_KEY"}}),
         );
         let report = sync(&owner, &pane).unwrap();
         assert_eq!(report.from_env, ["anthropic"]);
         assert!(report.shared.is_empty());
-        let reason = no_login(&report).expect("no login to start on");
+        let reason = no_login(&report, &pane, None).expect("no login to start on");
         assert!(reason.contains("anthropic") && reason.contains("environment variable"), "{reason}");
 
         // No stored login at all (maho then reads only its environment): refused, and said so.
         let empty = tempfile::tempdir().unwrap();
         let none = sync(empty.path(), &pane).unwrap();
-        assert!(no_login(&none).unwrap().contains("environment variable"));
+        assert!(no_login(&none, &pane, None).unwrap().contains("environment variable"));
     }
 
     /// Passes run while maho holds its lock wait for it, and passes from several threads at once
@@ -548,5 +670,72 @@ mod tests {
         let staged = root.path().join("auth.json.1.tmp");
         super::super::agent_home::write_private(&staged, b"{}").unwrap();
         assert_eq!(std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    fn models(agent: &Path, value: Value) {
+        std::fs::write(agent.join("models.json"), value.to_string()).unwrap();
+    }
+
+    /// A models.json provider with a literal key is a login of its own: the pane starts.
+    #[test]
+    fn a_literal_models_key_alone_lets_the_pane_start() {
+        let (_root, owner, pane) = folders();
+        put(&owner, json!({}));
+        let report = sync(&owner, &pane).unwrap();
+        models(&pane, json!({"providers": {"p": {"baseUrl": "https://x/v1", "apiKey": "sk-1$$"}}}));
+        assert_eq!(no_login(&report, &pane, None), None);
+        assert_eq!(no_login(&report, &pane, Some("p/sol")), None);
+    }
+
+    /// A local server needs no key: the pane starts.
+    #[test]
+    fn a_keyless_local_provider_lets_the_pane_start() {
+        let (_root, owner, pane) = folders();
+        put(&owner, json!({}));
+        let report = sync(&owner, &pane).unwrap();
+        models(&pane, json!({"providers": {"local": {"baseUrl": "http://localhost:11434/v1"}}}));
+        assert_eq!(no_login(&report, &pane, None), None);
+    }
+
+    /// A models.json key that names a variable or runs a command is not the pane's: refused,
+    /// naming the provider; so is a model whose provider has no login while another has one.
+    #[test]
+    fn a_models_key_from_the_environment_is_refused_with_the_reason() {
+        let (_root, owner, pane) = folders();
+        put(&owner, json!({}));
+        let report = sync(&owner, &pane).unwrap();
+        models(
+            &pane,
+            json!({"providers": {
+                "envp": {"baseUrl": "https://x/v1", "apiKey": "${OWNER_KEY}"},
+                "cmdp": {"baseUrl": "https://y/v1", "apiKey": "!op read key"}
+            }}),
+        );
+        let reason = no_login(&report, &pane, None).expect("refused");
+        assert!(reason.contains("envp") && reason.contains("cmdp"), "{reason}");
+
+        models(
+            &pane,
+            json!({"providers": {
+                "envp": {"baseUrl": "https://x/v1", "apiKey": "$OWNER_KEY"},
+                "local": {"baseUrl": "http://localhost/v1"}
+            }}),
+        );
+        assert_eq!(no_login(&report, &pane, None), None);
+        let reason = no_login(&report, &pane, Some("envp/m")).expect("its model's provider has none");
+        assert!(reason.contains("envp"), "{reason}");
+    }
+
+    /// maho's escapes and the entry's own env map count as standing alone.
+    #[test]
+    fn a_key_stands_alone_by_mahos_rule() {
+        assert!(key_stands_alone("sk-abc", None));
+        assert!(key_stands_alone("cost$$5", None));
+        assert!(key_stands_alone("a$!b", None));
+        assert!(key_stands_alone("${A}", json!({"A": "v"}).as_object()));
+        assert!(!key_stands_alone("$A", None));
+        assert!(!key_stands_alone("pre${A}post", None));
+        assert!(!key_stands_alone("!cat key", None));
+        assert!(!key_stands_alone("", None));
     }
 }
