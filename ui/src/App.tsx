@@ -537,6 +537,8 @@ function canonicalizeProjectBootstrap(stored: ProjectBootstrap, startup: Registe
   return { projects, activeProjectId };
 }
 
+const SSH_RETRY_REFUSED_COPY = "Ferryx couldn't reconnect this pane. Retry, or open a new shell in it.";
+
 /** When a project that is still connecting says so and offers Retry. The attempt itself goes on. */
 const SLOW_CONNECT_NOTICE_MS = 10_000;
 
@@ -2798,7 +2800,6 @@ function WorkspaceApp({
       && registeredProjectId === activeProject.workspaceId
       && workspaceRestoreStatus === "restored"
       && (activeProject.target?.kind !== "pairedDaemon" || pairedMachineFeaturesEnabled),
-    restored: isNativeRuntime && workspaceRestoreStatus === "restored",
     onError: (error) => console.error("Layout sync failed:", error),
   });
   useUnsavedPanes({
@@ -3156,11 +3157,11 @@ function WorkspaceApp({
       unsubscribe?.();
       resolveConnected(connectedStatus);
     };
-    const refuse = (code: string) => {
+    const refuse = (code: string, message = recoveryReasonCopy(code) ?? "The machine refused this session.") => {
       if (cancelled || settled) return;
       settled = true;
       unsubscribe?.();
-      rejectConnected({ code, message: recoveryReasonCopy(code) ?? "The machine refused this session." });
+      rejectConnected({ code, message });
     };
     const subscriptionReady = onTerminalRemoteStatus((status) => {
       if (status.sessionId !== captured.backendSessionId) return;
@@ -3200,7 +3201,14 @@ function WorkspaceApp({
       } else {
         const res = await retryTerminalRemoteSession(captured.backendSessionId);
         if (cancelled || settled) return;
-        if (res.type !== "retryRemoteSessionOk") throw { code: "INVALID_RESPONSE", message: "SSH retry was not admitted" };
+        // The background service has no session it could reconnect. The pane says so itself, or works
+        // by now under another session, and a pane that attaches by itself retries: no app-wide notice.
+        if (res.type === "remoteSessionError") {
+          if (res.failure.kind === "expired") refuse("SESSION_EXPIRED");
+          else refuse("SSH_RETRY_REFUSED", SSH_RETRY_REFUSED_COPY);
+          return;
+        }
+        if (res.type !== "retryRemoteSessionOk") throw { code: "INVALID_RESPONSE", message: SSH_RETRY_REFUSED_COPY };
       }
       if (cancelled || settled) return;
       retryAdmitted = true;

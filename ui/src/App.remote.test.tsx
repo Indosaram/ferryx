@@ -10,6 +10,8 @@ const native = vi.hoisted(() => ({
   spawnTerminalDetailed: vi.fn(), spawnTerminal: vi.fn(), closeTerminal: vi.fn(), watchDagProject: vi.fn(),
   loadSession: vi.fn(), saveSession: vi.fn(), isTauriRuntime: vi.fn(),
   layoutGetCurrent: vi.fn<typeof import("./lib/tauri").layoutGetCurrent>(),
+  layoutGet: vi.fn<typeof import("./lib/tauri").layoutGet>(),
+  layoutPut: vi.fn<typeof import("./lib/tauri").layoutPut>(),
   getTerminalRemoteStatus: vi.fn<typeof import("./lib/tauri").getTerminalRemoteStatus>(),
   retryTerminalRemoteSession: vi.fn(),
   retryPairedSession: vi.fn<typeof import("./lib/tauri").retryPairedSession>(),
@@ -252,6 +254,8 @@ beforeEach(() => {
   native.closeTerminal.mockResolvedValue(undefined);
   native.watchDagProject.mockImplementation(async (projectPath: string) => ({ projectPath, runs: [] }));
   native.layoutGetCurrent.mockResolvedValue(null);
+  native.layoutGet.mockRejectedValue(new Error("no shared layouts here"));
+  native.layoutPut.mockRejectedValue(new Error("no shared layouts here"));
   vi.spyOn(nativePairedHostCommands, "list").mockResolvedValue([]);
   native.spawnTerminal.mockResolvedValue("backend-new");
   native.spawnTerminalDetailed.mockImplementation(async (request: { cwd?: string }) => {
@@ -298,6 +302,22 @@ describe("App SSH project lifecycle", () => {
     expect(native.retryTerminalRemoteSession).toHaveBeenCalledWith(retained.backendSessionId);
     expect(native.spawnTerminalDetailed).toHaveBeenCalledTimes(spawned);
     expect((await import("./state/workspaceSnapshotCache")).getWorkspaceSnapshot(remote.workspaceId)!.sessions[retained.id].backendSessionId).toBe(retained.backendSessionId);
+  });
+  it("keeps a refused SSH retry in its pane, in plain words", async () => {
+    seed([remote]);
+    await mount();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /New Terminal/ })); });
+    const [pane] = Object.values(native.sessions);
+    native.retryTerminalRemoteSession.mockResolvedValue({
+      type: "remoteSessionError", failure: { kind: "missing", message: "remote session is not registered" },
+    });
+    let refusal: unknown;
+    await act(async () => { refusal = await native.reconnect!(pane.id).catch((error: unknown) => error); });
+    expect(refusal).toEqual({
+      code: "SSH_RETRY_REFUSED", message: "Ferryx couldn't reconnect this pane. Retry, or open a new shell in it.",
+    });
+    // The pane's own notice shows it; a pane that attaches by itself must not raise a second one.
+    expect(screen.queryByText(/couldn't reconnect this pane/)).not.toBeInTheDocument();
   });
   it("routes SSH identity Retry through the coalesced remote owner and fences the result", async () => {
     seed([remote]);
@@ -1893,6 +1913,59 @@ describe("App SSH project lifecycle", () => {
     expect(latest.workspaces[remote.workspaceId].terminalSessions["saved-session"]).toMatchObject({
       localSessionId: "saved-session", backendSessionId: "old-backend", cwd: remote.repoRoot,
     });
+  });
+
+  const featurePath = `${remote.repoRoot}/.ferryx-worktrees/remote/feature`;
+  it.each([
+    ["the main checkout", remote.repoRoot, "main"],
+    // Its document is only known by this name once the first listing answered.
+    ["a managed worktree", featurePath, "wt:feature"],
+  ])("keeps a new shell opened in a saved pane of %s before the project was registered", async (_case, path, worktreeKey) => {
+    native.isTauriRuntime.mockReturnValue(true);
+    native.getTerminalRemoteStatus.mockReturnValue(new Promise(() => undefined));
+    const row = { head: "", branch: "main", bare: false, detached: false, locked: null, prunable: null };
+    native.listWorktrees.mockResolvedValue([
+      { ...row, path: remote.repoRoot }, { ...row, path: featurePath, identity: { wsId: "remote", slug: "feature" } },
+    ]);
+    native.loadSession.mockResolvedValue({
+      version: 2, timestamp: 1, activeWorkspaceId: remote.workspaceId,
+      workspaces: { [remote.workspaceId]: {
+        ...remote,
+        worktrees: [remote.repoRoot, featurePath].map((each) => ({ path: each, branch: "", head: "", isMain: each === remote.repoRoot, isLocked: false })),
+        activeWorktreePath: path,
+        layout: { tabs: [{ id: "saved-tab", label: "shell", sessionId: "saved-session" }], activeTabId: "saved-tab", splitMode: "none", primaryTabId: "saved-tab", secondaryTabId: null },
+        terminalSessions: { "saved-session": { sessionId: "ended", localSessionId: "saved-session", backendSessionId: "ended", cwd: path, worktreePath: path, createdAt: 1 } },
+      } },
+    });
+    const registration = deferred<RegisteredRemoteProject>();
+    native.registerRemoteProject.mockReturnValue(registration.promise);
+    seed([remote]);
+    await mount();
+    await waitFor(() => expect(screen.getByTestId("active-tab")).toHaveTextContent("saved-tab"));
+    const leafId = screen.getByTestId("active-pane").dataset.leafId!;
+    // The machine's document still names the ended session when this window first reads it.
+    let stored: import("./state/layoutSync").SharedLayout = { workspaceId: remote.workspaceId, worktreeKey, revision: 1, tabs: [{
+      id: "saved-tab", kind: "terminal", label: "shell", pinned: false, paneTree: { type: "leaf", leafId, backendSessionId: "ended" },
+    }] };
+    native.layoutGet.mockImplementation(async (_workspaceId, afterRevision, key) =>
+      (key !== worktreeKey || afterRevision === stored.revision ? new Promise<never>(() => undefined) : stored));
+    native.layoutPut.mockImplementation(async (_workspaceId, base, tabs) => {
+      if (base !== stored.revision) return { layout: stored, conflict: true };
+      stored = { ...stored, revision: base + 1, tabs };
+      return { layout: stored, conflict: false };
+    });
+
+    await act(async () => { await native.openNewShell!("saved-session"); });
+    expect(native.sessions["saved-session"].backendSessionId).toBe("backend-1");
+    expect(native.layoutGet).not.toHaveBeenCalled();
+    await act(async () => { registration.resolve(registered); await registration.promise; });
+
+    await waitFor(() => expect(native.layoutPut).toHaveBeenCalled());
+    const [, base, tabs, key] = native.layoutPut.mock.calls[0];
+    expect([base, key]).toEqual([1, worktreeKey]);
+    expect(tabs).toMatchObject([{ id: "saved-tab", paneTree: { leafId, backendSessionId: "backend-1" } }]);
+    expect(Object.values(native.sessions).map(({ id, backendSessionId }) => [id, backendSessionId])).toEqual([["saved-session", "backend-1"]]);
+    expect(native.spawnTerminalDetailed).toHaveBeenCalledTimes(1);
   });
 
   it.each([

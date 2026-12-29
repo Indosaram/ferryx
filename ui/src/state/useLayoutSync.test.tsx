@@ -293,7 +293,7 @@ describe("useLayoutSync before the project is ready", () => {
       ({ layout: { workspaceId, revision: baseRevision + 1, tabs }, conflict: false }));
     let current: WorkspaceState = applySharedLayoutToState({ ...stateWith([], null), workspaceId: project.workspaceId }, saved).state;
     const view = renderHook(({ state, enabled }) => useLayoutSync({
-      project, state, enabled, restored: true, adapter: null, debounceMs: 0,
+      project, state, enabled, adapter: null, debounceMs: 0,
       dispatch: (action) => { if (action.type === "RESTORE_WORKSPACE") current = action.state; },
     }), { initialProps: { state: current, enabled: false } });
 
