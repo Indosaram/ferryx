@@ -123,7 +123,10 @@ async fn named_panes_in(
     checkout: &str,
 ) -> Result<Vec<WorkspacePane>, String> {
     let panes = panes_in(state, target, checkout).await?;
-    if panes.iter().any(|pane| !target.session_ids.contains(&pane.id)) {
+    if panes
+        .iter()
+        .any(|pane| !target.session_ids.contains(&pane.id))
+    {
         return Err("WORKTREE_PANES_CHANGED".to_owned());
     }
     Ok(panes)
