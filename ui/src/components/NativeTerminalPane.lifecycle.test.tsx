@@ -1101,6 +1101,46 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
     }
   });
 
+  it.each([
+    ["is read", { kind: "text", text: "ls" }, ["ls", "Enter", "x"]],
+    ["is empty", { kind: "empty" }, ["x"]],
+    ["cannot be read", null, ["x"]],
+  ] as const)("Enter typed right after a paste waits for the clipboard and never runs alone (%s)", async (_what, content, expected) => {
+    vi.useFakeTimers();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const sent: unknown[] = [];
+    let answer!: () => void;
+    tauriInvoke.mockImplementation(async (command, args) => {
+      if (command === "cmd_native_terminal_clipboard_content") {
+        return new Promise((resolve, reject) => {
+          answer = () => { if (content) resolve(content); else reject(new Error("clipboard unavailable")); };
+        });
+      }
+      if (command === "cmd_native_terminal_paste") sent.push(args.text);
+      if (command === "cmd_native_terminal_send_input") sent.push(args.input.text ?? args.input.keyEvent.key);
+      return command === "cmd_native_terminal_set_bounds" ? PRESENTED : undefined;
+    });
+    try {
+      const view = render(<NativeTerminalPane session={session("paste-order")} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      const sink = view.getByTestId("native-terminal-focus-sink");
+      await act(async () => {
+        fireEvent.keyDown(sink, { key: "Insert", code: "Insert", shiftKey: true });
+        fireEvent.keyDown(sink, { key: "Enter", code: "Enter" });
+      });
+      expect(sent).toEqual([]);
+
+      await act(async () => { answer(); });
+      expect(view.queryByText(NOT_SENT) !== null).toBe(content?.kind !== "text");
+      await act(async () => { fireEvent.input(sink, { target: { value: "x" } }); });
+      expect(sent).toEqual(expected);
+      await act(async () => { view.unmount(); });
+    } finally {
+      consoleError.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("takes held text and its Enter back when Ctrl+C is typed after them", async () => {
     vi.useFakeTimers();
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);

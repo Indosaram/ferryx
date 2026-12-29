@@ -78,6 +78,7 @@ import { decodeBase64 } from "../lib/terminalOutput";
 import { terminalEventBus } from "../lib/terminalEvents";
 import { useExternalInputOwner, useNativeTerminalVisibilityState, useTerminalToastInset } from "../lib/nativeTerminalVisibility";
 import { classifyNativeTerminalAttachError } from "../lib/nativeTerminalAttachPolicy";
+import { PasteOrder } from "../lib/pasteOrder";
 import { isPairedWorkspaceId, isRemoteWorkspaceId, pasteClipboardImageLocally, pasteClipboardImageToRemote, uploadDroppedFilesToRemote, cancelRemoteDropUpload, quoteRemotePath } from "../lib/remoteProject";
 import { safeRandomUUID } from "../lib/uuid";
 import { clipboardTextToPaste } from "../lib/clipboardPaste";
@@ -1074,6 +1075,20 @@ export function NativeTerminalPane({
   // Unlike the surface owner this outlives a new binding of the same session, which is how a
   // refused attach is repaired. Hiding the pane or giving it another session ends it.
   const heldInputOwnerRef = useRef<object | null>(null);
+  /** Input typed after a paste whose clipboard content is still being read; one per shown session. */
+  const pasteOrderRef = useRef<PasteOrder | null>(null);
+  useLayoutEffect(() => {
+    if (!visible || !targetSessionId) return;
+    const notice = () => setDiscardedInput({ sessionId: targetSessionId });
+    const order = new PasteOrder(() => terminalInputQueue.markInputLost(targetSessionId), notice);
+    pasteOrderRef.current = order;
+    return () => {
+      if (pasteOrderRef.current === order) pasteOrderRef.current = null;
+      if (!order.leave()) return;
+      terminalInputQueue.markInputLost(targetSessionId);
+      notice();
+    };
+  }, [targetSessionId, visible]);
   useLayoutEffect(() => {
     heldInputOwnerRef.current = visible && targetSessionId ? {} : null;
     if (targetSessionId && unboundInputLostAtRef.current !== null) {
@@ -1089,7 +1104,13 @@ export function NativeTerminalPane({
   // A refusal ends the held input at once: taking the pane back later must not send it.
   const refused = isInputRefused(session);
   useLayoutEffect(() => {
-    if (refused && targetSessionId) discardHeldInput(targetSessionId);
+    if (!refused || !targetSessionId) return;
+    discardHeldInput(targetSessionId);
+    if (pasteOrderRef.current?.isPending) {
+      pasteOrderRef.current.cancel();
+      terminalInputQueue.markInputLost(targetSessionId);
+      setDiscardedInput({ sessionId: targetSessionId });
+    }
   }, [discardHeldInput, refused, targetSessionId]);
   useEffect(() => {
     if (discardedInput === null || !visible) return;
@@ -2021,7 +2042,7 @@ export function NativeTerminalPane({
     return true;
   }, []);
 
-  const sendInput = useCallback((input: NativeTerminalInput) => {
+  const sendInputNow = useCallback((input: NativeTerminalInput) => {
     // Copy mode owns the keyboard: nothing (keys, IME commits, AltGr text) reaches the PTY.
     if (copyModeActiveRef.current) {
       switchDebug("terminal.surface.input.copyMode", { backendSessionId: targetSessionId });
@@ -2268,6 +2289,22 @@ export function NativeTerminalPane({
     void executeInput();
   }, [bindingKey, createInputRecovery, discardHeldInput, giveUpOnOverflow, isTailOfLostInput, paneIdentity, remoteConnectionState, remoteGeneration, targetSessionId, visible]);
 
+  /** The latest senders: what waited for the clipboard is sent under the connection of that moment. */
+  const sendNowRef = useRef<{ input: typeof sendInputNow; paste: (text: string) => void } | null>(null);
+  /** Sends at once, or behind a paste whose clipboard content is still being read. */
+  const sendInput = useCallback((input: NativeTerminalInput) => {
+    const order = pasteOrderRef.current;
+    if (order?.isPending && !copyModeActiveRef.current) {
+      if (!isInterruptInput(input)) {
+        order.defer(() => sendNowRef.current?.input(input));
+        return;
+      }
+      // Ctrl+C takes back the paste and everything typed after it.
+      order.cancel();
+    }
+    sendInputNow(input);
+  }, [copyModeActiveRef, sendInputNow]);
+
   const sendCtrlC = useCallback(() => {
     sendInput({
       keyEvent: {
@@ -2309,7 +2346,7 @@ export function NativeTerminalPane({
       });
   }, [targetSessionId, visible]);
 
-  const sendPaste = useCallback(
+  const sendPasteNow = useCallback(
     (text: string) => {
       if (copyModeActiveRef.current || !visible || !isTauri() || !targetSessionId) {
         if (!copyModeActiveRef.current && !targetSessionId) unboundInputLostAtRef.current = Date.now();
@@ -2378,14 +2415,41 @@ export function NativeTerminalPane({
     [createInputRecovery, discardHeldInput, giveUpOnOverflow, isTailOfLostInput, paneIdentity, remoteConnectionState, remoteGeneration, targetSessionId, visible],
   );
 
-  const sendImagePasteShortcut = useCallback(() => {
+  useLayoutEffect(() => {
+    sendNowRef.current = { input: sendInputNow, paste: sendPasteNow };
+  }, [sendInputNow, sendPasteNow]);
+  const sendPaste = useCallback((text: string) => {
+    const order = pasteOrderRef.current;
+    if (order?.isPending) order.defer(() => sendNowRef.current?.paste(text));
+    else sendPasteNow(text);
+  }, [sendPasteNow]);
+  /**
+   * Takes the paste's place in the input order now, before its content is known. A pane that was
+   * left meanwhile still sends it to the session it was asked for.
+   */
+  const reservePaste = useCallback(() => {
+    const order = pasteOrderRef.current;
+    const pending = order?.reserve();
+    const senders = () => (order !== null && order === pasteOrderRef.current && sendNowRef.current) ||
+      { input: sendInputNow, paste: sendPasteNow };
+    return {
+      settle: (send: ((now: ReturnType<typeof senders>) => void) | null) => {
+        const run = send && (() => send(senders()));
+        if (pending) pending.settle(run);
+        else run?.();
+      },
+      keepWhenLate: () => pending?.keepWhenLate(),
+    };
+  }, [sendInputNow, sendPasteNow]);
+
+  const sendImagePasteShortcut = useCallback((send: typeof sendInputNow) => {
     // Send the raw 0x16 byte instead of a synthesized ctrl+v key event. The key event
     // goes through the ghostty key encoder, which mangles ctrl+letter chords to a plain
     // character once the agent pushes Kitty keyboard protocol flags (omo/pi-tui does at
     // startup), so the agent would receive a literal "v" instead of the paste chord.
     // Raw bytes bypass the encoder and reach every agent identically.
-    sendInput({ text: "\u0016" });
-  }, [sendInput]);
+    send({ text: "\u0016" });
+  }, []);
 
   const remoteWorkspaceId =
     isRemoteWorkspaceId(session?.workspaceId) || isPairedWorkspaceId(session?.workspaceId)
@@ -2400,7 +2464,8 @@ export function NativeTerminalPane({
     !isWindowsHost() &&
     (activity?.isAgent === true || Boolean(session?.agentType || session?.providerSession));
 
-  const pasteClipboardImage = useCallback(() => {
+  const pasteClipboardImage = useCallback((place = reservePaste()) => {
+    place.keepWhenLate();
     if (remoteWorkspaceId) {
       void pasteClipboardImageToRemote(remoteWorkspaceId)
         .then((result) => {
@@ -2409,12 +2474,13 @@ export function NativeTerminalPane({
             // land here as null. That is "nothing to upload", not a failure: forward the
             // platform's own paste chord so the terminal and the agent inside it can read the
             // clipboard themselves.
-            sendImagePasteShortcut();
+            place.settle((now) => sendImagePasteShortcut(now.input));
             return;
           }
-          sendPaste(`${quoteShellPath(result.remotePath)} `);
+          place.settle((now) => now.paste(`${quoteShellPath(result.remotePath)} `));
         })
         .catch((error: unknown) => {
+          place.settle(null);
           toast.error(
             `Failed to send the clipboard image to the remote host: ${extractIpcErrorMessage(
               error,
@@ -2430,17 +2496,19 @@ export function NativeTerminalPane({
       void pasteClipboardImageLocally(targetSessionId, agentReadsLocalClipboard)
         .then((result) => {
           if (requestOwner === null || surfaceOwnerRef.current !== requestOwner) {
+            place.settle(null);
             return;
           }
           if (!result) {
             // Null means no readable image, or a local agent that reads the clipboard itself:
             // either way the paste chord is what the foreground process needs.
-            sendImagePasteShortcut();
+            place.settle((now) => sendImagePasteShortcut(now.input));
             return;
           }
-          sendPaste(`${quoteShellPath(result.localPath)} `);
+          place.settle((now) => now.paste(`${quoteShellPath(result.localPath)} `));
         })
         .catch((error: unknown) => {
+          place.settle(null);
           toast.error(
             `Failed to paste clipboard image: ${extractIpcErrorMessage(
               error,
@@ -2449,7 +2517,7 @@ export function NativeTerminalPane({
           );
         });
     }
-  }, [agentReadsLocalClipboard, remoteWorkspaceId, sendImagePasteShortcut, sendPaste, targetSessionId]);
+  }, [agentReadsLocalClipboard, remoteWorkspaceId, reservePaste, sendImagePasteShortcut, targetSessionId]);
 
   const suppressNextPasteRef = useRef(false);
 
@@ -2464,28 +2532,36 @@ export function NativeTerminalPane({
       backendSessionId: targetSessionId,
     });
 
+    const place = reservePaste();
     void invoke<NativeTerminalClipboardContent>("cmd_native_terminal_clipboard_content")
       .then((content) => {
-        if (!content) return;
+        if (!content) {
+          place.settle(null);
+          return;
+        }
         switchDebug("terminal.surface.paste.native.result", {
           backendSessionId: targetSessionId,
           kind: content.kind,
           textLength: content.kind === "text" ? content.text.length : 0,
         });
         if (content.kind === "text" && content.text.length > 0) {
-          sendPaste(content.text);
+          const { text } = content;
+          place.settle((now) => now.paste(text));
         } else if (content.kind === "image") {
-          pasteClipboardImage();
+          pasteClipboardImage(place);
+        } else {
+          place.settle(null);
         }
       })
       .catch((error: unknown) => {
+        place.settle(null);
         switchDebug("terminal.surface.paste.native.error", {
           backendSessionId: targetSessionId,
           error: String(error),
         });
         reportNativeTerminalIpcFailure("cmd_native_terminal_clipboard_content", error);
       });
-  }, [pasteClipboardImage, sendPaste, targetSessionId, visible]);
+  }, [pasteClipboardImage, reservePaste, targetSessionId, visible]);
 
   const sendMouse = useCallback((
     event: NativeMouseEvent,
@@ -3093,7 +3169,7 @@ export function NativeTerminalPane({
       window.removeEventListener("blur", clearPasteSuppression);
       clearPasteSuppression();
     };
-  }, [active, copyModeActiveRef, copyModeHandleKey, copySelectionOrInterrupt, externalInputOwned, pasteClipboardImage, performNativePasteFallback, sendCtrlC, sendImagePasteShortcut, sendInput, sendPaste, session?.workspaceId, targetSessionId, visible]);
+  }, [active, copyModeActiveRef, copyModeHandleKey, copySelectionOrInterrupt, externalInputOwned, pasteClipboardImage, performNativePasteFallback, sendCtrlC, sendInput, sendPaste, session?.workspaceId, targetSessionId, visible]);
 
   useEffect(() => {
     // The host emits these for the surface the user is actually typing into, so a pane that
