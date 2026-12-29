@@ -296,7 +296,9 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(told(&pool).await, 1, "{gate:?}");
-        pool.close().await;
+        // `Pool::close` may return with a connection still open, which keeps the file in use
+        // on Windows (OS error 32 at the removal below).
+        crate::storage::close_fully(&pool).await;
 
         let pool = crate::storage::connect(&database).await.unwrap();
         assert!(ready(&pool, "hub-b").await.unwrap().is_empty());
@@ -323,7 +325,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(told(&pool).await, 2);
-        pool.close().await;
+        // `Pool::close` may return with a connection still open, which keeps the file in use
+        // on Windows (OS error 32 at the removal below).
+        crate::storage::close_fully(&pool).await;
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

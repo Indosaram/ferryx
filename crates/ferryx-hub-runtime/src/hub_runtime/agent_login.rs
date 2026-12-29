@@ -146,17 +146,21 @@ fn key_stands_alone(key: &str, own: Option<&Map<String, Value>>) -> bool {
 /// The providers of `<agent folder>/models.json` that log in by themselves, and those that do not:
 /// a provider with an `apiKey` that stands alone ([`key_stands_alone`]), or a server with a
 /// `baseUrl` and no key or OAuth (a local one). Disabled providers are neither. A missing file
-/// gives none. `None` when the file exists but is not plain JSON (maho also accepts comments and
-/// trailing commas, and the tree has no reader for those): its logins are then unknown.
-fn models_logins(agent: &Path) -> Option<(Vec<String>, Vec<String>)> {
-    let text = match std::fs::read(agent.join("models.json")) {
+/// gives none. `Ok(None)` when the file exists but is not plain JSON (maho also accepts comments
+/// and trailing commas, and the tree has no reader for those): its logins are then unknown. An
+/// error when the file exists and cannot be read at all: maho cannot read it either.
+fn models_logins(agent: &Path) -> Result<Option<(Vec<String>, Vec<String>)>, String> {
+    let path = agent.join("models.json");
+    let text = match std::fs::read(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Some(Default::default())
+            return Ok(Some(Default::default()))
         }
-        Err(_) => return None,
+        Err(error) => return Err(format!("{} cannot be read ({error})", path.display())),
     };
-    let models = serde_json::from_slice::<Value>(&text).ok()?;
+    let Ok(models) = serde_json::from_slice::<Value>(&text) else {
+        return Ok(None);
+    };
     let disabled: Vec<&str> = models
         .get("disabledProviders")
         .and_then(Value::as_array)
@@ -180,7 +184,7 @@ fn models_logins(agent: &Path) -> Option<(Vec<String>, Vec<String>)> {
         };
         (if alone { &mut usable } else { &mut not }).push(name.clone());
     }
-    Some((usable, not))
+    Ok(Some((usable, not)))
 }
 
 /// What one pass changed and what it kept from the pane.
@@ -349,9 +353,14 @@ pub fn sync(owner: &Path, pane: &Path) -> std::io::Result<SyncReport> {
 /// pass `report`: the provider of `model` (`provider/model`, else the folder's `defaultProvider`)
 /// has no login there, or, with none named, no provider has. Logins count from `auth.json` (as
 /// shared) and from `models.json` providers that log in by themselves. `None` when it can start,
-/// and when `models.json` cannot be read: maho then starts and says itself what it lacks.
+/// and when `models.json` is in a form only maho reads: maho then starts and says itself what it
+/// lacks. A `models.json` that cannot be read at all is a reason of its own (MINOR 13: the pane
+/// started and failed inside maho with no reason sent to the messenger).
 pub fn no_login(report: &SyncReport, agent: &Path, model: Option<&str>) -> Option<String> {
-    let (from_models, models_not) = models_logins(agent)?;
+    let (from_models, models_not) = match models_logins(agent) {
+        Ok(logins) => logins?,
+        Err(why) => return Some(format!("its settings file {why}")),
+    };
     let usable = |provider: &str| {
         report
             .shared
@@ -713,6 +722,20 @@ mod tests {
         );
         assert_eq!(no_login(&report, &pane, None), None);
         assert_eq!(no_login(&report, &pane, Some("p/sol")), None);
+    }
+
+    /// MINOR 13: a models.json that cannot be read at all (here a folder of that name) is named
+    /// as the reason the pane does not start. The old code let it start, and it failed inside
+    /// maho with no reason sent to the messenger.
+    #[test]
+    fn an_unreadable_models_file_is_the_reason_the_pane_does_not_start() {
+        let (_root, owner, pane) = folders();
+        put(&owner, json!({}));
+        let report = sync(&owner, &pane).unwrap();
+        std::fs::create_dir(pane.join("models.json")).unwrap();
+        let reason = no_login(&report, &pane, None).expect("refused with a reason");
+        assert!(reason.contains("models.json"), "{reason}");
+        assert!(reason.contains("cannot be read"), "{reason}");
     }
 
     /// A local server needs no key: the pane starts.

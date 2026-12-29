@@ -49,6 +49,10 @@ pub struct FakeState {
     pub interrupt_fails: bool,
     /// The open question changes just before an answer reaches it, so the answer is refused.
     pub prompt_changes_on_answer: bool,
+    /// What the daemon's queue answered for each handed request id. The same message handed again
+    /// is answered with what became of it and not queued twice, as the real queue does
+    /// ([`FakeHost::type_queued`] types a queued one).
+    pub queue: HashMap<String, (String, Handover)>,
 }
 
 /// A scripted pane agent: the outcome of one handed message's text.
@@ -98,6 +102,13 @@ impl FakeHost {
                 message: "no such pane".to_owned(),
             };
         }
+        if kind == "hand" {
+            if let Some((held, outcome)) = state.queue.get(request_id) {
+                if held == text {
+                    return outcome.clone();
+                }
+            }
+        }
         let entry = (
             session_id.to_owned(),
             request_id.to_owned(),
@@ -112,7 +123,20 @@ impl FakeHost {
             state.results.insert(request_id.to_owned(), outcome);
             self.changed.notify_waiters();
         }
-        state.answers.pop_front().unwrap_or(Handover::Typed)
+        let outcome = state.answers.pop_front().unwrap_or(Handover::Typed);
+        if kind == "hand" {
+            state
+                .queue
+                .insert(request_id.to_owned(), (text.to_owned(), outcome.clone()));
+        }
+        outcome
+    }
+
+    /// The daemon's queue types the message it held under `request_id`.
+    pub fn type_queued(&self, request_id: &str) {
+        if let Some((_, outcome)) = self.state().queue.get_mut(request_id) {
+            *outcome = Handover::Typed;
+        }
     }
 }
 

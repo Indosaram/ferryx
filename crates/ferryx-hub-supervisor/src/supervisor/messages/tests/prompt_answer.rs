@@ -432,11 +432,139 @@ async fn a_spend_offer_in_the_owners_app_turn_reaches_him_and_his_no_declines_it
         outbox(&rig.pool).await
     );
     assert!(answers(&rig).is_empty(), "nobody answered it for him");
-    route.submit(owner_says("a1", "No")).await.unwrap();
+    // B1: on the old route this answer took the session's step lock a second time and never
+    // returned; the bound only turns that hang into a failure.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        route.submit(owner_says("a1", "No")),
+    )
+    .await
+    .expect("the owner's answer in his own session returns")
+    .unwrap();
     assert_eq!(
         answers(&rig),
         vec![("p1".to_owned(), json!({"optionIndex": 1}), "a1".to_owned())]
     );
+    // The lock was given back: the session still moves.
+    tokio::time::timeout(std::time::Duration::from_secs(30), route.tick())
+        .await
+        .expect("the session's step is not held")
+        .unwrap();
+}
+
+/// M1: with an approval card open in a channel, the owner's own turn asks a question. A bare "1"
+/// fits both: it is asked back with every open question and its tag, and never run as a turn;
+/// the tag of his own question answers it. On the old route the ask-back listed only the card,
+/// his own question had no tag, and the "1" stayed queued to run later as a turn.
+#[tokio::test]
+async fn the_owners_own_question_is_answerable_while_another_card_is_open() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(member_in("C1", "m1", MEMBER)).await.unwrap();
+    route.submit(owner_says("q1", "pick a repo")).await.unwrap();
+    route.tick().await.unwrap();
+    open(&rig, &route, "m1", question("p1", true)).await;
+    let own = OpenPrompt {
+        id: "own".to_owned(),
+        screen_revision: "r3".to_owned(),
+        title: None,
+        question: "Which repo should I use?".to_owned(),
+        options: vec!["ferryx".to_owned(), "site".to_owned()],
+        custom: None,
+        approval: false,
+    };
+    open(&rig, &route, "q1", own).await;
+    route.tick().await.unwrap();
+    assert_eq!(owner_cards(&rig.pool, "1. ALPHA").await, 1);
+
+    route.submit(owner_says("o1", "1")).await.unwrap();
+    assert!(
+        answers(&rig).is_empty(),
+        "a \"1\" that fits both is asked back"
+    );
+    let asked = route.message("o1").await.unwrap().unwrap();
+    assert_eq!(
+        asked.state,
+        MessageState::Cancelled,
+        "it never runs as a turn"
+    );
+    let detail = asked.detail.expect("he is asked back");
+    assert!(detail.contains("Which option do you choose"), "{detail}");
+    let line = detail
+        .lines()
+        .find(|line| line.contains("Which repo should I use?"))
+        .expect("his own question is listed with its tag");
+    let tag = line
+        .trim_start_matches('#')
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "o1").await, MessageState::Cancelled);
+
+    let picked = route
+        .submit(owner_says("o2", &format!("#{tag} 2")))
+        .await
+        .unwrap();
+    assert_eq!(
+        answers(&rig),
+        vec![("own".to_owned(), json!({"optionIndex": 1}), "o2".to_owned())]
+    );
+    assert_eq!(picked.joined.as_deref(), Some("q1"));
+
+    // Words that fit only his own question answer it without a tag.
+    open(
+        &rig,
+        &route,
+        "q1",
+        OpenPrompt {
+            id: "own2".to_owned(),
+            screen_revision: "r4".to_owned(),
+            title: None,
+            question: "Which branch?".to_owned(),
+            options: vec!["main".to_owned(), "dev".to_owned()],
+            custom: None,
+            approval: false,
+        },
+    )
+    .await;
+    route.submit(owner_says("o3", "dev")).await.unwrap();
+    assert_eq!(
+        answers(&rig).last(),
+        Some(&(
+            "own2".to_owned(),
+            json!({"optionIndex": 1}),
+            "o3".to_owned()
+        ))
+    );
+}
+
+/// m1: the card's prompt closed and the next step has not told the owner yet. His bare "1" is
+/// told it missed and never becomes a turn of its own, as it did on the old route.
+#[tokio::test]
+async fn a_bare_answer_to_a_card_that_just_closed_is_told_and_never_run() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(member_in("C1", "m1", MEMBER)).await.unwrap();
+    route.tick().await.unwrap();
+    let pane = open(&rig, &route, "m1", question("p1", true)).await;
+    route.tick().await.unwrap();
+    assert_eq!(owner_cards(&rig.pool, "1. ALPHA").await, 1);
+    {
+        let mut state = rig.host.state();
+        let reading = state.panes.get_mut(&pane).unwrap();
+        reading.prompt_open = false;
+        reading.prompt_id = None;
+        reading.prompt = None;
+    }
+    route.submit(owner_says("o1", "1")).await.unwrap();
+    let missed = route.message("o1").await.unwrap().unwrap();
+    assert_eq!(missed.state, MessageState::Cancelled);
+    assert!(missed.detail.is_some(), "he is told");
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "o1").await, MessageState::Cancelled);
+    assert!(answers(&rig).is_empty());
 }
 
 /// D-3: a member never answers a spend offer, not even in a channel turn of his own: the channel

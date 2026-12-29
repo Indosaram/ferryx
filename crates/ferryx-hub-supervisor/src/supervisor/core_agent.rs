@@ -35,6 +35,38 @@ pub const CORE_SETTINGS_KEY: &str = "supervisor_core";
 const CATALOG_KEPT: Duration = Duration::from_secs(5 * 60);
 const CATALOGS_AT_ONCE: usize = 4;
 pub const CORE_STOPPED: &str = "CORE_STOPPED";
+/// The preset a judgment runs under where its harness offers it.
+const JUDGE_PRESET: &str = "read-only";
+/// The only toolset a judgment gets on a harness without [`JUDGE_PRESET`].
+const JUDGE_TOOLS: &str = "read";
+
+/// How a judgment on one harness is kept from changing anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JudgeConfinement {
+    /// The harness's own read-only preset.
+    Preset,
+    /// No preset: these harness arguments limit it to reading.
+    Tools(Vec<String>),
+}
+
+/// How a judgment on `harness`, which offers the permission presets `offered`, is kept from
+/// changing anything: its read-only preset, else its command line limited to reading. `Err`
+/// says why it cannot be, and the owner is told so when he chooses it as the core.
+pub fn judge_confinement(
+    harness: &str,
+    offered: &[String],
+) -> std::result::Result<JudgeConfinement, String> {
+    if offered.iter().any(|mode| mode == JUDGE_PRESET) {
+        return Ok(JudgeConfinement::Preset);
+    }
+    ferryx_hub_proto::harness::tool_args(harness, &[JUDGE_TOOLS.to_owned()])
+        .map(JudgeConfinement::Tools)
+        .map_err(|_| {
+            format!(
+                "the harness {harness} offers no read-only mode and cannot be limited to reading, so it cannot judge work without being able to change it; choose another core harness"
+            )
+        })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -345,10 +377,21 @@ impl AgentCore {
         failed
     }
 
-    /// The run of one judgment: a new thread in the hub's folder, read-only, with no tools, no
-    /// environment of the hub's and no access to the vault.
-    fn judgment(&self, choice: &CoreChoice, prompt: &str) -> RunRequest {
-        RunRequest {
+    /// The run of one judgment: a new thread in the hub's folder, confined as `confined` says
+    /// (its harness's read-only preset, or no preset and only the reading tools on its command
+    /// line), with no environment of the hub's and no access to the vault. Returns the harness
+    /// arguments with it.
+    fn judgment(
+        &self,
+        choice: &CoreChoice,
+        prompt: &str,
+        confined: JudgeConfinement,
+    ) -> (RunRequest, Vec<String>) {
+        let (permission, args) = match confined {
+            JudgeConfinement::Preset => (Some(JUDGE_PRESET.to_owned()), Vec::new()),
+            JudgeConfinement::Tools(args) => (None, args),
+        };
+        let request = RunRequest {
             run_id: uuid::Uuid::new_v4().to_string(),
             harness_id: choice.harness.clone(),
             model: choice.model.clone(),
@@ -357,10 +400,25 @@ impl AgentCore {
             thread: None,
             image_paths: Vec::new(),
             env: Vec::new(),
-            permission: Some("read-only".to_owned()),
+            permission,
             effort: None,
             vault_access: false,
-        }
+        };
+        (request, args)
+    }
+
+    /// How a judgment on `harness` is confined, from what the host lists for it.
+    async fn confinement(&self, harness: &str) -> std::result::Result<JudgeConfinement, String> {
+        let offered = self
+            .host
+            .listing()
+            .await
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|info| info.id == harness)
+            .map(|info| info.permissions)
+            .unwrap_or_default();
+        judge_confinement(harness, &offered)
     }
 
     /// Why no turn can run on this machine, whatever the harness.
@@ -597,6 +655,9 @@ impl SupervisorCore for AgentCore {
         let deadline = tokio::time::Instant::now() + deadline;
         let mut reasons = Vec::new();
         let mut refused = false;
+        // A harness that refuses the judgment itself (it cannot be confined, or its host refuses
+        // the run): every retry fails the same way until the owner changes something.
+        let mut lasting = false;
         let mut code = CORE_STOPPED;
         for choice in std::iter::once(&settings.core).chain(settings.fallback.as_ref()) {
             let key = format!("decide:{}", uuid::Uuid::new_v4());
@@ -611,18 +672,32 @@ impl SupervisorCore for AgentCore {
                 Ok(admitted) => {
                     let choice = self.chosen(&admitted).await;
                     log.ran_on(&choice);
-                    // A judge only writes text: a harness without the read-only mode refuses
-                    // the run, and the host has no way to hand it a tool server.
-                    let request = self.judgment(&choice, prompt);
-                    let id = request.run_id.clone();
-                    match self.host.run(request).await {
-                        Ok(receiver) => self.collect(&key, &id, receiver, deadline, &mut log).await,
-                        Err(error) => {
-                            let failed = Failure::before(error);
-                            Err(Failure {
-                                limited: self.observe_failed(&log.harness, &failed.reason).await,
-                                ..failed
-                            })
+                    // A judge only writes text: it runs under its harness's read-only preset, or
+                    // where there is none with only the reading tools, and the host has no way to
+                    // hand it a tool server. A permission it asks for ends it ([`Self::collect`]).
+                    match self.confinement(&choice.harness).await {
+                        Ok(confined) => {
+                            let (request, args) = self.judgment(&choice, prompt, confined);
+                            let id = request.run_id.clone();
+                            match self.host.run_with_args(request, &args).await {
+                                Ok(receiver) => {
+                                    self.collect(&key, &id, receiver, deadline, &mut log).await
+                                }
+                                Err(error) => {
+                                    lasting = true;
+                                    let failed = Failure::before(error);
+                                    Err(Failure {
+                                        limited: self
+                                            .observe_failed(&log.harness, &failed.reason)
+                                            .await,
+                                        ..failed
+                                    })
+                                }
+                            }
+                        }
+                        Err(why) => {
+                            lasting = true;
+                            Err(Failure::before(why))
                         }
                     }
                 }
@@ -662,8 +737,11 @@ impl SupervisorCore for AgentCore {
             }
         }
         let why = reasons.join("; ");
-        // A judgment has no reply to carry the reason to the owner.
-        self.note_check(refused.then_some(why.as_str())).await;
+        // A judgment has no reply to carry the reason to the owner: a limit, or a harness that
+        // refuses every judgment, is kept for the owner's waiting lines (a grading's is told once
+        // a day with its task, and forgotten once a judgment runs again).
+        self.note_check((refused || lasting).then_some(why.as_str()))
+            .await;
         Err(HubError::Agent {
             code,
             message: format!("the supervisor core cannot run: {why}"),
@@ -875,6 +953,8 @@ mod tests {
     #[derive(Default)]
     struct Echo {
         requests: Mutex<Vec<RunRequest>>,
+        /// The harness arguments of each run, in step with `requests`.
+        args: Mutex<Vec<Vec<String>>>,
         stopped: Mutex<Vec<String>>,
         /// Runs start and never end; their senders are kept here.
         hang: bool,
@@ -886,22 +966,70 @@ mod tests {
     #[async_trait]
     impl AgentHost for Echo {
         async fn harnesses(&self) -> Result<Vec<HarnessInfo>> {
-            let info = |id: &str, available: bool| HarnessInfo {
+            let info = |id: &str, available: bool, presets: &[&str]| HarnessInfo {
                 id: id.to_owned(),
                 available,
                 unavailable_reason: (!available).then(|| "signed out".to_owned()),
                 resume: true,
                 mcp: true,
+                permissions: presets.iter().map(|preset| (*preset).to_owned()).collect(),
                 ..HarnessInfo::default()
             };
+            // As the real host lists them: omo-compatible offers no presets, and omp neither a
+            // preset nor a toolset.
             Ok(vec![
-                info("down", false),
-                info("up", true),
-                info("other", true),
+                info("down", false, &["read-only"]),
+                info("up", true, &["read-only", "auto"]),
+                info("other", true, &["read-only"]),
+                info("omo-compatible", true, &[]),
+                info("omp", true, &[]),
             ])
         }
         async fn run(&self, request: RunRequest) -> Result<mpsc::Receiver<RunEvent>> {
+            self.start(request, &[]).await
+        }
+        async fn steer(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn answer(&self, _: &str, _: &str, _: Value) -> Result<()> {
+            Ok(())
+        }
+        async fn stop(&self, thread: &str) -> Result<()> {
+            self.stopped.lock().expect("lock").push(thread.to_owned());
+            Ok(())
+        }
+        async fn close(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Echo {
+        /// A run as the real host starts it: a permission mode its harness does not list is
+        /// refused (`fap_host` `check_permission`).
+        async fn start(
+            &self,
+            request: RunRequest,
+            args: &[String],
+        ) -> Result<mpsc::Receiver<RunEvent>> {
+            if let Some(mode) = &request.permission {
+                let offered = self
+                    .harnesses()
+                    .await?
+                    .into_iter()
+                    .find(|info| info.id == request.harness_id)
+                    .is_some_and(|info| info.permissions.contains(mode));
+                if !offered {
+                    return Err(HubError::Agent {
+                        code: super::super::fap_host::PERMISSION_UNSUPPORTED,
+                        message: format!(
+                            "harness {} does not offer the permission mode {mode}",
+                            request.harness_id
+                        ),
+                    });
+                }
+            }
             self.requests.lock().expect("lock").push(request.clone());
+            self.args.lock().expect("lock").push(args.to_vec());
             let (events, receiver) = mpsc::channel(4);
             let started = RunEvent::Started {
                 thread: request.thread.unwrap_or(request.run_id),
@@ -924,23 +1052,17 @@ mod tests {
             }
             Ok(receiver)
         }
-        async fn steer(&self, _: &str, _: &str) -> Result<()> {
-            Ok(())
-        }
-        async fn answer(&self, _: &str, _: &str, _: Value) -> Result<()> {
-            Ok(())
-        }
-        async fn stop(&self, thread: &str) -> Result<()> {
-            self.stopped.lock().expect("lock").push(thread.to_owned());
-            Ok(())
-        }
-        async fn close(&self, _: &str) -> Result<()> {
-            Ok(())
-        }
     }
 
     #[async_trait]
     impl CoreHost for Echo {
+        async fn run_with_args(
+            &self,
+            request: RunRequest,
+            extra_args: &[String],
+        ) -> Result<mpsc::Receiver<RunEvent>> {
+            self.start(request, extra_args).await
+        }
         fn unsupported(&self) -> Option<String> {
             self.unsupported.clone()
         }
@@ -1023,12 +1145,48 @@ mod tests {
             assert!(request.env.is_empty());
             assert!(!request.vault_access);
         }
+        assert!(host.args.lock().expect("lock").iter().all(Vec::is_empty));
         assert_eq!(
             recorded(&core).await,
             [
                 ("decision".into(), "ok".into()),
                 ("decision".into(), "ok".into())
             ]
+        );
+    }
+
+    /// LiveB: omo-compatible, the default core, lists no permission presets. A judgment asked
+    /// for "read-only" there and the host refused every one, so no goal was ever graded. It now
+    /// runs without a preset and with only the reading tools on its command line.
+    #[tokio::test]
+    async fn a_judgment_on_a_harness_without_presets_runs_limited_to_reading() {
+        let (core, host, _data) = agent(only("omo-compatible")).await;
+        let verdict = core.decide("judge", Duration::from_secs(5)).await.unwrap();
+        assert_eq!(verdict, "judge");
+        let requests = host.requests.lock().expect("lock").clone();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].permission, None);
+        assert_eq!(
+            host.args.lock().expect("lock").as_slice(),
+            [vec!["--tools".to_owned(), "read".to_owned()]]
+        );
+    }
+
+    /// A harness with neither a read-only preset nor a toolset never runs a judgment: the
+    /// reason says what to do, and it is kept for the owner's waiting lines.
+    #[tokio::test]
+    async fn a_harness_that_cannot_be_confined_never_judges() {
+        let (core, host, _data) = agent(only("omp")).await;
+        let error = core
+            .decide("judge", Duration::from_secs(5))
+            .await
+            .expect_err("no confinement, no judgment");
+        assert!(error.to_string().contains("choose another core"), "{error}");
+        assert!(host.requests.lock().expect("lock").is_empty());
+        assert!(judge_confinement("omp", &[]).is_err());
+        assert_eq!(
+            judge_confinement("claude", &["read-only".to_owned()]),
+            Ok(JudgeConfinement::Preset)
         );
     }
 

@@ -185,16 +185,21 @@ mod tests {
         assert!(!tick(&pool, owner, true, None, at(800)).await.unwrap());
     }
 
+    /// Writes the owner's pane session as the hub does: `updated_at` in RFC 3339, the form
+    /// `core_agent::start_overdue` reads (a time it cannot read counts as a start that hangs).
     async fn owner_session_in(pool: &SqlitePool, state: &str, last_error: Option<&str>) {
+        let now = Utc::now().to_rfc3339();
         sqlx::query(
             "INSERT INTO supervisor_pane_sessions(session, kind, title, agent, wanted_agent, cwd,
                  state, last_error, created_at, updated_at)
-             VALUES('default', 'owner', 'Supervisor', 'maho', 'maho', '/tmp', ?, ?, 'now', 'now')
+             VALUES('default', 'owner', 'Supervisor', 'maho', 'maho', '/tmp', ?, ?, ?, ?)
              ON CONFLICT(session) DO UPDATE SET state = excluded.state,
-                 last_error = excluded.last_error",
+                 last_error = excluded.last_error, updated_at = excluded.updated_at",
         )
         .bind(state)
         .bind(last_error)
+        .bind(&now)
+        .bind(&now)
         .execute(pool)
         .await
         .unwrap();

@@ -224,6 +224,7 @@ pub async fn run_job(
         permission: Some(permission),
         resume: None,
         reuse: None,
+        queued: None,
         goal_id: None,
     };
     let mut pane = match worker::start(launcher, spec, job.prompt).await {

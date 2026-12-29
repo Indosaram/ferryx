@@ -230,8 +230,15 @@ pub async fn apply(
                           was: Option<CoreChoice>|
              -> Result<CoreChoice> {
                 let kept = was.is_some_and(|was| pane_agent(&was.harness) == id);
-                if !kept && !registered(harnesses, &id)?.available {
-                    return Err(HubError::config(format!("harness {id} is not available")));
+                if !kept {
+                    let info = registered(harnesses, &id)?;
+                    if !info.available {
+                        return Err(HubError::config(format!("harness {id} is not available")));
+                    }
+                    // A core that could judge only with the means to change things is refused
+                    // here, once, rather than at each judgment.
+                    core_agent::judge_confinement(&id, &info.permissions)
+                        .map_err(HubError::config)?;
                 }
                 Ok(CoreChoice {
                     harness: id,
@@ -764,6 +771,7 @@ mod tests {
         HarnessInfo {
             id: id.into(),
             available,
+            permissions: vec!["read-only".into()],
             ..HarnessInfo::default()
         }
     }
@@ -1016,12 +1024,21 @@ mod tests {
     #[tokio::test]
     async fn refuses_a_core_that_is_unregistered_unavailable_or_its_own_fallback() {
         let pool = fixture().await;
-        let harnesses = [harness("a", true), harness("b", false)];
+        // "bare" offers no read-only mode and cannot be limited to reading: it could judge
+        // work only with the means to change it.
+        let bare = HarnessInfo {
+            id: "bare".into(),
+            available: true,
+            ..HarnessInfo::default()
+        };
+        let harnesses = [harness("a", true), harness("b", false), bare];
         for (core, fallback) in [
             (None, None),
             (Some("x"), None),
             (Some("b"), None),
             (Some("a"), Some("a")),
+            (Some("bare"), None),
+            (Some("a"), Some("bare")),
         ] {
             let change = OwnerChange::Core {
                 core: core.map(Into::into),
