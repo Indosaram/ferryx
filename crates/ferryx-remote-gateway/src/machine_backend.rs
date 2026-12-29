@@ -388,6 +388,10 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
 
     fn session_shown_provider_session(&self, session_id: &str) -> Option<AgentProviderSession>;
 
+    /// Oldest write time a guessed (newest-in-folder) transcript of this session may have, or
+    /// `None` when it must never be guessed.
+    fn newest_transcript_floor(&self, session_id: &str) -> Option<std::time::SystemTime>;
+
     fn live_spawn_for_request(&self, client_request_id: &str) -> Option<AgentSpawnRecord>;
 
     fn live_spawned_children(&self, parent: &str) -> usize;

@@ -860,6 +860,7 @@ async fn recover_keeper_session(
     service.session_metadata.write().insert(
         id.clone(),
         crate::daemon::session_service::StoredSessionMeta {
+            created_at_unix_ms: None,
             lineage: None,
             spawned_agent: None,
             client_request_id: request.request_id.clone(),

@@ -507,6 +507,7 @@ async fn an_adopted_pane_that_exits_loses_its_secret_files() {
     successor.session_metadata.write().insert(
         id.clone(),
         StoredSessionMeta {
+            created_at_unix_ms: None,
             launch_profile: Some(stored),
             pane_name: None,
             lineage: None,
@@ -555,6 +556,7 @@ fn spawned_meta(
     name: Option<&str>,
 ) -> StoredSessionMeta {
     StoredSessionMeta {
+        created_at_unix_ms: None,
         launch_profile: profile.map(|profile| {
             ferryx_daemon::daemon::launch_profiles::StoredLaunchProfile {
                 record: "record".into(),
@@ -617,6 +619,24 @@ fn a_parentless_profiled_agent_spawn_is_a_role_pane_with_its_name() {
         None,
     );
     assert_eq!(role(&supervisor).map(|pane| pane.role), Some(LaunchRole::Supervisor));
+}
+
+#[test]
+fn a_pane_after_a_closed_supervisor_in_one_folder_never_guesses_its_chat() {
+    let floor = ferryx_daemon::daemon::session_service::transcript_floor_of;
+    let channel = spawned_meta(
+        Some(role_profile(LaunchRole::Channel)),
+        None,
+        Some("claude"),
+        Some("#ops"),
+    );
+    assert_eq!(floor(Some(&channel)), None);
+    let mut shell = spawned_meta(None, None, None, None);
+    shell.created_at_unix_ms = Some(5_000);
+    assert_eq!(
+        floor(Some(&shell)),
+        Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(5))
+    );
 }
 
 #[test]
