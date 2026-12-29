@@ -28,7 +28,7 @@ pub(crate) use ferryx_hub_engine::{
     inbox_sources, inbox_watch, judge, lane_pr_sync, lane_settle, lanes, ledger, mail_brief,
     mirror, outages, outbound_rate, outbound_redact, owner_alert, owner_directives, paired_lane,
     report_adoption, report_feedback, report_gate, report_mutation, report_rules, schedule,
-    secretary, security, sessions, spend_guard, supervisor, usage, voice_session, HubConfig,
+    secretary, security, sessions, spend_guard, supervisor, usage, HubConfig,
 };
 #[allow(unused_imports)]
 pub(crate) use ferryx_hub_sync::sync;
