@@ -245,7 +245,7 @@ pub async fn run_job(
         cut_off.disarm();
         return Err(error);
     }
-    let ended = pane.follow(Some(ceiling)).await;
+    let ended = follow_job(pool, &mut pane, job.job_id, &request, ceiling).await;
     cut_off.disarm();
     let usage = match &ended {
         Ok(Ended::Settled(TurnOutcome::Finished { usage, .. })) => *usage,
@@ -301,8 +301,8 @@ pub async fn run_job(
             )));
         }
         Ok(Ended::StartDialog(why)) => {
-            // Nothing of the job ran: its pane is stopped like one past its ceiling, and the job
-            // is tried again at its next time.
+            // The owner could not be told: nothing of the job ran, its pane is stopped like one
+            // past its ceiling, and the job is tried again at its next time.
             if let Err(error) = stop_job_pane(
                 pool,
                 launcher,
@@ -331,6 +331,34 @@ pub async fn run_job(
         return Ok(format!("{}\n\n{note}", text.trim_end()));
     }
     Ok(text)
+}
+
+/// Follows the job's turn within `ceiling`. A dialog of the agent's own in front of the work
+/// (M-1) is told to the owner and the same turn is followed on: once he answers it in the pane the
+/// queue types the work, which runs once, and its result is the job's. A dialog that cannot be
+/// told ends the follow as it was reported.
+async fn follow_job(
+    pool: &SqlitePool,
+    pane: &mut worker::WorkerPane,
+    job_id: &str,
+    request: &str,
+    ceiling: std::time::Duration,
+) -> std::result::Result<Ended, String> {
+    let until = tokio::time::Instant::now() + ceiling;
+    loop {
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        match pane.follow(Some(left)).await {
+            Ok(Ended::StartDialog(why)) => {
+                if let Err(error) =
+                    crate::spend_guard::tell_job_dialog(pool, job_id, request, &why).await
+                {
+                    tracing::warn!(%error, request, "a job's start dialog was not told to the owner");
+                    return Ok(Ended::StartDialog(why));
+                }
+            }
+            ended => return ended,
+        }
+    }
 }
 
 /// The pane of an earlier run of `job_id` whose agent is still working, which the next run waits

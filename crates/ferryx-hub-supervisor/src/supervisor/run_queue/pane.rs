@@ -402,12 +402,9 @@ impl WorkerPane {
         if reading.activity == super::super::pane_host::PaneActivity::Working {
             self.waiting = false;
         }
-        // An approval only ever stands in a turn the agent took; a start dialog is never one.
-        let approval = reading
-            .prompt
-            .as_ref()
-            .is_some_and(|prompt| prompt.approval);
-        if !self.waiting || !reading.prompt_open || approval || !reading.agent_alive() {
+        // What the prompt is called says nothing about when it came: maho's "Trust project
+        // folder?" reads as an approval. Only the queue tells, below, whether the work was taken.
+        if !self.waiting || !reading.prompt_open || !reading.agent_alive() {
             self.dialog_since = None;
             return None;
         }
