@@ -76,14 +76,14 @@ describe("Sidebar owner order", () => {
     expect(owner.writes).toEqual([]);
   });
 
-  it("puts the hub's order over the owner's", async () => {
+  it("puts the owner's order over the hub's", async () => {
     const owner = createFakeViewOwner("alpha", { worktreeOrder: [key(first), key(second)] });
     workspaceViewStore.follow([owner.owner]);
     await whenViews(workspaceViewStore, () => workspaceViewStore.getSnapshot().orders.alpha !== undefined);
 
     renderSidebar({ laneOrder: { alpha: ["w:alpha/second", "w:alpha/first"] } });
 
-    expect(visibleWorktreeNames()).toEqual(["second", "first"]);
+    expect(visibleWorktreeNames()).toEqual(["first", "second"]);
   });
 
   it("hands the local order to an owner that stores none", async () => {

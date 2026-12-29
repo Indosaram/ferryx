@@ -188,9 +188,6 @@ impl DaemonServer {
                 serde_json::json!({ "workspaceId": workspace_id }),
             );
         }));
-        #[cfg(feature = "hub")]
-        workspace_views
-            .set_lane_order_holder(crate::daemon::pane_continuity::view::hub_lane_order_holder());
         let session_service = Arc::new_cyclic(|this| DaemonSessionService {
             this: this.clone(),
             epoch,

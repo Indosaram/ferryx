@@ -76,8 +76,11 @@ const setups = [
 ];
 type Setup = (typeof setups)[number];
 
-function Desktop({ setup, hub }: { setup: Setup; hub: ReturnType<typeof createFakeLaneHub> }) {
-  const [lane, setLane] = useState<ReturnType<typeof sidebarLaneState>>({ laneOrder: {}, laneLifecycles: {} });
+type Lane = ReturnType<typeof sidebarLaneState>;
+const NO_LANES: Lane = { laneOrder: {}, laneLifecycles: {} };
+
+function Desktop({ setup, hub, initial }: { setup: Setup; hub: ReturnType<typeof createFakeLaneHub>; initial: Lane }) {
+  const [lane, setLane] = useState(initial);
   const primary = setup.projects[0];
   const alone = primary.workspaceId === setup.member.workspaceId;
   return (
@@ -121,14 +124,14 @@ const sameOrder = (order: readonly string[] | undefined, expected: readonly stri
 const second = createWorkspaceViewStore();
 
 /** Two desktops of one owner. `gate.fail` makes the first desktop's writes fail with it. */
-async function open(setup: Setup) {
+async function open(setup: Setup, lanes: Lane = NO_LANES, stored = ONE_TWO, expected = ONE_TWO) {
   const id = setup.member.workspaceId;
-  const owner = createFakeViewOwner(id, { worktreeOrder: ONE_TWO });
+  const owner = createFakeViewOwner(id, { worktreeOrder: stored });
   const gate: { fail: unknown } = { fail: null };
   const transport = owner.owner.connect();
   const hub = createFakeLaneHub();
   setLaneLifecycleTransport(hub.transport);
-  render(<Desktop setup={setup} hub={hub} />);
+  render(<Desktop setup={setup} hub={hub} initial={lanes} />);
   await act(async () => {
     workspaceViewStore.follow([{ ...owner.owner, connect: () => ({
       read: transport.read,
@@ -141,7 +144,7 @@ async function open(setup: Setup) {
     await Promise.all([workspaceViewStore, second].map((store) =>
       whenViews(store, () => store.getSnapshot().orders[id] !== undefined)));
   });
-  expect(shown()).toEqual(ONE_TWO);
+  expect(shown()).toEqual(expected);
   return { id, owner, gate, hub };
 }
 
@@ -225,6 +228,46 @@ it("gives a lone project's order to its owner only, and to the hub when the owne
   await dragUpperDown(setup);
   expect(owner.writes).toHaveLength(1);
   expect(hub.reorderCalls).toHaveLength(1);
+});
+
+const laneKey = (setup: Setup, worktree: Worktree) => worktreeLifecycleKey(worktree, setup.member.workspaceId);
+
+it.each([setups[0], setups[1]])("keeps two desktops of $name together after one pin", async (setup) => {
+  const pinned = laneKey(setup, one);
+  const { id, owner } = await open(setup, {
+    laneOrder: { [setup.member.workspaceId]: [pinned] }, laneLifecycles: { [pinned]: { state: "active", pullRequest: null } },
+  });
+  await dragUpperDown(setup);
+  await act(() => whenViews(second, () => sameOrder(second.getSnapshot().orders[id], TWO_ONE)));
+  expect(owner.view.worktreeOrder).toEqual(TWO_ONE);
+  expect(shown()).toEqual(TWO_ONE);
+});
+
+it.each([setups[0], setups[1]])("keeps a drag between two pinned rows of $name", async (setup) => {
+  const keys = [laneKey(setup, one), laneKey(setup, two)];
+  const { owner } = await open(setup, {
+    laneOrder: { [setup.member.workspaceId]: keys },
+    laneLifecycles: Object.fromEntries(keys.map((key) => [key, { state: "pinned" as const, pullRequest: null }])),
+  });
+  await dragUpperDown(setup);
+  expect(owner.view.worktreeOrder).toEqual(TWO_ONE);
+  expect(shown()).toEqual(TWO_ONE);
+});
+
+it("copies a hub's order into an empty owner document once", async () => {
+  const setup = setups[0];
+  const id = setup.member.workspaceId;
+  const lanes = { laneOrder: { [id]: [laneKey(setup, two), laneKey(setup, one)] }, laneLifecycles: {} };
+  const { owner } = await open(setup, lanes, [], TWO_ONE);
+  await act(() => whenViews(second, () => sameOrder(second.getSnapshot().orders[id], TWO_ONE)));
+  expect(owner.writes).toHaveLength(1);
+
+  await act(async () => {
+    await second.reorder(id, ONE_TWO, TWO_ONE);
+    await whenViews(workspaceViewStore, () => sameOrder(workspaceViewStore.getSnapshot().orders[id], ONE_TWO));
+  });
+  expect(shown()).toEqual(ONE_TWO);
+  expect(owner.writes).toHaveLength(2);
 });
 
 it("keeps a pinned row first over the owner's order", () => {

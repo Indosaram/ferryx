@@ -16,7 +16,7 @@ export function ownerRowKey(row: Worktree, repoRoot: string | undefined): string
 /**
  * Orders each member workspace's rows by its owner's keys, within the slots those rows already
  * hold, so a group spanning machines keeps its interleaving. Unknown rows follow the known ones,
- * and rows this desktop pinned lead.
+ * and rows this desktop pinned lead, in the owner's order among themselves.
  */
 export function applyOwnerOrder(
   rows: readonly Worktree[],
@@ -33,7 +33,7 @@ export function applyOwnerOrder(
     if (!keys?.length) continue;
     const repoRoot = projects.find((project) => project.workspaceId === workspaceId)?.repoRoot;
     const rank = new Map(keys.map((key, index) => [key, index]));
-    const rankOf = (row: Worktree) => isPinned(row) ? -1 : rank.get(ownerRowKey(row, repoRoot)) ?? keys.length;
+    const rankOf = (row: Worktree) => (rank.get(ownerRowKey(row, repoRoot)) ?? keys.length) - (isPinned(row) ? keys.length + 1 : 0);
     const members = rows.filter((row) => memberOf(row) === workspaceId).sort((a, b) => rankOf(a) - rankOf(b));
     let at = 0;
     for (let index = 0; index < rows.length; index += 1) {

@@ -22,7 +22,7 @@ import {
   worktreeRowHost,
 } from "./sidebarLabels";
 import { deduplicateSidebarProjects, resolveSshHostToPairedHost } from "./sidebarDedup";
-import { applyOwnerOrder, type OwnerOrders } from "./ownerOrder";
+import { applyOwnerOrder, ownerRowKey, type OwnerOrders } from "./ownerOrder";
 import { applyWorktreeOrder, groupWorktreesByProject, worktreeSortableId, type SidebarRowsInput } from "./sidebarRows";
 import {
   pairedSlotStatus,
@@ -133,7 +133,7 @@ export type SidebarModelInput = SidebarRowsInput & {
    * The server-owned order (`workspaceId -> lifecycle keys`). This is the authority: a workspace
    * present here is ordered by it and `worktreeOrder` is never consulted for that workspace, so
    * the two cannot fight. An absent map (a build with no hub) falls back to `worktreeOrder`.
-   * Over `ownerOrders` it wins only for a local project's rows (`hubHoldsLocalOrder`).
+   * Within one machine's rows `ownerOrders` wins over it (`orderRowsByHolder`).
    */
   readonly laneOrder?: Readonly<Record<string, readonly string[]>>;
   /** Each row's server state and folded pin set, keyed by lifecycle key. */
@@ -363,24 +363,29 @@ export function orderSidebarRows(
 }
 
 /**
- * Whether this machine's hub holds the order of `memberId`'s rows. Only a local project is asked:
- * its owner is this machine, and the hub's rows are that owner's own answer. An SSH or paired
- * project's owner has its own document, and this hub's rows for it are one desktop's copy.
+ * The orders this desktop's hub holds from earlier builds, as owner keys per member workspace, for
+ * owners that store none yet. A single ranked row is a pin or another lane state, not an order.
  */
-export function hubHoldsLocalOrder(
-  rows: readonly Worktree[],
-  workspaceId: string,
-  memberId: string,
+export function hubOrdersByOwner(
+  rowsByGroup: ReadonlyMap<string, Worktree[]>,
   projects: readonly RegisteredProject[],
   laneOrder: Readonly<Record<string, readonly string[]>> | undefined,
-  scope: LaneOrderScope = { section: workspaceId, fallbackSections: [] },
-): boolean {
-  if (!laneOrder) return false;
-  const target = projects.find((project) => project.workspaceId === memberId)?.target?.kind;
-  if (target === "ssh" || target === "pairedDaemon") return false;
-  const ranked = new Set([scope.section, ...scope.fallbackSections].flatMap((section) => laneOrder[section] ?? []));
-  return rows.some((row) => (row.workspaceId ?? workspaceId) === memberId
-    && ranked.has(worktreeLifecycleKey(row, workspaceId, scope.ownerOf)));
+  scopes: ReadonlyMap<string, LaneOrderScope>,
+): Record<string, string[]> {
+  const orders: Record<string, string[]> = {};
+  if (!laneOrder) return orders;
+  for (const [groupId, rows] of rowsByGroup) {
+    const scope = scopes.get(groupId) ?? { section: groupId, fallbackSections: [] };
+    const ranked = new Set([scope.section, ...scope.fallbackSections].flatMap((section) => laneOrder[section] ?? []));
+    const placed = applyLaneOrder(rows, groupId, laneOrder, scope);
+    for (const memberId of new Set(rows.map((row) => row.workspaceId ?? groupId))) {
+      const members = placed.filter((row) => (row.workspaceId ?? groupId) === memberId);
+      if (members.filter((row) => ranked.has(worktreeLifecycleKey(row, groupId, scope.ownerOf))).length < 2) continue;
+      const repoRoot = projects.find((project) => project.workspaceId === memberId)?.repoRoot;
+      orders[memberId] = members.map((row) => ownerRowKey(row, repoRoot));
+    }
+  }
+  return orders;
 }
 
 /**
@@ -398,9 +403,7 @@ export function orderRowsByHolder(
 ): Worktree[] {
   const placed = applyLaneOrder(rows, workspaceId, laneOrder, scope);
   if (!ownerOrders) return placed;
-  const deciding = Object.fromEntries(Object.entries(ownerOrders).filter(([memberId]) =>
-    !hubHoldsLocalOrder(rows, workspaceId, memberId, projects, laneOrder, scope)));
-  return applyOwnerOrder(placed, workspaceId, projects, deciding, (row) => {
+  return applyOwnerOrder(placed, workspaceId, projects, ownerOrders, (row) => {
     const lifecycle = laneLifecycles?.[worktreeLifecycleKey(row, workspaceId, scope?.ownerOf)];
     return lifecycle?.state === "pinned" || (lifecycle?.state === "active" && (lifecycle.pinnedTabs?.length ?? 0) > 0);
   });
