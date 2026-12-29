@@ -234,6 +234,70 @@ async fn a_typed_message_that_the_daemon_cannot_account_for_becomes_uncertain() 
 }
 
 #[tokio::test]
+async fn a_refused_handover_keeps_its_place_ahead_of_later_messages() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(owner_says("o1", "first")).await.unwrap();
+    route.submit(owner_says("o2", "second")).await.unwrap();
+    rig.host.state().answers.push_back(Handover::Refused {
+        code: "PANE_BUSY".to_owned(),
+        message: "the pane took no input".to_owned(),
+    });
+
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "o1").await, MessageState::Accepted);
+    assert_eq!(state_of(&route, "o2").await, MessageState::Accepted);
+
+    route.tick().await.unwrap();
+    assert_eq!(
+        handed_ids(&rig.host),
+        vec!["o1".to_owned(), "o1".to_owned()],
+        "the refused message is offered again before the later one"
+    );
+    assert_eq!(state_of(&route, "o1").await, MessageState::Typed);
+    assert_eq!(state_of(&route, "o2").await, MessageState::Accepted);
+}
+
+#[tokio::test]
+async fn stop_ends_only_its_sessions_turn_and_only_for_its_sender_or_the_owner() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(owner_says("o1", "do the work")).await.unwrap();
+    route.submit(member_in("C1", "m1", MEMBER)).await.unwrap();
+    route.tick().await.unwrap();
+    let session = |id: &'static str| {
+        let route = &route;
+        async move { route.message(id).await.unwrap().unwrap().session }
+    };
+    let (owner_session, channel_session) = (session("o1").await, session("m1").await);
+    assert_eq!(state_of(&route, "o1").await, MessageState::Typed);
+    assert_eq!(state_of(&route, "m1").await, MessageState::Typed);
+
+    let stranger = SenderIn::Person("slack:T1:USTRANGER".to_owned());
+    let refused = route.stop(&channel_session, &stranger).await;
+    assert_eq!(refused.unwrap_err().code, STOP_NOT_ALLOWED);
+    assert_eq!(state_of(&route, "m1").await, MessageState::Typed);
+
+    let stopped = route
+        .stop(&owner_session, &SenderIn::Person(OWNER.to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(stopped.as_deref(), Some("o1"));
+    assert_eq!(state_of(&route, "o1").await, MessageState::Cancelled);
+    assert_eq!(state_of(&route, "m1").await, MessageState::Typed, "another session's turn runs on");
+    let owner_pane = rig.sessions.load(&owner_session).await.unwrap().pane.unwrap();
+    assert_eq!(rig.host.state().interrupts, vec![(owner_pane, "o1".to_owned())]);
+
+    // The member stops the turn he asked for; nothing runs in the owner's session any more.
+    let own = route
+        .stop(&channel_session, &SenderIn::Person(MEMBER.to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(own.as_deref(), Some("m1"));
+    assert_eq!(route.stop(&owner_session, &SenderIn::Person(OWNER.to_owned())).await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn after_a_restart_a_running_turn_is_followed_and_settled() {
     let rig = rig(true).await;
     let before = route_of(&rig);
