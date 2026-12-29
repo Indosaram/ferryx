@@ -3596,7 +3596,9 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::AgentControl { request, host_id, supervisor_fence, supervisor_account, supervisor_id }) => {
                     let role_launch = crate::daemon::role_panes::is_role_launch(&request);
-                    let serve = async {
+                    // Each layer boxed: an inline layer holds the future it wraps, and the frame
+                    // would double per layer past the worker stack (A16).
+                    let serve = Box::pin(async {
                         // A card answer mutates the hosted bot's hub; the fence below keeps
                         // its own per-pane meaning of `supervisorId`.
                         #[cfg(feature = "hub")]
@@ -3653,27 +3655,27 @@ impl DaemonServer {
                                 }
                             }
                         }
-                    };
+                    });
                     // The supervisor's own launch of its pane may resume that pane's conversation.
-                    let serve = async {
+                    let serve = Box::pin(async {
                         if role_launch {
                             crate::daemon::role_panes::hub_launch(serve).await
                         } else {
                             serve.await
                         }
-                    };
+                    });
                     // A request this daemon's own process sent (its scheduler opening the pane of an
                     // agent job assigned here), known from the connection's peer.
                     let this_daemon = crate::daemon::role_panes::is_this_daemon(origin);
-                    let serve = async {
+                    let serve = Box::pin(async {
                         if this_daemon {
                             crate::daemon::role_panes::from_this_daemon(serve).await
                         } else {
                             serve.await
                         }
-                    };
+                    });
                     // A pane spawned on a vault-off pane's behalf is vault-off too.
-                    let serve = async {
+                    let serve = Box::pin(async {
                         if barred {
                             crate::daemon::session_service::VAULT_BARRED_CALLER
                                 .scope((), serve)
@@ -3681,7 +3683,7 @@ impl DaemonServer {
                         } else {
                             serve.await
                         }
-                    };
+                    });
                     if long_poll_ask {
                         // Dropping the pending ask runs its caller guard: the caller is marked
                         // detached and a non-secret question falls back to the idle mailbox.
