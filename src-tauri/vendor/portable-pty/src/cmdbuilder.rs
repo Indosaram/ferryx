@@ -231,10 +231,10 @@ pub enum InheritedMark {
         args: Vec<OsString>,
         record: std::path::PathBuf,
     },
-    /// macOS: run with responsibility disclaimed, so the kernel holds this process responsible
-    /// for itself, and every process it starts names it as the responsible one unless that
-    /// process disclaims again.
-    DisclaimResponsibility,
+    /// macOS: run under this seatbelt (sandbox) profile, compiled before the fork and applied
+    /// between fork and exec. Every process it starts inherits the profile, and a sandboxed
+    /// process can neither drop it nor take another one. Should it not apply, the spawn fails.
+    Seatbelt(String),
 }
 
 /// The variable that names the file a pane reaper records itself in ([`InheritedMark::Reaper`]).
@@ -288,18 +288,6 @@ impl CommandBuilder {
     #[cfg(unix)]
     pub fn set_inherited_mark(&mut self, mark: Option<InheritedMark>) {
         self.mark = mark;
-    }
-
-    /// The program's `argv[0]` as [`Self::as_command`] sets it: `-<shell>` for a login shell.
-    #[cfg(unix)]
-    pub(crate) fn arg0(&self) -> OsString {
-        if self.is_default_prog() {
-            let shell = self.get_shell();
-            let basename = shell.rsplit('/').next().unwrap_or(&shell);
-            OsString::from(format!("-{basename}"))
-        } else {
-            self.args[0].clone()
-        }
     }
 
     /// Create a new builder instance that will run some idea of a default

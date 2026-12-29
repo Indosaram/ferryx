@@ -43,23 +43,22 @@
 use std::collections::HashSet;
 
 /// The mark a process carries from the vault-off pane it came from, which it keeps across
-/// `setsid`, a new or dropped terminal, `script`, `tmux` and any reparenting (decision 7, C1-11,
-/// B2-3): a vault-off pane child takes it before its program runs (`terminal::pty`
-/// `mark_vault_off`). Only positive evidence restricts: a process without a mark is the owner's,
-/// whoever started it and wherever it runs.
+/// `setsid`, a new or dropped terminal, `script`, `tmux`, any reparenting, the end of the pane and a
+/// daemon handover (decision 7, C1-11, B2-3): a vault-off pane child takes it before its program
+/// runs (`terminal::pty` `mark_vault_off`). Only positive evidence restricts: a process without a
+/// mark is the owner's, whoever started it and wherever it runs.
 ///
 /// Leaving the mark takes a deliberate act this boundary does not cover: asking another service of
-/// the same user to start the process (`systemd-run --user`, `launchctl`, `at`), writing one's
-/// own pid to another cgroup, or a spawn that disclaims responsibility again.
+/// the same user to start the process (`systemd-run --user`, `launchctl`, `at`), or writing one's
+/// own pid to another cgroup (Linux).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneMark {
     /// No mark, or none that could be read.
     None,
     /// Linux: it runs in a vault-off pane's cgroup.
     VaultOffCgroup,
-    /// macOS: the kernel holds this other process responsible for it; when that is a vault-off
-    /// pane child (started with responsibility disclaimed), it came from that pane.
-    Responsible(u32),
+    /// macOS: it runs under a vault-off pane's seatbelt profile (`pty::vault_off_seatbelt`).
+    VaultOffSeatbelt,
 }
 
 /// [`PaneMark`] of `pid`. Blocking.
@@ -132,22 +131,11 @@ mod mark {
 mod mark {
     use super::PaneMark;
 
-    extern "C" {
-        // libSystem; the process the kernel holds responsible for `pid`.
-        fn responsibility_get_pid_responsible_for_pid(pid: libc::pid_t) -> libc::pid_t;
-    }
-
-    pub(super) fn responsible(pid: u32) -> Option<u32> {
-        let pid = libc::pid_t::try_from(pid).ok()?;
-        // SAFETY: a plain query by pid; it reads no caller memory.
-        let responsible = unsafe { responsibility_get_pid_responsible_for_pid(pid) };
-        u32::try_from(responsible).ok().filter(|pid| *pid > 0)
-    }
-
     pub(super) fn of(pid: u32) -> PaneMark {
-        match responsible(pid) {
-            Some(responsible) if responsible != pid => PaneMark::Responsible(responsible),
-            _ => PaneMark::None,
+        if crate::terminal::pty::vault_off_seatbelt::carried_by(pid) == Some(true) {
+            PaneMark::VaultOffSeatbelt
+        } else {
+            PaneMark::None
         }
     }
 }
@@ -157,30 +145,6 @@ mod mark {
     pub(super) fn of(_pid: u32) -> super::PaneMark {
         super::PaneMark::None
     }
-}
-
-/// Whether a live process still names the exited pane child `pane` as responsible for it: a
-/// process that left a vault-off pane outlives the pane (macOS). Blocking.
-#[cfg(target_os = "macos")]
-pub fn responsible_for_any(pane: u32) -> bool {
-    // SAFETY: a null buffer asks for the number of pids.
-    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    let Ok(count) = usize::try_from(count) else {
-        return false;
-    };
-    let mut pids = vec![0 as libc::pid_t; count + 64];
-    let bytes = libc::c_int::try_from(pids.len() * std::mem::size_of::<libc::pid_t>())
-        .unwrap_or(libc::c_int::MAX);
-    // SAFETY: `pids` is writable for `bytes` bytes.
-    let filled = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-    let filled = usize::try_from(filled).unwrap_or(0).min(pids.len());
-    pids[..filled].iter().any(|pid| {
-        u32::try_from(*pid)
-            .ok()
-            .filter(|pid| *pid != pane)
-            .and_then(mark::responsible)
-            == Some(pane)
-    })
 }
 
 /// How deep a parent chain is followed before the walk gives up (and refuses).

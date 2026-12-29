@@ -306,18 +306,23 @@ pub const VAULT_OFF_CGROUP_PREFIX: &str = "ferryx-vault-off-";
 
 /// Gives a vault-off pane a mark its descendants keep after they leave the pane, so the daemon can
 /// prove later that a process came from it: Windows already places every pane child in a job of
-/// its own (`daemon::supervisor_peer_win`); macOS runs it with responsibility disclaimed, so it is
-/// the process its descendants name as responsible; Linux places it in a cgroup of its own below
-/// the daemon's, or, where the daemon may not create one (no cgroup v2, or a tree it may not
-/// write: WSL without systemd, containers, a daemon started in a root-owned login scope), runs it
-/// below a pane reaper that lives as long as any of its descendants (`pane_reaper`). The systemd
-/// user unit delegates its cgroup (`Delegate=yes`), so a resource drop-in cannot take the cgroup
-/// away. Refused only when neither can be had. Blocking (Linux creates a directory).
+/// its own (`daemon::supervisor_peer_win`); macOS runs it under the [`vault_off_seatbelt`] profile;
+/// Linux places it in a cgroup of its own below the daemon's, or, where the daemon may not create
+/// one (no cgroup v2, or a tree it may not write: WSL without systemd, containers, a daemon started
+/// in a root-owned login scope), runs it below a pane reaper that lives as long as any of its
+/// descendants (`pane_reaper`). The systemd user unit delegates its cgroup (`Delegate=yes`), so a
+/// resource drop-in cannot take the cgroup away. Refused only when neither can be had. Blocking
+/// (Linux creates a directory).
 fn mark_vault_off(cmd: &mut CommandBuilder, reaper_record: Option<&Path>) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    cmd.set_inherited_mark(Some(
-        portable_pty::cmdbuilder::InheritedMark::DisclaimResponsibility,
-    ));
+    {
+        if !vault_off_seatbelt::available() {
+            return Err(VAULT_OFF_UNMARKABLE_REASON.to_string());
+        }
+        cmd.set_inherited_mark(Some(portable_pty::cmdbuilder::InheritedMark::Seatbelt(
+            vault_off_seatbelt::profile(),
+        )));
+    }
     #[cfg(target_os = "linux")]
     cmd.set_inherited_mark(Some(
         match vault_off_cgroup() {
@@ -336,6 +341,95 @@ fn mark_vault_off(cmd: &mut CommandBuilder, reaper_record: Option<&Path>) -> Res
 
 /// The refusal code of a pane without vault access that cannot be given its mark.
 pub const VAULT_OFF_UNMARKABLE: &str = "VAULT_OFF_UNMARKABLE";
+
+/// Why a pane without vault access is not started on a macOS system without the private seatbelt
+/// calls its mark needs (`libsandbox` to apply the profile, `sandbox_check` to read it back).
+#[cfg(target_os = "macos")]
+const VAULT_OFF_UNMARKABLE_REASON: &str = "a pane without vault access runs under a seatbelt profile that marks it, and this macOS has no usable seatbelt interface (libsandbox's sandbox_compile_string/sandbox_apply or sandbox_check is missing)";
+
+/// The macOS mark of a vault-off pane: a seatbelt profile that allows everything except looking
+/// up one Mach service name nobody registers ([`MARKER`]). Every process the pane starts inherits
+/// it, through `setsid`, a double fork, a new terminal and the end of the pane, and a sandboxed
+/// process may not take another profile (`sandbox_apply` answers `EPERM`), so it can neither shed
+/// the mark nor hide it. The daemon reads it with `sandbox_check`, from the name alone: no per-pane
+/// state, so a successor daemon after a handover reads it the same way, and a reused pid reads as
+/// the new process. A process denied [`MARKER`] but allowed [`CONTROL`] carries the mark; a process
+/// sandboxed otherwise (deny by default) is denied both and does not.
+///
+/// Not covered: a process the pane asks launchd (or another service of the user) to start runs
+/// outside the profile. Agents that sandbox their own commands with `sandbox-exec` (Codex, Claude
+/// Code's sandbox mode) cannot do so inside a vault-off pane.
+#[cfg(target_os = "macos")]
+pub mod vault_off_seatbelt {
+    /// The Mach service name the profile denies.
+    pub const MARKER: &str = "dev.ferryx.vault-off-pane";
+    /// A name the profile allows, to tell the mark from a profile that denies every lookup.
+    pub const CONTROL: &str = "dev.ferryx.vault-off-pane.control";
+
+    type Check = unsafe extern "C" fn(libc::pid_t, *const libc::c_char, libc::c_int, ...) -> libc::c_int;
+
+    const FILTER_GLOBAL_NAME: libc::c_int = 2;
+    const CHECK_NO_REPORT_FALLBACK: libc::c_int = 0x4000_0000;
+
+    fn check() -> Option<(Check, libc::c_int)> {
+        static CHECK: std::sync::OnceLock<Option<(Check, libc::c_int)>> =
+            std::sync::OnceLock::new();
+        *CHECK.get_or_init(|| {
+            // SAFETY: dlsym with NUL-terminated names in the default search scope; libSystem
+            // stays loaded, so the function and the constant stay valid.
+            unsafe {
+                let check = libc::dlsym(libc::RTLD_DEFAULT, c"sandbox_check".as_ptr());
+                if check.is_null() {
+                    return None;
+                }
+                let no_report =
+                    libc::dlsym(libc::RTLD_DEFAULT, c"SANDBOX_CHECK_NO_REPORT".as_ptr());
+                let no_report = if no_report.is_null() {
+                    CHECK_NO_REPORT_FALLBACK
+                } else {
+                    *no_report.cast::<libc::c_int>()
+                };
+                Some((std::mem::transmute::<*mut libc::c_void, Check>(check), no_report))
+            }
+        })
+    }
+
+    /// Whether this system can both give the mark and read it back.
+    pub fn available() -> bool {
+        check().is_some() && portable_pty::unix::seatbelt_available()
+    }
+
+    /// The profile a vault-off pane child runs under.
+    pub fn profile() -> String {
+        format!("(version 1)(allow default)(deny mach-lookup (global-name \"{MARKER}\"))")
+    }
+
+    /// Whether the process `pid` carries the mark. `None` when it cannot be told (no
+    /// `sandbox_check`, or the check failed); `pid` is not bound to a process here, so the caller
+    /// re-reads its start time afterwards. About a microsecond. Blocking.
+    pub fn carried_by(pid: u32) -> Option<bool> {
+        let (check, no_report) = check()?;
+        let pid = libc::pid_t::try_from(pid).ok()?;
+        let denied = |name: &str| {
+            let name = std::ffi::CString::new(name).ok()?;
+            // SAFETY: a query by pid with a NUL-terminated name that outlives the call; the
+            // variadic argument is the one string the global-name filter takes.
+            match unsafe {
+                check(
+                    pid,
+                    c"mach-lookup".as_ptr(),
+                    FILTER_GLOBAL_NAME | no_report,
+                    name.as_ptr(),
+                )
+            } {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            }
+        };
+        Some(denied(MARKER)? && !denied(CONTROL)?)
+    }
+}
 
 /// Why a pane without vault access is not started on a Linux host where the daemon cannot give it
 /// a cgroup of its own.

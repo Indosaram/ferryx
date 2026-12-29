@@ -528,8 +528,8 @@ impl Vault {
 /// new terminal) is served none of the owner's requests and is never let through the vault
 /// silently, whether or not the daemon runs in a service unit of its own: it carries the pane's
 /// mark (Linux its cgroup or, where the daemon may not make one, the pane reaper it stays below;
-/// macOS the pane child held responsible for it). On 68f2b087e the terminal was tested first, and without a unit it was
-/// served everything.
+/// macOS its seatbelt profile; without any of them the pane is not started). On 68f2b087e the
+/// terminal was tested first, and without a unit it was served everything.
 #[tokio::test]
 async fn a_process_that_left_a_barred_pane_gets_no_owner_request_with_or_without_a_terminal() {
     let vault = Vault::start().await;

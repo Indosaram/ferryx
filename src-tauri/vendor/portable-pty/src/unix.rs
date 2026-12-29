@@ -240,7 +240,7 @@ impl PtyFd {
 
         let mut cmd = builder.as_command()?;
         let controlling_tty = builder.get_controlling_tty();
-        let mark = mark::Prepared::new(&builder, &cmd)?;
+        let mark = mark::Prepared::new(&builder)?;
 
         unsafe {
             cmd.stdin(self.as_stdio()?)
@@ -285,8 +285,8 @@ impl PtyFd {
                     }
 
                     // Before the fds are closed: std reports a failure here through its own
-                    // pipe, so a child that cannot join its cgroup fails the spawn.
-                    mark.join()?;
+                    // pipe, so a child that cannot take its mark fails the spawn.
+                    mark.take()?;
 
                     close_random_fds();
 
@@ -294,8 +294,7 @@ impl PtyFd {
                         libc::umask(mask);
                     }
 
-                    // Last: on macOS it replaces this process with the program itself.
-                    mark.apply()
+                    Ok(())
                 })
         };
 
@@ -327,7 +326,7 @@ mod mark {
         #[cfg(target_os = "linux")]
         Cgroup(std::ffi::CString),
         #[cfg(target_os = "macos")]
-        Disclaim(Box<Disclaim>),
+        Seatbelt(seatbelt::Compiled),
     }
 
     // SAFETY: the raw pointers below point into buffers this value owns; they are only read, in
@@ -336,11 +335,7 @@ mod mark {
     unsafe impl Sync for Prepared {}
 
     impl Prepared {
-        pub(super) fn new(
-            builder: &CommandBuilder,
-            cmd: &std::process::Command,
-        ) -> io::Result<Self> {
-            let _ = cmd;
+        pub(super) fn new(builder: &CommandBuilder) -> io::Result<Self> {
             Ok(Prepared(match &builder.mark {
                 None => Kind::None,
                 // The reaper program marks itself; nothing to do between fork and exec.
@@ -356,8 +351,8 @@ mod mark {
                     )
                 }
                 #[cfg(target_os = "macos")]
-                Some(InheritedMark::DisclaimResponsibility) => {
-                    Kind::Disclaim(Box::new(Disclaim::new(builder, cmd)?))
+                Some(InheritedMark::Seatbelt(profile)) => {
+                    Kind::Seatbelt(seatbelt::Compiled::new(profile)?)
                 }
                 #[allow(unreachable_patterns)]
                 Some(other) => {
@@ -369,149 +364,172 @@ mod mark {
             }))
         }
 
-        /// Joins the mark's cgroup (Linux). Runs between fork and exec, while std's error pipe
-        /// is still open.
-        pub(super) fn join(&self) -> io::Result<()> {
-            #[cfg(target_os = "linux")]
-            if let Kind::Cgroup(procs) = &self.0 {
-                // SAFETY: open, write and close are async-signal-safe; `procs` is a valid
-                // NUL-terminated path owned by `self`.
-                let joined = unsafe {
-                    let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-                    let written = fd >= 0 && libc::write(fd, b"0".as_ptr().cast(), 1) == 1;
-                    if fd >= 0 {
-                        libc::close(fd);
+        /// Takes the mark: joins its cgroup (Linux) or applies its seatbelt profile (macOS).
+        /// Runs between fork and exec, while std's error pipe is still open, so a child that
+        /// cannot take it fails the spawn instead of running unmarked.
+        pub(super) fn take(&self) -> io::Result<()> {
+            match &self.0 {
+                Kind::None => Ok(()),
+                #[cfg(target_os = "linux")]
+                Kind::Cgroup(procs) => {
+                    // SAFETY: open, write and close are async-signal-safe; `procs` is a valid
+                    // NUL-terminated path owned by `self`.
+                    let joined = unsafe {
+                        let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                        let written = fd >= 0 && libc::write(fd, b"0".as_ptr().cast(), 1) == 1;
+                        if fd >= 0 {
+                            libc::close(fd);
+                        }
+                        written
+                    };
+                    if joined {
+                        Ok(())
+                    } else {
+                        Err(io::Error::from_raw_os_error(libc::EPERM))
                     }
-                    written
+                }
+                #[cfg(target_os = "macos")]
+                Kind::Seatbelt(compiled) => compiled.apply(),
+            }
+        }
+    }
+
+    /// The private libsandbox calls behind `sandbox-exec`, resolved at run time: compile a
+    /// profile in the parent, apply the compiled form in the child (one system call, no
+    /// allocation or library loading after the fork).
+    #[cfg(target_os = "macos")]
+    mod seatbelt {
+        use std::io;
+
+        #[repr(C)]
+        struct Profile {
+            _private: [u8; 0],
+        }
+
+        type CreateParams = unsafe extern "C" fn() -> *mut libc::c_void;
+        type Compile = unsafe extern "C" fn(
+            *const libc::c_char,
+            *mut libc::c_void,
+            *mut *mut libc::c_char,
+        ) -> *mut Profile;
+        type Apply = unsafe extern "C" fn(*mut Profile) -> libc::c_int;
+        type FreeProfile = unsafe extern "C" fn(*mut Profile);
+
+        struct Library {
+            create_params: CreateParams,
+            compile: Compile,
+            apply: Apply,
+            free_profile: FreeProfile,
+        }
+
+        fn library() -> Option<&'static Library> {
+            static LIBRARY: std::sync::OnceLock<Option<Library>> = std::sync::OnceLock::new();
+            LIBRARY
+                .get_or_init(|| {
+                    // SAFETY: dlopen and dlsym with NUL-terminated byte strings; the handle is never
+                    // closed, so the resolved functions stay valid for the process lifetime.
+                    unsafe {
+                        let handle = libc::dlopen(
+                            b"/usr/lib/libsandbox.1.dylib\0".as_ptr().cast(),
+                            libc::RTLD_NOW | libc::RTLD_LOCAL,
+                        );
+                        if handle.is_null() {
+                            return None;
+                        }
+                        let symbol = |name: &[u8]| {
+                            let found = libc::dlsym(handle, name.as_ptr().cast());
+                            (!found.is_null()).then_some(found)
+                        };
+                        Some(Library {
+                            create_params: std::mem::transmute::<*mut libc::c_void, CreateParams>(
+                                symbol(b"sandbox_create_params\0")?,
+                            ),
+                            compile: std::mem::transmute::<*mut libc::c_void, Compile>(symbol(
+                                b"sandbox_compile_string\0",
+                            )?),
+                            apply: std::mem::transmute::<*mut libc::c_void, Apply>(symbol(
+                                b"sandbox_apply\0",
+                            )?),
+                            free_profile: std::mem::transmute::<*mut libc::c_void, FreeProfile>(
+                                symbol(b"sandbox_free_profile\0")?,
+                            ),
+                        })
+                    }
+                })
+                .as_ref()
+        }
+
+        /// Whether this system can compile and apply a seatbelt profile.
+        pub fn available() -> bool {
+            library().is_some()
+        }
+
+        pub(in super::super) struct Compiled {
+            library: &'static Library,
+            profile: *mut Profile,
+        }
+
+        impl Compiled {
+            pub(in super::super) fn new(profile: &str) -> io::Result<Self> {
+                let library = library().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "this system has no seatbelt profile compiler (libsandbox)",
+                    )
+                })?;
+                let text = std::ffi::CString::new(profile)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+                let mut error: *mut libc::c_char = std::ptr::null_mut();
+                // SAFETY: `text` is NUL-terminated and outlives the call; `error` is a valid
+                // out-pointer that libsandbox fills with a malloc'd message on failure.
+                let compiled = unsafe {
+                    let params = (library.create_params)();
+                    (library.compile)(text.as_ptr(), params, &mut error)
                 };
-                // A child that could not join runs unmarked: refuse it rather than start it.
-                if !joined {
-                    return Err(io::Error::from_raw_os_error(libc::EPERM));
+                if compiled.is_null() {
+                    let message = if error.is_null() {
+                        "the seatbelt profile did not compile".to_owned()
+                    } else {
+                        // SAFETY: a NUL-terminated string libsandbox allocated; freed once here.
+                        unsafe {
+                            let message =
+                                std::ffi::CStr::from_ptr(error).to_string_lossy().into_owned();
+                            libc::free(error.cast());
+                            message
+                        }
+                    };
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+                }
+                Ok(Compiled {
+                    library,
+                    profile: compiled,
+                })
+            }
+
+            /// Applies the profile to this process. Runs between fork and exec.
+            pub(in super::super) fn apply(&self) -> io::Result<()> {
+                // SAFETY: `profile` is the compiled profile this value owns.
+                match unsafe { (self.library.apply)(self.profile) } {
+                    0 => Ok(()),
+                    _ => Err(io::Error::last_os_error()),
                 }
             }
-            Ok(())
         }
 
-        /// Takes the rest of the mark, last before exec: on macOS it replaces this process with
-        /// the program. Runs between fork and exec.
-        pub(super) fn apply(&self) -> io::Result<()> {
-            #[cfg(target_os = "macos")]
-            if let Kind::Disclaim(disclaim) = &self.0 {
-                return disclaim.exec();
+        impl Drop for Compiled {
+            fn drop(&mut self) {
+                // SAFETY: compiled in `new` and freed once, here.
+                unsafe { (self.library.free_profile)(self.profile) };
             }
-            Ok(())
-        }
-    }
-
-    /// The program, its arguments and environment, and spawn attributes that set
-    /// `POSIX_SPAWN_SETEXEC` and disclaim responsibility: `posix_spawn` with them replaces the
-    /// calling process like `execve`, with responsibility disclaimed (std's `Command` execs with
-    /// `execvp`, which cannot disclaim).
-    #[cfg(target_os = "macos")]
-    struct Disclaim {
-        program: std::ffi::CString,
-        _strings: Vec<std::ffi::CString>,
-        argv: Vec<*mut libc::c_char>,
-        envp: Vec<*mut libc::c_char>,
-        attr: libc::posix_spawnattr_t,
-    }
-
-    #[cfg(target_os = "macos")]
-    extern "C" {
-        // libSystem (private, stable since macOS 10.14; used the same way by Terminal-style apps).
-        fn responsibility_spawnattrs_setdisclaim(
-            attr: *mut libc::posix_spawnattr_t,
-            disclaim: libc::c_int,
-        ) -> libc::c_int;
-    }
-
-    #[cfg(target_os = "macos")]
-    impl Disclaim {
-        fn new(builder: &CommandBuilder, cmd: &std::process::Command) -> io::Result<Self> {
-            use std::ffi::CString;
-            use std::os::unix::ffi::OsStrExt;
-            let cstring = |bytes: &[u8]| {
-                CString::new(bytes)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
-            };
-            let program = cstring(cmd.get_program().as_bytes())?;
-            let mut strings = vec![cstring(builder.arg0().as_bytes())?];
-            for arg in cmd.get_args() {
-                strings.push(cstring(arg.as_bytes())?);
-            }
-            let argc = strings.len();
-            // `as_command` clears the environment, so the explicit variables are all of it.
-            for (key, value) in cmd.get_envs() {
-                if let Some(value) = value {
-                    let mut entry = key.as_bytes().to_vec();
-                    entry.push(b'=');
-                    entry.extend_from_slice(value.as_bytes());
-                    strings.push(cstring(&entry)?);
-                }
-            }
-            let pointers = |range: &[CString]| {
-                range
-                    .iter()
-                    .map(|string| string.as_ptr() as *mut libc::c_char)
-                    .chain(std::iter::once(std::ptr::null_mut()))
-                    .collect::<Vec<_>>()
-            };
-            let argv = pointers(&strings[..argc]);
-            let envp = pointers(&strings[argc..]);
-            let mut attr: libc::posix_spawnattr_t = std::ptr::null_mut();
-            // SAFETY: `attr` is a valid out-pointer; it is destroyed in `Drop` once initialised.
-            let failed = unsafe { libc::posix_spawnattr_init(&mut attr) };
-            if failed != 0 {
-                return Err(io::Error::from_raw_os_error(failed));
-            }
-            let disclaim = Disclaim {
-                program,
-                _strings: strings,
-                argv,
-                envp,
-                attr,
-            };
-            let mut attr = disclaim.attr;
-            // SAFETY: `attr` was initialised above.
-            let failed = unsafe {
-                match libc::posix_spawnattr_setflags(&mut attr, libc::POSIX_SPAWN_SETEXEC as _) {
-                    0 => responsibility_spawnattrs_setdisclaim(&mut attr, 1),
-                    failed => failed,
-                }
-            };
-            if failed != 0 {
-                return Err(io::Error::from_raw_os_error(failed));
-            }
-            Ok(disclaim)
-        }
-
-        /// Replaces the forked child with the program. Returns only on failure.
-        fn exec(&self) -> io::Result<()> {
-            let mut pid: libc::pid_t = 0;
-            // SAFETY: every pointer points into `self`, NUL-terminated and null-terminated
-            // arrays; with `POSIX_SPAWN_SETEXEC` this is the `execve` system call.
-            let failed = unsafe {
-                libc::posix_spawn(
-                    &mut pid,
-                    self.program.as_ptr(),
-                    std::ptr::null(),
-                    &self.attr,
-                    self.argv.as_ptr(),
-                    self.envp.as_ptr(),
-                )
-            };
-            Err(io::Error::from_raw_os_error(failed))
         }
     }
 
     #[cfg(target_os = "macos")]
-    impl Drop for Disclaim {
-        fn drop(&mut self) {
-            // SAFETY: initialised in `new` and destroyed once, here.
-            unsafe { libc::posix_spawnattr_destroy(&mut self.attr) };
-        }
-    }
+    pub use seatbelt::available as seatbelt_available;
 }
+
+#[cfg(target_os = "macos")]
+pub use mark::seatbelt_available;
 
 /// Represents the master end of a pty.
 /// The file descriptor will be closed when the Pty is dropped.
