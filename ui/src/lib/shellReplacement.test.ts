@@ -5,6 +5,7 @@ import {
   reconnectLocalSession,
   replaceExitedShellSession,
   restartPaneSession,
+  type RestartPaneOptions,
   type ShellReplacementDependencies,
 } from "./shellReplacement";
 import type { TerminalSession } from "./types";
@@ -590,6 +591,34 @@ describe("pane restart", () => {
     expect(order).toEqual(["spawn", "rebind", "close"]);
     expect(close).toHaveBeenCalledWith("old-pty");
     expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ type: "REBIND_SESSION_BACKEND", backendSessionId: "new-pty" }));
+  });
+
+  it.each<[string, RestartPaneOptions["startup"], string[]]>([
+    ["after a new shell runs", null, ["spawn", "rebind", "close"]],
+    ["before its conversation continues", { kind: "agentResume", agentType: "claude", providerSession: { key: "session_id", id: "talk" } }, ["close", "spawn", "rebind"]],
+  ])("closes the stopped terminal of an SSH pane that is not bound to it %s", async (_when, startup, expected) => {
+    const session = local({ workspaceId: "ssh:host:project", backendSessionId: null, lastBackendSessionId: "old-pty", lifecycle: "exited" });
+    const order: string[] = [];
+    const closeHeld = vi.fn(async () => { order.push("close"); throw { code: "TIMEOUT", message: "" }; });
+    const spawn = vi.fn(async () => {
+      order.push("spawn");
+      return { sessionId: "new-pty", session: { cwd: "/srv" }, daemonEpoch: "1" } as never;
+    });
+    const result = await restartPaneSession("pane", {
+      getSessions: () => ({ pane: session }), spawn, closeHeld, dispatch: () => { order.push("rebind"); },
+    }, { startup });
+    expect(result.sessionId).toBe("new-pty");
+    expect(order).toEqual(expected);
+    expect(closeHeld).toHaveBeenCalledWith(session, expect.any(Function), expect.any(Function));
+  });
+
+  it("keeps the stopped terminal of an SSH pane when no new shell started", async () => {
+    const session = local({ workspaceId: "ssh:host:project", backendSessionId: null, lastBackendSessionId: "old-pty", lifecycle: "exited" });
+    const closeHeld = vi.fn(async () => undefined);
+    const spawn = vi.fn().mockRejectedValue({ code: "HOST_UNAVAILABLE", message: "" });
+    await expect(restartPaneSession("pane", { getSessions: () => ({ pane: session }), spawn, closeHeld, dispatch: vi.fn() }))
+      .rejects.toMatchObject({ code: "HOST_UNAVAILABLE" });
+    expect(closeHeld).not.toHaveBeenCalled();
   });
 
   it("keeps the agent unless the caller asks for a plain shell", async () => {

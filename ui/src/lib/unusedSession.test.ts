@@ -8,7 +8,7 @@ import { setEffectiveProjects } from "./effectiveProjects";
 import { describeTerminal, layoutGetCurrent, type RegisteredProject } from "./tauri";
 import type { TerminalSession } from "./types";
 import { resetPaneContinuitySupport } from "./paneContinuity";
-import { adoptUnshownTerminal, askSshMachineAgain, closeUnusedSession, readSharedLayout, sharedLayoutShows } from "./unusedSession";
+import { adoptUnshownTerminal, askSshMachineAgain, closeHeldTerminal, closeUnusedSession, readSharedLayout, sharedLayoutShows } from "./unusedSession";
 
 const ipc = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
@@ -316,6 +316,21 @@ describe("closeUnusedSession", () => {
         const linked = ipc.invoke.mock.calls.filter(([command, args]) => command === "cmd_paired_terminal_reattach" && args.workspaceId);
         expect(linked.map(([, args]) => [args.descriptor.target.sessionId, args.workspaceId]))
           .toEqual(isTaken ? [[cell.then, sshWorkspace]] : []);
+      });
+
+      it.each<[string, Row[], Record<string, TerminalSession>, boolean]>([
+        ["interrupted", [interrupted], {}, true],
+        ["failed", [failed], {}, true],
+        ["failed under a newer id", [{ ...failed, id: "second", continuity: { ...failed.continuity, recoveredFrom: "own" } }], {}, true],
+        ["running", [own], {}, false],
+        ["being restored", [restoring], {}, false],
+        ["restored", [restored], {}, false],
+        ["gone", [{ ...failed, id: "someone-else" }], {}, false],
+        ["failed but shown by another pane", [failed], otherPane({ backendSessionId: proxy("own") }), false],
+      ])("closes the last terminal of a restarted pane only while its owner holds it stopped: %s", async (_state, sessions, panes, isClosed) => {
+        connect({ ...listed, sessions });
+        await closeHeldTerminal({ id: "asking", workspaceId: sshWorkspace, worktree: null, lastBackendSessionId: proxy("own") }, () => panes, close);
+        expect(close.mock.calls).toEqual(isClosed ? [[proxy("own")]] : []);
       });
 
       it("describes the terminal it attaches to", async () => {

@@ -587,7 +587,7 @@ async fn a_failed_close_with_remove_panes_keeps_every_leaf_and_the_process() {
 mod spawned {
     use super::*;
     use ferryx_daemon::daemon::agent_state::AgentState;
-    use ferryx_daemon::daemon::pane_continuity::records::RestoreSpawn;
+    use ferryx_daemon::daemon::pane_continuity::records::{RestoreSpawn, TAB_GRACE_MS};
     use ferryx_daemon::daemon::pane_continuity::store::PaneKind;
     use ferryx_daemon::daemon::protocol::DaemonResponse;
     use ferryx_daemon::daemon::protocol::{

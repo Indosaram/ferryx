@@ -325,6 +325,29 @@ export async function adoptUnshownTerminal(pane: UnboundPane, options: {
   return null;
 }
 
+/**
+ * Closes the terminal an SSH pane had last when its owner holds it stopped, so that the owner cannot
+ * start it again beside the one that replaced it. One that runs is left alone: another desktop may
+ * show it. The owner ends an agent that outlived the pane as part of the close.
+ */
+export async function closeHeldTerminal(
+  pane: UnboundPane, getSessions: UnusedSessionOptions["getSessions"], close: UnusedSessionOptions["close"],
+): Promise<void> {
+  const target = findListedProject(pane.workspaceId)?.target;
+  const lastId = pane.lastBackendSessionId;
+  if (target?.kind !== "ssh" || !lastId || isShownInPane(lastId, getSessions())) return;
+  const isHeld = async () => {
+    const owner = await linkedOwner(target.hostId);
+    if (!owner) return false;
+    const [{ sessions }, ownerId] = await Promise.all([owner.sessions(), ownerSessionIdOf(lastId)]);
+    return sessions.some(({ target: { sessionId }, running, continuity }) =>
+      !running && (continuity?.state === "interrupted" || continuity?.state === "failed") &&
+      [sessionId, continuity.recoveredFrom].some((id) =>
+        Boolean(id) && (id === ownerId || (lastId.startsWith(PENDING_PANE_PREFIX) && lastId.endsWith(id!)))));
+  };
+  if (await withTimeout(isHeld(), WORKTREE_PANES_TIMEOUT_MS, "Terminal list read")) await close(lastId);
+}
+
 function namesSession(document: SharedLayout, isSession: (backendSessionId: string) => boolean): boolean {
   let named = false;
   for (const tab of document.tabs) {

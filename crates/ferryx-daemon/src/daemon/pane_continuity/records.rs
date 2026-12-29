@@ -41,7 +41,7 @@ const MAX_RETRY: Duration = Duration::from_secs(30);
 
 /// How long the desktop that opened a pane has to name it in a layout before any may show it. The
 /// desktops wait as long (`PLACEMENT_GRACE_MS` in `layoutSync.ts`).
-const TAB_GRACE_MS: u64 = 10_000;
+pub const TAB_GRACE_MS: u64 = 10_000;
 
 fn now_ms() -> u64 {
     SystemTime::now()

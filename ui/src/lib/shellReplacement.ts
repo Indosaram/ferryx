@@ -5,7 +5,7 @@ import type { SpawnTerminalRequest, SpawnTerminalResult } from "./tauri";
 import type { StructuredIpcError, TerminalSession } from "./types";
 import { isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "./remoteProject";
 import { isOpenElsewhere } from "./recoveryReasonCopy";
-import { closeUnusedSession } from "./unusedSession";
+import { closeHeldTerminal, closeUnusedSession } from "./unusedSession";
 
 type RebindAction = {
   type: "REBIND_SESSION_BACKEND";
@@ -23,6 +23,8 @@ export type ShellReplacementDependencies = {
   spawn?: typeof spawnTerminalDetailed;
   close?: (backendSessionId: string) => Promise<void>;
   persist?: (result: SpawnTerminalResult, localSession: TerminalSession) => void | Promise<void>;
+  /** Closes the stopped terminal that a restarted SSH pane had last. */
+  closeHeld?: typeof closeHeldTerminal;
   createRequestId?: () => string;
   /** Attaches to the terminal the pane should show instead of a new shell; null when there is none. */
   adopt?: (pane: TerminalSession, claim: (backendSessionId: string) => boolean) => Promise<SpawnTerminalResult | null>;
@@ -266,6 +268,14 @@ export function restartPaneSession(
     }
 
     const previousBackendSessionId = initial.backendSessionId;
+    const close = dependencies.close ?? closeTerminal;
+    const closePrevious = async () => {
+      if (mayHaveUnknownTerminal(initial)) {
+        await (dependencies.closeHeld ?? closeHeldTerminal)(initial, dependencies.getSessions, close).catch(() => undefined);
+      } else if (previousBackendSessionId) {
+        await close(previousBackendSessionId).catch(() => undefined);
+      }
+    };
     let spawned: SpawnTerminalResult | null = null;
     try {
       const clearAgent = options?.clearAgent === true;
@@ -275,9 +285,7 @@ export function restartPaneSession(
       // A backend that is already gone fails here harmlessly - the daemon prunes dead ownership
       // when it admits the spawn.
       const continuesOwnConversation = options?.startup?.kind === "agentResume";
-      if (continuesOwnConversation && previousBackendSessionId) {
-        await (dependencies.close ?? closeTerminal)(previousBackendSessionId).catch(() => undefined);
-      }
+      if (continuesOwnConversation) await closePrevious();
       spawned = await (dependencies.spawn ?? spawnTerminalDetailed)({
         workspaceId: initial.workspaceId,
         worktree: initial.worktree,
@@ -315,9 +323,7 @@ export function restartPaneSession(
 
     // The replacement owns the pane now; retire the old process only after the rebind landed.
     // A resume restart already retired it, because the conversation could not have two owners.
-    if (previousBackendSessionId && options?.startup?.kind !== "agentResume") {
-      await (dependencies.close ?? closeTerminal)(previousBackendSessionId).catch(() => undefined);
-    }
+    if (options?.startup?.kind !== "agentResume") await closePrevious();
     return spawned;
   })();
 
