@@ -390,7 +390,7 @@ impl LaunchProfileStore {
         if crate::daemon::role_panes::is_role(stored.role) && hub_env.guard_run.is_none() {
             return Err(IpcError::new(
                 IpcErrorCode::Custom(LAUNCH_PROFILE_HUB_ONLY.into()),
-                "this conversation belongs to the supervisor's hub; only the hub resumes it".into(),
+                "this conversation belongs to the supervisor's hub; only the hub resumes it",
             ));
         }
         let stored = LaunchProfile { hub_env, ..stored };
