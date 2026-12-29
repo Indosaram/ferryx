@@ -6,6 +6,7 @@ import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { SidebarSupervisorVisibilityContext } from '../sidebar/SidebarView';
 
 import { createSupervisorChatClient, desktopChatTransport } from '../../lib/supervisorChat';
+import { useBotDraftCarry } from '../../lib/supervisorPaneChat';
 import { desktopBots, desktopBotSources } from '../../lib/supervisorDesktopBot';
 import {
   botPlace,
@@ -137,5 +138,7 @@ function BotPanel({
   const visible = useRef(true);
   visible.current = useContext(SidebarSupervisorVisibilityContext);
   const sources = useMemo(() => sourcesFor(botId, botName, heldBy, () => visible.current), [sourcesFor, botId, botName, heldBy]);
+  // What was typed while the list could not name this computer's bot is this bot's, once it is known.
+  useBotDraftCarry(UNLISTED_BOT, heldBy === null ? botId : null);
   return <SupervisorPanelHost {...panel} {...sources} bot={{ name: botName, heldBy, holderId, hereId }} switcher={switcher} />;
 }

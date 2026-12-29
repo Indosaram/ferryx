@@ -173,7 +173,7 @@ vi.mock("./state/workspaceRuntime", () => {
 });
 
 const workspaceStoreModule = await import("./state/workspaceStore");
-const { workspaceActivityDouble } = await import("./test/workspaceActivityDouble");
+const { NO_ROLE_PANES, workspaceActivityDouble } = await import("./test/workspaceActivityDouble");
 const { App } = await import("./App");
 const {
   ACTIVE_PROJECT_STORAGE_KEY,
@@ -368,6 +368,7 @@ describe("App badge synchronization from Rust AttentionSnapshot", () => {
     vi.spyOn(workspaceStoreModule, "useWorkspaceStore").mockImplementation((() => ({
       state: storeState,
       activity: storeActivity,
+      rolePaneMenu: NO_ROLE_PANES,
       recoveredFromHmr: false,
       agents: emptyAgents,
       tabActivity: emptyActivity,

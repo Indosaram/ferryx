@@ -193,8 +193,16 @@ describe("supervisor pane files", () => {
   it("names the failure of a message whose files stayed on the old computer", () => {
     expect(supervisorPaneFailureNote(SUPERVISOR_FILES_LEFT_BEHIND, "en")).toContain("Attach them again");
     expect(supervisorPaneFailureNote(SUPERVISOR_FILES_LEFT_BEHIND, "ko")).not.toBe(supervisorPaneFailureNote(SUPERVISOR_FILES_LEFT_BEHIND, "en"));
-    expect(supervisorPaneFailureNote("something else", "en")).toBeNull();
     expect(supervisorPaneFailureNote(null, "en")).toBeNull();
+  });
+
+  it("shows any other failure in the holder's own words, without its code", () => {
+    // messages.rs stores a failed turn as `{code}: {message}`; the message is already worded.
+    expect(supervisorPaneFailureNote("MESSAGE_HELD: Not started: the daily usage limit is reached.", "en")).toBe(
+      "Not started: the daily usage limit is reached.",
+    );
+    expect(supervisorPaneFailureNote("its pane closed during the turn", "en")).toBe("its pane closed during the turn");
+    expect(supervisorPaneFailureNote("  ", "en")).toBeNull();
   });
 
   it("words a sent message's file refusal in the person's language", async () => {

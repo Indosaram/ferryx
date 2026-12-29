@@ -20,6 +20,7 @@ import React, {
   useCallback,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -28,6 +29,7 @@ import { AlertCircle, Check, Loader2, Send } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { haptic } from "../haptics";
 import { userFacingError } from "../userFacingError";
+import { resolveMailLanguage } from "../../mail/app/i18n/language";
 import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { isImeConfirmingKey } from "./imeKeys";
 import {
@@ -102,6 +104,8 @@ export interface ReferencePromptCardProps {
   readonly onTypedAnswerDone?: () => void;
   /** A failure the caller already observed for this card (a transport error, its own refusal). */
   readonly error?: string | null;
+  /** Shows the pane's terminal; offered on a card that can only be answered there. */
+  readonly onOpenTerminal?: () => void;
   readonly className?: string;
 }
 
@@ -128,12 +132,23 @@ function queuedCopy(agent: string, queued: "open" | "collapsed"): string {
     : `${name} keeps working meanwhile. Answer here; the message box still talks to ${name === "The agent" ? "the agent" : name}.`;
 }
 
-const FALLBACK_HINT =
-  "This session is waiting, but Ferryx can't read its question. Answer it in the terminal.";
+/** The fallback card's words, in the app's language. */
+const FALLBACK_COPY = {
+  en: {
+    hint: "This session is waiting, but Ferryx can't read its question. Answer it in the terminal.",
+    terminalOnly: "Answer this dialog in the terminal",
+    openTerminal: "Open terminal",
+  },
+  ko: {
+    hint: "이 세션이 기다리고 있지만 Ferryx가 질문을 읽을 수 없습니다. 터미널에서 답하세요.",
+    terminalOnly: "터미널에서 이 대화상자에 답하세요",
+    openTerminal: "터미널 열기",
+  },
+} as const;
 
 
 export function ReferencePromptCard({
-  prompt,
+  prompt: received,
   screenRevision,
   onAnswer,
   onPromptChanged,
@@ -144,8 +159,18 @@ export function ReferencePromptCard({
   onAttachAnswerFiles,
   answerScope,
   error = null,
+  onOpenTerminal,
   className,
 }: ReferencePromptCardProps) {
+  const fallbackCopy = FALLBACK_COPY[resolveMailLanguage()];
+  // A dialog no reader knows comes with the holder's English title; the card words it here.
+  const prompt = useMemo(
+    () =>
+      received.answerStatus === "terminalOnly"
+        ? { ...received, title: fallbackCopy.terminalOnly, question: fallbackCopy.terminalOnly }
+        : received,
+    [received, fallbackCopy],
+  );
   const dc = chatDensityClasses(useChatDensity());
   const dockedChrome = useDecisionCardChrome();
   const [selected, setSelected] = useState<readonly number[]>([]);
@@ -881,9 +906,21 @@ export function ReferencePromptCard({
       )}
 
       {prompt.fallback === true && (
-        <p data-testid="reference-prompt-fallback" className="text-sm text-chat-foreground-secondary">
-          {FALLBACK_HINT}
-        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          <p data-testid="reference-prompt-fallback" className="min-w-0 flex-1 text-sm text-chat-foreground-secondary">
+            {fallbackCopy.hint}
+          </p>
+          {onOpenTerminal ? (
+            <button
+              type="button"
+              data-testid="reference-prompt-open-terminal"
+              onClick={onOpenTerminal}
+              className="inline-flex min-h-9 shrink-0 items-center rounded-md border border-chat-border px-3 text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              {fallbackCopy.openTerminal}
+            </button>
+          ) : null}
+        </div>
       )}
 
       {shownError !== null && (

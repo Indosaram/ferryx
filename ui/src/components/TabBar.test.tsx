@@ -448,6 +448,25 @@ describe("TabBar", () => {
     expect(findEntryRecursively(menuItems(), "reset-agent-state")).toBeUndefined();
   });
 
+  it("hides a pinned role pane's tab from its menu, since hiding loses nothing", () => {
+    const onClose = vi.fn();
+    render(
+      <TabBar
+        tabs={[terminalTab("tab-a", "main", true)]}
+        activeTabId="tab-a"
+        onActivate={vi.fn()}
+        onClose={onClose}
+        rolePaneOfTab={() => ({ pane: { role: "supervisor" }, running: true })}
+        onAdd={vi.fn()}
+      />,
+    );
+
+    fireEvent.contextMenu(getTab("main"));
+    expect(menuItem("close")).toMatchObject({ label: "Hide Tab", enabled: true });
+    clickMenuItem("close");
+    expect(onClose).toHaveBeenCalledWith("tab-a");
+  });
+
   it("no longer offers copy-debug-info in the terminal tab menu", () => {
     render(
       <TabBar

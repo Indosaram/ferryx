@@ -26,6 +26,8 @@ import {
 import { ProjectMemorySwitches } from "../supervisor/ProjectMemorySwitches";
 import { SupervisorChatSurface, type ChatFeedEntry } from "../supervisorChat/SupervisorChatSurface";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
+import { supervisorHolderAwayText } from "../../lib/supervisorPaneChat";
+import { resolveMailLanguage } from "../../mail/app/i18n/language";
 import type { DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import { SupervisorCallButton } from "../supervisor/SupervisorCallButton";
 import type { VoiceConversationProps } from "../supervisor/VoiceConversationButton";
@@ -100,8 +102,6 @@ const SECONDARY = "text-xs";
 const SECTION_HEADING = "flex items-center justify-between px-0.5 text-xs font-medium uppercase tracking-wide text-muted-foreground";
 /** One read-only group of panel controls; laid out as the column it sits in. */
 const PANEL_FIELDSET = "m-0 flex min-w-0 flex-col gap-4 border-0 p-0";
-/** Why chat cannot open a session while the view is read-only (the holder is out of reach). */
-const CHAT_HOLDER_AWAY = "The supervisor's computer is unreachable, so new sessions can't open. Messages you send are kept here and delivered when it returns.";
 
 /** How long an answered question stays as a confirmation, then how long it takes to fade out. */
 const CONFIRM_HOLD_MS = 1600;
@@ -780,7 +780,7 @@ export function DesktopSupervisorWorkspace({
             voicePort={chatVoicePort}
             active={visible}
             readOnly={false}
-            holderUnavailableReason={chat.holderUnavailableReason ?? (readOnly ? CHAT_HOLDER_AWAY : null)}
+            holderUnavailableReason={chat.holderUnavailableReason ?? (readOnly ? supervisorHolderAwayText(resolveMailLanguage()) : null)}
           />
           <SupervisorSidePanel
             open={detailsOpen}

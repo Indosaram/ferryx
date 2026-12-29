@@ -422,6 +422,16 @@ export type SupervisorSession = {
   readonly waitingOnOwner: boolean;
   /** The daemon terminal session of its pane, on the holder. */
   readonly terminalSession: string | null;
+  /** The folder its pane works in (pane_session.rs SessionRow); absent from an older holder. */
+  readonly cwd?: string;
+  /** Its pane on the holder, while one is open. */
+  readonly pane?: string | null;
+  /** The agent conversation it resumes. */
+  readonly conversation?: string | null;
+  /** Start attempts that failed in a row. */
+  readonly failures?: number;
+  /** When a failing session is started again (ISO 8601). */
+  readonly retryAt?: string | null;
 };
 
 /** One message of a pane session: who sent it from where, and what became of it. */
@@ -431,6 +441,8 @@ export type SupervisorMessageRecord = {
   readonly origin: { readonly surface: string };
   readonly state: "accepted" | "handed" | "typed" | "finished" | "failed" | "uncertain" | "cancelled";
   readonly detail: string | null;
+  /** When the holder took it (ISO 8601); absent from an older holder. */
+  readonly acceptedAt?: string;
 };
 
 /** The answer each op resolves to (see the table in ops.rs). */

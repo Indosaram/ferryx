@@ -3,7 +3,8 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const toast = vi.hoisted(() => vi.fn());
+// sonner's toast is a function with methods; a pin writes at once and reports a refusal with toast.error.
+const toast = vi.hoisted(() => Object.assign(vi.fn(), { error: vi.fn() }));
 vi.mock("sonner", () => ({ toast }));
 
 import type { RemoteSessionInventoryEntry } from "./remoteSessionInventory";

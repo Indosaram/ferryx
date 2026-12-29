@@ -17,7 +17,7 @@
 //! | `createThread`, `createChildThread` | `SupervisorThread` |
 //! | `threadDetail` | `ThreadDetail` (`NOT_FOUND` when unknown) |
 //! | `threadEvents` | `{events: SyncedSessionEvent[]}` |
-//! | `sendTurn` | a webhook delivery's acceptance; from anyone else [`CHAT_TURN_RETIRED`] |
+//! | `sendTurn` | a webhook delivery's acceptance; from anyone else [`turn_not_sent`] |
 //! | `listHarnesses` | `{harnesses: HarnessView[]}` |
 //! | `discoverHarnesses` | [`crate::harness::HarnessDiscovery`] |
 //! | `upsertHarness` | `{harness: HarnessView}` (refused `FORBIDDEN` for [`ChatCaller::Device`]) |
@@ -26,7 +26,8 @@
 //! | `queryMemories` | `{memories: SyncedMemory[]}`, from the daemon also `sync` (`hub.memorySync`) |
 //! | `putMemory` | `{memory: SyncedMemory}` |
 //! | `forgetMemory` | `{forgotten: true, memoryId}` (`NOT_FOUND` when unknown) |
-//! | `cancelTurn`, `resumeStream`, `outboxList`, `outboxDiscard` | [`CHAT_TURN_RETIRED`] |
+//! | `cancelTurn`, `resumeStream` | [`CHAT_TURN_RETIRED`] |
+//! | `outboxList`, `outboxDiscard` | [`no_outbox`] |
 use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
@@ -269,12 +270,47 @@ async fn webhook_message(
     to_value(&accepted)
 }
 
-/// The answer to a chat turn op of an app or computer older than the pane sessions.
+/// The answer to a chat stop or stream op of an app or computer older than the pane sessions.
 pub fn turn_retired() -> RequestFailure {
     RequestFailure::new(
         CHAT_TURN_RETIRED,
         "chat turns no longer run here: the supervisor answers in its pane session; update this app",
     )
+}
+
+/// The answer to an older app's chat send. Such an app (origin/main `SupervisorChatSurface.tsx`
+/// `REFUSED_BEFORE_THE_TURN`) gives the text back to its composer, keeps no unconfirmed row with
+/// a Retry, and shows `userMessage`, only for a refusal it knows came before any turn, such as
+/// `INVALID_REQUEST`; to it `CHAT_TURN_RETIRED` meant "it may have run". Still `410`.
+pub fn turn_not_sent() -> RequestFailure {
+    let mut failure = RequestFailure::new(
+        "INVALID_REQUEST",
+        "not sent: chat turns no longer run here; the supervisor answers in its pane session; update this app",
+    );
+    failure.status = 410;
+    failure.user_message = Some(crate::locale::text(
+        "보내지 않았습니다. 수퍼바이저는 이제 패널 세션에서 답합니다. 앱을 업데이트한 뒤 다시 보내 주세요.",
+        "Not sent: the supervisor now answers in its pane sessions. Update this app, then send it again.",
+    ));
+    failure
+}
+
+/// The answer to an older app's outbox list or discard: `404`, which such an app reads as a
+/// computer without an outbox, so it shows no queued sends and no lasting error.
+pub fn no_outbox() -> RequestFailure {
+    RequestFailure::new(
+        "NOT_FOUND",
+        "no outbox here: nothing is queued since chat moved to the supervisor's pane sessions",
+    )
+}
+
+/// The answer to an op of [`ChatOp::is_retired_chat_turn`], by what an older app does with it.
+pub fn retired_answer(op: &ChatOp) -> RequestFailure {
+    match op {
+        ChatOp::SendTurn { .. } => turn_not_sent(),
+        op if op.is_outbox() => no_outbox(),
+        _ => turn_retired(),
+    }
 }
 
 /// Runs one chat op on this hub. Every entry point reaches the hub through here.
@@ -370,7 +406,7 @@ pub async fn run_op(
         }
         ChatOp::SendTurn { thread_id, input } => match caller {
             ChatCaller::Webhook { hook_id } => webhook_message(&thread_id, input, &hook_id).await,
-            _ => Err(turn_retired()),
+            _ => Err(turn_not_sent()),
         },
         ChatOp::ListHarnesses {} => {
             let harnesses = harness::list_harnesses(pool).await.map_err(hub_failure)?;
@@ -421,7 +457,7 @@ pub async fn run_op(
             "supervisor sessions are served by the daemon's message route",
         )),
         // An older app's view of its queued sends: nothing is queued since chat moved to panes.
-        ChatOp::OutboxList {} | ChatOp::OutboxDiscard { .. } => Err(turn_retired()),
+        ChatOp::OutboxList {} | ChatOp::OutboxDiscard { .. } => Err(no_outbox()),
         ChatOp::ContinueThread { thread_id } => {
             let Some(launcher) = crate::supervisor::pane_host::launcher() else {
                 return Err(RequestFailure::new(
@@ -723,7 +759,7 @@ mod tests {
         let outbox = run_op(&pool, &memory, ChatOp::OutboxList {}, ChatCaller::Owner)
             .await
             .unwrap_err();
-        assert_eq!(outbox.code, CHAT_TURN_RETIRED);
+        assert_eq!((outbox.code.as_str(), outbox.status), ("NOT_FOUND", 404));
         let missing = run_op(
             &pool,
             &memory,
@@ -977,11 +1013,22 @@ mod tests {
     #[tokio::test]
     async fn the_chat_turn_ops_of_an_older_peer_get_the_typed_refusal() {
         let (pool, memory, thread_id) = hub_with_thread().await;
+        // A send is refused as not sent (an older app gives the text back); a stop or a stream
+        // keeps the retired code.
         let older = [
-            json!({"op": "sendTurn", "threadId": thread_id,
-                   "input": {"prompt": "hi", "requestId": "req-old", "coreHarness": "claude-acp"}}),
-            json!({"op": "cancelTurn", "threadId": thread_id, "requestId": "req-old"}),
-            json!({"op": "resumeStream", "threadId": thread_id}),
+            (
+                json!({"op": "sendTurn", "threadId": thread_id,
+                       "input": {"prompt": "hi", "requestId": "req-old", "coreHarness": "claude-acp"}}),
+                "INVALID_REQUEST",
+            ),
+            (
+                json!({"op": "cancelTurn", "threadId": thread_id, "requestId": "req-old"}),
+                CHAT_TURN_RETIRED,
+            ),
+            (
+                json!({"op": "resumeStream", "threadId": thread_id}),
+                CHAT_TURN_RETIRED,
+            ),
         ];
         let callers = || {
             [
@@ -990,13 +1037,13 @@ mod tests {
                 ChatCaller::PeerMachine("mach-old".into()),
             ]
         };
-        for wire in older {
+        for (wire, code) in older {
             for caller in callers() {
                 let op: ChatOp = serde_json::from_value(wire.clone()).expect("an older op decodes");
                 let refused = as_holder("mach-holder", run_op(&pool, &memory, op, caller))
                     .await
                     .unwrap_err();
-                assert_eq!(refused.code, CHAT_TURN_RETIRED, "{wire}");
+                assert_eq!(refused.code, code, "{wire}");
                 assert_eq!(refused.status, 410, "{wire}");
             }
         }

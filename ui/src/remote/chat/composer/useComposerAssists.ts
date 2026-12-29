@@ -55,6 +55,23 @@ export function useQueuedEdit(
     endQueuedEdit(true);
   }, [endQueuedEdit, onEditQueued, textRef]);
 
+  // The composer holds the queued text only while it is being edited; the owner persists the
+  // draft, so a reload or a closed chat mid-edit would otherwise keep the queued text as a draft
+  // and a later Send would queue it twice. Leaving the page or the composer puts the draft back.
+  useEffect(() => {
+    if (editingQueuedId === null) return;
+    const restore = () => {
+      if (editingQueuedRef.current !== null) setText(savedDraftRef.current);
+    };
+    window.addEventListener("pagehide", restore);
+    return () => window.removeEventListener("pagehide", restore);
+  }, [editingQueuedId, setText]);
+  const setTextRef = useRef(setText);
+  setTextRef.current = setText;
+  useEffect(() => () => {
+    if (editingQueuedRef.current !== null) setTextRef.current(savedDraftRef.current);
+  }, []);
+
   // If the queued message being edited starts or is removed, the edit ends: changed content
   // moves into the composer when the previous draft was empty, and is discarded otherwise.
   useEffect(() => {

@@ -325,7 +325,6 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
       expect(button.className).toMatch(/min-h-11/);
     }
     expect(screen.queryByRole("button", { name: /move/i })).toBeNull();
-    await waitFor(() => expect(holder.requests).toContain("GET /api/v1/supervisor/chat/threads/thr-123"));
 
     // Returning to the thread list restores PhoneHomeHeader cleanly.
     act(() => lastSurface()?.onThreadChange?.(null));

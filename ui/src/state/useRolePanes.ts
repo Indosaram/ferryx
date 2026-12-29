@@ -10,7 +10,8 @@ import { parseRolePane, readHiddenRolePanes, rolePaneKey, rolePaneLabel, showRol
 import { confirmStopSupervisor, desktopSupervisorSession, type SupervisorSessionOutcome } from "../lib/supervisorSession";
 import type { TerminalSessionSummary, Worktree } from "../lib/types";
 import { attachedBackendSessionIds } from "./orphanAdoption";
-import { owningWorktree, planRolePaneAdoption, type RolePaneCandidate } from "./rolePaneAdoption";
+import { owningWorktree, planRolePaneAdoption, rolePaneWorktree, type RolePaneCandidate } from "./rolePaneAdoption";
+import { listWorkspaceSnapshots } from "./workspaceSnapshotCache";
 import type { PreSpawnedBackend, WorkspaceState } from "./workspaceStore";
 
 export type RolePaneMenu = {
@@ -45,6 +46,16 @@ export function roleCandidates(live: readonly TerminalSessionSummary[]): RolePan
   });
 }
 
+/** Role panes the other projects of this window show in a tab. */
+function attachedElsewhere(workspaceId: string): Set<string> {
+  const ids = new Set<string>();
+  for (const [id, snapshot] of listWorkspaceSnapshots()) {
+    if (id === workspaceId) continue;
+    for (const backend of attachedBackendSessionIds(snapshot)) ids.add(backend);
+  }
+  return ids;
+}
+
 export function useRolePanes(input: {
   readonly workspaceId: string;
   readonly state: WorkspaceState;
@@ -72,18 +83,19 @@ export function useRolePanes(input: {
       return null;
     }
     if (mountedWorkspaceIdRef.current !== workspaceId) return null;
-    const candidates = roleCandidates(live).filter((candidate) => owningWorktree(stateRef.current.worktrees, candidate.path) !== null);
+    const candidates = roleCandidates(live).filter((candidate) => rolePaneWorktree(stateRef.current.worktrees, candidate) !== null);
     setInventory(candidates);
     return candidates;
   }, [mountedWorkspaceIdRef, stateRef, workspaceId]);
 
   const open = useCallback(async (candidates: readonly RolePaneCandidate[], hidden: ReadonlySet<string>, activate: boolean) => {
     const liveBackendIds = new Set(candidates.map((candidate) => candidate.backendSessionId));
+    const shownElsewhere = attachedElsewhere(workspaceId);
     const done = new Set<string>();
     for (const candidate of candidates) {
       const key = rolePaneKey(candidate.rolePane);
       if (done.has(key) || opening.current.has(candidate.backendSessionId)) continue;
-      const plan = planRolePaneAdoption(stateRef.current, candidate, { hidden, liveBackendIds });
+      const plan = planRolePaneAdoption(stateRef.current, candidate, { hidden, liveBackendIds, shownElsewhere });
       if (!plan) continue;
       done.add(key);
       opening.current.add(candidate.backendSessionId);
@@ -94,7 +106,7 @@ export function useRolePanes(input: {
         opening.current.delete(candidate.backendSessionId);
       }
     }
-  }, [stateRef]);
+  }, [stateRef, workspaceId]);
 
   const sync = useCallback(async () => {
     const candidates = await refresh();
@@ -112,7 +124,9 @@ export function useRolePanes(input: {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void onAgentSpawned((event) => {
-      if (!event.role || event.parentSessionId || event.workspaceId !== workspaceId) return;
+      if (!event.role || event.parentSessionId) return;
+      // The supervisor's and a channel's pane run in the hub's folder, which belongs to no project.
+      if (event.workspaceId !== workspaceId && event.role.role !== "supervisor" && event.role.role !== "channel") return;
       void sync();
     })
       .then((stop) => {
@@ -127,7 +141,7 @@ export function useRolePanes(input: {
   }, [sync, workspaceId]);
 
   const hidden = useMemo(() => {
-    const shown = attachedBackendSessionIds(state);
+    const shown = new Set([...attachedBackendSessionIds(state), ...attachedElsewhere(workspaceId)]);
     const rows = new Map<string, string>();
     for (const candidate of inventory) {
       if (shown.has(candidate.backendSessionId)) continue;
@@ -135,7 +149,7 @@ export function useRolePanes(input: {
       if (!rows.has(key)) rows.set(key, rolePaneLabel(candidate.rolePane));
     }
     return [...rows].map(([key, label]) => ({ key, label }));
-  }, [inventory, state]);
+  }, [inventory, state, workspaceId]);
 
   const reopen = useCallback(async (key: string) => {
     const candidates = (await refresh()) ?? [];

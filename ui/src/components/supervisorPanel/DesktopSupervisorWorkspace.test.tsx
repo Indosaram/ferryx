@@ -553,7 +553,7 @@ describe("DesktopSupervisorWorkspace chat", () => {
     render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} chat={chat} />);
 
     const shelf = await screen.findByTestId("decision-shelf");
-    const feed = screen.getByTestId("chat-feed");
+    const feed = screen.getByTestId("chat-message-stream");
     expect(feed.contains(shelf)).toBe(false);
     expect(within(shelf).getByTestId("decision-shelf-pager")).toHaveTextContent("1 of 2");
     expect(within(feed).queryByTestId("decision-card")).toBeNull();

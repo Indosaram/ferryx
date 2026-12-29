@@ -104,7 +104,8 @@ const heldRow = (requestId: string, reason?: string) => ({
   ...(reason ? { reason } : {}),
 });
 const composer = () => screen.getByRole("textbox", { name: "Tell the supervisor anything" });
-const chatComposer = () => screen.getByRole("textbox", { name: "Message Supervisor" });
+// The supervisor chat is the ordinary pane chat; its composer is the pane chat's message box.
+const chatComposer = () => screen.getByTestId("chat-composer-textarea");
 
 /** The workspace is the chat; the holder's work list sits in its Details sheet. */
 async function openWorkspaceDetails() {
@@ -170,7 +171,8 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     } else {
       // Sends in open sessions are held here; only a new session waits for the holder.
       expect(screen.getByTestId("chat-new-session")).toBeDisabled();
-      expect(screen.getByTestId("chat-readonly")).toBeInTheDocument();
+      expect(await screen.findByTestId("chat-composer-textarea")).toBeEnabled();
+      expect(screen.queryByTestId("chat-readonly")).toBeNull();
     }
     expect(screen.getAllByRole("button", { name: "Allow" })[0]).toBeDisabled();
     await act(async () => fireEvent.click(screen.getByTestId("supervisor-holder-retry")));

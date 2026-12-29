@@ -380,7 +380,7 @@ vi.mock("./lib/parkedRemoteRecovery", () => ({
 const workspaceStoreModule = await import("./state/workspaceStore");
 // Captured before any test spies on it: the account tests spawn through the real store.
 const realUseWorkspaceStore = workspaceStoreModule.useWorkspaceStore;
-const { workspaceActivityDouble } = await import("./test/workspaceActivityDouble");
+const { NO_ROLE_PANES, workspaceActivityDouble } = await import("./test/workspaceActivityDouble");
 const { AUTO_RESUME_STAGGER_INTERVAL_MS, MAX_AUTO_RESUME_CANDIDATES } = await import("./lib/agentAutoResume");
 let storeSpy: any;
 
@@ -669,6 +669,7 @@ describe("App project workspace flow", () => {
     storeSpy = vi.spyOn(workspaceStoreModule, "useWorkspaceStore").mockImplementation((() => ({
       state: workspace.storeState,
       activity: storeActivity,
+      rolePaneMenu: NO_ROLE_PANES,
       recoveredFromHmr: false,
       agents: [],
       activateTab: workspace.activateTab,
@@ -4339,6 +4340,7 @@ describe("App project workspace flow", () => {
       storeSpy = vi.spyOn(workspaceStoreModule, "useWorkspaceStore").mockImplementation(() => ({
         state: currentState as unknown as typeof workspace.storeState,
         activity: currentActivity,
+        rolePaneMenu: NO_ROLE_PANES,
         recoveredFromHmr: false,
         agents: [],
         activateTab: workspace.activateTab,
@@ -4611,6 +4613,7 @@ describe("App project workspace flow", () => {
     storeSpy.mockImplementation((() => ({
       state: workspace.storeState,
       activity: hydratedActivity,
+      rolePaneMenu: NO_ROLE_PANES,
       recoveredFromHmr: true,
       agents: [],
       activateTab: workspace.activateTab,
@@ -4694,6 +4697,7 @@ describe("App project workspace flow", () => {
     storeSpy.mockImplementation((() => ({
       state: hmrState,
       activity: hmrActivity,
+      rolePaneMenu: NO_ROLE_PANES,
       recoveredFromHmr: true,
       agents: [],
       activateTab: workspace.activateTab,
@@ -5314,6 +5318,7 @@ describe("App project workspace flow", () => {
       storeSpy.mockImplementation((() => ({
         state: storeWithSession,
         activity: sessionActivity,
+        rolePaneMenu: NO_ROLE_PANES,
         recoveredFromHmr: false,
         agents: [],
         activateTab: workspace.activateTab,
@@ -5424,6 +5429,7 @@ describe("App project workspace flow", () => {
       storeSpy.mockImplementation(() => ({
         state: storeWithActivity,
         activity: agentActivity,
+        rolePaneMenu: NO_ROLE_PANES,
         recoveredFromHmr: false,
         agents: [],
         activateTab: workspace.activateTab,
@@ -5506,6 +5512,7 @@ describe("App project workspace flow", () => {
       const mockStore = () => ({
         state: currentStoreState,
         activity: currentActivity,
+        rolePaneMenu: NO_ROLE_PANES,
         recoveredFromHmr: false,
         agents: [],
         activateTab: workspace.activateTab,

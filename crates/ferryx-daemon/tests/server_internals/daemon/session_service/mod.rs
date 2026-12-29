@@ -30,6 +30,8 @@ mod launch_profile_tests;
 mod layout_store_tests;
 mod machine_tests;
 mod pane_custody_tests;
+#[cfg(unix)]
+mod pane_tool_gate_tests;
 mod remote_request_sweep_tests;
 mod tests;
 #[cfg(unix)]

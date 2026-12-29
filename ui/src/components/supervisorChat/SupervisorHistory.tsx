@@ -25,6 +25,7 @@ const LABELS = {
     opened: (agent: string, computer?: string) => `Continued in a new ${agent} pane${computer ? ` on ${computer}` : ""}.`,
     shown: (agent: string, computer?: string) => `Its ${agent} pane is already open${computer ? ` on ${computer}` : ""}.`,
     leftOut: (count: number) => `The first ${count} messages were left out of what the pane was given.`,
+    cut: (count: number) => `${count} long ${count === 1 ? "message was" : "messages were"} cut short.`,
     gone: (count: number) => `${count} images of this chat are no longer on that computer.`,
   },
   ko: {
@@ -37,6 +38,7 @@ const LABELS = {
     opened: (agent: string, computer?: string) => `${computer ? `${computer}에서 ` : ""}새 ${agent} 패널로 이어서 합니다.`,
     shown: (agent: string, computer?: string) => `${computer ? `${computer}에서 ` : ""}이 대화의 ${agent} 패널이 이미 열려 있습니다.`,
     leftOut: (count: number) => `앞의 메시지 ${count}개는 패널에 넘기지 않았습니다.`,
+    cut: (count: number) => `긴 메시지 ${count}개는 일부만 넘겼습니다.`,
     gone: (count: number) => `이 대화의 이미지 ${count}개는 그 컴퓨터에 더 이상 없습니다.`,
   },
 } as const;
@@ -289,6 +291,7 @@ export function SupervisorHistory({ threadId = null, onThreadChange, client, var
           {[
             (shownContinue.pane.opened ? labels.opened : labels.shown)(shownContinue.pane.agent, client.computer),
             shownContinue.pane.leftOut > 0 ? labels.leftOut(shownContinue.pane.leftOut) : null,
+            shownContinue.pane.cut > 0 ? labels.cut(shownContinue.pane.cut) : null,
             shownContinue.pane.missingImages.length > 0 ? labels.gone(shownContinue.pane.missingImages.length) : null,
           ]
             .filter(Boolean)

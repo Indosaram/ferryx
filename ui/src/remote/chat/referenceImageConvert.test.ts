@@ -1,3 +1,5 @@
+// @vitest-environment node
+// Bun's Blob reads its bytes (`arrayBuffer`); jsdom's does not, and nothing here needs a DOM.
 import { describe, expect, it } from "vitest";
 
 import type { ReferenceFileSource } from "./referenceFiles";

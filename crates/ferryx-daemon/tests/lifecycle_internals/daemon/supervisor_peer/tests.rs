@@ -189,3 +189,53 @@ fn the_peer_pid_of_a_socketpair_is_this_process() {
     let (left, _right) = std::os::unix::net::UnixStream::pair().expect("pair");
     assert_eq!(peer_pid(left.as_raw_fd()), Some(std::process::id()));
 }
+
+#[test]
+fn a_daemon_helper_still_descends_from_the_daemon_and_an_orphan_does_not() {
+    let mut procs = world();
+    // daemon(100) -> headless model call 300 -> its MCP tool 310, no terminal.
+    procs.procs.extend([
+        (300, ProcInfo { ppid: 100, session: Some(100), tty: None, start: 3000 }),
+        (310, ProcInfo { ppid: 300, session: Some(100), tty: None, start: 3100 }),
+        // A pane child that left with setsid and was reparented to pid 1.
+        (320, ProcInfo { ppid: 1, session: Some(320), tty: None, start: 3200 }),
+    ]);
+    assert_eq!(descends_from(310, 100, &procs), Some(true));
+    assert_eq!(descends_from(220, 100, &procs), Some(true));
+    assert_eq!(descends_from(320, 100, &procs), Some(false));
+    assert_eq!(descends_from(70, 100, &procs), Some(false));
+    // A chain that cannot be read to the end is not known to be the daemon's.
+    procs.unreadable.insert(300);
+    assert_eq!(descends_from(310, 100, &procs), None);
+}
+
+/// The real kernel: a child this process still parents descends from it; a grandchild whose
+/// parent exited was reparented away at that exit, before `wait` returns.
+#[cfg(unix)]
+#[test]
+fn a_real_orphan_no_longer_descends_from_its_starter() {
+    let me = std::process::id();
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "sleep 600 </dev/null >/dev/null 2>&1 & echo $!; read _"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("sh");
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(child.stdout.take().expect("stdout")),
+        &mut line,
+    )
+    .expect("grandchild pid");
+    let grandchild: u32 = line.trim().parse().expect("pid");
+    assert_eq!(descends_from(child.id(), me, &SystemProcs), Some(true));
+    assert_eq!(descends_from(grandchild, me, &SystemProcs), Some(true));
+    drop(child.stdin.take());
+    child.wait().expect("sh exits");
+    let orphan = descends_from(grandchild, me, &SystemProcs);
+    // SAFETY: a plain signal to the sleep this test started.
+    unsafe {
+        libc::kill(grandchild as libc::pid_t, libc::SIGKILL);
+    }
+    assert_eq!(orphan, Some(false));
+}

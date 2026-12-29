@@ -1948,6 +1948,7 @@ mod tests {
                 mcp_servers: Vec::new(),
                 permission: None,
                 env: Default::default(),
+                hub_env: Default::default(),
                 vault: false,
             }),
         }))

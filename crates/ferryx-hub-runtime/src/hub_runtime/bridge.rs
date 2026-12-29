@@ -960,9 +960,9 @@ impl DaemonBridge {
         use ferryx_hub::supervisor::pane_host::{PaneError, PANE_HOST_FAILED};
         let (supervisor_fence, supervisor_account, supervisor_id) =
             ferryx_agent_control_proto::fence::wire(
-                crate::agent_control::fence::stamp_as(self.sender, &request).map_err(|refusal| {
-                    PaneError::new(refusal.code(), refusal.message().to_string())
-                })?,
+                crate::agent_control::fence::stamp_as(self.sender, &request).map_err(
+                    |refusal| PaneError::new(refusal.code(), refusal.message().to_string()),
+                )?,
             );
         let response = self
             .client
@@ -1045,7 +1045,9 @@ pub fn pane_handover(
     let reply = match reply {
         Ok(reply) => reply,
         Err(error)
-            if error.code.contains(ferryx_hub::agent_control::OPERATION_OUTCOME_UNKNOWN) =>
+            if error
+                .code
+                .contains(ferryx_hub::agent_control::OPERATION_OUTCOME_UNKNOWN) =>
         {
             return Handover::Unknown {
                 code: error.code,
@@ -1087,12 +1089,44 @@ pub fn pane_handover(
     }
 }
 
+/// The daemon session of the pane whose own credential a core tool call carries (decision 3),
+/// or `None` for any other request, an unknown credential or a hub without pane sessions. The
+/// daemon admits such a call from a pane process only when the caller runs in that pane.
+pub async fn work_credential_pane(envelope: &Value) -> Option<String> {
+    let credential = envelope
+        .get(ferryx_hub::supervisor::core_tools::ENVELOPE_KEY)?
+        .get("credential")?
+        .as_str()?;
+    ferryx_hub::supervisor::pane_host::installed()?
+        .pane_of_credential(credential)
+        .await
+}
+
+/// The folder whose workspace a pane opens in: the hub's role-pane folder for the panes of the
+/// supervisor's sessions that work in it (the owner's memory folder, a channel's private folder),
+/// so no hub-internal folder becomes a project of its own (E2E-5); else the pane's own folder.
+fn pane_workspace_root(launch: &ferryx_hub::supervisor::pane_host::PaneLaunch) -> String {
+    use ferryx_hub::supervisor::pane_host::{self, PaneRole};
+    if matches!(launch.role, PaneRole::Supervisor | PaneRole::Channel) {
+        if let Some(root) = pane_host::installed()
+            .map(|launcher| launcher.role_root())
+            .filter(|root| std::path::Path::new(&launch.cwd).starts_with(root))
+        {
+            return root.to_string_lossy().into_owned();
+        }
+    }
+    launch.cwd.clone()
+}
+
 /// The launch profile the daemon applies to a pane, from the hub's launch.
 pub fn pane_profile(
     launch: &ferryx_hub::supervisor::pane_host::PaneLaunch,
 ) -> Option<ferryx_agent_control_proto::LaunchProfile> {
-    use ferryx_agent_control_proto::{LaunchMcpServer, LaunchPermission, LaunchProfile, LaunchRole};
+    use ferryx_agent_control_proto::{
+        LaunchMcpServer, LaunchPermission, LaunchProfile, LaunchRole,
+    };
     use ferryx_hub::supervisor::pane_host::{PanePermission, PaneRole};
+    let (env, hub_env) = split_hub_env(&launch.env);
     Some(LaunchProfile {
         role: match launch.role {
             PaneRole::Supervisor => LaunchRole::Supervisor,
@@ -1115,16 +1149,70 @@ pub fn pane_profile(
                 env: server.env.iter().cloned().collect(),
             })
             .collect(),
-        permission: launch.permission.map(|permission| match permission {
-            PanePermission::Supervised => LaunchPermission::Supervised,
-            PanePermission::AutoAcceptEdits => LaunchPermission::AutoAcceptEdits,
-            PanePermission::Auto => LaunchPermission::Auto,
-            PanePermission::FullAccess => LaunchPermission::FullAccess,
-            PanePermission::ReadOnly => LaunchPermission::ReadOnly,
-        }),
-        env: launch.env.clone(),
+        permission: launch
+            .permission
+            .map(|permission| match permission {
+                PanePermission::Supervised => LaunchPermission::Supervised,
+                PanePermission::AutoAcceptEdits => LaunchPermission::AutoAcceptEdits,
+                PanePermission::Auto => LaunchPermission::Auto,
+                PanePermission::FullAccess => LaunchPermission::FullAccess,
+                PanePermission::ReadOnly => LaunchPermission::ReadOnly,
+            })
+            .filter(|permission| asks_permission(&launch.agent, *permission)),
+        env,
+        hub_env,
         vault: launch.vault,
     })
+}
+
+/// Decision 2: an agent is asked only for a permission mode it has; without one it runs in its
+/// normal mode, still under the command guard. Read-only is always asked: a pane that needs it
+/// (a webhook pane) is refused when the agent lacks it, never started without it.
+fn asks_permission(agent: &str, permission: ferryx_agent_control_proto::LaunchPermission) -> bool {
+    permission == ferryx_agent_control_proto::LaunchPermission::ReadOnly
+        || ferryx_terminal_runtime::launch_startup::takes_permission(agent, permission)
+}
+
+/// The variables of a hub launch the daemon applies as they are (decision 1), split from the
+/// rest of its environment: the command guard's (`PATH` prefix, run id, bash functions), the
+/// agent's memory folder and its account home. `FERRYX_SESSION_ID` is dropped: the daemon sets
+/// the pane's own. What remains goes as a launch profile variable, delivered in a file.
+fn split_hub_env(
+    env: &std::collections::BTreeMap<String, String>,
+) -> (
+    std::collections::BTreeMap<String, String>,
+    ferryx_agent_control_proto::HubPaneEnv,
+) {
+    use ferryx_agent_control_proto::{PaneAccountHome, GUARD_RUN_VARIABLE, MEMORY_HOME_VARIABLE};
+    let mut hub = ferryx_agent_control_proto::HubPaneEnv::default();
+    let mut rest = std::collections::BTreeMap::new();
+    for (name, value) in env {
+        let function = name
+            .strip_prefix("BASH_FUNC_")
+            .and_then(|rest| rest.strip_suffix("%%"));
+        match name.as_str() {
+            // The launcher puts the guard's folder first on the search path it was given.
+            "PATH" => {
+                hub.path_prefix = std::env::split_paths(value)
+                    .next()
+                    .map(|dir| dir.to_string_lossy().into_owned());
+            }
+            GUARD_RUN_VARIABLE => hub.guard_run = Some(value.clone()),
+            MEMORY_HOME_VARIABLE => hub.memory_home = Some(value.clone()),
+            "FERRYX_SESSION_ID" => {}
+            _ => match (function, PaneAccountHome::from_variable(name, value)) {
+                (Some(function), _) => {
+                    hub.bash_functions
+                        .insert(function.to_owned(), value.clone());
+                }
+                (None, Some(home)) => hub.account_home = Some(home),
+                (None, None) => {
+                    rest.insert(name.clone(), value.clone());
+                }
+            },
+        }
+    }
+    (rest, hub)
 }
 
 /// The agents installed on this computer, found the way the app's agent list finds them
@@ -1241,7 +1329,10 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
         let installed = tokio::task::spawn_blocking(installed_agents)
             .await
             .map_err(|error| {
-                PaneError::new(PANE_HOST_FAILED, format!("the installed agents were not listed: {error}"))
+                PaneError::new(
+                    PANE_HOST_FAILED,
+                    format!("the installed agents were not listed: {error}"),
+                )
             })?;
         Ok(installed
             .into_iter()
@@ -1257,10 +1348,12 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
         use ferryx_hub::supervisor::orchestration::AgentAccounts as _;
         use ferryx_hub::supervisor::pane_host::{PaneError, AGENT_UNSUPPORTED, PANE_HOST_FAILED};
         let (agent, account) = (agent.to_owned(), account.to_owned());
-        tokio::task::spawn_blocking(move || super::orchestration::StoredAccounts.env(&agent, &account))
-            .await
-            .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?
-            .map_err(|why| PaneError::new(AGENT_UNSUPPORTED, why))
+        tokio::task::spawn_blocking(move || {
+            super::orchestration::StoredAccounts.env(&agent, &account)
+        })
+        .await
+        .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?
+        .map_err(|why| PaneError::new(AGENT_UNSUPPORTED, why))
     }
 
     async fn launch(
@@ -1270,7 +1363,9 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
         ferryx_hub::supervisor::pane_host::LaunchedPane,
         ferryx_hub::supervisor::pane_host::PaneError,
     > {
-        use ferryx_hub::supervisor::pane_host::{LaunchedPane, PaneError, AGENT_UNSUPPORTED, PANE_HOST_FAILED};
+        use ferryx_hub::supervisor::pane_host::{
+            LaunchedPane, PaneError, AGENT_UNSUPPORTED, PANE_HOST_FAILED,
+        };
         // The scheduler's bridge opens only job panes, and those without the vault or the
         // supervisor's tools: it sends without the supervisor's lease.
         if self.sender == crate::agent_control::fence::Sender::ScheduledJob
@@ -1284,7 +1379,10 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
             ));
         }
         let spec = crate::agent_detect::registry::by_id(&launch.agent).ok_or_else(|| {
-            PaneError::new(AGENT_UNSUPPORTED, format!("{} is not an agent Ferryx knows", launch.agent))
+            PaneError::new(
+                AGENT_UNSUPPORTED,
+                format!("{} is not an agent Ferryx knows", launch.agent),
+            )
         })?;
         // Refused only on a sure miss: when the login shell's PATH is not known, the pane opens
         // and its shell decides.
@@ -1300,7 +1398,7 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
             ));
         }
         let workspace = self
-            .lane_workspace(&launch.cwd)
+            .lane_workspace(&pane_workspace_root(launch))
             .await
             .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?;
         let mut args = Vec::new();
@@ -1337,7 +1435,12 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
             .get("session")
             .and_then(|session| session.get("sessionId"))
             .and_then(Value::as_str)
-            .ok_or_else(|| PaneError::new(PANE_HOST_FAILED, "the daemon's agent spawn named no session"))?
+            .ok_or_else(|| {
+                PaneError::new(
+                    PANE_HOST_FAILED,
+                    "the daemon's agent spawn named no session",
+                )
+            })?
             .to_owned();
         Ok(LaunchedPane {
             session_id,
@@ -1371,7 +1474,10 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
         let entry = reply.get("session").cloned().unwrap_or(Value::Null);
         let text = |key: &str| entry.get(key).and_then(Value::as_str).map(str::to_owned);
         Ok(Some(PaneReading {
-            running: entry.get("running").and_then(Value::as_bool).unwrap_or(true),
+            running: entry
+                .get("running")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
             agent_present: entry.get("agentPresent").and_then(Value::as_bool),
             agent: text("agent"),
             activity: match text("state").as_deref() {
@@ -1382,7 +1488,9 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
             },
             conversation: text("conversationId"),
             prompt_open: entry.get("promptId").is_some_and(|id| !id.is_null())
-                || entry.get("pending").is_some_and(|pending| !pending.is_null()),
+                || entry
+                    .get("pending")
+                    .is_some_and(|pending| !pending.is_null()),
             prompt_id: text("promptId").or_else(|| {
                 entry
                     .get("pending")
@@ -1435,8 +1543,8 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
         ferryx_hub::supervisor::pane_host::TurnOutcome,
         ferryx_hub::supervisor::pane_host::PaneError,
     > {
-        use ferryx_hub::supervisor::pane_host::{PaneError, PANE_HOST_FAILED};
         use ferryx_hub::supervisor::pane_host::{PaneActivity, TurnOutcome};
+        use ferryx_hub::supervisor::pane_host::{PaneError, PANE_HOST_FAILED};
         let reply = self
             .pane_control(AgentControlOp::TurnResult {
                 request_id: request_id.to_owned(),
@@ -1469,7 +1577,10 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
         Ok(match self.read(&session_id).await? {
             Some(reading)
                 if reading.agent_alive()
-                    && matches!(reading.activity, PaneActivity::Working | PaneActivity::Blocked) =>
+                    && matches!(
+                        reading.activity,
+                        PaneActivity::Working | PaneActivity::Blocked
+                    ) =>
             {
                 TurnOutcome::Running
             }

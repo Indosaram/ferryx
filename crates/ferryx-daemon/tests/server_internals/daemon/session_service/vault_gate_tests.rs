@@ -34,18 +34,23 @@ fn probe_command() -> std::process::Command {
     command
 }
 
+/// A launch profile's variable as the pane gets it: the private file `<NAME>_FILE` names.
+fn profile_var(name: &str) -> Option<String> {
+    std::fs::read_to_string(std::env::var_os(format!("{name}_FILE"))?).ok()
+}
+
 /// The pane's program. Connects to the vault agent socket like any process could and reports
 /// what each request was answered with. Does nothing in the ordinary test run.
 #[tokio::test]
 async fn probe() {
-    let Ok(socket) = std::env::var(SOCKET) else {
+    let Some(socket) = profile_var(SOCKET) else {
         return;
     };
-    if std::env::var_os(DETACH).is_some() {
+    if profile_var(DETACH).is_some() {
         // Leave the pane: a new session without a terminal, outliving this process.
         let mut command = probe_command();
         command
-            .env_remove(DETACH)
+            .env_remove(format!("{DETACH}_FILE"))
             .env("PROBE_ORPHAN", "1")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
@@ -66,9 +71,7 @@ async fn probe() {
         let mut rest = Vec::new();
         tokio::io::stdin().read_to_end(&mut rest).await.unwrap();
     }
-    let token = std::env::var(TOKEN)
-        .or_else(|_| std::env::var("KEYFERRYX_SESSION_TOKEN"))
-        .ok();
+    let token = profile_var(TOKEN).or_else(|| std::env::var("KEYFERRYX_SESSION_TOKEN").ok());
     let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
@@ -79,14 +82,14 @@ async fn probe() {
     requests.push((
         "request_lease",
         json!({
-            "item": std::env::var(ITEM).unwrap(),
+            "item": profile_var(ITEM).unwrap(),
             "purpose": {"kind": "exec", "program_path": "/usr/bin/true", "interpreter": false},
             "reason": "vault-off test",
         }),
     ));
     requests.push(("list_items", json!({})));
     // Registering waits for the owner unless the gate answers first.
-    if std::env::var_os("PROBE_REGISTER").is_some() {
+    if profile_var("PROBE_REGISTER").is_some() {
         requests.push(("agent.register", json!({ "name": "probe" })));
     }
     let mut replies = serde_json::Map::new();
@@ -102,7 +105,7 @@ async fn probe() {
         replies.insert(method.to_string(), json!(outcome));
     }
     let report = json!({ "token": token, "replies": replies });
-    let mut out = tokio::net::UnixStream::connect(std::env::var(REPORT).unwrap())
+    let mut out = tokio::net::UnixStream::connect(profile_var(REPORT).unwrap())
         .await
         .unwrap();
     out.write_all(report.to_string().as_bytes()).await.unwrap();
@@ -203,7 +206,7 @@ impl Vault {
         .unwrap();
         fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
         let report = self.root.path().join("report.sock");
-        let mut env: std::collections::BTreeMap<String, String> = [
+        let env: std::collections::BTreeMap<String, String> = [
             (SOCKET, self.socket.to_str().unwrap()),
             (REPORT, report.to_str().unwrap()),
             (ITEM, self.item.as_str()),
@@ -212,7 +215,6 @@ impl Vault {
         .chain(extra.iter().copied())
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect();
-        env.insert("RUST_TEST_THREADS".into(), "1".into());
         self.server
             .handle_spawn(
                 name,
@@ -234,6 +236,7 @@ impl Vault {
                         mcp_servers: Vec::new(),
                         permission: None,
                         env,
+                        hub_env: Default::default(),
                         vault,
                     }),
                 }),

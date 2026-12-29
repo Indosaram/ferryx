@@ -4,6 +4,7 @@
 // nothing restarts it until the owner starts it or writes to it.
 import { invoke } from "@tauri-apps/api/core";
 
+import { resolveMailLanguage, type MailLanguage } from "../mail/app/i18n/language";
 import { botTrouble, type BotTrouble } from "./supervisorBots";
 import { isStructuredIpcError, toIpcError } from "./tauri";
 import type { SupervisorFetch, SupervisorHttpResponse } from "../remote/remoteSupervisor";
@@ -13,12 +14,17 @@ export type SupervisorSessionVerb = "stop" | "start";
 export type SupervisorSessionOutcome = { readonly ok: true } | { readonly ok: false; readonly error: BotTrouble };
 
 /** Asked once before a stop; a stop ends the supervisor's running turn. */
-export const STOP_SUPERVISOR_CONFIRM =
-  "Stop the supervisor? Its running turn stops and its pane closes. It stays stopped until you start it again or send it a message.";
+export const STOP_SUPERVISOR_CONFIRM: Readonly<Record<MailLanguage, string>> = {
+  en: "Stop the supervisor? Its running turn stops and its pane closes. It stays stopped until you start it again or send it a message.",
+  ko: "수퍼바이저를 중지할까요? 진행 중인 작업이 멈추고 pane이 닫힙니다. 다시 시작하거나 메시지를 보낼 때까지 중지된 상태로 남습니다.",
+};
 
 /** `window.confirm` answers at once in a browser and with a promise under the Tauri dialog plugin. */
-export async function confirmStopSupervisor(confirm: (message: string) => boolean | Promise<boolean> = (message) => window.confirm(message)): Promise<boolean> {
-  return Boolean(await confirm(STOP_SUPERVISOR_CONFIRM));
+export async function confirmStopSupervisor(
+  confirm: (message: string) => boolean | Promise<boolean> = (message) => window.confirm(message),
+  language: MailLanguage = resolveMailLanguage(),
+): Promise<boolean> {
+  return Boolean(await confirm(STOP_SUPERVISOR_CONFIRM[language]));
 }
 
 /** The desktop: the owner socket, for the bot this computer hosts (`supervisorId` absent). */

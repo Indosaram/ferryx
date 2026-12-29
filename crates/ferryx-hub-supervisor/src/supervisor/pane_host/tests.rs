@@ -85,7 +85,11 @@ impl FakeHost {
                 message: "no such pane".to_owned(),
             };
         }
-        let entry = (session_id.to_owned(), request_id.to_owned(), text.to_owned());
+        let entry = (
+            session_id.to_owned(),
+            request_id.to_owned(),
+            text.to_owned(),
+        );
         if kind == "steer" {
             state.steered.push(entry);
         } else {
@@ -108,14 +112,20 @@ impl PaneHost for FakeHost {
         _effort: Option<&str>,
     ) -> Result<(), PaneError> {
         if self.state().refused_agents.contains(agent) {
-            return Err(PaneError::new(AGENT_UNSUPPORTED, format!("{agent} gives no turn-end signal")));
+            return Err(PaneError::new(
+                AGENT_UNSUPPORTED,
+                format!("{agent} gives no turn-end signal"),
+            ));
         }
         Ok(())
     }
 
     fn check_read_only(&self, agent: &str) -> Result<(), PaneError> {
         if self.state().no_read_only.contains(agent) {
-            return Err(PaneError::new(AGENT_UNSUPPORTED, format!("{agent} has no proven read-only launch")));
+            return Err(PaneError::new(
+                AGENT_UNSUPPORTED,
+                format!("{agent} has no proven read-only launch"),
+            ));
         }
         Ok(())
     }
@@ -152,13 +162,18 @@ impl PaneHost for FakeHost {
         }
         if state.failing_launches > 0 {
             state.failing_launches -= 1;
-            return Err(PaneError::new(PANE_HOST_FAILED, "the daemon did not answer"));
+            return Err(PaneError::new(
+                PANE_HOST_FAILED,
+                "the daemon did not answer",
+            ));
         }
         if launch.resume.is_some() && state.failing_resumes {
             return Err(PaneError::new(PANE_HOST_FAILED, "the conversation is gone"));
         }
         let pane = format!("pane-{}", state.launches.len());
-        state.by_request.insert(launch.launch_request.clone(), pane.clone());
+        state
+            .by_request
+            .insert(launch.launch_request.clone(), pane.clone());
         let conversation = launch
             .resume
             .clone()
@@ -275,7 +290,63 @@ impl Drop for TempDir {
     }
 }
 
+/// Serves a hub control socket for this test process, once: a pane's guard is armed only while
+/// one takes connections. It accepts and drops every connection; no command is decided here.
+pub fn serve_test_control() {
+    static SERVED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    SERVED.get_or_init(|| {
+        // Short, so that the path fits a unix socket address.
+        let root = if cfg!(unix) {
+            std::path::PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let socket = root.join(format!(
+            "fxg-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        accept_test_control(&socket);
+        crate::supervisor::command_guard::set_control(socket, std::env::current_exe());
+    });
+}
+
+#[cfg(unix)]
+fn accept_test_control(socket: &std::path::Path) {
+    let listener = std::os::unix::net::UnixListener::bind(socket).expect("test control socket");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            drop(stream);
+        }
+    });
+}
+
+#[cfg(windows)]
+fn accept_test_control(socket: &std::path::Path) {
+    use crate::supervisor::command_guard::windows::ControlPipe;
+    let pipe = ControlPipe::new(socket).expect("test control pipe");
+    let (ready, bound) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test control runtime");
+        runtime.block_on(async move {
+            let mut server = pipe.instance(true).expect("test control pipe instance");
+            ready.send(()).expect("test control ready");
+            loop {
+                if server.connect().await.is_err() {
+                    continue;
+                }
+                let next = pipe.instance(false).expect("test control pipe instance");
+                drop(std::mem::replace(&mut server, next));
+            }
+        });
+    });
+    bound.recv().expect("test control pipe bound");
+}
+
 pub fn launcher(pool: &SqlitePool, dir: &TempDir, host: Arc<FakeHost>) -> PaneLauncher {
+    serve_test_control();
     PaneLauncher::new(
         host,
         GuardContext {
@@ -330,10 +401,17 @@ mod cases {
         let sent = host.state().launches[0].clone();
         let path = sent.env.get("PATH").expect("PATH is set");
         let first = std::env::split_paths(path).next().expect("one entry");
-        assert_ne!(first, dir.0.join("bin"), "the guard's shims come before the agent's PATH");
+        assert_ne!(
+            first,
+            dir.0.join("bin"),
+            "the guard's shims come before the agent's PATH"
+        );
         assert!(std::env::split_paths(path).any(|entry| entry == dir.0.join("bin")));
         assert_eq!(sent.env.get("WORKER").map(String::as_str), Some("1"));
-        assert!(launched.guard_id.starts_with("pane-"), "a pane without a goal gets a free guard id");
+        assert!(
+            launched.guard_id.starts_with("pane-"),
+            "a pane without a goal gets a free guard id"
+        );
     }
 
     #[tokio::test]
@@ -367,7 +445,10 @@ mod cases {
             .unwrap_err();
 
         assert_eq!(failed.code, PANE_HOST_FAILED);
-        assert!(launcher.lock().is_empty(), "nothing is guarded for a pane that never started");
+        assert!(
+            launcher.lock().is_empty(),
+            "nothing is guarded for a pane that never started"
+        );
         assert!(launcher.renew_all().await.is_empty());
     }
 
@@ -436,7 +517,10 @@ mod cases {
             ("spawn-o", AgentMemory::Owner),
             ("spawn-f", AgentMemory::Folder),
         ] {
-            launcher.launch(with(request, memory), None, no_turn()).await.unwrap();
+            launcher
+                .launch(with(request, memory), None, no_turn())
+                .await
+                .unwrap();
         }
 
         let launches = host.state().launches.clone();
@@ -444,12 +528,18 @@ mod cases {
         assert!(root(0).is_some() && root(1).is_some());
         assert_ne!(root(0), root(1), "two sessions never share a memory");
         assert_eq!(root(2), None, "the owner keeps his own memory root");
-        let config = std::path::Path::new(&launches[2].cwd).join(".omo").join("omo.jsonc");
+        let config = std::path::Path::new(&launches[2].cwd)
+            .join(".omo")
+            .join("omo.jsonc");
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(config).unwrap()).unwrap();
         assert_eq!(written["memory"]["agent"], OWNER_MEMORY_AGENT);
         assert_eq!(root(3), None);
-        assert_eq!(launches[3].cwd, plain_launch("x").cwd, "a folder agent runs where it is");
+        assert_eq!(
+            launches[3].cwd,
+            plain_launch("x").cwd,
+            "a folder agent runs where it is"
+        );
     }
 
     #[tokio::test]

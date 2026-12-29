@@ -259,10 +259,92 @@ pub struct LaunchProfile {
     pub mcp_servers: Vec<LaunchMcpServer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<LaunchPermission>,
+    /// Variables that may be secrets. The pane reads each from a private file (`<NAME>_FILE`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub env: std::collections::BTreeMap<String, String>,
+    /// The hub's own variables for its panes, set as they are. Only this computer's hub sets them.
+    #[serde(default, skip_serializing_if = "HubPaneEnv::is_empty")]
+    pub hub_env: HubPaneEnv,
     #[serde(default)]
     pub vault: bool,
+}
+
+/// The account home a pane's agent signs in from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "path", rename_all = "camelCase")]
+pub enum PaneAccountHome {
+    /// `CLAUDE_CONFIG_DIR`.
+    Claude(String),
+    /// `CODEX_HOME`.
+    Codex(String),
+}
+
+impl PaneAccountHome {
+    /// The variable the agent reads its home from, and that home.
+    pub fn variable(&self) -> (&'static str, &str) {
+        match self {
+            Self::Claude(path) => ("CLAUDE_CONFIG_DIR", path),
+            Self::Codex(path) => ("CODEX_HOME", path),
+        }
+    }
+
+    /// The home that `name` (`CLAUDE_CONFIG_DIR` or `CODEX_HOME`) names, or `None`.
+    pub fn from_variable(name: &str, path: &str) -> Option<Self> {
+        match name {
+            "CLAUDE_CONFIG_DIR" => Some(Self::Claude(path.to_owned())),
+            "CODEX_HOME" => Some(Self::Codex(path.to_owned())),
+            _ => None,
+        }
+    }
+}
+
+/// The variables a hub pane is started with as they are (none of them is a secret): its command
+/// guard, the memory and the account its agent uses. Each has one typed place, so no other
+/// variable can reach a pane this way.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubPaneEnv {
+    /// The folder put first on the pane's `PATH`: the guard's programs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    /// `FERRYX_GUARD_RUN`: the pane's guard id, which names its registration in the hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_run: Option<String>,
+    /// Windows: the exported bash functions (`BASH_FUNC_<name>%%`, keyed by `<name>`) that send
+    /// Git Bash's commands to the guard's programs.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bash_functions: std::collections::BTreeMap<String, String>,
+    /// `MAHO_MEMORY_HOME`: the agent's own memory folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_home: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_home: Option<PaneAccountHome>,
+}
+
+/// The guard id's variable ([`HubPaneEnv::guard_run`]).
+pub const GUARD_RUN_VARIABLE: &str = "FERRYX_GUARD_RUN";
+/// The memory folder's variable ([`HubPaneEnv::memory_home`]).
+pub const MEMORY_HOME_VARIABLE: &str = "MAHO_MEMORY_HOME";
+
+impl HubPaneEnv {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The variables the pane gets, apart from `PATH` and the account home.
+    pub fn variables(&self) -> Vec<(String, String)> {
+        let mut variables = Vec::new();
+        if let Some(run) = &self.guard_run {
+            variables.push((GUARD_RUN_VARIABLE.to_owned(), run.clone()));
+        }
+        for (name, body) in &self.bash_functions {
+            variables.push((format!("BASH_FUNC_{name}%%"), body.clone()));
+        }
+        if let Some(home) = &self.memory_home {
+            variables.push((MEMORY_HOME_VARIABLE.to_owned(), home.clone()));
+        }
+        variables
+    }
 }
 
 impl std::fmt::Debug for LaunchProfile {
@@ -273,6 +355,7 @@ impl std::fmt::Debug for LaunchProfile {
             .field("mcp_servers", &self.mcp_servers)
             .field("permission", &self.permission)
             .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("hub_env", &self.hub_env)
             .field("vault", &self.vault)
             .finish()
     }
