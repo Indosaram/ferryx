@@ -754,7 +754,9 @@ export function useLayoutSync({
     void loop.start();
     // The owner may take its first document from here now, which no newer revision announces.
     const stopWatchingSupport = onPaneContinuityGained((gained) => {
-      if (isPaired && gained === hostId) loop.localChanged();
+      if (!isPaired || gained !== hostId) return;
+      loop.localChanged();
+      loop.panesChanged();
     });
     // A pane opened by a phone, a tool or another desktop is in no document yet.
     let stopWatchingPanes: (() => void) | null = null;

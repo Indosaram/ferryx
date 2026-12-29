@@ -23,7 +23,7 @@ vi.mock("@tauri-apps/api/event", async (importOriginal) => ({
   },
 }));
 
-import { resetPaneContinuitySupport } from "../lib/paneContinuity";
+import { notePaneContinuitySupport, resetPaneContinuitySupport } from "../lib/paneContinuity";
 import type { PairedHostOperationRequest } from "../lib/pairedDaemonProject";
 import { settleExitedPairedPane, settleLostPairedPane } from "../lib/pairedPaneRebind";
 import { resetPairedSessionOwnersForTest, resolvePairedSessionOwners } from "../lib/pairedSessionOwners";
@@ -258,6 +258,25 @@ it("gives a terminal opened on a phone one tab on both desktops, also when they 
   await settle(60_000);
   expect(owner.stored().tabs.map((tab) => tab.id)).toEqual(["near", "tab:owner-pty-phone"]);
   for (const window of windows) expect(window.tabs()).toEqual(["near", "tab:owner-pty-phone"]);
+});
+
+it("gives a phone's terminal its tab without an announcement, also once the owner can say which panes wait", async () => {
+  const running = ["pty-1", "pty-phone"];
+  const tabs = [sharedTab("near", "pty-1")];
+  ownerMachine({ running, tabs }).tabless.add("pty-phone");
+  const one = desktop({ near: paneOf("pty-1") });
+  await settle(30_000);
+  expect(one.tabs()).toEqual(["near", "tab:owner-pty-phone"]);
+
+  cleanup();
+  resetPaneContinuitySupport();
+  ownerMachine({ running, tabs, restoresPanes: false }).tabless.add("pty-phone");
+  const two = desktop({ near: paneOf("pty-1") });
+  await settle(60_000);
+  expect(two.tabs()).toEqual(["near"]);
+  act(() => notePaneContinuitySupport(HOST, ["paneContinuityV1"]));
+  await settle(30_000);
+  expect(two.tabs()).toEqual(["near", "tab:owner-pty-phone"]);
 });
 
 it("moves a tab on both desktops when one of them reorders it", async () => {

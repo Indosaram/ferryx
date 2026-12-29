@@ -425,3 +425,90 @@ fn the_hub_admission_reading_parses_into_a_placement_sample() {
     assert!(sample.sampled_at_ms > 0);
     assert!(sample.held_cores >= 0.0);
 }
+
+/// The real client refuses the opener key for a host that does not advertise it, before anything
+/// is sent, and the session then starts without the key.
+#[tokio::test]
+async fn an_older_paired_host_starts_a_supervisor_pane_without_the_opener() {
+    use crate::paired_host::client::{MachineClient, OperationRequest, OperationResult};
+    use crate::paired_host::service::PairedHostService;
+    use crate::remote::machine_protocol as m;
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    let received = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = Arc::clone(&received);
+    let gateway = Router::new()
+        .route(
+            "/api/v1/capabilities",
+            get(|| async {
+                Json(json!({
+                    "apiVersion": 1, "machineId": "older", "daemonEpoch": "1", "platform": "linux",
+                    "accessScope": "machine", "permission": "control",
+                    "capabilities": ["machineWorkspaceV1", "terminalCreateV1"],
+                    "limits": { "directoryEntries": 1000, "terminalSessions": 64 },
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/sessions",
+            post(move |Json(body): Json<Value>| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    seen.lock().unwrap().push(body);
+                    Json(json!({
+                        "target": { "machineId": "older", "daemonEpoch": "1", "sessionId": "s" },
+                        "workspaceId": "project", "worktree": null, "cwd": "/repo", "cols": 100,
+                        "rows": 32, "running": true, "providerSession": null,
+                        "startSequence": "0", "endSequence": "0",
+                    }))
+                }
+            }),
+        );
+    let root = tempfile::tempdir().unwrap();
+    let relay = crate::test_e2e_relay::MockE2eRelay::spawn("older", gateway).await;
+    let service = PairedHostService::open_test_loopback(root.path().join("data"));
+    let paired = relay.pair(&service).await;
+    let (client, refusals) = (MachineClient::new(), std::sync::Mutex::new(Vec::new()));
+    let request = m::CreateSessionRequest {
+        request_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into(),
+        workspace_id: "project".into(),
+        worktree: None,
+        worktree_path: None,
+        cols: 100,
+        rows: 32,
+        inherit_from_session_id: None,
+        cwd_relative: None,
+        startup: m::Startup::Shell,
+        shell: None,
+        opener: Some(m::SessionOpener::Supervisor),
+    };
+    let (client, service, host, refused) = (&client, &service, &paired, &refusals);
+    let created = create_opened_session(request, |operation| async move {
+        let request = OperationRequest {
+            host_id: host.host_id.clone(),
+            generation: host.generation,
+            operation,
+        };
+        let sent = client.execute(service, request).await;
+        if let Err(error) = &sent {
+            refused.lock().unwrap().push(error.code.clone());
+        }
+        sent.map(|response| response.result)
+    })
+    .await;
+    relay.shutdown().await;
+
+    let OperationResult::CreateSession(session) = created.expect("the pane starts") else {
+        panic!("a created session")
+    };
+    assert_eq!(session.target.session_id, "s");
+    assert_eq!(
+        *refusals.lock().unwrap(),
+        ["PAIRED_HOST_CAPABILITY_UNAVAILABLE"]
+    );
+    let received = received.lock().unwrap();
+    assert_eq!(received.len(), 1, "the refused request was never sent");
+    assert!(received[0].get("opener").is_none(), "{}", received[0]);
+}
