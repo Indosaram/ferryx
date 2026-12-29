@@ -230,23 +230,36 @@ async fn scenario(home: &Path) {
         pane.refused(&shell, &push(&branch), denied).await;
         assert!(!pushed(&branch), "{name}");
 
-        // A daemon that took over knows no pane until it is renewed.
+        // A daemon that took over knows no pane until it is renewed: this one has the id of a
+        // pane that started under its predecessor.
         rule(Decision::Allow).await.unwrap();
-        assert!(pane::forget(&pane.launch.pane_id));
+        let mut launch = pane.launch.clone();
+        launch.pane_id = format!("{}{name}", launch.pane_id);
+        for (key, value) in &mut launch.env {
+            if key == command_guard::GUARD_RUN_ENV {
+                value.clone_from(&launch.pane_id);
+            }
+        }
+        let adopted = Pane {
+            launch,
+            repo: repo.clone(),
+        };
         let branch = format!("{name}-handover");
-        pane.refused(&shell, &push(&branch), "no live run has this token")
+        adopted
+            .refused(&shell, &push(&branch), "no live run has this token")
             .await;
-        let renewed = pane::renew(&pane.launch.pane_id, spec.clone())
+        let renewed = pane::renew(&adopted.launch.pane_id, spec.clone())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(renewed, pane.launch);
+        assert_eq!(renewed, adopted.launch);
         rule(Decision::Deny).await.unwrap();
-        pane.refused(&shell, &push(&branch), denied).await;
+        adopted.refused(&shell, &push(&branch), denied).await;
         assert!(!pushed(&branch), "{name}");
         rule(Decision::Allow).await.unwrap();
-        pane.allowed(&shell, &push(&branch)).await;
+        adopted.allowed(&shell, &push(&branch)).await;
         assert!(pushed(&branch), "{name}");
+        assert!(pane::drop_pane(&adopted.launch.pane_id));
 
         // Git Bash brings an `rm` of its own, which no PATH outside it holds.
         if cfg!(unix) || name.starts_with("bash") {

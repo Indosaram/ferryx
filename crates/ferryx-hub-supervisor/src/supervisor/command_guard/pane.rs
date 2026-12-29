@@ -94,12 +94,6 @@ async fn arm_pane(pane_id: String, spec: PaneSpec) -> Result<GuardLaunch, GuardU
     Ok(launch)
 }
 
-/// What a restart of the daemon or hub does: the registration is gone, the pane is not.
-#[cfg(any(test, feature = "test-support"))]
-pub fn forget(pane_id: &str) -> bool {
-    lock(&RUNS).remove(pane_id).is_some()
-}
-
 pub(super) fn enroll(pane_id: &str, spec: PaneSpec) {
     let run = Run {
         pool: spec.pool,

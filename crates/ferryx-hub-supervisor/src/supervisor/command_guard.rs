@@ -603,8 +603,7 @@ fn check(socket: &Path, program: &str, argv: Vec<String>) -> std::result::Result
         .map_err(|error| format!("the folder it would run in was not read ({error})"))?
         .to_string_lossy()
         .into_owned();
-    let line =
-        crate::control_state::guard_check_control_line(&token, program, &argv, Some(&cwd));
+    let line = crate::control_state::guard_check_control_line(&token, program, &argv, Some(&cwd));
     let unreachable = |error: std::io::Error| {
         format!("the Ferryx hub cannot be reached ({error}), so no governed command runs")
     };
@@ -663,9 +662,8 @@ pub async fn reply(token: &str, program: &str, argv: &[String], cwd: Option<&str
             // Closing a turn, or ending the run or pane, takes its permissions with it, also
             // while a command is being decided or the owner asked.
             refused.or_else(|| {
-                (!lock(&RUNS).contains_key(token) || (run.live)() != request).then(|| {
-                    "its turn or run ended while the command was being decided".to_owned()
-                })
+                (!lock(&RUNS).contains_key(token) || (run.live)() != request)
+                    .then(|| "its turn or run ended while the command was being decided".to_owned())
             })
         }
     };
