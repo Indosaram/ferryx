@@ -590,6 +590,29 @@ impl PaneSessions {
         stored.map(Stored::row).transpose()
     }
 
+    /// Names `session` `title` when it still has the name `generated` it was given without one
+    /// (its messenger and id): a channel or person whose real name arrives later shows it from
+    /// then on, and its next pane launches under it. A name anyone gave it stays. Whether it was
+    /// renamed.
+    pub async fn name_generated(
+        &self,
+        session: &str,
+        generated: &str,
+        title: &str,
+    ) -> Result<bool, SessionError> {
+        let renamed = sqlx::query(
+            "UPDATE supervisor_pane_sessions SET title = ?, updated_at = ?
+              WHERE session = ? AND title = ? AND state != 'retired'",
+        )
+        .bind(title)
+        .bind(now_text((self.clock)()))
+        .bind(session)
+        .bind(generated)
+        .execute(&self.pool)
+        .await?;
+        Ok(renamed.rows_affected() == 1)
+    }
+
     /// Every session that is not retired, owner sessions first.
     pub async fn list(&self) -> Result<Vec<SessionRow>, SessionError> {
         let stored: Vec<Stored> = sqlx::query_as(&format!(

@@ -329,6 +329,72 @@ pub struct HubPaneEnv {
     /// templates). An agent without such a launch is refused.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub isolated: bool,
+    /// A pane run for someone other than the owner: its agent folder, its conversations and its
+    /// home are folders the hub keeps apart from the owner's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_agent: Option<PrivateAgentEnv>,
+}
+
+/// The folders of [`HubPaneEnv::private_agent`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivateAgentEnv {
+    /// The agent folder: the login, the model settings and nothing else of the owner's.
+    pub agent_dir: String,
+    /// Where its conversations are kept (the owner's own for the pane's folder).
+    pub session_dir: String,
+    /// `HOME` (`USERPROFILE`, the XDG folders under it): the owner's home holds skills and
+    /// instructions every agent reads (`~/.agents/skills`, `~/.claude`), and his git and ssh
+    /// identity, none of which a pane for someone else gets.
+    pub home: String,
+}
+
+/// Every variable maho takes its agent folder from (its brand's prefix first, then the legacy
+/// ones), all set so that an owner's own value of one of them cannot win.
+pub const AGENT_DIR_VARIABLES: [&str; 4] = [
+    "MAHO_CODING_AGENT_DIR",
+    "OMO_CODING_AGENT_DIR",
+    "SENPI_CODING_AGENT_DIR",
+    "PI_CODING_AGENT_DIR",
+];
+/// The same for the folder of its conversations.
+pub const SESSION_DIR_VARIABLES: [&str; 4] = [
+    "MAHO_CODING_AGENT_SESSION_DIR",
+    "OMO_CODING_AGENT_SESSION_DIR",
+    "SENPI_CODING_AGENT_SESSION_DIR",
+    "PI_CODING_AGENT_SESSION_DIR",
+];
+
+impl PrivateAgentEnv {
+    /// The folders this sets, for the absolute-path check.
+    pub fn folders(&self) -> [&str; 3] {
+        [&self.agent_dir, &self.session_dir, &self.home]
+    }
+
+    fn variables(&self) -> Vec<(String, String)> {
+        let home = std::path::Path::new(&self.home);
+        let under = |part: &[&str]| {
+            part.iter()
+                .fold(home.to_path_buf(), |path, part| path.join(part))
+                .to_string_lossy()
+                .into_owned()
+        };
+        AGENT_DIR_VARIABLES
+            .iter()
+            .map(|name| ((*name).to_owned(), self.agent_dir.clone()))
+            .chain(
+                SESSION_DIR_VARIABLES
+                    .iter()
+                    .map(|name| ((*name).to_owned(), self.session_dir.clone())),
+            )
+            .chain([
+                ("HOME".to_owned(), self.home.clone()),
+                ("USERPROFILE".to_owned(), self.home.clone()),
+                ("XDG_CONFIG_HOME".to_owned(), under(&[".config"])),
+                ("XDG_DATA_HOME".to_owned(), under(&[".local", "share"])),
+            ])
+            .collect()
+    }
 }
 
 /// The guard id's variable ([`HubPaneEnv::guard_run`]).
@@ -352,6 +418,9 @@ impl HubPaneEnv {
         }
         if let Some(home) = &self.memory_home {
             variables.push((MEMORY_HOME_VARIABLE.to_owned(), home.clone()));
+        }
+        if let Some(private) = &self.private_agent {
+            variables.extend(private.variables());
         }
         variables
     }

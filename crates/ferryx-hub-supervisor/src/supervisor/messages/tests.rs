@@ -1749,6 +1749,33 @@ async fn channel_and_person_sessions_are_titled_by_the_names_their_messenger_sho
     assert_eq!(title, "Slack #C2");
 }
 
+/// S2-05: a channel session made before its name was known (a lookup failed, an older intake)
+/// takes the readable name from the first message that carries it, so its pane launches under
+/// that name, the one the daemon lists; a name it already has stays.
+#[tokio::test]
+async fn a_channel_named_by_its_id_takes_its_real_name_when_a_message_brings_it() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    let address = SessionKey::new("slack", Some("T1"), "C3", None::<String>, "").storage_key();
+    let in_c3 = |request_id: &str, title: Option<&str>| {
+        let mut submission = member_in("C3", request_id, MEMBER);
+        submission.origin.place = Place::Channel {
+            address: address.clone(),
+        };
+        submission.title = title.map(str::to_owned);
+        submission
+    };
+    let first = route.submit(in_c3("n1", None)).await.unwrap();
+    assert_eq!(rig.sessions.load(&first.session).await.unwrap().title, "Slack #C3");
+
+    let named = route.submit(in_c3("n2", Some("#design"))).await.unwrap();
+    assert_eq!(named.session, first.session);
+    assert_eq!(rig.sessions.load(&first.session).await.unwrap().title, "#design");
+
+    route.submit(in_c3("n3", Some("#renamed"))).await.unwrap();
+    assert_eq!(rig.sessions.load(&first.session).await.unwrap().title, "#design");
+}
+
 #[test]
 fn a_channel_session_is_titled_by_its_messenger_and_channel() {
     let channel = SessionKey::new("slack", Some("T1"), "C1", None::<String>, "").storage_key();

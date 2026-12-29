@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { rememberRolePaneTitles, resetRolePaneTitlesForTest, type RolePane } from "../lib/rolePanes";
+import type { RolePane } from "../lib/rolePanes";
 import { phoneRolePaneKey } from "./phoneRolePanes";
 import { pinnedSupervisor, RemoteSidebar } from "./RemoteSidebar";
 import { sidebarModelFixture } from "./remoteSidebarTestUtils";
@@ -30,7 +30,6 @@ function machine(machineId: string, sessions: RemoteSessionInventoryEntry[]): Re
 
 afterEach(() => {
   cleanup();
-  resetRolePaneTitlesForTest();
 });
 
 describe("pinnedSupervisor", () => {
@@ -115,11 +114,10 @@ describe("phone home role panes", () => {
 });
 
 describe("channel names on the phone", () => {
-  it("names a channel row by the title the hub's session list gives it", () => {
-    rememberRolePaneTitles([{ session: "ops", address: "slack:#ops", title: "#ops · Operations" }]);
+  it("names a channel row by the session title the daemon lists it under", () => {
     const hub = machine("hub-mac", [
       session("hub-mac", "sup", { role: "supervisor" }),
-      session("hub-mac", "chan", { role: "channel", name: "slack:#ops" }),
+      session("hub-mac", "chan", { role: "channel", name: "#ops · Operations" }),
     ]);
     render(<RemoteSidebar sections={[hub]} density="touch" groupedTouch pending={null} onSelect={() => undefined}
       onSelectSession={() => undefined} view="worktrees"

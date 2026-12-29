@@ -15,33 +15,25 @@
 //! - Ferryx's own agent-state extension, so the pane still reports its turns.
 //!
 //! Nothing else of the owner's (MCP servers, extensions, skills, prompts, memory, sessions) is
-//! there. The pane's conversations stay where every reader of maho's transcripts looks for them,
+//! there. The pane's `HOME` (and `USERPROFILE`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`) is a private
+//! folder too: measured on maho 2026.12.25, a moved agent folder alone still loads the owner's
+//! `~/.agents/skills`, `~/.claude/skills` and `~/.claude/CLAUDE.md`, and `--no-skills
+//! --no-extensions` still loads the latter two. The hub's own tool servers get the owner's home
+//! back. All of these are hub variables, set as they are: a launch profile variable reaches the
+//! pane only as a `<NAME>_FILE` path, which maho does not read. The pane's conversations stay where every reader of maho's transcripts looks for them,
 //! the owner's `sessions/<folder>` for the pane's folder, through maho's session-folder variable;
 //! a conversation stored under the folder the pane worked in before is moved there once, so it
 //! continues.
 
 use std::path::{Path, PathBuf};
 
+use ferryx_agent_control_proto::PrivateAgentEnv;
 use ferryx_hub::supervisor::pane_host::{PaneLaunch, MEMORY_AGENT};
 
 /// The folder under the hub's role-pane folder that holds one private agent folder per agent.
 pub const AGENT_HOME_DIR: &str = "agent-home";
-
-/// Every variable maho takes its agent folder from (its brand's prefix first, then the legacy
-/// ones), all set so that an owner's own value of any of them cannot win.
-const AGENT_DIR_VARIABLES: [&str; 4] = [
-    "MAHO_CODING_AGENT_DIR",
-    "OMO_CODING_AGENT_DIR",
-    "SENPI_CODING_AGENT_DIR",
-    "PI_CODING_AGENT_DIR",
-];
-/// The same for the folder of the conversations.
-const SESSION_DIR_VARIABLES: [&str; 4] = [
-    "MAHO_CODING_AGENT_SESSION_DIR",
-    "OMO_CODING_AGENT_SESSION_DIR",
-    "SENPI_CODING_AGENT_SESSION_DIR",
-    "PI_CODING_AGENT_SESSION_DIR",
-];
+/// The private `HOME` of those panes, beside their agent folders.
+pub const PRIVATE_HOME_DIR: &str = "home";
 
 /// Files of the owner's agent folder copied as they are: his own providers.
 const COPIED: [&str; 1] = ["models.json"];
@@ -83,20 +75,42 @@ impl PrivateAgent {
         })
     }
 
-    /// The variables that point the pane's agent at its private folder and keep its
-    /// conversations for `cwd` where the owner's are.
-    pub fn variables(&self, cwd: &str) -> Vec<(String, String)> {
-        let home = self.home.to_string_lossy().into_owned();
-        let sessions = self.session_dir(cwd).to_string_lossy().into_owned();
-        AGENT_DIR_VARIABLES
-            .iter()
-            .map(|name| ((*name).to_owned(), home.clone()))
-            .chain(
-                SESSION_DIR_VARIABLES
-                    .iter()
-                    .map(|name| ((*name).to_owned(), sessions.clone())),
-            )
-            .collect()
+    /// The hub variables (set as they are, never as files) that point the pane's agent at its
+    /// private folder and its private home, and keep its conversations for `cwd` where the
+    /// owner's are.
+    pub fn env(&self, cwd: &str) -> PrivateAgentEnv {
+        PrivateAgentEnv {
+            agent_dir: self.home.to_string_lossy().into_owned(),
+            session_dir: self.session_dir(cwd).to_string_lossy().into_owned(),
+            home: self.private_home().to_string_lossy().into_owned(),
+        }
+    }
+
+    /// The pane's `HOME` (M3): empty of the owner's skills (`~/.agents/skills`, `~/.claude`),
+    /// instructions (`~/.claude/CLAUDE.md`), git and ssh identity. Its tools see no git author and
+    /// no ssh key of the owner's: a commit names no one, a push over ssh is refused.
+    pub fn private_home(&self) -> PathBuf {
+        self.home.with_file_name(PRIVATE_HOME_DIR)
+    }
+
+    /// The owner's own home variables, for the hub's tool servers the pane's agent starts.
+    pub fn owner_home_variables(&self) -> Vec<(String, String)> {
+        let Some(home) = ferryx_hub::hub_env::home() else {
+            return Vec::new();
+        };
+        let var = |name: &str, default: PathBuf| {
+            let value = std::env::var_os(name)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or(default);
+            (name.to_owned(), value.to_string_lossy().into_owned())
+        };
+        vec![
+            var("HOME", home.clone()),
+            var("USERPROFILE", home.clone()),
+            var("XDG_CONFIG_HOME", home.join(".config")),
+            var("XDG_DATA_HOME", home.join(".local").join("share")),
+        ]
     }
 
     fn session_dir(&self, cwd: &str) -> PathBuf {
@@ -113,8 +127,10 @@ impl PrivateAgent {
         resume: Option<&str>,
     ) -> std::io::Result<super::agent_login::SyncReport> {
         let parent = self.home.parent().unwrap_or(&self.home);
+        let private_home = self.private_home();
         std::fs::create_dir_all(self.home.join("extensions"))?;
-        for dir in [parent, self.home.as_path()] {
+        std::fs::create_dir_all(&private_home)?;
+        for dir in [parent, self.home.as_path(), private_home.as_path()] {
             owner_only(dir, 0o700)?;
         }
         for name in COPIED {
@@ -141,7 +157,24 @@ impl PrivateAgent {
     }
 }
 
-pub(super) fn owner_only(path: &Path, mode: u32) -> std::io::Result<()> {
+/// Writes `bytes` to a new file `path` that only the owner's user can read from the moment it
+/// exists (an existing one is replaced).
+pub(super) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let _ = std::fs::remove_file(path);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn owner_only(path: &Path, mode: u32) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -174,8 +207,7 @@ fn copy_if_newer(from: &Path, to: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     let staged = to.with_extension("ferryx-tmp");
-    std::fs::copy(from, &staged)?;
-    owner_only(&staged, 0o600)?;
+    write_private(&staged, &std::fs::read(from)?)?;
     std::fs::rename(&staged, to)
 }
 
@@ -194,8 +226,7 @@ fn write_settings(from: &Path, to: &Path) -> std::io::Result<()> {
         Err(error) => return Err(error),
     };
     let staged = to.with_extension("ferryx-tmp");
-    std::fs::write(&staged, serde_json::Value::Object(kept).to_string())?;
-    owner_only(&staged, 0o600)?;
+    write_private(&staged, serde_json::Value::Object(kept).to_string().as_bytes())?;
     std::fs::rename(&staged, to)
 }
 
@@ -235,6 +266,15 @@ fn adopt_conversation(sessions: &Path, target: &Path, conversation: &str) -> std
     };
     std::fs::create_dir_all(target)?;
     let name = found.file_name().expect("a transcript has a file name");
+    // maho keeps a transcript's tool output beside it, in `<transcript stem>-artifacts/`.
+    let artifacts_name = format!(
+        "{}-artifacts",
+        found.file_stem().unwrap_or_default().to_string_lossy()
+    );
+    let artifacts = found.with_file_name(&artifacts_name);
+    if artifacts.is_dir() {
+        std::fs::rename(&artifacts, target.join(&artifacts_name))?;
+    }
     std::fs::rename(&found, target.join(name))
 }
 
@@ -335,22 +375,39 @@ mod tests {
         std::fs::create_dir_all(&old).unwrap();
         std::fs::write(old.join("2026-12-01T00-00-00-000Z_c0ffee.jsonl"), "{}\n").unwrap();
         std::fs::write(old.join("2026-12-02T00-00-00-000Z_other.jsonl"), "{}\n").unwrap();
+        let artifacts = old.join("2026-12-01T00-00-00-000Z_c0ffee-artifacts");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        std::fs::write(artifacts.join("tool-1.log"), "out").unwrap();
 
         agent.prepare("/hub/channels/a1", Some("c0ffee")).unwrap();
 
         let new = ferryx_scope::agent_discovery::pi_session_dir(&agent.owner, "/hub/channels/a1");
         assert!(new.join("2026-12-01T00-00-00-000Z_c0ffee.jsonl").is_file());
         assert!(!old.join("2026-12-01T00-00-00-000Z_c0ffee.jsonl").exists());
+        assert!(new.join("2026-12-01T00-00-00-000Z_c0ffee-artifacts/tool-1.log").is_file());
+        assert!(!artifacts.exists(), "the transcript's artifacts move with it");
         assert!(old.join("2026-12-02T00-00-00-000Z_other.jsonl").is_file());
-        let variables = agent.variables("/hub/channels/a1");
+        let env = agent.env("/hub/channels/a1");
+        assert_eq!(PathBuf::from(&env.agent_dir), agent.home);
+        assert_eq!(PathBuf::from(&env.session_dir), new);
+        // M3: the pane's home is its own, beside the agent folder, not the owner's.
+        assert_eq!(PathBuf::from(&env.home), agent.home.with_file_name(PRIVATE_HOME_DIR));
+        let variables = ferryx_agent_control_proto::HubPaneEnv {
+            private_agent: Some(env.clone()),
+            ..Default::default()
+        }
+        .variables();
         let value = |name: &str| {
             variables
                 .iter()
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| PathBuf::from(value))
         };
-        assert_eq!(value("MAHO_CODING_AGENT_DIR"), Some(agent.home.clone()));
-        assert_eq!(value("SENPI_CODING_AGENT_DIR"), Some(agent.home.clone()));
-        assert_eq!(value("MAHO_CODING_AGENT_SESSION_DIR"), Some(new));
+        for name in ferryx_agent_control_proto::AGENT_DIR_VARIABLES {
+            assert_eq!(value(name), Some(agent.home.clone()), "{name}");
+        }
+        assert_eq!(value("MAHO_CODING_AGENT_SESSION_DIR"), Some(PathBuf::from(&env.session_dir)));
+        assert_eq!(value("HOME"), Some(PathBuf::from(&env.home)));
+        assert_eq!(value("XDG_CONFIG_HOME"), Some(PathBuf::from(&env.home).join(".config")));
     }
 }

@@ -20,7 +20,7 @@ import {
   useBrowserSettings,
 } from "../lib/browserSettings";
 import { copyTextToClipboard } from "../lib/clipboard";
-import { rolePaneLabel, useRolePaneTitles, type RolePane } from "../lib/rolePanes";
+import { rolePaneLabel, type RolePane } from "../lib/rolePanes";
 import type { SupervisorSessionOutcome } from "../lib/supervisorSession";
 import type { RolePaneMenu } from "../state/useRolePanes";
 import { toast } from "./ui/sonner";
@@ -370,8 +370,6 @@ export function TabBar({
       });
   }, []);
 
-  // A role pane's tab shows the readable name the hub's session list gives its channel, once known.
-  useRolePaneTitles();
   const roleTabText = (tab: WorkspaceTab): string | undefined => {
     if (isTerminalTab(tab) && tab.customLabel) return undefined;
     const rolePane = rolePaneOfTab?.(tab);
