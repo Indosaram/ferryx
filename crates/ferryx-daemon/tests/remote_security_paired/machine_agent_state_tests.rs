@@ -652,11 +652,9 @@ async fn loopback_relay_round_trips_agent_control_list_send_and_read() {
 
         let audit = fixture.host_state.agent_control_audit.recent();
         assert!(
-            audit
-                .iter()
-                .any(|record| record.op == "send"
-                    && record.device_id != "owner"
-                    && record.code == "UNSUPPORTED"),
+            audit.iter().any(|record| record.op == "send"
+                && record.device_id != "owner"
+                && record.code == "UNSUPPORTED"),
             "the refused remote send is audited with the paired device id: {audit:?}"
         );
         Ok::<_, anyhow::Error>(())
