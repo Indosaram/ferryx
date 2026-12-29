@@ -5,6 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { STARTUP_TIMEOUT_MS } from "./lib/startupTimeout";
 import { BROWSER_ENGINE_CHANGED_EVENT, OPEN_SETTINGS_EVENT, type OpenSettingsDetail } from "./lib/browserExtensions";
 import { withTimeout } from "./lib/withTimeout";
+import { onOpenPaneRequest } from "./lib/openPaneRequest";
 import { useDesktopContinuity } from "./lib/useDesktopContinuity";
 import { deriveContinuitySelection } from "./lib/continuitySelection";
 
@@ -4497,6 +4498,12 @@ function WorkspaceApp({
     handleNotificationTarget(target);
     flashPane(target.sessionId);
   }, [handleNotificationTarget, selectActivityMode]);
+
+  // A pane the supervisor opened on this computer for the owner (a continued History chat).
+  useEffect(
+    () => onOpenPaneRequest(({ sessionId }) => handleFocusSupervisorSession(`local:${sessionId}`)),
+    [handleFocusSupervisorSession],
+  );
 
   const handleAcknowledgeInboxItem = useCallback((item: AttentionItem) => {
     void dispatchAttentionAction({ type: "acknowledge", key: item.key }).catch((error) =>
