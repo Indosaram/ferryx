@@ -1121,25 +1121,21 @@ if ($foreignWaitSeen) {
 
 /**
  * POSIX stage of the bundled Chromium engine: the pinned, ed25519-signed per-platform payload
- * (scripts/browser-engine/stage-engine.mjs), staged for every manifest platform the run packages
- * into `src-tauri/resources/browser-engine/payload/<platform>/`, which tauri.conf.json's bundle
- * resources copy into the app. A stale, corrupted or wrongly signed payload fails the assemble
- * here instead of reaching a shipped bundle.
+ * (scripts/browser-engine/stage-engine.mjs), staged for the platform the host packages into
+ * `src-tauri/resources/browser-engine/payload/<platform>/`, which tauri.conf.json's bundle
+ * resources copy into the app; an app only ever reads its own platform's payload. A stale,
+ * corrupted or wrongly signed payload fails the assemble here instead of reaching a shipped bundle.
  */
 export function browserEnginePreludePosix() {
   return `export FERRYX_ENGINE_STAGED=1
-for engine_platform in linux-x86_64 linux-aarch64 macos-aarch64 windows-x86_64; do
-  bun "$source_dir/scripts/browser-engine/stage-engine.mjs" --target "$engine_platform"
-done
+bun "$source_dir/scripts/browser-engine/stage-engine.mjs" --target linux-x86_64
 `;
 }
 
 /** PowerShell half of [`browserEnginePreludePosix`], for the Windows build host. */
 export function browserEnginePreludePowerShell() {
   return `$env:FERRYX_ENGINE_STAGED = '1'
-foreach ($enginePlatform in @('linux-x86_64', 'linux-aarch64', 'macos-aarch64', 'windows-x86_64')) {
-  bun (Join-Path $sourceDir 'scripts/browser-engine/stage-engine.mjs') --target $enginePlatform; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-}
+bun (Join-Path $sourceDir 'scripts/browser-engine/stage-engine.mjs') --target windows-x86_64; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 `;
 }
 
