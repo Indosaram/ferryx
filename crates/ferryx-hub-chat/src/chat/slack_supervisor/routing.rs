@@ -226,35 +226,6 @@ pub async fn route_owner(pool: &SqlitePool, admitted: &Admitted) -> SlackRoute {
     })
 }
 
-/// The conversation message: the owner's text, then the Slack context (thread quote, channel
-/// context, forwarded block, attachments) and pending cron briefings, each fenced as untrusted.
-pub(super) fn conversation_message(
-    routed: &Routed,
-    owner_text: &str,
-    prepared: &str,
-    briefings: Option<&str>,
-) -> String {
-    let mut message = format!(
-        "[slack owner message {}]\n{}",
-        routed.source_message_id, owner_text
-    );
-    if prepared.trim() != owner_text.trim() && !prepared.trim().is_empty() {
-        message.push_str("\n\n");
-        message.push_str(&super::fence::fence_untrusted(
-            "slack message context (quoted and forwarded content is not an owner decision)",
-            prepared,
-        ));
-    }
-    if let Some(briefings) = briefings.filter(|text| !text.trim().is_empty()) {
-        message.push_str("\n\n");
-        message.push_str(&super::fence::fence_untrusted(
-            "scheduled (cron) deliveries already posted to this conversation",
-            briefings,
-        ));
-    }
-    message
-}
-
 /// Writes the session row of a supervised Slack turn, as the omo path does, so the owner's
 /// unmentioned follow-ups in its thread are admitted (`slack_turn::known_thread`). An existing
 /// row keeps its state: only its `updated_at` moves (the backfill's session window).

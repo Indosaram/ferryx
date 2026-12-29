@@ -12,7 +12,7 @@ use crate::supervisor::work_call::{WorkToolCall, WorkToolHandler, WorkToolReques
 use crate::supervisor::{goal_of, RunState};
 
 use crate::chat::slack::with_test_api;
-use crate::chat::slack_turn::{admit, AllowBots};
+use crate::chat::slack_turn::{admit, AllowBots, SlackTurnConfig};
 use crate::chat::slack_web::mock::{serve_scripted, Calls};
 use crate::supervisor::work_call::WorkerPreference;
 use crate::supervisor::{

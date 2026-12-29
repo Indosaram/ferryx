@@ -26,7 +26,7 @@
 use serde_json::Value;
 use sqlx::SqlitePool;
 
-use super::slack_turn::{Admitted, SlackTurnConfig};
+use super::slack_turn::Admitted;
 use super::{discord_supervisor, fence, owner_turn, router, slack_turn};
 use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::ChannelProvider;
