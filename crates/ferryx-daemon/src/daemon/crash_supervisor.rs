@@ -1573,6 +1573,71 @@ impl ProcessHost {
         false
     }
 
+    /// Whether `runtime_dir` names a live daemon owner stranded in an older GUI audit session that
+    /// this supervisor (running in a live GUI session) may displace via rolling handover.
+    ///
+    /// Mirrors the strict guards in `serve_loop::maybe_prepare_stale_gui_session_handover`:
+    /// requires a live GUI session, a known candidate audit session ID, a live recorded owner
+    /// matching `(pid, start_time)`, and a differing `owner.audit_session_id`.
+    pub fn has_stale_gui_session_owner(
+        runtime_dir: &Path,
+        candidate_pid: u32,
+        candidate_audit_session_id: Option<i32>,
+        candidate_has_live_gui_session: bool,
+        start_time_of: &dyn Fn(u32) -> Option<u64>,
+    ) -> bool {
+        use crate::daemon::owner_admission::{
+            read_record, should_take_over_stale_gui_session, OwnerRecord, OWNER_FILE,
+        };
+
+        if !candidate_has_live_gui_session || candidate_audit_session_id.is_none() {
+            return false;
+        }
+        let Ok(Some(owner)) = read_record::<OwnerRecord>(&runtime_dir.join(OWNER_FILE)) else {
+            return false;
+        };
+        if start_time_of(owner.pid) != Some(owner.start_time) {
+            return false;
+        }
+        should_take_over_stale_gui_session(
+            &owner,
+            candidate_pid,
+            candidate_audit_session_id,
+            candidate_has_live_gui_session,
+        )
+    }
+
+    fn is_stale_gui_session_takeover(&self) -> bool {
+        use crate::daemon::owner_admission::{
+            current_audit_session_id, current_process_has_live_gui_session, process_start_time,
+        };
+
+        let candidate_pid = std::process::id();
+        let candidate_asid = current_audit_session_id();
+        let candidate_live_gui = current_process_has_live_gui_session();
+        if Self::has_stale_gui_session_owner(
+            &self.runtime_dir,
+            candidate_pid,
+            candidate_asid,
+            candidate_live_gui,
+            &process_start_time,
+        ) {
+            return true;
+        }
+        if let Some(legacy_dir) = crate::daemon::server::get_legacy_runtime_dir()
+            .filter(|legacy| *legacy != self.runtime_dir)
+        {
+            return Self::has_stale_gui_session_owner(
+                &legacy_dir,
+                candidate_pid,
+                candidate_asid,
+                candidate_live_gui,
+                &process_start_time,
+            );
+        }
+        false
+    }
+
     pub fn try_reclaim_supervisor_lock(&mut self) {
         if self.claim.is_none() {
             if let Ok(lock) = SupervisorLock::acquire(&self.runtime_dir) {
@@ -1594,12 +1659,12 @@ impl SupervisedHost for ProcessHost {
                 Ok(())
             }
             Err(SupervisorClaimError::AlreadyRunning { path }) => {
-                // During a RequestUpgrade rolling handover, the predecessor generation's crash
-                // supervisor holds `daemon-supervisor.lock` until the successor daemon commits
-                // handover and the predecessor finishes retiring. Admit the authorized successor
-                // generation without consuming `handover-request.json`, then claim the lock in
-                // `wait()` once the predecessor releases it.
-                if self.is_authorized_handover_successor() {
+                // During a RequestUpgrade rolling handover or a stale-GUI-session migration (e.g.
+                // after macOS console re-login or WindowServer restart), the predecessor's crash
+                // supervisor still holds `daemon-supervisor.lock` until the successor daemon
+                // commits handover and the predecessor retires. Admit an authorized successor so
+                // `--daemon` can run the rolling handover, then reclaim the lock in `wait()`.
+                if self.is_authorized_handover_successor() || self.is_stale_gui_session_takeover() {
                     Ok(())
                 } else {
                     Err(SupervisorClaimError::AlreadyRunning { path })

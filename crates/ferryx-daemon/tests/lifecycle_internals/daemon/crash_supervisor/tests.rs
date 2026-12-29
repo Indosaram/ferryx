@@ -1227,3 +1227,101 @@ fn handover_successor_reclaims_supervisor_lock_after_predecessor_retires() {
         Err(SupervisorClaimError::AlreadyRunning { .. })
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn stale_gui_session_owner_admits_live_gui_supervisor_past_lock() {
+    use crate::daemon::owner_admission::{write_record_atomic, OwnerRecord, OWNER_FILE};
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path();
+    let _predecessor_lock = SupervisorLock::acquire(runtime).unwrap();
+
+    let alive = |pid: u32| (pid == 4451).then_some(100);
+    let reused_pid = |pid: u32| (pid == 4451).then_some(200);
+    let dead = |_pid: u32| None;
+
+    // Without owner.json, stale-GUI takeover must stay closed.
+    assert!(!ProcessHost::has_stale_gui_session_owner(
+        runtime,
+        9999,
+        Some(100_003),
+        true,
+        &alive,
+    ));
+
+    let owner = OwnerRecord {
+        pid: 4451,
+        start_time: 100,
+        generation_key: "2026.1228.1-25f6f80a".to_string(),
+        epoch: 1,
+        supervisor_pid: None,
+        supervisor_start_time: None,
+        audit_session_id: Some(100_002),
+    };
+    write_record_atomic(&runtime.join(OWNER_FILE), &owner).unwrap();
+
+    // Live owner in an older audit session + live GUI supervisor in a new session -> admitted.
+    assert!(ProcessHost::has_stale_gui_session_owner(
+        runtime,
+        9999,
+        Some(100_003),
+        true,
+        &alive,
+    ));
+
+    // Non-GUI supervisor, same audit session, missing candidate asid, self pid, or dead/reused
+    // owner must all be refused.
+    assert!(!ProcessHost::has_stale_gui_session_owner(
+        runtime,
+        9999,
+        Some(100_003),
+        false,
+        &alive,
+    ));
+    assert!(!ProcessHost::has_stale_gui_session_owner(
+        runtime,
+        9999,
+        Some(100_002),
+        true,
+        &alive,
+    ));
+    assert!(!ProcessHost::has_stale_gui_session_owner(
+        runtime, 9999, None, true, &alive,
+    ));
+    assert!(!ProcessHost::has_stale_gui_session_owner(
+        runtime,
+        4451,
+        Some(100_003),
+        true,
+        &alive,
+    ));
+    assert!(!ProcessHost::has_stale_gui_session_owner(
+        runtime,
+        9999,
+        Some(100_003),
+        true,
+        &reused_pid,
+    ));
+    assert!(!ProcessHost::has_stale_gui_session_owner(
+        runtime,
+        9999,
+        Some(100_003),
+        true,
+        &dead,
+    ));
+
+    // Legacy owner.json without audit_session_id must not trigger stale-GUI takeover.
+    let legacy_owner = OwnerRecord {
+        audit_session_id: None,
+        ..owner
+    };
+    write_record_atomic(&runtime.join(OWNER_FILE), &legacy_owner).unwrap();
+    assert!(!ProcessHost::has_stale_gui_session_owner(
+        runtime,
+        9999,
+        Some(100_003),
+        true,
+        &alive,
+    ));
+}
