@@ -109,7 +109,10 @@ fn clear_stored_lease(host: Option<&str>) {
     }
 }
 
-fn default_screenshot_path(format: RdAgentScreenshotFormat, frame_id: Option<u64>) -> Result<PathBuf, String> {
+fn default_screenshot_path(
+    format: RdAgentScreenshotFormat,
+    frame_id: Option<u64>,
+) -> Result<PathBuf, String> {
     let base = ferryx_foundation::worktree_naming::data_dir_with_env(|k| std::env::var_os(k))
         .ok_or_else(|| "cannot resolve Ferryx data directory for screenshot output".to_string())?;
     let dir = base.join("agent-screenshots").join("rd");
@@ -147,7 +150,9 @@ fn parse_button(value: &str) -> Result<RdAgentMouseButton, String> {
         "left" => Ok(RdAgentMouseButton::Left),
         "right" => Ok(RdAgentMouseButton::Right),
         "middle" => Ok(RdAgentMouseButton::Middle),
-        other => Err(format!("invalid button `{other}`; expected left, right, or middle")),
+        other => Err(format!(
+            "invalid button `{other}`; expected left, right, or middle"
+        )),
     }
 }
 
@@ -222,7 +227,10 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
     if verb == "mcp" {
         if let Some(parsed) = parse_rd_admin(raw_tail) {
             if resolved_host.is_some() {
-                return Err("`rd mcp status|register|unregister` runs locally and does not accept --host".into());
+                return Err(
+                    "`rd mcp status|register|unregister` runs locally and does not accept --host"
+                        .into(),
+                );
             }
             return parsed.map(RdCliCommand::McpAdmin);
         }
@@ -277,19 +285,28 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
     match verb {
         "status" => {
             if !tail.is_empty() {
-                return Err(format!("unexpected arguments for `rd status`: {}", tail.join(" ")));
+                return Err(format!(
+                    "unexpected arguments for `rd status`: {}",
+                    tail.join(" ")
+                ));
             }
             op_cmd(RdAgentOp::Status)
         }
         "info" => {
             if !tail.is_empty() {
-                return Err(format!("unexpected arguments for `rd info`: {}", tail.join(" ")));
+                return Err(format!(
+                    "unexpected arguments for `rd info`: {}",
+                    tail.join(" ")
+                ));
             }
             op_cmd(RdAgentOp::ScreenInfo)
         }
         "disconnect" => {
             if !tail.is_empty() {
-                return Err(format!("unexpected arguments for `rd disconnect`: {}", tail.join(" ")));
+                return Err(format!(
+                    "unexpected arguments for `rd disconnect`: {}",
+                    tail.join(" ")
+                ));
             }
             op_cmd(RdAgentOp::Disconnect)
         }
@@ -299,7 +316,9 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
             while i < tail.len() {
                 match tail[i].as_str() {
                     "--lease" => lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned()),
-                    other => return Err(format!("unknown argument for `rd release-all`: `{other}`")),
+                    other => {
+                        return Err(format!("unknown argument for `rd release-all`: `{other}`"))
+                    }
                 }
                 i += 1;
             }
@@ -318,10 +337,17 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
             while i < tail.len() {
                 match tail[i].as_str() {
                     "--format" => {
-                        format = match next_val(&tail, &mut i, "--format")?.to_ascii_lowercase().as_str() {
+                        format = match next_val(&tail, &mut i, "--format")?
+                            .to_ascii_lowercase()
+                            .as_str()
+                        {
                             "png" => RdAgentScreenshotFormat::Png,
                             "jpeg" | "jpg" => RdAgentScreenshotFormat::Jpeg,
-                            other => return Err(format!("invalid --format `{other}`; expected png or jpeg")),
+                            other => {
+                                return Err(format!(
+                                    "invalid --format `{other}`; expected png or jpeg"
+                                ))
+                            }
                         };
                     }
                     "--quality" => {
@@ -348,7 +374,9 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
                     "--no-cursor" => include_cursor = false,
                     "--out" => out = Some(PathBuf::from(next_val(&tail, &mut i, "--out")?)),
                     "--base64" => base64_flag = true,
-                    other => return Err(format!("unknown argument for `rd screenshot`: `{other}`")),
+                    other => {
+                        return Err(format!("unknown argument for `rd screenshot`: `{other}`"))
+                    }
                 }
                 i += 1;
             }
@@ -389,7 +417,9 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
                                 .map_err(|_| "--timeout-ms must be an integer".to_string())?,
                         );
                     }
-                    other => return Err(format!("unknown argument for `rd wait-change`: `{other}`")),
+                    other => {
+                        return Err(format!("unknown argument for `rd wait-change`: `{other}`"))
+                    }
                 }
                 i += 1;
             }
@@ -400,7 +430,9 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
         }
         "display" => {
             if tail.first().map(String::as_str) != Some("switch") {
-                return Err("usage: ferryx-cli [<host>] rd display switch <index> [--lease <token>]".into());
+                return Err(
+                    "usage: ferryx-cli [<host>] rd display switch <index> [--lease <token>]".into(),
+                );
             }
             let raw_idx = tail
                 .get(1)
@@ -413,7 +445,11 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
             while i < tail.len() {
                 match tail[i].as_str() {
                     "--lease" => lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned()),
-                    other => return Err(format!("unknown argument for `rd display switch`: `{other}`")),
+                    other => {
+                        return Err(format!(
+                            "unknown argument for `rd display switch`: `{other}`"
+                        ))
+                    }
                 }
                 i += 1;
             }
@@ -523,16 +559,28 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
             while i < tail.len() {
                 match tail[i].as_str() {
                     "--start-x" => {
-                        start_x = Some(parse_f32_flag("--start-x", next_val(&tail, &mut i, "--start-x")?)?)
+                        start_x = Some(parse_f32_flag(
+                            "--start-x",
+                            next_val(&tail, &mut i, "--start-x")?,
+                        )?)
                     }
                     "--start-y" => {
-                        start_y = Some(parse_f32_flag("--start-y", next_val(&tail, &mut i, "--start-y")?)?)
+                        start_y = Some(parse_f32_flag(
+                            "--start-y",
+                            next_val(&tail, &mut i, "--start-y")?,
+                        )?)
                     }
                     "--end-x" => {
-                        end_x = Some(parse_f32_flag("--end-x", next_val(&tail, &mut i, "--end-x")?)?)
+                        end_x = Some(parse_f32_flag(
+                            "--end-x",
+                            next_val(&tail, &mut i, "--end-x")?,
+                        )?)
                     }
                     "--end-y" => {
-                        end_y = Some(parse_f32_flag("--end-y", next_val(&tail, &mut i, "--end-y")?)?)
+                        end_y = Some(parse_f32_flag(
+                            "--end-y",
+                            next_val(&tail, &mut i, "--end-y")?,
+                        )?)
                     }
                     "--button" => button = parse_button(next_val(&tail, &mut i, "--button")?)?,
                     "--steps" => {
@@ -942,7 +990,11 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
                                     .map_err(|_| "--ttl-secs must be an integer".to_string())?,
                             );
                         }
-                        other => return Err(format!("unknown argument for `rd driver claim`: `{other}`")),
+                        other => {
+                            return Err(format!(
+                                "unknown argument for `rd driver claim`: `{other}`"
+                            ))
+                        }
                     }
                     i += 1;
                 }
@@ -954,7 +1006,11 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
                 while i < tail.len() {
                     match tail[i].as_str() {
                         "--lease" => lease_token = next_val(&tail, &mut i, "--lease")?.to_owned(),
-                        other => return Err(format!("unknown argument for `rd driver heartbeat`: `{other}`")),
+                        other => {
+                            return Err(format!(
+                                "unknown argument for `rd driver heartbeat`: `{other}`"
+                            ))
+                        }
                     }
                     i += 1;
                 }
@@ -966,7 +1022,11 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
                 while i < tail.len() {
                     match tail[i].as_str() {
                         "--lease" => lease_token = next_val(&tail, &mut i, "--lease")?.to_owned(),
-                        other => return Err(format!("unknown argument for `rd driver release`: `{other}`")),
+                        other => {
+                            return Err(format!(
+                                "unknown argument for `rd driver release`: `{other}`"
+                            ))
+                        }
                     }
                     i += 1;
                 }
@@ -981,13 +1041,22 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
                 let mut i = 1;
                 while i < tail.len() {
                     match tail[i].as_str() {
-                        "--reason" => reason = Some(next_val(&tail, &mut i, "--reason")?.to_owned()),
-                        "--lease" => lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned()),
-                        other => return Err(format!("unknown argument for `rd handoff request`: `{other}`")),
+                        "--reason" => {
+                            reason = Some(next_val(&tail, &mut i, "--reason")?.to_owned())
+                        }
+                        "--lease" => {
+                            lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned())
+                        }
+                        other => {
+                            return Err(format!(
+                                "unknown argument for `rd handoff request`: `{other}`"
+                            ))
+                        }
                     }
                     i += 1;
                 }
-                let reason = reason.ok_or_else(|| "`rd handoff request` requires --reason <text>".to_string())?;
+                let reason = reason
+                    .ok_or_else(|| "`rd handoff request` requires --reason <text>".to_string())?;
                 op_cmd(RdAgentOp::RequestHelp {
                     reason,
                     lease_token,
@@ -1011,13 +1080,20 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
                             }
                             outcome = Some(val);
                         }
-                        other => return Err(format!("unknown argument for `rd handoff done`: `{other}`")),
+                        other => {
+                            return Err(format!(
+                                "unknown argument for `rd handoff done`: `{other}`"
+                            ))
+                        }
                     }
                     i += 1;
                 }
                 op_cmd(RdAgentOp::DoneHandoff { outcome })
             }
-            _ => Err("usage: ferryx-cli [<host>] rd handoff <request --reason <text>|status|done>".into()),
+            _ => Err(
+                "usage: ferryx-cli [<host>] rd handoff <request --reason <text>|status|done>"
+                    .into(),
+            ),
         },
         other => Err(format!("unknown `rd` subcommand `{other}`\n{USAGE}")),
     }
@@ -1028,7 +1104,10 @@ fn exit_code_for_error(code: &str) -> i32 {
         "INVALID_REQUEST" | "INVALID_PARAMS" | "PAYLOAD_TOO_LARGE" | "RD_SCREENSHOT_TOO_LARGE" => {
             EXIT_INVALID
         }
-        "NOT_FOUND" | "RD_NOT_FOUND" | "DAEMON_UNAVAILABLE" | "HOST_UNAVAILABLE"
+        "NOT_FOUND"
+        | "RD_NOT_FOUND"
+        | "DAEMON_UNAVAILABLE"
+        | "HOST_UNAVAILABLE"
         | "PAIRED_HOST_UNAVAILABLE" => EXIT_NOT_FOUND,
         "RD_UNSUPPORTED"
         | "RD_HOST_DISABLED"
@@ -1119,7 +1198,11 @@ pub fn run_rd_cli(args: &[String]) -> i32 {
             {
                 Ok(rt) => rt,
                 Err(err) => {
-                    print_err("INTERNAL_ERROR", &format!("runtime init failed: {err}"), None);
+                    print_err(
+                        "INTERNAL_ERROR",
+                        &format!("runtime init failed: {err}"),
+                        None,
+                    );
                     return EXIT_OTHER;
                 }
             };
@@ -1256,7 +1339,9 @@ pub fn run_rd_cli(args: &[String]) -> i32 {
                                         Some(p) => Ok(p),
                                         None => default_screenshot_path(fmt, frame_id),
                                     };
-                                    match dest.and_then(|p| write_screenshot_file(&p, &raw).map(|()| p)) {
+                                    match dest
+                                        .and_then(|p| write_screenshot_file(&p, &raw).map(|()| p))
+                                    {
                                         Ok(path) => {
                                             value["path"] = json!(path.to_string_lossy());
                                             if !screenshot_base64 {

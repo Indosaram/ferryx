@@ -1106,7 +1106,10 @@ impl MachineClient {
                 if mutating
                     && matches!(
                         err.code.as_str(),
-                        "TIMEOUT" | "HOST_UNAVAILABLE" | "NETWORK_ERROR" | "MACHINE_SERVICE_UNAVAILABLE"
+                        "TIMEOUT"
+                            | "HOST_UNAVAILABLE"
+                            | "NETWORK_ERROR"
+                            | "MACHINE_SERVICE_UNAVAILABLE"
                     ) =>
             {
                 Err(ClientError::local("OPERATION_OUTCOME_UNKNOWN"))

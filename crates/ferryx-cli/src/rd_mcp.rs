@@ -40,7 +40,9 @@ enum BoundedLine {
 
 fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> std::io::Result<BoundedLine> {
     let mut buf = Vec::new();
-    let n = reader.take((limit + 1) as u64).read_until(b'\n', &mut buf)?;
+    let n = reader
+        .take((limit + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
     if n == 0 {
         return Ok(BoundedLine::Eof);
     }
@@ -351,8 +353,14 @@ fn translate_tool_call(
                 Some("png") => RdAgentScreenshotFormat::Png,
                 Some(other) => return Err(format!("invalid format `{other}`").into()),
             };
-            let quality = args.get("quality").and_then(Value::as_u64).map(|v| v.clamp(1, 100) as u8);
-            let max_edge = args.get("max_edge").and_then(Value::as_u64).map(|v| v.min(3840) as u32);
+            let quality = args
+                .get("quality")
+                .and_then(Value::as_u64)
+                .map(|v| v.clamp(1, 100) as u8);
+            let max_edge = args
+                .get("max_edge")
+                .and_then(Value::as_u64)
+                .map(|v| v.min(3840) as u32);
             let crop = match args.get("crop") {
                 None | Some(Value::Null) => None,
                 Some(v) => Some(
@@ -401,7 +409,10 @@ fn translate_tool_call(
             action: RdAgentInputAction::MouseMove {
                 x: req_f32(args, "x")?,
                 y: req_f32(args, "y")?,
-                normalized: args.get("normalized").and_then(Value::as_bool).unwrap_or(false),
+                normalized: args
+                    .get("normalized")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             },
             lease_token,
         }),
@@ -415,7 +426,10 @@ fn translate_tool_call(
                     .and_then(Value::as_u64)
                     .map(|v| v.clamp(1, 10) as u32)
                     .unwrap_or(1),
-                normalized: args.get("normalized").and_then(Value::as_bool).unwrap_or(false),
+                normalized: args
+                    .get("normalized")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             },
             lease_token,
         }),
@@ -447,7 +461,10 @@ fn translate_tool_call(
                     .get("duration_ms")
                     .and_then(Value::as_u64)
                     .unwrap_or(200),
-                normalized: args.get("normalized").and_then(Value::as_bool).unwrap_or(false),
+                normalized: args
+                    .get("normalized")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             },
             lease_token,
         }),
@@ -457,7 +474,10 @@ fn translate_tool_call(
                 dy: req_f32(args, "dy")?,
                 x: opt_f32(args, "x")?,
                 y: opt_f32(args, "y")?,
-                normalized: args.get("normalized").and_then(Value::as_bool).unwrap_or(false),
+                normalized: args
+                    .get("normalized")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             },
             lease_token,
         }),
@@ -504,7 +524,10 @@ fn translate_tool_call(
             action: RdAgentInputAction::TypeText {
                 text: req_str(args, "text")?.to_owned(),
                 delay_ms: args.get("delay_ms").and_then(Value::as_u64).unwrap_or(20),
-                paste_mode: args.get("paste_mode").and_then(Value::as_bool).unwrap_or(false),
+                paste_mode: args
+                    .get("paste_mode")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             },
             lease_token,
         }),
@@ -563,9 +586,8 @@ pub fn run_rd_mcp_stdio(default_host: Option<String>) -> i32 {
 
     let controller_id = format!("mcp-{}", uuid::Uuid::new_v4());
     let controller_label = "ferryx-rd-mcp".to_owned();
-    let client = crate::daemon::DaemonClient::existing_only(
-        crate::daemon::daemon_restart_wait_from_env(),
-    );
+    let client =
+        crate::daemon::DaemonClient::existing_only(crate::daemon::daemon_restart_wait_from_env());
     let mut leases: HashMap<Option<String>, String> = HashMap::new();
     let mut host_aliases: HashMap<String, String> = HashMap::new();
 
@@ -598,7 +620,11 @@ pub fn run_rd_mcp_stdio(default_host: Option<String>) -> i32 {
         let req: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(err) => {
-                let _ = writeln!(stdout, "{}", rpc_error(Value::Null, PARSE_ERROR, err.to_string()));
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    rpc_error(Value::Null, PARSE_ERROR, err.to_string())
+                );
                 let _ = stdout.flush();
                 continue;
             }
@@ -608,7 +634,11 @@ pub fn run_rd_mcp_stdio(default_host: Option<String>) -> i32 {
             continue;
         };
         if !req.is_object() || req["jsonrpc"] != "2.0" || !req["method"].is_string() {
-            let _ = writeln!(stdout, "{}", rpc_error(id, INVALID_REQUEST, "invalid JSON-RPC request"));
+            let _ = writeln!(
+                stdout,
+                "{}",
+                rpc_error(id, INVALID_REQUEST, "invalid JSON-RPC request")
+            );
             let _ = stdout.flush();
             continue;
         }
@@ -642,7 +672,11 @@ pub fn run_rd_mcp_stdio(default_host: Option<String>) -> i32 {
             }),
             "tools/call" => {
                 let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
-                    let _ = writeln!(stdout, "{}", rpc_error(id, INVALID_PARAMS, "missing tool name"));
+                    let _ = writeln!(
+                        stdout,
+                        "{}",
+                        rpc_error(id, INVALID_PARAMS, "missing tool name")
+                    );
                     let _ = stdout.flush();
                     continue;
                 };
@@ -792,7 +826,11 @@ mod tests {
         assert_eq!(defs.len(), 24);
         for def in &defs {
             let props = def["inputSchema"]["properties"].as_object().unwrap();
-            assert!(props.contains_key("host"), "tool missing host prop: {}", def["name"]);
+            assert!(
+                props.contains_key("host"),
+                "tool missing host prop: {}",
+                def["name"]
+            );
         }
     }
 
@@ -811,7 +849,10 @@ mod tests {
         assert!(matches!(err, ToolTranslateError::InvalidParams(_)));
 
         let mut input = std::io::Cursor::new(b"1234567890\nok\n".to_vec());
-        assert!(matches!(read_bounded_line(&mut input, 5).unwrap(), BoundedLine::TooLarge));
+        assert!(matches!(
+            read_bounded_line(&mut input, 5).unwrap(),
+            BoundedLine::TooLarge
+        ));
         assert!(matches!(
             read_bounded_line(&mut input, 5).unwrap(),
             BoundedLine::Ok(ref line) if line == "ok\n"

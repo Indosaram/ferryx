@@ -2041,7 +2041,10 @@ fn rd_agent_error_response(status: StatusCode, code: &str, message: impl Into<St
             message: message.into(),
             retryable: matches!(
                 code,
-                "RD_SESSION_DISCONNECTED" | "RD_NO_FRAME" | "RD_HOST_UNAVAILABLE" | "RD_DRIVER_BUSY"
+                "RD_SESSION_DISCONNECTED"
+                    | "RD_NO_FRAME"
+                    | "RD_HOST_UNAVAILABLE"
+                    | "RD_DRIVER_BUSY"
             ),
             request_id: uuid::Uuid::new_v4().to_string(),
             details: serde_json::Map::new(),
@@ -2387,10 +2390,7 @@ mod tests {
             state.allow_microphone,
             "the microphone grant is on by default"
         );
-        assert!(
-            state.allow_agent_control,
-            "agent control is on by default"
-        );
+        assert!(state.allow_agent_control, "agent control is on by default");
         assert!(
             state.mic.is_some(),
             "this daemon reports its virtual microphone"
@@ -2416,7 +2416,8 @@ mod tests {
     }
 
     #[test]
-    fn host_settings_saved_before_microphones_default_microphone_and_agent_on_and_persist_changes() {
+    fn host_settings_saved_before_microphones_default_microphone_and_agent_on_and_persist_changes()
+    {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join(SETTINGS_FILE),
@@ -3827,7 +3828,9 @@ mod tests {
             fn get_latest_frame_nv12(&self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
                 Some((128, 64, Arc::new(vec![128; 128 * 64 * 3 / 2])))
             }
-            fn get_latest_frame_metadata(&self) -> Option<ferryx_rd_app::agent_input::FrameMetadata> {
+            fn get_latest_frame_metadata(
+                &self,
+            ) -> Option<ferryx_rd_app::agent_input::FrameMetadata> {
                 Some(ferryx_rd_app::agent_input::FrameMetadata {
                     frame_id: 42,
                     timestamp_ms: 1000,
@@ -3907,12 +3910,18 @@ mod tests {
 
             // Claim lease for caller A; caller B gets RD_DRIVER_BUSY.
             let claimed = host
-                .execute_agent_op(caller_a.clone(), RdAgentOp::DriverClaim { ttl_secs: Some(30) })
+                .execute_agent_op(
+                    caller_a.clone(),
+                    RdAgentOp::DriverClaim { ttl_secs: Some(30) },
+                )
                 .await
                 .expect("claim");
             let token = claimed["leaseToken"].as_str().unwrap().to_owned();
             let busy = host
-                .execute_agent_op(caller_b.clone(), RdAgentOp::DriverClaim { ttl_secs: Some(30) })
+                .execute_agent_op(
+                    caller_b.clone(),
+                    RdAgentOp::DriverClaim { ttl_secs: Some(30) },
+                )
                 .await
                 .unwrap_err();
             assert_eq!(busy.code, "RD_DRIVER_BUSY");
@@ -3991,9 +4000,7 @@ mod tests {
 
         #[tokio::test]
         async fn rd_agent_service_blocks_policy_and_lease_bypasses_and_emits_error_envelope() {
-            use ferryx_daemon_protocol::protocol::{
-                RdAgentInputAction, RdAgentOp,
-            };
+            use ferryx_daemon_protocol::protocol::{RdAgentInputAction, RdAgentOp};
 
             let dir = tempfile::tempdir().expect("tempdir");
             let host = Arc::new(RemoteDesktopHost::new(Some(dir.path().to_path_buf())));
@@ -4020,7 +4027,10 @@ mod tests {
             };
 
             let claimed = host
-                .execute_agent_op(caller_a.clone(), RdAgentOp::DriverClaim { ttl_secs: Some(30) })
+                .execute_agent_op(
+                    caller_a.clone(),
+                    RdAgentOp::DriverClaim { ttl_secs: Some(30) },
+                )
                 .await
                 .expect("claim");
             let token = claimed["leaseToken"].as_str().unwrap().to_owned();

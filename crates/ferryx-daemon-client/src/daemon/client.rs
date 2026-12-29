@@ -1679,7 +1679,9 @@ pub fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         // Turning the remote desktop host on probes capture and binds; the host bounds that at 30 s.
         DaemonRequest::RemoteDesktopHostSet { .. }
         | DaemonRequest::RemoteDesktopLocalPair { .. } => REMOTE_DESKTOP_SET_TIMEOUT,
-        DaemonRequest::RemoteDesktopAgent { .. } => DaemonClient::<()>::PAIRED_MUTATION_OUTER_TIMEOUT,
+        DaemonRequest::RemoteDesktopAgent { .. } => {
+            DaemonClient::<()>::PAIRED_MUTATION_OUTER_TIMEOUT
+        }
         DaemonRequest::ReferenceChat { .. } => REFERENCE_CHAT_REQUEST_TIMEOUT,
         DaemonRequest::ReferenceChatFile { .. } => REFERENCE_CHAT_FILE_REQUEST_TIMEOUT,
         // A mail method can be an SMTP send (lettre's own 10 s connect plus the DATA phase), an

@@ -1164,19 +1164,17 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                     let lease_key = match host.as_deref() {
                         None => None,
                         Some(raw) => {
-                            let canonical = self
-                                .daemon_client
-                                .paired_host_list()
-                                .await
-                                .ok()
-                                .and_then(|hosts| {
-                                    hosts.into_iter().find_map(|h| {
-                                        (h.host_id.eq_ignore_ascii_case(raw)
-                                            || h.machine_id.eq_ignore_ascii_case(raw)
-                                            || h.display_label.eq_ignore_ascii_case(raw))
-                                        .then_some(h.host_id)
-                                    })
-                                });
+                            let canonical =
+                                self.daemon_client.paired_host_list().await.ok().and_then(
+                                    |hosts| {
+                                        hosts.into_iter().find_map(|h| {
+                                            (h.host_id.eq_ignore_ascii_case(raw)
+                                                || h.machine_id.eq_ignore_ascii_case(raw)
+                                                || h.display_label.eq_ignore_ascii_case(raw))
+                                            .then_some(h.host_id)
+                                        })
+                                    },
+                                );
                             Some(canonical.unwrap_or_else(|| raw.to_owned()))
                         }
                     };
@@ -1289,10 +1287,7 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                         .await
                         .map_err(|err| {
                             let code = err.code.to_string();
-                            if matches!(
-                                code.as_str(),
-                                "RD_DRIVER_EXPIRED" | "RD_DRIVER_REQUIRED"
-                            ) {
+                            if matches!(code.as_str(), "RD_DRIVER_EXPIRED" | "RD_DRIVER_REQUIRED") {
                                 self.rd_leases.lock().remove(&lease_key);
                             }
                             ipc_to_mcp(err)

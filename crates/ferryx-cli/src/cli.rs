@@ -15137,9 +15137,7 @@ mod act_postcondition_cli_tests {
                     "rd" => {
                         saw_rd = true;
                         crate::cli::rd::parse_rd_cli(&rewritten).unwrap_or_else(|error| {
-                            panic!(
-                                "{skill_name} rd command failed to parse ({error}): {trimmed}"
-                            )
+                            panic!("{skill_name} rd command failed to parse ({error}): {trimmed}")
                         });
                     }
                     "mcp" => {
@@ -15169,11 +15167,13 @@ mod act_postcondition_cli_tests {
                             rewritten.push("--host".to_string());
                             rewritten.push(host);
                         }
-                        crate::agent_control::parse_agents_cli(&rewritten).unwrap_or_else(|error| {
-                            panic!(
+                        crate::agent_control::parse_agents_cli(&rewritten).unwrap_or_else(
+                            |error| {
+                                panic!(
                                 "{skill_name} agents command failed to parse ({error:?}): {trimmed}"
                             )
-                        });
+                            },
+                        );
                     }
                     "mail" => {
                         crate::cli::mail::parse_mail_cli(&rewritten, |_| Ok(String::new()))
@@ -15202,11 +15202,13 @@ mod act_postcondition_cli_tests {
                     }
                     "cloud" => {
                         #[cfg(feature = "cloud-host")]
-                        crate::cloud_host::cli::parse_cloud_cli(&rewritten).unwrap_or_else(|error| {
-                            panic!(
+                        crate::cloud_host::cli::parse_cloud_cli(&rewritten).unwrap_or_else(
+                            |error| {
+                                panic!(
                                 "{skill_name} cloud command failed to parse ({error}): {trimmed}"
                             )
-                        });
+                            },
+                        );
                     }
                     "remote" => {
                         parse_remote_cli(&rewritten).unwrap_or_else(|error| {

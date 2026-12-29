@@ -20,7 +20,11 @@ fn resolve_rd_cli_binary() -> PathBuf {
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if name == "ferryx" || name == "ferryx.exe" || name == "ferryx-cli" || name == "ferryx-cli.exe" {
+        if name == "ferryx"
+            || name == "ferryx.exe"
+            || name == "ferryx-cli"
+            || name == "ferryx-cli.exe"
+        {
             return exe;
         }
     }
@@ -56,11 +60,20 @@ pub fn build_rd_argv(action: &str, args: &Value) -> Result<Vec<String>> {
                 argv.push("--format".to_owned());
                 argv.push(fmt.to_owned());
             }
-            if let Some(edge) = args.get("maxEdge").or_else(|| args.get("max_edge")).and_then(Value::as_u64) {
+            if let Some(edge) = args
+                .get("maxEdge")
+                .or_else(|| args.get("max_edge"))
+                .and_then(Value::as_u64)
+            {
                 argv.push("--max-edge".to_owned());
                 argv.push(edge.to_string());
             }
-            if args.get("includeCursor").or_else(|| args.get("include_cursor")).and_then(Value::as_bool) == Some(false) {
+            if args
+                .get("includeCursor")
+                .or_else(|| args.get("include_cursor"))
+                .and_then(Value::as_bool)
+                == Some(false)
+            {
                 argv.push("--no-cursor".to_owned());
             }
             if args.get("base64").and_then(Value::as_bool) == Some(true) {
@@ -69,11 +82,19 @@ pub fn build_rd_argv(action: &str, args: &Value) -> Result<Vec<String>> {
         }
         "wait_change" => {
             argv.push("wait-change".to_owned());
-            if let Some(fid) = args.get("lastFrameId").or_else(|| args.get("last_frame_id")).and_then(Value::as_u64) {
+            if let Some(fid) = args
+                .get("lastFrameId")
+                .or_else(|| args.get("last_frame_id"))
+                .and_then(Value::as_u64)
+            {
                 argv.push("--last-frame-id".to_owned());
                 argv.push(fid.to_string());
             }
-            if let Some(ms) = args.get("timeoutMs").or_else(|| args.get("timeout_ms")).and_then(Value::as_u64) {
+            if let Some(ms) = args
+                .get("timeoutMs")
+                .or_else(|| args.get("timeout_ms"))
+                .and_then(Value::as_u64)
+            {
                 argv.push("--timeout-ms".to_owned());
                 argv.push(ms.to_string());
             }
@@ -128,8 +149,14 @@ pub fn build_rd_argv(action: &str, args: &Value) -> Result<Vec<String>> {
                 "release-all" | "release_all" => argv.push("release-all".to_owned()),
                 "click" | "move" => {
                     argv.push(kind.to_owned());
-                    let x = args.get("x").and_then(Value::as_f64).ok_or_else(|| HubError::message("x is required"))?;
-                    let y = args.get("y").and_then(Value::as_f64).ok_or_else(|| HubError::message("y is required"))?;
+                    let x = args
+                        .get("x")
+                        .and_then(Value::as_f64)
+                        .ok_or_else(|| HubError::message("x is required"))?;
+                    let y = args
+                        .get("y")
+                        .and_then(Value::as_f64)
+                        .ok_or_else(|| HubError::message("y is required"))?;
                     argv.push("--x".to_owned());
                     argv.push(x.to_string());
                     argv.push("--y".to_owned());
@@ -207,7 +234,9 @@ pub fn build_rd_argv(action: &str, args: &Value) -> Result<Vec<String>> {
                     argv.push("hotkey".to_owned());
                     argv.push("--".to_owned());
                     for k in keys {
-                        let s = k.as_str().ok_or_else(|| HubError::message("keys must be strings"))?;
+                        let s = k
+                            .as_str()
+                            .ok_or_else(|| HubError::message("keys must be strings"))?;
                         argv.push(s.to_owned());
                     }
                 }
@@ -218,7 +247,12 @@ pub fn build_rd_argv(action: &str, args: &Value) -> Result<Vec<String>> {
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| HubError::message("text is required"))?;
                     argv.push("type".to_owned());
-                    if args.get("pasteMode").or_else(|| args.get("paste_mode")).and_then(Value::as_bool) == Some(true) {
+                    if args
+                        .get("pasteMode")
+                        .or_else(|| args.get("paste_mode"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                    {
                         argv.push("--paste".to_owned());
                     }
                     argv.push("--".to_owned());
@@ -297,14 +331,27 @@ mod tests {
         .unwrap();
         assert_eq!(
             shot,
-            vec!["rd", "--host", "maho-win", "screenshot", "--format", "jpeg", "--max-edge", "1280"]
+            vec![
+                "rd",
+                "--host",
+                "maho-win",
+                "screenshot",
+                "--format",
+                "jpeg",
+                "--max-edge",
+                "1280"
+            ]
         );
         assert!(!is_mutating_rd_action("screenshot", &json!({})));
         assert!(!is_mutating_rd_action("clipboard", &json!({})));
         assert!(is_mutating_rd_action("clipboard", &json!({"text": "hi"})));
         assert!(is_mutating_rd_action("act", &json!({"kind": "click"})));
         assert_eq!(
-            build_rd_argv("act", &json!({"kind": "type", "text": "--json --host prod"})).unwrap(),
+            build_rd_argv(
+                "act",
+                &json!({"kind": "type", "text": "--json --host prod"})
+            )
+            .unwrap(),
             vec!["rd", "type", "--", "--json --host prod"]
         );
         assert_eq!(

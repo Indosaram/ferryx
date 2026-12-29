@@ -35,11 +35,8 @@ pub const RD_SERVER: McpServerSpec = McpServerSpec {
 };
 
 /// All Ferryx stdio MCP servers registered together by `ferryx-cli mcp register|unregister|status`.
-pub const UNIFIED_SERVERS: [McpServerSpec; 3] = [
-    BROWSER_SERVER,
-    mcp_register::VAULT_SERVER,
-    RD_SERVER,
-];
+pub const UNIFIED_SERVERS: [McpServerSpec; 3] =
+    [BROWSER_SERVER, mcp_register::VAULT_SERVER, RD_SERVER];
 
 /// `ferryx browser mcp <status|register|unregister>` and `ferryx-cli mcp <status|register|unregister>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
