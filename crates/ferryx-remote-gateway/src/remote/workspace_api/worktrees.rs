@@ -1249,7 +1249,9 @@ pub fn finish_agent_state_reset(
     use crate::machine_backend::AgentStateReset;
     match reset {
         AgentStateReset::RolePane => {}
-        AgentStateReset::Peer => state.agent_events.acknowledge(session_id),
+        AgentStateReset::Peer => {
+            state.agent_events.acknowledge(session_id);
+        }
         AgentStateReset::Local => {
             state.agent_events.acknowledge(session_id);
             state.agent_events.set_provider_session_id(session_id, None);
