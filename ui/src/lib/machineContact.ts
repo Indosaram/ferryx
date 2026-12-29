@@ -1,4 +1,4 @@
-import { isMachineUnreachable } from "./recoveryReasonCopy";
+import { isLoginRefused, isMachineUnreachable } from "./recoveryReasonCopy";
 import { toIpcError } from "./tauri";
 
 /**
@@ -12,6 +12,8 @@ import { toIpcError } from "./tauri";
 const awaited = new Map<string, string>();
 const answered = new Set<string>();
 const unreachable = new Set<string>();
+/** Machines that refused the last login of a request: every further one can lock the person out. */
+const loginRefused = new Set<string>();
 /** How often a machine did what it was asked; a refusal does not count. */
 const successes = new Map<string, number>();
 const listeners = new Set<() => void>();
@@ -34,6 +36,12 @@ export function noteMachineAsked(key: string, machineKey = key): void {
 }
 
 export function noteMachineAnswered(key: string): void {
+  loginRefused.delete(key);
+  notePaneAnswered(key);
+}
+
+/** A pane answered over a connection that may be older than a refused login, so it lifts no refusal. */
+export function notePaneAnswered(key: string): void {
   successes.set(key, machineSuccessCount(key) + 1);
   noteMachineHeard(key);
 }
@@ -65,9 +73,14 @@ export function noteMachineUnreachable(key: string): void {
 
 /** Records how a request to the machine failed: a refusal is an answer too. */
 export function noteMachineFailure(key: string, error: unknown): void {
-  if (isMachineUnreachable(toIpcError(error))) noteMachineUnreachable(key);
+  const failure = toIpcError(error);
+  if (isLoginRefused(failure)) loginRefused.add(key);
+  if (isMachineUnreachable(failure)) noteMachineUnreachable(key);
   else noteMachineHeard(key);
 }
+
+/** Whether Ferryx may log in to the machine by itself, as far as this window's own requests tell. */
+export const canAskMachine = (key: string): boolean => !loginRefused.has(key);
 
 /** Whether the machine was asked and has not answered once since this window started. */
 export const isMachineAwaited = (key: string): boolean => awaited.has(key);
@@ -89,6 +102,7 @@ export function resetMachineContactForTests(): void {
   awaited.clear();
   answered.clear();
   unreachable.clear();
+  loginRefused.clear();
   successes.clear();
   notify();
 }

@@ -88,6 +88,14 @@ const MACHINE_UNREACHABLE_CODES = new Set(["TIMEOUT", "HOST_UNAVAILABLE", "PAIRE
 // What ssh itself prints, always in English, when it never got a session.
 const SSH_NO_ANSWER = /Connection (?:refused|timed out|reset|closed)|No route to host|(?:Network|Host) is (?:unreachable|down)|Could not resolve hostname|kex_exchange_identification|banner exchange/i;
 
+const SSH_LOGIN_REFUSED = /permission denied \(|too many authentication failures|host key verification failed|remote host identification has changed/i;
+
+/** Whether an SSH login was refused, by the rule of the daemon (`ferryx_ssh::tunnel::is_login_refused`). */
+export function isLoginRefused(error: MachineError): boolean {
+  const { stage, exitCode, stderr } = error.details ?? {};
+  return stage === "authentication" || (exitCode === 255 && typeof stderr === "string" && SSH_LOGIN_REFUSED.test(stderr));
+}
+
 /** Whether the machine could not be reached at all, unlike one that answered and refused. */
 export function isMachineUnreachable(error: MachineError): boolean {
   if (MACHINE_UNREACHABLE_CODES.has(error.code)) return true;

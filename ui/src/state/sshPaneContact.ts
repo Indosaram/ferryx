@@ -1,82 +1,129 @@
-import { noteMachineAnswered, noteMachineFailure, noteMachineInUse, noteMachineUnreachable, sshMachineKey, subscribeMachineContact } from "../lib/machineContact";
-import { isPaneEnded, isPaneEndedByOwner } from "../lib/paneContinuity";
+import { canAskMachine, isMachineOffline, machineSuccessCount, noteMachineAnswered, noteMachineFailure, noteMachineInUse, noteMachineUnreachable, notePaneAnswered, sshMachineKey, subscribeMachineContact } from "../lib/machineContact";
+import { isPaneEndedByOwner, isRemoteSessionGoneCode } from "../lib/paneContinuity";
 import type { RegisteredProject, TerminalSession } from "../lib/types";
 import { getWorkspaceSnapshot, subscribeWorkspaceSnapshots } from "./workspaceSnapshotCache";
 
-/** Failures of the way to a machine, or of the local daemon that no longer knows the pane. */
-const NOT_FROM_MACHINE: readonly NonNullable<TerminalSession["remoteFailure"]>["kind"][] = ["network", "transport", "missing"];
+/** How long panes that still wait after their machine answered have to reconnect before they count as lost again. */
+export const STILL_WAITING_MS = 5_000;
 
 /**
- * Whether the machine itself said what became of a pane that had lost its connection: its program
- * is over, it could not be restored, or the machine refuses it. Any of these is an answer.
+ * Whether this pane holds an answer that only its machine can have given. The local daemon also
+ * reports panes as disconnected on its own, for example when no connection runs for one
+ * (`OWNER_UNAVAILABLE`) or its login was replaced (`PAIRED_HOST_STALE_GENERATION`), so a failure
+ * that is not known to come from the machine proves nothing.
  */
 function hasMachineSpoken(session: TerminalSession): boolean {
-  // A running pane that was restored keeps the notice of its earlier interruption.
-  if (isPaneEndedByOwner(session) || (session.lifecycle === "exited" && isPaneEnded(session.continuity))) return true;
-  if (session.remoteFailure && NOT_FROM_MACHINE.includes(session.remoteFailure.kind)) return false;
-  return session.remoteConnectionState === "expired" || session.remoteFailure?.kind === "expired" ||
-    (session.remoteConnectionState === "disconnected" && session.remoteFailure != null);
+  // The machine's own record. An end that may be taken back is also derived from the local list.
+  if (isPaneEndedByOwner(session) && !session.continuity?.mayReturn) return true;
+  const failure = session.remoteFailure;
+  // An exit is the only end that is told without a failure.
+  if (!failure) return session.remoteConnectionState === "expired";
+  // `missing` is the local daemon's word that it does not know the pane.
+  if (failure.kind === "missing") return false;
+  return isRemoteSessionGoneCode(failure.message) || failure.message === "CONTROL_CONFLICT";
 }
 
 /**
- * SSH panes notice first that their machine went away or came back. A machine is lost when a
- * project's connected panes are all reconnecting; panes restored at start say nothing yet. The
- * connection of a program that ends breaks before its end is told, so any answer about a lost pane
- * takes the loss back. When the lost panes leave without one, such as a closed tab, nothing is left
- * to tell whether the machine is there, so it is asked with `listWorktrees`.
+ * SSH panes notice first that their machine went away or came back. A machine is lost when a pane
+ * there drops and none is connected; panes restored at start say nothing yet. The connection of a
+ * program that ends breaks before its end is told, so the machine's answer about a lost pane takes
+ * the loss back. When no lost pane waits for the machine any more, such as after a closed tab, the
+ * machine is asked once with `listWorktrees`.
  */
 export function watchSshPaneContact(
   listProjects: () => readonly RegisteredProject[],
   listWorktrees: (workspaceId: string) => Promise<unknown>,
 ): () => void {
   let stopped = false;
+  // All by machine, because projects share one; a pane is named with its project.
   const connected = new Map<string, ReadonlySet<string>>();
   const lost = new Map<string, ReadonlySet<string>>();
-  const ask = (workspaceId: string, key: string) => {
-    // A pane lost since then tells more than an answer to the older question.
-    const settle = (note: () => void) => { if (!stopped && !lost.has(workspaceId)) note(); };
-    listWorktrees(workspaceId).then(
-      () => settle(() => noteMachineAnswered(key)),
-      (error: unknown) => settle(() => noteMachineFailure(key, error)),
-    );
+  /** Panes lost before the machine's last answer, until they count again. */
+  const excused = new Map<string, { panes: ReadonlySet<string>; timer: ReturnType<typeof setTimeout> }>();
+  const losses = new Map<string, number>();
+  /** The loss each machine was last asked about. */
+  const asked = new Map<string, number>();
+
+  const endExcuse = (key: string) => {
+    clearTimeout(excused.get(key)?.timer);
+    excused.delete(key);
+  };
+  const excuseLost = (key: string) => {
+    const panes = new Set([...(excused.get(key)?.panes ?? []), ...(lost.get(key) ?? [])]);
+    endExcuse(key);
+    lost.delete(key);
+    excused.set(key, { panes, timer: setTimeout(() => { excused.delete(key); read(); }, STILL_WAITING_MS) });
+  };
+  const ask = (key: string, workspaceId: string) => {
+    const loss = losses.get(key) ?? 0;
+    if (asked.get(key) === loss || !canAskMachine(key)) return;
+    asked.set(key, loss);
+    const successCount = machineSuccessCount(key);
+    // What any project of the machine learned since then is newer than this answer.
+    const isCurrent = () => !stopped && losses.get(key) === loss && machineSuccessCount(key) === successCount;
+    listWorktrees(workspaceId).then(() => {
+      if (!isCurrent()) return;
+      excuseLost(key);
+      noteMachineAnswered(key);
+    }, (error: unknown) => {
+      if (!isCurrent()) return;
+      noteMachineFailure(key, error);
+      if (!isMachineOffline(key)) excuseLost(key);
+    });
   };
   const read = () => {
-    for (const project of listProjects()) {
-      if (project.target?.kind !== "ssh") continue;
-      const key = sshMachineKey(project.target.hostId);
-      const sessions = Object.values(getWorkspaceSnapshot(project.workspaceId)?.sessions ?? {});
-      const idsIn = (state: TerminalSession["remoteConnectionState"]) => sessions
-        .filter((session) => session.backendSessionId && session.lifecycle !== "exited" && session.remoteConnectionState === state)
-        .map((session) => session.id);
-      const seen = connected.get(project.workspaceId);
-      const known = lost.get(project.workspaceId);
-      const up = idsIn("connected");
+    const machines = new Map<string, { firstProject: string; panes: { workspaceId: string; pane: string; session: TerminalSession }[] }>();
+    for (const { workspaceId, target } of listProjects()) {
+      if (target?.kind !== "ssh") continue;
+      const key = sshMachineKey(target.hostId);
+      const machine = machines.get(key) ?? { firstProject: workspaceId, panes: [] };
+      machine.panes.push(...Object.values(getWorkspaceSnapshot(workspaceId)?.sessions ?? {})
+        .map((session) => ({ workspaceId, pane: JSON.stringify([workspaceId, session.id]), session })));
+      machines.set(key, machine);
+    }
+    for (const [key, { firstProject, panes }] of machines) {
+      const panesIn = (state: TerminalSession["remoteConnectionState"]) => panes
+        .filter(({ session }) => session.backendSessionId && session.lifecycle !== "exited" && session.remoteConnectionState === state)
+        .map(({ pane }) => pane);
+      const seen = connected.get(key);
+      const known = lost.get(key);
+      const up = panesIn("connected");
       if (up.length > 0) {
-        connected.set(project.workspaceId, new Set([...(seen ?? []), ...up]));
-        lost.delete(project.workspaceId);
-        if (seen && !known) noteMachineInUse(key);
-        else noteMachineAnswered(key);
+        const isNews = known !== undefined || up.some((pane) => !seen?.has(pane));
+        connected.set(key, new Set([...(seen ?? []), ...up]));
+        lost.delete(key);
+        endExcuse(key);
+        if (isNews) notePaneAnswered(key);
+        else noteMachineInUse(key);
         continue;
       }
-      const down = idsIn("reconnecting").filter((id) => seen?.has(id));
-      if (down.some((id) => !known?.has(id))) {
-        lost.set(project.workspaceId, new Set([...(known ?? []), ...down]));
+      const waiting = panesIn("reconnecting").filter((pane) => seen?.has(pane));
+      const dropped = waiting.filter((pane) => !known?.has(pane) && !excused.get(key)?.panes.has(pane));
+      if (dropped.length > 0) {
+        lost.set(key, new Set([...(known ?? []), ...dropped]));
+        losses.set(key, (losses.get(key) ?? 0) + 1);
         noteMachineUnreachable(key);
         continue;
       }
       if (!known) continue;
-      const hasAnswer = sessions.some((session) => known.has(session.id) && !down.includes(session.id) && hasMachineSpoken(session));
-      if (!hasAnswer && down.length > 0) continue;
-      // Panes that still wait stay known, so only another loss counts from here.
-      if (down.length > 0) lost.set(project.workspaceId, new Set(down));
-      else lost.delete(project.workspaceId);
-      if (hasAnswer) noteMachineAnswered(key);
-      else ask(project.workspaceId, key);
+      if (panes.some(({ pane, session }) => known.has(pane) && !waiting.includes(pane) && hasMachineSpoken(session))) {
+        excuseLost(key);
+        notePaneAnswered(key);
+      } else if (!waiting.some((pane) => known.has(pane))) {
+        // Something else, such as a listing, has reached the machine since.
+        if (!isMachineOffline(key)) lost.delete(key);
+        else ask(key, panes.find(({ pane }) => known.has(pane))?.workspaceId ?? firstProject);
+      }
     }
   };
   read();
   const stopSnapshots = subscribeWorkspaceSnapshots(read);
   // A listing can fail while the panes say nothing new.
   const stopContact = subscribeMachineContact(read);
-  return () => { stopped = true; stopSnapshots(); stopContact(); };
+  return () => {
+    stopped = true;
+    for (const key of [...excused.keys()]) endExcuse(key);
+    stopSnapshots();
+    stopContact();
+  };
 }

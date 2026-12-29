@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { isMachineOffline, noteMachineFailure, onMachineReturned, resetMachineContactForTests, sshMachineKey } from "../lib/machineContact";
+import { isMachineOffline, noteMachineAnswered, noteMachineFailure, onMachineReturned, resetMachineContactForTests, sshMachineKey } from "../lib/machineContact";
 import { OWNER_ENDED_REASON } from "../lib/paneContinuity";
 import { pairedRecoveryStatus } from "../lib/sshRecovery";
 import type { PairedSessionStatus, RegisteredProject, TerminalSession } from "../lib/types";
-import { watchSshPaneContact } from "./sshPaneContact";
+import { deferred } from "../mail/app/test/deferred";
+import { STILL_WAITING_MS, watchSshPaneContact } from "./sshPaneContact";
 import { clearWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
 import { createInitialState, workspaceReducer, type WorkspaceAction, type WorkspaceState } from "./workspaceStore";
 
@@ -12,7 +13,7 @@ const noAnswer = { code: "IO_ERROR", message: "SSH operation timed out", details
 const listWorktrees = vi.fn<(workspaceId: string) => Promise<unknown>>();
 let stop = () => {};
 beforeEach(() => { listWorktrees.mockReset().mockRejectedValue(noAnswer); });
-afterEach(() => { stop(); clearWorkspaceSnapshot(); resetMachineContactForTests(); });
+afterEach(() => { stop(); vi.useRealTimers(); clearWorkspaceSnapshot(); resetMachineContactForTests(); });
 
 function show(...states: NonNullable<TerminalSession["remoteConnectionState"]>[]) {
   const sessions = Object.fromEntries(states.map((remoteConnectionState, index) =>
@@ -165,4 +166,107 @@ it("says nothing about a machine whose pane had ended before the first contact",
   show("expired");
   expect(isMachineOffline(sshMachineKey("build"))).toBe(false);
   expect(listWorktrees).not.toHaveBeenCalled();
+});
+
+it.each([
+  "OWNER_UNAVAILABLE", "PAIRED_HOST_STALE_GENERATION", "STALE_GENERATION", "PAIRED_HOST_UNAUTHORIZED",
+  "PAIRED_HOST_WRONG_MACHINE", "A_CODE_OF_A_LATER_VERSION",
+])("keeps an unreachable machine offline, without flicker, when the local daemon reports %s", (code) => {
+  const returned = vi.fn();
+  const stopReturned = onMachineReturned(returned);
+  stop = watchSshPaneContact(() => [project], listWorktrees);
+  const only = openOnlyPane();
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    only.apply(status({ state: "reconnecting" }));
+    expect(isMachineOffline(sshMachineKey("build"))).toBe(true);
+    only.apply(status({ state: "disconnected", failure: refused(code) }));
+    expect(isMachineOffline(sshMachineKey("build"))).toBe(true);
+  }
+  expect(returned).not.toHaveBeenCalled();
+  // One question per loss, or every attempt would be another login.
+  expect(listWorktrees).toHaveBeenCalledTimes(1);
+  stopReturned();
+});
+
+it("clears the sign when the machine answers the question a local failure left open", async () => {
+  const answer = Promise.resolve([]);
+  listWorktrees.mockReturnValue(answer);
+  stop = watchSshPaneContact(() => [project], listWorktrees);
+  const only = openOnlyPane();
+  only.apply(status({ state: "reconnecting" }));
+  only.apply(status({ state: "disconnected", failure: refused("PAIRED_HOST_STALE_GENERATION") }));
+  await answer;
+  expect(isMachineOffline(sshMachineKey("build"))).toBe(false);
+});
+
+it("counts a pane as lost again when it still waits a while after another one's end", () => {
+  vi.useFakeTimers();
+  stop = watchSshPaneContact(() => [project], listWorktrees);
+  const isOffline = () => isMachineOffline(sshMachineKey("build"));
+  show("connected", "connected");
+  show("reconnecting", "reconnecting");
+  show("expired", "reconnecting");
+  vi.advanceTimersByTime(STILL_WAITING_MS - 1);
+  expect(isOffline()).toBe(false);
+  vi.advanceTimersByTime(1);
+  expect(isOffline()).toBe(true);
+  show("expired", "connected");
+  expect(isOffline()).toBe(false);
+});
+
+it("does not count a pane that reconnected after another one's end", () => {
+  vi.useFakeTimers();
+  stop = watchSshPaneContact(() => [project], listWorktrees);
+  show("connected", "connected");
+  show("reconnecting", "reconnecting");
+  show("expired", "reconnecting");
+  show("expired", "connected");
+  vi.advanceTimersByTime(STILL_WAITING_MS);
+  expect(isMachineOffline(sshMachineKey("build"))).toBe(false);
+});
+
+const other: RegisteredProject = { ...project, workspaceId: "ssh:other", repoRoot: "/srv/other", gitRoot: "/srv/other" };
+const showOther = (remoteConnectionState: NonNullable<TerminalSession["remoteConnectionState"]>) =>
+  setWorkspaceSnapshot(other.workspaceId, { sessions: {
+    "pane-0": { id: "pane-0", backendSessionId: "daemon-session:other", lifecycle: "running", remoteConnectionState },
+  } } as unknown as WorkspaceState);
+
+it("ignores an old listing of one project once a pane of another project on the same machine is lost", async () => {
+  const listing = deferred<unknown>();
+  listWorktrees.mockReturnValue(listing.promise);
+  stop = watchSshPaneContact(() => [project, other], listWorktrees);
+  show("connected");
+  show("reconnecting");
+  show();
+  expect(listWorktrees).toHaveBeenCalledExactlyOnceWith(project.workspaceId);
+  showOther("connected");
+  showOther("reconnecting");
+  listing.resolve([]);
+  await listing.promise;
+  expect(isMachineOffline(sshMachineKey("build"))).toBe(true);
+});
+
+it("ignores a listing that failed after the machine had answered something else", async () => {
+  const listing = deferred<unknown>();
+  listWorktrees.mockReturnValue(listing.promise);
+  stop = watchSshPaneContact(() => [project], listWorktrees);
+  show("connected");
+  show("reconnecting");
+  show();
+  noteMachineAnswered(sshMachineKey("build"));
+  listing.reject(noAnswer);
+  await listing.promise.catch(() => undefined);
+  expect(isMachineOffline(sshMachineKey("build"))).toBe(false);
+});
+
+it("does not log in by itself after a refused login until a request of the person gets through", () => {
+  stop = watchSshPaneContact(() => [project], listWorktrees);
+  const key = sshMachineKey("build");
+  const closeLostPane = () => { show("connected"); show("reconnecting"); show(); };
+  noteMachineFailure(key, { code: "IO_ERROR", message: "failed", details: { exitCode: 255, stderr: "Permission denied (publickey)." } });
+  closeLostPane();
+  expect(listWorktrees).not.toHaveBeenCalled();
+  noteMachineAnswered(key);
+  closeLostPane();
+  expect(listWorktrees).toHaveBeenCalledTimes(1);
 });
