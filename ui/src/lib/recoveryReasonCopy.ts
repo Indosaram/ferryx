@@ -61,8 +61,9 @@ function sshInstallFailureReason(details: Record<string, unknown> | undefined): 
   const known = typeof details?.stage === "string" ? SSH_INSTALL_STAGE_COPY[details.stage] : undefined;
   if (known) return known;
   const stderr = typeof details?.stderrTail === "string" ? details.stderrTail : "";
-  const cause = stderr.split("\n").map((line) => line.trim()).filter((line) => line.startsWith("Error: ")).at(-1);
-  return `Ferryx couldn't be installed on this machine${cause ? `: ${cause.slice("Error: ".length)}` : "."}`;
+  const lines = stderr.split("\n").map((line) => line.trim()).filter(Boolean);
+  const cause = lines.filter((line) => line.startsWith("Error: ")).at(-1)?.slice("Error: ".length) ?? lines.at(-1);
+  return `Ferryx couldn't be installed on this machine${cause ? `: ${cause}` : "."}`;
 }
 
 /**

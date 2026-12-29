@@ -203,6 +203,7 @@ const workspace = {
   adoptBrowserSession: vi.fn().mockReturnValue("adopted-tab-1"),
   dispatchWorkspaceAction: vi.fn(),
   reportRuntimeError: vi.fn(),
+  runtimeError: null as { code: string; message: string; details: Record<string, unknown> } | null,
   storeState: {
     activeWorktreePath: "/repo/main" as string | null,
     layout: {
@@ -395,7 +396,7 @@ vi.mock("./state/workspaceRuntime", () => ({
   useWorkspaceRuntime: () => ({
     refreshWorktrees: workspace.refreshWorktrees,
     reportRuntimeError: workspace.reportRuntimeError,
-    runtimeError: null,
+    runtimeError: workspace.runtimeError,
   }),
 }));
 
@@ -672,6 +673,7 @@ afterEach(() => {
 describe("App project workspace flow", () => {
   beforeEach(() => {
     workspace.storeState = JSON.parse(JSON.stringify(defaultStoreState));
+    workspace.runtimeError = null;
     resetWorkspaceRestore();
     const storeActivity = workspaceActivityDouble(() => workspace.storeState as never);
     storeSpy = vi.spyOn(workspaceStoreModule, "useWorkspaceStore").mockImplementation((() => ({
@@ -971,6 +973,21 @@ describe("App project workspace flow", () => {
     expect(native.registerProject).toHaveBeenCalledWith({ workspaceId: "heal-unit-a", repoPath: "/repo/heal-unit-a" });
     expect(native.registerProject).toHaveBeenCalledWith({ workspaceId: "heal-unit-b", repoPath: "/repo/heal-unit-b" });
     expect(native.registerProject).not.toHaveBeenCalledWith(expect.objectContaining({ workspaceId: "default" }));
+  });
+
+  it("reports a runtime error in plain words, without its code or details", async () => {
+    workspace.runtimeError = {
+      code: "SSH_NODE_INSTALL_FAILED",
+      message: "Installing Ferryx over SSH failed during install",
+      details: { stage: "install", exitCode: 126, stderrTail: "refused by the server\n" },
+    };
+    toastMocks.error.mockClear();
+    render(<App />);
+    const text = "Ferryx couldn't be installed on this machine: refused by the server";
+    await vi.waitFor(() => expect(toastMocks.error).toHaveBeenCalledWith(text, expect.anything()));
+    const options = toastMocks.error.mock.calls.find(([title]) => title === text)?.[1];
+    expect(options).not.toHaveProperty("description");
+    expect(options.action.label).toBe("Copy");
   });
 
   it("shows a retryable error when a stored project fails to register at startup", async () => {

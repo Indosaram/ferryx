@@ -85,7 +85,7 @@ export function sessionPersistenceKey(sessions: Record<string, TerminalSession>)
   return Object.entries(sessions)
     .map(
       ([id, session]) =>
-        `${id}:${session.backendSessionId ?? ""}:${session.lastBackendSessionId ?? ""}:${session.daemonEpoch ?? ""}:${session.incarnation ?? ""}:${getSessionProcessState(session)}:${session.lifecycle}:${session.agentType ?? ""}:${session.providerSession?.key ?? ""}:${session.providerSession?.id ?? ""}:${session.providerSession?.launcher ?? ""}:${session.providerSession?.transcriptPath ?? ""}:${session.ownerSessionId ?? ""}:${JSON.stringify(localSplitIntent(session) ?? null)}:${JSON.stringify(session.attachTuple ?? null)}`,
+        `${id}:${session.recoveryState?.phase === "startFailed" ? session.recoveryState.reason : ""}:${session.backendSessionId ?? ""}:${session.lastBackendSessionId ?? ""}:${session.daemonEpoch ?? ""}:${session.incarnation ?? ""}:${getSessionProcessState(session)}:${session.lifecycle}:${session.agentType ?? ""}:${session.providerSession?.key ?? ""}:${session.providerSession?.id ?? ""}:${session.providerSession?.launcher ?? ""}:${session.providerSession?.transcriptPath ?? ""}:${session.ownerSessionId ?? ""}:${JSON.stringify(localSplitIntent(session) ?? null)}:${JSON.stringify(session.attachTuple ?? null)}`,
     )
     .join(",");
 }
@@ -473,6 +473,7 @@ export function serializeWorkspaceState(
       agentSessionId: sess.agentSessionId ?? null,
       providerSession: sess.providerSession ?? null,
       ...(sess.ownerSessionId ? { ownerSessionId: sess.ownerSessionId } : {}),
+      ...(sess.recoveryState?.phase === "startFailed" ? { startFailure: sess.recoveryState.reason } : {}),
       ...(sess.continuity?.reason === OWNER_ENDED_REASON ? { continuity: sess.continuity } : {}),
       recentScrollback: getSessionRecentScrollback(id),
       createdAt,
@@ -965,6 +966,13 @@ export function deserializeWorkspaceState(
       reconnectRequestId: null,
       ...(isRemoteGone
         ? {}
+        : isSshSession && !persistedBackendSessionId
+        // No backend was ever saved: nothing runs that an older version could have started.
+        ? {
+            lifecycle: "exited" as const,
+            remoteConnectionState: "disconnected" as const,
+            recoveryState: { phase: "startFailed" as const, reason: sess.startFailure ?? "No terminal was started here." },
+          }
         : isSshSession || isPairedSession
         ? { remoteConnectionState: persistedBackendSessionId ? "reconnecting" : "legacyLost" }
         : isBlockedConflict
