@@ -3042,6 +3042,9 @@ pub fn classify_screen(
         detection.as_ref().map(|found| found.state),
         open.is_some(),
     );
+    let knows_ready_input = agent
+        .as_deref()
+        .is_some_and(|agent| engine.knows_ready_input(agent));
     if quiet_elapsed
         && status.source != AgentStateSource::Provider
         && open.is_none()
@@ -3052,13 +3055,19 @@ pub fn classify_screen(
             status.state,
             AgentControlState::Blocked | AgentControlState::Idle
         )
-        && !agent
-            .as_deref()
-            .is_some_and(|agent| engine.knows_ready_input(agent))
-        && !asks_before_work(text)
+        && !knows_ready_input
     {
         status.state = AgentControlState::Idle;
         status.source = AgentStateSource::Screen;
+    }
+    // MINOR 9: whatever else its screen matched, a login or update screen of an agent that cannot
+    // show its ready input is no ready input.
+    if status.state == AgentControlState::Idle
+        && status.source != AgentStateSource::Provider
+        && !knows_ready_input
+        && asks_before_work(text)
+    {
+        status.state = AgentControlState::Unknown;
     }
     let revision = ferryx_remote_chat::screen::reference_screen_revision(cols, rows, text);
     // A dialog only the terminal can answer is still its own prompt and episode.
