@@ -1853,25 +1853,25 @@ async fn a_spend_offer_in_a_hub_pane_is_refused_and_recorded_never_answered_or_c
 /// the card recommending No. With nobody as owner it is declined (No) and the turn goes on.
 #[tokio::test]
 async fn a_spend_offer_in_the_supervisors_pane_goes_to_the_owner_or_is_declined_without_one() {
-    let fixture = fixture().await;
-    hub_opened(&fixture.pool).await;
-    owner_set(&fixture.pool).await;
+    let owned = fixture().await;
+    hub_opened(&owned.pool).await;
+    owner_set(&owned.pool).await;
     for n in 0..3 {
         let prompt = spend_offer(&format!("t{n}"));
-        fixture
+        owned
             .autonomy
             .observe(&session(Some(prompt.clone())))
             .await;
-        fixture
+        owned
             .autonomy
             .owner_answered("s1", &prompt.prompt_id, 0)
             .await;
     }
-    fixture
+    owned
         .autonomy
         .observe(&session(Some(spend_offer("p4"))))
         .await;
-    let calls = fixture.control.calls();
+    let calls = owned.control.calls();
     assert!(
         calls.iter().all(|call| !call.starts_with("answer")),
         "nobody answers it for the owner: {calls:?}"
@@ -1880,7 +1880,7 @@ async fn a_spend_offer_in_the_supervisors_pane_goes_to_the_owner_or_is_declined_
         calls.iter().all(|call| !call.starts_with("stop")),
         "the turn waits on the owner: {calls:?}"
     );
-    let open = fixture
+    let open = owned
         .autonomy
         .escalation_source()
         .pending()
@@ -1890,7 +1890,7 @@ async fn a_spend_offer_in_the_supervisors_pane_goes_to_the_owner_or_is_declined_
     assert_eq!(open[0].prompt.prompt_id, "p4");
     assert_eq!(open[0].prompt.options, ["Yes, purchase credits", "No"]);
     assert_eq!(open[0].recommended_index, Some(1), "the card recommends No");
-    assert!(fixture.frames.count("decision mac:s1 open") >= 1);
+    assert!(owned.frames.count("decision mac:s1 open") >= 1);
 
     let ownerless = fixture().await;
     hub_opened(&ownerless.pool).await;
