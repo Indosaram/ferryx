@@ -1,25 +1,28 @@
 //! Automatic retry of goals held for a configuration launch failure (plan todo 4): a launch
 //! refused for a setup cause is retried once the cause clears, at most three times, never for
 //! another cause, and never twice at once. Time is never waited on: the cooldown is passed by
-//! back-dating the stored retry record.
+//! back-dating the stored retry record. Local work runs in the run queue now, which waits on a
+//! missing agent with the reason (`run_queue_tests`); the holds retried here are those earlier
+//! builds left in stores and those the backlog starter writes.
 use std::sync::Arc;
 
 use sqlx::SqlitePool;
 
-use ferryx_hub::agent_control::{FixedLauncher, RecordingControl, AGENT_LAUNCH_UNAVAILABLE};
+use ferryx_hub::agent_control::{AgentOp, RecordingControl, AGENT_LAUNCH_UNAVAILABLE};
 use ferryx_hub::goals::contract::RequirementSpec;
 use ferryx_hub::goals::types::SendOutcome;
 use ferryx_hub::supervisor::admission::{
     submit_work, ActorContext, OperationClass, OwnerChoices, SubmitOutcome, SubmitWork,
 };
 use ferryx_hub::supervisor::dispatcher::{
-    DispatchResult, Dispatcher, LAUNCH_FAILED_CONFIG, LEGACY_WORKSPACE_LAUNCH_FAILURE,
+    DispatchResult, LAUNCH_FAILED_CONFIG, LEGACY_WORKSPACE_LAUNCH_FAILURE,
 };
 use ferryx_hub::supervisor::goal_report::{report_key, retry_key, setup_wait_key};
 use ferryx_hub::supervisor::obligations::{holding_line, GoalProgress, OwnerLanguage};
 use ferryx_hub::supervisor::{
-    auto_retry_count, bind_project_host, config_failures_due, create_project, current_launch_hold,
-    ensure_identity, goal_of, launch_hold, requeue_after_launch_failure, transition_goal,
+    auto_retry_count, bind_project_host, claim_dispatch, config_failures_due,
+    confirm_claim_before_transmit, create_project, current_launch_hold, ensure_identity,
+    execution_binding_of, goal_of, launch_hold, requeue_after_launch_failure, transition_goal,
     ChannelProvider, LaunchHold, RunState, SupervisorError, AUTO_RETRY_LIMIT,
 };
 
@@ -101,39 +104,56 @@ async fn admit(pool: &SqlitePool, message_id: &str) -> String {
     }
 }
 
-fn refusing_launcher() -> Arc<FixedLauncher> {
-    Arc::new(FixedLauncher::without_agent(
-        PANE,
-        format!("{AGENT_LAUNCH_UNAVAILABLE}: no coding agent is installed"),
-    ))
-}
-
+/// The dispatcher of `HOST`, typing a retried goal into `PANE`.
 fn dispatcher(
     pool: &SqlitePool,
     control: Arc<RecordingControl>,
-    launcher: Arc<FixedLauncher>,
-) -> Dispatcher {
-    Dispatcher::new(
-        pool.clone(),
-        ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        control,
-        launcher,
-        HOST,
-    )
+) -> super::pane_dispatch::PaneDispatcher {
+    super::pane_dispatch::PaneDispatcher::new(pool, control, HOST, PANE)
 }
 
-/// Drains once with a launcher that refuses for a setup cause; the goal ends degraded with
-/// [`LAUNCH_FAILED_CONFIG`].
-async fn fail_for_config(dispatcher: &Dispatcher) {
-    let results = dispatcher.drain().await;
-    assert!(
-        matches!(
-            &results[..],
-            [DispatchResult::Held { state: RunState::Degraded, detail, .. }]
-                if detail.starts_with(&format!("{LAUNCH_FAILED_CONFIG}:"))
-        ),
-        "{results:?}"
+/// Holds the goal's ready intent as a refused launch does: claimed, the goal degraded with
+/// `detail`, the claim released.
+async fn hold_launch(pool: &SqlitePool, goal_id: &str, detail: &str) {
+    let runtime = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
+    let request_id: String = sqlx::query_scalar(
+        "SELECT request_id FROM supervisor_dispatches WHERE goal_id = ? AND state = 'ready'",
+    )
+    .bind(goal_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let revision = goal_of(pool, goal_id).await.unwrap().unwrap().revision;
+    let generation = execution_binding_of(pool, goal_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .generation;
+    let claimed = claim_dispatch(pool, &runtime, &request_id, revision, generation)
+        .await
+        .unwrap();
+    transition_goal(
+        pool,
+        &runtime,
+        goal_id,
+        claimed.goal_revision,
+        RunState::Dispatching,
+        RunState::Degraded,
+        Some(detail),
+    )
+    .await
+    .unwrap();
+    // The goal moved, so the confirm call releases the claim.
+    let _ = confirm_claim_before_transmit(pool, &runtime, &request_id).await;
+}
+
+/// Holds the goal for a setup cause: no coding agent is installed.
+async fn fail_for_config(pool: &SqlitePool, goal_id: &str) {
+    let detail = format!(
+        "{LAUNCH_FAILED_CONFIG}: {AGENT_LAUNCH_UNAVAILABLE}: no coding agent is installed"
     );
+    hold_launch(pool, goal_id, &detail).await;
+    assert_eq!(run_state(pool, goal_id).await, RunState::Degraded);
 }
 
 /// Moves the last retry past the cooldown, as if a minute went by.
@@ -214,12 +234,8 @@ async fn holding_of(pool: &SqlitePool, goal_id: &str, detail: &str) -> String {
 async fn a_config_hold_is_shown_waiting_on_setup_and_is_still_retried() {
     let pool = owner_pool().await;
     let goal_id = admit(&pool, "m-1").await;
-    let dispatcher = dispatcher(
-        &pool,
-        Arc::new(RecordingControl::observing()),
-        refusing_launcher(),
-    );
-    fail_for_config(&dispatcher).await;
+    let dispatcher = dispatcher(&pool, Arc::new(RecordingControl::observing()));
+    fail_for_config(&pool, &goal_id).await;
     let (report, detail) = degraded_report(&pool, &goal_id, true).await;
     let report = report.expect("the setup wait is reported");
     assert!(
@@ -252,7 +268,7 @@ async fn a_config_hold_is_shown_waiting_on_setup_and_is_still_retried() {
             "attempt {attempt}"
         );
         assert_eq!(run_state(&pool, &goal_id).await, RunState::Ready);
-        fail_for_config(&dispatcher).await;
+        fail_for_config(&pool, &goal_id).await;
         let (failure, _) = degraded_report(&pool, &goal_id, false).await;
         if attempt < AUTO_RETRY_LIMIT {
             assert_eq!(
@@ -282,23 +298,13 @@ async fn a_config_hold_is_shown_waiting_on_setup_and_is_still_retried() {
 async fn a_terminal_launch_failure_is_shown_failed_and_is_not_retried() {
     let pool = owner_pool().await;
     let goal_id = admit(&pool, "m-1").await;
-    let dispatcher = dispatcher(
+    let dispatcher = dispatcher(&pool, Arc::new(RecordingControl::observing()));
+    hold_launch(
         &pool,
-        Arc::new(RecordingControl::observing()),
-        Arc::new(FixedLauncher::without_agent(
-            PANE,
-            "the agent pane crashed while starting",
-        )),
-    );
-    let results = dispatcher.drain().await;
-    assert!(
-        matches!(
-            &results[..],
-            [DispatchResult::Held { state: RunState::Degraded, detail, .. }]
-                if detail == "LAUNCH_FAILED: the agent pane crashed while starting"
-        ),
-        "{results:?}"
-    );
+        &goal_id,
+        "LAUNCH_FAILED: the agent pane crashed while starting",
+    )
+    .await;
     let (report, detail) = degraded_report(&pool, &goal_id, false).await;
     let report = report.expect("the failure is reported");
     assert!(report.starts_with("실패: Write result.txt\n"), "{report}");
@@ -359,9 +365,8 @@ async fn a_config_failure_is_retried_and_dispatched_once_after_the_cause_clears(
     let pool = owner_pool().await;
     let goal_id = admit(&pool, "m-1").await;
     let control = Arc::new(RecordingControl::observing());
-    let launcher = refusing_launcher();
-    let dispatcher = dispatcher(&pool, control.clone(), launcher.clone());
-    fail_for_config(&dispatcher).await;
+    let dispatcher = dispatcher(&pool, control.clone());
+    fail_for_config(&pool, &goal_id).await;
     let failed: String = sqlx::query_scalar(
         "SELECT instruction FROM supervisor_dispatches WHERE goal_id = ? ORDER BY id DESC LIMIT 1",
     )
@@ -370,8 +375,7 @@ async fn a_config_failure_is_retried_and_dispatched_once_after_the_cause_clears(
     .await
     .unwrap();
 
-    // The owner installs an agent: the next launch succeeds.
-    *launcher.agent_refusal.lock().unwrap() = None;
+    // The owner installs an agent: the retried intent goes out.
     let requeued = dispatcher.retry_config_failures().await;
     assert_eq!(requeued.len(), 1, "{requeued:?}");
     assert_eq!(
@@ -409,30 +413,27 @@ async fn a_config_failure_is_retried_and_dispatched_once_after_the_cause_clears(
         dispatcher.retry_config_failures().await.is_empty(),
         "a running goal is not retried"
     );
-    assert_eq!(
-        launcher.agents.lock().unwrap().len(),
-        1,
-        "exactly one agent pane was launched"
-    );
+    let sends = control
+        .ops()
+        .into_iter()
+        .filter(|(_, op)| matches!(op, AgentOp::Send { .. }))
+        .count();
+    assert_eq!(sends, 1, "the work was typed exactly once");
 }
 
 #[tokio::test]
 async fn three_failed_retries_leave_the_goal_degraded_with_no_fourth_attempt() {
     let pool = owner_pool().await;
     let goal_id = admit(&pool, "m-1").await;
-    let dispatcher = dispatcher(
-        &pool,
-        Arc::new(RecordingControl::observing()),
-        refusing_launcher(),
-    );
-    fail_for_config(&dispatcher).await;
+    let dispatcher = dispatcher(&pool, Arc::new(RecordingControl::observing()));
+    fail_for_config(&pool, &goal_id).await;
     for attempt in 1..=AUTO_RETRY_LIMIT {
         assert_eq!(
             dispatcher.retry_config_failures().await.len(),
             1,
             "attempt {attempt}"
         );
-        fail_for_config(&dispatcher).await;
+        fail_for_config(&pool, &goal_id).await;
         assert_eq!(auto_retry_count(&pool, &goal_id).await.unwrap(), attempt);
         backdate_last_retry(&pool, &goal_id).await;
     }
@@ -463,11 +464,7 @@ async fn three_failed_retries_leave_the_goal_degraded_with_no_fourth_attempt() {
 #[tokio::test]
 async fn only_config_launch_failures_are_retried() {
     let pool = owner_pool().await;
-    let dispatcher = dispatcher(
-        &pool,
-        Arc::new(RecordingControl::observing()),
-        refusing_launcher(),
-    );
+    let dispatcher = dispatcher(&pool, Arc::new(RecordingControl::observing()));
     let mut untouched = Vec::new();
     for (message, to, detail) in [
         (
@@ -513,18 +510,7 @@ async fn only_config_launch_failures_are_retried() {
     // A launch held before LAUNCH_FAILED_CONFIG existed: the launcher's workspace error under
     // the plain LAUNCH_FAILED code.
     let legacy = admit(&pool, "m-legacy").await;
-    let workspace_error = LEGACY_WORKSPACE_LAUNCH_FAILURE.trim_start_matches("LAUNCH_FAILED: ");
-    let old = Dispatcher::new(
-        pool.clone(),
-        ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        Arc::new(RecordingControl::observing()),
-        Arc::new(FixedLauncher::without_agent(PANE, workspace_error)),
-        HOST,
-    );
-    assert!(matches!(
-        &old.drain().await[..],
-        [DispatchResult::Held { detail, .. }] if detail == LEGACY_WORKSPACE_LAUNCH_FAILURE
-    ));
+    hold_launch(&pool, &legacy, LEGACY_WORKSPACE_LAUNCH_FAILURE).await;
 
     let requeued = dispatcher.retry_config_failures().await;
     assert_eq!(
@@ -559,12 +545,7 @@ async fn only_config_launch_failures_are_retried() {
 async fn concurrent_requeues_write_one_intent_and_one_retry() {
     let pool = file_pool().await;
     let goal_id = admit(&pool, "m-1").await;
-    fail_for_config(&dispatcher(
-        &pool,
-        Arc::new(RecordingControl::observing()),
-        refusing_launcher(),
-    ))
-    .await;
+    fail_for_config(&pool, &goal_id).await;
     let revision = goal_of(&pool, &goal_id).await.unwrap().unwrap().revision;
     let (a, b) = tokio::join!(
         tokio::spawn({
@@ -607,12 +588,7 @@ async fn concurrent_requeues_write_one_intent_and_one_retry() {
 async fn a_stale_sweep_after_a_failed_retry_writes_nothing() {
     let pool = owner_pool().await;
     let goal_id = admit(&pool, "m-1").await;
-    let dispatcher = dispatcher(
-        &pool,
-        Arc::new(RecordingControl::observing()),
-        refusing_launcher(),
-    );
-    fail_for_config(&dispatcher).await;
+    fail_for_config(&pool, &goal_id).await;
     // Sweep 2 reads its eligibility first, then stalls.
     let stale = config_failures_due(&pool).await.unwrap();
     let revision = goal_of(&pool, &goal_id).await.unwrap().unwrap().revision;
@@ -627,7 +603,7 @@ async fn a_stale_sweep_after_a_failed_retry_writes_nothing() {
     )
     .await
     .unwrap();
-    fail_for_config(&dispatcher).await;
+    fail_for_config(&pool, &goal_id).await;
     let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
     assert_eq!(
         (goal.run_state, goal.revision),
@@ -665,12 +641,8 @@ async fn a_stale_sweep_after_a_failed_retry_writes_nothing() {
 async fn the_retry_record_is_removed_when_the_goal_ends() {
     let pool = owner_pool().await;
     let goal_id = admit(&pool, "m-1").await;
-    let dispatcher = dispatcher(
-        &pool,
-        Arc::new(RecordingControl::observing()),
-        refusing_launcher(),
-    );
-    fail_for_config(&dispatcher).await;
+    let dispatcher = dispatcher(&pool, Arc::new(RecordingControl::observing()));
+    fail_for_config(&pool, &goal_id).await;
     assert_eq!(dispatcher.retry_config_failures().await.len(), 1);
     let revision = goal_of(&pool, &goal_id).await.unwrap().unwrap().revision;
     transition_goal(

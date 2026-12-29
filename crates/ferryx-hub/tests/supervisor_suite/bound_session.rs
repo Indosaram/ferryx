@@ -7,7 +7,7 @@ use std::sync::Arc;
 use sqlx::SqlitePool;
 
 use ferryx_hub::agent_control::{
-    pty_run_id, AgentOp, Delivery, FixedLauncher, ReceiptScript, RecordingControl, LOCAL_HOST_ID,
+    pty_run_id, AgentOp, Delivery, ReceiptScript, RecordingControl, LOCAL_HOST_ID,
 };
 use ferryx_hub::goals::contract::RequirementSpec;
 use ferryx_hub::goals::types::SendOutcome;
@@ -100,7 +100,10 @@ fn dispatcher(pool: &SqlitePool, control: Arc<RecordingControl>) -> Dispatcher {
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         control,
-        Arc::new(FixedLauncher::new("never-launched")),
+        ferryx_hub::supervisor::run_queue::RunQueue::new(
+            pool.clone(),
+            ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        ),
         LOCAL_HOST_ID,
     )
 }

@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio::time::timeout;
 
 use ferryx_hub::agent_control::{
-    AgentControl, AgentOp, Delivery, FixedLauncher, RecordingControl, StartReceipt, WorkerSend,
+    AgentControl, AgentOp, Delivery, RecordingControl, StartReceipt, WorkerSend,
 };
 use ferryx_hub::error::{HubError, Result};
 use ferryx_hub::goals::contract::{contract_of, RequirementSpec};
@@ -40,7 +40,7 @@ use ferryx_hub::supervisor::completion::{
     REPORT_INCOMPLETE, RETRY_NOT_DUE, REVISION_CONFLICT, SETTLE_PENDING, SETTLE_REFUSED,
     SUPERVISOR_DEGRADED, VERIFIED, VERIFIER_FAILED, VERIFIER_NOT_RUNNABLE, WORKER_BLOCKED,
 };
-use ferryx_hub::supervisor::dispatcher::{DispatchResult, Dispatcher, LANE_PAUSED, TURN_LIMIT};
+use ferryx_hub::supervisor::dispatcher::{DispatchResult, LANE_PAUSED, TURN_LIMIT};
 use ferryx_hub::supervisor::receipts::{record_pty_settle, PtySettle};
 use ferryx_hub::supervisor::wakes::WakeScheduler;
 use ferryx_hub::supervisor::{
@@ -336,18 +336,13 @@ pub(super) fn idle_control() -> Arc<RecordingControl> {
     Arc::new(control)
 }
 
+/// The dispatcher of `HOST`, typing each goal into `pane`.
 pub(super) fn dispatcher(
     pool: &SqlitePool,
     control: Arc<dyn AgentControl>,
     pane: &str,
-) -> Dispatcher {
-    Dispatcher::new(
-        pool.clone(),
-        ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        control,
-        Arc::new(FixedLauncher::new(pane)),
-        HOST,
-    )
+) -> super::pane_dispatch::PaneDispatcher {
+    super::pane_dispatch::PaneDispatcher::new(pool, control, HOST, pane)
 }
 
 fn sends(control: &RecordingControl) -> Vec<String> {

@@ -13,7 +13,7 @@ use std::time::Duration;
 use sqlx::SqlitePool;
 use tokio::time::timeout;
 
-use ferryx_hub::agent_control::{FixedLauncher, RecordingControl};
+use ferryx_hub::agent_control::RecordingControl;
 use ferryx_hub::goals::contract::{set_contract, RequirementSpec};
 use ferryx_hub::goals::types::GoalMode;
 use ferryx_hub::lanes::state::{insert_lane, set_pane, transition, LaneStatus};
@@ -22,7 +22,7 @@ use ferryx_hub::supervisor::admission::{
     OwnerChoices, SubmitOutcome, SubmitWork,
 };
 use ferryx_hub::supervisor::cutover::{self, Conversion};
-use ferryx_hub::supervisor::dispatcher::{DispatchResult, Dispatcher};
+use ferryx_hub::supervisor::dispatcher::DispatchResult;
 use ferryx_hub::supervisor::request;
 use ferryx_hub::supervisor::{
     bind_project_host, create_project, ensure_identity, goal_of, ChannelProvider, RunState,
@@ -160,14 +160,12 @@ fn session_adoption() -> AdoptSession {
     }
 }
 
-fn dispatcher(pool: &SqlitePool, control: Arc<RecordingControl>) -> Dispatcher {
-    Dispatcher::new(
-        pool.clone(),
-        ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        control,
-        Arc::new(FixedLauncher::new(PANE)),
-        HOST,
-    )
+/// The dispatcher of `HOST`, typing each converted goal into `PANE`.
+fn dispatcher(
+    pool: &SqlitePool,
+    control: Arc<RecordingControl>,
+) -> super::pane_dispatch::PaneDispatcher {
+    super::pane_dispatch::PaneDispatcher::new(pool, control, HOST, PANE)
 }
 
 async fn count(pool: &SqlitePool, sql: &str) -> i64 {

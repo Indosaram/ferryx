@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio::time::timeout;
 
 use ferryx_hub::agent_control::{
-    AgentOp, Delivery, FixedLauncher, ReceiptScript, RecordingControl, LOCAL_HOST_ID,
+    AgentOp, Delivery, ReceiptScript, RecordingControl, LOCAL_HOST_ID,
     STALE_SUPERVISOR_FENCE, SUPERVISOR_NOT_HOLDER,
 };
 use ferryx_hub::goals::contract::RequirementSpec;
@@ -100,7 +100,10 @@ fn dispatcher(pool: &SqlitePool, control: Arc<RecordingControl>) -> Dispatcher {
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         control,
-        Arc::new(FixedLauncher::new("never-launched")),
+        ferryx_hub::supervisor::run_queue::RunQueue::new(
+            pool.clone(),
+            ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        ),
         LOCAL_HOST_ID,
     )
 }

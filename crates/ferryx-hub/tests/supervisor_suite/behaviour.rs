@@ -521,10 +521,9 @@ async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
     };
     use std::sync::Arc;
 
-    use ferryx_hub::agent_control::{FixedLauncher, LOCAL_HOST_ID};
+    use ferryx_hub::agent_control::LOCAL_HOST_ID;
     use ferryx_hub::cron_remediate::tests::{clean_run, goal_hub, job_checkout, quiet_hub};
     use ferryx_hub::supervisor::completion::{CompletionDriver, CompletionHandler};
-    use ferryx_hub::supervisor::dispatcher::Dispatcher;
     use ferryx_hub::supervisor::receipts::{record_pty_settle, PtySettle};
     use ferryx_hub::supervisor::wakes::WakeScheduler;
 
@@ -544,15 +543,9 @@ async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
     assert_eq!(state, "ready");
 
     let control = idle_control();
-    Dispatcher::new(
-        pool.clone(),
-        ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        control.clone(),
-        Arc::new(FixedLauncher::new(PANE)),
-        LOCAL_HOST_ID,
-    )
-    .drain()
-    .await;
+    super::pane_dispatch::PaneDispatcher::new(&pool, control.clone(), LOCAL_HOST_ID, PANE)
+        .drain()
+        .await;
     // The worker fixes the script where the job runs, then its run settles.
     std::fs::write(cwd.join("run.sh"), "exit 0\n").unwrap();
     worker_reports(&pool, LOCAL_HOST_ID, PANE, &REPORT_ROWS.join("\n")).await;
