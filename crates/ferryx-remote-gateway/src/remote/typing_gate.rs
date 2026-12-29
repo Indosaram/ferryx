@@ -37,7 +37,11 @@ pub fn occupant(
         return PaneOccupant::Unverified;
     }
     let sessions = &services.sessions;
-    if !sessions.session_is_live(session_id) {
+    // A pane the writer serves but this daemon's session table does not hold (another backend
+    // serves it) has no process this host can judge: what its agent states say still counts,
+    // and without them only its readings decide.
+    let held = sessions.session_is_held(session_id);
+    if held && !sessions.session_is_live(session_id) {
         return PaneOccupant::Exited;
     }
     let stopped = matches!(
@@ -62,13 +66,14 @@ pub fn occupant(
             .map(str::trim)
             .filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case("shell"))
         {
-            // The caller vouches for the agent, as chat always let it, but not for its start:
-            // it still has to be read idle after it was named, so a pane whose agent has not
-            // started yet is never typed into.
-            Some(named) if !sessions.session_agent_released(session_id) => PaneOccupant::Agent {
+            // The caller vouches for the agent, as chat always let it; the pane still has to
+            // have been read, and a pane the daemon saw its agent leave is a shell.
+            Some(named) if !sessions.session_agent_released(session_id) => PaneOccupant::Named {
                 registry: named.to_string(),
-                reported: false,
             },
+            _ if !held && !sessions.session_agent_released(session_id) => {
+                PaneOccupant::Unverified
+            }
             _ => PaneOccupant::Shell,
         },
     }

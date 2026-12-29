@@ -1112,7 +1112,6 @@ pub fn status_hint_line(op: ferryx_hub::control::ControlOp, reply: &str) -> Opti
 /// The `status` reply with `pairing` (see [`holder_pairing_state`]) next to
 /// `supervisor_lease.holderPaired`, and `holderPairingReason` when the owner has a fix to make
 /// (see [`holder_pairing_reason`]).
-#[cfg(any(unix, test, feature = "test-support"))]
 pub fn with_holder_pairing(mut report: Value, pairing: &str, reason: Option<&str>) -> Value {
     if let Some(lease) = report
         .get_mut("supervisor_lease")

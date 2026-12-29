@@ -1341,8 +1341,7 @@ impl SupervisorCore for AgentCore {
                                 state: None,
                                 log: &mut log,
                             };
-                            self.collect(&key, &id, receiver, deadline, sink)
-                                .await
+                            self.collect(&key, &id, receiver, deadline, sink).await
                         }
                         Err(error) => {
                             let failed = Failure::before(error);

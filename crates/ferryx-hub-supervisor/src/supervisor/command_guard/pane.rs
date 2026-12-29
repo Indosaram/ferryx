@@ -44,13 +44,26 @@ pub struct GuardLaunch {
     pub files: Vec<PathBuf>,
 }
 
+/// The id prefix of a pane that works for a goal: its shims ask the hub about branch writes.
 fn pane_prefix() -> String {
     format!("{GOAL_TOKEN_PREFIX}pane-")
 }
 
+/// The id prefix of a pane without a goal: its shims ask only about governed commands, so its
+/// ordinary commits never wait on (or are refused for) a hub that is down.
+const FREE_PANE_PREFIX: &str = "pane-";
+
+fn is_pane_id(pane_id: &str) -> bool {
+    pane_id.starts_with(&pane_prefix()) || pane_id.starts_with(FREE_PANE_PREFIX)
+}
+
 /// Guards a pane that is about to start. An error means it must not start.
 pub async fn create(spec: PaneSpec) -> Result<GuardLaunch, GuardUnavailable> {
-    let pane_id = format!("{}{}", pane_prefix(), uuid::Uuid::new_v4().simple());
+    let unique = uuid::Uuid::new_v4().simple();
+    let pane_id = match spec.goal_id {
+        Some(_) => format!("{}{unique}", pane_prefix()),
+        None => format!("{FREE_PANE_PREFIX}{unique}"),
+    };
     arm_pane(pane_id, spec).await
 }
 
@@ -58,7 +71,7 @@ pub async fn create(spec: PaneSpec) -> Result<GuardLaunch, GuardUnavailable> {
 /// this daemon and the registration reads this hub. `None` for an id that names no pane, or one
 /// that exited.
 pub async fn renew(pane_id: &str, spec: PaneSpec) -> Option<Result<GuardLaunch, GuardUnavailable>> {
-    if !pane_id.starts_with(&pane_prefix()) {
+    if !is_pane_id(pane_id) {
         return None;
     }
     let armed = arm_pane(pane_id.to_owned(), spec).await;
@@ -72,7 +85,7 @@ pub async fn renew(pane_id: &str, spec: PaneSpec) -> Option<Result<GuardLaunch, 
 /// Ends the registration of a pane that exited, for good: the pane must be gone, not merely its
 /// agent. Returns whether there was one.
 pub fn drop_pane(pane_id: &str) -> bool {
-    if !pane_id.starts_with(&pane_prefix()) {
+    if !is_pane_id(pane_id) {
         return false;
     }
     let mut runs = lock(&RUNS);

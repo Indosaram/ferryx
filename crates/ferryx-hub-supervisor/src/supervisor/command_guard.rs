@@ -1021,12 +1021,35 @@ async fn refusal(
         .collect();
     let shown = format!("{command}\n({cwd})");
     let asked = queue.ask_command(&goal_id, request, &shown);
-    Ok(match tokio::time::timeout(OWNER_WAIT, asked).await {
-        Ok(Ok(true)) => None,
-        Ok(Ok(false)) => Some("the owner did not allow it".to_owned()),
-        Ok(Err(error)) => return Err(error.into()),
-        Err(_) => Some("the owner did not answer in time".to_owned()),
+    // The question lasts as long as the turn that asked it: once that turn closes (its result,
+    // a Stop, an exit, the lease), the wait ends and dropping it closes the owner's question.
+    let turn_closed = turn_closed(Arc::clone(&run.live), request.to_owned());
+    Ok(tokio::select! {
+        answer = tokio::time::timeout(OWNER_WAIT, asked) => match answer {
+            Ok(Ok(true)) => None,
+            Ok(Ok(false)) => Some("the owner did not allow it".to_owned()),
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_) => Some("the owner did not answer in time".to_owned()),
+        },
+        () = turn_closed => Some(TURN_CLOSED_REASON.to_owned()),
     })
+}
+
+/// Why a command whose turn closed while the owner was asked does not run.
+const TURN_CLOSED_REASON: &str = "the turn that asked for it ended before the owner answered";
+
+/// How often a pending command question looks whether its turn is still live.
+const TURN_WATCH: Duration = Duration::from_millis(500);
+
+/// Resolves once `live` no longer names `request` as the live turn.
+async fn turn_closed(live: LiveRequest, request: String) {
+    let mut ticks = tokio::time::interval(TURN_WATCH);
+    loop {
+        ticks.tick().await;
+        if live().as_deref() != Some(request.as_str()) {
+            return;
+        }
+    }
 }
 
 #[cfg(test)]

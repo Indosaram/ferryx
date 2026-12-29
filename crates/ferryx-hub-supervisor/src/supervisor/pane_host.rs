@@ -1,0 +1,454 @@
+//! The one way the hub starts and drives an agent pane: the supervisor's own sessions
+//! ([`super::pane_session`]), delegated workers and scheduled jobs all launch through
+//! [`PaneLauncher`], and talk to their pane through the same [`PaneHost`].
+//!
+//! - **Host.** [`PaneHost`] is what the daemon does for the hub: open an agent pane with a launch
+//!   profile (fresh or resuming a provider conversation), read it, queue a message for it, type one
+//!   into a running turn, interrupt it, close it and read the result of one message by its request
+//!   id. The daemon bridge implements it; tests use a fake. An agent whose transcript the daemon
+//!   cannot read, or which gives no turn-end signal, is refused before anything starts
+//!   ([`PaneHost::check_agent`]): its results could never be known.
+//! - **Guard.** Every pane the launcher opens is guarded for its whole life
+//!   ([`super::command_guard::pane`]): the guard is armed before the launch (a guard that cannot be
+//!   armed refuses the launch), its shims go first on the pane's `PATH`, it is renewed after a hub
+//!   start or a daemon handover, and dropped only once the pane itself is gone.
+//! - **Request ids.** A launch carries its own spawn request id: the daemon answers a repeated spawn
+//!   with the pane it already made, so a launch cut off by a crash is repeated, never doubled. A
+//!   message carries the message request id everywhere.
+
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
+
+use super::command_guard::pane::{self as guard, GuardLaunch, PaneSpec};
+use super::command_guard::LiveRequest;
+use super::fap_host::McpServer;
+
+/// A launch refused because the pane's command guard could not be armed.
+pub const GUARD_UNAVAILABLE: &str = "GUARD_UNAVAILABLE";
+/// An agent whose results the hub could never know: no transcript reader or no turn-end signal.
+pub const AGENT_UNSUPPORTED: &str = "PANE_AGENT_UNSUPPORTED";
+/// The daemon could not be asked, or answered something else.
+pub const PANE_HOST_FAILED: &str = "PANE_HOST_FAILED";
+/// A model or effort the agent cannot be started with.
+pub const LAUNCH_CHOICE_UNSUPPORTED: &str = "PANE_LAUNCH_CHOICE_UNSUPPORTED";
+
+/// What a pane is for. It decides the vault default and how the panes are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PaneRole {
+    Supervisor,
+    Channel,
+    Worker,
+    Job,
+}
+
+/// What the agent may do without asking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PanePermission {
+    Supervised,
+    AutoAcceptEdits,
+    Auto,
+    FullAccess,
+    ReadOnly,
+}
+
+/// One pane to open.
+#[derive(Clone)]
+pub struct PaneLaunch {
+    /// The daemon spawn request id: the same id again returns the same pane.
+    pub launch_request: String,
+    /// Registry id of the agent (`maho`, `claude`, `codex`, ...).
+    pub agent: String,
+    pub cwd: String,
+    pub role: PaneRole,
+    /// The tab title.
+    pub title: String,
+    pub instructions_file: Option<PathBuf>,
+    pub mcp_servers: Vec<McpServer>,
+    pub permission: Option<PanePermission>,
+    /// Environment of the agent. Values may be secrets: they never reach a log.
+    pub env: BTreeMap<String, String>,
+    /// Whether the pane may use the vault. Off for channel, person, webhook and job panes, and for
+    /// workers a non-owner ordered.
+    pub vault: bool,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// The provider conversation to continue; `None` starts a new one.
+    pub resume: Option<String>,
+    /// Typed once the new agent first reads idle (a new conversation's seed).
+    pub prompt: Option<String>,
+}
+
+impl std::fmt::Debug for PaneLaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaneLaunch")
+            .field("launch_request", &self.launch_request)
+            .field("agent", &self.agent)
+            .field("cwd", &self.cwd)
+            .field("role", &self.role)
+            .field("title", &self.title)
+            .field("instructions_file", &self.instructions_file)
+            .field("mcp_servers", &self.mcp_servers.len())
+            .field("permission", &self.permission)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("vault", &self.vault)
+            .field("model", &self.model)
+            .field("effort", &self.effort)
+            .field("resume", &self.resume)
+            .field("prompt", &self.prompt.as_ref().map(String::len))
+            .finish()
+    }
+}
+
+/// A pane the daemon opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchedPane {
+    pub session_id: String,
+    pub agent: String,
+}
+
+/// The agent's activity as the pane reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PaneActivity {
+    Working,
+    Blocked,
+    Idle,
+    Unknown,
+}
+
+/// One reading of a live pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneReading {
+    /// The pane's process runs.
+    pub running: bool,
+    /// The agent runs in it (`None`: not known). A pane whose agent left is a shell.
+    pub agent_present: Option<bool>,
+    pub agent: Option<String>,
+    pub activity: PaneActivity,
+    /// The provider conversation the agent is in now.
+    pub conversation: Option<String>,
+    /// A question or approval is open in the pane.
+    pub prompt_open: bool,
+    /// The newest compaction the agent marked, `None` when it marks none that can be read.
+    pub compaction: Option<Option<String>>,
+}
+
+impl PaneReading {
+    /// The agent is there to take a message.
+    pub fn agent_alive(&self) -> bool {
+        self.running && self.agent_present != Some(false)
+    }
+}
+
+/// What became of a message handed to the pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Handover {
+    /// It is typed into the pane.
+    Typed,
+    /// It waits in the daemon's queue of the pane (busy, booting, a draft, a prompt).
+    Queued { reason: String },
+    /// Nothing was typed; the same request id may be handed over again.
+    Refused { code: String, message: String },
+    /// It may have been typed. It is never handed over again.
+    Unknown { code: String, message: String },
+}
+
+/// The result of one message, read from the agent's own record of its turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum TurnOutcome {
+    Running,
+    Finished {
+        text: String,
+        #[serde(default)]
+        truncated: bool,
+        /// Tokens of exactly this turn; `None` is unknown, never zero.
+        #[serde(default)]
+        usage: Option<u64>,
+    },
+    Failed {
+        code: String,
+        message: String,
+    },
+    Stopped,
+    Unknown {
+        #[serde(default)]
+        reason: Option<String>,
+    },
+}
+
+impl TurnOutcome {
+    pub fn is_settled(&self) -> bool {
+        !matches!(self, Self::Running)
+    }
+}
+
+/// A refusal or failure of the pane host, with its code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneError {
+    pub code: String,
+    pub message: String,
+}
+
+impl PaneError {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_owned(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for PaneError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for PaneError {}
+
+/// What the daemon does for the hub's panes.
+#[async_trait]
+pub trait PaneHost: Send + Sync {
+    /// Refuses an agent the hub cannot run in a pane: no transcript reader, no turn-end signal,
+    /// or a model or effort it cannot be started with.
+    fn check_agent(
+        &self,
+        agent: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<(), PaneError>;
+
+    /// Opens the pane. The same `launch_request` again answers with the same pane.
+    async fn launch(&self, launch: &PaneLaunch) -> Result<LaunchedPane, PaneError>;
+
+    /// Reads the pane; `None` when it is gone.
+    async fn read(&self, session_id: &str) -> Result<Option<PaneReading>, PaneError>;
+
+    /// Queues `text` for the pane, typed once its running turn ends, under `request_id`. Asking
+    /// again with the same request id and text answers with what became of it.
+    async fn hand_over(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        text: &str,
+        conversation: Option<&str>,
+    ) -> Handover;
+
+    /// Types `text` into the running turn now (steering), under `request_id`.
+    async fn steer(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        text: &str,
+        conversation: Option<&str>,
+    ) -> Handover;
+
+    /// The result of the message `request_id`.
+    async fn turn_result(&self, request_id: &str) -> Result<TurnOutcome, PaneError>;
+
+    /// The agent's interrupt key: ends the running turn, leaves the pane.
+    async fn interrupt(&self, session_id: &str, request_id: &str) -> Result<(), PaneError>;
+
+    /// Ends the pane and its process.
+    async fn close(&self, session_id: &str) -> Result<(), PaneError>;
+}
+
+/// What the launcher arms a pane's guard with.
+#[derive(Clone)]
+pub struct GuardContext {
+    pub pool: SqlitePool,
+    pub state_dir: PathBuf,
+    /// The `PATH` an agent gets without the guard.
+    pub search_path: OsString,
+}
+
+/// One guarded pane: what its guard is renewed with.
+#[derive(Clone)]
+struct Guarded {
+    guard_id: String,
+    cwd: String,
+    goal_id: Option<String>,
+    live_request: LiveRequest,
+}
+
+/// A pane the launcher opened, with the id of its guard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchedGuarded {
+    pub pane: LaunchedPane,
+    pub guard_id: String,
+}
+
+/// Launches guarded panes through one [`PaneHost`]. Shared by every role.
+pub struct PaneLauncher {
+    host: Arc<dyn PaneHost>,
+    guard: GuardContext,
+    /// Daemon session id of each pane it guards.
+    panes: Mutex<HashMap<String, Guarded>>,
+}
+
+impl PaneLauncher {
+    pub fn new(host: Arc<dyn PaneHost>, guard: GuardContext) -> Self {
+        Self {
+            host,
+            guard,
+            panes: Mutex::default(),
+        }
+    }
+
+    pub fn host(&self) -> &Arc<dyn PaneHost> {
+        &self.host
+    }
+
+    fn spec(&self, cwd: &str, goal_id: Option<String>, live_request: LiveRequest) -> PaneSpec {
+        PaneSpec {
+            pool: self.guard.pool.clone(),
+            state_dir: self.guard.state_dir.clone(),
+            search_path: self.guard.search_path.clone(),
+            cwd: cwd.to_owned(),
+            goal_id,
+            live_request,
+        }
+    }
+
+    /// The environment that runs a pane guarded by `armed`.
+    fn guarded_env(&self, armed: &GuardLaunch, env: &mut BTreeMap<String, String>) {
+        let mut path = vec![armed.path_prefix.clone()];
+        path.extend(std::env::split_paths(&self.guard.search_path));
+        if let Ok(joined) = std::env::join_paths(path) {
+            env.insert("PATH".to_owned(), joined.to_string_lossy().into_owned());
+        }
+        for (name, value) in &armed.env {
+            env.insert(name.clone(), value.clone());
+        }
+    }
+
+    /// Opens a guarded pane. `goal_id` is the goal a worker works for; `live_request` names the
+    /// message whose turn is live in the pane, `None` between turns and without the lease. The
+    /// agent is checked first, then the guard is armed; a launch that fails drops the guard.
+    pub async fn launch(
+        &self,
+        mut launch: PaneLaunch,
+        goal_id: Option<String>,
+        live_request: LiveRequest,
+    ) -> Result<LaunchedGuarded, PaneError> {
+        self.host.check_agent(
+            &launch.agent,
+            launch.model.as_deref(),
+            launch.effort.as_deref(),
+        )?;
+        let spec = self.spec(&launch.cwd, goal_id.clone(), Arc::clone(&live_request));
+        let armed = guard::create(spec)
+            .await
+            .map_err(|error| PaneError::new(GUARD_UNAVAILABLE, error.to_string()))?;
+        self.guarded_env(&armed, &mut launch.env);
+        let pane = match self.host.launch(&launch).await {
+            Ok(pane) => pane,
+            Err(error) => {
+                guard::drop_pane(&armed.pane_id);
+                return Err(error);
+            }
+        };
+        self.lock().insert(
+            pane.session_id.clone(),
+            Guarded {
+                guard_id: armed.pane_id.clone(),
+                cwd: launch.cwd.clone(),
+                goal_id,
+                live_request,
+            },
+        );
+        Ok(LaunchedGuarded {
+            pane,
+            guard_id: armed.pane_id,
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Guarded>> {
+        self.panes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes over the guard of a pane a previous hub process launched (`guard_id`, stored by its
+    /// owner) and renews it for this hub. `Ok(false)` when the guard ended, as it does once its
+    /// pane exits.
+    pub async fn adopt(
+        &self,
+        session_id: &str,
+        guard_id: &str,
+        cwd: &str,
+        goal_id: Option<String>,
+        live_request: LiveRequest,
+    ) -> Result<bool, PaneError> {
+        let spec = self.spec(cwd, goal_id.clone(), Arc::clone(&live_request));
+        match guard::renew(guard_id, spec).await {
+            None => Ok(false),
+            Some(Err(error)) => Err(PaneError::new(GUARD_UNAVAILABLE, error.to_string())),
+            Some(Ok(_)) => {
+                self.lock().insert(
+                    session_id.to_owned(),
+                    Guarded {
+                        guard_id: guard_id.to_owned(),
+                        cwd: cwd.to_owned(),
+                        goal_id,
+                        live_request,
+                    },
+                );
+                Ok(true)
+            }
+        }
+    }
+
+    /// Renews every guard this launcher holds, after a hub start or a daemon handover. Returns the
+    /// panes whose guard could not be renewed; their governed commands stay refused.
+    pub async fn renew_all(&self) -> Vec<(String, PaneError)> {
+        let held: Vec<(String, Guarded)> = self
+            .lock()
+            .iter()
+            .map(|(session, guarded)| (session.clone(), guarded.clone()))
+            .collect();
+        let mut failed = Vec::new();
+        for (session, guarded) in held {
+            let spec = self.spec(
+                &guarded.cwd,
+                guarded.goal_id.clone(),
+                Arc::clone(&guarded.live_request),
+            );
+            match guard::renew(&guarded.guard_id, spec).await {
+                Some(Ok(_)) => {}
+                Some(Err(error)) => {
+                    failed.push((session, PaneError::new(GUARD_UNAVAILABLE, error.to_string())))
+                }
+                // Its pane exited meanwhile.
+                None => {
+                    self.lock().remove(&session);
+                }
+            }
+        }
+        failed
+    }
+
+    /// The pane `session_id` is gone: its guard ends for good.
+    pub fn pane_gone(&self, session_id: &str) {
+        if let Some(guarded) = self.lock().remove(session_id) {
+            guard::drop_pane(&guarded.guard_id);
+        }
+    }
+
+    /// Closes the pane `session_id` and ends its guard once it is gone.
+    pub async fn close(&self, session_id: &str) -> Result<(), PaneError> {
+        self.host.close(session_id).await?;
+        self.pane_gone(session_id);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;
