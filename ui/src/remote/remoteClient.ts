@@ -156,6 +156,12 @@ function boundedBody(
     release();
     return response;
   }
+  // Chrome gives a 204 an empty body, but refuses to construct such an answer with any body.
+  if (response.status === 204 || response.status === 205 || response.status === 304) {
+    release();
+    source.cancel().catch(() => {});
+    return new Response(null, { status: response.status, statusText: response.statusText, headers: response.headers });
+  }
   const reader = source.getReader();
   let ended = false;
   let stop: (reason: unknown) => void = () => {};
