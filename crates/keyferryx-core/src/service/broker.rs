@@ -1277,9 +1277,9 @@ pub fn parse_purpose(
 pub fn from_approval_info(info: &ApprovalInfo) -> Option<ItemId> {
     match &info.kind {
         ApprovalKind::Lease { item_id, .. } => Some(item_id.clone()),
-        ApprovalKind::RegisterAgent { .. }
-        | ApprovalKind::Need(_)
-        | ApprovalKind::ListItems => None,
+        ApprovalKind::RegisterAgent { .. } | ApprovalKind::Need(_) | ApprovalKind::ListItems => {
+            None
+        }
     }
 }
 

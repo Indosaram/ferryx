@@ -1169,8 +1169,14 @@ mod tests {
         assert!(validate_expected_conversation_id("conv\x00A").is_err());
         assert!(validate_expected_conversation_id("conv\nA").is_err());
         assert!(validate_expected_conversation_id("conv\rA").is_err());
-        assert!(validate_expected_conversation_id(&"x".repeat(MAX_EXPECTED_CONVERSATION_ID_LEN + 1)).is_err());
-        assert!(validate_expected_conversation_id(&"x".repeat(MAX_EXPECTED_CONVERSATION_ID_LEN)).is_ok());
+        assert!(validate_expected_conversation_id(
+            &"x".repeat(MAX_EXPECTED_CONVERSATION_ID_LEN + 1)
+        )
+        .is_err());
+        assert!(
+            validate_expected_conversation_id(&"x".repeat(MAX_EXPECTED_CONVERSATION_ID_LEN))
+                .is_ok()
+        );
     }
 
     #[test]

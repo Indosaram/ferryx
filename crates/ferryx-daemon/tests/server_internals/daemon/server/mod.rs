@@ -87,7 +87,6 @@ mod instance_lock_deadline_tests;
 mod live_inventory_paired_tests;
 mod live_relay_apply_tests;
 mod long_poll_ask_tests;
-mod vault_barred_requests_tests;
 #[cfg(feature = "hub")]
 mod paired_fleet_standby_tests;
 #[cfg(unix)]
@@ -109,6 +108,7 @@ mod ssh_survival_tests;
 mod tests;
 #[cfg(unix)]
 mod transfer_done_tests;
+mod vault_barred_requests_tests;
 
 #[test]
 fn qa_gateway_port_is_qa_only_and_never_falls_back_silently() {

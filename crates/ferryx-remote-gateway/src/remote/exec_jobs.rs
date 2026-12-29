@@ -575,9 +575,7 @@ impl ExecJobRegistry {
                 .filter(|(_, entry)| entry.owner_device_id == device_id)
                 .map(|(id, _)| id.clone())
                 .collect();
-            ids.into_iter()
-                .filter_map(|id| jobs.remove(&id))
-                .collect()
+            ids.into_iter().filter_map(|id| jobs.remove(&id)).collect()
         };
         let count = owned.len();
         for entry in owned {
@@ -743,10 +741,7 @@ fn lookup_owned_job(
         ));
     };
     if entry.owner_device_id != device_id {
-        return Err(machine_error(
-            StatusCode::FORBIDDEN,
-            "JOB_ACCESS_FORBIDDEN",
-        ));
+        return Err(machine_error(StatusCode::FORBIDDEN, "JOB_ACCESS_FORBIDDEN"));
     }
     Ok(entry)
 }
@@ -1635,7 +1630,10 @@ mod tests {
         let job: ExecJobSummary = create_resp.json().await.unwrap();
 
         let sig_resp = client
-            .post(format!("{}/api/v1/exec/jobs/{}/signal", gw.base, job.job_id))
+            .post(format!(
+                "{}/api/v1/exec/jobs/{}/signal",
+                gw.base, job.job_id
+            ))
             .bearer_auth(&gw.token)
             .json(&ExecJobSignalRequest {
                 signal: "TERM".into(),
@@ -1670,7 +1668,10 @@ mod tests {
 
         // Signaling an already-exited job returns 409 Conflict.
         let again = client
-            .post(format!("{}/api/v1/exec/jobs/{}/signal", gw.base, job.job_id))
+            .post(format!(
+                "{}/api/v1/exec/jobs/{}/signal",
+                gw.base, job.job_id
+            ))
             .bearer_auth(&gw.token)
             .json(&ExecJobSignalRequest {
                 signal: "KILL".into(),
@@ -1862,7 +1863,10 @@ mod tests {
                 .await
                 .unwrap(),
             client
-                .post(format!("{}/api/v1/exec/jobs/{}/signal", gw.base, job.job_id))
+                .post(format!(
+                    "{}/api/v1/exec/jobs/{}/signal",
+                    gw.base, job.job_id
+                ))
                 .bearer_auth(&gw.token)
                 .json(&ExecJobSignalRequest {
                     signal: "TERM".into(),

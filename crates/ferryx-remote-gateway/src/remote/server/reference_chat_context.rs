@@ -1159,7 +1159,10 @@ pub async fn reference_chat_prune_staged(
     let base = reference_files::reference_staging_base_dir(worktree);
     let _ = ferryx_foundation::blocking::run_blocking(move || {
         for dir in expired {
-            if !dir.join(reference_files::REFERENCE_STAGING_HELD_MARKER).exists() {
+            if !dir
+                .join(reference_files::REFERENCE_STAGING_HELD_MARKER)
+                .exists()
+            {
                 let _ = reference_files::reference_cancel_staged_file(&dir);
             }
         }

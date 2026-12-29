@@ -2,7 +2,13 @@ use super::*;
 
 #[test]
 fn what_each_standing_is_refused() {
-    for method in ["hello", "status", "agent.register", "list_items", "request_lease"] {
+    for method in [
+        "hello",
+        "status",
+        "agent.register",
+        "list_items",
+        "request_lease",
+    ] {
         assert!(refuses(PeerStanding::Barred, method, true), "{method}");
         assert!(refuses(PeerStanding::Foreign, method, true), "{method}");
         assert!(!refuses(PeerStanding::Open, method, false), "{method}");

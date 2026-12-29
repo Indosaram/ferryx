@@ -10,9 +10,9 @@ use parking_lot::RwLock;
 
 use super::launch_profiles::LaunchProfileStore;
 use super::session_service::SessionMetaTable;
-use super::supervisor_peer::{self, PaneSet, PeerOrigin};
 #[cfg(not(windows))]
 use super::supervisor_peer::ProcTable as _;
+use super::supervisor_peer::{self, PaneSet, PeerOrigin};
 use crate::terminal::TerminalService;
 
 #[derive(Clone)]
@@ -94,7 +94,8 @@ impl DaemonVaultGate {
                 continue;
             };
             panes.push(pid);
-            if principal == Some(ferryx_vault::session_principal(Some(&meta.workspace_id), &id).as_str())
+            if principal
+                == Some(ferryx_vault::session_principal(Some(&meta.workspace_id), &id).as_str())
             {
                 own = Some(pid);
             }

@@ -59,9 +59,7 @@ fn launch(store: &LaunchProfileStore) -> PreparedLaunch {
 }
 
 fn looked_up(store: &LaunchProfileStore, agent: &str) -> Option<LaunchProfile> {
-    store
-        .effective(Some(&resume(agent, None)))
-        .expect("lookup")
+    store.effective(Some(&resume(agent, None))).expect("lookup")
 }
 
 #[test]
@@ -123,7 +121,8 @@ fn secret_files_are_private_and_removed_when_the_session_ends() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = |path: &Path| std::fs::metadata(path).expect("mode").permissions().mode() & 0o777;
+        let mode =
+            |path: &Path| std::fs::metadata(path).expect("mode").permissions().mode() & 0o777;
         assert_eq!(mode(&mcp), 0o600);
         let session = mcp.parent().expect("session dir");
         let sessions = session.parent().expect("sessions dir");
@@ -152,10 +151,16 @@ fn the_sweep_removes_only_sessions_whose_marked_process_is_gone() {
     std::mem::forget(prepared);
 
     store.sweep();
-    assert!(session.exists(), "a spawn in progress in a live daemon stays");
+    assert!(
+        session.exists(),
+        "a spawn in progress in a live daemon stays"
+    );
 
     store
-        .write(&session.join("process.json"), &(std::process::id(), Some(0_u64)))
+        .write(
+            &session.join("process.json"),
+            &(std::process::id(), Some(0_u64)),
+        )
         .expect("a marker of an earlier process with this pid");
     store.sweep();
     assert!(!session.exists());
@@ -307,7 +312,10 @@ fn a_barred_pane_stays_barred_for_another_store_until_its_process_is_gone() {
     assert!(successor.is_barred("pane"));
 
     successor
-        .write(&successor.barred_file("pane"), &(std::process::id(), Some(0_u64)))
+        .write(
+            &successor.barred_file("pane"),
+            &(std::process::id(), Some(0_u64)),
+        )
         .expect("an earlier process with this pid");
     successor.sweep();
     assert!(!successor.is_barred("pane"));

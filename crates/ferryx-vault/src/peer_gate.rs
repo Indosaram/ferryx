@@ -107,7 +107,11 @@ pub(crate) async fn handle_line(
     };
     let hello = request.method == "hello";
     let has_capability = !matches!(principal, Principal::Anonymous);
-    if refuses(standing(peer, principal).await, &request.method, has_capability) {
+    if refuses(
+        standing(peer, principal).await,
+        &request.method,
+        has_capability,
+    ) {
         return denied(request.id);
     }
     let reply = agent::handle_line(broker, principal, line, transport_token).await;

@@ -8191,11 +8191,10 @@ mod desktop_presence_tests {
                 }
             };
 
-            let (sent, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-                tokio::join!(send, peer)
-            })
-            .await
-            .expect("the exchange is bounded");
+            let (sent, ()) =
+                tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(send, peer) })
+                    .await
+                    .expect("the exchange is bounded");
 
             assert_eq!(
                 sent.expect_err("refused").code,

@@ -93,8 +93,7 @@ pub fn requested_profile(startup: Option<&TerminalStartup>) -> Option<&LaunchPro
 /// The startup as it may be stored and compared: without any secret value.
 pub fn redacted_startup(mut startup: Option<TerminalStartup>) -> Option<TerminalStartup> {
     if let Some(
-        TerminalStartup::AgentLaunch { profile, .. }
-        | TerminalStartup::AgentResume { profile, .. },
+        TerminalStartup::AgentLaunch { profile, .. } | TerminalStartup::AgentResume { profile, .. },
     ) = &mut startup
     {
         if let Some(profile) = profile {
@@ -353,9 +352,8 @@ impl LaunchProfileStore {
         let args = if only_bars_the_vault(&profile) {
             Vec::new()
         } else {
-            translate_launch_profile(agent_id, &profile, capability, Some(&mcp)).map_err(|_| {
-                refused(format!("{agent_id} cannot start with this launch profile"))
-            })?
+            translate_launch_profile(agent_id, &profile, capability, Some(&mcp))
+                .map_err(|_| refused(format!("{agent_id} cannot start with this launch profile")))?
         };
         let prepared = PreparedLaunch {
             store: self.clone(),

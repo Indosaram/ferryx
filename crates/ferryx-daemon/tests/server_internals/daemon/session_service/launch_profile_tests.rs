@@ -176,10 +176,7 @@ async fn a_resumed_pane_gets_the_same_launch_and_still_no_vault() {
             "#!/bin/sh\nif [ \"$1\" = -lic ]; then printf %s '{path}'; else exec /bin/sh \"$@\"; fi\n"
         ),
     );
-    let child = module_path!()
-        .split_once("::")
-        .expect("test module path")
-        .1;
+    let child = module_path!().split_once("::").expect("test module path").1;
     let output = tokio::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &format!("{child}::resume_child"), "--nocapture"])
         .env(CHILD_ROOT, root.path())
@@ -252,10 +249,16 @@ async fn resume_child() {
 
     assert_eq!(resumed.argv.len(), 4, "{:?}", resumed.argv);
     assert_eq!(resumed.argv[..3], launched.argv[..3]);
-    assert_eq!(resumed.argv[..3], ["--resume", "conversation-1", "--mcp-config"]);
+    assert_eq!(
+        resumed.argv[..3],
+        ["--resume", "conversation-1", "--mcp-config"]
+    );
     assert_eq!(resumed.mcp, launched.mcp);
     for pane in [&launched, &resumed] {
-        assert_eq!(pane.env.get("STANDIN_OUT").map(String::as_str), out.to_str());
+        assert_eq!(
+            pane.env.get("STANDIN_OUT").map(String::as_str),
+            out.to_str()
+        );
         let vault_keys: Vec<&String> = pane
             .env
             .keys()
@@ -466,7 +469,9 @@ async fn an_adopted_pane_that_exits_loses_its_secret_files() {
         )
         .unwrap();
     let secrets = PathBuf::from(&launch.args[1]);
-    let stored = launch.commit(adopter.get_session(&id).unwrap().pid()).unwrap();
+    let stored = launch
+        .commit(adopter.get_session(&id).unwrap().pid())
+        .unwrap();
     successor.session_metadata.write().insert(
         id.clone(),
         StoredSessionMeta {

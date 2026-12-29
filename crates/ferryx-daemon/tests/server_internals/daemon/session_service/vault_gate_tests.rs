@@ -24,10 +24,7 @@ const DETACH: &str = "PROBE_DETACH";
 const WAIT: Duration = Duration::from_secs(60);
 
 fn probe_name() -> String {
-    let module = module_path!()
-        .split_once("::")
-        .expect("test module path")
-        .1;
+    let module = module_path!().split_once("::").expect("test module path").1;
     format!("{module}::probe")
 }
 
@@ -99,7 +96,8 @@ async fn probe() {
             .write_all(format!("{line}\n").as_bytes())
             .await
             .unwrap();
-        let reply: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let reply: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         let outcome = reply["error"]["code"].as_str().unwrap_or("ok");
         replies.insert(method.to_string(), json!(outcome));
     }
@@ -149,10 +147,8 @@ impl Vault {
             launch_profiles: LaunchProfileStore::beside(&server.remote_sessions_path),
             barred_spawns: server.vault.barred_spawns(),
         };
-        let presence = ScriptedPresence::new([
-            Ok(PresenceMethod::Scripted),
-            Ok(PresenceMethod::Scripted),
-        ]);
+        let presence =
+            ScriptedPresence::new([Ok(PresenceMethod::Scripted), Ok(PresenceMethod::Scripted)]);
         let host = VaultBrokerHost::start_in_with_identity_gated(
             home,
             runtime.clone(),
@@ -274,7 +270,9 @@ impl Vault {
 async fn a_barred_pane_is_denied_everything_and_a_permitted_pane_is_not() {
     let vault = Vault::start().await;
 
-    let barred = vault.pane("barred", false, &[("PROBE_REGISTER", "1")]).await;
+    let barred = vault
+        .pane("barred", false, &[("PROBE_REGISTER", "1")])
+        .await;
     assert_eq!(
         vault.report().await["replies"],
         json!({"request_lease": "denied", "list_items": "denied", "agent.register": "denied"})

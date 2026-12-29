@@ -9,7 +9,9 @@ use keyferryx_core::presence::{PresenceMethod, ScriptedPresence};
 use keyferryx_core::service::agent::dispatch_as;
 use keyferryx_core::service::owner::ItemInput;
 use keyferryx_core::service::protocol::{ApprovalInfo, ApprovalKind};
-use keyferryx_core::service::{Broker, BrokerConfig, BrokerError, CallerTrust, Envelope, Principal};
+use keyferryx_core::service::{
+    Broker, BrokerConfig, BrokerError, CallerTrust, Envelope, Principal,
+};
 use keyferryx_core::store::{ItemId, ItemKind};
 use serde_json::{json, Value};
 use tokio::time::timeout;

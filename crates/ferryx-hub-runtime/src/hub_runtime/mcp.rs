@@ -392,11 +392,9 @@ impl ferryx_hub::mcp::AccountQuotaRoute for DaemonAccountQuotaRoute {
                     .paired_host_list()
                     .await
                     .map_err(|e| format!("{}: {}", e.code, e.message))?;
-                let resolved = ferryx_paired_host_runtime::host_ref::resolve_host(
-                    &hosts,
-                    host_ref_name,
-                )
-                .map_err(|miss| format!("{}: {}", miss.code, miss.message))?;
+                let resolved =
+                    ferryx_paired_host_runtime::host_ref::resolve_host(&hosts, host_ref_name)
+                        .map_err(|miss| format!("{}: {}", miss.code, miss.message))?;
                 let response = client
                     .paired_host_operation(
                         ferryx_daemon_client::paired_host::client::OperationRequest {
@@ -414,10 +412,12 @@ impl ferryx_hub::mcp::AccountQuotaRoute for DaemonAccountQuotaRoute {
                         )
                     })?;
                 let raw_view = match response.result {
-                    ferryx_daemon_client::paired_host::client::OperationResult::AgentAccounts(v) => v,
+                    ferryx_daemon_client::paired_host::client::OperationResult::AgentAccounts(
+                        v,
+                    ) => v,
                     _ => {
                         return Err(
-                            "INTERNAL: unexpected paired-host result for agent-accounts".to_owned(),
+                            "INTERNAL: unexpected paired-host result for agent-accounts".to_owned()
                         );
                     }
                 };

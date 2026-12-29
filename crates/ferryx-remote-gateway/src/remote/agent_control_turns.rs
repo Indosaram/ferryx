@@ -14,11 +14,11 @@ use crate::agent_control::turn_result::{
     TurnResultStore, TurnStoreError, TurnVerdict, TypedTurn,
 };
 use crate::remote::reference_chat::turn_fault::{turn_end, turn_fault};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use ferryx_agent_control_proto::{
     TurnResult, TurnResultEvent, TurnResultNotice, TURN_RESULT_PROVIDER_ERROR_CODE,
     TURN_RESULT_QUOTA_EXCEEDED_CODE,
 };
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The store file beside the team-machine store.
 const TURN_RESULT_STATE_FILE: &str = "turn-results.v1.json";
@@ -124,9 +124,7 @@ impl Tracker {
 
 /// This daemon's tracker, opened on first use; `None` on a gateway with no machine store, which
 /// owns no panes to report on.
-async fn tracker(
-    state: &Arc<RemoteGatewayState>,
-) -> Result<Option<Arc<Tracker>>, ScopeError> {
+async fn tracker(state: &Arc<RemoteGatewayState>) -> Result<Option<Arc<Tracker>>, ScopeError> {
     let Some(path) =
         team_machine_path(state).map(|path| path.with_file_name(TURN_RESULT_STATE_FILE))
     else {
@@ -342,7 +340,11 @@ fn current_conversation(
     let path = provider
         .filter(|provider| Some(&provider.id) == id.as_ref())
         .and_then(|provider| provider.transcript_path)
-        .map(|path| std::path::PathBuf::from(path).to_string_lossy().into_owned());
+        .map(|path| {
+            std::path::PathBuf::from(path)
+                .to_string_lossy()
+                .into_owned()
+        });
     (id, path)
 }
 
@@ -726,7 +728,9 @@ pub(super) async fn query(
     let prompt_id = spawn_prompt_id(&request_id);
     let lost = {
         let lost = tracker.lost.lock();
-        lost.get(&request_id).or_else(|| lost.get(&prompt_id)).cloned()
+        lost.get(&request_id)
+            .or_else(|| lost.get(&prompt_id))
+            .cloned()
     };
     let id = request_id.clone();
     let record = tracker
@@ -787,7 +791,10 @@ impl Recorded {
             bus.unwatch_input(&session_id, &request_id);
         }
         let id = request_id.clone();
-        if let Err(error) = tracker.with(move |store| store.restore(&id, previous)).await {
+        if let Err(error) = tracker
+            .with(move |store| store.restore(&id, previous))
+            .await
+        {
             tracker.lose(&request_id, &error);
         }
     }
@@ -807,7 +814,11 @@ impl Recorded {
         // The turn may already be over, with nothing left to announce it.
         ferryx_foundation::task::spawn(async move {
             let id = self.request_id.clone();
-            match self.tracker.read(move |store| store.get(&id).cloned()).await {
+            match self
+                .tracker
+                .read(move |store| store.get(&id).cloned())
+                .await
+            {
                 Ok(Some(record)) => {
                     if let Err(error) = evaluate(&state, &self.tracker, record, false).await {
                         tracing::error!(message = %error.message, "a turn result was not settled");
@@ -822,10 +833,7 @@ impl Recorded {
 
 /// Writes `record`. A record that cannot be written is remembered as lost and the delivery goes
 /// on; only a request id that names another message refuses it.
-async fn insert(
-    tracker: Arc<Tracker>,
-    record: TurnRecord,
-) -> Result<Option<Recorded>, ScopeError> {
+async fn insert(tracker: Arc<Tracker>, record: TurnRecord) -> Result<Option<Recorded>, ScopeError> {
     let request_id = record.request_id.clone();
     match tracker.with(move |store| store.record(record)).await {
         Ok(previous) => {
@@ -964,7 +972,11 @@ pub(super) async fn stopped(state: &Arc<RemoteGatewayState>, session_id: &str) {
     };
     for record in records {
         // A queued message is not stopped; a turn that already ended keeps its own outcome.
-        let outcome = match record.typed.as_ref().map(|typed| typed.ended && !typed.busy) {
+        let outcome = match record
+            .typed
+            .as_ref()
+            .map(|typed| typed.ended && !typed.busy)
+        {
             Some(true) => evaluate(state, &tracker, record, false).await,
             Some(false) => settle(state, &tracker, record.request_id, TurnResult::Stopped).await,
             None => continue,
@@ -1017,9 +1029,8 @@ mod tests {
     const PANE: &str = "sess-turns";
     const CONVERSATION: &str = "7d0e3b52-9c2f-4f7a-9b4e-1c2d3e4f5a6b";
     const LATER: &str = "2099-01-01T00:00:00.000Z";
-    const IDLE_CLAUDE: &str = include_str!(
-        "../../../ferryx-agent-detect/src/fixtures/screens/claude/idle.screen"
-    );
+    const IDLE_CLAUDE: &str =
+        include_str!("../../../ferryx-agent-detect/src/fixtures/screens/claude/idle.screen");
 
     /// A claude pane whose agent writes `reply` to its transcript when a message is submitted.
     struct StandIn {
@@ -1033,8 +1044,11 @@ mod tests {
             let hub = TerminalOutputHub::default();
             hub.register_session(PANE);
             hub.record_initial_size(PANE, 130, 60);
-            hub.publish(PANE, IDLE_CLAUDE.trim_end().replace('\n', "\r\n").into_bytes())
-                .expect("screen");
+            hub.publish(
+                PANE,
+                IDLE_CLAUDE.trim_end().replace('\n', "\r\n").into_bytes(),
+            )
+            .expect("screen");
             Self {
                 hub,
                 transcript,
@@ -1291,8 +1305,8 @@ mod tests {
     async fn a_restart_sweep_judges_a_gone_pane_from_its_transcript() {
         let dir = tempfile::tempdir().expect("temp dir");
         append(&Host::transcript(dir.path()), &[user("go"), answer("done")]);
-        let mut store = TurnResultStore::open(dir.path().join(TURN_RESULT_STATE_FILE))
-            .expect("store");
+        let mut store =
+            TurnResultStore::open(dir.path().join(TURN_RESULT_STATE_FILE)).expect("store");
         for (id, confirmed) in [("typed", true), ("prepared", false)] {
             store
                 .record(TurnRecord {
@@ -1376,7 +1390,10 @@ mod tests {
         // Refuses the first byte: the last authorization comes after the record was written.
         let authorize: AsyncAuthorizer = Arc::new(move || -> Result<(), ScopeError> {
             if std::fs::read_to_string(&store).is_ok_and(|held| held.contains("r-undone")) {
-                return Err(reference_chat_scope(ScopeErrorCode::Unauthorized, "revoked"));
+                return Err(reference_chat_scope(
+                    ScopeErrorCode::Unauthorized,
+                    "revoked",
+                ));
             }
             Ok(())
         });

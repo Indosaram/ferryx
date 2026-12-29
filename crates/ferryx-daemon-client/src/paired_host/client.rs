@@ -934,12 +934,10 @@ impl Operation {
                         path = "agent-control/wait-multi";
                         r.method = Method::POST;
                         r.idempotent = true;
-                        r.capability = Some(
-                            ferryx_agent_control_proto::AGENT_CONTROL_WAIT_MULTI_CAPABILITY,
-                        );
-                        let timeout_ms = (*timeout_ms).min(
-                            ferryx_agent_control_proto::policy::AGENT_CONTROL_TIMEOUT_MAX_MS,
-                        );
+                        r.capability =
+                            Some(ferryx_agent_control_proto::AGENT_CONTROL_WAIT_MULTI_CAPABILITY);
+                        let timeout_ms = (*timeout_ms)
+                            .min(ferryx_agent_control_proto::policy::AGENT_CONTROL_TIMEOUT_MAX_MS);
                         r.budget_secs = Some(timeout_ms.div_ceil(1000).saturating_add(15).min(315));
                     }
                     ferryx_agent_control_proto::AgentControlOp::Events { instance, after } => {
@@ -957,9 +955,8 @@ impl Operation {
                         }
                         path = "agent-control/turn-result";
                         // A host without turn results is never asked for one.
-                        r.capability = Some(
-                            ferryx_agent_control_proto::AGENT_CONTROL_TURN_RESULT_CAPABILITY,
-                        );
+                        r.capability =
+                            Some(ferryx_agent_control_proto::AGENT_CONTROL_TURN_RESULT_CAPABILITY);
                         r.query.push(("requestId".into(), request_id.clone()));
                     }
                     ferryx_agent_control_proto::AgentControlOp::Spawn {
@@ -1008,8 +1005,9 @@ impl Operation {
                 // An older host without conversation-guard support fails closed with
                 // CAPABILITY_UNSUPPORTED when expected_conversation_id is supplied.
                 if op.expected_conversation_id().is_some() {
-                    r.conversation_guard_capability =
-                        Some(ferryx_agent_control_proto::AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY);
+                    r.conversation_guard_capability = Some(
+                        ferryx_agent_control_proto::AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY,
+                    );
                 }
                 // An older host without the read store is never sent an acknowledgement.
                 if matches!(
@@ -1819,31 +1817,39 @@ mod tests {
         ];
 
         // WaitMode::Any wakes immediately on the fastest host (host-b).
-        let any_out = fan_in_wait_multi(&targets, WaitMode::Any, "idle", 5_000, |host, _op| {
-            async move {
+        let any_out = fan_in_wait_multi(
+            &targets,
+            WaitMode::Any,
+            "idle",
+            5_000,
+            |host, _op| async move {
                 if host.as_deref() == Some("host-b") {
                     tokio::time::sleep(Duration::from_millis(15)).await;
                 } else {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
                 Ok(serde_json::json!({ "completed": true, "host": host }))
-            }
-        })
+            },
+        )
         .await;
         assert!(any_out.completed);
         assert!(!any_out.timed_out);
         assert_eq!(any_out.wake_host_id.as_deref(), Some("host-b"));
 
         // WaitMode::All collects both host partitions.
-        let all_out = fan_in_wait_multi(&targets, WaitMode::All, "idle", 5_000, |host, op| {
-            async move {
+        let all_out = fan_in_wait_multi(
+            &targets,
+            WaitMode::All,
+            "idle",
+            5_000,
+            |host, op| async move {
                 let count = match op {
                     AgentControlOp::WaitMulti { session_ids, .. } => session_ids.len(),
                     _ => 0,
                 };
                 Ok(serde_json::json!({ "completed": true, "host": host, "count": count }))
-            }
-        })
+            },
+        )
         .await;
         assert!(all_out.completed);
         assert!(!all_out.timed_out);

@@ -27,10 +27,10 @@ pub mod session_metadata_provider;
 
 #[cfg(unix)]
 mod launch_profile_tests;
-#[cfg(unix)]
-mod vault_gate_tests;
 mod layout_store_tests;
 mod machine_tests;
 mod pane_custody_tests;
 mod remote_request_sweep_tests;
 mod tests;
+#[cfg(unix)]
+mod vault_gate_tests;

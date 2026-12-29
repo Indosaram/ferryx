@@ -168,6 +168,7 @@ pub fn audit_text(op: &AgentControlOp) -> Option<String> {
         | AgentControlOp::Read { .. }
         | AgentControlOp::Wait { .. }
         | AgentControlOp::WaitMulti { .. }
+        | AgentControlOp::TurnResult { .. }
         | AgentControlOp::Events { .. }
         | AgentControlOp::Acknowledge { .. }
         | AgentControlOp::Spawn { .. }

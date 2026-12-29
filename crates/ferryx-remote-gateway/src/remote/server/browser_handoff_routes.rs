@@ -71,8 +71,7 @@ fn handoff_json_response<T: Serialize>(status: StatusCode, body: &T) -> Response
 }
 
 fn handoff_error_response(status: StatusCode, code: &str, message: &str) -> Response {
-    let mut response =
-        machine_error_with_details(status, code, message, serde_json::Map::new());
+    let mut response = machine_error_with_details(status, code, message, serde_json::Map::new());
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -88,11 +87,7 @@ fn handoff_backend_error_response(err: RemoteBrowserError) -> Response {
         ),
         other => {
             let (status, code, message) = browser_error_parts(other);
-            handoff_error_response(
-                status,
-                code.unwrap_or("BROWSER_EXECUTION_FAILED"),
-                &message,
-            )
+            handoff_error_response(status, code.unwrap_or("BROWSER_EXECUTION_FAILED"), &message)
         }
     }
 }
@@ -198,7 +193,11 @@ pub async fn browser_request_help(
         Err(response) => return response,
     };
 
-    if let Err(err) = state.browser_backend().request_help(&browser_id, reason).await {
+    if let Err(err) = state
+        .browser_backend()
+        .request_help(&browser_id, reason)
+        .await
+    {
         return handoff_backend_error_response(err);
     }
 
@@ -297,7 +296,11 @@ pub async fn browser_done_handoff(
         );
     }
 
-    if let Err(err) = state.browser_backend().done_handoff(&browser_id, cancel).await {
+    if let Err(err) = state
+        .browser_backend()
+        .done_handoff(&browser_id, cancel)
+        .await
+    {
         return handoff_backend_error_response(err);
     }
 
@@ -473,7 +476,11 @@ mod browser_handoff_tests {
 
         // 1. Missing bearer token -> 401 + Cache-Control: no-store on all 3 routes
         for (method, uri, body) in [
-            ("POST", "/api/v1/browser/tab-auth-1/request-help", r#"{"reason":"2FA"}"#),
+            (
+                "POST",
+                "/api/v1/browser/tab-auth-1/request-help",
+                r#"{"reason":"2FA"}"#,
+            ),
             ("POST", "/api/v1/browser/tab-auth-1/done-handoff", r#"{}"#),
             ("GET", "/api/v1/browser/tab-auth-1/handoff-status", ""),
         ] {
@@ -492,7 +499,9 @@ mod browser_handoff_tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{method} {uri}");
             assert_eq!(
-                resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
                 Some("no-store"),
                 "{method} {uri} must set Cache-Control: no-store"
             );
@@ -500,7 +509,11 @@ mod browser_handoff_tests {
 
         // 2. View-only device -> 403 BROWSER_FORBIDDEN + Cache-Control: no-store on all 3 routes
         for (method, uri, body) in [
-            ("POST", "/api/v1/browser/tab-auth-1/request-help", r#"{"reason":"2FA"}"#),
+            (
+                "POST",
+                "/api/v1/browser/tab-auth-1/request-help",
+                r#"{"reason":"2FA"}"#,
+            ),
             ("POST", "/api/v1/browser/tab-auth-1/done-handoff", r#"{}"#),
             ("GET", "/api/v1/browser/tab-auth-1/handoff-status", ""),
         ] {
@@ -520,7 +533,9 @@ mod browser_handoff_tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {uri}");
             assert_eq!(
-                resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
                 Some("no-store"),
                 "{method} {uri} must set Cache-Control: no-store"
             );
@@ -552,7 +567,9 @@ mod browser_handoff_tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
-            resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
             Some("no-store")
         );
         let created = response_json(resp).await;
@@ -586,7 +603,9 @@ mod browser_handoff_tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
-            resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
             Some("no-store")
         );
         let status_json = response_json(resp).await;
@@ -610,7 +629,9 @@ mod browser_handoff_tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
-            resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
             Some("no-store")
         );
         let done_json = response_json(resp).await;
@@ -646,7 +667,9 @@ mod browser_handoff_tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
-            resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
             Some("no-store")
         );
         let err = response_json(resp).await;

@@ -37,9 +37,10 @@ pub use account_mailbox_state::{
     RemoteApprovalError, VaultDeviceVerifier, REMOTE_APPROVAL_CAPABILITY,
 };
 pub use broker_host::{
-    session_socket, BarredSpawn, VaultBrokerError, VaultBrokerErrorCode, VaultBrokerHost, VaultBrokerSlot,
-    VaultBrokerStatus, BROKER_ACQUIRE_TIMEOUT, PENDING_REVOCATIONS_FILE, VAULT_AGENT_PORT_FILE,
-    VAULT_AGENT_SOCKET_FILE, VAULT_AGENT_TOKEN_FILE, VAULT_BROKER_CAPABILITY,
+    session_socket, BarredSpawn, VaultBrokerError, VaultBrokerErrorCode, VaultBrokerHost,
+    VaultBrokerSlot, VaultBrokerStatus, BROKER_ACQUIRE_TIMEOUT, PENDING_REVOCATIONS_FILE,
+    VAULT_AGENT_PORT_FILE, VAULT_AGENT_SOCKET_FILE, VAULT_AGENT_TOKEN_FILE,
+    VAULT_BROKER_CAPABILITY,
 };
 pub use device_sync::{VAULT_CAUSAL_CAPABILITY, VAULT_SYNC_CAPABILITY};
 pub use joiner::{HostJoinReply, JoinError, JoinOutcome};

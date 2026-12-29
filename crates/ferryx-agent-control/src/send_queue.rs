@@ -861,9 +861,7 @@ impl SendQueueStore {
         self.change(session_id, request_id, now_ms, |row| {
             if !matches!(
                 row.status,
-                SendStatus::Queued { .. }
-                    | SendStatus::Unknown { .. }
-                    | SendStatus::Failed { .. }
+                SendStatus::Queued { .. } | SendStatus::Unknown { .. } | SendStatus::Failed { .. }
             ) {
                 return false;
             }
@@ -1277,14 +1275,13 @@ impl SendQueueWorker {
             state.dirty.insert(session.clone());
         }
         // A prompt that closed lets a "Send now" row go; a new conversation binds or holds rows.
-        let answered = if observation.state == AgentControlState::Blocked
-            || observation.prompt_id.is_some()
-        {
-            state.prompted.insert(session.clone());
-            false
-        } else {
-            state.prompted.remove(&session)
-        };
+        let answered =
+            if observation.state == AgentControlState::Blocked || observation.prompt_id.is_some() {
+                state.prompted.insert(session.clone());
+                false
+            } else {
+                state.prompted.remove(&session)
+            };
         let moved = conversation.is_some_and(|current| {
             state.conversations.insert(session.clone(), current.clone()) != Some(current)
         });
@@ -2455,7 +2452,10 @@ mod tests {
         fx.worker.drain().await;
 
         // 0 bytes delivered; row failed with CONVERSATION_MISMATCH.
-        assert!(fx.deliveries().is_empty(), "must deliver 0 bytes on mismatch");
+        assert!(
+            fx.deliveries().is_empty(),
+            "must deliver 0 bytes on mismatch"
+        );
         assert_eq!(fx.fake.interrupts.load(SeqCst), 0);
         let row = fx.row("req-rot-1");
         assert!(
@@ -2543,7 +2543,9 @@ mod tests {
         let mut held = chat("c-old", "maybe typed");
         held.unconfirmed = true;
         queue.enqueue_chat(held, None, 10).unwrap();
-        queue.enqueue_chat(chat("c-next", "after it"), None, 11).unwrap();
+        queue
+            .enqueue_chat(chat("c-next", "after it"), None, 11)
+            .unwrap();
         fx.read(AgentControlState::Idle);
         fx.worker
             .drain_sessions([SESSION.to_string()].into_iter().collect())
@@ -2578,7 +2580,10 @@ mod tests {
             .drain_sessions([SESSION.to_string()].into_iter().collect())
             .await;
         assert_eq!(fx.deliveries(), ["c-image"]);
-        assert!(dir.join("shot.png").exists(), "the agent still has to read it");
+        assert!(
+            dir.join("shot.png").exists(),
+            "the agent still has to read it"
+        );
 
         fx.read(AgentControlState::Working);
         fx.read(AgentControlState::Idle);
@@ -2695,7 +2700,9 @@ mod tests {
         let mut unconfirmed = chat_with_image("c-old", &dir);
         unconfirmed.unconfirmed = true;
         queue.enqueue_chat(unconfirmed, None, 10).unwrap();
-        queue.enqueue_chat(chat("c-next", "after it"), None, 11).unwrap();
+        queue
+            .enqueue_chat(chat("c-next", "after it"), None, 11)
+            .unwrap();
 
         fx.fake.alive.store(false, SeqCst);
         fx.worker.session_exited(SESSION);
@@ -2767,7 +2774,13 @@ mod tests {
             .enqueue(&send("r-1", SendMode::AfterTurn), None, 0, 10)
             .unwrap();
         let written = serde_json::to_value(fx.row("r-1")).unwrap();
-        for field in ["chat", "immediate", "lateBound", "attachmentIds", "stagedDirs"] {
+        for field in [
+            "chat",
+            "immediate",
+            "lateBound",
+            "attachmentIds",
+            "stagedDirs",
+        ] {
             assert!(written.get(field).is_none(), "{field}");
         }
     }

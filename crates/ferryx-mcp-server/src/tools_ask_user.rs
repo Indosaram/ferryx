@@ -123,7 +123,11 @@ fn get_field<'a>(args: &'a Value, camel: &str, snake: &str) -> Option<&'a Value>
     args.get(camel).or_else(|| args.get(snake))
 }
 
-fn require_non_empty_string(args: &Value, camel: &str, snake: &str) -> Result<String, McpToolError> {
+fn require_non_empty_string(
+    args: &Value,
+    camel: &str,
+    snake: &str,
+) -> Result<String, McpToolError> {
     get_field(args, camel, snake)
         .and_then(Value::as_str)
         .map(str::trim)
@@ -305,9 +309,7 @@ pub fn parse_and_validate_args(args: &Value) -> Result<ParsedAskUserArgs, McpToo
             if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&ms) {
                 return Err(McpToolError::invalid_params(
                     "INVALID_PARAMS",
-                    format!(
-                        "`timeoutMs` must be between {MIN_TIMEOUT_MS} and {MAX_TIMEOUT_MS} ms"
-                    ),
+                    format!("`timeoutMs` must be between {MIN_TIMEOUT_MS} and {MAX_TIMEOUT_MS} ms"),
                 ));
             }
             ms
@@ -315,10 +317,13 @@ pub fn parse_and_validate_args(args: &Value) -> Result<ParsedAskUserArgs, McpToo
     };
 
     let blocking = optional_bool(args, "blocking", "blocking", true)?;
-    let deliver_to_session =
-        optional_bool(args, "deliverToSession", "deliver_to_session", false)?;
-    let expected_conversation_id =
-        optional_guarded_string(args, "expectedConversationId", "expected_conversation_id", 512)?;
+    let deliver_to_session = optional_bool(args, "deliverToSession", "deliver_to_session", false)?;
+    let expected_conversation_id = optional_guarded_string(
+        args,
+        "expectedConversationId",
+        "expected_conversation_id",
+        512,
+    )?;
     let replace_key = optional_guarded_string(args, "replaceKey", "replace_key", 256)?;
 
     Ok(ParsedAskUserArgs {
@@ -473,7 +478,10 @@ mod tests {
             .into_iter()
             .find(|tool| tool.name == TOOL_NAME)
             .expect("ferryx_agent_ask_user must be registered in tool_definitions");
-        assert_eq!(def.input_schema["required"], json!(["sessionId", "question"]));
+        assert_eq!(
+            def.input_schema["required"],
+            json!(["sessionId", "question"])
+        );
         let props = def.input_schema["properties"].as_object().unwrap();
         for key in [
             "sessionId",

@@ -1514,7 +1514,15 @@ pub async fn dispatch(
 ) -> Result<serde_json::Value, ScopeError> {
     // Only this computer's owner and hub set a launch profile; every other actor is a device or
     // a paired caller.
-    if actor != "owner" && matches!(&op, AgentControlOp::Spawn { profile: Some(_), .. }) {
+    if actor != "owner"
+        && matches!(
+            &op,
+            AgentControlOp::Spawn {
+                profile: Some(_),
+                ..
+            }
+        )
+    {
         return Err(refused_launch_profile());
     }
     // A scheduled send types later, from the queue: the row keeps the device that queued it, so
@@ -1762,8 +1770,9 @@ pub async fn dispatch_with_runtime(
                 std::time::Duration::from_millis(timeout_ms),
             )
             .await;
-            serde_json::to_value(&outcome)
-                .map_err(|err| reference_chat_scope(ScopeErrorCode::InvalidRequest, err.to_string()))
+            serde_json::to_value(&outcome).map_err(|err| {
+                reference_chat_scope(ScopeErrorCode::InvalidRequest, err.to_string())
+            })
         }
         AgentControlOp::TurnResult { request_id } => turns::query(state, request_id).await,
         AgentControlOp::Events { instance, after } => Ok(replay_value(
@@ -2071,9 +2080,7 @@ async fn spawn_agent(
     // the prompt's result is then Unknown. Only the same id with another brief refuses it.
     let prompt_request_id = turns::spawn_prompt_id(&request_id);
     let prompt_record = match &prompt {
-        Some(prompt) => {
-            turns::record_queued(state, &prompt_request_id, "", prompt, None).await?
-        }
+        Some(prompt) => turns::record_queued(state, &prompt_request_id, "", prompt, None).await?,
         None => None,
     };
     let spawned = sessions
@@ -2594,10 +2601,12 @@ impl crate::agent_control::send_queue::SendDispatcher for DaemonSendDispatcher {
                     None,
                 )
                 .await
-                .map(|_| crate::agent_control::delivery::DeliveryReport::Accepted {
-                    request_id: row.request_id.clone(),
-                    session_id: row.session_id.clone(),
-                    code: "SENT_NOW".into(),
+                .map(|_| {
+                    crate::agent_control::delivery::DeliveryReport::Accepted {
+                        request_id: row.request_id.clone(),
+                        session_id: row.session_id.clone(),
+                        code: "SENT_NOW".into(),
+                    }
                 }),
                 Ok(()) => {
                     crate::agent_control::delivery::deliver(
@@ -2726,15 +2735,14 @@ fn queued_send_authorize(
         row.submitted_by_device_id.clone().map(|device_id| {
             let auth = Arc::clone(&state.auth_manager);
             let switch = Arc::clone(&state.agent_control_policy);
-            let op = AgentControlOp::ScheduledSend(
-                ferryx_agent_control_proto::ScheduledSendPayload {
+            let op =
+                AgentControlOp::ScheduledSend(ferryx_agent_control_proto::ScheduledSendPayload {
                     request_id: row.request_id.clone(),
                     session_id: row.session_id.clone(),
                     text: row.text.clone(),
                     mode: row.mode,
                     expected_conversation_id: row.expected_conversation_id.clone(),
-                },
-            );
+                });
             Arc::new(move || {
                 let device = auth.live_device(&device_id).ok_or_else(|| {
                     reference_chat_scope(
@@ -3388,17 +3396,14 @@ async fn team_scheduled_send(
     // Recorded before the row exists, since the queue may type it at once.
     let request_id = payload.request_id.clone();
     let text = payload.text.clone();
-    let record =
-        turns::record_queued(state, &request_id, &session_id, &payload.text, None).await?;
+    let record = turns::record_queued(state, &request_id, &session_id, &payload.text, None).await?;
     let row = match team.worker.submit(payload, submitted_by).await {
         Ok(row) => row,
         Err(error) => {
             // A submit can fail after its row was written; that row still types.
             let queue = team.worker.store().clone();
-            let queued = team_blocking(move || {
-                queue.get(&request_id).map_err(queue_scope_error)
-            })
-            .await;
+            let queued =
+                team_blocking(move || queue.get(&request_id).map_err(queue_scope_error)).await;
             // A row for another message means this one was refused: its record goes back.
             let ours = |row: &crate::agent_control::send_queue::QueuedSend| {
                 row.session_id == session_id && row.text == text
@@ -3580,7 +3585,10 @@ async fn send_text_async(
             return Err(error);
         }
         if let Some(record) = recorded.into_inner() {
-            if matches!(outcome, reference_input::ReferenceInputOutcome::NotTyped { .. }) {
+            if matches!(
+                outcome,
+                reference_input::ReferenceInputOutcome::NotTyped { .. }
+            ) {
                 record.undo().await;
             } else {
                 record.confirm(&state).await;
@@ -4599,7 +4607,13 @@ pub async fn forward_daemon(
     op: AgentControlOp,
     fence: Option<ferryx_agent_control_proto::fence::SupervisorFence>,
 ) -> crate::daemon::protocol::DaemonResponse {
-    if matches!(&op, AgentControlOp::Spawn { profile: Some(_), .. }) {
+    if matches!(
+        &op,
+        AgentControlOp::Spawn {
+            profile: Some(_),
+            ..
+        }
+    ) {
         record_audit(
             state,
             AuditRecord::for_op(

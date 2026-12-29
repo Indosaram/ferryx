@@ -8,8 +8,7 @@ import {
 } from "./desktopChatLane";
 import { SEND_QUEUE_UNSUPPORTED } from "../remote/chat/scheduledSendQueue";
 import { ReferenceFileError, referenceSha256Hex } from "../remote/chat/referenceFiles";
-import type { ReferencePrompt, ReferenceSubmitPayload } from "../remote/chat/referenceTypes";
-import type { TerminalActivityState } from "./activity";
+import type { ReferenceSubmitPayload } from "../remote/chat/referenceTypes";
 import type { TerminalSession } from "./types";
 
 let sequence = 0;

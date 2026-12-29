@@ -436,7 +436,13 @@ mod tests {
                     .unwrap();
             assert_eq!(
                 args,
-                [flags[0], instructions.as_str(), flags[1], "mcp.json", flags[2]]
+                [
+                    flags[0],
+                    instructions.as_str(),
+                    flags[1],
+                    "mcp.json",
+                    flags[2]
+                ]
             );
             assert!(!args.iter().any(|arg| arg.contains("secret")));
         }

@@ -652,7 +652,8 @@ async fn serve_unix_peer(
             },
         };
         let reply =
-            crate::peer_gate::handle_line(&broker, &mut principal, &line, None, peer.as_ref()).await;
+            crate::peer_gate::handle_line(&broker, &mut principal, &line, None, peer.as_ref())
+                .await;
         let mut bytes = serde_json::to_vec(&reply).map_err(std::io::Error::other)?;
         bytes.push(b'\n');
         writer.write_all(&bytes).await?;
@@ -1064,12 +1065,9 @@ impl VaultBrokerSlot {
             .browser_fill_handler
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = browser_fill_handler.clone();
-        let host = VaultBrokerHost::start_gated(
-            home,
-            browser_fill_handler,
-            self.peer_gate.get().cloned(),
-        )
-        .await;
+        let host =
+            VaultBrokerHost::start_gated(home, browser_fill_handler, self.peer_gate.get().cloned())
+                .await;
         self.publish(host).await;
     }
 

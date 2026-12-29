@@ -2311,12 +2311,9 @@ impl DaemonSessionService {
                 return Ok(None);
             };
             let agent = agent.ok_or_else(|| refused("this startup names no known agent".into()))?;
-            let capability = override_record.or_else(|| {
-                crate::terminal::launch_startup::launch_capability_for_agent(agent)
-            });
-            store
-                .prepare(agent, profile, capability.as_ref())
-                .map(Some)
+            let capability = override_record
+                .or_else(|| crate::terminal::launch_startup::launch_capability_for_agent(agent));
+            store.prepare(agent, profile, capability.as_ref()).map(Some)
         })
         .await
         .map_err(SpawnError::Structured)?;
@@ -2650,23 +2647,23 @@ impl DaemonSessionService {
             .as_ref()
             .is_some_and(|lineage| self.launch_profile_store().is_barred(&lineage.parent));
         let spawn = self.handle_spawn_requested(
-                client_request_id,
-                workspace_id,
-                SpawnOptions {
-                    worktree,
-                    cwd: Some(cwd),
-                    cols: 120,
-                    rows: 32,
-                    shell: None,
-                },
-                Some(TerminalStartup::AgentLaunch {
-                    command,
-                    args,
-                    account_id: None,
-                    profile,
-                }),
-                None,
-            );
+            client_request_id,
+            workspace_id,
+            SpawnOptions {
+                worktree,
+                cwd: Some(cwd),
+                cols: 120,
+                rows: 32,
+                shell: None,
+            },
+            Some(TerminalStartup::AgentLaunch {
+                command,
+                args,
+                account_id: None,
+                profile,
+            }),
+            None,
+        );
         let session_id = if parent_barred {
             VAULT_BARRED_CALLER.scope((), spawn).await
         } else {
@@ -5069,9 +5066,11 @@ impl DaemonSessionService {
         if crate::ssh::projects::is_remote(workspace_id)
             && crate::daemon::launch_profiles::requested_profile(startup.as_ref()).is_some()
         {
-            return Err(SpawnError::Structured(crate::daemon::launch_profiles::refused(
-                "a launch profile cannot be used on an SSH project".into(),
-            )));
+            return Err(SpawnError::Structured(
+                crate::daemon::launch_profiles::refused(
+                    "a launch profile cannot be used on an SSH project".into(),
+                ),
+            ));
         }
 
         let remote = match (

@@ -657,10 +657,9 @@ mod tests {
                 |payload: Value| json!({"type": "event_msg", "timestamp": at, "payload": payload});
             match (kind, row) {
                 (Kind::Claude, Row::User(text)) => lines.push(claude("user", json!(text))),
-                (Kind::Claude, Row::Answer(text)) => lines.push(claude(
-                    "assistant",
-                    json!([{"type": "text", "text": text}]),
-                )),
+                (Kind::Claude, Row::Answer(text)) => {
+                    lines.push(claude("assistant", json!([{"type": "text", "text": text}])))
+                }
                 (Kind::Claude, Row::Tool) => lines.push(claude(
                     "assistant",
                     json!([{"type": "tool_use", "id": "t", "name": "Bash", "input": {}}]),
@@ -687,9 +686,9 @@ mod tests {
                         "payload": {"message": "summary"}}));
                     lines.push(event(json!({"type": "context_compacted"})));
                 }
-                (Kind::Codex, Row::Interrupt) => {
-                    lines.push(event(json!({"type": "turn_aborted", "reason": "interrupted"})))
-                }
+                (Kind::Codex, Row::Interrupt) => lines.push(event(
+                    json!({"type": "turn_aborted", "reason": "interrupted"}),
+                )),
                 (_, Row::User(text)) => {
                     lines.push(message("user", json!([{"type": "text", "text": text}])))
                 }
@@ -837,7 +836,10 @@ mod tests {
             judge_turn("go", &typed(0), &seen)
         };
         // An Answer and a raw terminal reply in mid-turn.
-        assert_eq!(after_typing(Some("answer-1"), EPOCH_MS + 500), finished("done"));
+        assert_eq!(
+            after_typing(Some("answer-1"), EPOCH_MS + 500),
+            finished("done")
+        );
         assert_eq!(after_typing(None, EPOCH_MS + 500), finished("done"));
         assert_eq!(after_typing(None, EPOCH_MS), unknown());
         // Another person's message after the row has a row of its own.
@@ -1043,7 +1045,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("turns.json");
         let mut store = TurnResultStore::open(path.clone()).expect("open");
-        assert!(store.record(record("r", "s", "hi")).expect("record").is_none());
+        assert!(store
+            .record(record("r", "s", "hi"))
+            .expect("record")
+            .is_none());
         assert!(store
             .settle("r", TurnResult::Stopped)
             .expect("settle")

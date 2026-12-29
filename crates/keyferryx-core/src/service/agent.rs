@@ -91,8 +91,7 @@ fn effective_trust(
     trust: CallerTrust,
 ) -> Result<CallerTrust, BrokerError> {
     if let Principal::Agent { name, capability } = principal {
-        if trust == CallerTrust::Unverified
-            && broker.principal_for_capability(capability)? == *name
+        if trust == CallerTrust::Unverified && broker.principal_for_capability(capability)? == *name
         {
             return Ok(CallerTrust::Verified);
         }
@@ -412,9 +411,7 @@ pub(super) async fn authorize(
         ApprovalOutcome::Rejected { timeout } => Err(BrokerError::Rejected { timeout }),
         ApprovalOutcome::Register { .. }
         | ApprovalOutcome::Provided(_)
-        | ApprovalOutcome::Listed => {
-            Err(BrokerError::Transport("wrong approval outcome".into()))
-        }
+        | ApprovalOutcome::Listed => Err(BrokerError::Transport("wrong approval outcome".into())),
     }
 }
 

@@ -22,17 +22,16 @@ pub use ferryx_agent_control_proto::{
     AgentTier, AskHold, AskPayload, AskSecretRequest, ChildExitContext, ChildResultReport,
     ChildResultStatus, ClearUnknownDraftPayload, ExitWithoutReportReason, HostResourcesPayload,
     InboxAnswerPayload, InboxCancelPayload, Lineage, NextActionHint, ScheduledSendPayload,
-    SendMode, TeamMachineOp, TriagePayload, TriageState, WaitMode, AGENT_CONTROL_ACK_CAPABILITY,
-    AGENT_CONTROL_CAPABILITY, AGENT_CONTROL_CHILD_RESULT_CAPABILITY,
-    AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY, AGENT_CONTROL_EPISODE_ACK_CAPABILITY,
-    AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY, AGENT_CONTROL_RECEIPTS_CAPABILITY,
-    AGENT_CONTROL_REMOTE_CAPABILITY, AGENT_CONTROL_SPAWN_CAPABILITY,
-    AGENT_CONTROL_TURN_RESULT_CAPABILITY, AGENT_CONTROL_WAIT_MULTI_CAPABILITY,
-    AGENT_NOT_INSTALLED_CODE, CAPABILITY_UNSUPPORTED_CODE, CONVERSATION_IDENTITY_UNKNOWN_CODE,
-    CONVERSATION_MISMATCH_CODE, SPAWN_LIMIT_CODE, SPAWN_MAX_CHILDREN, SPAWN_MAX_DEPTH,
-    TURN_RESULT_AGENT_EXITED_CODE, TURN_RESULT_PROVIDER_ERROR_CODE,
-    TURN_RESULT_QUOTA_EXCEEDED_CODE, TurnResult, TurnResultEvent,
-    TurnResultNotice,
+    SendMode, TeamMachineOp, TriagePayload, TriageState, TurnResult, TurnResultEvent,
+    TurnResultNotice, WaitMode, AGENT_CONTROL_ACK_CAPABILITY, AGENT_CONTROL_CAPABILITY,
+    AGENT_CONTROL_CHILD_RESULT_CAPABILITY, AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY,
+    AGENT_CONTROL_EPISODE_ACK_CAPABILITY, AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY,
+    AGENT_CONTROL_RECEIPTS_CAPABILITY, AGENT_CONTROL_REMOTE_CAPABILITY,
+    AGENT_CONTROL_SPAWN_CAPABILITY, AGENT_CONTROL_TURN_RESULT_CAPABILITY,
+    AGENT_CONTROL_WAIT_MULTI_CAPABILITY, AGENT_NOT_INSTALLED_CODE, CAPABILITY_UNSUPPORTED_CODE,
+    CONVERSATION_IDENTITY_UNKNOWN_CODE, CONVERSATION_MISMATCH_CODE, SPAWN_LIMIT_CODE,
+    SPAWN_MAX_CHILDREN, SPAWN_MAX_DEPTH, TURN_RESULT_AGENT_EXITED_CODE,
+    TURN_RESULT_PROVIDER_ERROR_CODE, TURN_RESULT_QUOTA_EXCEEDED_CODE,
 };
 
 pub mod delivery;
@@ -226,9 +225,7 @@ pub enum ParsedAgentsCommand {
     Follow(FollowPlan),
 }
 
-fn parse_expected_conversation_flag(
-    rest: &mut Vec<String>,
-) -> Result<Option<String>, UsageError> {
+fn parse_expected_conversation_flag(rest: &mut Vec<String>) -> Result<Option<String>, UsageError> {
     let Some(raw) = take_flag(rest, "--expect-conversation")? else {
         return Ok(None);
     };
@@ -658,12 +655,13 @@ fn cli_timeout(op: &AgentControlOp, remote: bool) -> std::time::Duration {
     // whether the request left, reports the outcome instead of a bare local timeout.
     let slack = if remote { 40_000 } else { 5_000 };
     let budget = match op {
-        AgentControlOp::Wait { timeout_ms, .. }
-        | AgentControlOp::WaitMulti { timeout_ms, .. } => std::time::Duration::from_millis(
-            (*timeout_ms)
-                .min(policy::AGENT_CONTROL_TIMEOUT_MAX_MS)
-                .saturating_add(slack),
-        ),
+        AgentControlOp::Wait { timeout_ms, .. } | AgentControlOp::WaitMulti { timeout_ms, .. } => {
+            std::time::Duration::from_millis(
+                (*timeout_ms)
+                    .min(policy::AGENT_CONTROL_TIMEOUT_MAX_MS)
+                    .saturating_add(slack),
+            )
+        }
         AgentControlOp::Deliver { observe_ms, .. } => {
             delivery::PANE_READY_WAIT
                 + delivery::observe_deadline(*observe_ms)
@@ -1522,7 +1520,11 @@ mod tests {
         assert_eq!(policy::audit_text(&op), None);
     }
 
-    fn draft_for(session_id: &str, state: AgentControlState, prompt_id: Option<&str>) -> events::ObservationDraft {
+    fn draft_for(
+        session_id: &str,
+        state: AgentControlState,
+        prompt_id: Option<&str>,
+    ) -> events::ObservationDraft {
         events::ObservationDraft {
             session_id: session_id.into(),
             workspace_id: None,
@@ -1640,7 +1642,9 @@ mod tests {
                 ..
             })
         ));
-        assert!(parse_agents_cli(&argv(&["agents", "queue", "s-1", "x", "--mode", "at-ms"])).is_err());
+        assert!(
+            parse_agents_cli(&argv(&["agents", "queue", "s-1", "x", "--mode", "at-ms"])).is_err()
+        );
 
         // wait-any & wait-all
         let wait_any = parse_agents_cli(&argv(&[
@@ -1676,7 +1680,9 @@ mod tests {
             }
         );
         assert!(parse_agents_cli(&argv(&["agents", "wait-any"])).is_err());
-        assert!(parse_agents_cli(&argv(&["agents", "wait-all", "s-1", "--timeout-ms", "0"])).is_err());
+        assert!(
+            parse_agents_cli(&argv(&["agents", "wait-all", "s-1", "--timeout-ms", "0"])).is_err()
+        );
 
         // unified follow
         let follow = parse_agents_command(&argv(&[

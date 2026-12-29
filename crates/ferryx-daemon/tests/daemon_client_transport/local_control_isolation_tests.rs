@@ -401,7 +401,9 @@ async fn two_session_contention_session_b_proceeds_while_session_a_classificatio
         assert!(reader.read_line(&mut line).await.unwrap() > 0);
         let write_req: DaemonRequest = serde_json::from_str(&line).unwrap();
         match write_req {
-            DaemonRequest::Write { session_id, data, .. } => {
+            DaemonRequest::Write {
+                session_id, data, ..
+            } => {
                 assert_eq!(session_id, session_a);
                 assert_eq!(data, b"bytes-a");
             }
@@ -450,7 +452,9 @@ async fn two_session_contention_session_b_proceeds_while_session_a_classificatio
         assert!(reader.read_line(&mut line).await.unwrap() > 0);
         let write_req: DaemonRequest = serde_json::from_str(&line).unwrap();
         match write_req {
-            DaemonRequest::Write { session_id, data, .. } => {
+            DaemonRequest::Write {
+                session_id, data, ..
+            } => {
                 assert_eq!(session_id, session_b);
                 assert_eq!(data, b"bytes-b");
             }

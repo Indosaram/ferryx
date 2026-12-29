@@ -93,9 +93,7 @@ fn claude_end(row: &Value) -> Option<TurnEnd> {
             })
         }
         "assistant" => Some(match message["stop_reason"].as_str() {
-            Some("end_turn" | "stop_sequence" | "refusal")
-                if row["isApiErrorMessage"] != true =>
-            {
+            Some("end_turn" | "stop_sequence" | "refusal") if row["isApiErrorMessage"] != true => {
                 TurnEnd::Completed
             }
             _ => TurnEnd::Open,
@@ -313,11 +311,15 @@ mod tests {
         );
         let event = |kind: &str| json!({"type": "event_msg", "payload": {"type": kind}});
         let kind = ReferenceNativeHistoryKind::Codex;
-        assert_eq!(end(kind, &[event("task_complete")]), Some(TurnEnd::Completed));
-        assert_eq!(end(kind, &[event("turn_aborted")]), Some(TurnEnd::Interrupted));
-        let omo = |stop: &str| {
-            json!({"type": "message", "message": {"role": "assistant", "stopReason": stop}})
-        };
+        assert_eq!(
+            end(kind, &[event("task_complete")]),
+            Some(TurnEnd::Completed)
+        );
+        assert_eq!(
+            end(kind, &[event("turn_aborted")]),
+            Some(TurnEnd::Interrupted)
+        );
+        let omo = |stop: &str| json!({"type": "message", "message": {"role": "assistant", "stopReason": stop}});
         let kind = ReferenceNativeHistoryKind::Omo;
         assert_eq!(end(kind, &[omo("stop")]), Some(TurnEnd::Completed));
         assert_eq!(end(kind, &[omo("aborted")]), Some(TurnEnd::Interrupted));
