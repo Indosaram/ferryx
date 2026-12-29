@@ -1687,9 +1687,14 @@ describe("App SSH project lifecycle", () => {
 
   const noGit = { code: "IO_ERROR", message: "Git could not read the project on the SSH host: sh: 1: git: not found",
     details: { stage: "execution", exitCode: 127, stderr: "sh: 1: git: not found" } };
-  const openRoot = () => act(async () => {
-    fireEvent.click(document.querySelector(`button[data-shortcut-worktree-path="${remote.repoRoot}"]`)!);
-  });
+  const openRoot = async () => {
+    // A project without tabs starts folded, so its row is on screen only once the project is unfolded.
+    const toggle = screen.getByRole("button", { name: /^(Expand|Collapse) repo \(build\)$/ });
+    if (toggle.getAttribute("aria-expanded") !== "true") await act(async () => { fireEvent.click(toggle); });
+    await act(async () => {
+      fireEvent.click(document.querySelector(`button[data-shortcut-worktree-path="${remote.repoRoot}"]`)!);
+    });
+  };
 
   it("asks an SSH machine again at once when a row is opened after failed attempts", async () => {
     seed([remote]);

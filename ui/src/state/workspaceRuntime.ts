@@ -38,6 +38,8 @@ type UseWorkspaceRuntimeOptions = {
   registeredWorkspaceId?: string | null;
   /** Names the owner while it can be asked, null while it cannot; a new name lists again. */
   ownerReadyKey?: string | null;
+  /** True while the caller itself decides when to list again, so a window focus must not. */
+  isFocusRefreshHeld?: () => boolean;
   services?: WorkspaceRuntimeServices;
 };
 
@@ -118,6 +120,7 @@ export function useWorkspaceRuntime({
   rootOnly = false,
   registeredWorkspaceId,
   ownerReadyKey = null,
+  isFocusRefreshHeld,
   services = defaultServices,
 }: UseWorkspaceRuntimeOptions) {
   const [runtimeError, setRuntimeError] = useState<StructuredIpcError | null>(null);
@@ -266,6 +269,8 @@ export function useWorkspaceRuntime({
     [workspaceId],
   );
 
+  const isFocusRefreshHeldRef = useRef(isFocusRefreshHeld);
+  isFocusRefreshHeldRef.current = isFocusRefreshHeld;
   const refreshWorktreesRef = useRef(refreshWorktrees);
   refreshWorktreesRef.current = refreshWorktrees;
 
@@ -317,6 +322,7 @@ export function useWorkspaceRuntime({
     };
 
     const handleFocus = () => {
+      if (isFocusRefreshHeldRef.current?.()) return;
       void refreshWorktreesRef.current({ allowCreate: false });
     };
 

@@ -2120,7 +2120,8 @@ function WorkspaceApp({
     const { code, message, details } = toIpcError(error);
     suppressedRegistrationRuntimeErrorRef.current = { workspaceId, code, message };
     failedListingRef.current = workspaceId;
-    if (sshContactKey) {
+    // Opening a project lists it twice; only the listing of the open project counts.
+    if (sshContactKey && registeredProjectIdRef.current === workspaceId) {
       const previous = registrationRetryStateRef.current;
       registrationRetryStateRef.current = {
         ...afterFailedAttempt(previous, workspaceId),
@@ -2151,6 +2152,8 @@ function WorkspaceApp({
     ownerReadyKey: activeProject.target?.kind === "pairedDaemon"
       ? readyPairedHost(pairedInventory, activeProject.target.hostId)?.generation ?? null
       : null,
+    // `retryRegistration` asks again after a failed listing, and pauses between failures.
+    isFocusRefreshHeld: () => failedListingRef.current === activeProject.workspaceId,
     services: activeProject.target?.kind === "pairedDaemon"
       ? {
           ensureTerminalEvents,
@@ -2513,8 +2516,7 @@ function WorkspaceApp({
           workspaceId: activeProject.workspaceId,
         });
         registrationInFlightRef.current = false;
-        // The project opens although its listing failed; that failure still counts.
-        if (failedListingRef.current !== activeProject.workspaceId) registrationRetryStateRef.current = null;
+        registrationRetryStateRef.current = null;
         setRegisteredProjectId(activeProject.workspaceId);
       })
       .catch((error) => {
@@ -2558,7 +2560,6 @@ function WorkspaceApp({
     if (registrationInFlightRef.current) return;
     const { workspaceId, target } = activeProjectRef.current;
     const retryState = registrationRetryStateRef.current?.workspaceId === workspaceId ? registrationRetryStateRef.current : null;
-    if (retryState?.dismissed) return;
     const isPaused = retryState !== null && retryState.failures >= 2 &&
       Date.now() - retryState.lastFailedAt < registrationCooldownMs(retryState.failures);
     if (registeredProjectIdRef.current !== null) {
@@ -2570,7 +2571,7 @@ function WorkspaceApp({
       if (!isPaused || isMachineBack || hasSucceededSince) void refreshWorktreesRef.current({ allowCreate: false });
       return;
     }
-    if (isPaused) return;
+    if (isPaused || retryState?.dismissed) return;
     setRegistrationAttempt((attempt) => attempt + 1);
   }, []);
   useEffect(() => {
