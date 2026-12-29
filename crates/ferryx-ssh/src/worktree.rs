@@ -314,6 +314,28 @@ pub const WORKTREE_DONE_MARKER: &str = "FERRYX_WT_DONE";
 /// so an exit-0 SSH server still surfaces the real git diagnostic (including dirty-worktree text).
 const WORKTREE_ERR_MARKER: &str = "FERRYX_WT_ERR";
 
+/// Marks a refusal by the target's own lock, and whether a Ferryx session holds it: only that lock
+/// goes away when the session ends.
+fn mark_locked(error: &mut IpcError) {
+    let Some(details) = error.details.as_mut().and_then(|d| d.as_object_mut()) else {
+        return;
+    };
+    let Some(reason) = details
+        .get("stderr")
+        .and_then(|stderr| stderr.as_str())
+        .and_then(|stderr| stderr.split_once("cannot remove a locked working tree"))
+        .map(|(_, rest)| rest.lines().next().unwrap_or_default())
+    else {
+        return;
+    };
+    let held = reason
+        .strip_prefix(", lock reason: ")
+        .and_then(ferryx_worktree::naming::parse_lock_holder)
+        .is_some();
+    details.insert("sessionHeld".into(), held.into());
+    error.code = IpcErrorCode::WorktreeLocked;
+}
+
 fn is_dirty_worktree_message(msg: &str) -> bool {
     msg.contains("modified or untracked files") || msg.contains("--force")
 }
@@ -722,6 +744,7 @@ pub async fn remove_remote(
             if is_dirty {
                 err.code = IpcErrorCode::DirtyWorktree;
             }
+            mark_locked(&mut err);
             Err(tag_error(err, "worktree-remove"))
         }
     }
@@ -731,6 +754,22 @@ pub async fn remove_remote(
 mod tests {
     use super::*;
     use ferryx_worktree::manager::WorktreeManager;
+
+    #[test]
+    fn only_a_ferryx_lock_is_marked_as_held_by_a_session() {
+        for (reason, held) in [
+            (", lock reason: ferryx:7fe93a3d", true),
+            (", lock reason: mine", false),
+            (";", false),
+        ] {
+            let stderr = format!("fatal: cannot remove a locked working tree{reason}\nuse it");
+            let mut error = IpcError::new(IpcErrorCode::GitError, "refused")
+                .with_details(serde_json::json!({ "stderr": stderr }));
+            mark_locked(&mut error);
+            assert_eq!(error.code, IpcErrorCode::WorktreeLocked);
+            assert_eq!(error.details.unwrap()["sessionHeld"], held);
+        }
+    }
 
     #[cfg(unix)]
     fn preview_fixture() -> (tempfile::TempDir, String, String) {

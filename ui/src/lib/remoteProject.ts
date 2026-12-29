@@ -282,7 +282,47 @@ export type WorktreeDeleteServices = {
   deleteDestructive: (worktree: Worktree) => Promise<void>;
 };
 
-export function createRemoteWorktreeDeleteServices(workspaceId: string): WorktreeDeleteServices {
+/** The owner's daemon releases its lock just after the pane's process ended. */
+const LOCK_RELEASE_ATTEMPTS = 10;
+const LOCK_RELEASE_DELAY_MS = 500;
+
+function heldBySession(cause: unknown): boolean {
+  const error = cause as { code?: string; details?: { sessionHeld?: boolean } } | null;
+  return error?.code === "WORKTREE_LOCKED" && error.details?.sessionHeld === true;
+}
+
+/** `endPanes` ends this desktop's panes in the worktree and answers whether there were any. */
+export function createRemoteWorktreeDeleteServices(
+  workspaceId: string,
+  endPanes?: (worktree: Worktree) => Promise<boolean>,
+): WorktreeDeleteServices {
+  const remove = async (worktree: Worktree, force: boolean) => {
+    const attempt = () => deleteRemoteWorktree({ workspaceId, path: worktree.path, force });
+    try {
+      return await attempt();
+    } catch (cause) {
+      if (!endPanes || !heldBySession(cause)) throw cause;
+      if (!force) {
+        // Git names the lock before the changes: a deletion it would still refuse ends no pane.
+        const preview = await invoke<BranchDeletionPreview>("cmd_ssh_preview_remote_worktree_delete", {
+          workspaceId,
+          path: worktree.path,
+        });
+        if (preview.dirtyState.isDirty) {
+          throw { code: "DIRTY_WORKTREE", message: "The worktree contains modified or untracked files" };
+        }
+      }
+      if (!(await endPanes(worktree))) throw cause;
+    }
+    for (let left = LOCK_RELEASE_ATTEMPTS; ; left -= 1) {
+      try {
+        return await attempt();
+      } catch (cause) {
+        if (left <= 1 || !heldBySession(cause)) throw cause;
+        await new Promise((resolve) => setTimeout(resolve, LOCK_RELEASE_DELAY_MS));
+      }
+    }
+  };
   return {
     // The remote host owns the truth: dirty files, upstream, and HEAD-merge state come from
     // real Git state on that machine. Never fabricate a clean/merged preview here — a guessed
@@ -296,20 +336,8 @@ export function createRemoteWorktreeDeleteServices(workspaceId: string): Worktre
         path: worktree.path,
       });
     },
-    deleteSafe: async (worktree) => {
-      await deleteRemoteWorktree({
-        workspaceId,
-        path: worktree.path,
-        force: false,
-      });
-    },
-    deleteDestructive: async (worktree) => {
-      await deleteRemoteWorktree({
-        workspaceId,
-        path: worktree.path,
-        force: true,
-      });
-    },
+    deleteSafe: (worktree) => remove(worktree, false),
+    deleteDestructive: (worktree) => remove(worktree, true),
   };
 }
 

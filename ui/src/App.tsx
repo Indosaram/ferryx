@@ -6309,6 +6309,18 @@ function WorkspaceApp({
     selectActivityMode("supervisor");
   }, [selectActivityMode]);
   const handleCloseSearch = useCallback(() => setSearchLeafId(null), []);
+  const handleEndWorktreePanes = useCallback(async (worktree: Worktree) => {
+    const running = new Set<string>();
+    const states = [stateRef.current, ...listWorkspaceSnapshots().map(([, state]) => state)];
+    for (const state of states) {
+      for (const session of Object.values(state.sessions)) {
+        if (session.workspaceId === worktree.workspaceId && session.backendSessionId
+          && (session.worktreePath ?? session.cwd) === worktree.path) running.add(session.backendSessionId);
+      }
+    }
+    for (const id of running) await killSession(id);
+    return running.size > 0;
+  }, [killSession]);
   const handleCloseDeleteTarget = useCallback(() => setDeleteTarget(null), []);
   const handleDeleteWorktree = useCallback((worktree: Worktree) => {
     const isRemote = Boolean(worktree.workspaceId?.startsWith("ssh:"));
@@ -9072,6 +9084,7 @@ function WorkspaceApp({
           workspaceId={deleteOwnerId ?? activeProject.workspaceId}
           project={deleteOwnerProject}
           worktree={deleteTarget}
+          endPanes={handleEndWorktreePanes}
           onClose={handleCloseDeleteTarget}
           onDeleted={() => {
             // The deletion is confirmed and done: only now drop this worktree's split references.

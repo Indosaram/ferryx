@@ -69,6 +69,8 @@ type WorktreeDeleteDialogProps = {
   onClose: () => void;
   onDeleted: () => void;
   services?: WorktreeDeleteServices;
+  /** Ends the panes an SSH worktree still runs, so its owner releases the lock they hold. */
+  endPanes?: (worktree: Worktree) => Promise<boolean>;
   initialDirty?: boolean;
   dirtyFiles?: DirtyFile[];
 };
@@ -102,6 +104,7 @@ export function WorktreeDeleteDialog({
   onClose,
   onDeleted,
   services,
+  endPanes,
   initialDirty = false,
   dirtyFiles: knownDirtyFiles,
 }: WorktreeDeleteDialogProps) {
@@ -115,9 +118,9 @@ export function WorktreeDeleteDialog({
       : paired
         ? createDefaultServices(worktree.workspaceId ?? workspaceId, true)
         : isRemoteWorkspace
-          ? createRemoteWorktreeDeleteServices(worktree.workspaceId ?? workspaceId)
+          ? createRemoteWorktreeDeleteServices(worktree.workspaceId ?? workspaceId, endPanes)
           : createDefaultServices(worktree.workspaceId ?? workspaceId, false)),
-    [services, project, paired, isRemoteWorkspace, worktree.workspaceId, workspaceId],
+    [services, project, paired, isRemoteWorkspace, worktree.workspaceId, workspaceId, endPanes],
   );
   const actionError = (cause: unknown): StructuredIpcError => cause instanceof PairedOperationError
     ? { code: cause.code, message: pairedActionMessage(cause) } : toIpcError(cause);

@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { BranchDeletionPreview, Worktree } from "../lib/types";
+import { createRemoteWorktreeDeleteServices } from "../lib/remoteProject";
 import { WorktreeDeleteDialog, type WorktreeDeleteServices } from "./WorktreeDeleteDialog";
 
 const native = {
@@ -318,6 +319,21 @@ describe("WorktreeDeleteDialog", () => {
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Delete worktree and branch" })); });
     screen.getByText("GIT_ERROR");
     expect(screen.queryByRole("button", { name: "Archive unmerged worktree" })).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["ends its panes and deletes", true, false, 1, 2],
+    ["keeps the panes under a user's lock", false, false, 0, 1],
+    ["keeps the panes of a dirty checkout", true, true, 0, 1],
+  ])("SSH worktree lock: %s", async (_name, sessionHeld, isDirty, ended, attempts) => {
+    native.deleteRemoteWorktree.mockRejectedValueOnce({ code: "WORKTREE_LOCKED", message: "locked", details: { sessionHeld } });
+    native.previewRemoteWorktreeDelete.mockResolvedValue({ ...preview, dirtyState: { ...preview.dirtyState, isDirty } });
+    const endPanes = vi.fn(async () => true);
+    const removal = createRemoteWorktreeDeleteServices("ssh:host-1", endPanes).deleteSafe(worktree);
+    if (ended) await removal;
+    else await expect(removal).rejects.toMatchObject({ code: isDirty ? "DIRTY_WORKTREE" : "WORKTREE_LOCKED" });
+    expect(endPanes).toHaveBeenCalledTimes(ended);
+    expect(native.deleteRemoteWorktree).toHaveBeenCalledTimes(attempts);
   });
 
   it("deletes a remote SSH worktree using cmd_ssh_delete_remote_worktree", async () => {
