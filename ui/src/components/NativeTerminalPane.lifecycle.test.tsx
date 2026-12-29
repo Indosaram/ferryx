@@ -1213,7 +1213,95 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
     tauriListen.mockImplementation(async () => () => undefined);
   });
 
+  describe("bounds refused before the window has a surface", () => {
+    const refusal = { code: "INTERNAL_ERROR", message: "Failed to get window handle" };
+    const boundsCalls = () =>
+      tauriInvoke.mock.calls.filter(([command]) => command === "cmd_native_terminal_set_bounds").length;
+    const refuse = (times: number) => {
+      let left = times;
+      tauriInvoke.mockImplementation(async (command) => {
+        if (command !== "cmd_native_terminal_set_bounds") return undefined;
+        if (left-- > 0) throw refusal;
+        return PRESENTED;
+      });
+    };
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(async () => {
+      await act(async () => { cleanup(); });
+      vi.useRealTimers();
+    });
+
+    it("presents after two refusals without a click", async () => {
+      refuse(2);
+      const view = render(<NativeTerminalPane session={session("late-window")} />);
+      await advance(0);
+      expect(boundsCalls()).toBe(1);
+      expect(view.queryByRole("alert")).toBeNull();
+
+      await advance(100);
+      expect(boundsCalls()).toBe(2);
+      expect(view.queryByRole("alert")).toBeNull();
+      await advance(200);
+      expect(boundsCalls()).toBe(3);
+      expect(view.queryByRole("alert")).toBeNull();
+      expect(view.getByTestId("native-terminal-pane")).toHaveAttribute("data-native-terminal-presented", "true");
+
+      await advance(10_000);
+      expect(boundsCalls()).toBe(3);
+    });
+
+    it("shows a lasting failure after the backoff and then stops", async () => {
+      refuse(Number.POSITIVE_INFINITY);
+      const view = render(<NativeTerminalPane session={session("no-window")} />);
+      await advance(3_099);
+      expect(view.queryByRole("alert")).toBeNull();
+      await advance(1);
+      expect(view.getByRole("alert")).toHaveTextContent(refusal.code);
+      expect(boundsCalls()).toBe(6);
+
+      await advance(10_000);
+      expect(boundsCalls()).toBe(6);
+    });
+
+    it("shows a refusal of a surface that already took bounds at once", async () => {
+      refuse(0);
+      const view = render(<NativeTerminalPane session={session("live-surface")} />);
+      await advance(0);
+      const before = boundsCalls();
+      refuse(Number.POSITIVE_INFINITY);
+      const measured = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect")
+        .mockReturnValue(new DOMRect(10, 20, 900, 600));
+      try {
+        // Less than the first backoff step.
+        await act(async () => {
+          window.dispatchEvent(new Event("resize"));
+          await vi.advanceTimersByTimeAsync(50);
+        });
+        expect(boundsCalls()).toBe(before + 1);
+        expect(view.getByRole("alert")).toHaveTextContent(refusal.code);
+      } finally {
+        measured.mockRestore();
+      }
+    });
+
+    it.each(["unmounted", "hidden"])("does not retry once the pane is %s", async (how) => {
+      refuse(Number.POSITIVE_INFINITY);
+      const pane = (visible: boolean) => <NativeTerminalVisibilityProvider visible={visible}><NativeTerminalPane session={session("gone-early")} /></NativeTerminalVisibilityProvider>;
+      const view = render(pane(true));
+      await advance(0);
+      expect(boundsCalls()).toBe(1);
+
+      await act(async () => { if (how === "hidden") view.rerender(pane(false)); else view.unmount(); });
+      await advance(10_000);
+      expect(boundsCalls()).toBe(1);
+    });
+  });
+
   it("retries failed bounds with a fresh attachment and waits for presentation", async () => {
+    vi.useFakeTimers();
+    try {
     // Given: attach succeeded, but the native surface cannot accept bounds until reattached.
     const failure = { code: "INTERNAL_ERROR", message: "native surface unavailable" };
     const recoveredBounds = deferred<typeof PRESENTED>();
@@ -1227,7 +1315,7 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
       return undefined;
     });
     const view = render(<NativeTerminalPane session={session("bounds-retry")} />);
-    await act(async () => {});
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_100); });
 
     // When: the user requests recovery without changing the pane geometry.
     await act(async () => { fireEvent.click(view.getByRole("alert")); });
@@ -1240,6 +1328,9 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
     expect(view.queryByRole("alert")).toBeNull();
     expect(view.queryByTestId("native-terminal-error-backing")).toBeNull();
     expect(lifecycleCalls()).not.toContainEqual(["cmd_native_terminal_detach", "bounds-retry"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("preserves the structured cause of a bounds failure in the visible error", async () => {

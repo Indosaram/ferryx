@@ -17,9 +17,10 @@
 //!    composition instead of claiming child-surface capabilities it does not have;
 //!    `LinuxChildSurfaceAbsence` names the cause.
 
-use std::ffi::{c_int, c_uint, c_ulong, c_void};
+use std::collections::BTreeMap;
+use std::ffi::{c_int, c_long, c_uint, c_ulong, c_void};
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
@@ -34,6 +35,7 @@ use crate::child_surface::{
 use crate::composition::{CompositorTargetKind, LogicalBounds, PlatformCompositorDescriptor};
 use crate::error::NativeTerminalError;
 use crate::platform::wayland_child::WaylandChild;
+use crate::platform::ExposedHandler;
 
 const COPY_FROM_PARENT: c_ulong = 0;
 const SHAPE_INPUT: c_int = 2;
@@ -74,6 +76,14 @@ unsafe extern "C" {
     ) -> c_int;
     fn XFree(data: *mut c_void) -> c_int;
     fn XFlush(display: *mut c_void) -> c_int;
+    fn XSelectInput(display: *mut c_void, window: c_ulong, event_mask: c_long) -> c_int;
+    fn XSync(display: *mut c_void, discard: c_int) -> c_int;
+    fn XNextRequest(display: *mut c_void) -> c_ulong;
+    fn XGetWindowAttributes(
+        display: *mut c_void,
+        window: c_ulong,
+        attributes: *mut XWindowAttributes,
+    ) -> c_int;
 }
 
 #[link(name = "Xext")]
@@ -89,6 +99,135 @@ unsafe extern "C" {
         op: c_int,
         ordering: c_int,
     );
+}
+
+#[link(name = "gdk-3")]
+unsafe extern "C" {
+    fn gdk_window_add_filter(
+        window: *mut c_void,
+        function: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> c_int>,
+        data: *mut c_void,
+    );
+    fn gdk_x11_get_default_xdisplay() -> *mut c_void;
+}
+
+const VISIBILITY_CHANGE_MASK: c_long = 1 << 16;
+const VISIBILITY_NOTIFY: c_int = 15;
+const VISIBILITY_FULLY_OBSCURED: c_int = 2;
+const IS_VIEWABLE: c_int = 2;
+const GDK_FILTER_CONTINUE: c_int = 0;
+
+#[repr(C)]
+struct XWindowAttributes {
+    _geometry: [c_int; 6],
+    _visual: *mut c_void,
+    _root: c_ulong,
+    _class_and_gravity: [c_int; 4],
+    _backing: [c_ulong; 2],
+    _save_under: c_int,
+    _colormap: c_ulong,
+    _map_installed: c_int,
+    map_state: c_int,
+    _event_masks: [c_long; 3],
+    _override_redirect: c_int,
+    _screen: *mut c_void,
+}
+
+#[repr(C)]
+struct XVisibilityEvent {
+    event_type: c_int,
+    serial: c_ulong,
+    _send_event: c_int,
+    _display: *mut c_void,
+    window: c_ulong,
+    state: c_int,
+}
+
+/// What a child window does when the server shows it again.
+struct Exposure {
+    /// GDK's own connection, whose events the main loop reads.
+    gdk_display: *mut c_void,
+    /// Events up to this request of GDK's connection are answered by the frame `reveal` asked for.
+    covered_before: c_ulong,
+    redraw: Option<ExposedHandler>,
+}
+
+// SAFETY: the display pointer is GDK's default display, which lives as long as the process and is
+// only used on the GTK main thread.
+unsafe impl Send for Exposure {}
+
+static EXPOSURES: Mutex<BTreeMap<c_ulong, Exposure>> = Mutex::new(BTreeMap::new());
+
+/// Redraws a child window the server started to show: X11 kept no pixels while the child, the app's
+/// window or the window manager's frame around it was unmapped, and only the child's own
+/// VisibilityNotify reports all three.
+///
+/// SAFETY: `xevent` is the `XEvent` GDK is about to handle, valid for this call.
+unsafe extern "C" fn redraw_exposed_child(
+    xevent: *mut c_void,
+    _event: *mut c_void,
+    _data: *mut c_void,
+) -> c_int {
+    // SAFETY: every XEvent starts with its type, and this type has the layout read here.
+    let event = unsafe {
+        if *xevent.cast::<c_int>() != VISIBILITY_NOTIFY {
+            return GDK_FILTER_CONTINUE;
+        }
+        &*xevent.cast::<XVisibilityEvent>()
+    };
+    if event.state != VISIBILITY_FULLY_OBSCURED {
+        let redraw = EXPOSURES.lock().ok().and_then(|exposures| {
+            let exposure = exposures.get(&event.window)?;
+            (event.serial >= exposure.covered_before)
+                .then(|| exposure.redraw.clone())
+                .flatten()
+        });
+        if let Some(redraw) = redraw {
+            redraw();
+        }
+    }
+    GDK_FILTER_CONTINUE
+}
+
+/// Makes GDK receive the child's visibility changes and pass them to the filter above.
+///
+/// The child belongs to a connection of its own, which tao opens for every display handle and
+/// nobody reads events from. The server reports a window's changes to every connection that asks.
+fn watch_exposed_child(child: &X11Child) {
+    static WATCH: Once = Once::new();
+    // SAFETY: called on the GTK main thread; a null window means every event, and the filter is a
+    // static function that is never removed.
+    WATCH.call_once(|| unsafe {
+        gdk_window_add_filter(
+            std::ptr::null_mut(),
+            Some(redraw_exposed_child),
+            std::ptr::null_mut(),
+        );
+    });
+    // SAFETY: called on the GTK main thread with an X11 window, so GDK's default display is an X11
+    // one. The first sync makes the child known to the server before the other connection names it,
+    // and the last one ends that connection's only request about it while the child still exists:
+    // GDK ends the process on a BadWindow.
+    let gdk_display = unsafe {
+        XSync(child.display, 0);
+        let gdk_display = gdk_x11_get_default_xdisplay();
+        if gdk_display.is_null() {
+            return;
+        }
+        XSelectInput(gdk_display, child.window, VISIBILITY_CHANGE_MASK);
+        XSync(gdk_display, 0);
+        gdk_display
+    };
+    if let Ok(mut exposures) = EXPOSURES.lock() {
+        exposures.insert(
+            child.window,
+            Exposure {
+                gdk_display,
+                covered_before: 0,
+                redraw: None,
+            },
+        );
+    }
 }
 
 struct X11Child {
@@ -142,10 +281,26 @@ impl X11Child {
         }
         Some(Self { display, window })
     }
+
+    /// Whether the window and everything around it is mapped. Waits for the server.
+    fn is_viewable(&self) -> bool {
+        let mut attributes = std::mem::MaybeUninit::<XWindowAttributes>::zeroed();
+        // SAFETY: the struct has Xlib's layout, zeroes are valid for it, and the child window and
+        // display stay valid until drop.
+        unsafe {
+            XGetWindowAttributes(self.display, self.window, attributes.as_mut_ptr()) != 0
+                && attributes.assume_init().map_state == IS_VIEWABLE
+        }
+    }
 }
 
 impl Drop for X11Child {
     fn drop(&mut self) {
+        // The handler is dropped only after the lock is released.
+        let _exposure = EXPOSURES
+            .lock()
+            .ok()
+            .and_then(|mut exposures| exposures.remove(&self.window));
         // SAFETY: the window was created by `X11Child::create` and is destroyed exactly once.
         unsafe {
             XUnmapWindow(self.display, self.window);
@@ -361,6 +516,9 @@ unsafe impl Sync for LinuxCompositorTarget {}
 impl LinuxCompositorTarget {
     /// Creates a compositor target for the given Tauri window.
     pub fn new<R: Runtime>(window: &Window<R>) -> Result<Self, NativeTerminalError> {
+        if window.window_handle().is_err() {
+            realize_x11_window(window);
+        }
         let window_handle = window.window_handle().map_err(|e| {
             NativeTerminalError::GpuPipelineError(format!("Failed to get window handle: {e}"))
         })?;
@@ -406,6 +564,7 @@ impl LinuxCompositorTarget {
             ) => {
                 let child = display
                     .and_then(|display| X11Child::create(display.as_ptr(), *parent))
+                    .inspect(watch_exposed_child)
                     .map(LinuxChild::X11);
                 if child.is_none() {
                     child_absence = Some(LinuxChildSurfaceAbsence::X11ChildWindowUnavailable);
@@ -586,31 +745,70 @@ impl LinuxCompositorTarget {
         *visibility = ChildSurfaceVisibility::default();
     }
 
-    pub fn reveal(&self) {
-        let Some(child) = self.child.as_ref() else {
+    /// Sets what to do when the server shows an X11 child again, see [`redraw_exposed_child`].
+    pub fn on_exposed(&self, redraw: impl FnOnce() -> ExposedHandler) {
+        let Some(LinuxChild::X11(child)) = self.child.as_ref() else {
             return;
+        };
+        let redraw = redraw();
+        // The previous handler is dropped only after the lock is released.
+        let _previous = EXPOSURES
+            .lock()
+            .ok()
+            .and_then(|mut exposures| exposures.get_mut(&child.window)?.redraw.replace(redraw));
+    }
+
+    /// Returns true when this call put an X11 child on screen: X11 keeps no pixels for an unmapped
+    /// window, so the frame presented before the map is lost and another one has to be drawn. A
+    /// child mapped inside a window that is itself hidden returns false; it has to be drawn once
+    /// that window is shown, which `on_exposed` reports.
+    pub fn reveal(&self) -> bool {
+        let Some(child) = self.child.as_ref() else {
+            return false;
         };
         let Ok(mut visibility) = self.visibility.lock() else {
-            return;
+            return false;
         };
         if !visibility.should_map_on_present() {
-            return;
+            return false;
         }
-        match child {
+        let on_screen = match child {
             LinuxChild::X11(child) => {
                 // SAFETY: the child window and display belong to this target and stay valid
                 // until drop.
                 unsafe {
                     XMapWindow(child.display, child.window);
                     XRaiseWindow(child.display, child.window);
-                    XFlush(child.display);
                 }
+                // Waits until the server has mapped the window. A flush orders the map before the
+                // next frame only for a driver that presents on this same connection.
+                let on_screen = child.is_viewable();
+                if on_screen {
+                    if let Some(exposure) = EXPOSURES
+                        .lock()
+                        .ok()
+                        .as_mut()
+                        .and_then(|exposures| exposures.get_mut(&child.window))
+                    {
+                        // SAFETY: GDK's display lives as long as the process. The sync is itself
+                        // the next request, so any later event has at least its number.
+                        unsafe {
+                            exposure.covered_before = XNextRequest(exposure.gdk_display);
+                            XSync(exposure.gdk_display, 0);
+                        }
+                    }
+                }
+                on_screen
             }
             // A subsurface has no map call: it becomes visible once a buffer is committed, and
             // wgpu has already attached one by the time `reveal` runs.
-            LinuxChild::Wayland(child) => child.commit(),
-        }
+            LinuxChild::Wayland(child) => {
+                child.commit();
+                false
+            }
+        };
         visibility.mark_presented();
+        on_screen
     }
 }
 
@@ -618,6 +816,21 @@ impl Drop for LinuxCompositorTarget {
     fn drop(&mut self) {
         if let Ok(mut visibility) = self.visibility.lock() {
             visibility.mark_detached();
+        }
+    }
+}
+
+/// Creates the X11 window of a GTK window that was never shown, which GTK otherwise does on the first
+/// show. The main window starts hidden while its panes are restored, and a pane whose surface could
+/// not be created stays empty until it is clicked or its geometry changes.
+///
+/// A Wayland window is left alone: GTK gives its surface away with every hide.
+fn realize_x11_window<R: Runtime>(window: &Window<R>) {
+    use gtk::prelude::*;
+
+    if let Ok(window) = window.gtk_window() {
+        if window.display().backend().is_x11() {
+            window.realize();
         }
     }
 }
@@ -677,34 +890,133 @@ fn x11_window_is_root_child(display: *mut c_void, window: c_ulong) -> bool {
 mod tests {
     use super::*;
 
-    #[repr(C)]
-    struct XWindowAttributes {
-        _geometry: [c_int; 6],
-        _visual: *mut c_void,
-        _root: c_ulong,
-        _class_and_gravity: [c_int; 4],
-        _backing: [c_ulong; 2],
-        _save_under: c_int,
-        _colormap: c_ulong,
-        _map_installed: c_int,
-        map_state: c_int,
-        _event_masks: [c_ulong; 3],
-        _override_redirect: c_int,
-        _screen: *mut c_void,
-    }
-
     unsafe extern "C" {
         fn XOpenDisplay(name: *const std::ffi::c_char) -> *mut c_void;
         fn XCloseDisplay(display: *mut c_void) -> c_int;
         fn XDefaultRootWindow(display: *mut c_void) -> c_ulong;
-        fn XGetWindowAttributes(
-            display: *mut c_void,
-            window: c_ulong,
-            attributes: *mut XWindowAttributes,
-        ) -> c_int;
     }
 
-    const IS_VIEWABLE: c_int = 2;
+    #[link(name = "glib-2.0")]
+    unsafe extern "C" {
+        fn g_main_context_iteration(context: *mut c_void, may_block: c_int) -> c_int;
+        fn g_timeout_add(
+            interval_ms: c_uint,
+            function: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+            data: *mut c_void,
+        ) -> c_uint;
+        fn g_source_remove(tag: c_uint) -> c_int;
+    }
+
+    fn target_of(child: X11Child) -> LinuxCompositorTarget {
+        LinuxCompositorTarget {
+            handle: Arc::new(NativeChildViewHandle {
+                window_inner: LinuxWindowHandleInner::Xlib {
+                    window: child.window,
+                    visual_id: 0,
+                },
+                display_inner: LinuxDisplayHandleInner::Xlib {
+                    display: NonNull::new(child.display),
+                    screen: 0,
+                },
+            }),
+            child: Some(LinuxChild::X11(child)),
+            child_absence: None,
+            client_area_origin: ClientAreaOrigin::default(),
+            visibility: Mutex::new(ChildSurfaceVisibility::default()),
+            geometry_latch: GeometryLatch::default(),
+            wayland_geometry_latch: GeometryLatch::default(),
+        }
+    }
+
+    #[test]
+    #[ignore = "needs an X server; run under xvfb-run with --ignored"]
+    fn an_x11_child_is_redrawn_when_the_window_around_it_is_shown() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        static LATE: AtomicBool = AtomicBool::new(false);
+        unsafe extern "C" fn late(_data: *mut c_void) -> c_int {
+            LATE.store(true, Ordering::SeqCst);
+            0
+        }
+        // Runs the GTK main loop until the condition holds; the timer only ends a wait that failed.
+        let run_until = |what: &str, done: &dyn Fn() -> bool| {
+            // SAFETY: this thread owns the GTK main context, and the callback is static.
+            let timer = unsafe { g_timeout_add(10_000, Some(late), std::ptr::null_mut()) };
+            while !done() {
+                assert!(!LATE.load(Ordering::SeqCst), "timed out: {what}");
+                unsafe { g_main_context_iteration(std::ptr::null_mut(), 1) };
+            }
+            unsafe { g_source_remove(timer) };
+        };
+        // Handles what has already arrived.
+        let run_pending = || {
+            // SAFETY: as above.
+            while unsafe { g_main_context_iteration(std::ptr::null_mut(), 0) } != 0 {}
+        };
+
+        let app = tauri::Builder::<tauri::Wry>::default()
+            .any_thread()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let window = tauri::window::WindowBuilder::new(&app, "main")
+            .visible(false)
+            .build()
+            .unwrap();
+        assert!(
+            window.window_handle().is_err(),
+            "GTK has no X window yet, as when panes are restored at the start"
+        );
+        let target = LinuxCompositorTarget::new(&window).unwrap();
+        let Some(LinuxChild::X11(child)) = &target.child else {
+            panic!("the test needs GDK_BACKEND=x11");
+        };
+        let redraws = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&redraws);
+        target.on_exposed(|| {
+            Arc::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+        let redrawn = || redraws.load(Ordering::SeqCst);
+        let bounds = Some(LogicalBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale_factor: 1.0,
+        });
+
+        target.update_viewport(bounds);
+        assert!(!target.reveal(), "nothing is on screen in a hidden window");
+        run_pending();
+        assert_eq!(redrawn(), 0);
+        for shown in 1..=2 {
+            window.show().unwrap();
+            run_until("a redraw after the window was shown", &|| {
+                redrawn() >= shown
+            });
+            run_pending();
+            assert_eq!(redrawn(), shown, "one redraw each time the window is shown");
+            if shown == 1 {
+                window.hide().unwrap();
+                run_until("the window to be hidden", &|| !child.is_viewable());
+            }
+        }
+
+        target.update_viewport(None);
+        target.update_viewport(bounds);
+        assert!(target.reveal());
+        run_pending();
+        assert_eq!(redrawn(), 2, "the caller of reveal already draws this one");
+
+        // GDK would end the process on an X error caused by the destroyed child.
+        drop(target);
+        window.hide().unwrap();
+        run_until("the window to be hidden", &|| !window.is_visible().unwrap());
+        run_pending();
+        // SAFETY: GDK's display is open; the sync delivers any error that is still on its way.
+        unsafe { XSync(gdk_x11_get_default_xdisplay(), 0) };
+    }
 
     #[test]
     #[ignore = "needs an X server; run under xvfb-run with --ignored"]
@@ -716,36 +1028,10 @@ mod tests {
         // SAFETY: the parent was just created on this connection.
         unsafe { XMapWindow(display, parent.window) };
         let child = X11Child::create(display, parent.window).unwrap();
-        let window = child.window;
-        let target = LinuxCompositorTarget {
-            handle: Arc::new(NativeChildViewHandle {
-                window_inner: LinuxWindowHandleInner::Xlib {
-                    window,
-                    visual_id: 0,
-                },
-                display_inner: LinuxDisplayHandleInner::Xlib {
-                    display: NonNull::new(display),
-                    screen: 0,
-                },
-            }),
-            child: Some(LinuxChild::X11(child)),
-            child_absence: None,
-            client_area_origin: ClientAreaOrigin::default(),
-            visibility: Mutex::new(ChildSurfaceVisibility::default()),
-            geometry_latch: GeometryLatch::default(),
-            wayland_geometry_latch: GeometryLatch::default(),
-        };
-        // XGetWindowAttributes waits for the server, so earlier requests are done by then.
-        let on_screen = || {
-            let mut attributes = std::mem::MaybeUninit::<XWindowAttributes>::zeroed();
-            // SAFETY: the struct has Xlib's layout and the window outlives the closure.
-            unsafe {
-                assert_ne!(
-                    XGetWindowAttributes(display, window, attributes.as_mut_ptr()),
-                    0
-                );
-                attributes.assume_init().map_state == IS_VIEWABLE
-            }
+        let target = target_of(child);
+        let on_screen = || match &target.child {
+            Some(LinuxChild::X11(child)) => child.is_viewable(),
+            _ => unreachable!("the target has an X11 child"),
         };
         let bounds = Some(LogicalBounds {
             x: 0.0,
@@ -757,8 +1043,9 @@ mod tests {
 
         target.update_viewport(bounds);
         assert!(!on_screen(), "nothing was presented yet");
-        target.reveal();
+        assert!(target.reveal(), "the map loses the frame before it");
         assert!(on_screen());
+        assert!(!target.reveal(), "a mapped window keeps its frames");
         target.update_viewport(None);
         assert!(
             !on_screen(),
@@ -766,7 +1053,7 @@ mod tests {
         );
         target.update_viewport(bounds);
         assert!(!on_screen(), "bounds alone must not show an old picture");
-        target.reveal();
+        assert!(target.reveal(), "a window shown again is mapped again");
         assert!(on_screen());
 
         drop(target);

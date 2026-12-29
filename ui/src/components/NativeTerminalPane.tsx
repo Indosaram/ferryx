@@ -3273,6 +3273,8 @@ export function NativeTerminalPane({
     // bounded backoff, then left to a user retry so a surface that never presents cannot spin.
     let unpresentedRetries = 0;
     let unpresentedTimer: ReturnType<typeof setTimeout> | null = null;
+    // A surface that took bounds once exists, so a later refusal is not the window starting up.
+    let surfaceAccepted = false;
     let rearmForAttemptGeneration: number | null = null;
     // Set when the component-level generation effect re-arms bounds while an
     // older set-bounds request is still in flight; consumed by that request's
@@ -3293,7 +3295,16 @@ export function NativeTerminalPane({
       // only when the pane's bounds actually change, not on every effect run.
       lastGeometry = measureGeometry();
       isAttached = retainedBindingMatches;
+      surfaceAccepted = true;
     }
+
+    const reportBoundsAfterBackoff = () => {
+      const backoff = Math.min(2_000, 100 * 2 ** (unpresentedRetries - UNPRESENTED_FRAME_RETRIES - 1));
+      unpresentedTimer = setTimeout(() => {
+        unpresentedTimer = null;
+        reportBounds();
+      }, backoff);
+    };
 
     const dispatchBounds = (nextGeometry: GeometryState) => {
       const currentOwner = attachmentOwnerRef.current;
@@ -3341,6 +3352,7 @@ export function NativeTerminalPane({
       })
         .then((receipt) => {
           if (isSubscribed) {
+            surfaceAccepted = true;
             if (receipt?.presented === false) {
               if (receipt.renderDeferred) return;
               lastGeometry = null;
@@ -3351,11 +3363,7 @@ export function NativeTerminalPane({
                   reportBounds();
                 });
               } else if (unpresentedRetries <= UNPRESENTED_MAX_RETRIES) {
-                const backoff = Math.min(2_000, 100 * 2 ** (unpresentedRetries - UNPRESENTED_FRAME_RETRIES - 1));
-                unpresentedTimer = setTimeout(() => {
-                  unpresentedTimer = null;
-                  reportBounds();
-                }, backoff);
+                reportBoundsAfterBackoff();
               } else {
                 switchDebug("terminal.surface.bounds.unpresented_exhausted", {
                   localSessionId: sessionId,
@@ -3494,6 +3502,16 @@ export function NativeTerminalPane({
             backendSessionId: targetSessionId,
             error: isStructuredIpcError(error) ? error : String(error),
           });
+          // A window that was never shown has no surface to draw in yet (native Wayland at app
+          // start), and showing it changes no geometry. The backend has no code of its own for
+          // that, so every internal error of a pane's first surface gets the short backoff.
+          if (isSubscribed && !surfaceAccepted && isStructuredIpcError(error) && error.code === "INTERNAL_ERROR") {
+            unpresentedRetries = Math.max(unpresentedRetries, UNPRESENTED_FRAME_RETRIES) + 1;
+            if (unpresentedRetries <= UNPRESENTED_MAX_RETRIES) {
+              reportBoundsAfterBackoff();
+              return;
+            }
+          }
           reportNativeTerminalIpcFailure("cmd_native_terminal_set_bounds", error);
           if (isSubscribed) {
             // Only a structured backend error is safe to show: a raw Error carries
