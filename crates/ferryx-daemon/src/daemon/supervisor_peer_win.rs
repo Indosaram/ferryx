@@ -183,8 +183,11 @@ pub mod sys {
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
         JobObjectBasicAccountingInformation, OpenJobObjectW, QueryInformationJobObject,
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOB_OBJECT_QUERY,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
     };
+    /// winnt.h: the right to query a job's information and its processes (`IsProcessInJob`,
+    /// `QueryInformationJobObject`), nothing more.
+    const JOB_OBJECT_QUERY: u32 = 0x0004;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess,
         PROCESS_QUERY_LIMITED_INFORMATION,

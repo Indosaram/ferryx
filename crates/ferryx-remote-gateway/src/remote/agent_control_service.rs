@@ -373,6 +373,14 @@ fn detail_wire_code(code: &str) -> Option<&'static str> {
         "HANDOVER_BUSY",
         "SPAWN_FAILED",
         "MACHINE_SERVICE_UNAVAILABLE",
+        // A refused role pane: the hub decides by these whether to resume later.
+        ferryx_foundation::role_pane_codes::ROLE_PANE_STANDBY,
+        ferryx_foundation::role_pane_codes::ROLE_PANE_SURVIVOR,
+        ferryx_foundation::role_pane_codes::ROLE_PANE_CLAIMED,
+        ferryx_foundation::role_pane_codes::ROLE_PANE_HUB_ONLY,
+        ferryx_foundation::role_pane_codes::ROLE_PANE_BACKOFF,
+        ferryx_foundation::role_pane_codes::ROLE_PANE_UNKNOWN_EXIT,
+        ferryx_terminal::pty::VAULT_OFF_UNMARKABLE,
     ]
     .into_iter()
     .find(|known| *known == code)
