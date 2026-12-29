@@ -9,6 +9,7 @@ import {
   flushHeldMessages,
   heldMessageCount,
   recordsByRow,
+  supervisorMessageNote,
   supervisorPaneIdentity,
   supervisorPaneTransport,
   useHeldMessageCount,
@@ -24,6 +25,15 @@ const record = (requestId: string, text: string, surface: string): SupervisorMes
 });
 
 describe("supervisor pane chat", () => {
+  it("says stopping from the holder's typed field until the stop is confirmed", () => {
+    const typed = { ...record("1", "long job", "phone"), state: "typed" as const };
+    expect(supervisorMessageNote({ ...typed, stopping: true }, "en")).toBe("Stopping");
+    expect(supervisorMessageNote({ ...typed, stopping: true }, "ko")).toBe("멈추는 중");
+    // A note's free text never makes a row say stopping, and an older holder sends no field.
+    expect(supervisorMessageNote({ ...typed, detail: "Stopping…" }, "en")).toBeNull();
+    expect(supervisorMessageNote({ ...typed, state: "cancelled", stopping: false }, "en")).toBeNull();
+  });
+
   it("labels rows by request id only", () => {
     const rows = [{ id: "a", requestIds: ["1", "2"] }, { id: "b" }];
     const found = recordsByRow(rows, [record("1", "status?", "slack"), record("2", "and?", "phone")]);

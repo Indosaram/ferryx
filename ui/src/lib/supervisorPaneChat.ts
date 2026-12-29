@@ -252,6 +252,29 @@ export function supervisorPaneFailureNote(detail: string | null, language: Langu
   return words === "" ? null : words;
 }
 
+const MESSAGE_NOTE = {
+  en: { failed: "Failed", uncertain: "Not confirmed: it may have run", stopping: "Stopping" },
+  ko: { failed: "실패", uncertain: "확인되지 않음: 실행됐을 수 있습니다", stopping: "멈추는 중" },
+} as const;
+
+/**
+ * What a sent message's row adds after its origin: its failure, an unconfirmed turn, or a stop the
+ * holder has not confirmed yet (the typed `stopping` field, messages.rs `Message::stopping`).
+ */
+export function supervisorMessageNote(record: SupervisorMessageRecord, language: Language): string | null {
+  const words = MESSAGE_NOTE[language];
+  switch (record.state) {
+    case "failed": {
+      const why = supervisorPaneFailureNote(record.detail, language);
+      return why ? `${words.failed} · ${why}` : words.failed;
+    }
+    case "uncertain":
+      return words.uncertain;
+    default:
+      return record.stopping === true ? words.stopping : null;
+  }
+}
+
 /** What this client staged while the page lives, by attachment id: a holder that lacks it gets it again. */
 type Picked = { readonly payload: ReferenceFileStagePayload; readonly mention: string };
 const picked = new Map<string, Picked>();

@@ -16,7 +16,7 @@ import {
   originLabel,
   recordsByRow,
   sessionStatusText,
-  supervisorPaneFailureNote,
+  supervisorMessageNote,
   supervisorPaneFileStaging,
   supervisorPaneIdentity,
   supervisorPaneSession,
@@ -55,15 +55,15 @@ const LABELS = {
   en: {
     supervisor: "Supervisor", sessions: "Sessions", newSession: "New session", sessionName: "Session",
     history: "History", memory: "Synced memory", model: "Agent and model", close: "Close",
-    readOnly: "Read-only view: sending is disabled.", uncertain: "Not confirmed: it may have run",
-    failed: "Failed", via: "from",
+    readOnly: "Read-only view: sending is disabled.",
+    via: "from",
     awayEmpty: "Nothing to show until the supervisor's computer answers. What you send now is kept on this device and delivered when it returns.",
   },
   ko: {
     supervisor: "수퍼바이저", sessions: "세션", newSession: "새 세션", sessionName: "세션",
     history: "이전 대화", memory: "동기화된 메모리", model: "에이전트와 모델", close: "닫기",
-    readOnly: "읽기 전용입니다. 보낼 수 없습니다.", uncertain: "확인되지 않음: 실행됐을 수 있습니다",
-    failed: "실패", via: "출처",
+    readOnly: "읽기 전용입니다. 보낼 수 없습니다.",
+    via: "출처",
     awayEmpty: "수퍼바이저 컴퓨터가 응답할 때까지 표시할 내용이 없습니다. 지금 보내는 메시지는 이 기기에 보관했다가 연결되면 전달합니다.",
   },
 } as const;
@@ -251,8 +251,7 @@ export function SupervisorChatSurface({
     ) => {
       const sent = recordsByRow(rows, records);
       const origin = (record: SupervisorMessageRecord) => {
-        const why = record.state === "failed" ? supervisorPaneFailureNote(record.detail, language) : null;
-        const note = record.state === "failed" ? (why ? `${labels.failed} · ${why}` : labels.failed) : record.state === "uncertain" ? labels.uncertain : null;
+        const note = supervisorMessageNote(record, language);
         return (
           <span
             key={record.requestId}

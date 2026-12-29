@@ -345,14 +345,27 @@ async fn a_stop_the_agent_ignores_restarts_the_pane_and_the_next_message_goes_on
     let session = route.message("o1").await.unwrap().unwrap().session;
     let launches = rig.host.state().launches.len();
 
-    let stopped = route
-        .stop(&session, &SenderIn::Person(OWNER.to_owned()))
-        .await
-        .unwrap();
+    // While the stop waits for the pane, the row reads "stopping" from its typed field.
+    let watch = async {
+        loop {
+            let message = route.message("o1").await.unwrap().unwrap();
+            if message.stopping || message.state.is_final() {
+                return message.stopping;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let (stopped, seen_stopping) = tokio::join!(
+        route.stop(&session, &SenderIn::Person(OWNER.to_owned())),
+        watch
+    );
+    let stopped = stopped.unwrap();
 
+    assert!(seen_stopping, "the row says stopping until the stop is confirmed");
     assert_eq!(stopped.as_deref(), Some("o1"));
     assert_eq!(rig.host.state().interrupts.len(), 1);
     assert_eq!(state_of(&route, "o1").await, MessageState::Cancelled);
+    assert!(!route.message("o1").await.unwrap().unwrap().stopping);
     let relaunched = rig.host.state().launches.clone();
     assert_eq!(relaunched.len(), launches + 1, "a fresh process");
     assert!(

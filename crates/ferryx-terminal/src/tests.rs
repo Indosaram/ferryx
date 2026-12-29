@@ -438,6 +438,54 @@ async fn explicit_close_kills_reaps_and_removes_session() {
     assert!(session.is_reaped(), "explicit close must reap the child");
 }
 
+// A child that ignores hangup and TERM and left the shell's job keeps running after the shell
+// exits on SIGHUP; closing the pane must still end it, and only it.
+#[cfg(unix)]
+#[tokio::test]
+async fn close_ends_a_child_that_ignores_hangup_and_outlives_the_shell() {
+    let manager = PtyManager::new();
+    let mut cmd = test_shell();
+    cmd.arg("-c");
+    cmd.arg("(trap '' HUP TERM; exec sleep 300) & echo \"child:$!:\"; wait");
+    let (session_id, mut rx) = manager.spawn(cmd, 80, 24).expect("spawn");
+
+    let mut seen = Vec::new();
+    let child: i32 = timeout(Duration::from_secs(5), async {
+        loop {
+            let chunk = rx.recv().await.expect("output before the child pid");
+            seen.extend_from_slice(&chunk);
+            let text = String::from_utf8_lossy(&seen).into_owned();
+            if let Some(rest) = text.split("child:").nth(1) {
+                if let Some((pid, _)) = rest.split_once(':') {
+                    return pid.trim().parse().expect("child pid");
+                }
+            }
+        }
+    })
+    .await
+    .expect("child pid printed");
+    // SAFETY: signal 0 only checks that the pid exists.
+    assert_eq!(unsafe { libc::kill(child, 0) }, 0, "the child runs before the close");
+
+    manager.close_session(&session_id).await.expect("close");
+
+    // A killed child stays a zombie until its new parent reaps it, so its pid is gone only after
+    // that; a child the close left running is still there at the bound.
+    let gone = timeout(Duration::from_secs(5), async {
+        // SAFETY: signal 0 only checks that the pid exists.
+        while unsafe { libc::kill(child, 0) } == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    let survived = !gone;
+    if survived {
+        unsafe { libc::kill(child, libc::SIGKILL) };
+    }
+    assert!(!survived, "closing the pane must end the child it started");
+}
+
 #[tokio::test]
 async fn close_session_is_idempotent() {
     let manager = PtyManager::new();

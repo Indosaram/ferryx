@@ -2241,6 +2241,23 @@ impl PtyManager {
         result
     }
 
+    #[cfg(any(unix, windows))]
+    async fn end_tree(tree: &[crate::foreground::tree::Member], grace: Duration) {
+        use crate::foreground::tree;
+        if tree::alive(tree).is_empty() {
+            return;
+        }
+        tree::end(tree, false);
+        let deadline = tokio::time::Instant::now() + grace;
+        while tokio::time::Instant::now() < deadline {
+            if tree::alive(tree).is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tree::end(tree, true);
+    }
+
     pub async fn close_authorized(
         &self,
         session_id: &str,
@@ -2314,6 +2331,14 @@ impl PtyManager {
             }
         };
 
+        // Read before anything is signalled: once the pane's program exits, its children are
+        // re-parented and nothing links them to this pane any more.
+        #[cfg(any(unix, windows))]
+        let tree = match (exit_code, session.is_reaped(), session.pid()) {
+            (None, false, Some(pid)) => crate::foreground::tree::descendants(pid),
+            _ => Vec::new(),
+        };
+
         if exit_code.is_none() && !session.is_reaped() {
             if let Err(signal_error) = session.signal(TerminalSignal::Terminate) {
                 // TERM is a best-effort graceful phase. A process-group signal can become
@@ -2369,6 +2394,12 @@ impl PtyManager {
                 }
             }
         }
+
+        // What the pane's program started outside its own process group and terminal session (a
+        // command an agent moved to the background, a helper that called setsid) outlives the
+        // signals above; end exactly that tree, asking first and forcing after a bounded wait.
+        #[cfg(any(unix, windows))]
+        Self::end_tree(&tree, grace).await;
 
         // The child has been reaped above (or was already gone). Giving up the master now lets the
         // console host flush what it still holds, and the reader delivers that tail and ends on the
