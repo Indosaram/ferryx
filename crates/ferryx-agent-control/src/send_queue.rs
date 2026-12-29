@@ -2038,6 +2038,10 @@ impl SendQueueWorker {
                 } if row.expected_conversation_id.is_some() => {
                     Some(self.identity_due_in(row, now, false))
                 }
+                // A draft cleared or a pane resumed may publish no edge: judged again each bound.
+                SendStatus::Queued {
+                    reason: QueueReason::HumanDraftPresent | QueueReason::Suspended,
+                } => Some(delivery::REDERIVE_BOUND),
                 _ => None,
             })
             .map(|left| left + BOOT_QUIET_MARGIN)

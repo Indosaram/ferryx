@@ -1452,9 +1452,9 @@ impl AgentEventBus {
         let Some(since) = reading.state_since_ms else {
             return;
         };
-        if reading.state != AgentControlState::Working
-            || reading.state_source != AgentStateSource::Provider
-        {
+        // Any source: a screen-read working state whose turn the transcript shows over is as stale
+        // as a provider's (TableTest AnswerThenReporterSilent: the prompt closing read working).
+        if reading.state != AgentControlState::Working {
             return;
         }
         // Held across the input check: `note_input` removes the proof under this lock after its
@@ -1489,7 +1489,6 @@ impl AgentEventBus {
     /// ([`Self::note_turn_over`]).
     pub fn turn_over_covers(&self, reading: &AgentObservation) -> bool {
         reading.state == AgentControlState::Working
-            && reading.state_source == AgentStateSource::Provider
             && reading.state_since_ms.is_some()
             && self.turn_over.lock().get(&reading.session_id) == reading.state_since_ms.as_ref()
     }
