@@ -723,6 +723,10 @@ struct AgentPresence {
     /// The agent's own hook or extension reports its state, so only its own idle proves it booted.
     reports: bool,
     booted: bool,
+    /// The agent ran before this daemon started (a handover or an adopted pane): an idle screen
+    /// proves it is up, even one read before this bus first saw it, as its own report of that
+    /// idle may have gone to the earlier daemon.
+    adopted: bool,
     /// Which arrival on this bus this is: a later agent in the same pane has a higher one.
     arrival: u64,
 }
@@ -1063,12 +1067,40 @@ impl AgentEventBus {
                 since,
                 reports: false,
                 booted: false,
+                adopted: false,
                 arrival: self
                     .arrivals
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     .saturating_add(1),
             });
         presence.reports |= reports;
+    }
+
+    /// `session_id`'s pane runs an agent that started before this daemon did. Its newest reading,
+    /// whenever read, settles whether it is up; until one is idle it stays starting.
+    pub fn note_adopted(&self, session_id: &str) {
+        let latest = self.latest(session_id);
+        let mut agents = self.agents.lock();
+        let presence = agents
+            .entry(session_id.to_string())
+            .or_insert_with(|| AgentPresence {
+                since: 0,
+                reports: false,
+                booted: false,
+                adopted: true,
+                arrival: self
+                    .arrivals
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    .saturating_add(1),
+            });
+        presence.adopted = true;
+        presence.since = 0;
+        if latest
+            .as_ref()
+            .is_some_and(|reading| reading.state == AgentControlState::Idle && reading.prompt_id.is_none())
+        {
+            presence.booted = true;
+        }
     }
 
     /// Names the agent holding `session_id` now, as this bus run saw it arrive. A send queued
@@ -1105,7 +1137,9 @@ impl AgentEventBus {
             && observation.sequence > presence.since
             && observation.state == AgentControlState::Idle
             && observation.prompt_id.is_none()
-            && (observation.state_source == AgentStateSource::Provider || !presence.reports)
+            && (observation.state_source == AgentStateSource::Provider
+                || !presence.reports
+                || presence.adopted)
         {
             presence.booted = true;
         }

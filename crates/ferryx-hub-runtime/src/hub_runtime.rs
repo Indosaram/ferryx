@@ -91,6 +91,7 @@ pub mod mcp;
 pub mod observer;
 pub mod orchestration;
 pub mod panel;
+pub mod supervisor_move;
 
 pub use bridge::*;
 pub use checkpoint::*;

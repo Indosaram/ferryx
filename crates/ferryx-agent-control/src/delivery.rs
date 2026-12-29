@@ -299,8 +299,43 @@ pub enum PaneOccupant {
     /// run over SSH from the pane): it stands for that agent once the pane has been read at all.
     Named { registry: String },
     /// This host cannot see the pane (one it does not hold, or a host without a process table
-    /// for it); only the readings decide, as they always did for such panes.
+    /// for it); only the readings decide, and a screen-only idle reading counts only once the
+    /// screen has been quiet for [`UNVERIFIED_BOOT_QUIET`].
     Unverified,
+    /// The daemon will resume this pane by itself (`resume_hold`): nothing runs in it yet.
+    Resuming,
+}
+
+/// How long the screen of a pane this host cannot see must stay unchanged before a screen-only
+/// idle reading lets text be typed: an agent that is still starting redraws.
+pub const UNVERIFIED_BOOT_QUIET: Duration = Duration::from_secs(2);
+
+fn unix_ms_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+/// Whether a pane this host cannot see may still be starting: its newest reading is an idle
+/// screen whose last change (or, without one, the start of its idle state) lies within
+/// [`UNVERIFIED_BOOT_QUIET`]. A reading with neither time, the agent's own report, and any
+/// reading that is not idle are judged as before.
+fn unverified_may_be_booting(latest: Option<&AgentObservation>, now_ms: i64) -> bool {
+    let Some(reading) = latest else {
+        return false;
+    };
+    if reading.state != AgentControlState::Idle
+        || reading.state_source == crate::AgentStateSource::Provider
+    {
+        return false;
+    }
+    let quiet = i64::try_from(UNVERIFIED_BOOT_QUIET.as_millis()).unwrap_or(i64::MAX);
+    reading
+        .screen_changed_at_ms
+        .or(reading.state_since_ms)
+        .is_some_and(|changed| now_ms.saturating_sub(changed) < quiet)
 }
 
 /// The one judgement of a pane that every path typing into it asks, under the pane's input step.
@@ -478,7 +513,13 @@ pub fn pane_verdict(bus: &AgentEventBus, session_id: &str, occupant: &PaneOccupa
             }
             Some(registry.clone())
         }
-        PaneOccupant::Unverified => None,
+        PaneOccupant::Resuming => return PaneVerdict::Booting { registry: None },
+        PaneOccupant::Unverified => {
+            if unverified_may_be_booting(bus.latest(session_id).as_ref(), unix_ms_now()) {
+                return PaneVerdict::Booting { registry: None };
+            }
+            None
+        }
     };
     PaneVerdict::Agent {
         registry,

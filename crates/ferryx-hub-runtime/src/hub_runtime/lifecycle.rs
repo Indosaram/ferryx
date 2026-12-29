@@ -498,7 +498,8 @@ pub async fn stand_down(running: &tokio::sync::Mutex<Option<Generation>>) -> boo
     true
 }
 
-/// [`stand_down`], then the final checkpoint and only then the lease release.
+/// [`stand_down`] with the supervisor's panes stopped, then the final checkpoint and only then the
+/// lease release. A pane that would not stop keeps the lease, as an unpublished checkpoint does.
 pub async fn stand_down_then_release<P, PF, R, RF>(
     running: &tokio::sync::Mutex<Option<Generation>>,
     publish: P,
@@ -510,8 +511,19 @@ where
     R: FnOnce() -> RF,
     RF: std::future::Future<Output = bool>,
 {
-    stand_down(running).await;
-    crate::supervisor_checkpoint::publish_then_release(publish, release).await
+    // Another computer may take the supervisor after the release: its panes stop here first.
+    let handed = super::supervisor_move::stand_down_handing_on(running).await;
+    if !handed.unstopped.is_empty() {
+        super::supervisor_move::resume_role_spawns();
+        return crate::supervisor_checkpoint::CleanStop::NotPublished {
+            error: super::supervisor_move::panes_running(&handed.unstopped).message,
+        };
+    }
+    let stopped = crate::supervisor_checkpoint::publish_then_release(publish, release).await;
+    if !matches!(stopped, crate::supervisor_checkpoint::CleanStop::Released { .. }) {
+        super::supervisor_move::resume_role_spawns();
+    }
+    stopped
 }
 
 /// Whether the hosted bot's hub acted on a lease this machine was given: it imported what the
@@ -548,6 +560,7 @@ pub async fn follow_lease<F, Fut>(
         if run {
             // Only the holder's round frees the tokens the bot no longer uses.
             ferryx_hub::chat_gate::gate().wake();
+            super::supervisor_move::resume_role_spawns();
             let mut slot = running.lock().await;
             if crate::supervisor_checkpoint::shared()
                 .pending_import()
@@ -564,10 +577,17 @@ pub async fn follow_lease<F, Fut>(
                 }
             }
             lease_followed().send_replace(true);
-        } else if stand_down(&running).await {
-            // It ran past its last checkpoint: a later release must not record that as final.
-            crate::supervisor_checkpoint::shared().forget_published();
-            tracing::info!("supervisor lease lost; hub generation stopped, hub_stopped unchanged");
+        } else {
+            // The holder predicate already refuses this computer's tools and posts; now its
+            // supervisor panes stop, and nothing it did past its last checkpoint counts as final.
+            let handed = super::supervisor_move::stand_down_handing_on(&running).await;
+            if handed.ran {
+                crate::supervisor_checkpoint::shared().forget_published();
+                tracing::info!(
+                    "supervisor lease lost; hub generation stopped, hub_stopped unchanged"
+                );
+            }
+            super::supervisor_move::fence_until_stopped(handed.unstopped);
         }
     }
 }

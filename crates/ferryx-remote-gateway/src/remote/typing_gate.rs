@@ -27,6 +27,9 @@ pub fn occupant(
     let Some(services) = state.machine_services.as_ref() else {
         return PaneOccupant::Unverified;
     };
+    if crate::agent_control::resume_hold::is_held(session_id) {
+        return PaneOccupant::Resuming;
+    }
     if state.terminal_service.remote().contains(session_id)
         || state
             .terminal_service
@@ -171,10 +174,16 @@ pub async fn wait_admissible(
         if now >= until {
             return Err(refusal);
         }
+        // A starting pane may turn admissible with no new reading: its screen goes quiet, or the
+        // daemon resumes it. Look again after the quiet time.
+        let recheck = matches!(refusal, GateRefusal::Booting)
+            .then(|| now + crate::agent_control::delivery::UNVERIFIED_BOOT_QUIET);
         let wake = bus
             .input_settles_at(session_id, input_settle_horizon())
             .filter(|at| *at > now)
-            .map_or(until, |at| at.min(until));
+            .into_iter()
+            .chain(recheck)
+            .fold(until, std::cmp::min);
         if let Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) =
             tokio::time::timeout_at(wake, readings.recv()).await
         {
