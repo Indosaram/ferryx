@@ -23,7 +23,6 @@ async fn setup(harness: &str) -> Setup {
     };
     save_settings(&pool, &settings).await.unwrap();
     let dir = TempDir::new("job-pane");
-    crate::supervisor::run_queue::pane::agent_panes::serve_control(&dir.0);
     let host = Arc::new(FakeHost::default());
     let launcher = Arc::new(launcher(&pool, &dir, Arc::clone(&host)));
     Setup {

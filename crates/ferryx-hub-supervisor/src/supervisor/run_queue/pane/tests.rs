@@ -28,7 +28,6 @@ fn spec(request: &str) -> WorkerSpec {
 async fn setup() -> (Arc<PaneLauncher>, Arc<FakeHost>, TempDir) {
     let pool = crate::storage::memory().await.unwrap();
     let dir = TempDir::new("worker-pane");
-    super::agent_panes::serve_control(&dir.0);
     let host = Arc::new(FakeHost::default());
     let launcher = Arc::new(launcher(&pool, &dir, Arc::clone(&host)));
     (launcher, host, dir)

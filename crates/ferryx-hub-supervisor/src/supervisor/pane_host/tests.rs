@@ -290,34 +290,67 @@ impl Drop for TempDir {
     }
 }
 
-/// Serves a hub control socket for this test process, once: a pane's guard is armed only while
-/// one takes connections. It accepts and drops every connection; no command is decided here.
+/// Serves a hub control socket for this test process, once, and names it to the command guard,
+/// as the hub daemon does before it launches panes: without one every pane launch is refused with
+/// `GUARD_UNAVAILABLE`. It accepts and drops every connection; no command is decided here.
 pub fn serve_test_control() {
     static SERVED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     SERVED.get_or_init(|| {
-        // Short, so that the path fits a unix socket address.
-        let root = if cfg!(unix) {
-            std::path::PathBuf::from("/tmp")
-        } else {
-            std::env::temp_dir()
-        };
-        let socket = root.join(format!(
-            "fxg-{}.sock",
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
-        ));
+        let socket = test_control_dir().join("c.sock");
         accept_test_control(&socket);
         crate::supervisor::command_guard::set_control(socket, std::env::current_exe());
     });
 }
 
+/// What every test control folder's name starts with; the process id follows.
+const TEST_CONTROL_PREFIX: &str = "fxg-";
+
+/// This test process's own short folder for its control socket. A socket address holds 104 bytes
+/// on macOS and 108 on Linux, too few for a path under macOS's temporary folder, so it lies right
+/// under `/tmp`; one folder per process keeps parallel test processes apart, and the folders of
+/// processes that ended are removed first, so none is left behind for long.
+#[cfg(unix)]
+fn test_control_dir() -> std::path::PathBuf {
+    let root = std::path::Path::new("/tmp");
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(TEST_CONTROL_PREFIX))
+                .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+            else {
+                continue;
+            };
+            // SAFETY: signal 0 only asks whether the process exists.
+            let gone = unsafe { libc::kill(pid, 0) } != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            if gone {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    let dir = root.join(format!("{TEST_CONTROL_PREFIX}{}", std::process::id()));
+    // A folder of an earlier process that had this id.
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("the test control socket's folder");
+    dir
+}
+
+/// On Windows the socket is a named pipe, whose name has room.
+#[cfg(windows)]
+fn test_control_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("{TEST_CONTROL_PREFIX}{}", std::process::id()))
+}
+
 #[cfg(unix)]
 fn accept_test_control(socket: &std::path::Path) {
     let listener = std::os::unix::net::UnixListener::bind(socket).expect("test control socket");
-    std::thread::spawn(move || {
+    std::thread::spawn(crate::running_bot::carry_blocking(move || {
         for stream in listener.incoming() {
             drop(stream);
         }
-    });
+    }));
 }
 
 #[cfg(windows)]
@@ -325,7 +358,7 @@ fn accept_test_control(socket: &std::path::Path) {
     use crate::supervisor::command_guard::windows::ControlPipe;
     let pipe = ControlPipe::new(socket).expect("test control pipe");
     let (ready, bound) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    std::thread::spawn(crate::running_bot::carry_blocking(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -341,7 +374,7 @@ fn accept_test_control(socket: &std::path::Path) {
                 drop(std::mem::replace(&mut server, next));
             }
         });
-    });
+    }));
     bound.recv().expect("test control pipe bound");
 }
 
