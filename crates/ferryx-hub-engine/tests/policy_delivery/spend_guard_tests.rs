@@ -169,6 +169,25 @@ async fn a_failed_run_says_whether_it_met_a_limit() {
     }
 }
 
+/// A fence an earlier build raised under the agent host's harness id still holds the pane agent
+/// that id now runs as (a resume lifts it by its computer and count, whatever its key).
+#[tokio::test]
+async fn a_fence_on_an_earlier_harness_id_holds_its_pane_agent() {
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
+    sqlx::query(
+        "INSERT INTO spend_guard_sessions(session_key, fenced, reason, updated_at_ms)
+         VALUES('harness:claude-acp', 1, 'overage', 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let held = hold(&pool, "claude", None).await.unwrap();
+    assert!(held.is_some_and(|why| why.contains("fenced")));
+    assert!(hold(&pool, "codex", None).await.unwrap().is_none());
+    // A new fence is kept under the agent, so both ids read it.
+    assert_eq!(harness_session("claude-acp"), harness_session("claude"));
+}
+
 /// Only repeated offers fence a harness: neither one question with such words nor any number
 /// of requests to run something does.
 #[tokio::test]
