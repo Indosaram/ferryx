@@ -379,7 +379,6 @@ pub fn acquire_machine_controller_with(
     })
 }
 
-/// Headless daemon session authority trait implemented by `src-tauri`'s `DaemonSessionService`.
 /// The end the pane records hold for a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EndedPane {
@@ -397,6 +396,7 @@ impl EndedPane {
     }
 }
 
+/// Headless daemon session authority trait implemented by `src-tauri`'s `DaemonSessionService`.
 pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
     /// Downcast escape hatch for `src-tauri`-only callers and integration tests.
     fn as_any(&self) -> &(dyn std::any::Any + Send + Sync);

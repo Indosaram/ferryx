@@ -123,7 +123,7 @@ export async function ownerPaneState(
     // `running` also covers a pane the owner keeps without a process, such as one being restored.
     const answer = await owner.session(lostSessionId, daemonEpoch ?? "0"); // "0": the owner's current epoch
     if (answer.status === "exited") {
-      const mayReturn = answer.session.continuity?.mayReturn ?? (answer.exit.code !== 0);
+      const mayReturn = answer.session?.continuity?.mayReturn ?? (answer.exit?.code !== 0);
       return mayReturn ? "crashed" : "exited";
     }
     return answer.status === "expired" ? "gone" : "present";
