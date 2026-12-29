@@ -502,8 +502,7 @@ async fn a_stop_close_ends_a_child_that_ignores_hangup_and_outlives_the_shell() 
     // never reap it: a zombie has ended. A child the close left running is still there at the bound.
     let gone = timeout(Duration::from_secs(5), async {
         // SAFETY: signal 0 only checks that the pid exists.
-        while unsafe { libc::kill(child, 0) } == 0
-            && !crate::foreground::tree::zombie(child as u32)
+        while unsafe { libc::kill(child, 0) } == 0 && !crate::foreground::tree::zombie(child as u32)
         {
             tokio::task::yield_now().await;
         }

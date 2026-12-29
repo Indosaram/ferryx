@@ -283,8 +283,15 @@ pub async fn run_job(
         Ok(Ended::TimedOut) => {
             // Interrupted at the ceiling by follow(): the job's own pane is closed as a stop, so
             // what its turn started in the background ends too, and only then recorded closed.
-            if let Err(error) =
-                stop_job_pane(pool, launcher, pane.session_id(), &request, job.run_id, true).await
+            if let Err(error) = stop_job_pane(
+                pool,
+                launcher,
+                pane.session_id(),
+                &request,
+                job.run_id,
+                true,
+            )
+            .await
             {
                 tracing::warn!(%error, "the pane of a job past its ceiling was not stopped");
             }
@@ -473,8 +480,15 @@ impl Drop for CutOff {
         let held = crate::runs::hold_run();
         crate::running_bot::spawn(async move {
             let _held = held;
-            if let Err(error) =
-                stop_job_pane(&pool, &launcher, &session, &request, run_id.as_deref(), false).await
+            if let Err(error) = stop_job_pane(
+                &pool,
+                &launcher,
+                &session,
+                &request,
+                run_id.as_deref(),
+                false,
+            )
+            .await
             {
                 tracing::warn!(%error, session, "a job that was cut off was not stopped");
             }
@@ -546,7 +560,9 @@ pub async fn interrupt_job_panes(
             failed.push(run_id.clone());
             continue;
         };
-        if let Err(error) = stop_job_pane(pool, launcher, &session, run_id, Some(run_id), false).await {
+        if let Err(error) =
+            stop_job_pane(pool, launcher, &session, run_id, Some(run_id), false).await
+        {
             tracing::warn!(%error, run_id, "the pane of a recovered job was not stopped");
             failed.push(run_id.clone());
         }

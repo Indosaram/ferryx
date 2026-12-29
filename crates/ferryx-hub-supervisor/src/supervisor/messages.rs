@@ -1515,10 +1515,13 @@ impl Messages {
             let tag = owner_card_tag(&leader.session, prompt);
             let words = crate::locale::text(
                 &format!("[{tag}] 승인 요청이 처리되었거나 닫혔습니다. 더 답할 필요가 없습니다."),
-                &format!("[{tag}] That approval was decided or closed; no answer is needed any more."),
+                &format!(
+                    "[{tag}] That approval was decided or closed; no answer is needed any more."
+                ),
             );
             if let Err(error) =
-                crate::owner_alert::notify_owner(&self.pool, self.sessions.owner_session(), &words).await
+                crate::owner_alert::notify_owner(&self.pool, self.sessions.owner_session(), &words)
+                    .await
             {
                 tracing::warn!(%error, request = %leader.request_id, "the owner was not told an approval closed");
             }
@@ -1588,13 +1591,23 @@ impl Messages {
                     .is_none_or(|tag| owner_card_tag(&leader.session, &prompt.id) == tag)
             })
             .filter_map(|(leader, pane, prompt)| {
-                super::pane_prompt::answer_of(prompt, words).map(|answer| (leader, pane, prompt, answer))
+                super::pane_prompt::answer_of(prompt, words)
+                    .map(|answer| (leader, pane, prompt, answer))
             })
             .collect();
         let own_prompt = match self.leader(&row.session).await? {
-            Some(leader) if leader.state() == MessageState::Typed && leader.request_id != row.request_id => {
+            Some(leader)
+                if leader.state() == MessageState::Typed && leader.request_id != row.request_id =>
+            {
                 match self.sessions.load(&row.session).await?.pane {
-                    Some(pane) => self.sessions.launcher().host().read(&pane).await?.and_then(|r| r.prompt).is_some(),
+                    Some(pane) => self
+                        .sessions
+                        .launcher()
+                        .host()
+                        .read(&pane)
+                        .await?
+                        .and_then(|r| r.prompt)
+                        .is_some(),
                     None => false,
                 }
             }
@@ -1607,7 +1620,10 @@ impl Messages {
                 let lock = self.step_lock(&leader.session);
                 let _held = lock.lock().await;
                 let host = Arc::clone(self.sessions.launcher().host());
-                if let Err(error) = host.answer(pane, prompt, answer.clone(), &row.request_id).await {
+                if let Err(error) = host
+                    .answer(pane, prompt, answer.clone(), &row.request_id)
+                    .await
+                {
                     tracing::warn!(%error, request = %row.request_id, "the owner's approval did not reach its prompt");
                     self.tell_sender(row, &origin, &crate::locale::text(
                         "답이 닿기 전에 질문이 바뀌었거나 닫혔습니다. 이 답은 실행하지 않았습니다. 지금 열린 질문을 보고 다시 답해 주세요.",
@@ -1658,7 +1674,12 @@ impl Messages {
     }
 
     /// Notes `words` on `row` and posts them to its messenger conversation, if it came from one.
-    async fn tell_sender(&self, row: &Row, origin: &Origin, words: &str) -> Result<(), MessageError> {
+    async fn tell_sender(
+        &self,
+        row: &Row,
+        origin: &Origin,
+        words: &str,
+    ) -> Result<(), MessageError> {
         self.note(&row.request_id, words).await?;
         if let Reply::Messenger { session } = &origin.reply {
             let mut conn = self.pool.acquire().await?;
@@ -1966,7 +1987,10 @@ impl Messages {
                 .bind(&leader.request_id)
                 .execute(&self.pool)
                 .await?;
-                match self.end_stopped_turn(session, pane, &leader.request_id, keyed).await {
+                match self
+                    .end_stopped_turn(session, pane, &leader.request_id, keyed)
+                    .await
+                {
                     Ok(ended) => outcome = ended,
                     Err(error) => {
                         // Not stopped after all: the row must not read "stopping" for ever.
@@ -2068,12 +2092,12 @@ impl Messages {
             }
             Err(error) => return (0, vec![format!("supervisor sessions: {}", error.message)]),
         };
-        let by = SenderIn::Person(owner);
+        let by = &SenderIn::Person(owner);
         // All at once: each stop may wait for its pane, and one slow pane must not hold the rest.
         let results = futures_util::future::join_all(
             sessions
                 .iter()
-                .map(|session| async { (session, self.stop(session, &by).await) }),
+                .map(|session| async move { (session, self.stop(session, by).await) }),
         )
         .await;
         let mut stopped = 0;
@@ -2900,8 +2924,15 @@ impl Messages {
             return Ok(());
         };
         // An owner card whose prompt was decided or closed elsewhere is marked done.
-        if leader.owner_wait.as_deref().is_some_and(|wait| wait.starts_with(OWNER_CARD))
-            && reading.prompt.as_ref().map(|open| owner_card_mark(&open.id)) != leader.owner_wait
+        if leader
+            .owner_wait
+            .as_deref()
+            .is_some_and(|wait| wait.starts_with(OWNER_CARD))
+            && reading
+                .prompt
+                .as_ref()
+                .map(|open| owner_card_mark(&open.id))
+                != leader.owner_wait
         {
             self.close_owner_card(leader).await?;
         }
@@ -3234,7 +3265,11 @@ impl Messages {
             .close_turn(&leader.request_id, end)
             .await?
             .map(|closed| closed.record);
-        if leader.owner_wait.as_deref().is_some_and(|wait| wait.starts_with(OWNER_CARD)) {
+        if leader
+            .owner_wait
+            .as_deref()
+            .is_some_and(|wait| wait.starts_with(OWNER_CARD))
+        {
             self.close_owner_card(leader).await?;
         }
         self.progress

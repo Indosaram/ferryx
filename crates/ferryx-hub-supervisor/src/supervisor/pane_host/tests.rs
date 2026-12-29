@@ -281,7 +281,11 @@ impl PaneHost for FakeHost {
         let mut state = self.state();
         if state.prompt_changes_on_answer {
             // The agent replaced its question between the read and the answer.
-            if let Some(open) = state.panes.get_mut(session_id).and_then(|reading| reading.prompt.as_mut()) {
+            if let Some(open) = state
+                .panes
+                .get_mut(session_id)
+                .and_then(|reading| reading.prompt.as_mut())
+            {
                 open.id = format!("{}-next", open.id);
             }
         }
@@ -308,7 +312,10 @@ impl PaneHost for FakeHost {
             .interrupts
             .push((session_id.to_owned(), request_id.to_owned()));
         if state.interrupt_fails {
-            return Err(PaneError::new("CONTROL_CONFLICT", "the pane refused the stop"));
+            return Err(PaneError::new(
+                "CONTROL_CONFLICT",
+                "the pane refused the stop",
+            ));
         }
         if !state.interrupt_ignored {
             state

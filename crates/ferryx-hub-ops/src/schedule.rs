@@ -7239,7 +7239,11 @@ mod tests {
                 let interrupts = panes.host.state().interrupts.clone();
                 assert_eq!(interrupts.len(), 1);
                 assert_eq!(interrupts[0].1, format!("{run_id}:stop"));
-                assert_eq!(panes.host.state().stopped.len(), 1, "its own pane closes as a stop");
+                assert_eq!(
+                    panes.host.state().stopped.len(),
+                    1,
+                    "its own pane closes as a stop"
+                );
                 assert_eq!(pane_state(&pool, &run_id).await.as_deref(), Some("closed"));
             })
             .await;

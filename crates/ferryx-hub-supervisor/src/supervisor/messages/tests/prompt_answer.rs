@@ -261,7 +261,10 @@ async fn a_member_cannot_answer_a_question_of_the_owners_turn() {
         ))
         .await
         .unwrap();
-    assert!(answers(&rig).is_empty(), "a member speaks into no owner turn");
+    assert!(
+        answers(&rig).is_empty(),
+        "a member speaks into no owner turn"
+    );
     let refused = route.message("m1").await.unwrap().unwrap();
     assert_eq!(refused.state, MessageState::Accepted);
     assert!(refused.detail.is_some(), "the member is told why");
@@ -282,7 +285,11 @@ async fn an_answer_to_a_question_that_changed_is_told_and_never_run() {
     assert_eq!(missed.state, MessageState::Cancelled);
     assert!(missed.detail.is_some());
     route.tick().await.unwrap();
-    assert_eq!(state_of(&route, "a1").await, MessageState::Cancelled, "never run as a turn");
+    assert_eq!(
+        state_of(&route, "a1").await,
+        MessageState::Cancelled,
+        "never run as a turn"
+    );
 }
 
 /// What the owner notice posted to the owner's conversation, which his DM and the app show.
@@ -318,12 +325,29 @@ async fn a_channel_approval_reaches_the_owner_and_his_answer_decides_it() {
     open(&rig, &route, "m1", question("p1", true)).await;
     route.tick().await.unwrap();
     let channel = SessionKey::new("slack", Some("T1"), "C1", Some("1.0"), "");
-    assert_eq!(posted_to(&rig.pool, &channel, "1. ALPHA").await, 0, "no card in the channel");
-    assert_eq!(owner_cards(&rig.pool, "1. ALPHA").await, 1, "the owner gets the card");
-    assert_eq!(owner_cards(&rig.pool, MEMBER).await, 1, "the card says who asked");
+    assert_eq!(
+        posted_to(&rig.pool, &channel, "1. ALPHA").await,
+        0,
+        "no card in the channel"
+    );
+    assert_eq!(
+        owner_cards(&rig.pool, "1. ALPHA").await,
+        1,
+        "the owner gets the card"
+    );
+    assert_eq!(
+        owner_cards(&rig.pool, MEMBER).await,
+        1,
+        "the card says who asked"
+    );
 
     route
-        .submit(from(SenderIn::Person(MEMBER.to_owned()), "m2", "1", in_channel("C1")))
+        .submit(from(
+            SenderIn::Person(MEMBER.to_owned()),
+            "m2",
+            "1",
+            in_channel("C1"),
+        ))
         .await
         .unwrap();
     assert!(answers(&rig).is_empty(), "a member never approves");
@@ -333,7 +357,16 @@ async fn a_channel_approval_reaches_the_owner_and_his_answer_decides_it() {
         answers(&rig),
         vec![("p1".to_owned(), json!({"optionIndex": 0}), "o1".to_owned())]
     );
-    assert_eq!(route.message("o1").await.unwrap().unwrap().joined.as_deref(), Some("m1"));
+    assert_eq!(
+        route
+            .message("o1")
+            .await
+            .unwrap()
+            .unwrap()
+            .joined
+            .as_deref(),
+        Some("m1")
+    );
 }
 
 /// MINOR 7 (e): with approvals open in two sessions a bare "1" is asked back and answers
