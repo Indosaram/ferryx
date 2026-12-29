@@ -187,7 +187,10 @@ async fn a_standby_forwards_to_the_holder_without_touching_its_own_hub() {
         json!({"op": "threadDetail", "threadId": "thr-1"}),
         json!({"op": "runtimeStamps"}),
     ] {
-        fixture.run(raw, ChatCaller::Owner).await.expect("forwarded");
+        fixture
+            .run(raw, ChatCaller::Owner)
+            .await
+            .expect("forwarded");
     }
     assert!(
         fixture.local.calls().is_empty(),
@@ -269,10 +272,7 @@ async fn an_older_apps_turn_and_outbox_ops_are_refused_and_reach_no_hub() {
                 ChatCaller::Device("dev-1".into()),
                 ChatCaller::PeerMachine("mach-c".into()),
             ] {
-                let refused = fixture
-                    .run(raw.clone(), caller)
-                    .await
-                    .expect_err("retired");
+                let refused = fixture.run(raw.clone(), caller).await.expect_err("retired");
                 assert_eq!(refused.code, code, "{raw}");
                 assert_eq!(refused.status, status, "{raw}");
                 assert_eq!(

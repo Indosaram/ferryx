@@ -151,7 +151,9 @@ async fn fixture(path: &Path) {
              VALUES (?, ?, ?, ?, ?, ?, 'project',
                      '[{\"id\":\"p1\",\"name\":\"web\"},{\"id\":\"p2\",\"name\":\"api\"}]',
                      '{\"work\":{\"title\":\"Fix login\"}}', 'open', ?)",
-            &[question, SUPERVISOR, OWNER, adapter, channel, channel, earlier],
+            &[
+                question, SUPERVISOR, OWNER, adapter, channel, channel, earlier,
+            ],
         )
         .await;
     }
@@ -197,11 +199,13 @@ async fn message(pool: &SqlitePool, request_id: &str) -> Option<(String, String,
 }
 
 async fn obligation_status(pool: &SqlitePool, source: &str) -> String {
-    sqlx::query_scalar("SELECT turn_status FROM owner_answer_obligations WHERE source_message_id = ?")
-        .bind(source)
-        .fetch_one(pool)
-        .await
-        .expect("read an obligation")
+    sqlx::query_scalar(
+        "SELECT turn_status FROM owner_answer_obligations WHERE source_message_id = ?",
+    )
+    .bind(source)
+    .fetch_one(pool)
+    .await
+    .expect("read an obligation")
 }
 
 async fn max_migration(path: &Path) -> i64 {
@@ -249,9 +253,15 @@ async fn an_origin_main_hub_is_upgraded_and_carried_over_once() {
     let interrupted = message(&pool, "telegram:42:7").await.expect("carried");
     assert_eq!(interrupted.2, "uncertain");
     let queued = message(&pool, "telegram:42:8").await.expect("carried");
-    assert_eq!((queued.1.as_str(), queued.2.as_str(), queued.3.as_str()), ("owner", "accepted", "run the build"));
+    assert_eq!(
+        (queued.1.as_str(), queued.2.as_str(), queued.3.as_str()),
+        ("owner", "accepted", "run the build")
+    );
     let app = message(&pool, "app-3").await.expect("carried");
-    assert_eq!((app.2.as_str(), app.3.as_str()), ("accepted", "app full text"));
+    assert_eq!(
+        (app.2.as_str(), app.3.as_str()),
+        ("accepted", "app full text")
+    );
     // Seeds: the latest owner exchange of the core chat and of Telegram, finished.
     let chat_reply: Option<String> = sqlx::query_scalar(
         "SELECT json_extract(result_json, '$.text') FROM supervisor_messages
@@ -261,10 +271,16 @@ async fn an_origin_main_hub_is_upgraded_and_carried_over_once() {
     .await
     .unwrap();
     assert_eq!(chat_reply.as_deref(), Some("core reply"));
-    assert_eq!(message(&pool, "telegram:42:5").await.expect("seeded").2, "finished");
+    assert_eq!(
+        message(&pool, "telegram:42:5").await.expect("seeded").2,
+        "finished"
+    );
     // The private open question keeps its id; the one of a shared channel is not carried.
     let question = message(&pool, OPEN_QUESTION).await.expect("carried");
-    assert_eq!((question.1.as_str(), question.2.as_str()), ("internal", "finished"));
+    assert_eq!(
+        (question.1.as_str(), question.2.as_str()),
+        ("internal", "finished")
+    );
     assert!(message(&pool, SHARED_QUESTION).await.is_none());
     // Nothing of a shared channel or a direct-harness thread reaches the owner's session, and
     // everything carried is the default session's.
@@ -287,7 +303,11 @@ async fn an_origin_main_hub_is_upgraded_and_carried_over_once() {
     assert!(message(&pool, "slack:1700.1").await.is_none());
     // The earlier request runner never runs a carried request; an answered one stays answered.
     for source in ["telegram:42:7", "telegram:42:8", "app-3", "1700.1"] {
-        assert_eq!(obligation_status(&pool, source).await, "carried", "{source}");
+        assert_eq!(
+            obligation_status(&pool, source).await,
+            "carried",
+            "{source}"
+        );
     }
     assert_eq!(obligation_status(&pool, "telegram:42:5").await, "answered");
     assert_eq!(report.left.len(), 2);
@@ -304,10 +324,20 @@ async fn an_origin_main_hub_is_upgraded_and_carried_over_once() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(choice, ("maho".to_owned(), Some("m1".to_owned()), Some("high".to_owned())));
+    assert_eq!(
+        choice,
+        (
+            "maho".to_owned(),
+            Some("m1".to_owned()),
+            Some("high".to_owned())
+        )
+    );
 
     // A second start carries nothing again.
-    assert!(run(&pool, &host, &defaults()).await.expect("second start").is_none());
+    assert!(run(&pool, &host, &defaults())
+        .await
+        .expect("second start")
+        .is_none());
     assert_eq!(messages(&pool).await, CARRIED);
     let told_again: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
         .fetch_one(&pool)
@@ -330,11 +360,10 @@ async fn a_carry_over_cut_off_halfway_leaves_nothing_and_the_next_start_finishes
     assert!(!finished(&pool).await.unwrap());
     assert_eq!(messages(&pool).await, 0);
     assert_eq!(obligation_status(&pool, "telegram:42:8").await, "queued");
-    let default_session: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_pane_sessions")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let default_session: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_pane_sessions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(default_session, 0);
     assert!(crate::storage::pane_sessions_backup(&db).exists());
 
@@ -345,7 +374,10 @@ async fn a_carry_over_cut_off_halfway_leaves_nothing_and_the_next_start_finishes
     assert_eq!(report.carried.len() as i64, CARRIED);
     assert_eq!(messages(&pool).await, CARRIED);
     assert_eq!(obligation_status(&pool, "telegram:42:8").await, "carried");
-    assert!(run(&pool, &host, &defaults()).await.expect("third start").is_none());
+    assert!(run(&pool, &host, &defaults())
+        .await
+        .expect("third start")
+        .is_none());
     assert_eq!(messages(&pool).await, CARRIED);
 }
 
@@ -357,12 +389,16 @@ async fn an_upgrade_cut_off_between_migrations_keeps_the_copy_of_the_earlier_bui
     let copy = crate::storage::pane_sessions_backup(&db);
     // The first start copied the database, ran migrations up to 0960 and died.
     let first = open_at(&db, ORIGIN_MAIN_LAST).await;
-    crate::storage::backup_once(&first, &copy).await.expect("copy");
+    crate::storage::backup_once(&first, &copy)
+        .await
+        .expect("copy");
     first.close().await;
     let cut = open_at(&db, 960).await;
     cut.close().await;
 
-    let pool = crate::storage::connect(&db).await.expect("the next start upgrades");
+    let pool = crate::storage::connect(&db)
+        .await
+        .expect("the next start upgrades");
 
     assert_eq!(max_migration(&copy).await, ORIGIN_MAIN_LAST);
     assert!(sqlx::query_scalar::<_, bool>(
@@ -399,6 +435,9 @@ async fn a_core_agent_no_pane_runs_leaves_the_default_choice_with_the_reason() {
         .expect("carry over")
         .expect("carried");
 
-    assert_eq!((report.agent.as_str(), report.model.as_deref()), ("maho", None));
+    assert_eq!(
+        (report.agent.as_str(), report.model.as_deref()),
+        ("maho", None)
+    );
     assert!(report.choice_note.is_some());
 }

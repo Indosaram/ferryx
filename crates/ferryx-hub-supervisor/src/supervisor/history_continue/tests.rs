@@ -23,7 +23,13 @@ async fn harness(pool: &SqlitePool, id: &str, kind: &str) {
     .unwrap();
 }
 
-async fn thread(pool: &SqlitePool, id: &str, parent: Option<&str>, harness: &str, folder: Option<&str>) {
+async fn thread(
+    pool: &SqlitePool,
+    id: &str,
+    parent: Option<&str>,
+    harness: &str,
+    folder: Option<&str>,
+) {
     sqlx::query(
         "INSERT INTO supervisor_chat_threads
             (thread_id, parent_thread_id, title, workspace_path, host_id, harness_id, model_override,
@@ -91,8 +97,24 @@ async fn a_direct_harness_thread_continues_in_an_ordinary_pane_of_its_agent_in_i
     std::fs::write(&image, b"PNG").unwrap();
     let gone = fx.dir.0.join("gone.jpg");
     thread(&fx.pool, "t1", None, "claude-h", Some(&fx.folder())).await;
-    turn(&fx.pool, "t1", 1, "user", &format!("look at {} and {}.", image.display(), gone.display()), false).await;
-    turn(&fx.pool, "t1", 2, "assistant", "the button is off by one", false).await;
+    turn(
+        &fx.pool,
+        "t1",
+        1,
+        "user",
+        &format!("look at {} and {}.", image.display(), gone.display()),
+        false,
+    )
+    .await;
+    turn(
+        &fx.pool,
+        "t1",
+        2,
+        "assistant",
+        "the button is off by one",
+        false,
+    )
+    .await;
     turn(&fx.pool, "t1", 3, "assistant", "harness failed", true).await;
 
     let continued = fx.press("t1").await.unwrap();
@@ -101,7 +123,10 @@ async fn a_direct_harness_thread_continues_in_an_ordinary_pane_of_its_agent_in_i
     assert_eq!(launches.len(), 1);
     let launch = &launches[0];
     assert_eq!(launch.role, PaneRole::Ordinary);
-    assert_eq!((launch.agent.as_str(), launch.cwd.as_str()), ("claude", fx.folder().as_str()));
+    assert_eq!(
+        (launch.agent.as_str(), launch.cwd.as_str()),
+        ("claude", fx.folder().as_str())
+    );
     assert_eq!(launch.model.as_deref(), Some("sonnet"));
     assert!(launch.resume.is_none() && !launch.vault && launch.mcp_servers.is_empty());
     assert_eq!(launch.memory, AgentMemory::Folder);
@@ -111,7 +136,10 @@ async fn a_direct_harness_thread_continues_in_an_ordinary_pane_of_its_agent_in_i
     assert!(!seed.contains("harness failed"));
     assert!(continued.opened);
     assert_eq!(continued.images, vec![image.to_string_lossy().into_owned()]);
-    assert_eq!(continued.missing_images, vec![gone.to_string_lossy().into_owned()]);
+    assert_eq!(
+        continued.missing_images,
+        vec![gone.to_string_lossy().into_owned()]
+    );
     assert!(seed.contains("no longer on this computer"));
     assert_eq!((continued.left_out, continued.cut), (0, 0));
 }
@@ -146,15 +174,18 @@ async fn a_press_cut_off_before_its_pane_was_kept_asks_for_the_same_launch() {
         .execute(&fx.pool)
         .await
         .unwrap();
-    fx.host
-        .state()
-        .by_request
-        .insert("history-continue:t1:earlier".to_owned(), "pane-earlier".to_owned());
+    fx.host.state().by_request.insert(
+        "history-continue:t1:earlier".to_owned(),
+        "pane-earlier".to_owned(),
+    );
 
     let continued = fx.press("t1").await.unwrap();
 
     assert_eq!(continued.session_id, "pane-earlier");
-    assert_eq!(fx.host.state().launches[0].launch_request, "history-continue:t1:earlier");
+    assert_eq!(
+        fx.host.state().launches[0].launch_request,
+        "history-continue:t1:earlier"
+    );
 }
 
 #[tokio::test]
@@ -162,7 +193,15 @@ async fn a_long_thread_is_seeded_within_its_budget_saying_what_was_left_out_and_
     let fx = Fixture::new().await;
     thread(&fx.pool, "t1", None, "claude-h", Some(&fx.folder())).await;
     for n in 0..40 {
-        turn(&fx.pool, "t1", n, "user", &format!("message {n} {}", "x".repeat(3_000)), false).await;
+        turn(
+            &fx.pool,
+            "t1",
+            n,
+            "user",
+            &format!("message {n} {}", "x".repeat(3_000)),
+            false,
+        )
+        .await;
     }
 
     let continued = fx.press("t1").await.unwrap();
@@ -179,12 +218,33 @@ async fn a_long_thread_is_seeded_within_its_budget_saying_what_was_left_out_and_
 async fn only_the_owners_own_thread_with_an_agent_and_a_folder_continues() {
     let fx = Fixture::new().await;
     thread(&fx.pool, "top", None, "claude-h", Some(&fx.folder())).await;
-    thread(&fx.pool, "child", Some("top"), "claude-h", Some(&fx.folder())).await;
+    thread(
+        &fx.pool,
+        "child",
+        Some("top"),
+        "claude-h",
+        Some(&fx.folder()),
+    )
+    .await;
     thread(&fx.pool, "hooked", None, "claude-h", Some(&fx.folder())).await;
     thread(&fx.pool, "custom", None, "custom-h", Some(&fx.folder())).await;
     let missing = fx.dir.0.join("deleted");
-    thread(&fx.pool, "moved", None, "claude-h", Some(&missing.to_string_lossy())).await;
-    let root = fx.dir.0.ancestors().last().unwrap().to_string_lossy().into_owned();
+    thread(
+        &fx.pool,
+        "moved",
+        None,
+        "claude-h",
+        Some(&missing.to_string_lossy()),
+    )
+    .await;
+    let root = fx
+        .dir
+        .0
+        .ancestors()
+        .last()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     thread(&fx.pool, "rooted", None, "claude-h", Some(&root)).await;
     sqlx::query(
         "INSERT INTO inbound_webhooks (id, name, secret_ciphertext, provider, target_kind, target_id, created_at)
@@ -211,7 +271,11 @@ async fn only_the_owners_own_thread_with_an_agent_and_a_folder_continues() {
     .fetch_all(&fx.pool)
     .await
     .unwrap();
-    let owned: Vec<&str> = owned.iter().filter(|(_, own)| *own).map(|(id, _)| id.as_str()).collect();
+    let owned: Vec<&str> = owned
+        .iter()
+        .filter(|(_, own)| *own)
+        .map(|(id, _)| id.as_str())
+        .collect();
     assert_eq!(owned, ["custom", "moved", "rooted", "top"]);
 }
 
@@ -226,6 +290,9 @@ async fn a_thread_on_the_core_continues_in_the_supervisors_agent_in_home() {
 
     let continued = fx.press("t1").await.unwrap();
 
-    assert_eq!((continued.agent.as_str(), continued.cwd.as_str()), (DEFAULT_AGENT, fx.folder().as_str()));
+    assert_eq!(
+        (continued.agent.as_str(), continued.cwd.as_str()),
+        (DEFAULT_AGENT, fx.folder().as_str())
+    );
     assert!(fx.host.state().launches[0].model.is_none());
 }

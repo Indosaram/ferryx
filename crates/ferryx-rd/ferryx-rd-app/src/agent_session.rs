@@ -20,7 +20,9 @@ use ferryx_rd_proto::{
 use tracing::{debug, warn};
 
 use crate::{
-    agent_input::{CursorOverlay, CursorSnapshot, ExtendedScreenInfo, FrameMetadata, MonitorInfo, ScreenInfo},
+    agent_input::{
+        CursorOverlay, CursorSnapshot, ExtendedScreenInfo, FrameMetadata, MonitorInfo, ScreenInfo,
+    },
     agent_server::{AgentServerBackend, FrameSnapshot},
     frame_queue::{FrameQueue, FrameQueueConfig, PlayoutMode},
     ClientSession, CursorState, PairingRecord, SessionConfig, SessionEvent,
@@ -429,7 +431,9 @@ impl ManagedRdAgentSession {
                 let (lock, cvar) = &*first_frame_signal;
                 *lock.lock().unwrap() = true;
                 cvar.notify_all();
-                let _ = decode_backend.session.send_control(ControlMessage::Disconnect);
+                let _ = decode_backend
+                    .session
+                    .send_control(ControlMessage::Disconnect);
                 let _ = tcp_runtime.stop();
                 let _ = decode_backend.session.disconnect();
             })

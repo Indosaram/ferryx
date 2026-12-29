@@ -608,10 +608,16 @@ pub async fn channel_name(channel: &str) -> Option<String> {
             .timeout(std::time::Duration::from_secs(15))
             .send()
             .await
-            .inspect_err(|error| tracing::warn!(%error, channel, "the discord channel's name was not read"))
+            .inspect_err(
+                |error| tracing::warn!(%error, channel, "the discord channel's name was not read"),
+            )
             .ok()?;
         if !response.status().is_success() {
-            tracing::warn!(status = response.status().as_u16(), channel, "the discord channel's name was not read");
+            tracing::warn!(
+                status = response.status().as_u16(),
+                channel,
+                "the discord channel's name was not read"
+            );
             return None;
         }
         let body: Value = response.json().await.ok()?;

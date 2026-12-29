@@ -189,9 +189,11 @@ async fn a_fence_on_an_earlier_harness_id_holds_its_pane_agent() {
     // `codex-app` is the earlier agent host's id of the codex agent (profiles.json paneAgents);
     // no build ever ran a `codex-acp` harness.
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
-    assert!(observe_failure(&pool, "codex-app", None, "extra usage billing is active")
-        .await
-        .unwrap());
+    assert!(
+        observe_failure(&pool, "codex-app", None, "extra usage billing is active")
+            .await
+            .unwrap()
+    );
     assert!(hold(&pool, "codex", None).await.unwrap().is_some());
     assert!(hold(&pool, "codex-app", None).await.unwrap().is_some());
 }

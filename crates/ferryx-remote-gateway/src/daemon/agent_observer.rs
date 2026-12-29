@@ -1391,7 +1391,15 @@ mod tests {
                         quiet,
                         &[]
                     ),
-                    classify_screen(report, old.cols, old.rows, &old.text, &old.title, quiet, &[]),
+                    classify_screen(
+                        report,
+                        old.cols,
+                        old.rows,
+                        &old.text,
+                        &old.title,
+                        quiet,
+                        &[]
+                    ),
                 );
             }
         }

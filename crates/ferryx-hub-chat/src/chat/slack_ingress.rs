@@ -439,8 +439,7 @@ async fn add_reply_context(
     let root = root?;
     let parent_files = files_of(&root);
     // The root is quoted like the thread context block quotes it: redacted, then capped.
-    let mut quoted =
-        quote_text(str_field(&root, "text").unwrap_or_default());
+    let mut quoted = quote_text(str_field(&root, "text").unwrap_or_default());
     if let Some(summary) = attachment_summary(&parent_files) {
         quoted = if quoted.is_empty() {
             summary

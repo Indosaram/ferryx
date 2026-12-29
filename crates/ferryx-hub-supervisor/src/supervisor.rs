@@ -28,8 +28,6 @@ pub mod discovery;
 pub mod dispatcher;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake_core_host;
-#[cfg(any(test, feature = "test-support"))]
-pub mod scripted_pane;
 pub mod fap_assets;
 pub mod fap_host;
 pub mod fence_gate;
@@ -44,14 +42,14 @@ pub mod lane_launch;
 pub mod legacy_profile;
 pub mod memory;
 pub mod memory_import;
+pub mod message_answers;
+pub mod messages;
 pub mod obligations;
 pub mod orchestration;
 pub mod orchestration_view;
 pub mod owner_commands;
 pub mod owner_memory;
 pub mod ownership;
-pub mod message_answers;
-pub mod messages;
 pub mod pane_context;
 pub mod pane_host;
 pub mod pane_session;
@@ -72,6 +70,8 @@ pub mod request;
 pub mod restricted;
 pub mod rules;
 pub mod run_queue;
+#[cfg(any(test, feature = "test-support"))]
+pub mod scripted_pane;
 pub mod session_control;
 pub mod session_tools;
 pub mod settlement;

@@ -265,7 +265,9 @@ async fn webhook_message(
         let by = SenderIn::Webhook(hook_id.to_owned());
         match route.cancel(&accepted.request_id, &by).await {
             Ok(()) => return Err(refusal),
-            Err(error) => tracing::warn!(%error, "a delivery refused by a standby was not taken back"),
+            Err(error) => {
+                tracing::warn!(%error, "a delivery refused by a standby was not taken back")
+            }
         }
     }
     to_value(&accepted)
@@ -1005,7 +1007,6 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(refused_del.code, "FORBIDDEN");
-
     }
 
     /// An app or computer older than the pane sessions still sends the chat turn ops. They decode

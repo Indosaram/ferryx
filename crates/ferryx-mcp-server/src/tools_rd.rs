@@ -338,14 +338,22 @@ mod tests {
 
     #[tokio::test]
     async fn rd_tool_validation_rejects_bad_params_and_reaches_backend_on_valid() {
-        let bad = dispatch_tool_call(&UnavailableMcpBackend, TOOL_RD_SWITCH_DISPLAY, json!({"displayIndex": 99}))
-            .await
-            .unwrap_err();
+        let bad = dispatch_tool_call(
+            &UnavailableMcpBackend,
+            TOOL_RD_SWITCH_DISPLAY,
+            json!({"displayIndex": 99}),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(bad.error_code, "INVALID_PARAMS");
 
-        let ok = dispatch_tool_call(&UnavailableMcpBackend, TOOL_RD_STATUS, json!({"host": "air"}))
-            .await
-            .unwrap_err();
+        let ok = dispatch_tool_call(
+            &UnavailableMcpBackend,
+            TOOL_RD_STATUS,
+            json!({"host": "air"}),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(ok.error_code, "BACKEND_UNAVAILABLE");
     }
 }

@@ -168,8 +168,14 @@ mod tests {
     fn a_press_names_the_message_or_an_earlier_card() {
         let card = blocks("t", "chat:slack:C1:1.2");
         let value = card[1]["elements"][0]["value"].as_str().unwrap();
-        assert_eq!(press(&clicked(value)), Some(Press::Message("chat:slack:C1:1.2")));
-        assert_eq!(press(&clicked("omon:turn-retry:t1|slack:C1")), Some(Press::Earlier));
+        assert_eq!(
+            press(&clicked(value)),
+            Some(Press::Message("chat:slack:C1:1.2"))
+        );
+        assert_eq!(
+            press(&clicked("omon:turn-retry:t1|slack:C1")),
+            Some(Press::Earlier)
+        );
         assert_eq!(press(&clicked("ferryx_approval_0")), None);
     }
 
@@ -204,7 +210,10 @@ mod tests {
             .unwrap();
         }
         assert!(claim_retry(&pool, "m1:resume:2").await.unwrap());
-        assert!(!claim_retry(&pool, "m1").await.unwrap(), "a second press retries nothing");
+        assert!(
+            !claim_retry(&pool, "m1").await.unwrap(),
+            "a second press retries nothing"
+        );
         assert!(!claim_retry(&pool, "m2").await.unwrap());
         let (state, next_at): (String, Option<String>) = sqlx::query_as(
             "SELECT state, next_at FROM owner_turn_attempts WHERE owner_turn = 'm1'",

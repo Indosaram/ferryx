@@ -131,7 +131,9 @@ fn action_tag(name: &str) -> Option<&'static str> {
     }
 }
 
-fn parse_screenshot_options(arguments: &serde_json::Map<String, Value>) -> Result<ScreenshotOptions, String> {
+fn parse_screenshot_options(
+    arguments: &serde_json::Map<String, Value>,
+) -> Result<ScreenshotOptions, String> {
     let format = match arguments.get("format") {
         None | Some(Value::Null) => ScreenshotFormat::Png,
         Some(Value::String(s)) if s == "png" => ScreenshotFormat::Png,
@@ -241,10 +243,11 @@ pub(super) async fn handle_mcp_message_cancellable(
     pos: &mut (f32, f32),
 ) -> Option<String> {
     if let Some((id, last_frame_id, timeout_ms)) = parse_wait_for_screen_change(msg) {
-        let result = match wait_for_screen_change_async(backend.as_ref(), last_frame_id, timeout_ms).await {
-            Ok(content) => json!({"content":content,"isError":false}),
-            Err(err) => json!({"content":[{"type":"text","text":err}],"isError":true}),
-        };
+        let result =
+            match wait_for_screen_change_async(backend.as_ref(), last_frame_id, timeout_ms).await {
+                Ok(content) => json!({"content":content,"isError":false}),
+                Err(err) => json!({"content":[{"type":"text","text":err}],"isError":true}),
+            };
         return Some(json!({"jsonrpc":"2.0","id":id,"result":result}).to_string());
     }
     if let Some((id, name, action)) = parse_async_input_call(msg) {

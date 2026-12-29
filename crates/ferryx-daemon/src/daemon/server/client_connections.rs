@@ -131,10 +131,17 @@ impl DaemonServer {
         origin: crate::daemon::supervisor_peer::PeerOrigin,
         session_id: &str,
     ) -> bool {
-        if !matches!(origin, crate::daemon::supervisor_peer::PeerOrigin::Process(_)) {
+        if !matches!(
+            origin,
+            crate::daemon::supervisor_peer::PeerOrigin::Process(_)
+        ) {
             return false;
         }
-        let Some(pid) = self.terminal_service.get_session(session_id).and_then(|session| session.pid()) else {
+        let Some(pid) = self
+            .terminal_service
+            .get_session(session_id)
+            .and_then(|session| session.pid())
+        else {
             return false;
         };
         self.peer_refusal_among(origin, vec![pid]).await.is_some()

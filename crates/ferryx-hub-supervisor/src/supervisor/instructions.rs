@@ -253,7 +253,10 @@ mod tests {
     fn turn_rules_reach_channel_and_person_sessions_only() {
         assert!(!launch_instructions(SessionKind::Owner).contains(TURN_RULES_MARKER));
         for kind in [SessionKind::Channel, SessionKind::OtherPerson] {
-            assert_eq!(launch_instructions(kind).matches(TURN_RULES_MARKER).count(), 1);
+            assert_eq!(
+                launch_instructions(kind).matches(TURN_RULES_MARKER).count(),
+                1
+            );
         }
     }
 

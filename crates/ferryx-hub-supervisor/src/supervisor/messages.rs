@@ -46,8 +46,8 @@ use super::pane_session::{
     Demand, LivePane, NewSession, PaneSessions, SessionChoice, SessionError, SessionKind,
     SessionRow, DEFAULT_SESSION, SESSION_RETIRED, SESSION_STOPPED,
 };
-use super::panel_contract::SessionRef;
 use super::pane_tools::{self, OpenTurn, PaneTools, TurnEnd, PANE_TURN_OPEN, PANE_TURN_SEEN};
+use super::panel_contract::SessionRef;
 use super::questions::{self, TurnEnded};
 use super::session_tools::FleetSource;
 use super::turns::Requester;
@@ -109,7 +109,9 @@ pub enum Place {
     Private,
     /// A shared channel, by an address stable across its messages (a messenger channel's session
     /// storage key without the user).
-    Channel { address: String },
+    Channel {
+        address: String,
+    },
 }
 
 /// Where the reply goes.
@@ -451,7 +453,10 @@ impl Row {
         serde_json::from_str(&self.origin_json).map_err(|error| {
             MessageError::new(
                 MESSAGE_STORE,
-                format!("message {} has an unreadable origin: {error}", self.request_id),
+                format!(
+                    "message {} has an unreadable origin: {error}",
+                    self.request_id
+                ),
             )
         })
     }
@@ -478,11 +483,20 @@ fn rank(requester: &Requester, owner: Option<&str>) -> u8 {
 }
 
 /// The reply an origin shows for `state` and `outcome`.
-pub(crate) fn reply_text(state: MessageState, outcome: Option<&TurnOutcome>, detail: Option<&str>) -> String {
+pub(crate) fn reply_text(
+    state: MessageState,
+    outcome: Option<&TurnOutcome>,
+    detail: Option<&str>,
+) -> String {
     let detail = detail.map(detail_words);
     let detail = detail.as_deref();
     match (state, outcome) {
-        (MessageState::Finished, Some(TurnOutcome::Finished { text, truncated, .. })) => {
+        (
+            MessageState::Finished,
+            Some(TurnOutcome::Finished {
+                text, truncated, ..
+            }),
+        ) => {
             if *truncated {
                 format!(
                     "{text}\n{}",
@@ -496,11 +510,15 @@ pub(crate) fn reply_text(state: MessageState, outcome: Option<&TurnOutcome>, det
         (MessageState::Uncertain, _) => crate::locale::text(
             &format!(
                 "이 메시지가 처리됐는지 알 수 없습니다. 다시 실행하지 않습니다.{}",
-                detail.map(|detail| format!(" ({detail})")).unwrap_or_default()
+                detail
+                    .map(|detail| format!(" ({detail})"))
+                    .unwrap_or_default()
             ),
             &format!(
                 "Whether this message ran cannot be known. It is not run again.{}",
-                detail.map(|detail| format!(" ({detail})")).unwrap_or_default()
+                detail
+                    .map(|detail| format!(" ({detail})"))
+                    .unwrap_or_default()
             ),
         ),
         (_, Some(TurnOutcome::Failed { message, .. })) => crate::locale::text(
@@ -508,7 +526,10 @@ pub(crate) fn reply_text(state: MessageState, outcome: Option<&TurnOutcome>, det
             &format!("It failed: {message}"),
         ),
         _ => crate::locale::text(
-            &format!("실패했습니다: {}", detail.unwrap_or("이유를 알 수 없습니다")),
+            &format!(
+                "실패했습니다: {}",
+                detail.unwrap_or("이유를 알 수 없습니다")
+            ),
             &format!("It failed: {}", detail.unwrap_or("no reason given")),
         ),
     }
@@ -562,7 +583,8 @@ fn bounded(submission: &Submission) -> Result<std::borrow::Cow<'_, Submission>, 
         let kept = MAX_TEXT_CHARS - 100;
         let mut cut = submission.clone();
         cut.text = submission.text.chars().take(kept).collect();
-        cut.text.push_str(&format!("\n[{} characters cut]", chars - kept));
+        cut.text
+            .push_str(&format!("\n[{} characters cut]", chars - kept));
         return Ok(std::borrow::Cow::Owned(cut));
     }
     Err(MessageError::new(
@@ -584,7 +606,10 @@ pub fn install(messages: Option<Arc<Messages>>) {
 /// The message route of the running hub generation; `None` while no generation runs one (the
 /// caller refuses with "the supervisor is not running").
 pub fn installed() -> Option<Arc<Messages>> {
-    INSTALLED.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    INSTALLED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// The message route of one hub generation.
@@ -752,7 +777,9 @@ impl Messages {
         self.may_cancel(&row, by).await?;
         let lock = self.step_lock(&row.session);
         let _held = lock.lock().await;
-        let (stored, repeated) = self.store_replacing(&submission, Some(&row), row.quoted).await?;
+        let (stored, repeated) = self
+            .store_replacing(&submission, Some(&row), row.quoted)
+            .await?;
         if !repeated {
             self.progress(&submission.request_id).await?;
         }
@@ -906,7 +933,10 @@ impl Messages {
         let origin_json = serde_json::to_string(&routed.origin)
             .map_err(|error| MessageError::new(MESSAGE_INVALID, error.to_string()))?;
         let (run_as_kind, run_as) = match &routed.run_as {
-            Some(requester) => (Some(requester.kind()), Some(requester.principal().to_owned())),
+            Some(requester) => (
+                Some(requester.kind()),
+                Some(requester.principal().to_owned()),
+            ),
             None => (None, None),
         };
         let post_state = if matches!(routed.origin.reply, Reply::Silent | Reply::Report { .. }) {
@@ -1021,7 +1051,10 @@ impl Messages {
         }
         let origin = match self.row(&work.request_id).await? {
             Some(ordering) => ordering.origin()?,
-            None if channel => self.channel_origin(&work.session, &work.request_id, submitted).await?,
+            None if channel => {
+                self.channel_origin(&work.session, &work.request_id, submitted)
+                    .await?
+            }
             None => submitted.clone(),
         };
         Ok(Routed {
@@ -1083,7 +1116,11 @@ impl Messages {
     }
 
     /// The session a new message goes to, created when it does not exist yet.
-    async fn route(&self, submission: &Submission, sender: &Sender) -> Result<String, MessageError> {
+    async fn route(
+        &self,
+        submission: &Submission,
+        sender: &Sender,
+    ) -> Result<String, MessageError> {
         if let (Place::Channel { address }, Sender::Owner(_) | Sender::Person(_)) =
             (&submission.origin.place, sender)
         {
@@ -1092,7 +1129,10 @@ impl Messages {
                     address,
                     SessionKind::Channel,
                     format!("channel:{address}"),
-                    &submission.title.clone().unwrap_or_else(|| channel_title(address)),
+                    &submission
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| channel_title(address)),
                     submission.cwd.as_deref(),
                 )
                 .await;
@@ -1126,7 +1166,10 @@ impl Messages {
                     &address,
                     SessionKind::Person,
                     address.clone(),
-                    &submission.title.clone().unwrap_or_else(|| person_title(principal)),
+                    &submission
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| person_title(principal)),
                     submission.cwd.as_deref(),
                 )
                 .await
@@ -1302,7 +1345,9 @@ impl Messages {
         let conversation = self
             .block_conversation(pane, session.conversation.as_deref())
             .await?;
-        let words = self.close_named(row, session.kind, row.text.clone()).await?;
+        let words = self
+            .close_named(row, session.kind, row.text.clone())
+            .await?;
         let text = format!("{}\n{words}", owner_clock_line(chrono::Utc::now()));
         let composed = pane_context::compose(
             &self.pool,
@@ -1411,10 +1456,18 @@ impl Messages {
         session: &SessionRow,
     ) -> Result<(), MessageError> {
         let host = Arc::clone(self.sessions.launcher().host());
-        for row in steered.iter().filter(|row| row.state() == MessageState::Handed) {
+        for row in steered
+            .iter()
+            .filter(|row| row.state() == MessageState::Handed)
+        {
             let handed = row.handed_text.clone().unwrap_or_else(|| row.text.clone());
             let handover = host
-                .steer(pane, &row.request_id, &handed, session.conversation.as_deref())
+                .steer(
+                    pane,
+                    &row.request_id,
+                    &handed,
+                    session.conversation.as_deref(),
+                )
                 .await;
             self.after_steer(&row.request_id, handover).await?;
         }
@@ -1503,11 +1556,7 @@ impl Messages {
 
     /// Stops the running turn of `session`. Only the owner and the turn's requester may. Returns
     /// the request id of the turn it stopped, `None` when none runs.
-    pub async fn stop(
-        &self,
-        session: &str,
-        by: &SenderIn,
-    ) -> Result<Option<String>, MessageError> {
+    pub async fn stop(&self, session: &str, by: &SenderIn) -> Result<Option<String>, MessageError> {
         let lock = self.step_lock(session);
         let _held = lock.lock().await;
         self.stop_locked(session, by).await
@@ -1523,8 +1572,13 @@ impl Messages {
         // Stop also ends the resumes still to come: the owner's all of the session's, anyone
         // else's only those of their own messages.
         if let SenderIn::Person(principal) = by {
-            resume::cancel(&self.pool, session, principal, owner.as_deref() == Some(principal.as_str()))
-                .await?;
+            resume::cancel(
+                &self.pool,
+                session,
+                principal,
+                owner.as_deref() == Some(principal.as_str()),
+            )
+            .await?;
         }
         let Some(leader) = self.leader(session).await? else {
             return Ok(None);
@@ -1828,8 +1882,7 @@ impl Messages {
         }
         let handed = self.hand_started(next, requester, fresh_process).await;
         // A claim the hand-over did not confirm is given back, so the next step asks again.
-        if let Err(error) = held_work::release(&self.pool, &next.request_id, &self.claimant).await
-        {
+        if let Err(error) = held_work::release(&self.pool, &next.request_id, &self.claimant).await {
             tracing::warn!(%error, request = %next.request_id, "a message's start claim was not given back");
         }
         handed
@@ -1859,10 +1912,17 @@ impl Messages {
     /// Fails `next`, which may not start, telling its sender why. A messenger guest's message
     /// is also told to the owner once a day for its chat: nothing answers it later.
     async fn refuse(&self, next: &Row, why: &str) -> Result<(), MessageError> {
-        if let (Sender::Person(_), Ok(Origin { reply: Reply::Messenger { session }, .. })) =
-            (next.sender(), next.origin())
+        if let (
+            Sender::Person(_),
+            Ok(Origin {
+                reply: Reply::Messenger { session },
+                ..
+            }),
+        ) = (next.sender(), next.origin())
         {
-            if let Err(error) = crate::spend_guard::tell_chat_unanswered(&self.pool, &session, why).await {
+            if let Err(error) =
+                crate::spend_guard::tell_chat_unanswered(&self.pool, &session, why).await
+            {
                 tracing::warn!(%error, "the owner is not told of an unanswered message");
             }
         }
@@ -2169,9 +2229,7 @@ impl Messages {
             },
         )
         .await;
-        if !resumes
-            && matches!(&opened, Err(rejection) if rejection.code == PANE_TURN_SEEN)
-        {
+        if !resumes && matches!(&opened, Err(rejection) if rejection.code == PANE_TURN_SEEN) {
             opened = open_turn(
                 &tools,
                 member_only,
@@ -2264,7 +2322,10 @@ impl Messages {
             let Some(requester) = leader.requester(owner.as_deref()) else {
                 return Ok(());
             };
-            let handed = leader.handed_text.clone().unwrap_or_else(|| leader.text.clone());
+            let handed = leader
+                .handed_text
+                .clone()
+                .unwrap_or_else(|| leader.text.clone());
             let handover = host
                 .hand_over(
                     &pane,
@@ -2537,9 +2598,18 @@ impl Messages {
         .execute(&mut *tx)
         .await?;
         let mut seen = HashSet::new();
-        let posted = post(&mut tx, &row, MessageState::Uncertain, None, Some(detail), &mut seen).await?;
+        let posted = post(
+            &mut tx,
+            &row,
+            MessageState::Uncertain,
+            None,
+            Some(detail),
+            &mut seen,
+        )
+        .await?;
         tx.commit().await?;
-        self.after_commit(&row.session, posted.into_iter().collect()).await
+        self.after_commit(&row.session, posted.into_iter().collect())
+            .await
     }
 
     /// The messages that wait to be handed over, as `(request id, session, text)`, in arrival order.
@@ -2574,9 +2644,18 @@ impl Messages {
             return Ok(false);
         }
         let mut seen = HashSet::new();
-        let posted = post(&mut tx, &row, MessageState::Failed, None, Some(detail), &mut seen).await?;
+        let posted = post(
+            &mut tx,
+            &row,
+            MessageState::Failed,
+            None,
+            Some(detail),
+            &mut seen,
+        )
+        .await?;
         tx.commit().await?;
-        self.after_commit(&row.session, posted.into_iter().collect()).await?;
+        self.after_commit(&row.session, posted.into_iter().collect())
+            .await?;
         Ok(true)
     }
 
@@ -2590,7 +2669,8 @@ impl Messages {
         end: TurnEnd,
         harness: Option<&str>,
     ) -> Result<(), MessageError> {
-        self.settle_promoting(leader, outcome, end, harness, &[]).await
+        self.settle_promoting(leader, outcome, end, harness, &[])
+            .await
     }
 
     /// [`Self::settle`] that, in the same transaction, takes `promoted` (steered messages the
@@ -2780,7 +2860,9 @@ impl Messages {
                 let Some(goal) = leader.batch_key.as_deref() else {
                     return;
                 };
-                if let Err(error) = crate::spend_guard::observe_success(&self.pool, goal, false).await {
+                if let Err(error) =
+                    crate::spend_guard::observe_success(&self.pool, goal, false).await
+                {
                     tracing::warn!(%error, request = %leader.request_id, "the quota block of a lane was not lifted");
                 }
             }
@@ -2800,7 +2882,8 @@ impl Messages {
             self.track_commitments(outbox_id, &key).await;
         }
         self.deliver_pending(session).await?;
-        self.settled.send_modify(|count| *count = count.wrapping_add(1));
+        self.settled
+            .send_modify(|count| *count = count.wrapping_add(1));
         self.wake.notify_one();
         Ok(())
     }
@@ -2884,7 +2967,11 @@ impl Messages {
                 turn_ms: turn_ms.and_then(|ms| u64::try_from(ms).ok()),
             };
             // No subscriber now is no loss: a surface reads the stored reply by its request id.
-            if self.results.send(MessageEvent::Delivered(delivery)).is_err() {
+            if self
+                .results
+                .send(MessageEvent::Delivered(delivery))
+                .is_err()
+            {
                 tracing::debug!(request_id = %row.request_id, "no app surface listens; the reply stays readable by its request id");
             }
         }
@@ -3019,12 +3106,18 @@ async fn report_events(
         ),
     };
     let outbox_id = queued.and_then(|(_, outbox_id)| outbox_id);
-    sqlx::query("UPDATE supervisor_messages SET post_state = ?, outbox_id = ? WHERE request_id = ?")
-        .bind(if outbox_id.is_some() { "posted" } else { "none" })
-        .bind(outbox_id)
-        .bind(&row.request_id)
-        .execute(&mut *conn)
-        .await?;
+    sqlx::query(
+        "UPDATE supervisor_messages SET post_state = ?, outbox_id = ? WHERE request_id = ?",
+    )
+    .bind(if outbox_id.is_some() {
+        "posted"
+    } else {
+        "none"
+    })
+    .bind(outbox_id)
+    .bind(&row.request_id)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
@@ -3054,9 +3147,9 @@ fn person_title(principal: &str) -> String {
 
 fn capitalized(word: &str) -> String {
     let mut chars = word.chars();
-    chars
-        .next()
-        .map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
 }
 
 /// The title a channel session shows: its messenger and channel (`Slack #C123`, with the thread
@@ -3086,7 +3179,11 @@ fn owner_clock_line(now: chrono::DateTime<chrono::Utc>) -> String {
 /// made on first use, so the goals a turn there submits report back to that chat and thread once
 /// (origin/main rule R-2, Decision O). `None` for an app origin, without an owner, or when the
 /// binding cannot be read or made (its goals then report in the app).
-async fn bind_origin(pool: &SqlitePool, provider: ChannelProvider, key: &SessionKey) -> Option<String> {
+async fn bind_origin(
+    pool: &SqlitePool,
+    provider: ChannelProvider,
+    key: &SessionKey,
+) -> Option<String> {
     if !provider.is_messenger() {
         return None;
     }
@@ -3126,7 +3223,8 @@ async fn bind_origin(pool: &SqlitePool, provider: ChannelProvider, key: &Session
             return None;
         }
     };
-    match crate::supervisor::bind_channel(pool, &identity.supervisor_id, &address, None, None).await {
+    match crate::supervisor::bind_channel(pool, &identity.supervisor_id, &address, None, None).await
+    {
         Ok(binding) => Some(binding.binding_id),
         Err(error) => {
             tracing::warn!(%error, "a chat was not bound; its goals report in the app");

@@ -161,8 +161,7 @@ impl LiveVoiceRegistry {
         &self,
         session_id: &str,
         device_id: &str,
-    )
-    -> Result<(LiveVoiceSessionConfig, watch::Receiver<bool>), TakePendingError> {
+    ) -> Result<(LiveVoiceSessionConfig, watch::Receiver<bool>), TakePendingError> {
         let mut entries = self
             .entries
             .lock()
@@ -180,8 +179,7 @@ impl LiveVoiceRegistry {
         let removed = entries
             .remove(session_id)
             .ok_or(TakePendingError::NotFound)?;
-        let RegistryEntryState::Pending { config, .. } = removed.state
-        else {
+        let RegistryEntryState::Pending { config, .. } = removed.state else {
             return Err(TakePendingError::AlreadyActive);
         };
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -372,7 +370,10 @@ pub(crate) fn spoken_request_id() -> String {
 /// The text a voice model speaks for one converse answer.
 pub(crate) fn extract_spoken_reply(value: &Value) -> Result<String, String> {
     if value.get("silent").and_then(Value::as_bool) == Some(true) {
-        return Ok("There is nothing separate to say about that; a request already running covers it.".to_owned());
+        return Ok(
+            "There is nothing separate to say about that; a request already running covers it."
+                .to_owned(),
+        );
     }
     value
         .pointer("/reply/text")
@@ -420,7 +421,9 @@ async fn gateway_voice_history(state: &Arc<RemoteGatewayState>) -> Vec<LiveVoice
     let channel = crate::hub_runtime::chat_seams::LinkHolderChannel;
     let page = if channel.holder().is_some() {
         channel
-            .send(HolderCall::Read(SupervisorReadAction::Transcript { cursor: Some(-1) }))
+            .send(HolderCall::Read(SupervisorReadAction::Transcript {
+                cursor: Some(-1),
+            }))
             .await
     } else {
         crate::hub_runtime::supervisor_transcript(state, -1).await
@@ -660,9 +663,7 @@ pub(crate) async fn http_create_session(
         ws_url_override: None,
     };
 
-    if let Err(message) =
-        registry().insert_pending(session_id.clone(), device.id, session_config)
-    {
+    if let Err(message) = registry().insert_pending(session_id.clone(), device.id, session_config) {
         return machine_error_with_details(
             StatusCode::TOO_MANY_REQUESTS,
             "RATE_LIMITED",
@@ -1077,14 +1078,19 @@ mod tests {
         assert_eq!(history.len(), MAX_CONTEXT_TURNS);
         assert_eq!(history[0].role, LiveVoiceCaptionRole::User);
         assert_eq!(history[0].text, "said 2");
-        assert_eq!(history[MAX_CONTEXT_TURNS - 1].role, LiveVoiceCaptionRole::Assistant);
+        assert_eq!(
+            history[MAX_CONTEXT_TURNS - 1].role,
+            LiveVoiceCaptionRole::Assistant
+        );
 
         assert_eq!(
             extract_spoken_reply(&json!({ "reply": { "text": "All tests green." } })),
             Ok("All tests green.".to_owned())
         );
-        assert!(extract_spoken_reply(&json!({ "reply": null, "silent": true }))
-            .is_ok_and(|said| said.contains("already running")));
+        assert!(
+            extract_spoken_reply(&json!({ "reply": null, "silent": true }))
+                .is_ok_and(|said| said.contains("already running"))
+        );
         assert!(extract_spoken_reply(&json!({ "reply": null })).is_err());
         assert_eq!(
             spoken_prompt("status?".to_owned(), &["pro".to_owned(), "@air".to_owned()]),

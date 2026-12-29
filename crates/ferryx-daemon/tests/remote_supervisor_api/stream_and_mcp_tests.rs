@@ -183,14 +183,22 @@ async fn an_older_apps_turn_routes_answer_gone() {
     };
     let mut answers = Vec::new();
     for (method, path, body, _) in &routes {
-        answers.push(gateway.call(method.clone(), path, &token, body.clone()).await);
+        answers.push(
+            gateway
+                .call(method.clone(), path, &token, body.clone())
+                .await,
+        );
     }
     assert_gone(answers);
 
     crate::hub_runtime::stand_by_for_test(Some(("mach-b", "Laptop B")));
     let mut answers = Vec::new();
     for (method, path, body, _) in &routes {
-        answers.push(gateway.call(method.clone(), path, &token, body.clone()).await);
+        answers.push(
+            gateway
+                .call(method.clone(), path, &token, body.clone())
+                .await,
+        );
     }
     assert_gone(answers);
     crate::hub_runtime::stand_by_for_test(None);
@@ -206,13 +214,19 @@ async fn an_older_apps_turn_routes_answer_gone() {
         .force_device_permission(&device.id, DevicePermission::View);
     let mut answers = Vec::new();
     for (method, path, body, _) in &routes {
-        answers.push(gateway.call(method.clone(), path, &token, body.clone()).await);
+        answers.push(
+            gateway
+                .call(method.clone(), path, &token, body.clone())
+                .await,
+        );
     }
     assert_gone(answers);
 
     let mirror = gateway.token(DevicePermission::Control, DeviceAccessScope::Mirror);
     for (method, path, body, _) in &routes {
-        let (status, answer) = gateway.call(method.clone(), path, &mirror, body.clone()).await;
+        let (status, answer) = gateway
+            .call(method.clone(), path, &mirror, body.clone())
+            .await;
         assert_eq!(status, 403, "{method} {path}: {answer}");
     }
     assert!(recorder.ops().is_empty(), "{:?}", recorder.ops());

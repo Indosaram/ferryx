@@ -17,9 +17,14 @@ const TOOL_HEADER: &str = "╭─ ";
 fn without_header_spinner(text: &str) -> String {
     text.split('\n')
         .map(|line| {
-            let frame = line.trim_start().strip_prefix(TOOL_HEADER).and_then(|rest| rest.chars().next());
+            let frame = line
+                .trim_start()
+                .strip_prefix(TOOL_HEADER)
+                .and_then(|rest| rest.chars().next());
             match frame {
-                Some(frame @ '\u{2800}'..='\u{28ff}') => Cow::Owned(line.replacen(frame, "\u{28ff}", 1)),
+                Some(frame @ '\u{2800}'..='\u{28ff}') => {
+                    Cow::Owned(line.replacen(frame, "\u{28ff}", 1))
+                }
                 _ => Cow::Borrowed(line),
             }
         })

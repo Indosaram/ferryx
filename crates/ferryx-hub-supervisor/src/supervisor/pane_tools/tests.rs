@@ -431,7 +431,9 @@ async fn a_hub_event_turn_only_reads_and_its_submit_waits_for_the_owner() {
             .await
             .unwrap();
     assert_eq!(state, "awaiting_owner");
-    assert!(detail.is_some_and(|detail| detail.contains(super::super::app_work::HUB_EVENT_NEEDS_OWNER)));
+    assert!(
+        detail.is_some_and(|detail| detail.contains(super::super::app_work::HUB_EVENT_NEEDS_OWNER))
+    );
 }
 
 /// A hub event of a member's work gets no more than the member has.
@@ -450,7 +452,11 @@ async fn a_hub_event_turn_of_a_members_work_gets_no_more_than_the_member() {
     let tools = call(&hub, &secret, None, Value::Null).await.unwrap();
     assert_eq!(
         listed(&tools),
-        ["supervisor_submit", "supervisor_submit_plan", "supervisor_status"]
+        [
+            "supervisor_submit",
+            "supervisor_submit_plan",
+            "supervisor_status"
+        ]
     );
 }
 
@@ -730,9 +736,14 @@ async fn the_owners_member_turn_gets_only_a_members_tools() {
     assert_eq!(refused.code, "FORBIDDEN");
 }
 
-
 /// One row of `supervisor_pane_sessions`, its role pane `pane` on this computer.
-async fn seed_session(pool: &SqlitePool, session: &str, kind: &str, address: Option<&str>, pane: &str) {
+async fn seed_session(
+    pool: &SqlitePool,
+    session: &str,
+    kind: &str,
+    address: Option<&str>,
+    pane: &str,
+) {
     sqlx::query(
         "INSERT INTO supervisor_pane_sessions(session, kind, address, title, agent, wanted_agent, cwd, pane)
          VALUES (?, ?, ?, ?, 'claude', 'claude', '/work', ?)",
@@ -783,7 +794,9 @@ struct Panes(Vec<SessionRef>);
 
 #[async_trait]
 impl crate::supervisor::session_tools::FleetSource for Panes {
-    async fn list(&self) -> crate::error::Result<Vec<crate::supervisor::panel_contract::FleetSession>> {
+    async fn list(
+        &self,
+    ) -> crate::error::Result<Vec<crate::supervisor::panel_contract::FleetSession>> {
         Ok(self
             .0
             .iter()
@@ -828,11 +841,28 @@ async fn a_non_owner_session_reaches_only_the_panes_of_its_own_work() {
         pane("worker-a"),
     ];
     let control = Arc::new(Reached::default());
-    let sessions = Arc::new(SessionTools::new(control.clone(), Arc::new(Panes(all.clone()))));
+    let sessions = Arc::new(SessionTools::new(
+        control.clone(),
+        Arc::new(Panes(all.clone())),
+    ));
     let hub = hub_with(&pool, &root.0, Some(sessions)).await;
     seed_session(&pool, "default", "owner", None, "owner-pane").await;
-    seed_session(&pool, "slack:T1:CA", "channel", Some("slack:T1:CA"), "pane-a").await;
-    seed_session(&pool, "slack:T1:CB", "channel", Some("slack:T1:CB"), "pane-b").await;
+    seed_session(
+        &pool,
+        "slack:T1:CA",
+        "channel",
+        Some("slack:T1:CA"),
+        "pane-a",
+    )
+    .await;
+    seed_session(
+        &pool,
+        "slack:T1:CB",
+        "channel",
+        Some("slack:T1:CB"),
+        "pane-b",
+    )
+    .await;
     seed_session(&pool, MEMBER, "person", Some(MEMBER), "pane-p").await;
     let owner_secret = credential(&hub.tools.issue("default").await.unwrap());
     let a = credential(&hub.tools.issue("slack:T1:CA").await.unwrap());
@@ -844,7 +874,9 @@ async fn a_non_owner_session_reaches_only_the_panes_of_its_own_work() {
         .open_turn(opened("slack:T1:CA", "req-a", owner()))
         .await
         .unwrap();
-    let submitted = call(&hub, &a, Some("supervisor_submit"), submit()).await.unwrap();
+    let submitted = call(&hub, &a, Some("supervisor_submit"), submit())
+        .await
+        .unwrap();
     let goal = submitted["receipt"]["goal_id"].as_str().unwrap().to_owned();
     sqlx::query(
         "INSERT INTO supervisor_execution_bindings(goal_id, kind, host_id, provider_session_id, updated_at)
@@ -862,7 +894,10 @@ async fn a_non_owner_session_reaches_only_the_panes_of_its_own_work() {
         let target = target.as_str().to_owned();
         vec![
             ("supervisor_read_session", json!({"sessionRef": target})),
-            ("supervisor_send_to_session", json!({"sessionRef": target, "text": "ISO-WRITE"})),
+            (
+                "supervisor_send_to_session",
+                json!({"sessionRef": target, "text": "ISO-WRITE"}),
+            ),
             ("supervisor_stop_session", json!({"sessionRef": target})),
             (
                 "supervisor_answer_prompt",
@@ -897,9 +932,17 @@ async fn a_non_owner_session_reaches_only_the_panes_of_its_own_work() {
 
     // Channel A, in the owner's turn: only its own worker.
     refused_everywhere(a.clone(), true).await;
-    let seen = call(&hub, &a, Some("supervisor_list_sessions"), json!({})).await.unwrap();
-    assert_eq!(listed_refs(&seen), vec![pane("worker-a").as_str().to_owned()]);
-    hub.tools.close_turn("req-a", TurnEnd::Completed).await.unwrap();
+    let seen = call(&hub, &a, Some("supervisor_list_sessions"), json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        listed_refs(&seen),
+        vec![pane("worker-a").as_str().to_owned()]
+    );
+    hub.tools
+        .close_turn("req-a", TurnEnd::Completed)
+        .await
+        .unwrap();
 
     // Channel B, in the owner's turn: nothing, channel A's worker included.
     hub.tools
@@ -909,14 +952,22 @@ async fn a_non_owner_session_reaches_only_the_panes_of_its_own_work() {
     refused_everywhere(b.clone(), false).await;
     // Nor does any tool without a session reference show the other channel's work, or anything
     // the owner keeps for himself, although this turn is the owner's.
-    let status = call(&hub, &b, Some("supervisor_status"), json!({})).await.unwrap();
+    let status = call(&hub, &b, Some("supervisor_status"), json!({}))
+        .await
+        .unwrap();
     assert!(status.get("openGoals").is_none(), "{status}");
     for (tool, arguments) in [
         ("supervisor_status", json!({"goalId": goal})),
-        ("supervisor_correct", json!({"goalId": goal, "text": "faster"})),
+        (
+            "supervisor_correct",
+            json!({"goalId": goal, "text": "faster"}),
+        ),
         ("supervisor_cancel", json!({"goalId": goal})),
         ("supervisor_backlog_list", json!({})),
-        ("supervisor_backlog_update", json!({"itemId": "b1", "cancel": true})),
+        (
+            "supervisor_backlog_update",
+            json!({"itemId": "b1", "cancel": true}),
+        ),
         ("supervisor_recall", json!({})),
         ("supervisor_forget", json!({"memoryId": "m1"})),
         ("supervisor_jobs", json!({})),
@@ -930,9 +981,14 @@ async fn a_non_owner_session_reaches_only_the_panes_of_its_own_work() {
         let refused = call(&hub, &b, Some(tool), arguments).await.unwrap_err();
         assert_eq!(refused.code, PANE_NOT_THIS_SESSION, "{tool}");
     }
-    let seen = call(&hub, &b, Some("supervisor_list_sessions"), json!({})).await.unwrap();
+    let seen = call(&hub, &b, Some("supervisor_list_sessions"), json!({}))
+        .await
+        .unwrap();
     assert!(listed_refs(&seen).is_empty(), "{seen}");
-    hub.tools.close_turn("req-b", TurnEnd::Completed).await.unwrap();
+    hub.tools
+        .close_turn("req-b", TurnEnd::Completed)
+        .await
+        .unwrap();
 
     // Channel B, in a member's turn: the session tools are not granted at all.
     hub.tools
@@ -945,7 +1001,10 @@ async fn a_non_owner_session_reaches_only_the_panes_of_its_own_work() {
             assert_eq!(error.code, "FORBIDDEN", "{tool} {target}");
         }
     }
-    hub.tools.close_turn("req-b2", TurnEnd::Completed).await.unwrap();
+    hub.tools
+        .close_turn("req-b2", TurnEnd::Completed)
+        .await
+        .unwrap();
 
     // Another person's session, in the owner's turn: nothing.
     hub.tools
@@ -953,16 +1012,24 @@ async fn a_non_owner_session_reaches_only_the_panes_of_its_own_work() {
         .await
         .unwrap();
     refused_everywhere(person.clone(), false).await;
-    hub.tools.close_turn("req-p", TurnEnd::Completed).await.unwrap();
+    hub.tools
+        .close_turn("req-p", TurnEnd::Completed)
+        .await
+        .unwrap();
 
     // The owner's own session reaches every pane.
     hub.tools
         .open_turn(opened("default", "req-o", owner()))
         .await
         .unwrap();
-    let seen = call(&hub, &owner_secret, Some("supervisor_list_sessions"), json!({}))
-        .await
-        .unwrap();
+    let seen = call(
+        &hub,
+        &owner_secret,
+        Some("supervisor_list_sessions"),
+        json!({}),
+    )
+    .await
+    .unwrap();
     assert_eq!(listed_refs(&seen).len(), all.len(), "{seen}");
     for target in ["pane-a", "pane-b", "worker-a"] {
         call(
@@ -974,5 +1041,10 @@ async fn a_non_owner_session_reaches_only_the_panes_of_its_own_work() {
         .await
         .unwrap();
     }
-    assert!(control.0.lock().unwrap().iter().any(|line| line == &format!("read {}", pane("pane-b"))));
+    assert!(control
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|line| line == &format!("read {}", pane("pane-b"))));
 }

@@ -31,7 +31,10 @@ impl Place<'_> {
         pool: &SqlitePool,
     ) -> Result<questions::Conversation, AdmissionError> {
         let Some(thread) = self.thread_id else {
-            return Ok(questions::Conversation::channel(self.adapter, self.channel_id));
+            return Ok(questions::Conversation::channel(
+                self.adapter,
+                self.channel_id,
+            ));
         };
         questions::Conversation::threaded(
             pool,

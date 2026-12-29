@@ -303,9 +303,15 @@ async fn pane_request(
     };
     match pane.kind.as_str() {
         "submit" => {
-            let accepted =
-                store(messages, surface, session, &pane.request_id, text("text")?, Store::Steer)
-                    .await?;
+            let accepted = store(
+                messages,
+                surface,
+                session,
+                &pane.request_id,
+                text("text")?,
+                Store::Steer,
+            )
+            .await?;
             Ok(answered(serde_json::to_value(accepted).map_err(internal)?))
         }
         "fileStage" => {
@@ -321,7 +327,9 @@ async fn pane_request(
         }
         "fileKeep" => {
             takes_files(messages, session).await?;
-            Ok(answered(files::keep(session, &surface.client, &pane.params).await?))
+            Ok(answered(
+                files::keep(session, &surface.client, &pane.params).await?,
+            ))
         }
         "stop" => {
             let stopped = messages
@@ -334,8 +342,15 @@ async fn pane_request(
             match pane.params["action"].as_str().unwrap_or_default() {
                 "list" => {}
                 "enqueue" => {
-                    store(messages, surface, session, &pane.request_id, text("text")?, Store::Queue)
-                        .await?;
+                    store(
+                        messages,
+                        surface,
+                        session,
+                        &pane.request_id,
+                        text("text")?,
+                        Store::Queue,
+                    )
+                    .await?;
                 }
                 "remove" => {
                     messages
@@ -453,7 +468,8 @@ mod tests {
 
     #[test]
     fn session_composer_queues_steers_and_offers_no_typed_model() {
-        let mut page = json!({ "composer": { "models": [{ "id": "a" }], "slashCommands": ["/x"] } });
+        let mut page =
+            json!({ "composer": { "models": [{ "id": "a" }], "slashCommands": ["/x"] } });
         set_composer(&mut page);
         assert_eq!(page["composer"]["models"], Value::Null);
         assert_eq!(page["composer"]["slashCommands"], json!(["/x"]));

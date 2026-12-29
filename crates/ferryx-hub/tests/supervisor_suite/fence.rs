@@ -13,8 +13,8 @@ use tokio::sync::{mpsc, Notify};
 use tokio::time::timeout;
 
 use ferryx_hub::agent_control::{
-    AgentOp, Delivery, ReceiptScript, RecordingControl, LOCAL_HOST_ID,
-    STALE_SUPERVISOR_FENCE, SUPERVISOR_NOT_HOLDER,
+    AgentOp, Delivery, ReceiptScript, RecordingControl, LOCAL_HOST_ID, STALE_SUPERVISOR_FENCE,
+    SUPERVISOR_NOT_HOLDER,
 };
 use ferryx_hub::goals::contract::RequirementSpec;
 use ferryx_hub::goals::types::SendOutcome;

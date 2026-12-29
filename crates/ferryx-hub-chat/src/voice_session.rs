@@ -105,13 +105,23 @@ pub async fn respond_bound(
     bound(voice_channel)?;
     // Read for every utterance: people come and go while the bot stays.
     let listeners = listeners_now(voice_channel);
-    respond(&messages, &pool, voice_channel, speaker, transcript, listeners).await
+    respond(
+        &messages,
+        &pool,
+        voice_channel,
+        speaker,
+        transcript,
+        listeners,
+    )
+    .await
 }
 
 fn bound(voice_channel: u64) -> Result<Bound> {
     BOUND
         .with(|bound| bound.get(&voice_channel).copied())
-        .ok_or_else(|| HubError::message(format!("voice channel {voice_channel} has no owner bound")))
+        .ok_or_else(|| {
+            HubError::message(format!("voice channel {voice_channel} has no owner bound"))
+        })
 }
 
 pub async fn respond(
@@ -125,7 +135,10 @@ pub async fn respond(
     let Bound { guild, owner } = bound(voice_channel)?;
     // Anyone else in the channel is heard by the microphone, not taken as an order.
     if speaker != Some(owner) {
-        tracing::debug!(?speaker, "speech of someone other than the owner is not taken");
+        tracing::debug!(
+            ?speaker,
+            "speech of someone other than the owner is not taken"
+        );
         return Ok(None);
     }
     let principal = crate::chat::owner_turn::owner_principal(pool)
@@ -196,7 +209,9 @@ mod tests {
 
     async fn owner_pool() -> SqlitePool {
         let pool = crate::storage::memory().await.unwrap();
-        crate::supervisor::ensure_identity(&pool, "discord:OWNER").await.unwrap();
+        crate::supervisor::ensure_identity(&pool, "discord:OWNER")
+            .await
+            .unwrap();
         pool
     }
 
@@ -206,10 +221,18 @@ mod tests {
     async fn a_voice_channel_with_someone_else_in_it_uses_its_own_session() {
         let pool = owner_pool().await;
         let scripted = crate::supervisor::scripted_pane::route(&pool).await;
-        let owner = crate::chat::owner_turn::owner_principal(&pool).await.unwrap();
+        let owner = crate::chat::owner_turn::owner_principal(&pool)
+            .await
+            .unwrap();
         let alone = scripted
             .route
-            .submit(submission(owner.clone(), 900, 77, "status?", Listeners::Owner))
+            .submit(submission(
+                owner.clone(),
+                900,
+                77,
+                "status?",
+                Listeners::Owner,
+            ))
             .await
             .unwrap();
         assert_eq!(alone.session, DEFAULT_SESSION);
@@ -218,14 +241,18 @@ mod tests {
             .submit(submission(owner, 900, 77, "status?", Listeners::Shared))
             .await
             .unwrap();
-        let room = crate::chat::intake::channel_address(crate::chat::discord::PLATFORM, Some("900"), "77");
+        let room =
+            crate::chat::intake::channel_address(crate::chat::discord::PLATFORM, Some("900"), "77");
         let address: Option<String> =
             sqlx::query_scalar("SELECT address FROM supervisor_pane_sessions WHERE session = ?")
                 .bind(&shared.session)
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_ne!(shared.session, DEFAULT_SESSION, "never the owner's private session");
+        assert_ne!(
+            shared.session, DEFAULT_SESSION,
+            "never the owner's private session"
+        );
         assert_eq!(address.as_deref(), Some(room.as_str()));
     }
 
@@ -235,9 +262,16 @@ mod tests {
         let pool = owner_pool().await;
         let scripted = crate::supervisor::scripted_pane::route(&pool).await;
         bind(901, 78, 5);
-        let other = respond(&scripted.route, &pool, 78, Some(6), "delete it", Listeners::Shared)
-            .await
-            .unwrap();
+        let other = respond(
+            &scripted.route,
+            &pool,
+            78,
+            Some(6),
+            "delete it",
+            Listeners::Shared,
+        )
+        .await
+        .unwrap();
         assert_eq!(other, None);
         let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_messages")
             .fetch_one(&pool)
@@ -250,10 +284,19 @@ mod tests {
     /// an answer of the room's own session is read out whoever is there.
     #[test]
     fn a_private_answer_is_not_read_out_to_someone_who_joined() {
-        let private = Spoken { text: "your schedule".into(), private: true };
+        let private = Spoken {
+            text: "your schedule".into(),
+            private: true,
+        };
         assert_eq!(sayable_to(&private, Listeners::Owner), "your schedule");
-        assert_eq!(sayable_to(&private, Listeners::Shared), answer_kept_private());
-        let room = Spoken { text: "build is green".into(), private: false };
+        assert_eq!(
+            sayable_to(&private, Listeners::Shared),
+            answer_kept_private()
+        );
+        let room = Spoken {
+            text: "build is green".into(),
+            private: false,
+        };
         assert_eq!(sayable_to(&room, Listeners::Shared), "build is green");
     }
 
@@ -261,9 +304,20 @@ mod tests {
     /// voice states are not known, is shared.
     #[test]
     fn the_room_is_read_again_before_speaking() {
-        let spoken = Spoken { text: "your schedule".into(), private: true };
-        assert_eq!(sayable(4501, &spoken), answer_kept_private(), "unbound channel");
+        let spoken = Spoken {
+            text: "your schedule".into(),
+            private: true,
+        };
+        assert_eq!(
+            sayable(4501, &spoken),
+            answer_kept_private(),
+            "unbound channel"
+        );
         bind(4502, 4503, 5);
-        assert_eq!(sayable(4503, &spoken), answer_kept_private(), "no voice states known");
+        assert_eq!(
+            sayable(4503, &spoken),
+            answer_kept_private(),
+            "no voice states known"
+        );
     }
 }

@@ -280,7 +280,10 @@ async fn a_pane_calls_its_tools_with_its_own_credential_only() {
         .stderr(std::process::Stdio::null());
     let mut vars = vec![
         (DAEMON, daemon_socket.to_string_lossy().into_owned()),
-        (REPORT, root.path().join("r.sock").to_string_lossy().into_owned()),
+        (
+            REPORT,
+            root.path().join("r.sock").to_string_lossy().into_owned(),
+        ),
         (RD_ONLY, "1".to_owned()),
     ];
     if let Some(token) = server.transport_token() {
@@ -311,7 +314,10 @@ async fn a_pane_calls_its_tools_with_its_own_credential_only() {
     // `rd.*` (remote desktop) is refused to every vault-off pane (channel, person, webhook and
     // vault-off job panes are all launched vault-off), and not to the hub's own bridge child.
     let rd = hub_child["rd"].as_str().unwrap();
-    assert!(rd != "denied" && rd != "FORBIDDEN", "the hub's own child: {hub_child}");
+    assert!(
+        rd != "denied" && rd != "FORBIDDEN",
+        "the hub's own child: {hub_child}"
+    );
     for (name, codes) in &outcomes {
         let rd = codes["rd"].as_str().unwrap();
         if *name == "barred" {

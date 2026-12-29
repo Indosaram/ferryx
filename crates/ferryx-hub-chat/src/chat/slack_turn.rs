@@ -403,7 +403,6 @@ pub async fn say(pool: &SqlitePool, channel: &str, thread: Option<&str>, text: &
     }
 }
 
-
 /// The commitment thread of a Slack reply: `channel` or `channel:thread_ts`.
 fn commitment_thread_ref(channel: &str, thread: Option<&str>) -> String {
     match thread.filter(|thread| !thread.is_empty()) {
@@ -567,7 +566,10 @@ pub async fn run_admitted_turn(config: &SlackTurnConfig, pool: &SqlitePool, admi
     let owner = is_owner(config, pool, &admitted.user).await;
     if owner {
         if let Some(reply) = Box::pin(owner_command(pool, &admitted)).await {
-            let thread = admitted.reply_thread.as_deref().or(Some(&admitted.message_ts));
+            let thread = admitted
+                .reply_thread
+                .as_deref()
+                .or(Some(&admitted.message_ts));
             say(pool, &admitted.channel, thread, &reply).await;
             return;
         }
@@ -586,13 +588,7 @@ async fn owner_command(pool: &SqlitePool, admitted: &Admitted) -> Option<String>
         ref event => super::slack_supervisor::owner_authored_text(event, &admitted.bot_user),
     };
     let held = crate::supervisor::owner_commands::hold_questions(&own);
-    let reply = super::owner_turn::hub_command(
-        pool,
-        thread,
-        Some(&principal),
-        &own,
-    )
-    .await;
+    let reply = super::owner_turn::hub_command(pool, thread, Some(&principal), &own).await;
     drop(held);
     if reply.is_some() {
         // A stopped turn may have given a question back while the command was on its way.
@@ -614,19 +610,23 @@ async fn sender_principal(pool: &SqlitePool, admitted: &Admitted) -> String {
 /// The sender's name in Slack's profile on the event, when it carries one.
 fn profile_name(admitted: &Admitted) -> Option<&str> {
     let profile = admitted.event.get("user_profile")?;
-    ["display_name", "real_name", "name"].iter().find_map(|field| {
-        profile
-            .get(*field)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-    })
+    ["display_name", "real_name", "name"]
+        .iter()
+        .find_map(|field| {
+            profile
+                .get(*field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        })
 }
 
 /// The sender's name as the message carries it: Slack's profile on the event, else the user id.
 fn sender_name(admitted: &Admitted) -> String {
-    profile_name(admitted)
-        .map_or_else(|| admitted.user.clone(), |name| format!("{name} ({})", admitted.user))
+    profile_name(admitted).map_or_else(
+        || admitted.user.clone(),
+        |name| format!("{name} ({})", admitted.user),
+    )
 }
 
 /// The name of the Slack channel `channel` (`conversations.info`); `None` when Slack does not say.
@@ -651,7 +651,10 @@ fn labelled(admitted: &Admitted, prepared: &str) -> String {
     let place = if admitted.dm {
         "slack direct message".to_owned()
     } else {
-        let thread = admitted.reply_thread.as_deref().unwrap_or(&admitted.message_ts);
+        let thread = admitted
+            .reply_thread
+            .as_deref()
+            .unwrap_or(&admitted.message_ts);
         format!("slack channel {} thread {thread}", admitted.channel)
     };
     format!("[{place} | from {}]\n{prepared}", sender_name(admitted))
@@ -665,11 +668,22 @@ fn labelled(admitted: &Admitted, prepared: &str) -> String {
 /// this one, without its own posts. A thread Slack does not return in time is logged and the
 /// message goes on without them.
 async fn unseen_thread_context(pool: &SqlitePool, admitted: &Admitted) -> Option<String> {
-    let thread = admitted.key.thread_id.as_deref().filter(|thread| !thread.is_empty())?;
+    let thread = admitted
+        .key
+        .thread_id
+        .as_deref()
+        .filter(|thread| !thread.is_empty())?;
     if thread == admitted.message_ts {
         return None;
     }
-    let seen = match super::slack_backfill::read_cursor(pool, &admitted.bot_user, &admitted.channel, thread).await {
+    let seen = match super::slack_backfill::read_cursor(
+        pool,
+        &admitted.bot_user,
+        &admitted.channel,
+        thread,
+    )
+    .await
+    {
         Ok(seen) => seen,
         Err(error) => {
             tracing::warn!(%error, "the slack thread cursor was not read; no thread context");
@@ -692,21 +706,38 @@ async fn unseen_thread_context(pool: &SqlitePool, admitted: &Admitted) -> Option
             return None;
         }
     };
-    super::intake::quoted_context("earlier messages in this thread", &unseen(&messages, seen.as_deref(), admitted))
+    super::intake::quoted_context(
+        "earlier messages in this thread",
+        &unseen(&messages, seen.as_deref(), admitted),
+    )
 }
 
 /// The (author, text) of `messages` after `seen` and before `admitted`, not the bot's own.
 fn unseen(messages: &[Value], seen: Option<&str>, admitted: &Admitted) -> Vec<(String, String)> {
-    let ts_of = |message: &Value| message.get("ts").and_then(Value::as_str).and_then(|ts| ts.parse::<f64>().ok());
-    let after = seen.and_then(|ts| ts.parse::<f64>().ok()).unwrap_or(f64::MIN);
+    let ts_of = |message: &Value| {
+        message
+            .get("ts")
+            .and_then(Value::as_str)
+            .and_then(|ts| ts.parse::<f64>().ok())
+    };
+    let after = seen
+        .and_then(|ts| ts.parse::<f64>().ok())
+        .unwrap_or(f64::MIN);
     let before = admitted.message_ts.parse::<f64>().unwrap_or(f64::MAX);
     messages
         .iter()
         .filter(|message| ts_of(message).is_some_and(|ts| ts > after && ts < before))
-        .filter(|message| message.get("bot_id").is_none() && str_field(message, "user") != Some(admitted.bot_user.as_str()))
+        .filter(|message| {
+            message.get("bot_id").is_none()
+                && str_field(message, "user") != Some(admitted.bot_user.as_str())
+        })
         .map(|message| {
-            let author = str_field(message, "user").map_or_else(|| "someone".to_owned(), |user| format!("<@{user}>"));
-            (author, super::slack_ingress::quote_text(str_field(message, "text").unwrap_or_default()))
+            let author = str_field(message, "user")
+                .map_or_else(|| "someone".to_owned(), |user| format!("<@{user}>"));
+            (
+                author,
+                super::slack_ingress::quote_text(str_field(message, "text").unwrap_or_default()),
+            )
         })
         .collect()
 }
@@ -756,7 +787,14 @@ fn show_status(
                 Step::Working if status_shown => {
                     let now = chrono::Utc::now();
                     let message = status.get_or_insert_with(|| {
-                        StatusMessage::new(&key, &channel, thread.as_deref(), &text, now, super::turn_status::interval())
+                        StatusMessage::new(
+                            &key,
+                            &channel,
+                            thread.as_deref(),
+                            &text,
+                            now,
+                            super::turn_status::interval(),
+                        )
                     });
                     if now >= message.next_due() {
                         message.tick(now).await;
@@ -863,7 +901,13 @@ async fn hand_over(pool: &SqlitePool, admitted: &Admitted, steer: bool) {
         Ok(cwd) => cwd,
         Err(error) => {
             tracing::warn!(code = %error.code, message = %error.message, "the folder of a slack channel's session was not read");
-            say(pool, &admitted.channel, thread.as_deref(), &super::intake::refusal_text(&error)).await;
+            say(
+                pool,
+                &admitted.channel,
+                thread.as_deref(),
+                &super::intake::refusal_text(&error),
+            )
+            .await;
             return;
         }
     };
@@ -877,7 +921,9 @@ async fn hand_over(pool: &SqlitePool, admitted: &Admitted, steer: bool) {
         });
     // A new session is titled by the channel's or the person's name, not by Slack's ids.
     let title = match &channel {
-        Some(address) => super::intake::new_channel_title(address, channel_name(&admitted.channel)).await,
+        Some(address) => {
+            super::intake::new_channel_title(address, channel_name(&admitted.channel)).await
+        }
         None => profile_name(admitted).map(str::to_owned),
     };
     let message = super::intake::ToSupervisor {
@@ -899,7 +945,9 @@ async fn hand_over(pool: &SqlitePool, admitted: &Admitted, steer: bool) {
         ),
         reply_to: reply_thread_ts(&admitted.event).map(str::to_owned),
         cwd,
-        forwarded: !super::slack_ingress::forwarded(&admitted.event).0.is_empty(),
+        forwarded: !super::slack_ingress::forwarded(&admitted.event)
+            .0
+            .is_empty(),
         title,
     };
     let submitted = if steer {
@@ -912,7 +960,8 @@ async fn hand_over(pool: &SqlitePool, admitted: &Admitted, steer: bool) {
             if !accepted.repeated {
                 if let Some(briefings) = &briefings {
                     if let Err(error) =
-                        crate::mirror::mark_cron_briefings_injected(pool, &briefings.message_ids).await
+                        crate::mirror::mark_cron_briefings_injected(pool, &briefings.message_ids)
+                            .await
                     {
                         tracing::warn!(%error, "cron briefings were not marked injected");
                     }
@@ -1536,10 +1585,22 @@ mod tests {
         let mut c = config();
         c.allowed_users = vec!["UOWNER".into(), "UMEMBER".into()];
         c.ignored_channels = vec!["CGONE".into()];
-        assert!(slack_session_removed(&c, SessionKind::Person, "person:slack:T1:USTRANGER"));
-        assert!(!slack_session_removed(&c, SessionKind::Person, "person:slack:T1:UMEMBER"));
+        assert!(slack_session_removed(
+            &c,
+            SessionKind::Person,
+            "person:slack:T1:USTRANGER"
+        ));
+        assert!(!slack_session_removed(
+            &c,
+            SessionKind::Person,
+            "person:slack:T1:UMEMBER"
+        ));
         // Another platform's person is not Slack's to judge.
-        assert!(!slack_session_removed(&c, SessionKind::Person, "person:telegram:7"));
+        assert!(!slack_session_removed(
+            &c,
+            SessionKind::Person,
+            "person:telegram:7"
+        ));
         let gone = super::super::intake::channel_address(PLATFORM, Some("T1"), "CGONE");
         let kept = super::super::intake::channel_address(PLATFORM, Some("T1"), "CHOME");
         assert!(slack_session_removed(&c, SessionKind::Channel, &gone));
@@ -1548,7 +1609,11 @@ mod tests {
         assert!(slack_session_removed(&c, SessionKind::Channel, &kept));
         // Everyone admitted: nobody's direct messages are removed.
         c.allow_all_users = true;
-        assert!(!slack_session_removed(&c, SessionKind::Person, "person:slack:T1:USTRANGER"));
+        assert!(!slack_session_removed(
+            &c,
+            SessionKind::Person,
+            "person:slack:T1:USTRANGER"
+        ));
         assert!(!slack_session_removed(&c, SessionKind::Owner, "anything"));
     }
 

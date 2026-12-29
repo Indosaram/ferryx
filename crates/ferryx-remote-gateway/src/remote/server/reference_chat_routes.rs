@@ -1114,7 +1114,8 @@ pub async fn reference_chat_prompt(
     let session =
         reference_chat_prompt_session_for_screen(&state, &read.identity, &agent, &snapshot.text)
             .await;
-    let prompt = reference_prompts::reference_open_prompt(&agent, &snapshot.text, &session.borrow())
+    let prompt =
+        reference_prompts::reference_open_prompt(&agent, &snapshot.text, &session.borrow())
             .map(reference_prompts::ReferenceOpenPrompt::into_prompt);
     // The public id a card is answered under has to be the one every surface computes, so this
     // read uses the shared occurrence helper rather than the process-local ledger directly: it is

@@ -90,8 +90,8 @@ use sqlx::SqlitePool;
 
 use super::admission::{goal_grant, OperationClass};
 use super::dispatcher::{LANE_PAUSED, OWNER_APPROVAL_REQUIRED, TURN_LIMIT};
-use super::run_queue::Workers;
 use super::parts_finish::{self, Finisher, Integration, Review, REVIEW_MARKER};
+use super::run_queue::Workers;
 use super::wakes::{StateHandler, WakeAck, WakeHandler, WakeTurn, STALE_SETTLE};
 use super::{
     check_revision, execution_binding_of, insert_dispatch, require_binding, require_goal,

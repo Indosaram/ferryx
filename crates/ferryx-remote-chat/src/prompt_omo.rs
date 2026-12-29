@@ -47,9 +47,9 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::types::{
-    PendingPermission,
-    ReferenceAnswerPlanner, ReferenceKeyStep, ReferencePrompt, ReferencePromptAnswer,
-    ReferencePromptDetector, ReferencePromptKind, ReferencePromptOption, ReferencePromptStep,
+    PendingPermission, ReferenceAnswerPlanner, ReferenceKeyStep, ReferencePrompt,
+    ReferencePromptAnswer, ReferencePromptDetector, ReferencePromptKind, ReferencePromptOption,
+    ReferencePromptStep,
 };
 use ferryx_foundation::scoped_contracts::ScopeErrorCode;
 
@@ -2438,8 +2438,16 @@ mod tests {
         assert_eq!(card.prompt.kind, ReferencePromptKind::Approval);
         assert_eq!(card.prompt.question, "Permission required: todo");
         assert_eq!(card.prompt.body.as_deref(), Some("Tool: todo\n\nop:\ninit"));
-        let labels: Vec<&str> = card.prompt.options.iter().map(|option| option.label.as_str()).collect();
-        assert_eq!(labels, ["Allow once", "Allow always", "Deny", "Deny with feedback"]);
+        let labels: Vec<&str> = card
+            .prompt
+            .options
+            .iter()
+            .map(|option| option.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            ["Allow once", "Allow always", "Deny", "Deny with feedback"]
+        );
         assert_eq!(card.prompt.custom_option_index, Some(3));
     }
 
@@ -2458,9 +2466,16 @@ mod tests {
 
     #[test]
     fn approvals_for_different_code_never_share_an_id() {
-        let first = omo_approval_card(MAHO_EVAL, &[eval_request("permission-1", "touch approved-marker.txt")])
-            .expect("a card");
-        for (id, code) in [("permission-1", "rm -rf ~/x"), ("permission-2", "touch approved-marker.txt"), ("permission-1", "touch ⠋")] {
+        let first = omo_approval_card(
+            MAHO_EVAL,
+            &[eval_request("permission-1", "touch approved-marker.txt")],
+        )
+        .expect("a card");
+        for (id, code) in [
+            ("permission-1", "rm -rf ~/x"),
+            ("permission-2", "touch approved-marker.txt"),
+            ("permission-1", "touch ⠋"),
+        ] {
             let other = omo_approval_card(MAHO_EVAL, &[eval_request(id, code)]).expect("a card");
             assert_ne!(first.prompt.id, other.prompt.id, "{id} {code}");
         }
@@ -2472,9 +2487,15 @@ mod tests {
         let two = eval_request("permission-2", "b()");
         assert!(omo_approval_card(MAHO_EVAL, &[]).is_none());
         assert!(omo_approval_card(MAHO_EVAL, &[one.clone(), two]).is_none());
-        assert!(omo_approval_card(MAHO_APPROVAL, &[one]).is_none(), "the dialog asks for todo");
+        assert!(
+            omo_approval_card(MAHO_APPROVAL, &[one]).is_none(),
+            "the dialog asks for todo"
+        );
         let long = eval_request("permission-1", &"x".repeat(OMO_PROMPT_BODY_MAX_CHARS));
-        assert!(omo_approval_card(MAHO_EVAL, &[long]).is_none(), "it could not be shown whole");
+        assert!(
+            omo_approval_card(MAHO_EVAL, &[long]).is_none(),
+            "it could not be shown whole"
+        );
         assert!(omo_dialog_on_screen(MAHO_EVAL));
     }
 
@@ -2488,7 +2509,10 @@ mod tests {
         let open = reference_open_prompt("maho", MAHO_EVAL, &session).expect("a dialog is open");
         assert!(matches!(open, ReferenceOpenPrompt::Unreadable(_)));
         let prompt = open.into_prompt();
-        assert_eq!(prompt.answer_status.as_deref(), Some(REFERENCE_PROMPT_TERMINAL_ONLY));
+        assert_eq!(
+            prompt.answer_status.as_deref(),
+            Some(REFERENCE_PROMPT_TERMINAL_ONLY)
+        );
         assert!(prompt.fallback == Some(true) && prompt.options.is_empty());
     }
 
@@ -2500,7 +2524,8 @@ mod tests {
             ..Default::default()
         };
         for agent in ["", "pi"] {
-            let card = crate::prompts_core::detect_reference_prompt_in_session(agent, MAHO_EVAL, &session);
+            let card =
+                crate::prompts_core::detect_reference_prompt_in_session(agent, MAHO_EVAL, &session);
             assert!(card.is_none(), "{agent:?}");
         }
     }

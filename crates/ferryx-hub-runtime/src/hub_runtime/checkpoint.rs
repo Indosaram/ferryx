@@ -514,17 +514,17 @@ where
         super::supervisor_move::panes_running(&handed.unstopped)
     } else {
         match publish().await {
-        Ok(id) => {
-            if release().await {
-                return Ok(id);
+            Ok(id) => {
+                if release().await {
+                    return Ok(id);
+                }
+                MoveError::new(
+                    503,
+                    "SUPERVISOR_UNAVAILABLE",
+                    "the relay did not release the supervisor lease",
+                )
             }
-            MoveError::new(
-                503,
-                "SUPERVISOR_UNAVAILABLE",
-                "the relay did not release the supervisor lease",
-            )
-        }
-        Err(error) => MoveError::new(500, "CHECKPOINT_EXPORT_FAILED", error),
+            Err(error) => MoveError::new(500, "CHECKPOINT_EXPORT_FAILED", error),
         }
     };
     // The supervisor stays here: its panes may start again.

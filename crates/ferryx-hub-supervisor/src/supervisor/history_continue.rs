@@ -81,10 +81,20 @@ struct Kept {
     continued: Option<Continued>,
 }
 
-type ThreadRow = (String, Option<String>, Option<String>, Option<String>, bool, Option<String>);
+type ThreadRow = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    bool,
+    Option<String>,
+);
 
 fn store_failed(error: impl std::fmt::Display) -> PaneError {
-    PaneError::new(PANE_HOST_FAILED, format!("the History thread could not be read: {error}"))
+    PaneError::new(
+        PANE_HOST_FAILED,
+        format!("the History thread could not be read: {error}"),
+    )
 }
 
 /// Opens an ordinary pane of `thread_id`'s agent in its folder, seeded with the thread; `home` is
@@ -111,7 +121,10 @@ pub async fn continue_thread(
     .await
     .map_err(store_failed)?;
     let Some((title, kind, model, folder, owned, stamped)) = row else {
-        return Err(PaneError::new(THREAD_NOT_FOUND, format!("no History thread {thread_id}")));
+        return Err(PaneError::new(
+            THREAD_NOT_FOUND,
+            format!("no History thread {thread_id}"),
+        ));
     };
     if !owned {
         return Err(PaneError::new(
@@ -124,22 +137,21 @@ pub async fn continue_thread(
         .map(HarnessKind::parse)
         .transpose()
         .map_err(|error| PaneError::new(AGENT_UNSUPPORTED, error.to_string()))?;
-    let (agent, model) = match kind {
-        None => {
-            return Err(PaneError::new(
+    let (agent, model) =
+        match kind {
+            None => return Err(PaneError::new(
                 AGENT_UNSUPPORTED,
                 "the harness this chat ran on is no longer registered, so its agent is not known",
-            ))
-        }
-        Some(HarnessKind::Custom) => {
-            return Err(PaneError::new(
-                AGENT_UNSUPPORTED,
-                "this chat ran a custom command, which is not an agent a pane runs",
-            ))
-        }
-        Some(kind) if kind.is_core() => (DEFAULT_AGENT.to_owned(), None),
-        Some(kind) => (kind.as_str().to_owned(), model),
-    };
+            )),
+            Some(HarnessKind::Custom) => {
+                return Err(PaneError::new(
+                    AGENT_UNSUPPORTED,
+                    "this chat ran a custom command, which is not an agent a pane runs",
+                ))
+            }
+            Some(kind) if kind.is_core() => (DEFAULT_AGENT.to_owned(), None),
+            Some(kind) => (kind.as_str().to_owned(), model),
+        };
     let cwd = folder.or(stamped).unwrap_or_else(|| home.to_owned());
     let is_folder = tokio::fs::metadata(&cwd)
         .await
@@ -152,7 +164,9 @@ pub async fn continue_thread(
     }
     // The desktop shows a pane as a tab of a project, and any folder but the filesystem root can
     // be one (a plain folder too); refuse before launching so no pane runs unseen.
-    let canonical = tokio::fs::canonicalize(&cwd).await.unwrap_or_else(|_| cwd.clone().into());
+    let canonical = tokio::fs::canonicalize(&cwd)
+        .await
+        .unwrap_or_else(|_| cwd.clone().into());
     if canonical.parent().is_none() {
         return Err(PaneError::new(
             FOLDER_UNSHOWABLE,
@@ -161,18 +175,23 @@ pub async fn continue_thread(
     }
 
     let key = format!("{PANE_KEY}{thread_id}");
-    let kept: Option<Kept> = sqlx::query_scalar::<_, String>("SELECT value FROM hub_meta WHERE key = ?")
-        .bind(&key)
-        .fetch_optional(pool)
-        .await
-        .map_err(store_failed)?
-        .and_then(|value| serde_json::from_str(&value).ok());
+    let kept: Option<Kept> =
+        sqlx::query_scalar::<_, String>("SELECT value FROM hub_meta WHERE key = ?")
+            .bind(&key)
+            .fetch_optional(pool)
+            .await
+            .map_err(store_failed)?
+            .and_then(|value| serde_json::from_str(&value).ok());
     let launch = match kept {
         Some(Kept {
             pane: Some(pane),
             continued: Some(earlier),
             ..
-        }) if host.read(&pane).await?.is_some_and(|reading| reading.running) => {
+        }) if host
+            .read(&pane)
+            .await?
+            .is_some_and(|reading| reading.running) =>
+        {
             return Ok(Continued {
                 opened: false,
                 ..earlier
@@ -185,7 +204,15 @@ pub async fn continue_thread(
         }) => launch,
         _ => format!("history-continue:{thread_id}:{}", uuid::Uuid::new_v4()),
     };
-    keep(pool, &key, &Kept { launch: launch.clone(), ..Kept::default() }).await?;
+    keep(
+        pool,
+        &key,
+        &Kept {
+            launch: launch.clone(),
+            ..Kept::default()
+        },
+    )
+    .await?;
 
     let turns: Vec<(String, String)> = sqlx::query_as(
         "SELECT role, content FROM supervisor_chat_turns

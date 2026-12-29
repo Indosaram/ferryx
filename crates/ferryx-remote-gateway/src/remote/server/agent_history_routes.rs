@@ -350,7 +350,9 @@ pub async fn get_agent_history(
         }
     };
     let guess_floor = match state.machine_services.as_ref() {
-        Some(services) => services.sessions.newest_transcript_floor(&target_session_id),
+        Some(services) => services
+            .sessions
+            .newest_transcript_floor(&target_session_id),
         None => Some(std::time::UNIX_EPOCH),
     };
     let provider_session = state.machine_services.as_ref().and_then(|ms| {
@@ -396,19 +398,17 @@ pub async fn get_agent_history(
                             })
                         }) {
                         Some(transcript_path) => Some(transcript_path),
-                        None => {
-                            match (cwd_is_unique, guess_floor) {
-                                (true, Some(floor)) => cwd.and_then(|cwd_value| {
-                                    crate::agent_transcript::latest_transcript_for_cwd(
-                                        &home,
-                                        &cwd_value,
-                                        Some(&target_session_id),
-                                        floor,
-                                    )
-                                }),
-                                _ => None,
-                            }
-                        }
+                        None => match (cwd_is_unique, guess_floor) {
+                            (true, Some(floor)) => cwd.and_then(|cwd_value| {
+                                crate::agent_transcript::latest_transcript_for_cwd(
+                                    &home,
+                                    &cwd_value,
+                                    Some(&target_session_id),
+                                    floor,
+                                )
+                            }),
+                            _ => None,
+                        },
                     };
                     match transcript {
                         Some(transcript_path) => crate::agent_transcript::read_conversation(
@@ -441,7 +441,14 @@ pub async fn get_agent_history(
     > = match local {
         Ok(found) => Ok((found.0, found.1, false)),
         Err(code) if code == "TRANSCRIPT_NOT_FOUND" => {
-            read_remote_conversation(&remote_state, &remote_session_id, limit, before, guess_floor).await
+            read_remote_conversation(
+                &remote_state,
+                &remote_session_id,
+                limit,
+                before,
+                guess_floor,
+            )
+            .await
         }
         Err(other) => Err(other),
     };

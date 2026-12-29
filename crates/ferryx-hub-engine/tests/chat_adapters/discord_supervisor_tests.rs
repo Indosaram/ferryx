@@ -72,8 +72,7 @@ async fn run(
         control: control.as_ref(),
     };
     let handled =
-        ferryx_hub_engine::chat::reply::with_transport(posted.clone(), handle(pool, message))
-            .await;
+        ferryx_hub_engine::chat::reply::with_transport(posted.clone(), handle(pool, message)).await;
     (handled, posted.all(), control)
 }
 

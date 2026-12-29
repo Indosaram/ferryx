@@ -54,7 +54,6 @@ use super::project_digest::{self, ProjectDigest, MAX_TEXT_CHARS as MAX_DIGEST_CH
 use super::project_record::{self, Kind};
 use super::system_work::system_scope;
 use super::{settings, ChannelProvider, SupervisorError, SupervisorRuntime};
-use crate::supervisor::messages::Messages;
 use crate::chat::reply::is_explicit_silence;
 use crate::lanes::kibitzer::NudgeClock;
 use crate::report_gate::state_hash;
@@ -62,6 +61,7 @@ use crate::secretary::deliver::{self as secretary_deliver, Delivery};
 use crate::secretary::store as secretary_store;
 use crate::secretary::{ProjectBrief, ProjectBriefKind, ProjectSection};
 use crate::storage::WriteTx;
+use crate::supervisor::messages::Messages;
 use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::session_tools::{FleetSource, SessionTools};
 use crate::supervisor::work_call::{WorkToolHandler, WorkToolRejection, WorkToolRequest};
@@ -934,11 +934,7 @@ pub struct AssistantBrief {
 }
 
 impl AssistantBrief {
-    pub fn new(
-        pool: SqlitePool,
-        route: Arc<Messages>,
-        owner_home: Option<String>,
-    ) -> Self {
+    pub fn new(pool: SqlitePool, route: Arc<Messages>, owner_home: Option<String>) -> Self {
         Self {
             pool,
             route,
@@ -1045,7 +1041,10 @@ async fn wake_in_session(
     match route.ask(submission, BRIEF_WAIT).await {
         Ok(answered) => match answered.result {
             Some(TurnOutcome::Finished { text, .. }) => Ok(text),
-            other => Err(format!("the wake turn did not finish: {:?} {other:?}", answered.state)),
+            other => Err(format!(
+                "the wake turn did not finish: {:?} {other:?}",
+                answered.state
+            )),
         },
         Err(error) => Err(error.to_string()),
     }
@@ -2170,8 +2169,8 @@ mod loop_tests {
     use crate::error::HubError;
     use crate::locale::OwnerLocale;
     use crate::supervisor::app_work::SUPERVISOR_TOOL_NOT_ALLOWED;
-    use crate::supervisor::scripted_pane::{self, ScriptedPane, ScriptedRoute};
     use crate::supervisor::panel_contract::{FleetSession, SessionRef};
+    use crate::supervisor::scripted_pane::{self, ScriptedPane, ScriptedRoute};
     use crate::supervisor::system_work::tests::owner_pool;
     use crate::supervisor::work_call::WorkToolCall;
 
@@ -2920,7 +2919,11 @@ mod brief_tests {
     /// The secretary's dependencies with a brief writer on `route`; a restarted hub is a new
     /// route over the same store.
     fn deps(pool: &SqlitePool, route: &ScriptedRoute) -> Deps {
-        let brief = AssistantBrief::new(pool.clone(), Arc::clone(&route.route), Some(HOME.to_owned()));
+        let brief = AssistantBrief::new(
+            pool.clone(),
+            Arc::clone(&route.route),
+            Some(HOME.to_owned()),
+        );
         Deps {
             probe: Arc::new(FakeProbe::default()),
             projects: Some(Arc::new(brief)),

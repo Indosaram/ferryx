@@ -12,8 +12,8 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use ferryx_hub::agent_control::{
-    pty_run_id, AgentControl, AgentOp, Delivery, ReceiptScript, RecordingControl,
-    StartReceipt, WorkerSend, LOCAL_HOST_ID, OBSERVER_CAPABILITY_MISSING, RECEIPT_MISMATCH,
+    pty_run_id, AgentControl, AgentOp, Delivery, ReceiptScript, RecordingControl, StartReceipt,
+    WorkerSend, LOCAL_HOST_ID, OBSERVER_CAPABILITY_MISSING, RECEIPT_MISMATCH,
 };
 use ferryx_hub::goals::contract::RequirementSpec;
 use ferryx_hub::goals::types::SendOutcome;

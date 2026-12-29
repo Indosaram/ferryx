@@ -272,7 +272,10 @@ async fn a_malformed_body_is_400_and_an_outbox_op_finds_no_outbox() {
         ("not json", (400, "INVALID_REQUEST")),
         (r#"{"op":"explode"}"#, (400, "INVALID_REQUEST")),
         (r#"{"op":"outboxList"}"#, (404, "NOT_FOUND")),
-        (r#"{"op":"outboxDiscard","requestId":"req-1"}"#, (404, "NOT_FOUND")),
+        (
+            r#"{"op":"outboxDiscard","requestId":"req-1"}"#,
+            (404, "NOT_FOUND"),
+        ),
     ] {
         answers.push((body, want, gateway.post(&token, body).await));
     }
@@ -420,8 +423,16 @@ async fn an_older_standbys_turn_ops_are_refused_as_retired() {
             StatusCode::GONE,
             retired,
         ),
-        (json!({"op": "resumeStream", "threadId": "thr-1"}), StatusCode::GONE, retired),
-        (json!({"op": "outboxList"}), StatusCode::NOT_FOUND, "NOT_FOUND"),
+        (
+            json!({"op": "resumeStream", "threadId": "thr-1"}),
+            StatusCode::GONE,
+            retired,
+        ),
+        (
+            json!({"op": "outboxList"}),
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+        ),
         (
             json!({"op": "outboxDiscard", "requestId": "r-1"}),
             StatusCode::NOT_FOUND,

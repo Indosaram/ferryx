@@ -188,18 +188,53 @@ async fn board_actions_reach_the_pane_through_agent_control() {
     let c = control.as_ref();
     send_on(c, None, "local", "a", " hello ").await.unwrap();
     interrupt_on(c, None, "local", "a").await.unwrap();
-    answer_on(c, None, "local", "a", "2", Some("prompt-1"), Some("r9"), None)
-        .await
-        .unwrap();
+    answer_on(
+        c,
+        None,
+        "local",
+        "a",
+        "2",
+        Some("prompt-1"),
+        Some("r9"),
+        None,
+    )
+    .await
+    .unwrap();
     answer_on(c, None, "local", "a", "use main", None, None, None)
         .await
         .unwrap();
     // A number without the card it was read from, or past its options, picks nothing.
     let sent = control.ops().len();
-    assert!(answer_on(c, None, "local", "a", "2", None, None, None).await.is_err());
-    assert!(answer_on(c, None, "local", "a", "3", Some("prompt-1"), Some("r9"), None).await.is_err());
-    assert!(answer_on(c, None, "local", "a", "1", Some("prompt-1"), Some("r8"), None).await.is_err());
-    assert!(control.ops()[sent..].iter().all(|(_, op)| matches!(op, AgentOp::Read { .. })));
+    assert!(answer_on(c, None, "local", "a", "2", None, None, None)
+        .await
+        .is_err());
+    assert!(answer_on(
+        c,
+        None,
+        "local",
+        "a",
+        "3",
+        Some("prompt-1"),
+        Some("r9"),
+        None
+    )
+    .await
+    .is_err());
+    assert!(answer_on(
+        c,
+        None,
+        "local",
+        "a",
+        "1",
+        Some("prompt-1"),
+        Some("r8"),
+        None
+    )
+    .await
+    .is_err());
+    assert!(control.ops()[sent..]
+        .iter()
+        .all(|(_, op)| matches!(op, AgentOp::Read { .. })));
     control.ops.lock().unwrap().truncate(sent);
     assert!(send_on(c, None, "local", "a", "  ").await.is_err());
     assert!(send_on(c, None, "nowhere", "a", "hi").await.is_err());

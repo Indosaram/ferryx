@@ -2366,7 +2366,11 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(30), refused)
                 .await
                 .expect("the delivery ended as refused by a standby");
-            assert_eq!(stored("accepted").await, 0, "a refused delivery leaves nothing waiting");
+            assert_eq!(
+                stored("accepted").await,
+                0,
+                "a refused delivery leaves nothing waiting"
+            );
             if stored("cancelled").await == 1 {
                 refused_late = Some(id);
                 break;
@@ -2385,6 +2389,10 @@ mod tests {
         scripted.route.tick().await.unwrap();
         scripted.route.tick().await.unwrap();
         crate::supervisor::messages::install(None);
-        assert_eq!(scripted.pane.messages().len(), 1, "exactly one turn, the refused one never");
+        assert_eq!(
+            scripted.pane.messages().len(),
+            1,
+            "exactly one turn, the refused one never"
+        );
     }
 }

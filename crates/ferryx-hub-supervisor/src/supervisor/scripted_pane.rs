@@ -29,18 +29,29 @@ pub struct ScriptedPane {
 impl ScriptedPane {
     /// Every message as it was typed, the hub's context block included.
     pub fn prompts(&self) -> Vec<String> {
-        self.host.state().handed.iter().map(|(_, _, text)| text.clone()).collect()
+        self.host
+            .state()
+            .handed
+            .iter()
+            .map(|(_, _, text)| text.clone())
+            .collect()
     }
 
     /// The words of every message handed to the agent, in order, without the hub's context block
     /// and the owner's clock line that head them.
     pub fn messages(&self) -> Vec<String> {
-        self.host.state().handed.iter().map(|(_, _, text)| words(text).to_owned()).collect()
+        self.host
+            .state()
+            .handed
+            .iter()
+            .map(|(_, _, text)| words(text).to_owned())
+            .collect()
     }
 
     /// A message containing `marker` is answered with `text`.
     pub fn reply(&self, marker: &str, text: &str) {
-        self.lock(&self.replies).push((marker.to_owned(), text.to_owned()));
+        self.lock(&self.replies)
+            .push((marker.to_owned(), text.to_owned()));
     }
 
     /// A message containing `marker` stays running.
@@ -64,11 +75,18 @@ impl ScriptedPane {
 
     fn answer(&self, text: &str) -> Option<TurnOutcome> {
         self.asked.notify_one();
-        if self.lock(&self.held).iter().any(|marker| text.contains(marker)) {
+        if self
+            .lock(&self.held)
+            .iter()
+            .any(|marker| text.contains(marker))
+        {
             return None;
         }
         if self.failing.load(Ordering::SeqCst) {
-            return Some(TurnOutcome::Failed { code: "AGENT_FAILED".to_owned(), message: "the scripted agent failed".to_owned() });
+            return Some(TurnOutcome::Failed {
+                code: "AGENT_FAILED".to_owned(),
+                message: "the scripted agent failed".to_owned(),
+            });
         }
         let reply = self
             .lock(&self.replies)
@@ -81,7 +99,11 @@ impl ScriptedPane {
             None if text.contains("SAY_NOTHING") => "NO_REPLY".to_owned(),
             None => format!("answer: {}", words(text)),
         };
-        Some(TurnOutcome::Finished { text, truncated: false, usage: None })
+        Some(TurnOutcome::Finished {
+            text,
+            truncated: false,
+            usage: None,
+        })
     }
 }
 
@@ -134,7 +156,10 @@ async fn build(pool: &SqlitePool, fleet: Option<Arc<dyn FleetSource>>) -> Script
     let tools = PaneTools::new(pool.clone(), Arc::clone(&runtime), registry, root.0.clone());
     let (tools, _) = pane_tools::install(tools).await.expect("pane tools");
     let host = Arc::new(FakeHost::default());
-    let pane = Arc::new(ScriptedPane { host: Arc::clone(&host), ..ScriptedPane::default() });
+    let pane = Arc::new(ScriptedPane {
+        host: Arc::clone(&host),
+        ..ScriptedPane::default()
+    });
     let script = Arc::clone(&pane);
     host.state().scripted = Some(Arc::new(move |text: &str| script.answer(text)));
     let sessions = Arc::new(PaneSessions::new(
@@ -154,5 +179,9 @@ async fn build(pool: &SqlitePool, fleet: Option<Arc<dyn FleetSource>>) -> Script
             choice: SessionChoice::agent(DEFAULT_AGENT),
         },
     ));
-    ScriptedRoute { route, pane, _dirs: (dir, root) }
+    ScriptedRoute {
+        route,
+        pane,
+        _dirs: (dir, root),
+    }
 }

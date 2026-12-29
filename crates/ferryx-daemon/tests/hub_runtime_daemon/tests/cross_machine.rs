@@ -21,7 +21,9 @@ use ferryx_hub::sync::{
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 
-use crate::hub_runtime::chat_dispatch::{dispatch, use_test_stores, ChatRoute, GenerationChatBackend};
+use crate::hub_runtime::chat_dispatch::{
+    dispatch, use_test_stores, ChatRoute, GenerationChatBackend,
+};
 use crate::hub_runtime::chat_seams::{ChatBackend, HolderChannel, MemoryBackend};
 use crate::hub_runtime::holder_forward::HolderCall;
 use crate::hub_runtime::holder_link::Holder;
@@ -411,7 +413,11 @@ async fn a_standby_reads_the_holders_threads_and_never_opens_a_hub() {
         .op(json!({"op": "threadDetail", "threadId": pair.thread_id}))
         .await
         .expect("thread detail from the holder");
-    assert_eq!(detail["thread"]["threadId"], pair.thread_id.as_str(), "{detail}");
+    assert_eq!(
+        detail["thread"]["threadId"],
+        pair.thread_id.as_str(),
+        "{detail}"
+    );
     assert!(
         !pair.b.machine.hub_dir().join("hub.sqlite").exists(),
         "the standby never opened a hub"
@@ -427,7 +433,10 @@ async fn a_standby_reads_the_holders_threads_and_never_opens_a_hub() {
         }))
         .await
         .expect_err("retired");
-    assert_eq!((refused.code.as_str(), refused.status), ("INVALID_REQUEST", 410));
+    assert_eq!(
+        (refused.code.as_str(), refused.status),
+        ("INVALID_REQUEST", 410)
+    );
     assert!(refused.user_message.is_some(), "{refused:?}");
 
     pair.b.link.set_up(false);

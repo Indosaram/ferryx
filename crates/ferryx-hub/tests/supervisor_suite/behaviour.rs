@@ -692,7 +692,6 @@ async fn s10_a_cron_job_that_recovers_on_its_own_cancels_its_goal_silently() {
     let _ = std::fs::remove_dir_all(checkout);
 }
 
-
 /// An app request run again is answered under its own request id through the supervisor's
 /// session, and the stored reply is announced to the open views.
 #[tokio::test]
@@ -711,8 +710,13 @@ async fn an_app_request_run_again_is_answered_and_announced() {
         request_id: "app-again-1".into(),
         question_id: None,
     };
-    bot.scope(resume(&pool, &scripted.route, ChannelProvider::DESKTOP.as_str(), &input))
-        .await;
+    bot.scope(resume(
+        &pool,
+        &scripted.route,
+        ChannelProvider::DESKTOP.as_str(),
+        &input,
+    ))
+    .await;
     let reply = by_request(&pool, "reply:app-again-1")
         .await
         .unwrap()
@@ -743,15 +747,23 @@ async fn a_direct_command_in_the_app_works_while_everything_is_stopped() {
             request_id: id.into(),
             question_id: None,
         };
-        bot.scope(resume(&pool, &scripted.route, ChannelProvider::DESKTOP.as_str(), &input))
-            .await;
+        bot.scope(resume(
+            &pool,
+            &scripted.route,
+            ChannelProvider::DESKTOP.as_str(),
+            &input,
+        ))
+        .await;
         assert_eq!(is_stopped(&pool).await.unwrap(), stopped, "{text}");
         assert!(by_request(&pool, &format!("reply:{id}"))
             .await
             .unwrap()
             .is_some());
     }
-    assert!(scripted.pane.messages().is_empty(), "no command reached the session");
+    assert!(
+        scripted.pane.messages().is_empty(),
+        "no command reached the session"
+    );
 }
 
 #[tokio::test]
@@ -812,7 +824,11 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
     // Slack, Discord and Telegram post a supervisor reply through one filter, which posts nothing
     // for a reply that only says it has nothing to say.
     for silent in ["NO_REPLY", "[SILENT]"] {
-        assert_eq!(ferryx_hub::chat::reply::outgoing_text(silent), None, "{silent}");
+        assert_eq!(
+            ferryx_hub::chat::reply::outgoing_text(silent),
+            None,
+            "{silent}"
+        );
     }
 }
 

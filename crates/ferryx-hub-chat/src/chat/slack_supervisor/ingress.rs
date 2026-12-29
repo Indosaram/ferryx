@@ -152,9 +152,7 @@ pub async fn run_dashboard(
         );
     };
     let held = owner_commands::hold_questions(text);
-    if let Some(reply) =
-        owner_turn::hub_command(pool, None, Some(&owner), text).await
-    {
+    if let Some(reply) = owner_turn::hub_command(pool, None, Some(&owner), text).await {
         drop(held);
         Box::pin(crate::supervisor::obligations::show_reopened(pool)).await;
         crate::runtime_signals::notify_messages_changed();
@@ -197,4 +195,3 @@ pub async fn run_dashboard(
         Err(error) => crate::chat::intake::refusal_text(&error),
     }
 }
-

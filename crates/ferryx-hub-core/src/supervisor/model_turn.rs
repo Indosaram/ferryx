@@ -46,7 +46,8 @@ pub trait ModelTurn: Send + Sync {
     /// A scheduled agent job's turn. The default runs [`Self::complete_with`]; the job backend
     /// runs it in a `job` pane of the job's folder and records the pane on the run.
     async fn complete_job(&self, job: &JobTurn<'_>) -> Result<String> {
-        self.complete_with(job.prompt, job.model, job.toolsets).await
+        self.complete_with(job.prompt, job.model, job.toolsets)
+            .await
     }
 
     /// Typed turn for the supervisor judge. A backend that can name its failure (the retained

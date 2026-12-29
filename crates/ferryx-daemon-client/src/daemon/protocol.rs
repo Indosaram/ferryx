@@ -3445,7 +3445,9 @@ mod tests {
             serde_json::from_value(serde_json::json!({"action": "startSession"})).unwrap();
         assert!(matches!(
             start,
-            SupervisorBotsAction::StartSession { supervisor_id: None }
+            SupervisorBotsAction::StartSession {
+                supervisor_id: None
+            }
         ));
     }
 

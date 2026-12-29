@@ -21,9 +21,9 @@ use sqlx::SqlitePool;
 
 use super::orchestration::HarnessInfo;
 use super::pane_host::{PaneRole, TurnOutcome};
+use super::plan_parts::{parts_of, PartStatus};
 use super::run_queue::pane::{self as worker, Ended, WorkerSpec};
 use super::run_queue::Workers;
-use super::plan_parts::{parts_of, PartStatus};
 use super::run_queue::{cannot_work, vault_for, worker_memory, RUN_HELD};
 use super::{RunState, SupervisorError, SupervisorGoal, SupervisorRuntime};
 pub use crate::lanes::worktree::{git, git_raw, is_agent_cache};
@@ -532,11 +532,7 @@ pub struct Finisher {
 }
 
 impl Finisher {
-    pub fn new(
-        pool: SqlitePool,
-        runtime: Arc<SupervisorRuntime>,
-        workers: Workers,
-    ) -> Self {
+    pub fn new(pool: SqlitePool, runtime: Arc<SupervisorRuntime>, workers: Workers) -> Self {
         Self {
             pool,
             runtime,

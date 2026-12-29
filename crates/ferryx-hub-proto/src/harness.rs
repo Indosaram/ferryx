@@ -6,8 +6,8 @@ use crate::ProtoError;
 
 mod profiles;
 pub use profiles::{
-    host_harness, pane_agent, runs_configured_model, takes_model, tool_args, unattended_preset, Byok, Format, HarnessKind,
-    OneShot, Output, Unattendee,
+    host_harness, pane_agent, runs_configured_model, takes_model, tool_args, unattended_preset,
+    Byok, Format, HarnessKind, OneShot, Output, Unattendee,
 };
 
 /// Execution permission mode recorded on every runtime stamp.

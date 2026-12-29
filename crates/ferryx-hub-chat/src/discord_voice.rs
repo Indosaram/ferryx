@@ -13,12 +13,12 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 
-#[cfg(feature = "hub-voice")]
-use crate::discord_surface::{interaction_user, voice_channel_option};
 use crate::discord_surface::{
     interaction_guild, voice_gateway_update, voice_state_payload, voice_subcommand,
     VoiceGatewayUpdate,
 };
+#[cfg(feature = "hub-voice")]
+use crate::discord_surface::{interaction_user, voice_channel_option};
 use crate::running_bot::BotSlot;
 use crate::voice::VoiceSettings;
 #[cfg(feature = "hub-voice")]
@@ -635,7 +635,9 @@ fn room_change(
     voice_channel_id: u64,
 ) -> RoomChange {
     match update {
-        Ok(VoiceGatewayUpdate::State { channel_id, .. }) if *channel_id == Some(voice_channel_id) => {
+        Ok(VoiceGatewayUpdate::State { channel_id, .. })
+            if *channel_id == Some(voice_channel_id) =>
+        {
             RoomChange::Maybe
         }
         Ok(_) => RoomChange::None,
@@ -695,7 +697,9 @@ async fn guard_private_clip(
                 driver.lock().await.play_input(input);
             }
             Ok(_) => {}
-            Err(error) => tracing::warn!(%error, "the notice of a stopped voice answer was not spoken"),
+            Err(error) => {
+                tracing::warn!(%error, "the notice of a stopped voice answer was not spoken")
+            }
         }
         return;
     }
@@ -730,9 +734,15 @@ mod tests {
     #[test]
     fn unknown_voice_states_count_as_others_in_the_room() {
         let (guild, channel, owner) = (4401, 77, 5);
-        assert!(others_in(guild, channel, owner), "no states read for the guild");
+        assert!(
+            others_in(guild, channel, owner),
+            "no states read for the guild"
+        );
         STATES.with(|states| states.entry(guild).or_default().insert(9, channel));
-        assert!(others_in(guild, channel, owner), "the owner's own state is missing");
+        assert!(
+            others_in(guild, channel, owner),
+            "the owner's own state is missing"
+        );
         STATES.with(|states| {
             let users = states.entry(guild).or_default();
             users.remove(&9);
@@ -759,8 +769,14 @@ mod tests {
         assert_eq!(room_change(&state(Some(77)), 77), RoomChange::Maybe);
         assert_eq!(room_change(&state(Some(78)), 77), RoomChange::None);
         assert_eq!(room_change(&state(None), 77), RoomChange::None);
-        assert_eq!(room_change(&Err(broadcast::error::RecvError::Lagged(3)), 77), RoomChange::Maybe);
-        assert_eq!(room_change(&Err(broadcast::error::RecvError::Closed), 77), RoomChange::Gone);
+        assert_eq!(
+            room_change(&Err(broadcast::error::RecvError::Lagged(3)), 77),
+            RoomChange::Maybe
+        );
+        assert_eq!(
+            room_change(&Err(broadcast::error::RecvError::Closed), 77),
+            RoomChange::Gone
+        );
     }
 
     /// A call whose driver never lets go of its lock does not hold up the hub that closes.

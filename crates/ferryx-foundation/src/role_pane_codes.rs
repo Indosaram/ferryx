@@ -18,5 +18,8 @@ pub const ROLE_PANE_UNKNOWN_EXIT: &str = "ROLE_PANE_UNKNOWN_EXIT";
 /// The conversation is to resume later, so a new one must not be started in its place now: an
 /// earlier pane may still run it, another spawn resumes it, or its backoff runs.
 pub fn resume_later(code: &str) -> bool {
-    matches!(code, ROLE_PANE_SURVIVOR | ROLE_PANE_CLAIMED | ROLE_PANE_BACKOFF)
+    matches!(
+        code,
+        ROLE_PANE_SURVIVOR | ROLE_PANE_CLAIMED | ROLE_PANE_BACKOFF
+    )
 }

@@ -33,8 +33,8 @@ use ferryx_hub::supervisor::wakes::{
 use ferryx_hub::supervisor::{
     advance_generation, bind_project_host, claim_dispatch, confirm_claim_before_transmit,
     create_project, ensure_identity, execution_binding_of, goal_of, reconcile_claims_after_restart,
-    record_receipt, transition_goal, Receipt, RunState,
-    CLAIM_UNCONFIRMED_AT_RESTART, START_UNCONFIRMED_AT_RESTART,
+    record_receipt, transition_goal, Receipt, RunState, CLAIM_UNCONFIRMED_AT_RESTART,
+    START_UNCONFIRMED_AT_RESTART,
 };
 
 const OWNER: &str = "slack:T1:U-owner";

@@ -29,8 +29,8 @@ use ferryx_hub::supervisor::admission::{
     WORKER_CONTRACT,
 };
 use ferryx_hub::supervisor::dispatcher::{
-    DispatchResult, Dispatcher, GRANT_REVOKED, OWNER_APPROVAL_REQUIRED,
-    REFUSED_RETRY_DELAY, REFUSED_RETRY_LIMIT, SEND_REFUSED, SEND_REFUSED_RETRY,
+    DispatchResult, Dispatcher, GRANT_REVOKED, OWNER_APPROVAL_REQUIRED, REFUSED_RETRY_DELAY,
+    REFUSED_RETRY_LIMIT, SEND_REFUSED, SEND_REFUSED_RETRY,
 };
 use ferryx_hub::supervisor::{
     admit_request, admit_request_with, bind_project_host, claim_dispatch, create_project,
@@ -785,12 +785,7 @@ async fn an_ordinary_question_creates_no_goal() {
     assert!(!is_ordinary_question("Why is CI red? Fix it?"));
 
     let control = Arc::new(RecordingControl::observing());
-    assert!(
-        dispatcher(&pool, control.clone())
-            .drain()
-            .await
-            .is_empty()
-    );
+    assert!(dispatcher(&pool, control.clone()).drain().await.is_empty());
     assert!(control.ops().is_empty());
     assert_eq!(
         count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
@@ -1105,10 +1100,7 @@ async fn a_busy_pane_refusal_is_resent_with_a_new_request_only_after_the_delay()
     );
     let goal_id = work.receipt.goal_id.clone();
     let first = work.receipt.dispatch_request_id.clone();
-    let refusing = dispatcher(
-        &pool,
-        Arc::new(RefusingControl),
-    );
+    let refusing = dispatcher(&pool, Arc::new(RefusingControl));
     let results = refusing.drain().await;
     assert!(
         matches!(
@@ -1194,10 +1186,7 @@ async fn busy_pane_refusals_past_the_limit_hold_the_goal_for_the_owner() {
         .unwrap(),
     );
     let goal_id = work.receipt.goal_id.clone();
-    let refusing = dispatcher(
-        &pool,
-        Arc::new(RefusingControl),
-    );
+    let refusing = dispatcher(&pool, Arc::new(RefusingControl));
     for attempt in 1..=REFUSED_RETRY_LIMIT {
         if attempt > 1 {
             expire_refused_delay(&pool, &goal_id).await;
@@ -1257,10 +1246,7 @@ async fn another_refusal_code_is_held_for_the_owner_and_never_resent() {
         .await
         .unwrap(),
     );
-    let refusing = dispatcher(
-        &pool,
-        Arc::new(RefusingWith("INVALID_REQUEST")),
-    );
+    let refusing = dispatcher(&pool, Arc::new(RefusingWith("INVALID_REQUEST")));
     let results = refusing.drain().await;
     assert!(
         matches!(
@@ -2928,4 +2914,3 @@ async fn a_second_submit_in_a_bound_thread_with_live_work_names_the_running_goal
         7
     );
 }
-

@@ -488,7 +488,8 @@ pub mod sys {
     fn in_job(process: &OwnedHandle, job: &OwnedHandle) -> Result<bool, String> {
         let mut inside = 0;
         // SAFETY: both handles are valid for the call; `inside` is a valid out pointer.
-        let ok = unsafe { IsProcessInJob(process.as_raw_handle(), job.as_raw_handle(), &mut inside) };
+        let ok =
+            unsafe { IsProcessInJob(process.as_raw_handle(), job.as_raw_handle(), &mut inside) };
         if ok == 0 {
             return Err("its job membership could not be read".into());
         }

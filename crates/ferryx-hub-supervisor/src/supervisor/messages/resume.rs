@@ -83,7 +83,12 @@ pub(super) async fn record(
             queue_next(conn, leader, first, &format!("{code}: {message}"), now).await
         }
         TurnOutcome::Unknown { reason } => {
-            let note: String = reason.clone().unwrap_or_default().chars().take(500).collect();
+            let note: String = reason
+                .clone()
+                .unwrap_or_default()
+                .chars()
+                .take(500)
+                .collect();
             sqlx::query(
                 "INSERT INTO owner_turn_attempts(owner_turn, session_key, attempt, failure, next_at, state)
                  VALUES(?, ?, 0, ?, NULL, 'ambiguous')
@@ -364,7 +369,9 @@ impl Messages {
         let queued = match &chat {
             Some(chat) => {
                 let notice = crate::locale::text(
-                    &format!("이 메시지는 다시 시도할 수 없어 그만둡니다 ({why}). 다시 보내 주세요."),
+                    &format!(
+                        "이 메시지는 다시 시도할 수 없어 그만둡니다 ({why}). 다시 보내 주세요."
+                    ),
                     &format!("This message cannot be tried again ({why}). Please send it again."),
                 );
                 crate::chat::reply::enqueue_reply(&mut *tx, chat, &notice)

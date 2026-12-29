@@ -74,7 +74,9 @@ impl ResumeHolds {
     /// tells nobody.
     pub fn release(&self, session_id: &str) {
         if self.state.write().held.remove(session_id) {
-            let _ = self.released.send(Released::Session(session_id.to_string()));
+            let _ = self
+                .released
+                .send(Released::Session(session_id.to_string()));
         }
     }
 

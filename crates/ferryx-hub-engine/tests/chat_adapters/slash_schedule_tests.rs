@@ -43,7 +43,11 @@ async fn yolo_cron_stop_and_huddle_follow_the_gateway() {
     // stopped, and the reply says so instead of claiming a stop.
     let stopped = execute(&env, &invocation("/omo-stop", "")).await.unwrap();
     assert!(stopped.ephemeral);
-    assert!(!stopped.text.contains("Stopped the running turn"), "{}", stopped.text);
+    assert!(
+        !stopped.text.contains("Stopped the running turn"),
+        "{}",
+        stopped.text
+    );
     assert!(!stopped.text.contains("멈췄습니다"), "{}", stopped.text);
     assert!(!control
         .ops

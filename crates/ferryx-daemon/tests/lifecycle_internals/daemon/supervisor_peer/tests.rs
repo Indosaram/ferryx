@@ -195,10 +195,34 @@ fn a_daemon_helper_still_descends_from_the_daemon_and_an_orphan_does_not() {
     let mut procs = world();
     // daemon(100) -> headless model call 300 -> its MCP tool 310, no terminal.
     procs.procs.extend([
-        (300, ProcInfo { ppid: 100, session: Some(100), tty: None, start: 3000 }),
-        (310, ProcInfo { ppid: 300, session: Some(100), tty: None, start: 3100 }),
+        (
+            300,
+            ProcInfo {
+                ppid: 100,
+                session: Some(100),
+                tty: None,
+                start: 3000,
+            },
+        ),
+        (
+            310,
+            ProcInfo {
+                ppid: 300,
+                session: Some(100),
+                tty: None,
+                start: 3100,
+            },
+        ),
         // A pane child that left with setsid and was reparented to pid 1.
-        (320, ProcInfo { ppid: 1, session: Some(320), tty: None, start: 3200 }),
+        (
+            320,
+            ProcInfo {
+                ppid: 1,
+                session: Some(320),
+                tty: None,
+                start: 3200,
+            },
+        ),
     ]);
     assert_eq!(descends_from(310, 100, &procs), Some(true));
     assert_eq!(descends_from(220, 100, &procs), Some(true));
@@ -216,7 +240,10 @@ fn a_daemon_helper_still_descends_from_the_daemon_and_an_orphan_does_not() {
 fn a_real_orphan_no_longer_descends_from_its_starter() {
     let me = std::process::id();
     let mut child = std::process::Command::new("sh")
-        .args(["-c", "sleep 600 </dev/null >/dev/null 2>&1 & echo $!; read _"])
+        .args([
+            "-c",
+            "sleep 600 </dev/null >/dev/null 2>&1 & echo $!; read _",
+        ])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()

@@ -35,7 +35,10 @@ impl AgentServerBackend for RecordedBackend {
     fn write_clipboard(&self, _text: &str) -> Result<(), String> {
         Ok(())
     }
-    fn switch_display(&self, display_index: u8) -> Result<crate::agent_input::ExtendedScreenInfo, String> {
+    fn switch_display(
+        &self,
+        display_index: u8,
+    ) -> Result<crate::agent_input::ExtendedScreenInfo, String> {
         let mut info = self.get_extended_screen_info();
         info.active_display = display_index;
         Ok(info)

@@ -149,9 +149,8 @@ async fn hold_launch(pool: &SqlitePool, goal_id: &str, detail: &str) {
 
 /// Holds the goal for a setup cause: no coding agent is installed.
 async fn fail_for_config(pool: &SqlitePool, goal_id: &str) {
-    let detail = format!(
-        "{LAUNCH_FAILED_CONFIG}: {AGENT_LAUNCH_UNAVAILABLE}: no coding agent is installed"
-    );
+    let detail =
+        format!("{LAUNCH_FAILED_CONFIG}: {AGENT_LAUNCH_UNAVAILABLE}: no coding agent is installed");
     hold_launch(pool, goal_id, &detail).await;
     assert_eq!(run_state(pool, goal_id).await, RunState::Degraded);
 }

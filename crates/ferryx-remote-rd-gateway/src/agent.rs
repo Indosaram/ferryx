@@ -333,19 +333,15 @@ impl RdAgentService {
     fn take_idle_session(&self, respect_active_lease: bool) -> Option<WarmSession> {
         if respect_active_lease && self.lease.lock().is_some() {
             let mut warm = self.warm.lock();
-            if warm
-                .as_ref()
-                .is_some_and(|w| !w.backend.is_session_alive())
-            {
+            if warm.as_ref().is_some_and(|w| !w.backend.is_session_alive()) {
                 return warm.take();
             }
             return None;
         }
         let mut warm = self.warm.lock();
-        if warm
-            .as_ref()
-            .is_some_and(|w| w.last_used.elapsed() >= IDLE_SESSION_TTL || !w.backend.is_session_alive())
-        {
+        if warm.as_ref().is_some_and(|w| {
+            w.last_used.elapsed() >= IDLE_SESSION_TTL || !w.backend.is_session_alive()
+        }) {
             warm.take()
         } else {
             None
@@ -417,15 +413,17 @@ impl RdAgentService {
                 let (tracker, pos) = &mut *state;
                 let _ = release_all_inputs(session.backend.as_ref(), tracker, *pos);
             } else {
-                let _ = session.backend.send_input_event(ferryx_rd_proto::InputEvent {
-                    event_type: ferryx_rd_proto::InputEventType::Reset,
-                    x: 0.5,
-                    y: 0.5,
-                    key_code: 0,
-                    modifiers: ferryx_rd_proto::Modifiers::empty(),
-                    scroll_dx: 0.0,
-                    scroll_dy: 0.0,
-                });
+                let _ = session
+                    .backend
+                    .send_input_event(ferryx_rd_proto::InputEvent {
+                        event_type: ferryx_rd_proto::InputEventType::Reset,
+                        x: 0.5,
+                        y: 0.5,
+                        key_code: 0,
+                        modifiers: ferryx_rd_proto::Modifiers::empty(),
+                        scroll_dx: 0.0,
+                        scroll_dy: 0.0,
+                    });
             }
             if let Some(managed) = session.managed.take() {
                 managed.shutdown();
@@ -447,16 +445,17 @@ impl RdAgentService {
         outcome: Option<&str>,
         resolved_by: &str,
     ) -> Result<RdHandoffRecord, RdError> {
-        let status = match outcome.unwrap_or("completed").to_ascii_lowercase().as_str() {
-            "completed" | "done" => RdHandoffStatus::Completed,
-            "cancelled" | "canceled" => RdHandoffStatus::Cancelled,
-            other => {
-                return Err(RdError::new(
+        let status =
+            match outcome.unwrap_or("completed").to_ascii_lowercase().as_str() {
+                "completed" | "done" => RdHandoffStatus::Completed,
+                "cancelled" | "canceled" => RdHandoffStatus::Cancelled,
+                other => return Err(RdError::new(
                     "INVALID_REQUEST",
-                    format!("unsupported handoff outcome `{other}`; expected completed or cancelled"),
-                ))
-            }
-        };
+                    format!(
+                        "unsupported handoff outcome `{other}`; expected completed or cancelled"
+                    ),
+                )),
+            };
         let mut guard = self.handoff.lock();
         let Some(record) = guard.as_mut() else {
             return Err(RdError::new(
@@ -778,7 +777,8 @@ impl RdAgentService {
                         "only the desktop owner may resolve a pending handoff (resolve in Ferryx Desktop UI or local `ferryx-cli rd handoff done`)",
                     ));
                 }
-                let record = self.resolve_handoff(None, outcome.as_deref(), &caller.controller_label)?;
+                let record =
+                    self.resolve_handoff(None, outcome.as_deref(), &caller.controller_label)?;
                 Ok(json!({ "ok": true, "handoff": record }))
             }
             RdAgentOp::DriverClaim { ttl_secs } => {
@@ -1224,11 +1224,10 @@ impl RdAgentService {
         let this = Arc::clone(self);
         let host = Arc::clone(host);
         let caller = caller.clone();
-        let backend = ferryx_foundation::task::spawn_blocking(move || {
-            this.ensure_backend(&host, &caller)
-        })
-        .await
-        .map_err(|e| RdError::new("INTERNAL_ERROR", e.to_string()))??;
+        let backend =
+            ferryx_foundation::task::spawn_blocking(move || this.ensure_backend(&host, &caller))
+                .await
+                .map_err(|e| RdError::new("INTERNAL_ERROR", e.to_string()))??;
         if !backend.is_session_alive() {
             return Err(RdError::new(
                 "RD_SESSION_DISCONNECTED",

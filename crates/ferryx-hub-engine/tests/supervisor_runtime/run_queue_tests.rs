@@ -776,8 +776,9 @@ async fn a_start_refused_for_want_of_a_guard_waits_without_using_up_a_retry() {
 async fn a_launch_refused_for_want_of_a_guard_is_not_yet_and_the_same_agent_starts_later() {
     let mut f = fixture().await;
     let goal = admit(&f.pool, "m-1").await;
-    f.panes
-        .refuse_launches(Some(ferryx_hub_engine::supervisor::pane_host::GUARD_UNAVAILABLE));
+    f.panes.refuse_launches(Some(
+        ferryx_hub_engine::supervisor::pane_host::GUARD_UNAVAILABLE,
+    ));
 
     f.dispatcher.drain().await;
     next(&mut f.ended).await;
@@ -790,7 +791,12 @@ async fn a_launch_refused_for_want_of_a_guard_is_not_yet_and_the_same_agent_star
     .await
     .unwrap();
     assert_eq!(state, "stopped", "{failure:?}");
-    assert!(failure.as_deref().is_some_and(|why| why.starts_with(GUARD_WAIT)), "{failure:?}");
+    assert!(
+        failure
+            .as_deref()
+            .is_some_and(|why| why.starts_with(GUARD_WAIT)),
+        "{failure:?}"
+    );
     let waiting = goal_of(&f.pool, &goal).await.unwrap().unwrap();
     assert_eq!(waiting.run_state, RunState::Ready);
     assert!(f.runs.try_recv().is_err(), "nothing reached an agent");

@@ -885,7 +885,8 @@ mod outgoing_tests {
     #[test]
     fn a_reply_loses_markers_reasoning_and_scaffolding_and_silence_posts_nothing() {
         assert_eq!(
-            outgoing_text("<think>plan</think>Ok. [[measure [\"uptime\"] expect~\"up\"]]").as_deref(),
+            outgoing_text("<think>plan</think>Ok. [[measure [\"uptime\"] expect~\"up\"]]")
+                .as_deref(),
             Some("Ok.")
         );
         assert_eq!(outgoing_text("[SILENT]"), None);

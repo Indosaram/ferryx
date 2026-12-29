@@ -40,10 +40,10 @@ use super::admission::{self, AdmissionError, SubmitOutcome, SubmitWork};
 use super::app_work::{AppWorkTools, OwnerChannel};
 use super::{ChannelProvider, SupervisorRuntime};
 use crate::chat::session::SessionKey;
-use crate::supervisor::messages::Messages;
 use crate::report_gate::{self, Decision, Report, Salience};
-use crate::supervisor::scope::ConversationScope;
 use crate::storage::WriteTx;
+use crate::supervisor::messages::Messages;
+use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::session_tools::SessionTools;
 use crate::supervisor::work_call::{WorkToolHandler, WorkToolRejection, WorkToolRequest};
 
@@ -227,8 +227,18 @@ pub struct SystemTurns {
 }
 
 impl SystemTurns {
-    pub fn new(pool: SqlitePool, runtime: Arc<SupervisorRuntime>, route: Arc<Messages>, lead: String) -> Self {
-        Self { pool, runtime, route, lead }
+    pub fn new(
+        pool: SqlitePool,
+        runtime: Arc<SupervisorRuntime>,
+        route: Arc<Messages>,
+        lead: String,
+    ) -> Self {
+        Self {
+            pool,
+            runtime,
+            route,
+            lead,
+        }
     }
 
     /// One lane-event tick: every due batch goes to the supervisor's pane session as internal
@@ -309,7 +319,9 @@ pub async fn report(
         salience(urgent),
         reply.trim(),
     );
-    Ok(Some(report_gate::queue_in(conn, &target, &report, false).await?))
+    Ok(Some(
+        report_gate::queue_in(conn, &target, &report, false).await?,
+    ))
 }
 
 /// Queues the `event` batch of a system turn that failed, was stopped or whose outcome is not
@@ -419,7 +431,12 @@ pub async fn serve_without_engine(pool: SqlitePool, rt: Arc<SupervisorRuntime>, 
 
 /// The lane-event loop of a hub with its message route: every 5 s one [`SystemTurns::tick`].
 /// A hub without a route runs [`serve_without_engine`]; no batch ever runs a turn outside a pane.
-pub async fn serve(pool: SqlitePool, runtime: Arc<SupervisorRuntime>, route: Arc<Messages>, lead: String) {
+pub async fn serve(
+    pool: SqlitePool,
+    runtime: Arc<SupervisorRuntime>,
+    route: Arc<Messages>,
+    lead: String,
+) {
     let turns = SystemTurns::new(pool, runtime, route, lead);
     let mut ticks = tokio::time::interval(std::time::Duration::from_secs(5));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -739,7 +756,9 @@ pub mod tests {
             for (lead, urgent) in [(dm(), true), (home(), false)] {
                 let key = SessionKey::from_storage_key(&lead).expect("a session key");
                 let mut tx = pool.begin_write().await.unwrap();
-                report(&mut tx, &key, body, "결제 승인 확인했습니다", urgent).await.unwrap();
+                report(&mut tx, &key, body, "결제 승인 확인했습니다", urgent)
+                    .await
+                    .unwrap();
                 tx.commit().await.unwrap();
             }
             let decided: Vec<(String, String, String)> = sqlx::query_as(

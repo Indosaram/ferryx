@@ -205,12 +205,11 @@ impl DaemonServer {
                     };
                 }
             };
-            let source_machine_id = crate::remote::server::load_gateway_identity(Arc::clone(
-                &self.remote_state,
-            ))
-            .await
-            .ok()
-            .map(|id| id.machine_id);
+            let source_machine_id =
+                crate::remote::server::load_gateway_identity(Arc::clone(&self.remote_state))
+                    .await
+                    .ok()
+                    .map(|id| id.machine_id);
             let mutating = op.is_mutating();
             let payload = serde_json::json!({
                 "controllerId": controller_id,

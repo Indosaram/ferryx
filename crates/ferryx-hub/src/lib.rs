@@ -26,6 +26,8 @@ pub mod sync {
 // Layer 3: core domain engine (`ferryx-hub-engine`)
 #[cfg(feature = "hub-discord")]
 pub use ferryx_hub_engine::discord_voice;
+#[cfg(feature = "hub-discord")]
+pub use ferryx_hub_engine::voice_session;
 pub use ferryx_hub_engine::{
     autonomy, chat, chat_gate, commitments, config, control, cron, cron_exec, cron_pin,
     cron_presets, cron_remediate, fleet, goals, inbox, inbox_cards, inbox_mail, inbox_prefilter,
@@ -34,8 +36,6 @@ pub use ferryx_hub_engine::{
     report_adoption, report_feedback, report_gate, report_mutation, report_rules, schedule,
     secret_from_env, secretary, security, spend_guard, supervisor, usage, HubConfig,
 };
-#[cfg(feature = "hub-discord")]
-pub use ferryx_hub_engine::voice_session;
 
 pub mod lanes {
     pub use ferryx_hub_engine::lanes::*;

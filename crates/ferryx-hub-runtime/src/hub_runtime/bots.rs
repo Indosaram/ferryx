@@ -238,10 +238,17 @@ async fn owner_session(
     let done = if stop {
         route.stop_session(DEFAULT_SESSION, &owner).await
     } else {
-        route.start_session(DEFAULT_SESSION, &owner).await.map(|_| ())
+        route
+            .start_session(DEFAULT_SESSION, &owner)
+            .await
+            .map(|_| ())
     };
     done.map_err(|error| RequestFailure::new(&error.code, error.message))?;
-    tracing::info!(by, stop, "supervisor session stopped or started by the owner");
+    tracing::info!(
+        by,
+        stop,
+        "supervisor session stopped or started by the owner"
+    );
     let status = route
         .sessions()
         .status(DEFAULT_SESSION)

@@ -122,9 +122,13 @@ fn files(dir: &Path) -> Vec<(String, PathBuf)> {
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             let bot = if name == DEFAULT_FILE {
-                ferryx_hub::supervisor_home::SupervisorId::default().as_str().to_owned()
+                ferryx_hub::supervisor_home::SupervisorId::default()
+                    .as_str()
+                    .to_owned()
             } else {
-                name.strip_prefix(BOT_FILE_PREFIX)?.strip_suffix(".json")?.to_owned()
+                name.strip_prefix(BOT_FILE_PREFIX)?
+                    .strip_suffix(".json")?
+                    .to_owned()
             };
             Some((bot, entry.path()))
         })
@@ -141,7 +145,10 @@ where
 {
     let mut waiting = false;
     for (bot, path) in files(dir) {
-        waiting |= carry_file(&path, |request_id, text| hand(bot.clone(), request_id, text)).await;
+        waiting |= carry_file(&path, |request_id, text| {
+            hand(bot.clone(), request_id, text)
+        })
+        .await;
     }
     waiting
 }
@@ -167,7 +174,10 @@ where
             index += 1;
             continue;
         }
-        let request_id = record["entry"]["requestId"].as_str().unwrap_or_default().to_owned();
+        let request_id = record["entry"]["requestId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         let text = record["entry"]["prompt"]
             .as_str()
             .or_else(|| record["input"]["prompt"].as_str())
@@ -255,7 +265,11 @@ mod tests {
 
     fn outbox(dir: &Path, name: &str, records: Vec<Value>) -> PathBuf {
         let path = dir.join(name);
-        std::fs::write(&path, json!({ "version": 1, "records": records }).to_string()).unwrap();
+        std::fs::write(
+            &path,
+            json!({ "version": 1, "records": records }).to_string(),
+        )
+        .unwrap();
         path
     }
 
@@ -288,7 +302,12 @@ mod tests {
         })
         .await;
         assert!(waiting);
-        let order: Vec<String> = handed.lock().unwrap().iter().map(|(id, _)| id.clone()).collect();
+        let order: Vec<String> = handed
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
         assert_eq!(order, ["r1", "r2", "r3"]);
         let kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let kept: Vec<(&str, &str)> = kept["records"]
@@ -302,7 +321,15 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(kept, [("r0", "failed"), ("r2", "failed"), ("r3", "queued"), ("r4", "queued")]);
+        assert_eq!(
+            kept,
+            [
+                ("r0", "failed"),
+                ("r2", "failed"),
+                ("r3", "queued"),
+                ("r4", "queued")
+            ]
+        );
 
         // The holder is back: the rest goes, the refused ones stay, nothing waits any more.
         let waiting = carry_file(&path, |_, _| async { Handed::Delivered }).await;
@@ -315,7 +342,11 @@ mod tests {
     async fn every_bot_file_is_carried_and_removed_once_delivered() {
         let dir = tempfile::tempdir().unwrap();
         let default = outbox(dir.path(), DEFAULT_FILE, vec![record("d1", "queued", "hi")]);
-        let work = outbox(dir.path(), "chat-outbox-work.json", vec![record("w1", "queued", "yo")]);
+        let work = outbox(
+            dir.path(),
+            "chat-outbox-work.json",
+            vec![record("w1", "queued", "yo")],
+        );
         std::fs::write(dir.path().join("other.json"), "{}").unwrap();
         let handed = Mutex::new(Vec::new());
         let waiting = carry_dir(dir.path(), |bot, id, _| {
@@ -328,7 +359,10 @@ mod tests {
         handed.sort();
         assert_eq!(
             handed,
-            [("default".to_owned(), "d1".to_owned()), ("work".to_owned(), "w1".to_owned())]
+            [
+                ("default".to_owned(), "d1".to_owned()),
+                ("work".to_owned(), "w1".to_owned())
+            ]
         );
         assert!(!default.exists() && !work.exists());
     }
@@ -338,9 +372,15 @@ mod tests {
         let refused = |code: &str| {
             Ok(json!({ "status": 409, "body": { "error": { "code": code, "message": "m" } } }))
         };
-        assert_eq!(judge(Ok(json!({ "status": 200, "body": {} }))), Handed::Delivered);
+        assert_eq!(
+            judge(Ok(json!({ "status": 200, "body": {} }))),
+            Handed::Delivered
+        );
         assert_eq!(judge(refused("SUPERVISOR_STANDBY")), Handed::Wait);
-        assert_eq!(judge(Err(RequestFailure::new("HOLDER_UNREACHABLE", "x"))), Handed::Wait);
+        assert_eq!(
+            judge(Err(RequestFailure::new("HOLDER_UNREACHABLE", "x"))),
+            Handed::Wait
+        );
         assert_eq!(
             judge(refused("MESSAGE_TOO_LONG")),
             Handed::Refused("MESSAGE_TOO_LONG: m".to_owned())

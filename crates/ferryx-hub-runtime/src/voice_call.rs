@@ -972,9 +972,7 @@ pub async fn start_desktop_live_voice_session<
     };
 
     let executor: std::sync::Arc<dyn ferryx_hub::live_voice::session::LiveVoiceToolExecutor> =
-        std::sync::Arc::new(DesktopDaemonToolExecutor {
-            daemon_client,
-        });
+        std::sync::Arc::new(DesktopDaemonToolExecutor { daemon_client });
 
     let pending_config = std::sync::Arc::new(std::sync::Mutex::new(Some(session_config)));
     let (accepted_tx, mut accepted_rx) = tokio::sync::watch::channel(false);

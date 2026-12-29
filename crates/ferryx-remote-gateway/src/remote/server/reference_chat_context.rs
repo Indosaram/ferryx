@@ -897,7 +897,9 @@ pub async fn reference_chat_prompt_session(
     ReferenceChatPromptSession {
         jsonl: reference_chat_session_jsonl(state, identity).await,
         agent_status,
-        permissions: state.agent_events.permissions(&identity.target.target.backend_session_id),
+        permissions: state
+            .agent_events
+            .permissions(&identity.target.target.backend_session_id),
     }
 }
 
@@ -949,7 +951,9 @@ pub async fn reference_chat_prompt_session_for_screen(
     ReferenceChatPromptSession {
         jsonl: None,
         agent_status,
-        permissions: state.agent_events.permissions(&identity.target.target.backend_session_id),
+        permissions: state
+            .agent_events
+            .permissions(&identity.target.target.backend_session_id),
     }
 }
 
@@ -1071,9 +1075,11 @@ pub async fn reference_chat_blocked_prompt(
         Some(reference_prompts::ReferenceOpenPrompt::Card(prompt)) => {
             ReferencePromptProbe::Blocked(prompt.id)
         }
-        Some(reference_prompts::ReferenceOpenPrompt::Unreadable(_)) => ReferencePromptProbe::Unknown(
-            "a dialog is open that only the terminal can answer".to_string(),
-        ),
+        Some(reference_prompts::ReferenceOpenPrompt::Unreadable(_)) => {
+            ReferencePromptProbe::Unknown(
+                "a dialog is open that only the terminal can answer".to_string(),
+            )
+        }
         None => ReferencePromptProbe::Clear,
     }
 }

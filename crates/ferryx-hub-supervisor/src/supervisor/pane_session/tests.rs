@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::supervisor::core_tools::Registry;
 use crate::supervisor::ensure_identity;
@@ -40,9 +39,7 @@ pub(crate) async fn rig_on(pool: SqlitePool) -> Rig {
     );
     registry.install(Arc::new(router));
     let tools = PaneTools::new(pool.clone(), Arc::clone(&runtime), registry, root.0.clone())
-        .with_admission(Arc::new(move |principal| {
-            principal == MEMBER
-        }));
+        .with_admission(Arc::new(move |principal| principal == MEMBER));
     let (tools, _) = pane_tools::install(tools).await.unwrap();
     let host = Arc::new(FakeHost::default());
     let launcher = Arc::new(launcher(&pool, &dir, Arc::clone(&host)));
@@ -118,7 +115,10 @@ async fn a_failed_resume_starts_a_seeded_conversation() {
     assert_ne!(again.pane, first.pane);
     let launches = rig.host.state().launches.clone();
     let last = launches.last().unwrap();
-    assert!(last.resume.is_none(), "the fallback starts a new conversation");
+    assert!(
+        last.resume.is_none(),
+        "the fallback starts a new conversation"
+    );
     assert!(last.prompt.is_some(), "and seeds it");
 }
 
@@ -170,7 +170,10 @@ async fn a_webhook_session_runs_read_only_without_tools_and_never_resumes() {
     for launch in &launches {
         assert_eq!(launch.permission, Some(PanePermission::ReadOnly));
         assert!(launch.mcp_servers.is_empty(), "webhook text gets no tools");
-        assert!(launch.resume.is_none(), "a webhook session is never resumed");
+        assert!(
+            launch.resume.is_none(),
+            "a webhook session is never resumed"
+        );
         assert!(!launch.vault);
     }
 }
@@ -193,7 +196,10 @@ async fn a_webhook_session_is_refused_for_an_agent_without_a_read_only_launch() 
         .await
         .unwrap_err();
 
-    assert_eq!(refused.code, crate::supervisor::pane_host::AGENT_UNSUPPORTED);
+    assert_eq!(
+        refused.code,
+        crate::supervisor::pane_host::AGENT_UNSUPPORTED
+    );
     assert!(rig.host.state().launches.is_empty());
     let row = rig.sessions.load("webhook:ci").await.unwrap();
     assert_eq!(row.state, SessionState::Refused);

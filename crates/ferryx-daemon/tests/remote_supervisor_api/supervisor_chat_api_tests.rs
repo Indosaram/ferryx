@@ -337,10 +337,7 @@ async fn a_standby_serves_memory_locally() {
         .iter()
         .map(|op| op["op"].as_str().unwrap_or_default().to_owned())
         .collect();
-    assert_eq!(
-        names,
-["queryMemories", "putMemory", "forgetMemory"]
-    );
+    assert_eq!(names, ["queryMemories", "putMemory", "forgetMemory"]);
     gateway.stop().await;
 }
 
@@ -556,4 +553,3 @@ async fn supervisor_chat_routes_enforce_hosted_bot_and_never_touch_the_dispatche
     crate::hub_runtime::set_hosted_state_for_test(prev);
     gateway.stop().await;
 }
-

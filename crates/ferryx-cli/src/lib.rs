@@ -10,10 +10,10 @@
 mod bin_entry;
 pub mod browser_mcp;
 pub mod cli;
-pub mod rd_mcp;
 /// Front end of the remote desktop host, reached as `ferryx rd-host`.
 #[cfg(feature = "remote-desktop")]
 pub mod rd_host;
+pub mod rd_mcp;
 
 pub use bin_entry::main as bin_main;
 

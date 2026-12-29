@@ -532,8 +532,9 @@ async fn observe_entry(
         {
             let identity = reference_chat_identity(state, &target, Some(agent)).await;
             let session = reference_chat_prompt_session(state, &identity).await;
-            let detected = reference_prompts::reference_open_prompt(agent, &snapshot.text, &session.borrow())
-            .map(reference_prompts::ReferenceOpenPrompt::into_prompt);
+            let detected =
+                reference_prompts::reference_open_prompt(agent, &snapshot.text, &session.borrow())
+                    .map(reference_prompts::ReferenceOpenPrompt::into_prompt);
             // Two occurrences that both claim this pane, card and revision cannot be told apart, so
             // the read fails typed here rather than recording or settling either durable row.
             reference_prompts::reference_prompt_occurrence_after_restart(
@@ -4285,8 +4286,9 @@ pub async fn prompt_get(
         let session =
             reference_chat_prompt_session_for_screen(state, &identity, &agent, &snapshot.text)
                 .await;
-        let prompt = reference_prompts::reference_open_prompt(&agent, &snapshot.text, &session.borrow())
-            .map(reference_prompts::ReferenceOpenPrompt::into_prompt);
+        let prompt =
+            reference_prompts::reference_open_prompt(&agent, &snapshot.text, &session.borrow())
+                .map(reference_prompts::ReferenceOpenPrompt::into_prompt);
         let prompt = reference_prompts::reference_prompt_occurrence_after_restart(
             state,
             session_id,
@@ -5969,7 +5971,9 @@ impl TryFrom<DecisionAnswerWire> for DecisionAnswerBody {
     fn try_from(wire: DecisionAnswerWire) -> Result<Self, Self::Error> {
         let custom_text = wire.custom_text.filter(|text| !text.trim().is_empty());
         if wire.option_index.is_some() == custom_text.is_some() {
-            return Err("a decision answer is exactly one of optionIndex and a non-empty customText");
+            return Err(
+                "a decision answer is exactly one of optionIndex and a non-empty customText",
+            );
         }
         Ok(Self {
             prompt_id: wire.prompt_id,

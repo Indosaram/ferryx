@@ -62,9 +62,8 @@ async fn an_answer_needs_a_placeable_caller() {
     let origin = crate::daemon::supervisor_peer::identify(Some(std::process::id()));
     let (client, server_side) = tokio::io::duplex(64 * 1024);
     let handler = Arc::clone(&server);
-    let serving = tokio::spawn(async move {
-        handler.handle_client_with_origin(server_side, origin).await
-    });
+    let serving =
+        tokio::spawn(async move { handler.handle_client_with_origin(server_side, origin).await });
     let (read_half, mut write_half) = tokio::io::split(client);
     write_half
         .write_all(request_line(&server, &request).as_bytes())

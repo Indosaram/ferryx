@@ -50,7 +50,10 @@ fn ended(exit: PaneExit, at_ms: u64) -> Option<PaneEnded> {
 
 fn own_start() -> Option<u64> {
     let started = ferryx_foundation::util::process_start_time(std::process::id());
-    assert!(started.is_some(), "this test process has a readable start time");
+    assert!(
+        started.is_some(),
+        "this test process has a readable start time"
+    );
     started
 }
 
@@ -88,7 +91,9 @@ fn a_launch_with_the_agents_resume_arguments_resumes_that_conversation() {
 async fn a_crashed_pane_is_held_for_its_resume() {
     let dir = tempfile::tempdir().expect("tempdir");
     let panes = panes(&dir);
-    panes.write(&record("s-crash", "c-crash", None)).expect("write");
+    panes
+        .write(&record("s-crash", "c-crash", None))
+        .expect("write");
     let report = panes.boot(|_| false).await;
     assert_eq!(report.resumable, vec!["s-crash".to_owned()]);
     assert!(report.surviving.is_empty());
@@ -99,7 +104,9 @@ async fn a_crashed_pane_is_held_for_its_resume() {
 async fn a_pane_the_handover_passed_on_is_not_held() {
     let dir = tempfile::tempdir().expect("tempdir");
     let panes = panes(&dir);
-    panes.write(&record("s-live", "c-live", None)).expect("write");
+    panes
+        .write(&record("s-live", "c-live", None))
+        .expect("write");
     let report = panes.boot(|session| session == "s-live").await;
     assert_eq!(report, BootReport::default());
 }
@@ -128,7 +135,10 @@ async fn a_conversation_whose_process_still_runs_is_not_resumed() {
         .expect("write");
     let report = panes.boot(|_| false).await;
     assert_eq!(report.surviving, vec!["s-old".to_owned()]);
-    let refused = admit(&panes, &resume("c-alive")).await.err().expect("refused");
+    let refused = admit(&panes, &resume("c-alive"))
+        .await
+        .err()
+        .expect("refused");
     assert_eq!(code(&refused), ROLE_PANE_SURVIVOR);
 }
 
@@ -141,10 +151,16 @@ async fn a_conversation_is_resumed_once_at_a_time() {
         .await
         .expect("admitted")
         .expect("a role spawn");
-    let second = admit(&panes, &resume("c-twice")).await.err().expect("refused");
+    let second = admit(&panes, &resume("c-twice"))
+        .await
+        .err()
+        .expect("refused");
     assert_eq!(code(&second), ROLE_PANE_CLAIMED);
     drop(first);
-    assert!(admit(&panes, &resume("c-twice")).await.expect("admitted").is_some());
+    assert!(admit(&panes, &resume("c-twice"))
+        .await
+        .expect("admitted")
+        .is_some());
 }
 
 #[tokio::test]
@@ -194,8 +210,10 @@ async fn off_the_lease_only_this_daemons_job_pane_starts() {
     let panes = panes(&dir);
     pause_role_spawns();
     // The scheduler inside this daemon opens the pane of a job assigned to this computer.
-    let job =
-        from_this_daemon(hub_launch(panes.admit(Some(&fresh()), Some(LaunchRole::Job)))).await;
+    let job = from_this_daemon(hub_launch(
+        panes.admit(Some(&fresh()), Some(LaunchRole::Job)),
+    ))
+    .await;
     // Every other role pane is the supervisor's, even when this daemon asks for it.
     let mut others = Vec::new();
     for role in [LaunchRole::Supervisor, LaunchRole::Channel] {
@@ -216,7 +234,10 @@ async fn off_the_lease_only_this_daemons_job_pane_starts() {
         .map(RoleSpawn::check_lease);
     resume_role_spawns();
     assert!(job.expect("the job pane is admitted").is_some());
-    assert!(matches!(late, Some(Ok(()))), "a job pane does not depend on the lease");
+    assert!(
+        matches!(late, Some(Ok(()))),
+        "a job pane does not depend on the lease"
+    );
     for refused in others {
         assert_eq!(code(&refused.expect("refused")), ROLE_PANE_STANDBY);
     }
@@ -227,7 +248,10 @@ async fn off_the_lease_only_this_daemons_job_pane_starts() {
 fn only_this_daemons_own_process_is_this_daemon() {
     use crate::daemon::supervisor_peer::{PeerOrigin, PeerProcess};
     let own = std::process::id();
-    assert!(is_this_daemon(PeerOrigin::Process(PeerProcess { pid: own, start: 0 })));
+    assert!(is_this_daemon(PeerOrigin::Process(PeerProcess {
+        pid: own,
+        start: 0
+    })));
     assert!(!is_this_daemon(PeerOrigin::Process(PeerProcess {
         pid: own.wrapping_add(1),
         start: 0,
@@ -245,7 +269,9 @@ async fn a_connection_from_this_process_is_this_daemon_on_unix() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("daemon.sock");
     let listener = tokio::net::UnixListener::bind(&path).expect("bind");
-    let _client = tokio::net::UnixStream::connect(&path).await.expect("connect");
+    let _client = tokio::net::UnixStream::connect(&path)
+        .await
+        .expect("connect");
     let (accepted, _) = listener.accept().await.expect("accept");
     let pid = crate::daemon::supervisor_peer::peer_pid(accepted.as_raw_fd());
     let origin = tokio::task::spawn_blocking(move || crate::daemon::supervisor_peer::identify(pid))
@@ -259,9 +285,13 @@ async fn a_connection_from_this_process_is_this_daemon_on_unix() {
 #[cfg(windows)]
 #[tokio::test]
 async fn a_connection_from_this_process_is_this_daemon_on_windows() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
     let address = listener.local_addr().expect("address");
-    let _client = tokio::net::TcpStream::connect(address).await.expect("connect");
+    let _client = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
     let (accepted, peer) = listener.accept().await.expect("accept");
     let listening = accepted.local_addr().expect("local address");
     let origin = tokio::task::spawn_blocking(move || {
@@ -288,7 +318,10 @@ fn an_unsure_owner_lookup_is_not_this_daemon() {
     };
     let own = std::process::id();
     assert_eq!(owning_pid(&[row(own)], peer, listening), Some(own));
-    assert_eq!(owning_pid(&[row(own), row(own.wrapping_add(1))], peer, listening), None);
+    assert_eq!(
+        owning_pid(&[row(own), row(own.wrapping_add(1))], peer, listening),
+        None
+    );
     assert!(!is_this_daemon(PeerOrigin::TokenAuthenticated));
     assert!(!is_this_daemon(PeerOrigin::Unknown));
 }
@@ -298,7 +331,9 @@ async fn a_resume_takes_the_session_of_the_pane_it_replaces() {
     let _alone = ADMIT.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let panes = panes(&dir);
-    panes.write(&record("s-old", "c-move", None)).expect("write");
+    panes
+        .write(&record("s-old", "c-move", None))
+        .expect("write");
     assert_eq!(panes.resume_session_id(Some(&resume("c-move"))).await, None);
     assert_eq!(
         hub_launch(panes.resume_session_id(Some(&resume("c-move")))).await,
@@ -337,7 +372,10 @@ async fn a_pane_that_ends_loses_its_record_and_its_reported_conversation_is_kept
     panes.write(&first).expect("write");
     panes.bind("s-bind", "claude", "c-later").expect("bind");
     assert_eq!(
-        panes.read("s-bind").expect("read").and_then(|r| r.conversation),
+        panes
+            .read("s-bind")
+            .expect("read")
+            .and_then(|r| r.conversation),
         Some("c-later".to_owned())
     );
     panes.ended("s-bind");
@@ -449,7 +487,9 @@ async fn a_backoff_refuses_the_resume_and_a_closed_pane_leaves_nothing_to_resume
     panes.write(&exited).expect("write");
     let refused = admit(&panes, &resume("c-b")).await.err().expect("backoff");
     assert_eq!(code(&refused), ROLE_PANE_BACKOFF);
-    assert!(ferryx_foundation::role_pane_codes::resume_later(&code(&refused)));
+    assert!(ferryx_foundation::role_pane_codes::resume_later(&code(
+        &refused
+    )));
     panes.ended("s-b");
     assert!(panes.read("s-b").expect("read").is_none());
 }
@@ -465,6 +505,8 @@ async fn a_second_unknown_exit_is_refused_and_its_conversation_dropped() {
     panes.write(&unknown).expect("write");
     let refused = admit(&panes, &resume("c-u2")).await.err().expect("refused");
     assert_eq!(code(&refused), ROLE_PANE_UNKNOWN_EXIT);
-    assert!(!ferryx_foundation::role_pane_codes::resume_later(&code(&refused)));
+    assert!(!ferryx_foundation::role_pane_codes::resume_later(&code(
+        &refused
+    )));
     assert!(panes.read("s-u2").expect("read").is_none());
 }

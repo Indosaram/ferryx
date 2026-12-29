@@ -73,8 +73,8 @@ use super::{
     RunState, SupervisorError, SupervisorGoal, SupervisorRuntime, DISPATCH_COLUMNS,
 };
 use crate::agent_control::{
-    AgentControl, AgentOp, Delivery, StartReceipt, WorkerSend, LANE_LAUNCH_HELD,
-    RECEIPT_MISMATCH, STALE_SUPERVISOR_FENCE, SUPERVISOR_NOT_HOLDER,
+    AgentControl, AgentOp, Delivery, StartReceipt, WorkerSend, LANE_LAUNCH_HELD, RECEIPT_MISMATCH,
+    STALE_SUPERVISOR_FENCE, SUPERVISOR_NOT_HOLDER,
 };
 use crate::goals::types::{GoalMode, SendOutcome};
 use crate::paired_lane::{HostReach, HostRefusal, PAIRED_HOST_UNREACHABLE};

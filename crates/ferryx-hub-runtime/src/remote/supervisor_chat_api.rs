@@ -76,10 +76,7 @@ pub fn dispatch_for_test(dispatch: Option<Arc<dyn DeviceDispatch>>) {
     TEST_DISPATCH.with(|slot| *slot.borrow_mut() = dispatch);
 }
 
-fn dispatcher(
-    state: &Arc<RemoteGatewayState>,
-    device_id: &str,
-) -> Arc<dyn DeviceDispatch> {
+fn dispatcher(state: &Arc<RemoteGatewayState>, device_id: &str) -> Arc<dyn DeviceDispatch> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(seam) = TEST_DISPATCH.with(|slot| slot.borrow().clone()) {
         return seam;
@@ -284,7 +281,12 @@ pub async fn http_chat_turn_retired(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Response {
-    retired(&state, &headers, ferryx_hub::supervisor_chat::ops::turn_retired()).await
+    retired(
+        &state,
+        &headers,
+        ferryx_hub::supervisor_chat::ops::turn_retired(),
+    )
+    .await
 }
 
 /// An older app's send (`POST .../threads/{id}/turns`): `410 INVALID_REQUEST` with a
@@ -293,7 +295,12 @@ pub async fn http_chat_send_retired(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Response {
-    retired(&state, &headers, ferryx_hub::supervisor_chat::ops::turn_not_sent()).await
+    retired(
+        &state,
+        &headers,
+        ferryx_hub::supervisor_chat::ops::turn_not_sent(),
+    )
+    .await
 }
 
 /// An older app's outbox routes (`GET /api/v1/supervisor/chat/outbox`,
@@ -302,7 +309,12 @@ pub async fn http_chat_outbox_retired(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Response {
-    retired(&state, &headers, ferryx_hub::supervisor_chat::ops::no_outbox()).await
+    retired(
+        &state,
+        &headers,
+        ferryx_hub::supervisor_chat::ops::no_outbox(),
+    )
+    .await
 }
 
 /// The device is admitted as for a read, then given `answer` without the request being read or a

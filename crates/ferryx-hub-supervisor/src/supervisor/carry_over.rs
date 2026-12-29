@@ -310,7 +310,8 @@ fn private_place(adapter: &str, channel: Option<&str>) -> bool {
     let Some(channel) = channel.filter(|channel| !channel.is_empty()) else {
         return false;
     };
-    crate::chat::adapter::adapter_for(adapter).is_some_and(|messenger| messenger.is_private(channel))
+    crate::chat::adapter::adapter_for(adapter)
+        .is_some_and(|messenger| messenger.is_private(channel))
 }
 
 /// The request id an owner request keeps: the app's own id, else the adapter's message id.
@@ -468,11 +469,13 @@ impl Plan {
                 // Not carried into any session: an open request of a shared channel would need
                 // that channel's session, which the stored row does not name. It is not run again
                 // either; its conversation is told so.
-                if let Some(key) = origin_of(&request.adapter, channel, request.thread_id.as_deref())
-                    .and_then(|origin| match origin.reply {
-                        Reply::Messenger { session } => Some(session),
-                        _ => None,
-                    })
+                if let Some(key) =
+                    origin_of(&request.adapter, channel, request.thread_id.as_deref()).and_then(
+                        |origin| match origin.reply {
+                            Reply::Messenger { session } => Some(session),
+                            _ => None,
+                        },
+                    )
                 {
                     let text = reply_text(MessageState::Uncertain, None, Some(&upgraded_note()));
                     self.notices.push((key, text));
@@ -573,20 +576,14 @@ impl Plan {
                 );
                 continue;
             };
-            let options: Vec<QuestionOption> = match serde_json::from_str(&question.options_json)
-            {
+            let options: Vec<QuestionOption> = match serde_json::from_str(&question.options_json) {
                 Ok(options) => options,
                 Err(_) => {
                     self.leave(what, "its options are unreadable; it stays open");
                     continue;
                 }
             };
-            let asked = questions::render(
-                &question.question_id,
-                &question.missing,
-                &options,
-                None,
-            );
+            let asked = questions::render(&question.question_id, &question.missing, &options, None);
             let title = question.title.unwrap_or_default();
             self.push(Planned {
                 request_id: question.question_id.clone(),
@@ -840,7 +837,10 @@ async fn insert(
         .transpose()
         .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
     let told = matches!(message.kind, "request")
-        && matches!(message.state, MessageState::Uncertain | MessageState::Failed);
+        && matches!(
+            message.state,
+            MessageState::Uncertain | MessageState::Failed
+        );
     let post_state = match (&message.origin.reply, message.state) {
         (Reply::Silent, _) => "none",
         (_, MessageState::Accepted) => "pending",

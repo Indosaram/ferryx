@@ -111,18 +111,22 @@ fn registered<'a>(harnesses: &'a [HarnessInfo], id: &str) -> Result<&'a HarnessI
 /// Removes the limits of `agent` for `account`, also those saved under an earlier harness id that
 /// reads as `agent` ([`pane_agent`]).
 async fn remove_limits(pool: &SqlitePool, agent: &str, account: &str) -> Result<()> {
-    let stored: Vec<String> = sqlx::query_scalar(
-        "SELECT harness_id FROM supervisor_harness_limits WHERE account_id = ?",
-    )
-    .bind(account)
-    .fetch_all(pool)
-    .await?;
-    for harness in stored.into_iter().filter(|harness| pane_agent(harness) == agent) {
-        sqlx::query("DELETE FROM supervisor_harness_limits WHERE harness_id = ? AND account_id = ?")
-            .bind(&harness)
+    let stored: Vec<String> =
+        sqlx::query_scalar("SELECT harness_id FROM supervisor_harness_limits WHERE account_id = ?")
             .bind(account)
-            .execute(pool)
+            .fetch_all(pool)
             .await?;
+    for harness in stored
+        .into_iter()
+        .filter(|harness| pane_agent(harness) == agent)
+    {
+        sqlx::query(
+            "DELETE FROM supervisor_harness_limits WHERE harness_id = ? AND account_id = ?",
+        )
+        .bind(&harness)
+        .bind(account)
+        .execute(pool)
+        .await?;
     }
     Ok(())
 }

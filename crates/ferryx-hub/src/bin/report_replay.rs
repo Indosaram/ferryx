@@ -512,12 +512,9 @@ async fn admit(
             if !final_answer {
                 return Ok(("internal".to_owned(), None));
             }
-            let queued = ferryx_hub::chat::reply::enqueue_reply(
-                &mut *pool.acquire().await?,
-                &session,
-                text,
-            )
-            .await?;
+            let queued =
+                ferryx_hub::chat::reply::enqueue_reply(&mut *pool.acquire().await?, &session, text)
+                    .await?;
             return Ok(match queued {
                 Some(id) => ("sent".to_owned(), Some(id)),
                 None => ("empty".to_owned(), None),

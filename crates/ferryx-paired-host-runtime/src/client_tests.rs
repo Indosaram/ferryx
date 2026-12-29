@@ -3164,9 +3164,15 @@ fn rd_agent_error_envelopes_preserve_typed_rd_codes_through_projection() {
         (reqwest::StatusCode::CONFLICT, "RD_DRIVER_EXPIRED"),
         (reqwest::StatusCode::CONFLICT, "RD_HANDOFF_ACTIVE"),
         (reqwest::StatusCode::FORBIDDEN, "RD_PERMISSION_DENIED"),
-        (reqwest::StatusCode::PAYLOAD_TOO_LARGE, "RD_SCREENSHOT_TOO_LARGE"),
+        (
+            reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+            "RD_SCREENSHOT_TOO_LARGE",
+        ),
         (reqwest::StatusCode::SERVICE_UNAVAILABLE, "RD_NO_DISPLAY"),
-        (reqwest::StatusCode::SERVICE_UNAVAILABLE, "RD_SESSION_DISCONNECTED"),
+        (
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "RD_SESSION_DISCONNECTED",
+        ),
     ] {
         let envelope = m::ErrorEnvelope {
             error: m::MachineError {

@@ -1266,11 +1266,24 @@ mod tests {
     #[tokio::test]
     async fn an_overdue_promise_made_on_telegram_is_followed_up_in_that_chat_without_slack() {
         let pool = crate::storage::memory().await.unwrap();
-        let chat = crate::chat::session::SessionKey::new("telegram", None::<String>, "42", None::<String>, "owner");
+        let chat = crate::chat::session::SessionKey::new(
+            "telegram",
+            None::<String>,
+            "42",
+            None::<String>,
+            "owner",
+        );
         let past = chrono::Utc::now() - chrono::Duration::hours(2);
-        crate::commitments::record(&pool, &chat.storage_key(), "outbox:7", "report the deploy", past, None)
-            .await
-            .unwrap();
+        crate::commitments::record(
+            &pool,
+            &chat.storage_key(),
+            "outbox:7",
+            "report the deploy",
+            past,
+            None,
+        )
+        .await
+        .unwrap();
         super::sweep_commitments(&pool, chrono::Utc::now()).await;
         let queued: Vec<(String, String)> =
             sqlx::query_as("SELECT session_key, platform FROM chat_outbox")
@@ -1283,7 +1296,14 @@ mod tests {
     #[test]
     fn a_commitment_of_an_older_build_still_names_its_slack_thread() {
         let key = crate::commitments::conversation_of("C1:1.0");
-        assert_eq!((key.platform.as_str(), key.channel_id.as_str(), key.thread_id.as_deref()), ("slack", "C1", Some("1.0")));
+        assert_eq!(
+            (
+                key.platform.as_str(),
+                key.channel_id.as_str(),
+                key.thread_id.as_deref()
+            ),
+            ("slack", "C1", Some("1.0"))
+        );
     }
 
     use super::*;

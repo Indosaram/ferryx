@@ -1487,11 +1487,18 @@ mod tests {
 
     #[test]
     fn agent_presence_agrees_with_detect_agents() {
-        for name in [if cfg!(windows) { "cmd" } else { "sh" }, "definitely-not-a-real-binary-xyz"] {
+        for name in [
+            if cfg!(windows) { "cmd" } else { "sh" },
+            "definitely-not-a-real-binary-xyz",
+        ] {
             let listed = detect_agents(&[name.to_owned()])[0].available;
             let presence = agent_presence(name);
             assert_eq!(presence == AgentPresence::Found, listed, "{name}");
-            assert_ne!(presence == AgentPresence::Missing, listed || login_path_unknown(), "{name}");
+            assert_ne!(
+                presence == AgentPresence::Missing,
+                listed || login_path_unknown(),
+                "{name}"
+            );
         }
     }
 

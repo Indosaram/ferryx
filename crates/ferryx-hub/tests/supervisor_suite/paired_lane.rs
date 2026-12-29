@@ -6,9 +6,7 @@ use std::sync::Arc;
 
 use sqlx::SqlitePool;
 
-use ferryx_hub::agent_control::{
-    pty_run_id, AgentOp, RecordingControl, LOCAL_HOST_ID,
-};
+use ferryx_hub::agent_control::{pty_run_id, AgentOp, RecordingControl, LOCAL_HOST_ID};
 use ferryx_hub::goals::contract::RequirementSpec;
 use ferryx_hub::goals::types::SendOutcome;
 use ferryx_hub::paired_lane::{
@@ -504,7 +502,9 @@ impl PairedLaneHost for ActingHost {
         checkout: &str,
         lane_key: &str,
     ) -> Result<ferryx_hub::paired_lane::RemoteWorktree, HostRefusal> {
-        self.inner.create_worktree(host_id, checkout, lane_key).await
+        self.inner
+            .create_worktree(host_id, checkout, lane_key)
+            .await
     }
 
     async fn launch_agent_pane(
@@ -591,7 +591,10 @@ async fn an_owner_pause_between_claim_and_transmit_sends_nothing() {
         matches!(drained.as_slice(), [DispatchResult::Released { code, .. }] if code == "SUPERSEDED"),
         "{drained:?}"
     );
-    assert!(sends(&control).is_empty(), "a paused goal is never transmitted to");
+    assert!(
+        sends(&control).is_empty(),
+        "a paused goal is never transmitted to"
+    );
     assert_eq!(dispatch_state(&pool, &request_id).await, "released");
     let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
     assert_eq!(goal.run_state, RunState::Paused);
@@ -653,12 +656,18 @@ async fn a_lane_held_after_its_pane_opened_binds_the_pane_and_types_nothing() {
         ),
         "{drained:?}"
     );
-    assert!(sends(&control).is_empty(), "nothing is typed into a held pane");
+    assert!(
+        sends(&control).is_empty(),
+        "nothing is typed into a held pane"
+    );
     assert_eq!(dispatch_state(&pool, &request_id).await, "released");
     assert_eq!(
         goal_of(&pool, &goal_id).await.unwrap().unwrap().run_state,
         RunState::AwaitingOwner
     );
-    let binding = execution_binding_of(&pool, &goal_id).await.unwrap().unwrap();
+    let binding = execution_binding_of(&pool, &goal_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(binding.provider_session_id.as_deref(), Some("remote-pane"));
 }

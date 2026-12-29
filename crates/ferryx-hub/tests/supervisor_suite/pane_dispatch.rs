@@ -62,7 +62,9 @@ pub(super) async fn bind_ready(pool: &SqlitePool, host: &str, pane: &str) {
     .await
     .unwrap();
     for (goal_id, generation) in unbound {
-        attach_session(pool, &goal_id, generation, pane).await.unwrap();
+        attach_session(pool, &goal_id, generation, pane)
+            .await
+            .unwrap();
     }
 }
 

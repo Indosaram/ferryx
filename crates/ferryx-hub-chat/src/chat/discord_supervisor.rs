@@ -256,7 +256,14 @@ pub async fn handle(pool: &SqlitePool, message: OwnerMessage<'_>) -> Handled {
             Handled::Refused
         }
         Route::Supervisor => {
-            submit(pool, inbound, message.facts.clone(), &message.files, &message_id).await
+            submit(
+                pool,
+                inbound,
+                message.facts.clone(),
+                &message.files,
+                &message_id,
+            )
+            .await
         }
     }
 }
@@ -266,13 +273,7 @@ async fn command(pool: &SqlitePool, inbound: &Inbound, message_id: &str) -> Opti
     let principal = owner_principal(pool).await;
     let thread = Some((inbound.channel_id.as_str(), message_id));
     let held = crate::supervisor::owner_commands::hold_questions(&inbound.text);
-    let reply = owner_turn::hub_command(
-        pool,
-        thread,
-        principal.as_deref(),
-        &inbound.text,
-    )
-    .await;
+    let reply = owner_turn::hub_command(pool, thread, principal.as_deref(), &inbound.text).await;
     drop(held);
     if reply.is_some() {
         // A stopped turn may have given a question back while the command was on its way.
@@ -300,9 +301,10 @@ async fn submit(
         post(pool, inbound, owner_turn::NO_OWNER_NOTICE).await;
         return Handled::Refused;
     };
-    let channel = inbound.guild_id.as_deref().map(|guild| {
-        super::intake::channel_address(PLATFORM, Some(guild), &inbound.channel_id)
-    });
+    let channel = inbound
+        .guild_id
+        .as_deref()
+        .map(|guild| super::intake::channel_address(PLATFORM, Some(guild), &inbound.channel_id));
     let cwd = match channel {
         Some(_) => match super::intake::channel_folder(
             pool,
@@ -323,7 +325,10 @@ async fn submit(
     let text = super::intake::with_context(
         prompt(inbound, &facts),
         facts.replied.as_ref().and_then(|replied| {
-            super::intake::quoted_context("the older message this replies to", std::slice::from_ref(replied))
+            super::intake::quoted_context(
+                "the older message this replies to",
+                std::slice::from_ref(replied),
+            )
         }),
     );
     let text = match super::adapter::adapter_for(PLATFORM) {
@@ -332,8 +337,11 @@ async fn submit(
     };
     let title = match &channel {
         Some(address) => {
-            super::intake::new_channel_title(address, super::discord::channel_name(&inbound.channel_id))
-                .await
+            super::intake::new_channel_title(
+                address,
+                super::discord::channel_name(&inbound.channel_id),
+            )
+            .await
         }
         None => None,
     };
@@ -391,11 +399,7 @@ pub async fn resume(
 
 /// A message addressed to a lane pane: it keeps its routing, and the owner is told where it
 /// went, or why it did not get there and what to do about it.
-async fn lane(
-    pool: &SqlitePool,
-    message: &OwnerMessage<'_>,
-    pane: &str,
-) -> Handled {
+async fn lane(pool: &SqlitePool, message: &OwnerMessage<'_>, pane: &str) -> Handled {
     let inbound = message.inbound;
     let language = OwnerLanguage::detect(&inbound.text);
     let routed = super::router::route_inbound(
@@ -442,4 +446,3 @@ pub fn lane_ack(language: OwnerLanguage, pane: &str, error: Option<&str>) -> Str
         }
     }
 }
-

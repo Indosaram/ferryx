@@ -509,7 +509,10 @@ mod orientation {
 
     impl Owned {
         fn new(object: Ref) -> Self {
-            assert!(!object.is_null(), "a Core Graphics or ImageIO call returned nothing");
+            assert!(
+                !object.is_null(),
+                "a Core Graphics or ImageIO call returned nothing"
+            );
             Self(object)
         }
     }
@@ -646,7 +649,11 @@ mod orientation {
         // owned by the guards for the rest of the block.
         let (image, width, height) = unsafe {
             let source = Owned::new(CGImageSourceCreateWithData(&data, std::ptr::null()));
-            let image = Owned::new(CGImageSourceCreateImageAtIndex(source.0, 0, std::ptr::null()));
+            let image = Owned::new(CGImageSourceCreateImageAtIndex(
+                source.0,
+                0,
+                std::ptr::null(),
+            ));
             let (width, height) = (CGImageGetWidth(image.0), CGImageGetHeight(image.0));
             (image, width, height)
         };
@@ -705,7 +712,12 @@ mod orientation {
                 let png = super::convert::to_readable(&photo, u64::MAX)
                     .unwrap_or_else(|| panic!("{what}: not converted"));
                 assert_eq!(png.extension, "png", "{what}");
-                assert_upright(&png.bytes, orientation, Some(corner), &format!("{what} as PNG"));
+                assert_upright(
+                    &png.bytes,
+                    orientation,
+                    Some(corner),
+                    &format!("{what} as PNG"),
+                );
                 // Below the PNG's size the JPEG attempts are made; the smallest comes back.
                 let limit = png.bytes.len() as u64 - 1;
                 let jpeg = super::convert::to_readable(&photo, limit)

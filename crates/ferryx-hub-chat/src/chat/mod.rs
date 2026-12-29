@@ -10,9 +10,9 @@ pub mod intake;
 pub mod notice_reply;
 #[cfg(feature = "hub-slack")]
 pub mod report_claims;
-pub mod slack;
 #[cfg(feature = "hub-slack")]
 pub mod retry_card;
+pub mod slack;
 #[cfg(feature = "hub-slack")]
 pub mod slack_backfill;
 #[cfg(feature = "hub-slack")]
@@ -27,9 +27,9 @@ pub mod slack_turn;
 pub mod slack_web;
 pub mod slash;
 pub mod telegram;
+pub mod turn_signs;
 #[cfg(feature = "hub-slack")]
 pub mod turn_status;
-pub mod turn_signs;
 pub mod work_tools;
 
 /// Every messenger of this build, the home platform of a hub that names none first.

@@ -244,7 +244,6 @@ pub struct AgentCore {
     catalogs: tokio::sync::Mutex<HashMap<String, (tokio::time::Instant, Vec<ListedModel>)>>,
 }
 
-
 impl AgentCore {
     pub fn new(
         pool: SqlitePool,
@@ -617,9 +616,7 @@ impl SupervisorCore for AgentCore {
                     let request = self.judgment(&choice, prompt);
                     let id = request.run_id.clone();
                     match self.host.run(request).await {
-                        Ok(receiver) => {
-                            self.collect(&key, &id, receiver, deadline, &mut log).await
-                        }
+                        Ok(receiver) => self.collect(&key, &id, receiver, deadline, &mut log).await,
                         Err(error) => {
                             let failed = Failure::before(error);
                             Err(Failure {
@@ -847,7 +844,11 @@ mod tests {
                 mcp: true,
                 ..HarnessInfo::default()
             };
-            Ok(vec![info("down", false), info("up", true), info("other", true)])
+            Ok(vec![
+                info("down", false),
+                info("up", true),
+                info("other", true),
+            ])
         }
         async fn run(&self, request: RunRequest) -> Result<mpsc::Receiver<RunEvent>> {
             self.requests.lock().expect("lock").push(request.clone());
@@ -974,7 +975,10 @@ mod tests {
         }
         assert_eq!(
             recorded(&core).await,
-            [("decision".into(), "ok".into()), ("decision".into(), "ok".into())]
+            [
+                ("decision".into(), "ok".into()),
+                ("decision".into(), "ok".into())
+            ]
         );
     }
 
@@ -990,7 +994,10 @@ mod tests {
             .await
             .expect_err("a question is no verdict");
         assert!(error.to_string().contains("asked a question"), "{error}");
-        assert_eq!(recorded(&core).await, [("decision".into(), "failed".into())]);
+        assert_eq!(
+            recorded(&core).await,
+            [("decision".into(), "failed".into())]
+        );
     }
 
     #[tokio::test]
@@ -1015,7 +1022,10 @@ mod tests {
             .expect_err("timeout");
         assert_eq!(error.code(), Some(TURN_TIMED_OUT));
         assert_eq!(host.stopped.lock().expect("lock").len(), 1);
-        assert_eq!(recorded(&core).await, [("decision".into(), "timeout".into())]);
+        assert_eq!(
+            recorded(&core).await,
+            [("decision".into(), "timeout".into())]
+        );
     }
 
     #[tokio::test]

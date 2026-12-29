@@ -349,7 +349,13 @@ async fn sessions_list_snapshots_and_the_board_and_actions_reach_the_pane() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, _) = call(&app, "POST", "/sessions/local/a/interrupt", "").await;
     assert_eq!(status, StatusCode::OK);
-    let (status, _) = call(&app, "POST", "/sessions/local/a/answer", r#"{"text":"2","request":"prompt-1","screenRevision":"r9"}"#).await;
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/sessions/local/a/answer",
+        r#"{"text":"2","request":"prompt-1","screenRevision":"r9"}"#,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let (status, _) = call(
         &app,

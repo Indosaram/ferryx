@@ -74,9 +74,7 @@ pub fn occupant(
             Some(named) if !sessions.session_agent_released(session_id) => PaneOccupant::Named {
                 registry: named.to_string(),
             },
-            _ if !held && !sessions.session_agent_released(session_id) => {
-                PaneOccupant::Unverified
-            }
+            _ if !held && !sessions.session_agent_released(session_id) => PaneOccupant::Unverified,
             _ => PaneOccupant::Shell,
         },
     }

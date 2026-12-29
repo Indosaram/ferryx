@@ -198,7 +198,9 @@ mod tests {
     #[test]
     fn an_account_stopped_at_a_sign_in_screen_is_named_before_a_run() {
         use crate::agent_accounts::probe_claude::INTERACTIVE_PROMPT_REQUIRED;
-        use crate::agent_accounts::{AccountProvider, QuotaSnapshot, QuotaStatus, UpsertAccountRequest};
+        use crate::agent_accounts::{
+            AccountProvider, QuotaSnapshot, QuotaStatus, UpsertAccountRequest,
+        };
         let dir = tempfile::tempdir().unwrap();
         let store = AgentAccountStore::new(dir.path());
         let account = UpsertAccountRequest {

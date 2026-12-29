@@ -966,11 +966,7 @@ pub struct Telegram {
 }
 
 impl Telegram {
-    pub fn new(
-        pool: SqlitePool,
-        control: Arc<dyn AgentControl>,
-        owner_id: &str,
-    ) -> Self {
+    pub fn new(pool: SqlitePool, control: Arc<dyn AgentControl>, owner_id: &str) -> Self {
         Self {
             pool,
             control,
@@ -1042,7 +1038,9 @@ impl Telegram {
                 // posted is not in the session's conversation, and "fix it" must say what.
                 let replied = reply_to.as_ref().map(|replied| {
                     let author = match replied.from_id {
-                        Some(id) if id.to_string() == bot => super::intake::OWN_POST_AUTHOR.to_owned(),
+                        Some(id) if id.to_string() == bot => {
+                            super::intake::OWN_POST_AUTHOR.to_owned()
+                        }
                         Some(id) => format!("user {id}"),
                         None => "someone".to_owned(),
                     };
@@ -1100,8 +1098,13 @@ impl Telegram {
         else {
             return false;
         };
-        match crate::report_feedback::binding_for_thread(&self.pool, PLATFORM, &message.chat, notice)
-            .await
+        match crate::report_feedback::binding_for_thread(
+            &self.pool,
+            PLATFORM,
+            &message.chat,
+            notice,
+        )
+        .await
         {
             Ok(binding) => binding.is_some(),
             Err(error) => {
@@ -1122,13 +1125,8 @@ impl Telegram {
             .as_deref()
             .map(|replied| (message.chat.as_str(), replied));
         let held = crate::supervisor::owner_commands::hold_questions(&message.text);
-        let reply = owner_turn::hub_command(
-            &self.pool,
-            thread,
-            principal.as_deref(),
-            &message.text,
-        )
-        .await;
+        let reply =
+            owner_turn::hub_command(&self.pool, thread, principal.as_deref(), &message.text).await;
         drop(held);
         if reply.is_some() {
             // A stopped turn may have given a question back while the command was on its way.
@@ -1148,26 +1146,37 @@ impl Telegram {
             Accepted::Done(handled)
         };
         if let Some(reply) = self.command(message).await {
-            super::intake::answer(&self.pool, &Self::session(&message.chat), &reply)
-                .await;
+            super::intake::answer(&self.pool, &Self::session(&message.chat), &reply).await;
             return answered(Handled::Command).await;
         }
         let Some(owner) = owner_turn::owner_principal(&self.pool).await else {
-            super::intake::answer(&self.pool, &Self::session(&message.chat), owner_turn::NO_OWNER_NOTICE,
+            super::intake::answer(
+                &self.pool,
+                &Self::session(&message.chat),
+                owner_turn::NO_OWNER_NOTICE,
             )
             .await;
             return answered(Handled::Unavailable).await;
         };
         let text = match super::adapter::adapter_for(PLATFORM) {
             Some(messenger) => {
-                owner_turn::name_files(messenger, message.text.clone(), &message.files, &message.turn_id())
-                    .await
+                owner_turn::name_files(
+                    messenger,
+                    message.text.clone(),
+                    &message.files,
+                    &message.turn_id(),
+                )
+                .await
             }
             None => message.text.clone(),
         };
         let submitted = super::intake::to_supervisor(super::intake::ToSupervisor {
             surface: PROVIDER,
-            request_id: super::intake::message_request_id(PLATFORM, &message.chat, &message.turn_id()),
+            request_id: super::intake::message_request_id(
+                PLATFORM,
+                &message.chat,
+                &message.turn_id(),
+            ),
             principal: owner,
             channel: None,
             reply: Self::session(&message.chat),
@@ -1195,7 +1204,10 @@ impl Telegram {
             }
             Err(error) => {
                 tracing::warn!(code = %error.code, message = %error.message, "a telegram message was not taken by the supervisor");
-                super::intake::answer(&self.pool, &Self::session(&message.chat), &super::intake::refusal_text(&error),
+                super::intake::answer(
+                    &self.pool,
+                    &Self::session(&message.chat),
+                    &super::intake::refusal_text(&error),
                 )
                 .await;
                 answered(Handled::Refused).await
@@ -1215,7 +1227,10 @@ impl Telegram {
             Accepted::Done(handled) => handled,
             // The update's offset is already stored: Telegram will not deliver it again.
             Accepted::Turn(_) | Accepted::Unstored => {
-                super::intake::answer(&self.pool, &Self::session(&message.chat), &crate::locale::text(
+                super::intake::answer(
+                    &self.pool,
+                    &Self::session(&message.chat),
+                    &crate::locale::text(
                         "이 메시지를 저장하지 못했습니다. 다시 보내 주세요.",
                         "This message could not be stored. Please send it again.",
                     ),
@@ -1294,7 +1309,6 @@ impl Telegram {
 fn not_stored() -> HubError {
     HubError::message("an owner message was not stored; it is taken when it is delivered again")
 }
-
 
 /// A parsed message update in the neutral inbound form.
 #[allow(clippy::too_many_arguments)]
@@ -2017,11 +2031,8 @@ impl ChannelAdapter for TelegramAdapter {
                 );
                 return None;
             };
-            let telegram = Telegram::new(
-                context.pool.clone(),
-                Arc::clone(&context.control),
-                &owner,
-            );
+            let telegram =
+                Telegram::new(context.pool.clone(), Arc::clone(&context.control), &owner);
             Some(Listener {
                 tokens: Box::new(|| vec![bot_token()]),
                 run: Box::new(move || Box::pin(telegram.clone().serve())),
@@ -2896,7 +2907,8 @@ pub mod stub_tests {
         #[tokio::test]
         async fn an_owner_message_without_the_supervisor_is_refused_once_and_runs_no_engine() {
             let pool = owner_pool().await;
-            let update = json!({"ok": true, "result": [private(8, OWNER_ID, 2, "how is it going?")]});
+            let update =
+                json!({"ok": true, "result": [private(8, OWNER_ID, 2, "how is it going?")]});
             let (base, calls) = serve_stub(vec![(
                 "getUpdates",
                 vec![(200, update.clone()), (200, update)],

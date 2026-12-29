@@ -121,7 +121,9 @@ pub fn slack_approval_op(
             actions
                 .iter()
                 .filter_map(|action| action.get("value").and_then(Value::as_str))
-                .filter(|value| value.starts_with(FERRYX_PREFIX) || value.starts_with(RETIRED_PREFIX))
+                .filter(|value| {
+                    value.starts_with(FERRYX_PREFIX) || value.starts_with(RETIRED_PREFIX)
+                })
                 .collect()
         })
         .unwrap_or_default();

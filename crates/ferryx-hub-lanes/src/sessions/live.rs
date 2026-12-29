@@ -334,7 +334,11 @@ fn named_option(
         Some(shown) if !shown.is_empty() => shown.iter().map(String::as_str).collect(),
         _ => labels.clone(),
     };
-    let position = |wanted: &str| labels.iter().position(|label| label.eq_ignore_ascii_case(wanted));
+    let position = |wanted: &str| {
+        labels
+            .iter()
+            .position(|label| label.eq_ignore_ascii_case(wanted))
+    };
     let Ok(number) = text.parse::<usize>() else {
         return Ok(card.and_then(|_| position(text)));
     };

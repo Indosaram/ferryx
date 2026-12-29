@@ -19,10 +19,10 @@ use ferryx_hub::secretary::{runner, BriefTarget, Deps, Settings};
 use ferryx_hub::supervisor::assistant::{
     self, AssistantBrief, AssistantLoop, Outcome, BRIEF_TAG, WAKE_TAG,
 };
-use ferryx_hub::supervisor::scripted_pane::{self, ScriptedPane, ScriptedRoute};
 use ferryx_hub::supervisor::panel_contract::FleetSession;
 use ferryx_hub::supervisor::pr_lane::{CheckState, PrLane, PrLaneKind, PullRequest};
 use ferryx_hub::supervisor::project_record::{self, Kind, BLOCK_HEADER, PICTURE_HEADER};
+use ferryx_hub::supervisor::scripted_pane::{self, ScriptedPane, ScriptedRoute};
 use ferryx_hub::supervisor::session_tools::FleetSource;
 use ferryx_hub::supervisor::system_work::tests::owner_pool;
 use ferryx_hub::supervisor::{settings, SupervisorRuntime};
@@ -124,7 +124,11 @@ async fn rig() -> Rig {
         Some(HOME.to_owned()),
         None,
     );
-    let brief = AssistantBrief::new(pool.clone(), Arc::clone(&scripted.route), Some(HOME.to_owned()));
+    let brief = AssistantBrief::new(
+        pool.clone(),
+        Arc::clone(&scripted.route),
+        Some(HOME.to_owned()),
+    );
     let deps = Deps {
         probe: Arc::new(FakeProbe::default()),
         projects: Some(Arc::new(brief)),
@@ -149,8 +153,10 @@ impl Rig {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let prompts = self.host.prompts();
-                let found: Vec<String> =
-                    prompts.into_iter().filter(|prompt| prompt.contains(words)).collect();
+                let found: Vec<String> = prompts
+                    .into_iter()
+                    .filter(|prompt| prompt.contains(words))
+                    .collect();
                 if !found.is_empty() {
                     break found;
                 }

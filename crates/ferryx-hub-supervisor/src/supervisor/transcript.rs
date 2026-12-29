@@ -31,6 +31,7 @@ use serde_json::{json, Value};
 use sqlx::{SqliteConnection, SqliteExecutor, SqlitePool};
 use tokio::sync::watch;
 
+use super::message_answers;
 use super::messages::{
     MessageError, MessageState, Messages, Origin, Place, Reply, SenderIn, Submission,
 };
@@ -39,7 +40,6 @@ use super::panel_contract::{
     EvidenceRef, RuleKind, RuleScope, RuleStore, SessionRef, StandingRule,
 };
 use super::questions::{self, TurnEnded};
-use super::message_answers;
 use super::request::{RequestContext, RequestFailure};
 use super::{spoken, ChannelProvider};
 use crate::chat::owner_turn;

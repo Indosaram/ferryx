@@ -176,7 +176,10 @@ async fn an_internal_message_never_interrupts_a_running_turn() {
 
     settle(&route, &rig.host, "o1", finished("done")).await;
     assert_eq!(state_of(&route, "o1").await, MessageState::Finished);
-    assert_eq!(handed_ids(&rig.host), vec!["o1".to_owned(), "e1".to_owned()]);
+    assert_eq!(
+        handed_ids(&rig.host),
+        vec!["o1".to_owned(), "e1".to_owned()]
+    );
 }
 
 #[tokio::test]
@@ -293,9 +296,22 @@ async fn stop_ends_only_its_sessions_turn_and_only_for_its_sender_or_the_owner()
         .unwrap();
     assert_eq!(stopped.as_deref(), Some("o1"));
     assert_eq!(state_of(&route, "o1").await, MessageState::Cancelled);
-    assert_eq!(state_of(&route, "m1").await, MessageState::Typed, "another session's turn runs on");
-    let owner_pane = rig.sessions.load(&owner_session).await.unwrap().pane.unwrap();
-    assert_eq!(rig.host.state().interrupts, vec![(owner_pane, "o1".to_owned())]);
+    assert_eq!(
+        state_of(&route, "m1").await,
+        MessageState::Typed,
+        "another session's turn runs on"
+    );
+    let owner_pane = rig
+        .sessions
+        .load(&owner_session)
+        .await
+        .unwrap()
+        .pane
+        .unwrap();
+    assert_eq!(
+        rig.host.state().interrupts,
+        vec![(owner_pane, "o1".to_owned())]
+    );
 
     // The member stops the turn he asked for; nothing runs in the owner's session any more.
     let own = route
@@ -303,7 +319,13 @@ async fn stop_ends_only_its_sessions_turn_and_only_for_its_sender_or_the_owner()
         .await
         .unwrap();
     assert_eq!(own.as_deref(), Some("m1"));
-    assert_eq!(route.stop(&owner_session, &SenderIn::Person(OWNER.to_owned())).await.unwrap(), None);
+    assert_eq!(
+        route
+            .stop(&owner_session, &SenderIn::Person(OWNER.to_owned()))
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 #[tokio::test]
@@ -389,14 +411,22 @@ async fn an_edit_replaces_a_waiting_message_whole_or_not_at_all() {
     assert_eq!(empty.unwrap_err().code, MESSAGE_INVALID);
     let stranger = SenderIn::Person("slack:T1:USTRANGER".to_owned());
     let refused = route
-        .replace("m1", &stranger, from(stranger.clone(), "m2", "mine", channel()))
+        .replace(
+            "m1",
+            &stranger,
+            from(stranger.clone(), "m2", "mine", channel()),
+        )
         .await;
     assert_eq!(refused.unwrap_err().code, STOP_NOT_ALLOWED);
     assert_eq!(state_of(&route, "m1").await, MessageState::Accepted);
     assert!(route.message("m2").await.unwrap().is_none());
 
     let edited = route
-        .replace("m1", &member(), from(member(), "m2", "please look twice", channel()))
+        .replace(
+            "m1",
+            &member(),
+            from(member(), "m2", "please look twice", channel()),
+        )
         .await
         .unwrap();
     assert!(!edited.repeated);
@@ -404,7 +434,11 @@ async fn an_edit_replaces_a_waiting_message_whole_or_not_at_all() {
     assert_eq!(state_of(&route, "m2").await, MessageState::Accepted);
 
     let again = route
-        .replace("m1", &member(), from(member(), "m2", "please look twice", channel()))
+        .replace(
+            "m1",
+            &member(),
+            from(member(), "m2", "please look twice", channel()),
+        )
         .await
         .unwrap();
     assert!(again.repeated);
@@ -436,12 +470,18 @@ async fn a_waiting_message_that_must_not_run_is_failed_with_its_reason_once() {
     assert_eq!(waiting[0].0, "m1");
     assert_eq!(waiting[0].2, "see the file");
 
-    assert!(route.fail_waiting("m1", "its files stayed behind").await.unwrap());
+    assert!(route
+        .fail_waiting("m1", "its files stayed behind")
+        .await
+        .unwrap());
     let failed = route.message("m1").await.unwrap().unwrap();
     assert_eq!(failed.state, MessageState::Failed);
     assert_eq!(failed.detail.as_deref(), Some("its files stayed behind"));
     assert!(route.waiting().await.unwrap().is_empty());
-    assert!(!route.fail_waiting("m1", "again").await.unwrap(), "a settled message is left as it is");
+    assert!(
+        !route.fail_waiting("m1", "again").await.unwrap(),
+        "a settled message is left as it is"
+    );
     assert!(!route.fail_waiting("unknown", "x").await.unwrap());
 }
 
@@ -537,12 +577,18 @@ async fn an_idle_person_pane_is_parked_keeping_its_conversation_and_a_busy_one_i
     assert_eq!(parked.state, SessionState::Idle);
     assert!(parked.pane.is_none());
     assert_eq!(parked.conversation, conversation);
-    assert!(!route.park(&session).await.unwrap(), "nothing left to close");
+    assert!(
+        !route.park(&session).await.unwrap(),
+        "nothing left to close"
+    );
 
     // Its next message brings it back.
     route.submit(person("m2")).await.unwrap();
     route.tick().await.unwrap();
-    assert_eq!(handed_ids(&rig.host), vec!["m1".to_owned(), "m2".to_owned()]);
+    assert_eq!(
+        handed_ids(&rig.host),
+        vec!["m1".to_owned(), "m2".to_owned()]
+    );
 }
 
 #[tokio::test]
@@ -630,7 +676,10 @@ async fn a_message_for_a_stopped_session_waits_and_its_sender_is_told_once() {
         .await
         .unwrap();
     route.tick().await.unwrap();
-    assert_eq!(handed_ids(&rig.host), vec!["m1".to_owned(), "m2".to_owned()]);
+    assert_eq!(
+        handed_ids(&rig.host),
+        vec!["m1".to_owned(), "m2".to_owned()]
+    );
 }
 
 fn in_thread(thread: &str) -> Origin {
@@ -726,7 +775,10 @@ async fn channel_work_whose_order_is_gone_reports_to_the_channel_itself() {
     let Reply::Messenger { session } = stored.origin.reply else {
         panic!("channel work is posted: {:?}", stored.origin);
     };
-    assert_eq!((session.channel_id.as_str(), session.thread_id), ("C1", None));
+    assert_eq!(
+        (session.channel_id.as_str(), session.thread_id),
+        ("C1", None)
+    );
 }
 
 #[tokio::test]
@@ -776,7 +828,10 @@ async fn orders_from_two_threads_each_report_to_their_own_thread() {
             .into_iter()
             .map(|row| row.request_id)
             .collect();
-        assert!(!batched.iter().any(|id| id == other), "{leader} batched {batched:?}");
+        assert!(
+            !batched.iter().any(|id| id == other),
+            "{leader} batched {batched:?}"
+        );
     }
 }
 
@@ -813,11 +868,19 @@ async fn each_channel_has_its_own_session_and_none_is_the_owners() {
         let route = &route;
         async move { route.message(id).await.unwrap().unwrap().session }
     };
-    let (owner, c1, c2, c1b) = (session("o1").await, session("c1").await, session("c2").await, session("c1b").await);
+    let (owner, c1, c2, c1b) = (
+        session("o1").await,
+        session("c1").await,
+        session("c2").await,
+        session("c1b").await,
+    );
     assert_ne!(c1, c2);
     assert_ne!(c1, owner);
     assert_ne!(c2, owner);
-    assert_eq!(c1, c1b, "the owner's message in a channel goes to that channel's session");
+    assert_eq!(
+        c1, c1b,
+        "the owner's message in a channel goes to that channel's session"
+    );
 }
 
 #[tokio::test]
@@ -830,7 +893,10 @@ async fn members_of_one_channel_are_handed_over_in_the_order_they_wrote() {
     assert_eq!(handed_ids(&rig.host), vec!["m1".to_owned()]);
     settle(&route, &rig.host, "m1", finished("done")).await;
     route.tick().await.unwrap();
-    assert_eq!(handed_ids(&rig.host), vec!["m1".to_owned(), "m2".to_owned()]);
+    assert_eq!(
+        handed_ids(&rig.host),
+        vec!["m1".to_owned(), "m2".to_owned()]
+    );
 }
 
 #[tokio::test]
@@ -858,10 +924,18 @@ async fn a_held_prompt_in_a_channel_pane_waits_for_the_owner_and_no_member_answe
     route.tick().await.unwrap();
     route.tick().await.unwrap();
 
-    assert_eq!(handed_ids(&rig.host), vec!["m1".to_owned()], "a member never answers the prompt");
+    assert_eq!(
+        handed_ids(&rig.host),
+        vec!["m1".to_owned()],
+        "a member never answers the prompt"
+    );
     assert!(rig.host.state().steered.is_empty());
     assert_eq!(state_of(&route, "m2").await, MessageState::Accepted);
-    assert_eq!(outbox().await, before + 1, "the channel is told once that it waits for the owner");
+    assert_eq!(
+        outbox().await,
+        before + 1,
+        "the channel is told once that it waits for the owner"
+    );
 }
 
 /// The owner's direct messages with the bot, where owner-urgent hub events go.
@@ -936,12 +1010,24 @@ async fn finished_failed_and_blocked_work_is_reported_where_it_was_ordered() {
         code: "AGENT_EXITED".to_owned(),
         message: "the agent exited".to_owned(),
     };
-    for (key, urgent) in [(owner_dm(), true), (app_lead(), false), (channel_thread(), false)] {
+    for (key, urgent) in [
+        (owner_dm(), true),
+        (app_lead(), false),
+        (channel_thread(), false),
+    ] {
         let target = key.storage_key();
         let salience = if urgent { "action" } else { "fyi" };
         for (case, outcome, topic) in [
-            ("finished", finished("빌드가 끝났고 테스트 120개가 통과했습니다."), "system_turn"),
-            ("blocked", finished("배포하려면 승인이 필요합니다. 승인해 주세요."), "system_turn"),
+            (
+                "finished",
+                finished("빌드가 끝났고 테스트 120개가 통과했습니다."),
+                "system_turn",
+            ),
+            (
+                "blocked",
+                finished("배포하려면 승인이 필요합니다. 승인해 주세요."),
+                "system_turn",
+            ),
             ("failed", failed(), "system_turn_unhandled"),
         ] {
             let rig = run_events(key.clone(), urgent, outcome).await;
@@ -957,10 +1043,16 @@ async fn finished_failed_and_blocked_work_is_reported_where_it_was_ordered() {
                 assert_eq!(queued.len(), 1, "{case}: the owner hears it at once");
                 assert_eq!(queued[0].0, target);
                 if case == "failed" {
-                    assert!(queued[0].1.contains("done_claimed"), "the events as received");
+                    assert!(
+                        queued[0].1.contains("done_claimed"),
+                        "the events as received"
+                    );
                 }
             } else {
-                assert!(queued.is_empty(), "{case} for {target} waits for the digest");
+                assert!(
+                    queued.is_empty(),
+                    "{case} for {target} waits for the digest"
+                );
                 assert_eq!(decided[0].2, "digest", "{case} for {target}");
             }
         }
@@ -991,9 +1083,10 @@ async fn hub_events_of_a_stopped_or_unknown_turn_are_reported_as_received() {
         let rig = run_events(owner_dm(), true, outcome).await;
         let decided = reports(&rig.pool).await;
         assert_eq!(decided.len(), 1, "{decided:?}");
-        assert!(decided[0]
-            .0
-            .starts_with(&format!("system_turn_unhandled:{}:", owner_dm().storage_key())));
+        assert!(decided[0].0.starts_with(&format!(
+            "system_turn_unhandled:{}:",
+            owner_dm().storage_key()
+        )));
         let queued = outbox(&rig.pool).await;
         assert_eq!(queued.len(), 1);
         assert!(queued[0].1.contains("done_claimed"));
@@ -1002,7 +1095,12 @@ async fn hub_events_of_a_stopped_or_unknown_turn_are_reported_as_received() {
 
 #[tokio::test]
 async fn an_urgent_event_reaches_the_owner_dm_at_once() {
-    let rig = run_events(owner_dm(), true, finished("결제 승인 요청이 왔습니다. 오늘 마감입니다.")).await;
+    let rig = run_events(
+        owner_dm(),
+        true,
+        finished("결제 승인 요청이 왔습니다. 오늘 마감입니다."),
+    )
+    .await;
     let decided = reports(&rig.pool).await;
     assert_eq!(
         decided
@@ -1021,7 +1119,10 @@ async fn an_urgent_event_reaches_the_owner_dm_at_once() {
 async fn a_restart_between_the_turns_end_and_its_report_reports_once() {
     let rig = rig(true).await;
     let before = route_of(&rig);
-    before.submit(hub_events("e1", owner_dm(), true)).await.unwrap();
+    before
+        .submit(hub_events("e1", owner_dm(), true))
+        .await
+        .unwrap();
     before.tick().await.unwrap();
     assert_eq!(state_of(&before, "e1").await, MessageState::Typed);
     // The turn ends while the hub is down: nothing was reported yet.
@@ -1073,7 +1174,10 @@ async fn hub_events_for_a_shared_channel_run_in_that_channels_session() {
         .await
         .unwrap();
 
-    assert_eq!(events.session, member.session, "the owner's session never writes there");
+    assert_eq!(
+        events.session, member.session,
+        "the owner's session never writes there"
+    );
     assert_ne!(events.session, DEFAULT_SESSION);
     assert_eq!(owners.session, DEFAULT_SESSION);
 }
@@ -1087,7 +1191,10 @@ async fn a_used_up_limit_refuses_a_person_and_holds_internal_work_until_it_is_li
     let rig = rig(true).await;
     let route = route_of(&rig);
     use_up_today(&rig.pool).await;
-    let why = may_start(&rig.pool, "").await.unwrap().expect("the limit holds");
+    let why = may_start(&rig.pool, "")
+        .await
+        .unwrap()
+        .expect("the limit holds");
     route.submit(owner_says("o1", "status?")).await.unwrap();
     route
         .submit(event("e1", None, "worker finished"))
@@ -1123,7 +1230,13 @@ async fn a_person_s_too_long_message_is_refused_and_hub_text_is_cut() {
     route.submit(event("e1", None, &long)).await.unwrap();
     let kept = route.message("e1").await.unwrap().unwrap();
     assert!(kept.text.chars().count() <= MAX_TEXT_CHARS);
-    assert!(route.submit(event("e1", None, &long)).await.unwrap().repeated);
+    assert!(
+        route
+            .submit(event("e1", None, &long))
+            .await
+            .unwrap()
+            .repeated
+    );
 }
 
 #[test]
@@ -1131,7 +1244,6 @@ fn a_known_failure_detail_is_worded_in_the_owner_s_language() {
     let text = reply_text(MessageState::Failed, None, Some(FILES_LEFT_BEHIND));
     assert!(!text.contains(FILES_LEFT_BEHIND));
 }
-
 
 fn in_thread_from(principal: &str, request_id: &str, text: &str) -> Submission {
     from(
@@ -1163,13 +1275,22 @@ async fn a_steer_joins_the_running_turn_and_both_get_its_reply_once() {
     route.tick().await.unwrap();
     assert_eq!(state_of(&route, "o1").await, MessageState::Typed);
 
-    let steered = route.steer(owner_says("o2", "also run the linter")).await.unwrap();
+    let steered = route
+        .steer(owner_says("o2", "also run the linter"))
+        .await
+        .unwrap();
     assert_eq!(steered.joined.as_deref(), Some("o1"));
     assert_eq!(steered.state, MessageState::Typed);
-    assert!(rig.host.state().interrupts.is_empty(), "a steer never interrupts");
+    assert!(
+        rig.host.state().interrupts.is_empty(),
+        "a steer never interrupts"
+    );
     assert_eq!(handed_ids(&rig.host), vec!["o1".to_owned()]);
     let typed = rig.host.state().steered[0].2.clone();
-    assert!(typed.contains("request: o2") && typed.contains("[Owner local time:"), "{typed}");
+    assert!(
+        typed.contains("request: o2") && typed.contains("[Owner local time:"),
+        "{typed}"
+    );
 
     rig.host.set_result("o2", finished("work done, lint clean"));
     // The first step starts the watch of the steered request, the next one settles.
@@ -1188,7 +1309,10 @@ async fn a_steer_joins_the_running_turn_and_both_get_its_reply_once() {
         .map(|delivery| (delivery.request_id, delivery.reply))
         .collect();
     assert_eq!(
-        replies.iter().filter(|(_, reply)| reply == "work done, lint clean").count(),
+        replies
+            .iter()
+            .filter(|(_, reply)| reply == "work done, lint clean")
+            .count(),
         replies.len(),
         "{replies:?}"
     );
@@ -1220,32 +1344,53 @@ async fn a_retry_press_and_the_routes_own_release_run_an_uncertain_message_once(
     // The route's step first: it releases nothing while the message waits for a press.
     let rig = rig(true).await;
     let route = route_of(&rig);
-    route.submit(in_thread_from(OWNER, "o1", "deploy it")).await.unwrap();
+    route
+        .submit(in_thread_from(OWNER, "o1", "deploy it"))
+        .await
+        .unwrap();
     route.tick().await.unwrap();
     settle(&route, &rig.host, "o1", uncertain()).await;
     route.tick().await.unwrap();
-    assert!(resumes_of(&rig.pool, "o1").await.is_empty(), "never replayed by itself");
+    assert!(
+        resumes_of(&rig.pool, "o1").await.is_empty(),
+        "never replayed by itself"
+    );
     assert!(claim_retry(&rig.pool, "o1").await.unwrap());
     route.tick().await.unwrap();
     route.tick().await.unwrap();
-    assert!(!claim_retry(&rig.pool, "o1").await.unwrap(), "a second press retries nothing");
+    assert!(
+        !claim_retry(&rig.pool, "o1").await.unwrap(),
+        "a second press retries nothing"
+    );
     route.tick().await.unwrap();
-    assert_eq!(resumes_of(&rig.pool, "o1").await, vec!["o1:resume:0".to_owned()]);
+    assert_eq!(
+        resumes_of(&rig.pool, "o1").await,
+        vec!["o1:resume:0".to_owned()]
+    );
 
     // The press first: before the outcome is known it claims nothing; once uncertain, the press
     // and the route's step race and still one resume runs.
     let rig = rig(true).await;
     let route = route_of(&rig);
-    route.submit(in_thread_from(OWNER, "o2", "deploy it")).await.unwrap();
+    route
+        .submit(in_thread_from(OWNER, "o2", "deploy it"))
+        .await
+        .unwrap();
     route.tick().await.unwrap();
-    assert!(!claim_retry(&rig.pool, "o2").await.unwrap(), "nothing uncertain yet");
+    assert!(
+        !claim_retry(&rig.pool, "o2").await.unwrap(),
+        "nothing uncertain yet"
+    );
     settle(&route, &rig.host, "o2", uncertain()).await;
     assert!(claim_retry(&rig.pool, "o2").await.unwrap());
     let (again, stepped) = tokio::join!(claim_retry(&rig.pool, "o2"), route.tick());
     stepped.unwrap();
     assert!(!again.unwrap());
     route.tick().await.unwrap();
-    assert_eq!(resumes_of(&rig.pool, "o2").await, vec!["o2:resume:0".to_owned()]);
+    assert_eq!(
+        resumes_of(&rig.pool, "o2").await,
+        vec!["o2:resume:0".to_owned()]
+    );
 }
 
 /// Send now (C3-1): a message waiting in the queue joins the running turn as itself, the same
@@ -1257,25 +1402,41 @@ async fn send_now_joins_the_queued_message_itself_to_the_running_turn() {
     route.submit(owner_says("o1", "do the work")).await.unwrap();
     route.tick().await.unwrap();
     assert_eq!(state_of(&route, "o1").await, MessageState::Typed);
-    let queued = route.submit(owner_says("o2", "also run the linter")).await.unwrap();
+    let queued = route
+        .submit(owner_says("o2", "also run the linter"))
+        .await
+        .unwrap();
     assert_eq!(queued.state, MessageState::Accepted);
 
     let refused = route
         .steer_queued("o2", &SenderIn::Person(MEMBER.to_owned()))
         .await
         .unwrap_err();
-    assert_eq!(state_of(&route, "o2").await, MessageState::Accepted, "{refused:?}");
+    assert_eq!(
+        state_of(&route, "o2").await,
+        MessageState::Accepted,
+        "{refused:?}"
+    );
 
     let sent = route
         .steer_queued("o2", &SenderIn::Person(OWNER.to_owned()))
         .await
         .unwrap();
-    assert_eq!((sent.request_id.as_str(), sent.joined.as_deref()), ("o2", Some("o1")));
+    assert_eq!(
+        (sent.request_id.as_str(), sent.joined.as_deref()),
+        ("o2", Some("o1"))
+    );
     assert_eq!(sent.state, MessageState::Typed);
-    assert!(rig.host.state().interrupts.is_empty(), "send now never interrupts");
+    assert!(
+        rig.host.state().interrupts.is_empty(),
+        "send now never interrupts"
+    );
     assert_eq!(handed_ids(&rig.host), vec!["o1".to_owned()]);
     let typed = rig.host.state().steered[0].2.clone();
-    assert!(typed.contains("request: o2") && typed.contains("also run the linter"), "{typed}");
+    assert!(
+        typed.contains("request: o2") && typed.contains("also run the linter"),
+        "{typed}"
+    );
 }
 
 /// A turn that ended before the agent took the steer keeps its own answer; the steered message
@@ -1364,12 +1525,10 @@ async fn failed_and_stopped_turns_are_counted_and_a_quota_failure_fences_the_age
             .unwrap();
     assert!(counted.contains(&("o1".to_owned(), None)), "{counted:?}");
     let agent = rig.sessions.load(&session).await.unwrap().current.agent;
-    let fenced = !crate::spend_guard::guard_request(
-        &rig.pool,
-        &crate::spend_guard::harness_session(&agent),
-    )
-    .await
-    .allow();
+    let fenced =
+        !crate::spend_guard::guard_request(&rig.pool, &crate::spend_guard::harness_session(&agent))
+            .await
+            .allow();
     assert!(fenced, "a used-up quota fences {agent}");
     if state_of(&route, "o2").await == MessageState::Cancelled {
         assert!(counted.contains(&("o2".to_owned(), None)), "{counted:?}");
@@ -1403,7 +1562,12 @@ async fn a_turn_without_progress_past_its_deadline_is_ended_and_its_pane_restart
     route.tick().await.unwrap();
 
     assert_eq!(state_of(&route, "o1").await, MessageState::Uncertain);
-    assert!(rig.host.state().interrupts.iter().any(|(_, request)| request == "o1"));
+    assert!(rig
+        .host
+        .state()
+        .interrupts
+        .iter()
+        .any(|(_, request)| request == "o1"));
     route.tick().await.unwrap();
     let told = delivered(&mut events).await;
     assert_eq!(told.len(), 1, "{told:?}");
@@ -1424,10 +1588,11 @@ async fn a_reply_is_delivered_once_with_its_turn_time() {
     let once = delivered(&mut events).await;
     assert_eq!(once.len(), 1, "{once:?}");
     assert!(once[0].turn_ms.is_some());
-    let posted: String = sqlx::query_scalar("SELECT post_state FROM supervisor_messages WHERE request_id = 'o1'")
-        .fetch_one(&rig.pool)
-        .await
-        .unwrap();
+    let posted: String =
+        sqlx::query_scalar("SELECT post_state FROM supervisor_messages WHERE request_id = 'o1'")
+            .fetch_one(&rig.pool)
+            .await
+            .unwrap();
     assert_ne!(posted, "pending");
 }
 
@@ -1450,7 +1615,10 @@ async fn a_messenger_thread_is_bound_once_for_the_work_ordered_there() {
     .await
     .unwrap();
     assert_eq!((channel.as_str(), thread.as_str()), ("C1", "1.1"));
-    assert_eq!(bind_origin(&rig.pool, ChannelProvider::DESKTOP, &key).await, None);
+    assert_eq!(
+        bind_origin(&rig.pool, ChannelProvider::DESKTOP, &key).await,
+        None
+    );
 }
 
 /// Decision 10 (corrected): a messenger turn that definitely failed climbs origin/main's resume
@@ -1460,7 +1628,10 @@ async fn a_messenger_thread_is_bound_once_for_the_work_ordered_there() {
 async fn a_failed_messenger_turn_is_told_and_resumed_on_the_ladder() {
     let rig = rig(true).await;
     let route = route_of(&rig);
-    route.submit(in_thread_from(OWNER, "o1", "build it")).await.unwrap();
+    route
+        .submit(in_thread_from(OWNER, "o1", "build it"))
+        .await
+        .unwrap();
     route.tick().await.unwrap();
     settle(
         &route,
@@ -1472,23 +1643,31 @@ async fn a_failed_messenger_turn_is_told_and_resumed_on_the_ladder() {
         },
     )
     .await;
-    let (state, next_at): (String, Option<String>) = sqlx::query_as(
-        "SELECT state, next_at FROM owner_turn_attempts WHERE owner_turn = 'o1'",
-    )
-    .fetch_one(&rig.pool)
-    .await
-    .unwrap();
+    let (state, next_at): (String, Option<String>) =
+        sqlx::query_as("SELECT state, next_at FROM owner_turn_attempts WHERE owner_turn = 'o1'")
+            .fetch_one(&rig.pool)
+            .await
+            .unwrap();
     assert_eq!(state, "pending");
     assert!(next_at.is_some());
     let told = outbox(&rig.pool).await;
-    assert!(told.iter().any(|(_, text)| text.contains("upstream 500")), "{told:?}");
+    assert!(
+        told.iter().any(|(_, text)| text.contains("upstream 500")),
+        "{told:?}"
+    );
 
-    sqlx::query("UPDATE owner_turn_attempts SET next_at = '2000-01-01T00:00:00Z' WHERE owner_turn = 'o1'")
-        .execute(&rig.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE owner_turn_attempts SET next_at = '2000-01-01T00:00:00Z' WHERE owner_turn = 'o1'",
+    )
+    .execute(&rig.pool)
+    .await
+    .unwrap();
     route.tick().await.unwrap();
-    let resumed = route.message("o1:resume:1").await.unwrap().expect("the resume is queued");
+    let resumed = route
+        .message("o1:resume:1")
+        .await
+        .unwrap()
+        .expect("the resume is queued");
     assert!(resumed.text.contains(resume::RESUME_MARKER));
     assert_eq!(resumed.origin, in_thread("1.1"));
 }
@@ -1501,7 +1680,11 @@ struct MeasuringPorts;
 
 #[async_trait::async_trait]
 impl crate::ports::SupervisorPorts for MeasuringPorts {
-    async fn cron_publish_hold(&self, _: &SqlitePool, _: &str) -> crate::error::Result<Option<String>> {
+    async fn cron_publish_hold(
+        &self,
+        _: &SqlitePool,
+        _: &str,
+    ) -> crate::error::Result<Option<String>> {
         Ok(None)
     }
 
@@ -1520,7 +1703,10 @@ async fn the_report_claims_of_a_chat_reply_are_passed_on() {
     crate::ports::install(&MeasuringPorts);
     let rig = rig(true).await;
     let route = route_of(&rig);
-    route.submit(in_thread_from(OWNER, "o1", "is it up?")).await.unwrap();
+    route
+        .submit(in_thread_from(OWNER, "o1", "is it up?"))
+        .await
+        .unwrap();
     route.tick().await.unwrap();
     let reply = "It is up, checked at 4f2c. [[measure [\"uptime\"] expect~\"up\"]]";
     settle(&route, &rig.host, "o1", finished(reply)).await;
@@ -1534,7 +1720,10 @@ async fn the_report_claims_of_a_chat_reply_are_passed_on() {
         .collect();
     assert_eq!(measured, vec![(key, reply.to_owned())]);
     let posted = outbox(&rig.pool).await;
-    assert!(posted.iter().all(|(_, text)| !text.contains("[[measure")), "{posted:?}");
+    assert!(
+        posted.iter().all(|(_, text)| !text.contains("[[measure")),
+        "{posted:?}"
+    );
 }
 
 /// A channel or person session is created with the name its messenger shows, and keeps it; a
@@ -1551,15 +1740,26 @@ async fn channel_and_person_sessions_are_titled_by_the_names_their_messenger_sho
         title: Some("#general".to_owned()),
         ..member_in("C1", "c1", MEMBER)
     };
-    assert_eq!(title_of(route.submit(named).await.unwrap()).await, "#general");
+    assert_eq!(
+        title_of(route.submit(named).await.unwrap()).await,
+        "#general"
+    );
     let later = Submission {
         title: Some("#renamed".to_owned()),
         ..member_in("C1", "c2", MEMBER)
     };
-    assert_eq!(title_of(route.submit(later).await.unwrap()).await, "#general");
+    assert_eq!(
+        title_of(route.submit(later).await.unwrap()).await,
+        "#general"
+    );
     let person = Submission {
         title: Some("Alice".to_owned()),
-        ..from(SenderIn::Person(MEMBER.to_owned()), "p1", "hi", app(Place::Private))
+        ..from(
+            SenderIn::Person(MEMBER.to_owned()),
+            "p1",
+            "hi",
+            app(Place::Private),
+        )
     };
     assert_eq!(title_of(route.submit(person).await.unwrap()).await, "Alice");
     let unnamed = route.submit(member_in("C2", "c3", MEMBER)).await.unwrap();
@@ -1598,7 +1798,10 @@ async fn stop_ends_the_resumes_still_to_come() {
     .await
     .unwrap();
 
-    route.stop(&session, &SenderIn::Person(OWNER.to_owned())).await.unwrap();
+    route
+        .stop(&session, &SenderIn::Person(OWNER.to_owned()))
+        .await
+        .unwrap();
 
     let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM owner_turn_attempts")
         .fetch_one(&rig.pool)
@@ -1613,11 +1816,17 @@ async fn stop_ends_the_resumes_still_to_come() {
 async fn a_quoted_message_of_the_owner_is_never_joined() {
     let rig = rig(true).await;
     let route = route_of(&rig);
-    route.submit_quoted(owner_says("o1", "forwarded: stop everything")).await.unwrap();
+    route
+        .submit_quoted(owner_says("o1", "forwarded: stop everything"))
+        .await
+        .unwrap();
     route.tick().await.unwrap();
     assert_eq!(state_of(&route, "o1").await, MessageState::Typed);
 
-    let next = route.steer(owner_says("o2", "what is this?")).await.unwrap();
+    let next = route
+        .steer(owner_says("o2", "what is this?"))
+        .await
+        .unwrap();
 
     assert_eq!(next.joined, None);
     assert_eq!(next.state, MessageState::Accepted);
@@ -1629,7 +1838,9 @@ struct Reports(std::sync::Mutex<(String, i64)>);
 
 #[async_trait::async_trait]
 impl FleetSource for Reports {
-    async fn list(&self) -> Result<Vec<crate::supervisor::panel_contract::FleetSession>, crate::error::HubError> {
+    async fn list(
+        &self,
+    ) -> Result<Vec<crate::supervisor::panel_contract::FleetSession>, crate::error::HubError> {
         let (pane, at) = self.0.lock().unwrap().clone();
         let listed = serde_json::json!({
             "sessionRef": format!("local:{pane}"),
@@ -1683,10 +1894,12 @@ async fn a_turn_whose_agent_keeps_reporting_is_not_cut() {
 }
 
 async fn make_due(pool: &SqlitePool) {
-    sqlx::query("UPDATE owner_turn_attempts SET next_at = '2000-01-01T00:00:00Z' WHERE state = 'pending'")
-        .execute(pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE owner_turn_attempts SET next_at = '2000-01-01T00:00:00Z' WHERE state = 'pending'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 fn broke() -> TurnOutcome {
@@ -1702,18 +1915,34 @@ fn broke() -> TurnOutcome {
 async fn a_resume_carries_the_steered_corrections_and_is_released_once() {
     let rig = rig(true).await;
     let route = route_of(&rig);
-    route.submit(in_thread_from(OWNER, "o1", "build /tmp/shot.png")).await.unwrap();
+    route
+        .submit(in_thread_from(OWNER, "o1", "build /tmp/shot.png"))
+        .await
+        .unwrap();
     route.tick().await.unwrap();
-    let steer = route.steer(in_thread_from(OWNER, "o2", "but do not push")).await.unwrap();
+    let steer = route
+        .steer(in_thread_from(OWNER, "o2", "but do not push"))
+        .await
+        .unwrap();
     assert_eq!(steer.joined.as_deref(), Some("o1"));
     route.tick().await.unwrap();
     settle(&route, &rig.host, "o2", broke()).await;
 
     make_due(&rig.pool).await;
     route.tick().await.unwrap();
-    let resumed = route.message("o1:resume:1").await.unwrap().expect("a resume");
-    let order = resumed.text.find("build /tmp/shot.png").expect("the order and its file");
-    let correction = resumed.text.find("but do not push").expect("the correction");
+    let resumed = route
+        .message("o1:resume:1")
+        .await
+        .unwrap()
+        .expect("a resume");
+    let order = resumed
+        .text
+        .find("build /tmp/shot.png")
+        .expect("the order and its file");
+    let correction = resumed
+        .text
+        .find("but do not push")
+        .expect("the correction");
     assert!(order < correction);
 
     sqlx::query("UPDATE owner_turn_attempts SET next_at = '2000-01-01T00:00:00Z'")
@@ -1735,12 +1964,18 @@ async fn a_resume_that_can_never_be_submitted_is_given_up_and_the_others_still_r
     let rig = rig(true).await;
     let route = route_of(&rig);
     for id in ["o1", "o3"] {
-        route.submit(in_thread_from(OWNER, id, "build it")).await.unwrap();
+        route
+            .submit(in_thread_from(OWNER, id, "build it"))
+            .await
+            .unwrap();
         route.tick().await.unwrap();
         settle(&route, &rig.host, id, broke()).await;
     }
     // Its resume's id is taken by another message, so submitting it always conflicts.
-    route.submit(in_thread_from(OWNER, "o1:resume:1", "something else")).await.unwrap();
+    route
+        .submit(in_thread_from(OWNER, "o1:resume:1", "something else"))
+        .await
+        .unwrap();
 
     make_due(&rig.pool).await;
     route.tick().await.unwrap();
@@ -1753,5 +1988,9 @@ async fn a_resume_that_can_never_be_submitted_is_given_up_and_the_others_still_r
             .unwrap();
     assert_eq!(state, "exhausted");
     let told = outbox(&rig.pool).await;
-    assert!(told.iter().any(|(_, text)| text.contains("something") || text.contains("o1:resume:1")), "{told:?}");
+    assert!(
+        told.iter()
+            .any(|(_, text)| text.contains("something") || text.contains("o1:resume:1")),
+        "{told:?}"
+    );
 }

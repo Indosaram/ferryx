@@ -37,7 +37,8 @@ pub fn set_test_stop(stop: Option<TestStop>) {
     TEST_STOP.with(|slot| *slot.borrow_mut() = stop);
 }
 
-fn role_pane_host() -> Option<Arc<dyn ferryx_remote_gateway::machine_backend::MachineDaemonBackend>> {
+fn role_pane_host() -> Option<Arc<dyn ferryx_remote_gateway::machine_backend::MachineDaemonBackend>>
+{
     let launch = supervisor_launch()?;
     let services = launch.server.remote_state().machine_services.clone()?;
     Some(Arc::clone(&services.sessions))
@@ -146,9 +147,7 @@ pub fn fence_until_stopped(unstopped: Vec<(String, String)>) {
 /// (into the pane's own session id, see the daemon's `role_panes`) or, failing that, started
 /// seeded from its records, so what waited for it is delivered. A live pane is left as it is. A
 /// session not resumed now is retried by its next message under the session's backoff.
-pub async fn resume_role_panes(
-    sessions: Arc<ferryx_hub::supervisor::pane_session::PaneSessions>,
-) {
+pub async fn resume_role_panes(sessions: Arc<ferryx_hub::supervisor::pane_session::PaneSessions>) {
     use ferryx_hub::supervisor::pane_session::Demand;
     let rows = match sessions.list().await {
         Ok(rows) => rows,

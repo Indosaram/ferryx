@@ -25,9 +25,9 @@ use ferryx_hub::supervisor::completion::{
 use ferryx_hub::supervisor::goal_report::report_settled;
 use ferryx_hub::supervisor::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use ferryx_hub::supervisor::owner_commands::resume;
+use ferryx_hub::supervisor::parts_finish::{committed_files, integrate, Integration};
 use ferryx_hub::supervisor::run_queue::pane::agent_panes;
 use ferryx_hub::supervisor::run_queue::Workers;
-use ferryx_hub::supervisor::parts_finish::{committed_files, integrate, Integration};
 use ferryx_hub::supervisor::{
     admit_request_bound, bind_project_host, create_project, ensure_identity, goal_of, AdmitRequest,
     AdmitTerms, ChannelProvider, ExecutionKind, ExecutionTarget, RunState, SupervisorRuntime,
@@ -73,8 +73,9 @@ impl AgentHost for Reviewer {
             requests.len() == 1
         };
         let (events, receiver) = mpsc::channel(1);
-        let failure = used_up
-            .or_else(|| (first && self.first_signed_out).then_some("Internal error: api key revoked"));
+        let failure = used_up.or_else(|| {
+            (first && self.first_signed_out).then_some("Internal error: api key revoked")
+        });
         if let Some(message) = failure {
             let end = RunEnd::Failed {
                 code: "error".into(),

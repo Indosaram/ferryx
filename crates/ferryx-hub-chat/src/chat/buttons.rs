@@ -319,15 +319,21 @@ mod tests {
         member["user"]["id"] = serde_json::json!("UMEMBER");
         assert!(run_button_clicks(&member, &limited, &path).await.is_ok());
         // Someone the list leaves out may not.
-        let refused = run_button_clicks(&payload, &admission(Some("UOTHER"), None, Some("off")), &path)
-            .await
-            .unwrap_err()
-            .to_string();
+        let refused = run_button_clicks(
+            &payload,
+            &admission(Some("UOTHER"), None, Some("off")),
+            &path,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(refused.contains("권한이 없습니다"));
         // Nothing set admits everyone, also with no owner.
-        assert!(run_button_clicks(&payload, &admission(None, None, None), &path)
-            .await
-            .is_ok());
+        assert!(
+            run_button_clicks(&payload, &admission(None, None, None), &path)
+                .await
+                .is_ok()
+        );
         // With no owner and an explicit off nobody may click.
         let unconfigured = run_button_clicks(&payload, &admission(None, None, Some("0")), &path)
             .await

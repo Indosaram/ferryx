@@ -56,12 +56,15 @@ pub async fn reply(
         return Ok(None);
     };
     loop {
-        let message = messages.message(&accepted.request_id).await?.ok_or_else(|| {
-            MessageError::new(
-                MESSAGE_UNKNOWN,
-                format!("message {} is gone", accepted.request_id),
-            )
-        })?;
+        let message = messages
+            .message(&accepted.request_id)
+            .await?
+            .ok_or_else(|| {
+                MessageError::new(
+                    MESSAGE_UNKNOWN,
+                    format!("message {} is gone", accepted.request_id),
+                )
+            })?;
         if message.state.is_final() {
             return Ok(Some(message));
         }
@@ -79,16 +82,13 @@ mod tests {
 
     use super::*;
     use crate::supervisor::core_tools::Registry;
-    use crate::supervisor::work_router::{WorkScopeKind, WorkToolRouter};
-    use crate::supervisor::messages::{Place, Reply, SenderIn, SessionDefaults, Submission,
-    };
+    use crate::supervisor::messages::{Place, Reply, SenderIn, SessionDefaults, Submission};
     use crate::supervisor::pane_host::tests::{launcher, FakeHost, TempDir};
     use crate::supervisor::pane_host::TurnOutcome;
     use crate::supervisor::pane_session::{PaneSessions, SessionChoice};
     use crate::supervisor::pane_tools::{install, PaneTools, PaneWorkTools};
-    use crate::supervisor::transcript::{
-        converse, Converse, ConverseInput, Flights, RouteAppTurn,
-    };
+    use crate::supervisor::transcript::{converse, Converse, ConverseInput, Flights, RouteAppTurn};
+    use crate::supervisor::work_router::{WorkScopeKind, WorkToolRouter};
     use crate::supervisor::{ensure_identity, ChannelProvider, SupervisorRuntime};
 
     const OWNER: &str = "desktop:owner";
@@ -113,7 +113,12 @@ mod tests {
             Arc::new(PaneWorkTools::new(pool.clone(), Arc::clone(&runtime))),
         );
         registry.install(Arc::new(router));
-        let tools = PaneTools::new(pool.clone(), Arc::clone(&runtime), registry, dir.0.join("tools"));
+        let tools = PaneTools::new(
+            pool.clone(),
+            Arc::clone(&runtime),
+            registry,
+            dir.0.join("tools"),
+        );
         let (tools, _) = install(tools).await.unwrap();
         let sessions = PaneSessions::new(
             pool.clone(),
@@ -179,8 +184,7 @@ mod tests {
 
         // The call drops: the waiter goes, the turn does not.
         let dropped = {
-            let mut waiting =
-                Box::pin(reply(&hub.messages, results, &first, &origin));
+            let mut waiting = Box::pin(reply(&hub.messages, results, &first, &origin));
             tokio::select! {
                 biased;
                 _ = &mut waiting => panic!("the turn has not ended"),
@@ -192,11 +196,22 @@ mod tests {
         assert!(!dropped.state.is_final());
 
         let results = hub.messages.subscribe();
-        let second = hub.messages.steer(said("voice:2", "and lint")).await.unwrap();
+        let second = hub
+            .messages
+            .steer(said("voice:2", "and lint"))
+            .await
+            .unwrap();
         assert_eq!(second.joined.as_deref(), Some("voice:1"));
         let later = hub.messages.subscribe();
-        let third = hub.messages.steer(said("voice:3", "quickly")).await.unwrap();
-        assert!(hub.host.state().interrupts.is_empty(), "a steer never interrupts");
+        let third = hub
+            .messages
+            .steer(said("voice:3", "quickly"))
+            .await
+            .unwrap();
+        assert!(
+            hub.host.state().interrupts.is_empty(),
+            "a steer never interrupts"
+        );
         assert_eq!(hub.host.state().steered.len(), 2);
         hub.host.set_result("voice:3", finished("All green."));
         let running = tokio::spawn(Arc::clone(&hub.messages).run());
@@ -205,7 +220,10 @@ mod tests {
             reply(&hub.messages, later, &third, &origin),
         );
         running.abort();
-        assert_eq!(spoken.unwrap().unwrap().reply.as_deref(), Some("All green."));
+        assert_eq!(
+            spoken.unwrap().unwrap().reply.as_deref(),
+            Some("All green.")
+        );
         assert!(again.unwrap().is_none(), "one reply is spoken once");
     }
 

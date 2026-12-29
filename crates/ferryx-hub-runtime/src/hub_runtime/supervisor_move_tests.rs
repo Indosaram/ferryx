@@ -44,7 +44,10 @@ async fn a_supervisor_pane_that_does_not_stop_keeps_the_supervisor_here() {
     let calls = Arc::new(StdMutex::new(Vec::new()));
     set_test_stop(Some(stop_answering(
         &calls,
-        vec![("s-sup".to_owned(), "its process still runs after the close".to_owned())],
+        vec![(
+            "s-sup".to_owned(),
+            "its process still runs after the close".to_owned(),
+        )],
     )));
     let running = tokio::sync::Mutex::new(None);
     let moved = super::super::checkpoint::release_generation_to(

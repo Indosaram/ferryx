@@ -251,10 +251,7 @@ pub fn encode_nv12_screenshot(
     Ok(base64::prelude::BASE64_STANDARD.encode(&output))
 }
 
-fn composite_cursor_rgba(
-    img: &mut image::RgbImage,
-    overlay: &CursorOverlay,
-) {
+fn composite_cursor_rgba(img: &mut image::RgbImage, overlay: &CursorOverlay) {
     if !overlay.cursor.visible || overlay.cursor.x < 0.0 || overlay.cursor.y < 0.0 {
         return;
     }
@@ -335,7 +332,9 @@ fn resolve_crop_rect(crop: CropRect, width: u32, height: u32) -> Result<AppliedC
         || crop.width <= 0.0
         || crop.height <= 0.0
     {
-        return Err("invalid crop rectangle: coordinates must be finite and width/height > 0".into());
+        return Err(
+            "invalid crop rectangle: coordinates must be finite and width/height > 0".into(),
+        );
     }
     let (raw_x, raw_y, raw_w, raw_h) = if crop.normalized {
         (
@@ -382,14 +381,8 @@ pub fn encode_nv12_screenshot_with_options(
 
     let crop_applied = if let Some(crop) = options.crop {
         let applied = resolve_crop_rect(crop, width, height)?;
-        img = image::imageops::crop_imm(
-            &img,
-            applied.x,
-            applied.y,
-            applied.width,
-            applied.height,
-        )
-        .to_image();
+        img = image::imageops::crop_imm(&img, applied.x, applied.y, applied.width, applied.height)
+            .to_image();
         Some(applied)
     } else {
         None
@@ -404,12 +397,8 @@ pub fn encode_nv12_screenshot_with_options(
             let scale = clamped_edge as f64 / longest as f64;
             let new_w = ((cur_w as f64 * scale).round() as u32).max(1);
             let new_h = ((cur_h as f64 * scale).round() as u32).max(1);
-            img = image::imageops::resize(
-                &img,
-                new_w,
-                new_h,
-                image::imageops::FilterType::Triangle,
-            );
+            img =
+                image::imageops::resize(&img, new_w, new_h, image::imageops::FilterType::Triangle);
         }
     }
 
@@ -426,7 +415,10 @@ pub fn encode_nv12_screenshot_with_options(
             "image/png"
         }
         ScreenshotFormat::Jpeg => {
-            let quality = options.quality.unwrap_or(DEFAULT_JPEG_QUALITY).clamp(1, 100);
+            let quality = options
+                .quality
+                .unwrap_or(DEFAULT_JPEG_QUALITY)
+                .clamp(1, 100);
             let mut encoder = JpegEncoder::new_with_quality(&mut cursor, quality);
             encoder
                 .encode(img.as_raw(), out_w, out_h, ColorType::Rgb8.into())
@@ -988,8 +980,13 @@ pub fn convert_agent_action_to_steps(
                     max_events: MAX_ACTION_EVENTS,
                 });
             }
-            let (sx, sy) =
-                normalize_agent_coordinates(*start_x, *start_y, *normalized, host_width, host_height)?;
+            let (sx, sy) = normalize_agent_coordinates(
+                *start_x,
+                *start_y,
+                *normalized,
+                host_width,
+                host_height,
+            )?;
             let (ex, ey) =
                 normalize_agent_coordinates(*end_x, *end_y, *normalized, host_width, host_height)?;
             let total_dur = (*duration_ms).min(MAX_DRAG_DURATION_MS);
