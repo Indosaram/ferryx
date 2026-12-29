@@ -145,6 +145,14 @@ describe("WorktreeDeleteDialog", () => {
     await act(async () => { resolveRefresh({ ...preview, dirtyState: { isDirty: true, files: [{ statusCode: "??", path: "new-loss.txt" }] } } as typeof preview); await refreshed; });
     expect(screen.getByTestId("dirty-file-preview")).toHaveTextContent("new-loss.txt");
   });
+  it("names the role panes working in the worktree, which keep the daemon from deleting it", async () => {
+    const services = createServices();
+    await act(async () => {
+      render(<WorktreeDeleteDialog worktree={worktree} services={services} rolePanes={["Worker: fix login"]} onClose={vi.fn()} onDeleted={vi.fn()} />);
+    });
+    expect(screen.getByTestId("worktree-delete-role-panes")).toHaveTextContent("Worker: fix login");
+  });
+
   it("shows branch safety metadata before safe deletion", async () => {
     const services = createServices();
     const onDeleted = vi.fn();

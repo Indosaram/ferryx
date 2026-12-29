@@ -5,10 +5,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { copyTextToClipboard } from "../lib/clipboard";
+import { rolePanesKeepWorking } from "../lib/rolePanes";
 import type { LaneLifecycleState, LaneLifecycleView } from "../lib/sidebarPersistence";
 import { LANE_LIFECYCLE_UNDO_MS, type LaneLifecycleAction } from "../state/workspaceStore";
 import { MobileSheet } from "./chat/MobileSheet";
-import type { RemoteSidebarTarget } from "./RemoteSidebar";
+import { rolePaneLabelsIn, type RemoteSidebarTarget } from "./RemoteSidebar";
 import { WORKTREES_ROUTE, type WorktreeDeleteTarget, type WorktreeRetirementReceipt, type WorktreeResponse } from "./RemoteWorktreeDeleteSheet";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
 import { userFacingError } from "./userFacingError";
@@ -76,14 +77,18 @@ function errorCode(response: WorktreeResponse): string | undefined {
   return typeof code === "string" ? code : undefined;
 }
 
-export function useRemoteWorktreeActions({ sections, send, onChanged, onAddWorktree }: {
+export function useRemoteWorktreeActions({ sections, send, onChanged, onAddWorktree, supervisorMachineId = null }: {
   readonly sections: readonly RemoteSidebarSection[];
   readonly send: RemoteWorktreeSend;
   readonly onChanged: (machineId: string | null) => void;
   readonly onAddWorktree: (target: { machineId: string; workspaceId: string; machineDisplayName: string }) => void;
+  /** The computer whose hub runs the supervisor, so role panes elsewhere are named with theirs. */
+  readonly supervisorMachineId?: string | null;
 }) {
   const sendRef = useRef(send);
   sendRef.current = send;
+  const sectionsRef = useRef(sections);
+  sectionsRef.current = sections;
   const [capabilities, setCapabilities] = useState<Readonly<Record<string, readonly string[]>>>({});
   const requested = useRef(new Set<string>());
   const connected = sections.filter((section) => section.state === "ok").map((section) => section.machineId);
@@ -222,11 +227,16 @@ export function useRemoteWorktreeActions({ sections, send, onChanged, onAddWorkt
     };
     pendingWrites.current.set(key, { timer: setTimeout(commit, LANE_LIFECYCLE_UNDO_MS), commit });
     setPendingLanes((current) => ({ ...current, [key]: LANE_STATE[action] }));
+    // Role panes in the row keep running however it is filed; the person is told so.
+    const working = action === "pin" || action === "activate"
+      ? null
+      : rolePanesKeepWorking(rolePaneLabelsIn(sectionsRef.current, machineId, node, supervisorMachineId));
     toast(`${LANE_DONE[action]} ${node.worktreeSlug ?? node.label}`, {
       duration: LANE_LIFECYCLE_UNDO_MS,
+      ...(working ? { description: working } : {}),
       action: { label: "Undo", onClick: () => dropPending(key) },
     });
-  }, [dropPending, writeLane]);
+  }, [dropPending, writeLane, supervisorMachineId]);
 
   const onResetAgentState = useCallback((target: RemoteSidebarTarget, sessionIds: readonly string[]) => {
     void Promise.allSettled(sessionIds.map(async (sessionId) => {

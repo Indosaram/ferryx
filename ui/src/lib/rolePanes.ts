@@ -78,3 +78,24 @@ export function showRolePane(pane: RolePane): void {
   const hidden = readHiddenRolePanes();
   if (hidden.delete(rolePaneKey(pane))) writeHiddenRolePanes(hidden);
 }
+
+function named(labels: readonly string[]): { readonly names: string; readonly one: boolean } {
+  return { names: labels.join(", "), one: labels.length === 1 };
+}
+
+/**
+ * Told when a worktree is archived, settled or snoozed while role panes run in it: nothing
+ * stops them, and what they finish still reaches the owner. Null without one.
+ */
+export function rolePanesKeepWorking(labels: readonly string[]): string | null {
+  if (labels.length === 0) return null;
+  const { names, one } = named(labels);
+  return `${names} ${one ? "is" : "are"} still working here and ${one ? "keeps" : "keep"} running; the result still reaches you.`;
+}
+
+/** Why a worktree with role panes running in it cannot be deleted. Null without one. */
+export function rolePanesBlockDelete(labels: readonly string[]): string | null {
+  if (labels.length === 0) return null;
+  const { names, one } = named(labels);
+  return `${names} ${one ? "is" : "are"} still working in this worktree for the supervisor. Delete it once that work has ended.`;
+}

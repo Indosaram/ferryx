@@ -35,6 +35,20 @@ use parking_lot::Mutex;
 use crate::daemon::workspace_service::DaemonWorkspaceService;
 use crate::remote::server::AuthQuery;
 
+/// What a Reset Agent State did to one terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentStateReset {
+    /// This daemon's own terminal: its observed state is released and the caller clears its
+    /// provider session id and outcome.
+    Local,
+    /// A terminal a legacy peer owns: released there; the caller acknowledges its outcome.
+    Peer,
+    /// A pane the supervisor's hub launched. Nothing is released or cleared: the hub reads that
+    /// state to know whether a turn still runs, and its guarded writes need the provider session
+    /// id, so a reset would end a turn early or make the hub restart the pane.
+    RolePane,
+}
+
 /// One layout long-poll parks at most this long before it answers with the stored document.
 pub const LAYOUT_LONG_POLL_TIMEOUT: Duration = Duration::from_secs(25);
 pub const MAX_SHARED_LAYOUT_TABS: usize = 128;
@@ -351,8 +365,10 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
     fn agent_state_hub(&self) -> Arc<AgentStateHub>;
 
     /// Releases the daemon's observed agent state for a terminal, as the desktop's reset does.
-    /// `true` when the terminal is this daemon's own, whose provider session id is cleared too.
-    fn reset_agent_state<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<bool, String>>;
+    fn reset_agent_state<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<AgentStateReset, String>>;
 
     fn subscribe_agent_states(&self, session_id: &str) -> AgentStateSubscription;
 

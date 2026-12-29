@@ -213,6 +213,33 @@ fn a_converted_picture_fits_the_per_file_limit_or_is_refused_as_too_large() {
 }
 
 #[test]
+fn a_waiting_message_naming_files_this_computer_lacks_is_found() {
+    let root = temp();
+    let receipt = stage(&root, "default", "desktop", &payload("a.png", b"PNG")).unwrap();
+    let base = base_of(&root, "default");
+    let id = receipt.receipt.attachment_id.clone();
+    let here = agent_text_in(&base, &format!("see {}", receipt.mention_text.trim_end()));
+    assert!(!names_missing_in(&root, "default", &here), "a local path that is here");
+    assert!(!names_missing_in(&root, "default", receipt.mention_text.trim_end()));
+    assert!(!names_missing_in(&root, "default", "plain text, @someone and .ferryx-reference-chat-files"));
+
+    let other = uuid::Uuid::new_v4();
+    for stranded in [
+        format!("see @/home/old/.ferryx-reference-chat-files/{id}/a.png please"),
+        format!(r#"see @"C:\Users\Jane Doe\.ferryx-reference-chat-files\{id}\a.png" please"#),
+        format!("see @.ferryx-reference-chat-files/{other}/a.png"),
+        format!("{here} and @{}/{other}/b.png", base.display()),
+    ] {
+        assert!(names_missing_in(&root, "default", &stranded), "{stranded}");
+    }
+    assert!(
+        names_missing_in(&root, "owner-2", receipt.mention_text.trim_end()),
+        "another session's folder does not hold it"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_gif_is_passed_on_as_it_is() {
     let root = temp();
     let gif = ReferenceFileStagePayload {

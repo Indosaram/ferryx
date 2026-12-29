@@ -335,6 +335,10 @@ pub async fn answer(pool: &SqlitePool, session: &super::session::SessionKey, tex
 }
 
 pub fn refusal_text(error: &crate::supervisor::messages::MessageError) -> String {
+    // Its message already says, in the owner's language, what to do instead of sending it again.
+    if error.code == crate::supervisor::messages::MESSAGE_TOO_LONG {
+        return error.message.clone();
+    }
     crate::locale::text(
         &format!("수퍼바이저가 이 메시지를 받지 못했습니다 ({}). 다시 보내 주세요.", error.message),
         &format!("The supervisor did not take this message ({}). Please send it again.", error.message),

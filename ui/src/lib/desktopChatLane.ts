@@ -101,10 +101,21 @@ export interface DesktopChatFileStaging {
   /** The refusal as this surface words it for the person. */
   readonly describe?: (error: ReferenceFileError) => ReferenceFileError;
   /**
-   * Once per target: the files staged earlier that `draft` still names, as receipts, the host
-   * letting go of this client's others; `null` when the host could not be asked.
+   * Once per target and `restoreKey`: the files staged earlier that `draft` still names, as
+   * receipts, the host letting go of this client's others; `null` when the host could not be asked.
    */
-  readonly restore?: (target: TargetRef, draft: string) => Promise<readonly ReferenceFileReceipt[] | null>;
+  readonly restore?: (target: TargetRef, draft: string) => Promise<DesktopChatRestored | null>;
+  /** Names the host the files are staged on: when it changes, `restore` is asked again. */
+  readonly restoreKey?: string;
+}
+
+/** What `restore` found: the draft's files as receipts, and how its mentions changed. */
+export interface DesktopChatRestored {
+  readonly files: readonly ReferenceFileReceipt[];
+  /** Applied to the draft as it is then: mentions of files staged again, or no longer there. */
+  readonly rewrite?: (draft: string) => string;
+  /** What the person must know, such as a file to attach again. */
+  readonly notice?: ReferenceFileError;
 }
 export const DESKTOP_CHAT_FILE_CAPABILITY = "pairedPasteUploadV1";
 
@@ -400,22 +411,30 @@ export function useDesktopChat({
   // Staged files outlive the page: a draft that still names them gets them back.
   const restoredKeys = useRef(new Set<string>());
   const restoreStaged = fileStaging?.restore;
+  const restoreKey = fileStaging?.restoreKey ?? "";
   useEffect(() => {
     const t = targetRef.current;
-    if (t === null || targetKey === null || restoreStaged === undefined || restoredKeys.current.has(targetKey)) return;
+    const asked = `${targetKey}\n${restoreKey}`;
+    if (t === null || targetKey === null || restoreStaged === undefined || restoredKeys.current.has(asked)) return;
     const key = targetKey;
     const signal = laneRef.current.controller.signal;
-    void restoreStaged(t.target, referenceDrafts.read(t).text).then((receipts) => {
-      if (receipts === null || signal.aborted || !isCurrent(key)) return;
-      restoredKeys.current.add(key);
-      const back = new Set(receipts.map((entry) => entry.receipt.attachmentId));
-      if (back.size === 0) return;
+    void restoreStaged(t.target, referenceDrafts.read(t).text).then((restored) => {
+      if (restored === null || signal.aborted || !isCurrent(key)) return;
+      restoredKeys.current.add(asked);
+      if (restored.rewrite) referenceDrafts.set(t, restored.rewrite(referenceDrafts.read(t).text));
+      const draft = referenceDrafts.read(t).text;
+      const back = new Set(restored.files.map((entry) => entry.receipt.attachmentId));
       patch(key, (prev) => ({
         ...prev,
-        stagedFiles: [...prev.stagedFiles.filter((entry) => !back.has(entry.receipt.attachmentId)), ...receipts],
+        // A chip stays only while the draft still names its file on this host.
+        stagedFiles: [
+          ...prev.stagedFiles.filter((entry) => !back.has(entry.receipt.attachmentId) && (restored.rewrite === undefined || draft.includes(entry.mentionText.trimEnd()))),
+          ...restored.files,
+        ],
+        attachError: restored.notice ?? prev.attachError,
       }));
     });
-  }, [isCurrent, patch, restoreStaged, targetKey]);
+  }, [isCurrent, patch, restoreKey, restoreStaged, targetKey]);
 
   const read = useCallback(async (): Promise<void> => {
     const t = targetRef.current;

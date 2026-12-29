@@ -407,6 +407,36 @@ async fn an_edit_replaces_a_waiting_message_whole_or_not_at_all() {
 }
 
 #[tokio::test]
+async fn a_waiting_message_that_must_not_run_is_failed_with_its_reason_once() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    let member = || SenderIn::Person(MEMBER.to_owned());
+    route
+        .submit(from(
+            member(),
+            "m1",
+            "see the file",
+            app(Place::Channel {
+                address: "slack:T1:C1".to_owned(),
+            }),
+        ))
+        .await
+        .unwrap();
+    let waiting = route.waiting().await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].0, "m1");
+    assert_eq!(waiting[0].2, "see the file");
+
+    assert!(route.fail_waiting("m1", "its files stayed behind").await.unwrap());
+    let failed = route.message("m1").await.unwrap().unwrap();
+    assert_eq!(failed.state, MessageState::Failed);
+    assert_eq!(failed.detail.as_deref(), Some("its files stayed behind"));
+    assert!(route.waiting().await.unwrap().is_empty());
+    assert!(!route.fail_waiting("m1", "again").await.unwrap(), "a settled message is left as it is");
+    assert!(!route.fail_waiting("unknown", "x").await.unwrap());
+}
+
+#[tokio::test]
 async fn without_an_owner_a_persons_message_progresses_and_owner_work_waits() {
     let rig = rig(false).await;
     let route = route_of(&rig);
@@ -1032,4 +1062,58 @@ async fn hub_events_for_a_shared_channel_run_in_that_channels_session() {
     assert_eq!(events.session, member.session, "the owner's session never writes there");
     assert_ne!(events.session, DEFAULT_SESSION);
     assert_eq!(owners.session, DEFAULT_SESSION);
+}
+
+/// A used-up limit is asked once, where a message is handed to its pane: a person's message is
+/// refused with the reason in the owner's language, hub-made work waits and is handed over once
+/// when the limit is lifted.
+#[tokio::test]
+async fn a_used_up_limit_refuses_a_person_and_holds_internal_work_until_it_is_lifted() {
+    use super::super::usage_limits::{may_start, set_limit, use_up_today, Scope};
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    use_up_today(&rig.pool).await;
+    let why = may_start(&rig.pool, "").await.unwrap().expect("the limit holds");
+    route.submit(owner_says("o1", "status?")).await.unwrap();
+    route
+        .submit(event("e1", None, "worker finished"))
+        .await
+        .unwrap();
+
+    route.tick().await.unwrap();
+    route.tick().await.unwrap();
+
+    assert!(handed_ids(&rig.host).is_empty());
+    let refused = route.message("o1").await.unwrap().unwrap();
+    assert_eq!(refused.state, MessageState::Failed);
+    assert!(!refused.reply.unwrap_or_default().contains(&why));
+    assert_eq!(state_of(&route, "e1").await, MessageState::Accepted);
+
+    set_limit(&rig.pool, Scope::Day, None).await.unwrap();
+    route.tick().await.unwrap();
+    route.tick().await.unwrap();
+
+    assert_eq!(handed_ids(&rig.host), vec!["e1".to_owned()]);
+}
+
+#[tokio::test]
+async fn a_person_s_too_long_message_is_refused_and_hub_text_is_cut() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    let long = "x".repeat(MAX_TEXT_CHARS + 1);
+
+    let refused = route.submit(owner_says("o1", &long)).await.unwrap_err();
+    assert_eq!(refused.code, MESSAGE_TOO_LONG);
+    assert!(route.message("o1").await.unwrap().is_none());
+
+    route.submit(event("e1", None, &long)).await.unwrap();
+    let kept = route.message("e1").await.unwrap().unwrap();
+    assert!(kept.text.chars().count() <= MAX_TEXT_CHARS);
+    assert!(route.submit(event("e1", None, &long)).await.unwrap().repeated);
+}
+
+#[test]
+fn a_known_failure_detail_is_worded_in_the_owner_s_language() {
+    let text = reply_text(MessageState::Failed, None, Some(FILES_LEFT_BEHIND));
+    assert!(!text.contains(FILES_LEFT_BEHIND));
 }

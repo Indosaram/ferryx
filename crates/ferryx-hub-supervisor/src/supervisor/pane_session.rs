@@ -471,6 +471,11 @@ impl PaneSessions {
         &self.launcher
     }
 
+    /// Where an owner notice goes (`Hub::owner_session`).
+    pub fn owner_session(&self) -> &str {
+        &self.owner_session
+    }
+
     pub fn tools(&self) -> &Arc<PaneTools> {
         &self.tools
     }

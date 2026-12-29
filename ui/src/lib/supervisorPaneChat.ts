@@ -13,7 +13,7 @@ import {
 import { DRAFT_KEY_PREFIX, SUPERVISOR_HELD } from "../remote/chat/composer/draftStorage";
 import { referenceDrafts } from "../remote/chat/referenceDraft";
 import { REFERENCE_ALLOWED_MEDIA_TYPES, ReferenceFileError, referenceMediaTypeLabel } from "../remote/chat/referenceFiles";
-import type { ReferenceFileReceipt } from "../remote/chat/referenceTypes";
+import type { ReferenceFileReceipt, ReferenceFileStagePayload } from "../remote/chat/referenceTypes";
 import { desktopChatReply } from "./desktopChatIpc";
 import { DESKTOP_CHAT_FILE_CAPABILITY, type DesktopChatFileStaging } from "./desktopChatLane";
 import { ATTACHMENT_UNREFERENCED_TTL_MS, type AttachmentMediaType, type ScopeErrorCode } from "./scopedContracts";
@@ -103,6 +103,9 @@ const FILE_COPY = {
     sent: "This file belongs to a message that was already sent.",
     forbidden: "Files can be attached only in your own sessions, from a device allowed to control the computer.",
     failed: "The file couldn't be saved on the supervisor's computer. Try again.",
+    reattach: (names: string) =>
+      `The supervisor moved to another computer and ${names} stayed behind. Attach it again; your text is kept.`,
+    leftBehind: "Not run: its files stayed on the computer the supervisor moved from. Attach them again and resend.",
   },
   ko: {
     away: "수퍼바이저 컴퓨터에 연결할 수 없어 지금은 파일을 첨부할 수 없습니다. 입력한 글은 남아 있으니, 연결되면 파일을 다시 첨부하세요.",
@@ -116,6 +119,9 @@ const FILE_COPY = {
     sent: "이미 보낸 메시지에 포함된 파일입니다.",
     forbidden: "파일은 내 세션에서만, 컴퓨터를 제어할 수 있는 기기에서만 첨부할 수 있습니다.",
     failed: "수퍼바이저 컴퓨터에 파일을 저장하지 못했습니다. 다시 시도하세요.",
+    reattach: (names: string) =>
+      `수퍼바이저가 다른 컴퓨터로 옮겨져 ${names} 파일이 이전 컴퓨터에 남았습니다. 다시 첨부하세요. 입력한 글은 그대로 있습니다.`,
+    leftBehind: "실행하지 않았습니다. 첨부 파일이 수퍼바이저가 옮겨지기 전 컴퓨터에 남아 있습니다. 파일을 다시 첨부해 보내세요.",
   },
 } as const;
 
@@ -129,6 +135,34 @@ const STAGED_DIR = ".ferryx-reference-chat-files";
 
 /** The composer's mention of a staged file: `@.ferryx-reference-chat-files/<id>/<name>`. */
 const STAGED_MENTION = /@\.ferryx-reference-chat-files\/([0-9a-fA-F-]{36})\//g;
+
+/**
+ * The holder's `detail` of a waiting message it failed because the files it names stayed on the
+ * computer the supervisor moved from (`supervisor_pane_files::FILES_LEFT_BEHIND`).
+ */
+export const SUPERVISOR_FILES_LEFT_BEHIND = "its files stayed on the computer the supervisor moved from";
+
+/** The note a sent message's failure shows, in the person's language, when the holder gave one. */
+export function supervisorPaneFailureNote(detail: string | null, language: Language): string | null {
+  return detail === SUPERVISOR_FILES_LEFT_BEHIND ? FILE_COPY[language].leftBehind : null;
+}
+
+/** What this client staged while the page lives, by attachment id: a holder that lacks it gets it again. */
+type Picked = { readonly payload: ReferenceFileStagePayload; readonly mention: string };
+const picked = new Map<string, Picked>();
+const PICKED_KEPT = 8;
+
+function remember(id: string, entry: Picked): void {
+  picked.delete(id.toLowerCase());
+  picked.set(id.toLowerCase(), entry);
+  for (const oldest of picked.keys()) {
+    if (picked.size <= PICKED_KEPT) break;
+    picked.delete(oldest);
+  }
+}
+
+/** The mention of staged file `id` in a draft, with the space after it. */
+const mentionOf = (id: string) => new RegExp(`@\\.ferryx-reference-chat-files/${id}/(\\S+) ?`, "gi");
 
 /** The ids of the staged files `text` names. */
 export function stagedFileIds(text: string): readonly string[] {
@@ -185,6 +219,7 @@ export function supervisorPaneFileStaging(
   session: string,
   files: SupervisorPaneFiles,
   language: Language,
+  holder: string | null = null,
 ): DesktopChatFileStaging {
   const limits = typeof files === "object" ? files : null;
   const refusal = (code: string, mediaType?: string) => fileRefusal(language, code, limits, mediaType);
@@ -203,6 +238,13 @@ export function supervisorPaneFileStaging(
   type Staged = { readonly receipt?: Record<string, unknown>; readonly displayName?: unknown; readonly mentionText?: unknown };
   // The holder is this session's owning host; the composer names it by the bot.
   const asOwned = (staged: Staged, hostId: string) => ({ ...staged, receipt: { ...staged.receipt, hostId } });
+  const receiptOf = (staged: Staged, hostId: string): ReferenceFileReceipt | null => {
+    const owned = asOwned(staged, hostId);
+    const receipt = owned.receipt as unknown as ReferenceFileReceipt["receipt"];
+    return typeof owned.displayName === "string" && typeof owned.mentionText === "string" && typeof receipt.attachmentId === "string"
+      ? { receipt, displayName: owned.displayName, mentionText: owned.mentionText }
+      : null;
+  };
   return {
     capabilities: [DESKTOP_CHAT_FILE_CAPABILITY],
     ...(limits
@@ -222,35 +264,72 @@ export function supervisorPaneFileStaging(
       const named = (error.details as { readonly mediaType?: unknown } | undefined)?.mediaType;
       return refusal(error.code, typeof named === "string" ? named : undefined);
     },
+    restoreKey: `${holder ?? ""}|${typeof files === "object" ? "ready" : files}`,
+    // The files the draft names, from this holder. One it lacks (the supervisor moved, or the file
+    // aged out) is staged here again while this page still has its bytes; otherwise its mention
+    // leaves the draft and the person is told to attach it again. The text stays.
     restore: async (target, draft) => {
       if (typeof files !== "object") return null;
+      const named = stagedFileIds(draft);
+      let data: { readonly files?: readonly Staged[] } | null;
       try {
-        const data = (await call("fileKeep", { keep: stagedFileIds(draft) })) as { readonly files?: readonly Staged[] } | null;
-        const kept = (data?.files ?? []).map((staged) => asOwned(staged, target.hostId));
-        return kept.flatMap((staged) => {
-          const receipt = staged.receipt as unknown as ReferenceFileReceipt["receipt"];
-          return typeof staged.displayName === "string" && typeof staged.mentionText === "string" && typeof receipt.attachmentId === "string"
-            ? [{ receipt, displayName: staged.displayName, mentionText: staged.mentionText }]
-            : [];
-        });
+        data = (await call("fileKeep", { keep: named })) as typeof data;
       } catch {
-        // Not asked this time: the draft's mentions still send the files; the next load asks again.
+        // Not asked this time: a send the holder cannot match is refused by it; the next load asks again.
         return null;
       }
+      const kept = (data?.files ?? []).flatMap((staged) => receiptOf(staged, target.hostId) ?? []);
+      const here = new Set(kept.map((entry) => entry.receipt.attachmentId.toLowerCase()));
+      const again: ReferenceFileReceipt[] = [];
+      const swaps: (readonly [string, string])[] = [];
+      const lost: string[] = [];
+      for (const id of named.filter((id) => !here.has(id))) {
+        const before = picked.get(id);
+        const staged = before
+          ? await call("fileStage", before.payload, before.payload.mediaType).then(
+              (value) => receiptOf((value ?? {}) as Staged, target.hostId),
+              () => null,
+            )
+          : null;
+        if (before && staged) {
+          again.push(staged);
+          swaps.push([before.mention.trimEnd(), staged.mentionText.trimEnd()]);
+          picked.delete(id);
+          remember(staged.receipt.attachmentId, { payload: before.payload, mention: staged.mentionText });
+        } else {
+          lost.push(id);
+        }
+      }
+      if (swaps.length === 0 && lost.length === 0) return { files: kept };
+      const names = lost.map((id) => [...draft.matchAll(mentionOf(id))][0]?.[1] ?? id);
+      return {
+        files: [...kept, ...again],
+        rewrite: (text) => {
+          let out = text;
+          for (const [from, to] of swaps) out = out.split(from).join(to);
+          for (const id of lost) out = out.replace(mentionOf(id), "");
+          return out;
+        },
+        ...(lost.length > 0 ? { notice: new ReferenceFileError("NOT_FOUND", FILE_COPY[language].reattach(names.join(", "))) } : {}),
+      };
     },
     transport: {
       stage: async (target, payload, signal) => {
         signal.throwIfAborted();
-        const data = await call("fileStage", payload, payload.mediaType);
+        const data = (await call("fileStage", payload, payload.mediaType)) as Staged | null;
         signal.throwIfAborted();
-        return asOwned((data ?? {}) as Staged, target.hostId);
+        const id = data?.receipt?.attachmentId;
+        if (typeof id === "string" && typeof data?.mentionText === "string") remember(id, { payload, mention: data.mentionText });
+        return asOwned(data ?? {}, target.hostId);
       },
       cancel: async (_target, attachmentId) => {
         await call("fileRemove", { attachmentId });
+        picked.delete(attachmentId.toLowerCase());
         return true;
       },
       remove: async (_target, attachmentId) => {
         await call("fileRemove", { attachmentId });
+        picked.delete(attachmentId.toLowerCase());
         return true;
       },
     },

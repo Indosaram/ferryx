@@ -158,6 +158,7 @@ import { getCurrentVersion } from "./lib/updater";
 import { installCliLauncher } from "./lib/tauri";
 import { setSupervisorChatLink } from "./lib/supervisorChatLink";
 import { spawnFailureReason } from "./lib/recoveryReasonCopy";
+import { rolePanesKeepWorking } from "./lib/rolePanes";
 import { AgentValueMomentObserver } from "./components/star-nag/AgentValueMomentObserver";
 import { FeatureTipDialog } from "./components/feature-tips/FeatureTipDialog";
 import { StarNagCard } from "./components/star-nag/StarNagCard";
@@ -797,6 +798,7 @@ function useLaneActionHandler(
   begin: (request: { worktreeKey: string; workspaceId: string; path: string; action: LaneLifecycleAction; until?: string | null }) => void,
   cancel: (worktreeKey: string) => void,
   laneOwners: Readonly<Record<string, LaneOwner>> | undefined,
+  rolePanesIn: (path: string) => readonly string[],
 ): (worktree: Worktree, action: LaneLifecycleAction) => void {
   return useCallback((worktree: Worktree, action: LaneLifecycleAction) => {
     if (!worktree.path) return;
@@ -807,12 +809,15 @@ function useLaneActionHandler(
     // The row's own name, without the sidebar's label helper: App already binds a local
     // `worktreeLabel` (line ~783) and importing that name here would shadow it.
     const name = identity?.slug ?? worktree.branch?.replace(/^refs\/heads\//, "") ?? worktree.path;
+    // Role panes in the row keep running however it is filed; the person is told so.
+    const working = action === "pin" || action === "activate" ? null : rolePanesKeepWorking(rolePanesIn(worktree.path));
     toast(`${LANE_ACTION_LABELS[action]} ${name}`, {
       // Exactly the window the store holds, so the button is gone when the write lands.
       duration: LANE_LIFECYCLE_UNDO_MS,
+      ...(working ? { description: working } : {}),
       action: { label: "Undo", onClick: () => cancel(worktreeKey) },
     });
-  }, [begin, cancel, laneOwners, projectWorkspaceId]);
+  }, [begin, cancel, laneOwners, projectWorkspaceId, rolePanesIn]);
 }
 
 const LANE_ACTION_LABELS: Record<LaneLifecycleAction, string> = {
@@ -1944,7 +1949,7 @@ function WorkspaceApp({
     () => sidebarSyncStatus({ account: { status: accountSyncStatus, reason: accountSyncReason }, laneHolderUnreachable, serviceTooOld }),
     [accountSyncReason, accountSyncStatus, laneHolderUnreachable, serviceTooOld],
   );
-  const handleLaneAction = useLaneActionHandler(activeProject.workspaceId, beginLaneLifecycle, cancelLaneLifecycle, laneOwners);
+  const handleLaneAction = useLaneActionHandler(activeProject.workspaceId, beginLaneLifecycle, cancelLaneLifecycle, laneOwners, rolePaneMenu.runningIn);
   useBrowserSessionHydration(state, activeProject.workspaceId);
 
   // WorkspaceApp renders on structural changes only, so the volatile fields of `state` can be
@@ -8672,6 +8677,7 @@ function WorkspaceApp({
           workspaceId={deleteOwnerId ?? activeProject.workspaceId}
           project={deleteOwnerProject}
           worktree={deleteTarget}
+          rolePanes={rolePaneMenu.runningIn(deleteTarget.path)}
           onClose={handleCloseDeleteTarget}
           onDeleted={() => {
             // The deletion is confirmed and done: only now drop this worktree's split references.

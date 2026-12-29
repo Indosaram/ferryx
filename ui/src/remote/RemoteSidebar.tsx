@@ -24,6 +24,7 @@ import { openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../
 import { openExternalUrl } from "../lib/browserTauri";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../lib/agentIcon";
 import { rolePaneLabel } from "../lib/rolePanes";
+import { phoneRolePaneKey, type PhoneStoppedSupervisor } from "./phoneRolePanes";
 import { isAbsoluteRemotePath, isPathWithinWorktree, normalizeRemotePath, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import { sessionLabels } from "./sessionLabel";
 import { HOST_UNKNOWN, userFacingError } from "./userFacingError";
@@ -96,6 +97,14 @@ export type RemoteRolePanes = {
   readonly supervisorMachineId: string | null;
   /** The owner's Stop supervisor; it asks before it stops. Absent hides it. */
   readonly onStopSupervisor?: () => void;
+  /** The supervisor's session while it has no running pane (stopped, failing): shown in its place
+   *  with why, and Start when the owner may start it. */
+  readonly stoppedSupervisor?: PhoneStoppedSupervisor | null;
+  readonly onStartSupervisor?: () => void;
+  /** Role panes hidden on this phone (`phoneRolePaneKey`): out of the list, never stopped. */
+  readonly hidden?: ReadonlySet<string>;
+  readonly onHide?: (key: string) => void;
+  readonly onShow?: (key: string) => void;
 };
 
 export type RemoteSidebarProps = {
@@ -379,8 +388,57 @@ export function pinnedSupervisor(
 /** A role pane's row name; one on a computer other than the hub's names that computer. */
 function rolePaneRowLabel(entry: RemoteSessionInventoryEntry, section: RemoteSidebarSection, sidebar: RemoteSidebarProps): string | null {
   if (!entry.rolePane) return null;
-  const hub = sidebar.rolePanes?.supervisorMachineId ?? null;
-  return rolePaneLabel(entry.rolePane, hub && hub !== section.machineId ? section.label : null);
+  return rolePaneName(entry.rolePane, section, sidebar.rolePanes?.supervisorMachineId ?? null);
+}
+
+function rolePaneName(pane: NonNullable<RemoteSessionInventoryEntry["rolePane"]>, section: RemoteSidebarSection, hub: string | null): string {
+  return rolePaneLabel(pane, hub && hub !== section.machineId ? section.label : null);
+}
+
+/** The names of the running role panes a worktree row owns, as its rows name them. */
+export function rolePaneLabelsIn(
+  sections: readonly RemoteSidebarSection[],
+  machineId: string,
+  node: SidebarWorktreeNode,
+  hub: string | null,
+): string[] {
+  const section = sections.find((candidate) => candidate.machineId === machineId);
+  if (!section?.model) return [];
+  const nodes = section.model.projects.flatMap((project) => project.worktrees);
+  return (assignSessionsToWorktrees(section.sessions, nodes).get(node.key) ?? [])
+    .flatMap((entry) => (entry.rolePane ? [rolePaneName(entry.rolePane, section, hub)] : []));
+}
+
+type HiddenRolePane = { readonly key: string; readonly label: string };
+
+/**
+ * The sections without the role panes hidden on this phone, and those panes, to show again. A
+ * hidden supervisor whose session is stopped is listed too, so its Start is never out of reach.
+ */
+export function splitHiddenRolePanes(
+  sections: readonly RemoteSidebarSection[],
+  rolePanes: RemoteRolePanes | undefined,
+): { readonly visible: readonly RemoteSidebarSection[]; readonly hidden: readonly HiddenRolePane[] } {
+  const keys = rolePanes?.hidden;
+  if (!keys || keys.size === 0) return { visible: sections, hidden: [] };
+  const hub = rolePanes.supervisorMachineId;
+  const hidden = new Map<string, string>();
+  const visible = sections.map((section) => {
+    if (!section.sessions) return section;
+    const kept = section.sessions.filter((entry) => {
+      if (!entry.rolePane || !entry.running) return true;
+      const key = phoneRolePaneKey(section.machineId, entry.rolePane);
+      if (!keys.has(key)) return true;
+      if (!hidden.has(key)) hidden.set(key, rolePaneName(entry.rolePane, section, hub));
+      return false;
+    });
+    return kept.length === section.sessions.length ? section : { ...section, sessions: kept };
+  });
+  if (hub && rolePanes.stoppedSupervisor) {
+    const key = phoneRolePaneKey(hub, { role: "supervisor" });
+    if (keys.has(key) && !hidden.has(key)) hidden.set(key, rolePaneLabel({ role: "supervisor" }));
+  }
+  return { visible, hidden: [...hidden].map(([key, label]) => ({ key, label })) };
 }
 
 function pathBasename(path: string): string {
@@ -573,7 +631,16 @@ function PhoneWorktreeRows({ section, sidebar, project, projectLabel, node, runn
   const target: RemoteSidebarTarget = { machineId: section.machineId, project, node };
   const busy = isPendingRow(sidebar.pending, section.machineId, node);
   const disabled = locked || node.stale;
-  const { entries: touchActions, run: runTouchAction } = worktreeRowActions(sidebar, target, running.map((session) => session.sessionId), { locked });
+  // A role pane's agent state is the hub's: a worktree reset never sends it (its daemon would
+  // leave it alone anyway).
+  const { entries: touchActions, run: runTouchAction } = worktreeRowActions(sidebar, target, running.filter((session) => !session.rolePane).map((session) => session.sessionId), { locked });
+  // A role pane hides like the desktop's closed tab: out of this list, still running.
+  const hideRolePane = sidebar.rolePanes?.onHide;
+  const roleHides = hideRolePane
+    ? running.flatMap((session) => (session.rolePane
+      ? [{ key: phoneRolePaneKey(section.machineId, session.rolePane), label: rolePaneRowLabel(session, section, sidebar) ?? "" }]
+      : []))
+    : [];
   const agents = sidebar.onSelectSession ? running.filter(isAgentSession) : [];
   const shells = sidebar.onSelectSession ? running.filter((session) => !isAgentSession(session)) : [];
   const nodeLabel = phoneWorktreeLabel(node);
@@ -763,6 +830,21 @@ function PhoneWorktreeRows({ section, sidebar, project, projectLabel, node, runn
               {entry.label}
             </button>
           ))}
+          {roleHides.map(({ key, label }) => (
+            <button
+              key={key}
+              type="button"
+              data-testid="remote-role-pane-hide"
+              data-role-pane-key={key}
+              onClick={() => {
+                setActionsOpen(false);
+                hideRolePane?.(key);
+              }}
+              className="flex min-h-11 w-full items-center rounded-lg px-3 text-left text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-row-hover"
+            >
+              Hide {label}
+            </button>
+          ))}
         </div>
       </MobileSheet>
     </div>
@@ -948,8 +1030,19 @@ function PinnedSupervisorRow({ pinned, sidebar, locked }: {
   const computer = hub && hub !== section.machineId ? section.label : null;
   const subtitle = [computer, phoneProjectLabel(pinned.project).name].filter(Boolean).join(" · ");
   const stop = sidebar.rolePanes?.onStopSupervisor;
+  const hide = sidebar.rolePanes?.onHide;
+  const [actionsOpen, setActionsOpen] = useState(false);
   return (
-    <div className="flex items-center border-b border-chat-border/60" data-testid="remote-sidebar-pinned-supervisor" data-session-id={session.sessionId} data-machine-id={section.machineId}>
+    <div
+      className="flex items-center border-b border-chat-border/60"
+      data-testid="remote-sidebar-pinned-supervisor"
+      data-session-id={session.sessionId}
+      data-machine-id={section.machineId}
+      onContextMenu={hide ? (event) => {
+        event.preventDefault();
+        setActionsOpen(true);
+      } : undefined}
+    >
       <button
         type="button"
         aria-disabled={locked ? "true" : undefined}
@@ -974,7 +1067,124 @@ function PinnedSupervisorRow({ pinned, sidebar, locked }: {
           Stop
         </button>
       ) : null}
+      {hide ? (
+        <MobileSheet
+          open={actionsOpen}
+          onOpenChange={setActionsOpen}
+          title={rolePaneLabel({ role: "supervisor" })}
+          ariaLabel="Supervisor actions"
+          testId="remote-supervisor-actions-sheet"
+        >
+          <div className="flex flex-col gap-1 px-2 pb-3">
+            <button
+              type="button"
+              data-testid="remote-role-pane-hide"
+              onClick={() => {
+                setActionsOpen(false);
+                hide(phoneRolePaneKey(section.machineId, { role: "supervisor" }));
+              }}
+              className="flex min-h-11 w-full items-center rounded-lg px-3 text-left text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-row-hover"
+            >
+              Hide Supervisor
+            </button>
+          </div>
+        </MobileSheet>
+      ) : null}
     </div>
+  );
+}
+
+/**
+ * The supervisor while it has no running pane, where its pinned row would be: why it is not
+ * running and, for the owner, Start. Only his Start or his own message starts it (decision M).
+ */
+function StoppedSupervisorRow({ stopped, sidebar }: {
+  readonly stopped: PhoneStoppedSupervisor;
+  readonly sidebar: RemoteSidebarProps;
+}) {
+  const start = sidebar.rolePanes?.onStartSupervisor;
+  return (
+    <div className="flex items-center border-b border-chat-border/60" data-testid="remote-sidebar-stopped-supervisor">
+      <div className={THREAD_ROW_CLASS}>
+        <ThreadRowBody
+          leading={<Pin aria-hidden="true" className="size-4 text-chat-foreground-tertiary" />}
+          title={rolePaneLabel({ role: "supervisor" })}
+          subtitle={stopped.reason}
+          active={false}
+          trailing={null}
+        />
+      </div>
+      {start ? (
+        <button
+          type="button"
+          data-testid="remote-sidebar-start-supervisor"
+          onClick={start}
+          className="mr-2.5 inline-flex min-h-9 shrink-0 items-center rounded-md px-2 text-[13px] font-medium text-chat-foreground transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          Start
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+/** The role panes hidden on this phone, folded into one row; each opens back with Show. */
+function HiddenRolePanesRow({ hidden, sidebar }: {
+  readonly hidden: readonly HiddenRolePane[];
+  readonly sidebar: RemoteSidebarProps;
+}) {
+  const [open, setOpen] = useState(false);
+  const show = sidebar.rolePanes?.onShow;
+  if (hidden.length === 0 || !show) return null;
+  return (
+    <div className="flex flex-col" data-testid="remote-sidebar-hidden-role-panes">
+      <button type="button" aria-expanded={open} onClick={() => setOpen((value) => !value)} className={THREAD_ROW_CLASS}>
+        <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-chat-foreground-secondary">
+          Hidden · {hidden.length} {hidden.length === 1 ? "pane" : "panes"}
+        </span>
+        {open ? (
+          <ChevronDown aria-hidden="true" className="size-4 shrink-0 text-chat-foreground-tertiary" />
+        ) : (
+          <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-chat-foreground-tertiary" />
+        )}
+      </button>
+      {open ? hidden.map(({ key, label }) => (
+        <div key={key} className="flex min-h-11 items-center gap-3 py-1 pl-5 pr-3">
+          <span className="min-w-0 flex-1 truncate text-[13px] text-chat-foreground">{label}</span>
+          <button
+            type="button"
+            data-testid="remote-role-pane-show"
+            data-role-pane-key={key}
+            onClick={() => show(key)}
+            className="inline-flex min-h-9 shrink-0 items-center rounded-md px-2 text-[13px] font-medium text-chat-foreground transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            Show
+          </button>
+        </div>
+      )) : null}
+    </div>
+  );
+}
+
+/** What stands for the supervisor when its pane is not listed, and the hidden role panes. */
+function RolePaneExtras({ sections, hidden, pinned, sidebar }: {
+  readonly sections: readonly RemoteSidebarSection[];
+  readonly hidden: readonly HiddenRolePane[];
+  readonly pinned: boolean;
+  readonly sidebar: RemoteSidebarProps;
+}) {
+  const roles = sidebar.rolePanes;
+  const hub = roles?.supervisorMachineId ?? null;
+  const stopped = roles?.stoppedSupervisor ?? null;
+  const supervisorHidden = hub !== null && Boolean(roles?.hidden?.has(phoneRolePaneKey(hub, { role: "supervisor" })));
+  // A supervisor pane still listed (pinned, or not yet gone from the inventory) is its own row.
+  const listed = pinned || (hub !== null && sections.some((section) => section.machineId === hub
+    && (section.sessions ?? []).some((entry) => entry.running && entry.rolePane?.role === "supervisor")));
+  return (
+    <>
+      {stopped && !listed && !supervisorHidden ? <StoppedSupervisorRow stopped={stopped} sidebar={sidebar} /> : null}
+      <HiddenRolePanesRow hidden={hidden} sidebar={sidebar} />
+    </>
   );
 }
 
@@ -982,12 +1192,13 @@ function PinnedSupervisorRow({ pinned, sidebar, locked }: {
  * The phone Worktrees home: one flat scroller of thread rows under project headings. Machines
  * that cannot be reached collapse into one Offline row at the bottom instead of inline cards.
  */
-function PhoneThreadList({ sections, sidebar, query }: {
+function PhoneThreadList({ sections: listedSections, sidebar, query }: {
   readonly sections: readonly RemoteSidebarSection[];
   readonly sidebar: RemoteSidebarProps;
   readonly query: string;
 }) {
   const [offlineOpen, setOfflineOpen] = useState(false);
+  const { visible: sections, hidden } = splitHiddenRolePanes(listedSections, sidebar.rolePanes);
   const offline = sections.filter(isOfflineSection);
   const reachable = sections.filter((section) => section.state !== "loading" && !isOfflineSection(section));
   const listed = reachable.filter(hasProjects);
@@ -999,6 +1210,7 @@ function PhoneThreadList({ sections, sidebar, query }: {
     <>
       {sidebar.status}
       {pinned ? <PinnedSupervisorRow pinned={pinned} sidebar={sidebar} locked={sidebar.pending !== null} /> : null}
+      <RolePaneExtras sections={reachable} hidden={hidden} pinned={pinned !== null} sidebar={sidebar} />
       {sections.map((section) => {
         if (section.state === "loading") {
           return (
@@ -1087,6 +1299,51 @@ function PhoneThreadList({ sections, sidebar, query }: {
   );
 }
 
+/**
+ * A role pane under its worktree at desktop width, named as the phone home names it. It opens its
+ * session; the context menu hides it, as the desktop's tab menu does.
+ */
+function WideRolePaneRow({ entry, label, target, sidebar, locked }: {
+  readonly entry: RemoteSessionInventoryEntry;
+  readonly label: string;
+  readonly target: RemoteSidebarTarget;
+  readonly sidebar: RemoteSidebarProps;
+  readonly locked: boolean;
+}) {
+  const status = sessionStatus(entry);
+  const hide = sidebar.rolePanes?.onHide;
+  const touch = sidebar.density === "touch";
+  const key = entry.rolePane ? phoneRolePaneKey(target.machineId, entry.rolePane) : null;
+  return (
+    <button
+      type="button"
+      data-testid="remote-sidebar-role-pane-row"
+      data-session-id={entry.sessionId}
+      aria-disabled={locked ? "true" : undefined}
+      onClick={() => { if (!locked) sidebar.onSelectSession?.({ ...target, session: entry }); }}
+      onContextMenu={hide && key && !touch ? (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        void openContextMenu(
+          "cmd_native_sidebar_context_menu",
+          [{ kind: "item", id: "hide", label: "Hide" }],
+          { x: event.clientX, y: event.clientY },
+          () => hide(key),
+          { ariaLabel: `Actions for ${label}` },
+        ).catch((reason: unknown) => console.warn("Could not open the role pane menu", reason));
+      } : undefined}
+      className={cn(
+        "flex w-full min-w-0 items-center gap-2 text-left text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+        touch ? "min-h-11 pl-10 pr-4 text-sm" : "min-h-6 pl-8 pr-2 text-[12px]",
+      )}
+    >
+      {status ? <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", status.dot)} /> : <Pin aria-hidden="true" className="size-3 shrink-0" />}
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {status ? <span className={cn("shrink-0", status.tone)}>{status.text}</span> : null}
+    </button>
+  );
+}
+
 /** A project of one SSH member, which the desktop draws as one root row (`isStandaloneRemoteGroup`). */
 function isLoneSshProject(project: SidebarProjectNode): boolean {
   return project.members.length === 1 && project.members[0]?.kind === "ssh";
@@ -1120,7 +1377,7 @@ function MachineSection({ section, sidebar, first, heading, sharedQuery }: Secti
     const { entries: actionEntries, run } = worktreeRowActions(
       sidebar,
       { machineId: section.machineId, project, node },
-      (owned.get(node.key) ?? []).map((session) => session.sessionId),
+      (owned.get(node.key) ?? []).filter((session) => !session.rolePane).map((session) => session.sessionId),
       { locked, includeOpen: true },
     );
     const items: NativeMenuEntry[] = [];
@@ -1170,6 +1427,10 @@ function MachineSection({ section, sidebar, first, heading, sharedQuery }: Secti
     return { onMoreActions: open, onContextMenu: open };
   };
   const notSynced = sidebarNotSynced(section.model);
+  // The role panes each row owns, named as the phone home names them.
+  const ownedRolePanes = section.model
+    ? assignSessionsToWorktrees(section.sessions, section.model.projects.flatMap((project) => project.worktrees))
+    : null;
   // The same derivation and filter the desktop Sidebar applies.
   const live = model && section.signals ? sidebarLiveState(model, section.signals, query) : null;
   // The project whose row the live state marks active is the active project, as on the desktop.
@@ -1257,6 +1518,16 @@ function MachineSection({ section, sidebar, first, heading, sharedQuery }: Secti
                         : { trailing: <WorktreeActionsButton onOpen={(position) => openRowMenu(project, node, position)} /> }),
                     })}
               />
+              {(ownedRolePanes?.get(node.key) ?? []).filter((entry) => entry.rolePane && entry.running).map((entry) => (
+                <WideRolePaneRow
+                  key={entry.sessionId}
+                  entry={entry}
+                  label={rolePaneRowLabel(entry, section, sidebar) ?? ""}
+                  target={{ machineId: section.machineId, project, node }}
+                  sidebar={sidebar}
+                  locked={locked}
+                />
+              ))}
             </div>
           )}
         />
@@ -1313,7 +1584,11 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
       </SidebarHoverCardProvider>
     );
   }
-  const list = visibleSections.map((section, index) => (
+  // At desktop width a role pane is a row under its worktree; what stands for a stopped
+  // supervisor and the hidden panes sit above the computers.
+  const split = splitHiddenRolePanes(visibleSections, sidebar.rolePanes);
+  const extras = <RolePaneExtras sections={split.visible} hidden={split.hidden} pinned={false} sidebar={sidebar} />;
+  const list = split.visible.map((section, index) => (
     <MachineSection
       key={section.machineId}
       section={section}
@@ -1331,11 +1606,11 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
         <SidebarViewTabs view={sidebar.view} onViewChange={sharedPanel.onViewChange} padTop />
         <SidebarSupervisorRegion active={supervising}>{sharedPanel.content}</SidebarSupervisorRegion>
         {/* Hidden, not unmounted: each computer's filter survives a look at the panel. */}
-        <div hidden={supervising || undefined} className={supervising ? "hidden" : "contents"}>{list}</div>
+        <div hidden={supervising || undefined} className={supervising ? "hidden" : "contents"}>{extras}{list}</div>
       </SidebarHoverCardProvider>
     );
   }
-  if (!touch) return <SidebarHoverCardProvider>{list}</SidebarHoverCardProvider>;
+  if (!touch) return <SidebarHoverCardProvider>{extras}{list}</SidebarHoverCardProvider>;
   return (
     <SidebarHoverCardProvider>
       {showTouchSearch ? <SidebarFilter value={query} onChange={setQuery} density="touch" /> : null}
@@ -1383,6 +1658,7 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
         </div>
       ) : null}
       <div data-testid="remote-sidebar-scroller" className="flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden pb-4 scrollbar-sleek">
+        {extras}
         {list}
       </div>
     </SidebarHoverCardProvider>

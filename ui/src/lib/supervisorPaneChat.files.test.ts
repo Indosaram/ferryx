@@ -4,7 +4,13 @@ import { ReferenceFileError } from "../remote/chat/referenceFiles";
 import type { TargetRef } from "./scopedContracts";
 import { createSupervisorChatClient } from "./supervisorChat";
 import type { ChatOp, SupervisorChatTransport } from "./supervisorChatTypes";
-import { stagedFileIds, supervisorPaneFileStaging, supervisorPaneTransport } from "./supervisorPaneChat";
+import {
+  SUPERVISOR_FILES_LEFT_BEHIND,
+  stagedFileIds,
+  supervisorPaneFailureNote,
+  supervisorPaneFileStaging,
+  supervisorPaneTransport,
+} from "./supervisorPaneChat";
 
 const LIMITS = { maxFiles: 8, maxFileBytes: 10 * 1024 * 1024, maxMessageBytes: 80 * 1024 * 1024 };
 const target = { hostId: "supervisor:default", ownerId: "supervisor", epoch: "1", backendSessionId: "supervisor:default" } as unknown as TargetRef;
@@ -147,8 +153,48 @@ describe("supervisor pane files", () => {
     const back = await supervisorPaneFileStaging(client, "default", LIMITS, "en").restore?.(target, draft);
     expect(ops).toHaveLength(1);
     expect(ops[0]).toMatchObject({ request: { kind: "fileKeep", params: { keep: [id] } } });
-    expect(back?.map((entry) => [entry.receipt.attachmentId, entry.receipt.hostId])).toEqual([[id, "supervisor:default"]]);
+    expect(back?.files.map((entry) => [entry.receipt.attachmentId, entry.receipt.hostId])).toEqual([[id, "supervisor:default"]]);
+    expect(back?.rewrite).toBeUndefined();
     expect(stagedFileIds(`${draft} @.ferryx-reference-chat-files/${id}/shot.png`)).toEqual([id]);
+  });
+
+  it("stages a picked file again on the computer the supervisor moved to, and asks for one it no longer has", async () => {
+    const before = "1b5f3c1e-2a4d-4c6b-8e9f-1a2b3c4d5e6f";
+    const after = "2c5f3c1e-2a4d-4c6b-8e9f-1a2b3c4d5e6f";
+    const gone = "3d5f3c1e-2a4d-4c6b-8e9f-1a2b3c4d5e6f";
+    const staged = (id: string) => ({
+      receipt: { hostId: "holder", attachmentId: id, sha256: "x", sizeBytes: 3, mediaType: "image/png" },
+      displayName: "shot.png",
+      mentionText: `@.ferryx-reference-chat-files/${id}/shot.png `,
+    });
+    let next = before;
+    const { client, ops } = clientAnswering((op) => {
+      const kind = (op as unknown as { readonly request: { readonly kind: string } }).request.kind;
+      const data = kind === "fileKeep" ? { files: [] } : staged(next);
+      return { ok: true, value: { status: 200, body: { ok: true, data } } };
+    });
+    await supervisorPaneFileStaging(client, "default", LIMITS, "en", "mach-a").transport.stage(target, payload, new AbortController().signal);
+
+    next = after;
+    const moved = supervisorPaneFileStaging(client, "default", LIMITS, "ko", "mach-b");
+    expect(moved.restoreKey).not.toBe(supervisorPaneFileStaging(client, "default", LIMITS, "ko", "mach-a").restoreKey);
+    const draft = `look @.ferryx-reference-chat-files/${before}/shot.png and @.ferryx-reference-chat-files/${gone}/old.png done`;
+    const restored = await moved.restore?.(target, draft);
+    const stages = ops.filter((op) => (op as unknown as { readonly request: { readonly kind: string } }).request.kind === "fileStage");
+    expect(stages).toHaveLength(2);
+    expect(stages[1]).toMatchObject({ request: { params: payload } });
+    expect(restored?.files.map((entry) => entry.receipt.attachmentId)).toEqual([after]);
+    expect(restored?.rewrite?.(`${draft} more`)).toBe(`look @.ferryx-reference-chat-files/${after}/shot.png and done more`);
+    expect(restored?.notice?.code).toBe("NOT_FOUND");
+    expect(restored?.notice?.message).toContain("old.png");
+    expect(restored?.notice?.message).not.toContain("attach it again");
+  });
+
+  it("names the failure of a message whose files stayed on the old computer", () => {
+    expect(supervisorPaneFailureNote(SUPERVISOR_FILES_LEFT_BEHIND, "en")).toContain("Attach them again");
+    expect(supervisorPaneFailureNote(SUPERVISOR_FILES_LEFT_BEHIND, "ko")).not.toBe(supervisorPaneFailureNote(SUPERVISOR_FILES_LEFT_BEHIND, "en"));
+    expect(supervisorPaneFailureNote("something else", "en")).toBeNull();
+    expect(supervisorPaneFailureNote(null, "en")).toBeNull();
   });
 
   it("words a sent message's file refusal in the person's language", async () => {

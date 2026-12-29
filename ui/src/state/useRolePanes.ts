@@ -20,6 +20,8 @@ export type RolePaneMenu = {
   /** Asks first; `null` when the owner did not confirm. */
   readonly stopSupervisor: () => Promise<SupervisorSessionOutcome | null>;
   readonly startSupervisor: () => Promise<SupervisorSessionOutcome>;
+  /** Names of the live role panes, shown or hidden, whose folder is in the worktree at `path`. */
+  readonly runningIn: (path: string) => readonly string[];
 };
 
 type Adopt = (
@@ -160,5 +162,13 @@ export function useRolePanes(input: {
     return outcome;
   }, [sync]);
 
-  return useMemo(() => ({ hidden, reopen, stopSupervisor, startSupervisor }), [hidden, reopen, stopSupervisor, startSupervisor]);
+  const runningIn = useCallback((path: string) => {
+    const names = new Set<string>();
+    for (const candidate of inventory) {
+      if (owningWorktree(stateRef.current.worktrees, candidate.path)?.path === path) names.add(rolePaneLabel(candidate.rolePane));
+    }
+    return [...names];
+  }, [inventory, stateRef]);
+
+  return useMemo(() => ({ hidden, reopen, stopSupervisor, startSupervisor, runningIn }), [hidden, reopen, stopSupervisor, startSupervisor, runningIn]);
 }

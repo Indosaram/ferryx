@@ -476,20 +476,8 @@ pub async fn http_supervisor_pane(
         .and_then(|Json(value)| serde_json::from_value::<ChatOp>(value).ok())
         .filter(ChatOp::is_supervisor_pane)
         .ok_or("the body must be a supervisor session op");
-    let writes = op.as_ref().is_ok_and(writes_a_session);
+    let writes = op.as_ref().is_ok_and(ChatOp::mutates);
     respond(&state, &headers, writes, bot_id, op).await
-}
-
-/// Whether a session op needs a device that may control the machine.
-fn writes_a_session(op: &ChatOp) -> bool {
-    match op {
-        ChatOp::SupervisorSessions {} | ChatOp::SupervisorMessages { .. } => false,
-        ChatOp::SupervisorPane { request, .. } => !matches!(
-            request["kind"].as_str(),
-            Some("history" | "prompt" | "payload" | "image" | "workspaceFiles")
-        ),
-        _ => true,
-    }
 }
 
 fn parse_bot_and_body<T: serde::de::DeserializeOwned>(

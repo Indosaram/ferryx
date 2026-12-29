@@ -596,6 +596,76 @@ fn mentions(base: &Path, text: &str) -> Vec<Mention> {
     found
 }
 
+/// The `detail` of a waiting message failed because the files it names are not on this computer:
+/// they were staged on the computer the supervisor moved from. The UI and messenger replies word
+/// it by this value.
+pub use ferryx_hub::supervisor::messages::FILES_LEFT_BEHIND;
+
+/// Whether `text`, waiting in `session`, names a staged file this computer does not have: by the
+/// composer's relative mention, or by a local path of whichever computer stored the message.
+fn names_missing_in(root: &Path, session: &str, text: &str) -> bool {
+    let marker = staging::REFERENCE_STAGING_DIR_NAME;
+    for (at, _) in text.match_indices(marker) {
+        let Some(start) = text[..at].rfind('@') else {
+            continue;
+        };
+        let quoted = text[start + 1..].starts_with('"');
+        let tail = &text[start + 1 + usize::from(quoted)..];
+        let end = if quoted {
+            tail.find('"')
+        } else {
+            tail.find(char::is_whitespace)
+        };
+        let token = &tail[..end.unwrap_or(tail.len())];
+        let Some(offset) = token.find(marker) else {
+            continue;
+        };
+        let after = &token[offset + marker.len()..];
+        let Some((id, name)) = after.strip_prefix(is_separator).and_then(id_and_name) else {
+            continue;
+        };
+        let path = if offset == 0 {
+            base_of(root, session).join(id).join(name)
+        } else {
+            PathBuf::from(token)
+        };
+        if !path.is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// At a hub start, before the route hands anything over: a waiting message that names files this
+/// computer does not have (the supervisor moved, and staged files stay where they were staged) is
+/// failed with [`FILES_LEFT_BEHIND`] instead of running without them.
+pub async fn fail_left_behind(messages: &Messages) {
+    let waiting = match messages.waiting().await {
+        Ok(waiting) => waiting,
+        Err(error) => {
+            tracing::warn!(code = %error.code, "supervisor pane files: the waiting messages were not checked for their files");
+            return;
+        }
+    };
+    let root = root();
+    let Ok(stranded) = blocking(move || {
+        waiting
+            .into_iter()
+            .filter(|(_, session, text)| names_missing_in(&root, session, text))
+            .map(|(request_id, _, _)| request_id)
+            .collect::<Vec<_>>()
+    })
+    .await
+    else {
+        return;
+    };
+    for request_id in stranded {
+        if let Err(error) = messages.fail_waiting(&request_id, FILES_LEFT_BEHIND).await {
+            tracing::warn!(code = %error.code, "supervisor pane files: a message naming files left behind was not failed");
+        }
+    }
+}
+
 /// `@path`, quoted when the path holds whitespace (a Windows home such as `C:\Users\Jane Doe`):
 /// an unquoted mention ends at the first space, and agents read `@"path"` as one path.
 fn mention_of(path: &Path) -> String {

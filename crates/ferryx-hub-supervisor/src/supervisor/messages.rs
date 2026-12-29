@@ -38,6 +38,7 @@ use sqlx::{SqliteConnection, SqlitePool};
 use tokio::sync::{broadcast, Notify};
 
 use super::admission::{self, AdmissionError};
+use super::held_work::{self, Admission};
 use super::pane_context::{self, Compaction, PaneMessage};
 use super::pane_host::{Handover, TurnOutcome};
 use super::pane_session::{
@@ -63,6 +64,17 @@ pub const STOP_NOT_ALLOWED: &str = "SUPERVISOR_STOP_NOT_ALLOWED";
 pub const MESSAGE_STORE: &str = "SUPERVISOR_MESSAGE_STORE";
 /// [`Messages::ask`] gave up waiting; the message goes on and its result stays readable.
 pub const MESSAGE_TIMEOUT: &str = "SUPERVISOR_MESSAGE_TIMEOUT";
+/// A person's or webhook's message over [`MAX_TEXT_CHARS`]; its message is the refusal to show.
+pub const MESSAGE_TOO_LONG: &str = "SUPERVISOR_MESSAGE_TOO_LONG";
+/// A message a stop, usage limit or harness fence keeps from starting.
+pub const MESSAGE_HELD: &str = "SUPERVISOR_MESSAGE_HELD";
+/// The `detail` of a waiting message failed because the files it names stayed on the computer
+/// the supervisor moved from. The app words it by this value.
+pub const FILES_LEFT_BEHIND: &str = "its files stayed on the computer the supervisor moved from";
+/// Most characters a message's text may have. The app's send-turn body leaves 4 MiB for the
+/// prompt and main set no limit of its own, so this keeps a long pasted log or file (about 2 000
+/// lines of 100 characters) passing while it still fits a pane agent's context with room left.
+pub const MAX_TEXT_CHARS: usize = 200_000;
 
 /// How often the hand-over loop looks at the open messages when nothing wakes it.
 const TICK: Duration = Duration::from_secs(5);
@@ -454,6 +466,8 @@ fn rank(requester: &Requester, owner: Option<&str>) -> u8 {
 
 /// The reply an origin shows for `state` and `outcome`.
 pub(crate) fn reply_text(state: MessageState, outcome: Option<&TurnOutcome>, detail: Option<&str>) -> String {
+    let detail = detail.map(detail_words);
+    let detail = detail.as_deref();
     match (state, outcome) {
         (MessageState::Finished, Some(TurnOutcome::Finished { text, truncated, .. })) => {
             if *truncated {
@@ -487,6 +501,66 @@ pub(crate) fn reply_text(state: MessageState, outcome: Option<&TurnOutcome>, det
     }
 }
 
+/// A stored failure `detail` in the owner's language where the hub knows its words.
+fn detail_words(detail: &str) -> String {
+    if detail == FILES_LEFT_BEHIND {
+        return crate::locale::text(
+            "실행하지 않았습니다. 첨부 파일이 수퍼바이저가 옮겨지기 전 컴퓨터에 남아 있습니다. 파일을 다시 첨부해 보내세요.",
+            "Not run: its files stayed on the computer the supervisor moved from. Attach them again and resend.",
+        );
+    }
+    detail.to_owned()
+}
+
+/// Why a message did not start (`spend_guard::hold`'s reason), in the owner's language.
+fn held_words(why: &str) -> String {
+    if why == super::usage_limits::STOPPED {
+        crate::locale::text(
+            "오너가 모든 작업을 멈춰 두어 시작하지 않았습니다. 오너가 다시 시작하라고 하면 받습니다.",
+            "Not started: everything is stopped until the owner says resume.",
+        )
+    } else if why.starts_with("the daily usage limit") {
+        crate::locale::text(
+            "오늘 사용량 한도에 닿아 시작하지 않았습니다. 한도가 풀린 뒤 다시 보내 주세요.",
+            &format!("Not started: {why}. Send it again once the limit resets."),
+        )
+    } else if why.starts_with("this task's usage limit") {
+        crate::locale::text(
+            "이 작업의 사용량 한도에 닿아 시작하지 않았습니다. 오너가 한도를 올리면 다시 보내 주세요.",
+            &format!("Not started: {why}. Send it again once the owner raises it."),
+        )
+    } else {
+        crate::locale::text(
+            "이 에이전트는 지금 막혀 있어 시작하지 않았습니다. 오너가 다시 시작하라고 하면 풀립니다.",
+            &format!("Not started: {why}."),
+        )
+    }
+}
+
+/// `submission` within [`MAX_TEXT_CHARS`]: a person's or webhook's longer text is refused with
+/// words to show them; hub-made text is cut with a marker, since refusing it would leave it
+/// queued and offered again forever.
+fn bounded(submission: &Submission) -> Result<std::borrow::Cow<'_, Submission>, MessageError> {
+    let chars = submission.text.chars().count();
+    if chars <= MAX_TEXT_CHARS {
+        return Ok(std::borrow::Cow::Borrowed(submission));
+    }
+    if matches!(submission.sender, SenderIn::Internal { .. }) {
+        let kept = MAX_TEXT_CHARS - 100;
+        let mut cut = submission.clone();
+        cut.text = submission.text.chars().take(kept).collect();
+        cut.text.push_str(&format!("\n[{} characters cut]", chars - kept));
+        return Ok(std::borrow::Cow::Owned(cut));
+    }
+    Err(MessageError::new(
+        MESSAGE_TOO_LONG,
+        crate::locale::text(
+            &format!("메시지가 너무 깁니다({chars}자). 한 번에 {MAX_TEXT_CHARS}자까지 보낼 수 있습니다. 나눠 보내거나 파일로 첨부해 주세요."),
+            &format!("The message is too long ({chars} characters). Up to {MAX_TEXT_CHARS} fit in one message; split it or attach it as a file."),
+        ),
+    ))
+}
+
 static INSTALLED: Mutex<Option<Arc<Messages>>> = Mutex::new(None);
 
 /// Makes `messages` the route of the running hub generation (`None` at its end).
@@ -515,6 +589,8 @@ pub struct Messages {
     steps: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Counts committed settlements, so [`Self::ask`] wakes on one instead of polling.
     settled: tokio::sync::watch::Sender<u64>,
+    /// Names this hub process in `held_work` claims; new after a restart.
+    claimant: String,
 }
 
 impl Messages {
@@ -535,6 +611,7 @@ impl Messages {
             waiting: Arc::default(),
             steps: Mutex::default(),
             settled: tokio::sync::watch::channel(0).0,
+            claimant: uuid::Uuid::new_v4().to_string(),
         }
     }
 
@@ -750,6 +827,7 @@ impl Messages {
         submission: &Submission,
         replaces: Option<&Row>,
     ) -> Result<(Row, bool), MessageError> {
+        let submission = &*bounded(submission)?;
         if submission.request_id.trim().is_empty() || submission.text.trim().is_empty() {
             return Err(MessageError::new(
                 MESSAGE_INVALID,
@@ -1458,6 +1536,71 @@ impl Messages {
             Some(last) => rank(&requester, owner.as_deref()) > rank(&last, owner.as_deref()),
             None => false,
         };
+        match self.admit(next).await? {
+            Admission::Start => {}
+            Admission::Taken => return Ok(()),
+            Admission::Held(why) => return self.note(&next.request_id, &held_words(&why)).await,
+            Admission::Refused(why) => return self.refuse(next, &why).await,
+        }
+        let handed = self.hand_started(next, requester, fresh_process).await;
+        // A claim the hand-over did not confirm is given back, so the next step asks again.
+        if let Err(error) = held_work::release(&self.pool, &next.request_id, &self.claimant).await
+        {
+            tracing::warn!(%error, request = %next.request_id, "a message's start claim was not given back");
+        }
+        handed
+    }
+
+    /// Asks once, right before `next` is handed over, whether it may start: what a person or
+    /// webhook sent is refused with the reason, hub-made work is held until it may.
+    async fn admit(&self, next: &Row) -> Result<Admission, MessageError> {
+        let harness = self.sessions.load(&next.session).await?.wanted.agent;
+        let origin = if next.sender_kind == "internal" {
+            held_work::Origin::Internal
+        } else {
+            held_work::Origin::Person
+        };
+        let work = held_work::Work {
+            request_id: &next.request_id,
+            goal_id: next.batch_key.as_deref(),
+            harness: &harness,
+            origin,
+            claimant: &self.claimant,
+        };
+        held_work::admit(&self.pool, self.sessions.owner_session(), work)
+            .await
+            .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))
+    }
+
+    /// Fails `next`, which may not start, telling its sender why. A messenger guest's message
+    /// is also told to the owner once a day for its chat: nothing answers it later.
+    async fn refuse(&self, next: &Row, why: &str) -> Result<(), MessageError> {
+        if let (Sender::Person(_), Ok(Origin { reply: Reply::Messenger { session }, .. })) =
+            (next.sender(), next.origin())
+        {
+            if let Err(error) = crate::spend_guard::tell_chat_unanswered(&self.pool, &session, why).await {
+                tracing::warn!(%error, "the owner is not told of an unanswered message");
+            }
+        }
+        self.settle(
+            next,
+            TurnOutcome::Failed {
+                code: MESSAGE_HELD.to_owned(),
+                message: held_words(why),
+            },
+            TurnEnd::Failed,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::hand`] once `next` may start.
+    async fn hand_started(
+        &self,
+        next: &Row,
+        requester: Requester,
+        fresh_process: bool,
+    ) -> Result<(), MessageError> {
         let live = match self
             .sessions
             .ensure(
@@ -1540,6 +1683,9 @@ impl Messages {
         .bind(&next.request_id)
         .execute(&mut *tx)
         .await?;
+        held_work::confirm(&mut *tx, &next.request_id)
+            .await
+            .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
         for row in &batch {
             sqlx::query(
                 "UPDATE supervisor_messages SET state = 'handed', joined = ?
@@ -1986,6 +2132,44 @@ impl Messages {
         let posted = post(&mut tx, &row, MessageState::Uncertain, None, Some(detail), &mut seen).await?;
         tx.commit().await?;
         self.after_commit(&row.session, posted.into_iter().collect()).await
+    }
+
+    /// The messages that wait to be handed over, as `(request id, session, text)`, in arrival order.
+    pub async fn waiting(&self) -> Result<Vec<(String, String, String)>, MessageError> {
+        Ok(sqlx::query_as(
+            "SELECT request_id, session, text FROM supervisor_messages
+              WHERE state = 'accepted' ORDER BY seq",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Fails a message that still waits to be handed over, telling its person `detail`: for one
+    /// that must not run as it is, such as one naming files this computer does not have. `false`
+    /// when it no longer waits.
+    pub async fn fail_waiting(&self, request_id: &str, detail: &str) -> Result<bool, MessageError> {
+        let Some(row) = self.row(request_id).await? else {
+            return Ok(false);
+        };
+        let lock = self.step_lock(&row.session);
+        let _held = lock.lock().await;
+        let mut tx = self.pool.begin().await?;
+        let failed = sqlx::query(&format!(
+            "UPDATE supervisor_messages SET state = 'failed', detail = ?, settled_at = {NOW}
+              WHERE request_id = ? AND state = 'accepted'"
+        ))
+        .bind(detail)
+        .bind(request_id)
+        .execute(&mut *tx)
+        .await?;
+        if failed.rows_affected() == 0 {
+            return Ok(false);
+        }
+        let mut seen = HashSet::new();
+        let posted = post(&mut tx, &row, MessageState::Failed, None, Some(detail), &mut seen).await?;
+        tx.commit().await?;
+        self.after_commit(&row.session, posted.into_iter().collect()).await?;
+        Ok(true)
     }
 
     /// Ends the turn of `leader` with `outcome`: closes it, stores the result for it and every
