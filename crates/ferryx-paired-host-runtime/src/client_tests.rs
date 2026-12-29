@@ -1086,7 +1086,10 @@ fn a_recorded_pane_end_survives_the_projection_only_on_not_found() {
         );
     }
     for (mark, kept) in [
-        (json!(true), json!({"paneEnded": "exited", "paneMayReturn": true})),
+        (
+            json!(true),
+            json!({"paneEnded": "exited", "paneMayReturn": true}),
+        ),
         (
             json!(false),
             json!({"paneEnded": "exited", "paneMayReturn": false}),

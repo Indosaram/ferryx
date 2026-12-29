@@ -785,9 +785,7 @@ fn plan_records(
     let settled: Vec<(String, PaneState, Option<i32>)> = file
         .records
         .iter()
-        .filter(|(_, record)| {
-            record.replacement_id.is_some() && record.state != PaneState::Closed
-        })
+        .filter(|(_, record)| record.replacement_id.is_some() && record.state != PaneState::Closed)
         .filter_map(|(id, record)| {
             let current = file.records.get(&current_id_in(&file.records, id))?;
             let state = match current.state {

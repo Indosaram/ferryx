@@ -533,10 +533,7 @@ fn journal_exit(daemon: &Daemon, session_id: &str, code: Option<i32>) {
         .save_session(MachineSession {
             creator_device: "device".into(),
             session,
-            exit: Some(ExitMetadata {
-                code,
-                signal: None,
-            }),
+            exit: Some(ExitMetadata { code, signal: None }),
             agent_stamps: None,
         })
         .unwrap();
@@ -626,7 +623,11 @@ async fn an_ended_pane_says_whether_it_may_return() {
         recorder.process_ended(id, code, false).await;
 
         let ended = daemon.service.ended_pane(id).expect("a recorded end");
-        assert_eq!((ended.end, ended.may_return), ("exited", may_return), "{id}");
+        assert_eq!(
+            (ended.end, ended.may_return),
+            ("exited", may_return),
+            "{id}"
+        );
 
         // This computer's own desktop, then another machine's without and with a journaled exit.
         match daemon.server.describe_session_identity(id).await {
