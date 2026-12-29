@@ -460,7 +460,9 @@ impl Vault {
         let (client, server_side) = tokio::io::duplex(64 * 1024);
         let server = Arc::clone(&self.server);
         let serving =
-            tokio::spawn(async move { server.handle_client_with_origin(server_side, origin).await });
+            tokio::spawn(
+                async move { server.handle_client_with_origin(server_side, origin).await },
+            );
         let (read, mut write) = tokio::io::split(client);
         write
             .write_all(format!("{frame}\n").as_bytes())

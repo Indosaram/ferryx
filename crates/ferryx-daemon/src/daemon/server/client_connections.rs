@@ -197,11 +197,9 @@ impl DaemonServer {
             return false;
         }
         let gate = self.vault_gate();
-        ferryx_foundation::task::spawn_blocking(move || {
-            gate.placement(origin, None).restricted()
-        })
-        .await
-        .unwrap_or(true)
+        ferryx_foundation::task::spawn_blocking(move || gate.placement(origin, None).restricted())
+            .await
+            .unwrap_or(true)
     }
 
     /// Raw daemon frames admitted over a paired/relay connection must never acquire
