@@ -33,13 +33,16 @@ use tokio::sync::watch;
 
 use super::app_work::AppTurnGuard;
 use super::core_agent::{AgentCore, TurnRequest, TURN_TIMED_OUT};
+use super::messages::{
+    MessageError, MessageState, Messages, Origin, Place, Reply, SenderIn, Submission,
+};
 use super::obligations::{self, TurnEnd};
 use super::panel_contract::{
     EvidenceRef, RuleKind, RuleScope, RuleStore, SessionRef, StandingRule,
 };
 use super::questions::{self, TurnEnded};
 use super::request::{RequestContext, RequestFailure};
-use super::ChannelProvider;
+use super::{spoken, ChannelProvider};
 use crate::chat::owner_turn::{self, Conversation};
 use crate::chat::turns;
 use crate::storage::WriteTx as _;
@@ -69,6 +72,8 @@ const MAX_RULE_SECS: u64 = 86_400;
 const MAX_TEXT_CHARS: usize = 64_000;
 /// Longest request id.
 const MAX_REQUEST_ID_CHARS: usize = 128;
+/// The reply [`converse`] stores nothing for.
+const SILENT: &str = "[SILENT]";
 /// Messages one transcript page holds at most.
 pub const PAGE_LIMIT: i64 = 100;
 
@@ -213,6 +218,116 @@ impl AppConversation for CoreAppTurn {
     }
 }
 
+/// The request id prefix of a message the owner spoke: it is steered into a running turn and
+/// its reply is read out by the voice surface.
+pub const SPOKEN_PREFIX: &str = "voice:";
+
+/// One app request on the message route: the owner's message goes to the default session (or
+/// joins its running turn when spoken) and the turn's result is the reply.
+pub struct RouteAppTurn {
+    pub messages: std::sync::Arc<Messages>,
+    pub pool: SqlitePool,
+    pub input: ConverseInput,
+    /// The surface the authenticated caller established.
+    pub adapter: ChannelProvider,
+}
+
+#[async_trait]
+impl AppConversation for RouteAppTurn {
+    async fn converse(
+        &self,
+        _scope: &ConversationScope,
+        message: &str,
+    ) -> Result<String, SupervisorFault> {
+        let failed = |error: MessageError| SupervisorFault::provider(&error.to_string());
+        let input = &self.input;
+        let request_id = input.request_id.as_str();
+        let Some(owner) = owner_turn::owner_principal(&self.pool).await else {
+            return Err(SupervisorFault::provider(
+                "this installation has no single supervisor owner",
+            ));
+        };
+        let spoken = request_id.starts_with(SPOKEN_PREFIX);
+        // A retry submits what was stored: the answered question and the records the text was
+        // completed with are not the same a second time.
+        let text = match self.messages.message(request_id).await.map_err(failed)? {
+            Some(stored) => stored.text,
+            None => self
+                .answered(&owner, message)
+                .await
+                .unwrap_or_else(|| message.to_owned()),
+        };
+        let submission = Submission {
+            request_id: request_id.to_owned(),
+            sender: SenderIn::Person(owner.clone()),
+            origin: Origin {
+                surface: self.adapter,
+                place: Place::Private,
+                reply: Reply::App {
+                    client: if spoken { "voice" } else { APP_CHANNEL }.to_owned(),
+                },
+            },
+            text,
+            session: None,
+        };
+        let origin = submission.origin.clone();
+        let results = self.messages.subscribe();
+        let accepted = if spoken {
+            self.messages.steer(submission).await
+        } else {
+            self.messages.submit(submission).await
+        }
+        .map_err(failed)?;
+        let reply = spoken::reply(&self.messages, results, &accepted, &origin);
+        tokio::pin!(reply);
+        // [`converse`] registered it.
+        let settled = match turns::cancelled(&turn_key(request_id)) {
+            Some(mut stop) => tokio::select! {
+                settled = &mut reply => settled,
+                Ok(_) = stop.wait_for(|stopped| *stopped) => {
+                    self.messages
+                        .stop(&accepted.session, &SenderIn::Person(owner))
+                        .await
+                        .map_err(failed)?;
+                    reply.await
+                }
+            },
+            None => reply.await,
+        }
+        .map_err(failed)?;
+        let Some(settled) = settled else {
+            // Answered with the earlier message whose turn it joined.
+            return Ok(SILENT.to_owned());
+        };
+        let said = settled.reply.unwrap_or_default();
+        match settled.state {
+            MessageState::Failed => Err(SupervisorFault::provider(&said)),
+            _ if said.trim().is_empty() => Ok(SILENT.to_owned()),
+            _ => Ok(said),
+        }
+    }
+}
+
+impl RouteAppTurn {
+    /// The message as the answer to the owner's pending question, when it is one.
+    async fn answered(&self, owner: &str, message: &str) -> Option<String> {
+        let channel = super::app_work::APP_TURNS;
+        let place = owner_turn::Place {
+            owner,
+            adapter: channel.adapter,
+            conversation_id: APP_CHANNEL,
+            channel_id: APP_CHANNEL,
+            thread_id: None,
+            reply_thread: None,
+        };
+        let actor = channel.actor(owner, &self.input.request_id, self.input.text.trim());
+        let reference = self.input.question_id.clone();
+        let reference = reference.map(questions::Reference::Question);
+        let unnamed = addressed_sessions(message).is_empty();
+        owner_turn::take_answer(&self.pool, &place, &actor, reference.as_ref(), unnamed).await
+    }
+}
+
 /// The conversation scope of every app turn: no project, channel `"app"`.
 pub fn app_scope() -> ConversationScope {
     ConversationScope {
@@ -349,11 +464,22 @@ pub(super) async fn store_reopened(
     Ok(request_id)
 }
 
-/// Up to `limit` messages after `cursor` (a message id; 0 starts from the beginning), oldest
-/// first. `nextCursor` is the last id returned, or `cursor` when the page is empty; pass it
+/// Up to `limit` messages after `cursor` (a message id; 0 starts from the beginning, a negative
+/// cursor gives the newest `limit`), oldest first. `nextCursor` is the last id returned, or `cursor` when the page is empty; pass it
 /// back to continue. `hasMore` says whether another page follows.
 pub async fn page(pool: &SqlitePool, cursor: i64, limit: i64) -> Result<Value, RequestFailure> {
     let limit = limit.clamp(1, PAGE_LIMIT);
+    let cursor = if cursor < 0 {
+        sqlx::query_scalar(
+            "SELECT COALESCE(MIN(id), 1) - 1 FROM
+                (SELECT id FROM supervisor_app_transcript ORDER BY id DESC LIMIT ?)",
+        )
+        .bind(limit)
+        .fetch_one(pool)
+        .await?
+    } else {
+        cursor
+    };
     let rows: Vec<Row> = sqlx::query_as(&format!(
         "SELECT {COLUMNS} FROM supervisor_app_transcript WHERE id > ? ORDER BY id LIMIT ?"
     ))
@@ -806,17 +932,18 @@ fn turn_key(request_id: &str) -> String {
 /// Runs an app request again: its earlier turn failed or was cut off. The answer lands in the
 /// transcript, where every panel surface reads it, and is announced to the open ones.
 pub async fn resume(pool: &SqlitePool, adapter: &str, input: &ConverseInput) {
-    let (Some(core), Ok(adapter)) = (
-        super::core_agent::installed(),
+    let (Some(route), Ok(adapter)) = (
+        super::messages::installed(),
         adapter.parse::<ChannelProvider>(),
     ) else {
         return;
     };
-    let runtime = core.runtime();
-    let engine = CoreAppTurn {
-        core,
+    let runtime = crate::supervisor::SupervisorRuntime::current();
+    let engine = RouteAppTurn {
+        messages: route,
         pool: pool.clone(),
         input: input.clone(),
+        adapter,
     };
     let ctx = Converse {
         pool,

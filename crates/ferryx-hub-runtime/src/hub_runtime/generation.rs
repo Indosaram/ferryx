@@ -405,18 +405,7 @@ pub async fn spawn_generation(
     ferryx_hub::chat::posts::install_pool(launch.hub.pool.clone());
     let mut tasks = Vec::new();
     #[cfg(feature = "hub-discord")]
-    {
-        let control: std::sync::Arc<dyn ferryx_hub::agent_control::AgentControl> =
-            launch.bridge.clone();
-        ferryx_hub::voice_session::install(std::sync::Arc::new(
-            ferryx_hub::voice_session::VoiceTurnContext {
-                pool: launch.hub.pool.clone(),
-                profiles: launch.profiles.clone(),
-                meta_session_id: launch.meta_session_id.clone(),
-                control,
-            },
-        ));
-    }
+    ferryx_hub::voice_session::install(launch.hub.pool.clone());
     let mut events = launch.server.remote_state().agent_events.subscribe();
     let watch_bus = Arc::clone(&launch.server.remote_state().agent_events);
     let instance = watch_bus.instance().to_owned();
