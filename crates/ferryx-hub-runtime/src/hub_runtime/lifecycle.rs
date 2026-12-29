@@ -343,7 +343,7 @@ impl GenerationEffects for DaemonEffects {
         // Every pane guard this generation arms or renews (role panes, kept workers, the first
         // drain) asks the control socket, so it listens before anything starts (E2E-9).
         if !control_ready(CONTROL_BIND_BOUND).await {
-            tracing::warn!("the hub control socket is not listening yet; panes started now are refused their guard");
+            tracing::warn!(gap = ?ferryx_hub::supervisor::command_guard::gap(), "the hub control socket is not listening; panes started now are refused their guard");
         }
         spawn_generation(launch, ferryx_hub::supervisor::SupervisorRuntime::new()).await
     }
@@ -384,7 +384,7 @@ impl GenerationEffects for DaemonEffects {
         install_pinning().await;
         // Job panes are guarded through the control socket too.
         if !control_ready(CONTROL_BIND_BOUND).await {
-            tracing::warn!("the hub control socket is not listening yet; job panes started now are refused their guard");
+            tracing::warn!(gap = ?ferryx_hub::supervisor::command_guard::gap(), "the hub control socket is not listening; job panes started now are refused their guard");
         }
         start_cron(launch.hub.pool.clone(), &launch.bridge);
     }

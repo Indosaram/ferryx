@@ -308,6 +308,13 @@ pub fn set_control(socket: PathBuf, program: std::io::Result<PathBuf>) {
     }
 }
 
+/// The daemon cannot serve its control socket at all (`reason`): no pane guard can be armed, and
+/// every launch that needs one is refused with that reason, which `hub status` shows too.
+pub fn control_unservable(reason: impl std::fmt::Display) {
+    *lock(&CONTROL) = None;
+    record_gap(reason);
+}
+
 /// Why agents currently run without the guard, for `hub status`.
 pub fn gap() -> Option<String> {
     lock(&GAP).clone()

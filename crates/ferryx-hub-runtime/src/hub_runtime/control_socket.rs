@@ -39,6 +39,9 @@ pub fn parse_control_request(
     Ok((op, envelope.supervisor_id))
 }
 
+/// Why this daemon cannot serve its hub control socket at all, once that is known.
+static CONTROL_UNSERVABLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 /// Whether this daemon's hub control listener was started; it runs once and outlives a parked hub.
 pub static CONTROL_SERVED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -51,6 +54,17 @@ pub fn serve_control() {
         return;
     }
     let path = ferryx_hub::control::control_socket(&home_dir());
+    // A path no socket address can hold never binds: say so once, instead of retrying for ever.
+    #[cfg(unix)]
+    if let Some(why) = ferryx_hub::lifecycle::control_socket_too_long(&path) {
+        let reason = format!(
+            "the hub control socket cannot be served: {why}. No supervisor, worker or job pane can start until Ferryx's home folder has a shorter path"
+        );
+        tracing::error!("{reason}");
+        ferryx_hub::supervisor::command_guard::control_unservable(&reason);
+        let _ = CONTROL_UNSERVABLE.set(reason);
+        return;
+    }
     // Agent command shims run this executable against this socket.
     ferryx_hub::supervisor::command_guard::set_control(path.clone(), std::env::current_exe());
     let control = ferryx_foundation::task::spawn(accept_connections(path));
@@ -134,10 +148,14 @@ pub fn control_listening() -> tokio::sync::watch::Receiver<bool> {
 pub const CONTROL_BIND_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Serves the control socket and waits, at most `bound`, until it takes connections. False when
-/// it was not bound in time; guards armed before then are refused.
+/// it was not bound in time, or at once when it never can be; guards armed before then are
+/// refused, with the reason `hub status` shows.
 pub async fn control_ready(bound: std::time::Duration) -> bool {
     let mut listening = control_listening();
     serve_control();
+    if CONTROL_UNSERVABLE.get().is_some() {
+        return false;
+    }
     let ready = tokio::time::timeout(bound, listening.wait_for(|listening| *listening)).await;
     matches!(ready, Ok(Ok(_)))
 }
