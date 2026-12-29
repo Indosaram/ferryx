@@ -44,6 +44,7 @@ use super::history_parse::{
     reference_usage_from_object,
 };
 use super::history_pi::PI_USER_IMAGE_PREFIX;
+use super::prompt_omo::without_answer_frame;
 use super::types::{
     ReferenceImageRef, ReferenceNativeHistoryKind, ReferencePart, ReferenceSessionSelection,
     ReferenceSkillActivity, ReferenceSkillEvidence, ReferenceSkillStatus, ReferenceTaskResult,
@@ -952,7 +953,7 @@ pub fn parse_omo_transcript(
                     .map(|skill| format!("/skill:{}", skill.name))
                     .collect::<Vec<_>>()
                     .join(" "),
-                None => prompt.clone(),
+                None => without_answer_frame(&prompt).to_string(),
             };
             let asked = without_image_markers(asked, images.len());
             let mut turn_parts = Vec::new();
@@ -2059,6 +2060,10 @@ mod tests {
         assert_eq!(
             text_of(json!([{"type": "text", "text": "print [Image #1]"}])),
             "print [Image #1]"
+        );
+        assert_eq!(
+            text_of(json!([{"type": "text", "text": "[Answer to question call-1]\nPlan: Gamma"}])),
+            "Plan: Gamma"
         );
     }
 

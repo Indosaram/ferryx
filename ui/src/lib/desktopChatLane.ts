@@ -496,6 +496,17 @@ export function useDesktopChat({
           const refusal = chatHostRefusalOf(history);
           if (refusal !== null) {
             if (!sameChatHostRefusal(next.hostRefusal, refusal)) next = { ...next, hostRefusal: refusal };
+          } else if (history.code === "NOT_FOUND" && prev.page === null) {
+            // The agent has written no conversation yet; its first message starts one.
+            if (next.warnings.includes(DESKTOP_CHAT_REFRESH_FAILED) || prev.conflictWarning !== null) {
+              next = {
+                ...next,
+                warnings: next.warnings.filter(
+                  (warning) => warning !== DESKTOP_CHAT_REFRESH_FAILED && warning !== prev.conflictWarning,
+                ),
+                conflictWarning: null,
+              };
+            }
           } else if (history.code === "CONTROL_CONFLICT" && history.message.trim().length > 0) {
             const conflictMessage = history.message.trim();
             const baseWarnings = next.warnings.filter(

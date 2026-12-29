@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
-import { DESKTOP_CHAT_QUEUE_BUSY, desktopChatTransportFrom, type DesktopChatHandlers } from "./desktopChat";
+import { DESKTOP_CHAT_QUEUE_BUSY, DESKTOP_CHAT_REFRESH_FAILED, desktopChatTransportFrom, type DesktopChatHandlers } from "./desktopChat";
 import {
   DESKTOP_CHAT_FILE_CAPABILITY,
   useDesktopChat,
@@ -371,6 +371,30 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
     act(() => result.current.sendQueuedNow(rows[1]!.id));
     expect(result.current.queuedMessages).toEqual([rows[1]]);
     expect(submitted).toEqual(["first"]);
+  });
+
+  it("reports a failed refresh, but not an agent that has no conversation yet", async () => {
+    const session: TerminalSession = {
+      id: "unstarted-pane", cwd: "/repo", workspaceId: "ws", worktree: null, backendSessionId: "unstarted-backend",
+      lifecycle: "running", ownerId: "owner", daemonEpoch: "1", agentType: "antigravity",
+    };
+    let code = "INTERNAL";
+    const transport = desktopChatTransportFrom({
+      history: async () => ({ ok: false, code, message: "refused" }),
+      prompt: async () => ({ ok: true, data: { prompt: null, screenRevision: null } }),
+      submit: async () => ({ ok: true, data: null }),
+      stop: async () => ({ ok: true, data: null }),
+      answer: async () => ({ ok: true, data: null }),
+      resolvePrompt: async () => ({ ok: true, data: null }),
+    });
+    const { result } = renderHook(() => useDesktopChat({
+      session, activityState: null, identity: { hostId: "local" }, transport, visible: false, pollMs: 0,
+    }));
+    await act(async () => { await result.current.refresh(); });
+    expect(result.current.warnings).toContain(DESKTOP_CHAT_REFRESH_FAILED);
+    code = "NOT_FOUND";
+    await act(async () => { await result.current.refresh(); });
+    expect(result.current.warnings).toEqual([]);
   });
 
   it("says why Send now waits while another message is on its way, until that one lands", async () => {

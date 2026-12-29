@@ -562,6 +562,14 @@ fn omo_asks_without(open: Vec<OmoAskCall>, id: &str) -> Vec<OmoAskCall> {
     }
 }
 
+/// The answer without the `[Answer to question <id>]` line OmO records before it.
+pub(crate) fn without_answer_frame(text: &str) -> &str {
+    match answer_frame_re().find(text) {
+        Some(frame) => &text[frame.end()..],
+        None => text,
+    }
+}
+
 fn answer_frame_id(text: &str) -> Option<String> {
     answer_frame_re()
         .captures(text)?
