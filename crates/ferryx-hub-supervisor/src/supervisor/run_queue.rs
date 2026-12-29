@@ -1093,9 +1093,7 @@ impl RunQueue {
                 // Once he answers it in the pane the queue types the work, which is followed
                 // and settled here: it runs once, and the goal needs no resume.
                 Ok(Ok(Some(pane::Ended::StartDialog(why)))) => {
-                    let question = format!(
-                        "{why}. The task starts by itself once it is answered."
-                    );
+                    let question = format!("{why}. The task starts by itself once it is answered.");
                     if let Err(error) = self
                         .ask_owner(&run.run_id, &run.goal.goal_id, &question)
                         .await
