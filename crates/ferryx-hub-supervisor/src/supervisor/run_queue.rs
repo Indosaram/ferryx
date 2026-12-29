@@ -1162,6 +1162,8 @@ impl RunQueue {
             pane::Ended::TimedOut => {
                 Outcome::Failed(format!("run {} passed its deadline", run.run_id))
             }
+            // Held for the owner with the pane kept: only he can answer the agent's own dialog.
+            pane::Ended::StartDialog(why) => Outcome::Uncertain(why),
         }
     }
 

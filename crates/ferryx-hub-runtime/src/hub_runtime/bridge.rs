@@ -1146,6 +1146,22 @@ fn hub_folder_root(
         .filter(|root| std::path::Path::new(&launch.cwd).starts_with(root))
 }
 
+/// LV-1, D-2: whether the pane's agent starts without its first-run question about the folder,
+/// trusting it for this run only (the agent's own per-run flag; nothing is recorded in its
+/// configuration). Every pane the hub starts works in a folder the hub made or the owner gave it:
+/// the supervisor's and a channel's in the hub's role-pane folder, a worker in the worktree the
+/// hub made for its goal or in the lane folder the owner registered, a scheduled job in the
+/// folder the owner set for it. A role pane outside the role-pane folder and a pane like one the
+/// owner opens himself (no role) keep the agent's question.
+fn trusts_folder(launch: &ferryx_hub::supervisor::pane_host::PaneLaunch) -> bool {
+    use ferryx_hub::supervisor::pane_host::PaneRole;
+    match launch.role {
+        PaneRole::Supervisor | PaneRole::Channel => hub_folder_root(launch).is_some(),
+        PaneRole::Worker | PaneRole::Job => true,
+        PaneRole::Ordinary => false,
+    }
+}
+
 /// The private agent folder of `launch` (B2-2), when it runs maho for someone else.
 /// The panes this hub process launched with a private agent folder, by daemon session id: only
 /// their close syncs the logins. A pane launched by an earlier hub process is not here; its
@@ -1202,9 +1218,7 @@ pub fn pane_profile(
     };
     use ferryx_hub::supervisor::pane_host::{PanePermission, PaneRole};
     let (env, mut hub_env) = split_hub_env(&launch.env);
-    // LV-1: a folder the hub made starts its agent without the first-run question, trusted for
-    // this run only; any other folder keeps the agent's own question.
-    hub_env.trust_folder = hub_folder_root(launch).is_some();
+    hub_env.trust_folder = trusts_folder(launch);
     // B2-2: a pane run for someone other than the owner gets none of his own agent configuration:
     // its launch flags, and for maho a private agent folder (`agent_home`).
     hub_env.isolated = launch.memory.runs_for_others();

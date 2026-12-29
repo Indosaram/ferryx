@@ -221,7 +221,17 @@ fn classify_text(text: &str) -> Option<Refusal> {
             return Some(kind);
         }
     }
-    None
+    // D-3: an amount or a qualifier may stand between the verb and the credits ("Buy $20 of
+    // usage credits now?"): a buying verb and credits in one sentence offer a purchase.
+    const BUYING: [&str; 4] = ["buy", "purchase", "add", "top up"];
+    let purchase = lower.split(['\n', '.', '?', '!', ';']).any(|sentence| {
+        sentence.contains("credit")
+            && sentence
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != ' ')
+                .flat_map(|part| part.split(' '))
+                .any(|word| BUYING.iter().any(|verb| word == *verb))
+    });
+    purchase.then_some(Refusal::CreditPurchase)
 }
 
 /// True when the provider signalled that the account is in overage billing. Only an explicit

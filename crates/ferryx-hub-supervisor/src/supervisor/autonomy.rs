@@ -43,7 +43,7 @@ fn now_ms() -> i64 {
 /// The option of a spend offer that declines it, recommended on the owner's card: one that
 /// starts with a refusal and does not itself offer to spend. `None` when no option reads so:
 /// the card then recommends nothing.
-fn decline_index(options: &[String]) -> Option<usize> {
+pub(crate) fn decline_index(options: &[String]) -> Option<usize> {
     const REFUSALS: [&str; 9] = [
         "no", "cancel", "decline", "don't", "do not", "not now", "stop", "아니", "취소",
     ];
@@ -825,8 +825,10 @@ impl Autonomy {
     /// model) is never answered yes by a rule, a learned answer, the judge or yolo. In a pane the
     /// hub opened (the supervisor's, a channel's, a person's, a worker's or a job's) it is
     /// recorded and refused, as origin/main's runs were, and the session is stopped so it does
-    /// not wait on the offer. In the owner's own pane it is his decision: it is shown to him as
-    /// one and the pane is never stopped. True when the prompt was such an offer.
+    /// not wait on the offer; in the supervisor's own panes it goes to the owner as in his own
+    /// pane, and with nobody as owner it is declined and the turn goes on (D-3). In the owner's
+    /// own pane it is his decision: it is shown to him as one and the pane is never stopped. True
+    /// when the prompt was such an offer.
     async fn held_spend(&self, session: &FleetSession, prompt: &PendingPrompt) -> bool {
         let asked = serde_json::json!({
             "request_kind": prompt.kind,
@@ -851,6 +853,41 @@ impl Autonomy {
                 ),
             );
             return true;
+        }
+        // D-3: in the supervisor's own panes (the owner's, a channel's, a person's) the offer is
+        // the owner's to decide, as in his own pane: his card, the decline recommended, and the
+        // turn waits on his answer. With nobody as owner it is declined and the turn goes on.
+        let own = super::pane_session::is_supervisor_pane(self.pool(), &session.session_ref).await;
+        if matches!(own, Ok(true)) {
+            match super::admission::installation_owner(self.pool()).await {
+                Ok(_) => {
+                    self.escalate(
+                        session,
+                        prompt,
+                        decline_index(&prompt.options),
+                        crate::locale::text(
+                            "수퍼바이저의 작업이 비용을 쓰자고 제안합니다(크레딧, 초과 사용, 다른 계정이나 모델). 수퍼바이저와 멤버는 답하지 않으니 직접 결정해 주세요.",
+                            "The supervisor's work offers to spend (credits, overage, another account or model). Neither the supervisor nor a member answers it; it is yours to decide.",
+                        ),
+                    );
+                    return true;
+                }
+                Err(super::admission::AdmissionError::Unauthorized(_)) => {
+                    if let Some(decline) = decline_index(&prompt.options) {
+                        self.answer(
+                            session,
+                            prompt,
+                            decline,
+                            "A spend offer with nobody as owner to decide it is declined.",
+                        )
+                        .await;
+                        return true;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, session = %session.session_ref, "the owner was not read; a spend offer in the supervisor's pane is refused");
+                }
+            }
         }
         let request_id = format!("{}:{}", session.session_ref, prompt.prompt_id);
         let offered =

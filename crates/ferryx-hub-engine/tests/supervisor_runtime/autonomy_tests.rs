@@ -1759,6 +1759,28 @@ async fn hub_opened(pool: &SqlitePool) {
     .unwrap();
 }
 
+/// Marks `mac:s1` as the pane of a scheduled job's run.
+async fn job_opened(pool: &SqlitePool) {
+    sqlx::query(
+        "INSERT INTO cron_runs(id, job_id, status, started_at, pane_session)
+         VALUES('run-1', 'job-1', 'running', '2026-12-29T00:00:00Z', 's1')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Sets the installation's owner.
+async fn owner_set(pool: &SqlitePool) {
+    sqlx::query(
+        "INSERT INTO supervisor_identity(supervisor_id, owner_principal, created_at)
+         VALUES('00000000-0000-0000-0000-000000000001', 'slack:T1:U0OWNER', '2026-12-29T00:00:00Z')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 fn spend_offer(id: &str) -> PendingPrompt {
     PendingPrompt {
         options: vec!["Yes, purchase credits".to_owned(), "No".to_owned()],
@@ -1777,14 +1799,14 @@ async fn spend_offers(pool: &SqlitePool) -> i64 {
         .unwrap()
 }
 
-/// A spend offer in a pane the hub opened is refused and recorded before any card or answer, as
-/// origin/main's runs were, even for a question the owner already answered yes three times, and
-/// even while the supervisor is paused.
+/// A spend offer in a worker's or a job's pane is refused and recorded before any card or answer,
+/// as origin/main's runs were, even for a question the owner already answered yes three times,
+/// and even while the supervisor is paused.
 #[tokio::test]
 async fn a_spend_offer_in_a_hub_pane_is_refused_and_recorded_never_answered_or_carded() {
     for paused in [false, true] {
         let fixture = fixture().await;
-        hub_opened(&fixture.pool).await;
+        job_opened(&fixture.pool).await;
         for n in 0..3 {
             let prompt = spend_offer(&format!("t{n}"));
             fixture
@@ -1824,6 +1846,64 @@ async fn a_spend_offer_in_a_hub_pane_is_refused_and_recorded_never_answered_or_c
             "every offer is recorded"
         );
     }
+}
+
+/// D-3: a spend offer in one of the supervisor's own panes is the owner's decision, as in his own
+/// pane: never answered by a rule, his learned answers or the judge, never refused and stopped,
+/// the card recommending No. With nobody as owner it is declined (No) and the turn goes on.
+#[tokio::test]
+async fn a_spend_offer_in_the_supervisors_pane_goes_to_the_owner_or_is_declined_without_one() {
+    let fixture = fixture().await;
+    hub_opened(&fixture.pool).await;
+    owner_set(&fixture.pool).await;
+    for n in 0..3 {
+        let prompt = spend_offer(&format!("t{n}"));
+        fixture
+            .autonomy
+            .observe(&session(Some(prompt.clone())))
+            .await;
+        fixture
+            .autonomy
+            .owner_answered("s1", &prompt.prompt_id, 0)
+            .await;
+    }
+    fixture
+        .autonomy
+        .observe(&session(Some(spend_offer("p4"))))
+        .await;
+    let calls = fixture.control.calls();
+    assert!(
+        calls.iter().all(|call| !call.starts_with("answer")),
+        "nobody answers it for the owner: {calls:?}"
+    );
+    assert!(
+        calls.iter().all(|call| !call.starts_with("stop")),
+        "the turn waits on the owner: {calls:?}"
+    );
+    let open = fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap();
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].prompt.prompt_id, "p4");
+    assert_eq!(open[0].prompt.options, ["Yes, purchase credits", "No"]);
+    assert_eq!(open[0].recommended_index, Some(1), "the card recommends No");
+    assert!(fixture.frames.count("decision mac:s1 open") >= 1);
+
+    let ownerless = fixture().await;
+    hub_opened(&ownerless.pool).await;
+    ownerless
+        .autonomy
+        .observe(&session(Some(spend_offer("p1"))))
+        .await;
+    let calls = ownerless.control.calls();
+    assert_eq!(
+        calls,
+        [format!("answer {} p1 1", SessionRef::new("mac", "s1"))],
+        "declined with No, never stopped"
+    );
 }
 
 /// The same offer in the owner's own pane is his decision: never stopped, never answered yes by

@@ -300,6 +300,23 @@ pub async fn run_job(
                 ceiling.as_secs()
             )));
         }
+        Ok(Ended::StartDialog(why)) => {
+            // Nothing of the job ran: its pane is stopped like one past its ceiling, and the job
+            // is tried again at its next time.
+            if let Err(error) = stop_job_pane(
+                pool,
+                launcher,
+                pane.session_id(),
+                &request,
+                job.run_id,
+                false,
+            )
+            .await
+            {
+                tracing::warn!(%error, "the pane of a job stopped on its agent's dialog was not stopped");
+            }
+            return Err(HubError::message(format!("{JOB_HELD}{why}")));
+        }
         Err(why) => return Err(HubError::message(format!("{JOB_CUT}{why}"))),
     };
     let language = OwnerLanguage::detect(job.prompt);

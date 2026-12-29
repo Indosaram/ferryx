@@ -228,3 +228,83 @@ async fn the_pane_of_a_previous_attempt_takes_the_next_one() {
     assert_eq!(second.session_id(), first.session_id());
     assert_eq!(host.state().launches.len(), 1);
 }
+
+/// The pane's agent standing on a dialog of its own, as agent control reads it.
+fn on_dialog(question: &str, approval: bool) -> crate::supervisor::pane_host::PaneReading {
+    let mut reading = FakeHost::live_reading(None);
+    reading.activity = crate::supervisor::pane_host::PaneActivity::Blocked;
+    reading.prompt_open = true;
+    reading.prompt_id = Some("p-1".to_owned());
+    reading.prompt = Some(crate::supervisor::pane_prompt::OpenPrompt {
+        id: "p-1".to_owned(),
+        screen_revision: "r-1".to_owned(),
+        title: None,
+        question: question.to_owned(),
+        options: vec!["Yes".to_owned(), "No".to_owned()],
+        custom: None,
+        approval,
+    });
+    reading
+}
+
+/// D-2: work the pane queued while its agent stands on its own start question ends within the
+/// bound with that question, nothing answered and nothing interrupted, instead of waiting for
+/// ever.
+#[tokio::test]
+async fn queued_work_behind_the_agents_own_dialog_ends_within_the_bound() {
+    let (launcher, host, _dir) = setup().await;
+    host.state().answers.push_back(Handover::Queued {
+        reason: "a prompt is open".to_owned(),
+    });
+    let mut pane = started(start(&launcher, spec("run-1"), "do it").await);
+    host.set_reading(
+        pane.session_id(),
+        Some(on_dialog("Trust project folder?", false)),
+    );
+    tokio::time::pause();
+    let began = tokio::time::Instant::now();
+    let Ended::StartDialog(why) = pane.follow(None).await.unwrap() else {
+        panic!("the follow did not end on the dialog");
+    };
+    assert!(began.elapsed() >= START_DIALOG_BOUND);
+    assert!(began.elapsed() < START_DIALOG_BOUND + WAIT_SLICE * 2);
+    assert!(why.starts_with(PANE_START_DIALOG), "{why}");
+    assert!(why.contains("Trust project folder?"), "{why}");
+    assert!(why.contains(pane.session_id()), "{why}");
+    let state = host.state();
+    assert!(state.prompt_answers.is_empty(), "nobody answers the dialog");
+    assert!(state.interrupts.is_empty());
+    assert!(state.closed.is_empty(), "the pane stays for the owner");
+}
+
+/// A prompt in a turn the agent took (typed work, or queued work the agent was seen working on)
+/// is the turn's own: it never counts as a start dialog.
+#[tokio::test]
+async fn a_prompt_in_a_turn_the_agent_took_is_not_a_start_dialog() {
+    let (launcher, host, _dir) = setup().await;
+    let mut typed = started(start(&launcher, spec("run-1"), "do it").await);
+    host.set_reading(typed.session_id(), Some(on_dialog("Pick one", false)));
+
+    host.state().answers.push_back(Handover::Queued {
+        reason: "busy".to_owned(),
+    });
+    let mut worked = started(start(&launcher, spec("run-2"), "do it").await);
+    let mut working = FakeHost::live_reading(None);
+    working.activity = crate::supervisor::pane_host::PaneActivity::Working;
+    host.set_reading(worked.session_id(), Some(working));
+
+    host.state().answers.push_back(Handover::Queued {
+        reason: "busy".to_owned(),
+    });
+    let mut approving = started(start(&launcher, spec("run-3"), "do it").await);
+    host.set_reading(approving.session_id(), Some(on_dialog("Run rm?", true)));
+
+    tokio::time::pause();
+    let deadline = START_DIALOG_BOUND * 3;
+    let mut failures = 0;
+    assert_eq!(worked.poll(&mut failures).await.unwrap(), None);
+    host.set_reading(worked.session_id(), Some(on_dialog("Pick one", false)));
+    for pane in [&mut typed, &mut worked, &mut approving] {
+        assert_eq!(pane.follow(Some(deadline)).await.unwrap(), Ended::TimedOut);
+    }
+}

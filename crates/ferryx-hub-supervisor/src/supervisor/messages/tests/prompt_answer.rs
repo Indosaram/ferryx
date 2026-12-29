@@ -399,3 +399,68 @@ async fn two_open_approvals_are_never_answered_by_a_bare_number() {
         vec![("q1".to_owned(), json!({"optionIndex": 1}), "o2".to_owned())]
     );
 }
+
+/// The spend offer the QA saw in the supervisor's own pane (D-3).
+fn spend_offer(id: &str) -> OpenPrompt {
+    OpenPrompt {
+        id: id.to_owned(),
+        screen_revision: "r9".to_owned(),
+        title: Some("Usage".to_owned()),
+        question: "Extra usage is exhausted. Buy $20 of usage credits now?".to_owned(),
+        options: vec!["Buy".to_owned(), "No".to_owned()],
+        custom: None,
+        approval: false,
+    }
+}
+
+/// D-3: a spend offer in the owner's own app turn reaches the owner's conversation as his card
+/// (on the old route an app turn showed nothing and it stayed pending), and his "No" there
+/// declines it in that turn.
+#[tokio::test]
+async fn a_spend_offer_in_the_owners_app_turn_reaches_him_and_his_no_declines_it() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(owner_says("q1", "go on")).await.unwrap();
+    route.tick().await.unwrap();
+    open(&rig, &route, "q1", spend_offer("p1")).await;
+    route.tick().await.unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(
+        owner_cards(&rig.pool, "Buy $20 of usage credits").await,
+        1,
+        "the owner is sent the offer with its options, once: {:?}",
+        outbox(&rig.pool).await
+    );
+    assert!(answers(&rig).is_empty(), "nobody answered it for him");
+    route.submit(owner_says("a1", "No")).await.unwrap();
+    assert_eq!(
+        answers(&rig),
+        vec![("p1".to_owned(), json!({"optionIndex": 1}), "a1".to_owned())]
+    );
+}
+
+/// D-3: a member never answers a spend offer, not even in a channel turn of his own: the channel
+/// gets no answerable card, his "1" is refused, and the owner is sent the card.
+#[tokio::test]
+async fn a_member_never_answers_a_spend_offer() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(member_in("C1", "m1", MEMBER)).await.unwrap();
+    route.tick().await.unwrap();
+    open(&rig, &route, "m1", spend_offer("p1")).await;
+    route.tick().await.unwrap();
+    let channel = SessionKey::new("slack", Some("T1"), "C1", Some("1.0"), "");
+    assert_eq!(posted_to(&rig.pool, &channel, "1. Buy").await, 0);
+    assert_eq!(owner_cards(&rig.pool, "Buy $20 of usage credits").await, 1);
+    route
+        .submit(from(
+            SenderIn::Person(MEMBER.to_owned()),
+            "m2",
+            "1",
+            in_channel("C1"),
+        ))
+        .await
+        .unwrap();
+    assert!(answers(&rig).is_empty(), "a member never decides a spend");
+    assert_eq!(state_of(&route, "m2").await, MessageState::Accepted);
+}

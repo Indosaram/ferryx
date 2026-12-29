@@ -9,6 +9,11 @@
 //!   after that is [`Start::Uncertain`] and is never started again by itself.
 //! - **Follow** reads the turn result of the current request id until it settles, the pane or its
 //!   agent is gone, or the caller's deadline passes (then the turn is interrupted).
+//! - **Start dialog.** A message the pane queued (the agent not ready for it) while the agent
+//!   stands on a dialog of its own (a first-run question such as maho's "Trust project folder?")
+//!   that stays open [`START_DIALOG_BOUND`] without the agent ever working ends the follow with
+//!   [`Ended::StartDialog`]: no message can pass such a dialog, so the work is never left waiting
+//!   on it silently.
 //! - **Steer** types a correction into the running turn under its own request id, which becomes
 //!   the one whose result counts.
 //! - **Stop** is the agent's interrupt, then the pane's exit. A failed pane is kept for the owner.
@@ -35,6 +40,11 @@ pub const PANE_START_UNCERTAIN: &str = "PANE_START_UNCERTAIN";
 pub const PANE_GONE: &str = "PANE_GONE";
 /// The turn's result could not be read.
 pub const PANE_RESULT_UNREADABLE: &str = "PANE_RESULT_UNREADABLE";
+/// The agent stood on a dialog of its own before it took the work.
+pub const PANE_START_DIALOG: &str = "PANE_START_DIALOG";
+/// How long a dialog may stay open in a pane whose work still waits in its queue before the work
+/// counts as stopped on it.
+pub const START_DIALOG_BOUND: Duration = Duration::from_secs(60);
 
 /// Whether `failure` says the agent cannot run here at all, so the same agent is not tried again.
 /// A command guard that is not armed yet (`GUARD_UNAVAILABLE`, a hub still starting) says nothing
@@ -97,6 +107,9 @@ pub enum Ended {
     Gone(String),
     /// The deadline passed; the turn was asked to stop.
     TimedOut,
+    /// The agent stood on a dialog of its own ([`PANE_START_DIALOG`]) for [`START_DIALOG_BOUND`]
+    /// while the work still waited for it; the text says which. Nothing of the work ran.
+    StartDialog(String),
 }
 
 /// A pane that works on one piece of work.
@@ -108,6 +121,10 @@ pub struct WorkerPane {
     conversation: Option<String>,
     live: Arc<Mutex<Option<String>>>,
     closed: AtomicBool,
+    /// The work waits in the pane's queue: the agent has not been seen working since.
+    waiting: bool,
+    /// Since when a dialog has been open while the work waits.
+    dialog_since: Option<tokio::time::Instant>,
 }
 
 fn live_cell(request: &str) -> (Arc<Mutex<Option<String>>>, LiveRequest) {
@@ -206,6 +223,8 @@ pub async fn open(launcher: &Arc<PaneLauncher>, spec: WorkerSpec) -> Result<Open
         conversation,
         live,
         closed: AtomicBool::new(false),
+        waiting: false,
+        dialog_since: None,
     };
     Ok(Opened { pane, fresh })
 }
@@ -224,7 +243,12 @@ pub async fn hand(opened: Opened, prompt: &str) -> Start {
         )
         .await;
     match handed {
-        Handover::Typed | Handover::Queued { .. } => Start::Started(opened.pane),
+        Handover::Typed => Start::Started(opened.pane),
+        Handover::Queued { .. } => {
+            let mut pane = opened.pane;
+            pane.waiting = true;
+            Start::Started(pane)
+        }
         Handover::Refused { code, message } => {
             // A pane opened for this work that took nothing is closed; a reused one stays.
             opened.discard().await;
@@ -290,6 +314,8 @@ impl WorkerPane {
             conversation,
             live,
             closed: AtomicBool::new(false),
+            waiting: false,
+            dialog_since: None,
         };
         (pane, live_request)
     }
@@ -314,7 +340,7 @@ impl WorkerPane {
 
     /// Reads the current request's result once: `None` while it runs.
     async fn read_once(&mut self) -> Result<Option<Ended>, PaneError> {
-        let host = self.launcher.host();
+        let host = Arc::clone(self.launcher.host());
         let outcome = host
             .wait_result(&self.session_id, &self.request, WAIT_SLICE)
             .await?;
@@ -334,6 +360,9 @@ impl WorkerPane {
                 if let Some(conversation) = reading.conversation.clone() {
                     self.conversation = Some(conversation);
                 }
+                if let Some(dialog) = self.start_dialog(&reading) {
+                    return Ok(Some(Ended::StartDialog(dialog)));
+                }
                 (!reading.agent_alive())
                     .then(|| format!("the agent left the pane {}", self.session_id))
             }
@@ -347,6 +376,36 @@ impl WorkerPane {
             TurnOutcome::Running | TurnOutcome::PaneGone => Ended::Gone(why),
             settled => Ended::Settled(settled),
         }))
+    }
+
+    /// What the agent's own dialog says once it has stood open [`START_DIALOG_BOUND`] while the
+    /// work still waits for the agent; `None` before that, and for good once the agent worked.
+    fn start_dialog(&mut self, reading: &super::super::pane_host::PaneReading) -> Option<String> {
+        if reading.activity == super::super::pane_host::PaneActivity::Working {
+            self.waiting = false;
+        }
+        // An approval only ever stands in a turn the agent took; a start dialog is never one.
+        let approval = reading.prompt.as_ref().is_some_and(|prompt| prompt.approval);
+        if !self.waiting || !reading.prompt_open || approval || !reading.agent_alive() {
+            self.dialog_since = None;
+            return None;
+        }
+        let now = tokio::time::Instant::now();
+        let since = *self.dialog_since.get_or_insert(now);
+        if now.duration_since(since) < START_DIALOG_BOUND {
+            return None;
+        }
+        let question = reading
+            .prompt
+            .as_ref()
+            .map(|prompt| prompt.question.trim().to_owned())
+            .filter(|question| !question.is_empty())
+            .unwrap_or_else(|| "a question of the agent itself".to_owned());
+        Some(format!(
+            "{PANE_START_DIALOG}: the agent stood on its own dialog (\"{question}\") in the pane {} for {}s before it took the work, so nothing of it ran; open that pane in Ferryx on this computer to answer it",
+            self.session_id,
+            START_DIALOG_BOUND.as_secs()
+        ))
     }
 
     /// One reading for a caller that also waits on other things: `Ok(None)` while the turn runs,
