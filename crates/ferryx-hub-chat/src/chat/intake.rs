@@ -224,13 +224,18 @@ pub async fn to_supervisor(
     let route = supervisor_route()?;
     let message = answering(&route, message).await;
     let reply = message.reply.clone();
-    let accepted = route.submit(submission(message)).await?;
+    let accepted = if message.forwarded {
+        route.submit_quoted(submission(message)).await?
+    } else {
+        route.submit(submission(message)).await?
+    };
     super::turn_signs::show_typing(&route, &accepted, &reply);
     Ok(accepted)
 }
 
 /// [`to_supervisor`] typed into the running turn of its session, which it then shares, when its
-/// sender has at least that turn's rights; else it waits as an ordinary message.
+/// sender has at least that turn's rights; else it waits as an ordinary message. A forward is
+/// never typed into a running turn: it waits as its own quoted message.
 pub async fn steer_supervisor(
     message: ToSupervisor,
 ) -> std::result::Result<crate::supervisor::messages::Accepted, crate::supervisor::messages::MessageError>
@@ -238,7 +243,11 @@ pub async fn steer_supervisor(
     let route = supervisor_route()?;
     let message = answering(&route, message).await;
     let reply = message.reply.clone();
-    let accepted = route.steer(submission(message)).await?;
+    let accepted = if message.forwarded {
+        route.submit_quoted(submission(message)).await?
+    } else {
+        route.steer(submission(message)).await?
+    };
     super::turn_signs::show_typing(&route, &accepted, &reply);
     Ok(accepted)
 }
