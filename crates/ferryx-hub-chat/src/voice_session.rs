@@ -218,7 +218,14 @@ mod tests {
             .await
             .unwrap();
         let room = crate::chat::intake::channel_address(crate::chat::discord::PLATFORM, Some("900"), "77");
-        assert_eq!(shared.session, room);
+        let address: Option<String> =
+            sqlx::query_scalar("SELECT address FROM supervisor_pane_sessions WHERE session = ?")
+                .bind(&shared.session)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_ne!(shared.session, DEFAULT_SESSION, "never the owner's private session");
+        assert_eq!(address.as_deref(), Some(room.as_str()));
     }
 
     /// Someone else speaking in the room is never taken, alone or not.
