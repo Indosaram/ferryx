@@ -334,6 +334,21 @@ describe("NativeTerminalInputQueueManager", () => {
     expect(queue.isTailOfLostLine("session-1", "next")).toBe(false);
   });
 
+  it("loses no line when only an IME preview or a mouse event is discarded", async () => {
+    const pending = createDeferred<void>();
+    const preedit = queue.enqueuePreedit("session-1", null, 1, () => pending.promise);
+    const mouse = queue.enqueue("session-1", null, 32, () => pending.promise, undefined, "mouse", undefined, { pointer: true });
+    const settled = Promise.allSettled([preedit, mouse]);
+    queue.discardQueued("session-1");
+    expect(queue.getLostInputAt("session-1")).toBeNull();
+
+    const text = queue.enqueue("session-1", null, 1, () => pending.promise);
+    queue.discardQueued("session-1");
+    expect(queue.getLostInputAt("session-1")).not.toBeNull();
+    pending.resolve();
+    await Promise.allSettled([settled, text]);
+  });
+
   it("lets no control key pass a paste that waits for its pane", async () => {
     const recovery = createDeferred<boolean>();
     const writes: string[] = [];

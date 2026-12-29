@@ -637,7 +637,7 @@ function isInputRefused(session: TerminalSession | null | undefined): boolean {
 }
 
 function isEnterInput(input: NativeTerminalInput): boolean {
-  if ("text" in input) return input.text === "\r" || input.text === "\n";
+  if ("text" in input) return /[\r\n]$/.test(input.text);
   const { action, key, modifiers } = input.keyEvent;
   return action === "Press" && key === "Enter" && !modifiers.shift && !modifiers.ctrl && !modifiers.alt && !modifiers.superKey;
 }

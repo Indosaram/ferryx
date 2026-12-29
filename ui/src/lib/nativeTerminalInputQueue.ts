@@ -154,6 +154,8 @@ interface SessionQueueState {
   running: boolean;
   /** True while the input lane's in-flight item is a paste. */
   inputRunningPaste: boolean;
+  /** True while the input lane's in-flight item is text, a key or a paste, not a mouse event. */
+  inputRunning: boolean;
   preeditRunning: boolean;
   controlRunning: boolean;
   inputLane: LaneExecutionState;
@@ -245,6 +247,7 @@ function createSessionState(activeGeneration: number | null): SessionQueueState 
     pointerEntries: 0,
     running: false,
     inputRunningPaste: false,
+    inputRunning: false,
     preeditRunning: false,
     controlRunning: false,
     inputLane: { runningSince: null, runningRequestId: null },
@@ -438,7 +441,13 @@ export class NativeTerminalInputQueueManager {
     const state = this.sessions.get(sessionId);
     if (!state) return;
     if (isLineOver) state.lostInputAt = null;
-    else if (state.allocatedEntries + state.controlEntries > 0) state.lostInputAt = Date.now();
+    else if (
+      state.inputRunning || state.controlRunning || state.controlItems.length > 0 ||
+      state.items.some((item) => item.kind === "input")
+    ) {
+      // Preedit (cleared on every blur) and mouse items carry no text, so they cost no line its beginning.
+      state.lostInputAt = Date.now();
+    }
     const items = [...state.items, ...state.controlItems];
     state.items = [];
     state.controlItems = [];
@@ -784,6 +793,7 @@ export class NativeTerminalInputQueueManager {
     if (laneKind === "input") {
       state.running = running;
       state.inputRunningPaste = running && item.lane === "paste";
+      state.inputRunning = running && item.kind === "input";
     } else if (laneKind === "preedit") {
       state.preeditRunning = running;
     } else {
