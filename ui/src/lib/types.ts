@@ -242,6 +242,8 @@ export type TerminalSessionSummary = {
   targetEpoch?: string | null;
   running?: boolean;
   processState?: SessionProcessState;
+  /** Set for a pane the supervisor's hub launched; absent from older daemons. */
+  rolePane?: import("./rolePanes").RolePane;
 };
 
 export type AgentProviderSessionKey = "session_id" | "conversation_id";
@@ -392,6 +394,8 @@ export type TerminalSession = {
   recoveryToken?: number | null;
   /** Transient: the worktree setup command this new pane was started with. Never persisted. */
   setupCommand?: string;
+  /** A pane the supervisor's hub launched: closing it only hides it, never ends its process. */
+  rolePane?: import("./rolePanes").RolePane;
 };
 
 export type TerminalTab = {
@@ -1192,6 +1196,8 @@ export interface PersistedTerminalSession {
   agentSessionId?: string | null;
   /** Authoritative provider session reference. Never minted by Ferryx. */
   providerSession?: AgentProviderSession | null;
+  /** A pane the supervisor's hub launched; restored so closing it still only hides it. */
+  rolePane?: import("./rolePanes").RolePane;
 }
 
 export interface PersistedWorkspace {

@@ -8,7 +8,7 @@ import type { DictationSubmit, HostSttOption } from "./chat/useMultiDictation";
 import { IconButton } from "../components/ui/IconButton";
 import { buildRemoteInventory, declaresOwnProperty, type RemoteInventoryModel } from "./remoteInventoryView";
 import { isPathWithinWorktree, normalizeRemotePath } from "./remoteSessionInventory";
-import { RemoteSidebar, type RemoteSidebarPending, type RemoteSidebarSessionTarget, type RemoteSidebarTarget } from "./RemoteSidebar";
+import { RemoteSidebar, type RemoteRolePanes, type RemoteSidebarPending, type RemoteSidebarSessionTarget, type RemoteSidebarTarget } from "./RemoteSidebar";
 import { RemoteTerminalTabStrip, stripTabs, type RemoteStripTab } from "./RemoteTerminalTabStrip";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
 import { useOverlayHistory } from "./home/usePhoneNavigation";
@@ -668,6 +668,8 @@ type RemoteWorkspaceMirrorProps = {
   sessionVoice?: RemoteSessionVoice;
   /** Account mode: the Supervisor tab's content; absent hides the tab. */
   supervisor?: RemoteSidebarSupervisor;
+  /** Which computer's supervisor pane is pinned, and the owner's Stop supervisor. */
+  rolePanes?: RemoteRolePanes;
   onSidebarViewChange?: (view: SidebarViewId) => void;
   /** Switches the sidebar view from outside (a decision deep link opens the Supervisor tab);
    * `nonce` lets the same view be requested again after the person left it. */
@@ -964,6 +966,7 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
   externalFilter,
   canCreateTerminal,
   supervisor,
+  rolePanes,
   onSidebarViewChange,
   requestedView = null,
   pickerStatus,
@@ -1170,6 +1173,7 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
           {...(onViewConnectionDetails ? { onViewConnectionDetails } : {})}
           {...(onSelectedMachineChange ? { onSelectedMachineChange } : {})}
           {...(externalFilter ? { externalFilter } : {})}
+          {...(rolePanes ? { rolePanes } : {})}
           status={pickerStatus}
         />
         {sidebarEmpty && !pickerStatus ? (

@@ -157,6 +157,17 @@ impl SessionKind {
     pub fn vault(self) -> bool {
         self == Self::Owner
     }
+
+    /// The agent's own memory: the owner's one identity in his sessions, a memory of the
+    /// session's own anywhere else, which never holds the owner's.
+    pub fn memory(self, session: &str) -> super::pane_host::AgentMemory {
+        use super::pane_host::AgentMemory;
+        match self {
+            Self::Owner => AgentMemory::Owner,
+            Self::Channel | Self::Person => AgentMemory::Session(session.to_owned()),
+            Self::Webhook => AgentMemory::Off,
+        }
+    }
 }
 
 /// The agent, model and effort a session runs.
@@ -968,6 +979,8 @@ impl PaneSessions {
             }),
             env,
             vault: row.kind.vault(),
+            memory: row.kind.memory(&row.session),
+            args: Vec::new(),
             model: choice.model.clone(),
             effort: choice.effort.clone(),
             resume: None,

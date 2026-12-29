@@ -1,6 +1,8 @@
 // Own module, so every test that mocks `./tauri` does not have to mock this listener too.
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
+import { parseRolePane, type RolePane } from "./rolePanes";
+
 /** The daemon's push that agent control spawned an agent pane (`ferryx-cli agents spawn`). */
 export const AGENT_SPAWNED_EVENT = "agent_spawned";
 
@@ -14,11 +16,13 @@ export type AgentSpawnedEvent = {
   agent: string | null;
   name: string | null;
   daemonEpoch: string | null;
+  /** The pane's supervisor role when the hub launched it without a parent; `name` is its name. */
+  role: RolePane | null;
 };
 
 /** Callers check `isTauriRuntime()` first; outside the desktop shell there is nothing to hear. */
 export async function onAgentSpawned(handler: (event: AgentSpawnedEvent) => void): Promise<UnlistenFn> {
-  return listen<Partial<AgentSpawnedEvent>>(AGENT_SPAWNED_EVENT, (event) => {
+  return listen<Partial<Omit<AgentSpawnedEvent, "role">> & { role?: unknown }>(AGENT_SPAWNED_EVENT, (event) => {
     const payload = event.payload;
     if (typeof payload?.sessionId !== "string" || typeof payload.workspaceId !== "string") return;
     handler({
@@ -30,6 +34,7 @@ export async function onAgentSpawned(handler: (event: AgentSpawnedEvent) => void
       agent: typeof payload.agent === "string" ? payload.agent : null,
       name: typeof payload.name === "string" ? payload.name : null,
       daemonEpoch: typeof payload.daemonEpoch === "string" ? payload.daemonEpoch : null,
+      role: parseRolePane(typeof payload.role === "string" ? { role: payload.role, name: payload.name } : null),
     });
   });
 }

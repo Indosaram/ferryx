@@ -845,6 +845,7 @@ async fn recover_keeper_session(
         thread_title: None,
         foreground: None,
         launch_provider_session: None,
+        role_pane: None,
     };
     service
         .workspace_service
@@ -879,6 +880,7 @@ async fn recover_keeper_session(
                 startup: None,
             },
             launch_profile: None,
+            pane_name: None,
         },
     );
     assert!(

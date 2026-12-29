@@ -189,6 +189,16 @@ pub enum LaunchRole {
     Job,
 }
 
+/// A pane the supervisor's hub launched, as a session listing names it: its role and the name it
+/// was launched with (the channel's address for a channel pane, the task for a worker or job).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RolePane {
+    pub role: LaunchRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 /// Permission mode for a launched agent pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -787,6 +787,7 @@ async fn regression_daemon_remote_spawn_8_retry_remote_session_preserves_structu
                 requested_session_id: None,
             },
             launch_profile: None,
+            pane_name: None,
         },
     );
     let mut json = serde_json::to_string(&DaemonRequest::RetryRemoteSession {
