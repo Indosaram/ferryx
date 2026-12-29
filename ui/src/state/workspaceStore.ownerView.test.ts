@@ -64,6 +64,28 @@ describe("owner workspace view", () => {
     expect(orderOf(store)).toEqual(expected);
   });
 
+  it("drops an order it could not send once another desktop ordered the rows", async () => {
+    const owner = createFakeViewOwner("ws", { worktreeOrder: ["main", "wt:a", "wt:b"] });
+    const inner = owner.owner.connect();
+    const store = client();
+    store.follow([{ ...owner.owner, connect: () => ({
+      read: inner.read,
+      write: async () => { throw new Error("offline"); },
+    }) }]);
+    await whenViews(store, () => orderOf(store) !== undefined);
+
+    // Neither drag reached the owner, so both start from the order the owner still has.
+    await store.reorder("ws", ["wt:a", "main", "wt:b"], ["main", "wt:a", "wt:b"]);
+    await store.reorder("ws", ["wt:b", "wt:a", "main"], ["wt:a", "main", "wt:b"]);
+    expect(orderOf(store)).toEqual(["wt:b", "wt:a", "main"]);
+    expect(store.getSnapshot().unsentOrder).toBe(true);
+
+    owner.change({ worktreeOrder: ["main", "wt:b", "wt:a"] });
+    await whenViews(store, () => !store.getSnapshot().unsentOrder && orderOf(store)?.[0] === "main");
+    expect(orderOf(store)).toEqual(["main", "wt:b", "wt:a"]);
+    expect(owner.writes).toEqual([]);
+  });
+
   it("imports a local order once, whenever the stored order is empty", async () => {
     const owner = createFakeViewOwner("ws", {
       revision: 4,

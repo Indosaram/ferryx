@@ -133,6 +133,7 @@ export type SidebarModelInput = SidebarRowsInput & {
    * The server-owned order (`workspaceId -> lifecycle keys`). This is the authority: a workspace
    * present here is ordered by it and `worktreeOrder` is never consulted for that workspace, so
    * the two cannot fight. An absent map (a build with no hub) falls back to `worktreeOrder`.
+   * Over `ownerOrders` it wins only for a local project's rows (`hubHoldsLocalOrder`).
    */
   readonly laneOrder?: Readonly<Record<string, readonly string[]>>;
   /** Each row's server state and folded pin set, keyed by lifecycle key. */
@@ -361,6 +362,50 @@ export function orderSidebarRows(
   return applyLaneOrder(local, workspaceId, order.laneOrder, order.scope);
 }
 
+/**
+ * Whether this machine's hub holds the order of `memberId`'s rows. Only a local project is asked:
+ * its owner is this machine, and the hub's rows are that owner's own answer. An SSH or paired
+ * project's owner has its own document, and this hub's rows for it are one desktop's copy.
+ */
+export function hubHoldsLocalOrder(
+  rows: readonly Worktree[],
+  workspaceId: string,
+  memberId: string,
+  projects: readonly RegisteredProject[],
+  laneOrder: Readonly<Record<string, readonly string[]>> | undefined,
+  scope: LaneOrderScope = { section: workspaceId, fallbackSections: [] },
+): boolean {
+  if (!laneOrder) return false;
+  const target = projects.find((project) => project.workspaceId === memberId)?.target?.kind;
+  if (target === "ssh" || target === "pairedDaemon") return false;
+  const ranked = new Set([scope.section, ...scope.fallbackSections].flatMap((section) => laneOrder[section] ?? []));
+  return rows.some((row) => (row.workspaceId ?? workspaceId) === memberId
+    && ranked.has(worktreeLifecycleKey(row, workspaceId, scope.ownerOf)));
+}
+
+/**
+ * One project's rows in the order of whoever holds it. The hub's order places the rows of a
+ * group's machines among each other; within one machine's rows its owner's document decides.
+ */
+export function orderRowsByHolder(
+  rows: Worktree[],
+  workspaceId: string,
+  projects: readonly RegisteredProject[],
+  ownerOrders: OwnerOrders | undefined,
+  laneOrder: Readonly<Record<string, readonly string[]>> | undefined,
+  scope?: LaneOrderScope,
+  laneLifecycles?: Readonly<Record<string, SidebarLaneLifecycle>>,
+): Worktree[] {
+  const placed = applyLaneOrder(rows, workspaceId, laneOrder, scope);
+  if (!ownerOrders) return placed;
+  const deciding = Object.fromEntries(Object.entries(ownerOrders).filter(([memberId]) =>
+    !hubHoldsLocalOrder(rows, workspaceId, memberId, projects, laneOrder, scope)));
+  return applyOwnerOrder(placed, workspaceId, projects, deciding, (row) => {
+    const lifecycle = laneLifecycles?.[worktreeLifecycleKey(row, workspaceId, scope?.ownerOf)];
+    return lifecycle?.state === "pinned" || (lifecycle?.state === "active" && (lifecycle.pinnedTabs?.length ?? 0) > 0);
+  });
+}
+
 export type SidebarModelWithRows = {
   readonly model: SidebarModel;
   readonly worktreeByKey: Map<string, Worktree>;
@@ -378,8 +423,8 @@ export function buildSidebarModelWithRows(input: SidebarModelInput): SidebarMode
   const worktreeByKey = new Map<string, Worktree>();
   const projects = groups.map((group) => {
     const workspaceId = group.primaryProject.workspaceId;
-    const ownerOrdered = applyOwnerOrder(rowsByProject.get(workspaceId) ?? [], workspaceId, dedupedProjects, input.ownerOrders);
-    const orderedRows = applyLaneOrder(ownerOrdered, workspaceId, input.laneOrder, laneOrderScope(group, ownerOf));
+    const orderedRows = orderRowsByHolder(rowsByProject.get(workspaceId) ?? [], workspaceId, dedupedProjects,
+      input.ownerOrders, input.laneOrder, laneOrderScope(group, ownerOf), input.laneLifecycles);
     const node = projectNode(group, orderedRows, input, ownerOf);
     if (isStandaloneRemoteGroup(group)) {
       const standaloneNode = node.worktrees[0];
