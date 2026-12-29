@@ -675,7 +675,7 @@ fn typed_but_never_taken(
     let Some(reading) = state.agent_events.latest(&record.session_id) else {
         return false;
     };
-    if !crate::agent_control::delivery::reads_idle(&state.agent_events, &reading) {
+    if !ferryx_agent_control::delivery::reads_idle(&state.agent_events, &reading) {
         return false;
     }
     let bound = i64::try_from(TYPED_NOT_TAKEN_BOUND.as_millis()).unwrap_or(i64::MAX);
