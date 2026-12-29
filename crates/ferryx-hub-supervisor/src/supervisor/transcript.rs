@@ -478,11 +478,26 @@ fn abandoned() -> RequestFailure {
     )
 }
 
+/// The code of a request whose wait for the reply ended because the daemon hands over: the
+/// owner's message is stored and its turn goes on in its pane. The caller asks again with the
+/// same request id and gets the reply once it is stored, never a second turn.
+pub const REPLY_HANDED_OVER: &str = "SUPERVISOR_REPLY_HANDED_OVER";
+
+pub fn handed_over() -> RequestFailure {
+    RequestFailure::new(
+        REPLY_HANDED_OVER,
+        "the daemon is handing over; the message is stored and its turn goes on: ask again with the same requestId for the reply",
+    )
+}
+
 /// The requests running right now, one flight per request id. Owned by the daemon's gateway
 /// state, never global, so two hubs never share a flight.
 #[derive(Default)]
 pub struct Flights {
     active: Mutex<HashMap<String, watch::Sender<Option<Outcome>>>>,
+    /// True while the daemon hands over: no request waits for its reply then
+    /// ([`Flights::release_for_handover`]).
+    released: watch::Sender<bool>,
     #[cfg(any(test, feature = "test-support"))]
     markers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -524,6 +539,23 @@ impl Flights {
             .remove(request_id);
         if let Some(flight) = flight {
             flight.send_replace(Some(outcome));
+        }
+    }
+
+    /// The daemon closed its handover gate (`true`) or reopened it after an aborted handover
+    /// (`false`). While released, every request waiting for its reply, and every one that would
+    /// start waiting, answers [`REPLY_HANDED_OVER`] at once: a reply wait is not in-flight work
+    /// the handover drain has to wait for. Requests that change state still finish first.
+    pub fn release_for_handover(&self, released: bool) {
+        self.released.send_replace(released);
+    }
+
+    /// Resolves while the flights are released for a handover. Level-triggered, so a request
+    /// that starts waiting after the release ends at once too.
+    pub async fn handing_over(&self) {
+        let mut released = self.released.subscribe();
+        if released.wait_for(|released| *released).await.is_err() {
+            std::future::pending::<()>().await;
         }
     }
 
@@ -845,6 +877,14 @@ pub async fn converse(ctx: &Converse<'_>, input: &ConverseInput) -> Outcome {
     )
     .await;
     let stopped = turn.as_ref().is_some_and(|turn| *turn.stop().borrow());
+    if matches!(&outcome, Err(failure) if failure.code == REPLY_HANDED_OVER) {
+        // Only the wait ended: the request stays open and unanswered, so the same request id
+        // (asked again here or on the successor, or resumed by its obligation) collects the
+        // reply of the turn that goes on. No failure is recorded and no marker is written.
+        drop(turn);
+        lead.finish(&outcome);
+        return outcome;
+    }
     // The reply is in the transcript the app reads, so it is delivered as it is stored.
     let end = match &outcome {
         Ok(done) if done["reply"].is_null() => TurnEnd::Silence,
@@ -1008,11 +1048,14 @@ async fn run(
                     .unwrap_or_else(chrono::Utc::now),
             )
             .await;
-            let answer = ctx
-                .engine
-                .converse(&app_scope(), &message)
-                .await
-                .map_err(|fault| RequestFailure::new(fault.code(), fault.to_string()))?;
+            // The submission is stored before the engine waits on the turn, so ending the wait
+            // here never types the message twice: asked again, the stored message is joined.
+            let scope = app_scope();
+            let answer = tokio::select! {
+                answer = ctx.engine.converse(&scope, &message) => answer
+                    .map_err(|fault| RequestFailure::new(fault.code(), fault.to_string()))?,
+                () = ctx.flights.handing_over() => return Err(handed_over()),
+            };
             (answer, Vec::new())
         }
     };

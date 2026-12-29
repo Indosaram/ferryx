@@ -266,4 +266,85 @@ mod tests {
         running.abort();
         assert_eq!(done["reply"]["text"], "All green.", "{done}");
     }
+
+    /// D-1: a daemon handover ends the app's wait for the reply at once, not the turn. The
+    /// answer is typed and leaves no failure in the transcript; asked again with the same
+    /// request id, the caller gets the reply of the one turn, never a second one.
+    #[tokio::test]
+    async fn a_handover_ends_the_reply_wait_and_the_same_request_id_gets_the_one_reply() {
+        use crate::supervisor::transcript::REPLY_HANDED_OVER;
+        let hub = hub().await;
+        let (typed_tx, mut typed) = tokio::sync::mpsc::unbounded_channel();
+        hub.host.state().scripted = Some(Arc::new(move |_: &str| {
+            let _ = typed_tx.send(());
+            None
+        }));
+        let running = tokio::spawn(Arc::clone(&hub.messages).run());
+        let input = ConverseInput {
+            text: "is the build green?".to_owned(),
+            mentions: Vec::new(),
+            request_id: "app-h1".to_owned(),
+            question_id: None,
+        };
+        let engine = RouteAppTurn {
+            messages: Arc::clone(&hub.messages),
+            pool: hub.pool.clone(),
+            input: input.clone(),
+            adapter: ChannelProvider::DESKTOP,
+        };
+        let flights = Flights::default();
+        let ctx = Converse {
+            pool: &hub.pool,
+            engine: &engine,
+            adapter: ChannelProvider::DESKTOP,
+            rules: None,
+            flights: &flights,
+            now: &|| 7_i64,
+            changed: &|| {},
+            learning: None,
+        };
+        let bound = std::time::Duration::from_secs(10);
+
+        let asking = converse(&ctx, &input);
+        tokio::pin!(asking);
+        tokio::time::timeout(bound, async {
+            tokio::select! {
+                biased;
+                answer = &mut asking => panic!("answered before its turn ended: {answer:?}"),
+                Some(()) = typed.recv() => {}
+            }
+        })
+        .await
+        .expect("the message is typed into the supervisor's pane");
+
+        flights.release_for_handover(true);
+        let ended = tokio::time::timeout(bound, &mut asking)
+            .await
+            .expect("a handover ends the wait without waiting for the turn");
+        let failure = ended.expect_err("the turn has not answered yet");
+        assert_eq!(failure.code, REPLY_HANDED_OVER, "{failure:?}");
+        flights.settle().await;
+        let marked: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM supervisor_app_transcript WHERE request_id = 'failed:app-h1'",
+        )
+        .fetch_one(&hub.pool)
+        .await
+        .unwrap();
+        assert_eq!(marked, 0, "an ended wait is not a failed request");
+
+        // The handover aborted (or the caller reached the successor): the turn went on.
+        flights.release_for_handover(false);
+        hub.host.set_result("app-h1", finished("All green."));
+        let again = tokio::time::timeout(bound, converse(&ctx, &input))
+            .await
+            .expect("the same request id collects the reply")
+            .unwrap();
+        running.abort();
+        assert_eq!(again["reply"]["text"], "All green.", "{again}");
+        assert_eq!(
+            hub.host.state().handed.len(),
+            1,
+            "the message was typed once: no second turn"
+        );
+    }
 }

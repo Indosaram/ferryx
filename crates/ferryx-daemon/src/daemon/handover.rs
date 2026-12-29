@@ -407,6 +407,10 @@ pub struct HandoverManager {
     /// wrote CommitHandoverOk or gave up (its sender dropped). The v5 retirement waits on it.
     commit_reply: Mutex<Option<oneshot::Receiver<()>>>,
     commit_callbacks: CommitCallbacks,
+    /// Called with `true` when the accept gate closes for a commit (before the in-flight drain)
+    /// and with `false` when an aborted commit reopens it: requests that only wait for a reply
+    /// end on it, so they never count as in-flight work the drain waits for.
+    gate_callbacks: Mutex<Vec<Box<dyn Fn(bool) + Send + Sync + 'static>>>,
     /// This daemon's supervisor lease client, frozen and handed over at the commit decision.
     supervisor_lease: RwLock<Option<Arc<dyn SupervisorLeaseHandover>>>,
     /// What this daemon knows about its sessions' agents; the commit decision carries the
@@ -755,6 +759,7 @@ impl HandoverManager {
             commit_notify_tx: Arc::new(Mutex::new(None)),
             commit_reply: Mutex::new(None),
             commit_callbacks: Arc::new(Mutex::new(Vec::new())),
+            gate_callbacks: Mutex::new(Vec::new()),
             supervisor_lease: RwLock::new(None),
             agent_states: RwLock::new(None),
             handed_supervisor_lease: Mutex::new(None),
@@ -789,6 +794,15 @@ impl HandoverManager {
         F: FnOnce() + Send + 'static,
     {
         self.commit_callbacks.lock().push(Box::new(callback));
+    }
+
+    /// Registers `callback` for every close (`true`) and reopen (`false`) of the accept gate. A
+    /// commit closes it before it waits for in-flight requests to finish.
+    pub fn on_accept_gate<F>(&self, callback: F)
+    where
+        F: Fn(bool) + Send + Sync + 'static,
+    {
+        self.gate_callbacks.lock().push(Box::new(callback));
     }
 
     pub fn set_lock_files(&self, lock_files: DaemonLockFiles) {
@@ -1020,6 +1034,9 @@ impl HandoverManager {
 
     fn set_accept_gate(&self, open: bool) {
         self.accept_gate.send_replace(open);
+        for callback in self.gate_callbacks.lock().iter() {
+            callback(!open);
+        }
     }
 
     pub fn accept_gate_open(&self) -> bool {

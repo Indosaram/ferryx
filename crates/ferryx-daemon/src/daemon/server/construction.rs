@@ -732,6 +732,15 @@ impl DaemonServer {
                 *remote_state_cb.bound_address.write() = None;
             });
         }
+        // A request waiting only for the supervisor's reply is not in-flight work: the commit's
+        // gate ends its wait before the drain, and an aborted commit lets it wait again.
+        #[cfg(feature = "hub")]
+        {
+            let remote_state_gate = Arc::clone(&remote_state);
+            handover_manager.on_accept_gate(move |closed| {
+                crate::hub_runtime::release_reply_waits(&remote_state_gate, closed);
+            });
+        }
 
         let browser_registry_data_dir = isolated_dir
             .or_else(crate::browser::data_paths::process_data_root)

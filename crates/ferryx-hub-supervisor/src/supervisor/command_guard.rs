@@ -320,6 +320,14 @@ pub fn gap() -> Option<String> {
     lock(&GAP).clone()
 }
 
+/// Clears the gap recorded for `code` once its cause is gone; any other gap stays.
+pub fn clear_gap(code: &str) {
+    let mut gap = lock(&GAP);
+    if gap.as_deref().is_some_and(|line| line.contains(code)) {
+        *gap = None;
+    }
+}
+
 pub(super) fn record_gap(reason: impl std::fmt::Display) {
     let line = format!("agent commands are not checked against the autonomy rules: {reason}");
     tracing::warn!("{line}");

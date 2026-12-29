@@ -517,6 +517,16 @@ pub async fn supervisor_converse(
     transcript::converse(&ctx, &input).await
 }
 
+/// The daemon's handover gate closed (`true`) or reopened (`false`): every app or phone request
+/// waiting for the supervisor's reply answers `SUPERVISOR_REPLY_HANDED_OVER` while it is closed,
+/// so it never holds the commit's drain; its turn goes on and the same request id collects the
+/// reply ([`ferryx_hub::supervisor::transcript::Flights::release_for_handover`]).
+pub fn release_reply_waits(state: &RemoteGatewayState, released: bool) {
+    super::supervisor_ext(state)
+        .flights
+        .release_for_handover(released);
+}
+
 /// One page of the app transcript after `cursor` (a message id; 0 starts from the beginning).
 pub async fn supervisor_transcript(
     state: &RemoteGatewayState,

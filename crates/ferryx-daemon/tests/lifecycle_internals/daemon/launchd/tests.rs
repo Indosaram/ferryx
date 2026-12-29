@@ -219,6 +219,24 @@ mod generation_jobs {
     }
 
     #[test]
+    fn a_qa_named_job_keeps_its_own_home_when_it_differs_from_the_accounts() {
+        const QA_HOME: &[(&str, &str)] = &[
+            ("FERRYX_DAEMON_SUPERVISOR_NAME", "ferryx-qa-run-1"),
+            ("HOME", "/qa/home"),
+        ];
+        let account = Path::new("/Users/someone");
+        let environment = job_environment_for(&env_from(QA_HOME), account);
+        assert!(
+            environment.contains(&("HOME".to_owned(), "/qa/home".to_owned())),
+            "{environment:?}"
+        );
+        let same = job_environment_for(&env_from(QA_HOME), Path::new("/qa/home"));
+        assert!(same.iter().all(|(key, _)| key != "HOME"), "{same:?}");
+        const PLAIN_HOME: &[(&str, &str)] = &[("HOME", "/qa/home")];
+        assert!(job_environment_for(&env_from(PLAIN_HOME), account).is_empty());
+    }
+
+    #[test]
     fn isolation_env_is_forwarded_only_into_a_qa_named_job() {
         const ISOLATED: &[(&str, &str)] = &[
             ("FERRYX_DATA_DIR", "/qa/data"),

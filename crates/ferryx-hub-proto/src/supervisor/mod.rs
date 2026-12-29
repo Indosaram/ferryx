@@ -306,6 +306,8 @@ pub fn status_for_code(code: &str) -> u16 {
         | "INVENTORY_INCOMPLETE"
         | SUPERVISOR_HOLDER_UNREACHABLE => 503,
         "SUPERVISOR_FLEET_UNAVAILABLE" | "SUPERVISOR_SESSIONS_UNAVAILABLE" => 503,
+        // A reply wait ended by a daemon handover: retryable with the same request id.
+        "SUPERVISOR_REPLY_HANDED_OVER" => 503,
         code if code.starts_with("MHC_") || code.starts_with("MEMORY_") => 503,
         "HISTORY_THREAD_NOT_FOUND" => 404,
         crate::supervisor_chat::CHAT_TURN_RETIRED => 410,

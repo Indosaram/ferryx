@@ -261,8 +261,27 @@ fn filtered_env(vars: &[(OsString, OsString)], keep: fn(&str) -> bool) -> Vec<(S
 /// PTY child, and anything else would freeze one GUI session's environment into the user's login
 /// service.
 pub fn forwarded_env(vars: &[(OsString, OsString)]) -> Vec<(String, String)> {
+    forwarded_env_for(
+        vars,
+        &ferryx_remote_core::ssh_account::Account::current().home,
+    )
+}
+
+/// [`forwarded_env`] for an account whose home is `account_home`. An isolated (QA-named) unit
+/// also carries `HOME` when it differs from it: systemd gives the unit the account's home, so the
+/// successor of an isolated daemon ran in the account's real home and reached the user's own hub
+/// control socket.
+pub fn forwarded_env_for(
+    vars: &[(OsString, OsString)],
+    account_home: &Path,
+) -> Vec<(String, String)> {
     let mut forwarded = filtered_env(vars, forwarded_key);
     if qa_named(vars) {
+        forwarded.extend(
+            filtered_env(vars, |key| key == "HOME")
+                .into_iter()
+                .filter(|(_, home)| Path::new(home) != account_home),
+        );
         forwarded.extend(filtered_env(vars, |key| {
             QA_NAME_KEYS.contains(&key) || QA_BARRIER_KEYS.contains(&key)
         }));
