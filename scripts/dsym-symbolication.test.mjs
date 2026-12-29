@@ -2081,6 +2081,28 @@ test("a SIGSEGV that ends the process synchronously never gets a second signal",
   });
 });
 
+test("the exit deadline does not cut a slow boot short of its readiness window", () => {
+  const child = fakeChild();
+  child.kill = (signal) => {
+    child.signals.push(signal);
+    child.emit("exit", null, signal);
+    return true;
+  };
+  return forceSegv({
+    binary: "/tmp/ferryx",
+    env: {},
+    readyDeadlineMs: 50,
+    exitDeadlineMs: 1,
+    spawnImpl: () => child,
+  }).then(
+    () => assert.fail("a daemon that never gets ready must not resolve the forced crash"),
+    (error) => {
+      assert.equal(error.code, "DAEMON_NOT_READY");
+      assert.deepEqual(child.signals, ["SIGKILL"]);
+    },
+  );
+});
+
 test("a clean exit is refused, not scored as a crash", () => {
   const child = fakeChild();
   const pending = forceSegv({
