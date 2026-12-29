@@ -404,7 +404,10 @@ export async function writeRemoteViewReads(
   const data = objectOf(answer.data);
   const conflict = answer.status === 409 && data?.conflict === true;
   const view = ok(answer) || conflict ? decodeWorkspaceView(data?.view) : null;
-  if (!view) throw new SidebarRequestError("HTTP_ERROR", `Workspace view write failed (${answer.status})`);
+  if (!view) {
+    const code = objectOf(data?.error)?.code;
+    throw new SidebarRequestError(typeof code === "string" ? code : "HTTP_ERROR", `Workspace view write failed (${answer.status})`);
+  }
   return { view, conflict };
 }
 

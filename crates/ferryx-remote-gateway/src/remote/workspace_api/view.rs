@@ -33,10 +33,7 @@ pub async fn get(
         .sessions
         .clone();
     let Some(after_revision) = query.after_revision else {
-        return response(
-            200,
-            serde_json::json!({"view": sessions.view_for(&query.workspace_id).await}),
-        );
+        return answer(sessions.view_for(&query.workspace_id).await, &id);
     };
     let revoked = match state.auth_manager.device_revocation(&device) {
         Ok(revoked) => revoked,
@@ -50,7 +47,14 @@ pub async fn get(
             &query.workspace_id,
             after_revision,
             crate::daemon::session_service::LAYOUT_LONG_POLL_TIMEOUT,
-        ) => response(200, serde_json::json!({"view": view})),
+        ) => answer(view, &id),
+    }
+}
+
+fn answer(view: Option<crate::remote::machine_protocol::WorkspaceView>, id: &str) -> Response {
+    match view {
+        Some(view) => response(200, serde_json::json!({"view": view})),
+        None => failure("MACHINE_SERVICE_UNAVAILABLE", id),
     }
 }
 

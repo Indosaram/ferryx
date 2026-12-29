@@ -16,6 +16,15 @@ export type WorkspaceView = {
   readonly marks: readonly PaneMark[];
 };
 
+/** Failures that mean the owner of a layout or view document was not reached, so an edit is still worth sending. */
+const CONNECTION_LOSS_CODES: ReadonlySet<unknown> = new Set([
+  "MACHINE_SERVICE_UNAVAILABLE", "PAIRED_HOST_UNAVAILABLE", "HOST_UNAVAILABLE", "TIMEOUT", "DAEMON_UNAVAILABLE",
+]);
+
+export function isOwnerUnreached(error: unknown): boolean {
+  return CONNECTION_LOSS_CODES.has((error as { code?: unknown } | null)?.code);
+}
+
 export function decodeWorkspaceView(value: unknown): WorkspaceView | null {
   if (!value || typeof value !== "object") return null;
   const row = value as Record<string, unknown>;

@@ -22,6 +22,7 @@ import { mapLimit } from "../lib/mapLimit";
 import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
 import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
 import type { MachineSession } from "../lib/pairedDaemonContracts";
+import { isOwnerUnreached } from "../lib/workspaceView";
 import { defaultContentForTab, withTabOrder } from "./layout";
 import { clampRatio, collectLeafIds, type PaneDirection } from "./paneTree";
 
@@ -1356,11 +1357,6 @@ const PLACEMENT_GRACE_MS = 10_000;
 /** Pane changes the owner announces within this time are one question. */
 const PLACEMENT_COALESCE_MS = 200;
 
-/** Failures that mean the document's owner was not reached, so the edit is still worth sending. */
-const CONNECTION_LOSS_CODES: ReadonlySet<unknown> = new Set([
-  "MACHINE_SERVICE_UNAVAILABLE", "PAIRED_HOST_UNAVAILABLE", "HOST_UNAVAILABLE", "TIMEOUT", "DAEMON_UNAVAILABLE",
-]);
-
 function paneLeaves(pane: SharedPane | null): SharedLeaf[] {
   if (!pane) return [];
   return pane.type === "leaf" ? [pane] : [...paneLeaves(pane.first), ...paneLeaves(pane.second)];
@@ -2131,7 +2127,7 @@ export function createLayoutSyncLoop({
       if (place) placeLater(PLACEMENT_RETRY_MS);
       // An unreachable document owner keeps the edit pending: it takes it once it answers again,
       // or answers with a conflict if the document moved meanwhile.
-      if (!stopped && CONNECTION_LOSS_CODES.has((error as { code?: unknown } | null)?.code)) retryPublish();
+      if (!stopped && isOwnerUnreached(error)) retryPublish();
       throw error;
     }
     if (stopped) return;

@@ -604,7 +604,9 @@ impl DaemonSessionService {
             keys.push(None);
         }
         for key in keys {
-            let layout = self.read_layout(workspace, key.as_deref()).await;
+            let Some(layout) = self.read_layout(workspace, key.as_deref()).await else {
+                continue;
+            };
             let shown = layout.tabs.iter().any(|tab| {
                 tab.pane_tree
                     .as_ref()

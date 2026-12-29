@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createFakeViewOwner, whenViews } from "../test/fakeViewOwner";
-import { createWorkspaceViewStore, type WorkspaceViewStore } from "./workspaceViewSync";
+import { createWorkspaceViewStore, type WorkspaceViewStore, type WorkspaceViewTransport } from "./workspaceViewSync";
 
 const stores: WorkspaceViewStore[] = [];
 function client() {
@@ -172,6 +172,95 @@ describe("owner workspace view", () => {
 
     expect(owner.view.marks).toEqual([{ leafId: "leaf", state: "unread", episodeId: "done:2" }]);
     expect(owner.writes).toEqual([]);
+  });
+
+  describe("when the owner's document was unknown for a while", () => {
+    const unavailable = { code: "MACHINE_SERVICE_UNAVAILABLE", message: "" };
+    /** A store whose reads and writes fail until `reach` names the document that answers. */
+    const switchable = (first: WorkspaceViewTransport | null) => {
+      let answering = first;
+      let fail: ((error: unknown) => void) | undefined;
+      const transport: WorkspaceViewTransport = {
+        read: (after) => new Promise((resolve, reject) => {
+          if (!answering) return reject(unavailable);
+          fail = reject;
+          answering.read(after).then(resolve, reject);
+        }),
+        write: async (base, change) => {
+          if (!answering) throw unavailable;
+          return answering.write(base, change);
+        },
+      };
+      return {
+        transport,
+        lose: () => { answering = null; fail?.(unavailable); },
+        reach: (next: WorkspaceViewTransport) => { answering = next; },
+      };
+    };
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    });
+
+    it("reads another document that has the same revision, and writes onto it", async () => {
+      vi.useFakeTimers();
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const old = createFakeViewOwner("ws", { revision: 3, worktreeOrder: ["main", "wt:a"] });
+      const owner = createFakeViewOwner("ws", { revision: 3, worktreeOrder: ["wt:a", "main"] });
+      const link = switchable(old.owner.connect());
+      const store = client();
+      store.follow([{ ...owner.owner, connect: () => link.transport }]);
+      await whenViews(store, () => orderOf(store)?.[0] === "main");
+
+      link.lose();
+      await vi.advanceTimersByTimeAsync(0);
+      link.reach(owner.owner.connect());
+      // Dragged before the next read: it was made from an order the owner does not have.
+      await store.reorder("ws", ["main", "wt:a"], ["main", "wt:a"]);
+
+      expect(owner.writes).toEqual([]);
+      expect(orderOf(store)).toEqual(["wt:a", "main"]);
+    });
+
+    it("applies a drag made before the first answer once the owner is reached", async () => {
+      vi.useFakeTimers();
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const owner = createFakeViewOwner("ws", { revision: 3, worktreeOrder: ["main", "wt:a"] });
+      const link = switchable(null);
+      const store = client();
+      store.follow([{ ...owner.owner, connect: () => link.transport }]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const dragged = store.reorder("ws", ["wt:a", "main"], ["main", "wt:a"]);
+      expect(store.getSnapshot().orders.ws).toEqual(["wt:a", "main"]);
+      expect(store.getSnapshot().unsentOrder).toBe(true);
+      link.reach(owner.owner.connect());
+      await vi.advanceTimersByTimeAsync(1_000);
+      await dragged;
+
+      expect(owner.view.worktreeOrder).toEqual(["wt:a", "main"]);
+      expect(store.getSnapshot().unsentOrder).toBe(false);
+    });
+
+    it("applies a read mark whose write did not reach the owner", async () => {
+      vi.useFakeTimers();
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const owner = createFakeViewOwner("ws", { marks: [{ leafId: "leaf", state: "unread", episodeId: "done:1" }] });
+      const link = switchable(owner.owner.connect());
+      const store = client();
+      store.follow([{ ...owner.owner, connect: () => link.transport }]);
+      await whenViews(store, () => markOf(store) !== undefined);
+
+      link.lose();
+      await store.markRead("ws", "leaf");
+      expect(owner.writes).toEqual([]);
+      link.reach(owner.owner.connect());
+      await vi.advanceTimersByTimeAsync(1_000);
+      await whenViews(store, () => markOf(store)?.readAt !== undefined);
+
+      expect(owner.view.marks[0]?.readAt).toBe(1);
+    });
   });
 
   it("ignores a late write answer older than the view it already holds", async () => {

@@ -643,8 +643,9 @@ pub fn acknowledge_outcome_response(resp: DaemonResponse) -> Result<(), IpcError
     }
 }
 
-/// A view write that was not stored. The code says whether the owner refused it.
-fn workspace_view_refusal(response: DaemonResponse) -> IpcError {
+/// A layout or view request without a document. The code tells a refusal from an owner whose document
+/// is unknown for now.
+fn document_refusal(response: DaemonResponse) -> IpcError {
     let DaemonResponse::Error { message, code, .. } = response else {
         return IpcError::internal("Unexpected daemon response");
     };
@@ -655,12 +656,12 @@ fn workspace_view_refusal(response: DaemonResponse) -> IpcError {
 }
 
 #[cfg(test)]
-mod workspace_view_refusal_tests {
+mod document_refusal_tests {
     use super::*;
 
     #[test]
     fn an_invalid_order_keeps_its_code() {
-        let error = workspace_view_refusal(DaemonResponse::Error {
+        let error = document_refusal(DaemonResponse::Error {
             message: "INVALID_REQUEST".into(),
             code: Some("INVALID_REQUEST".into()),
             details: None,
@@ -5194,10 +5195,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             .await?
         {
             DaemonResponse::LayoutOk { layout } => Ok(layout),
-            DaemonResponse::Error { message, .. } => {
-                Err(IpcError::new(IpcErrorCode::InternalError, message))
-            }
-            _ => Err(IpcError::internal("Unexpected daemon response")),
+            response => Err(document_refusal(response)),
         }
     }
 
@@ -5280,10 +5278,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             .await?
         {
             DaemonResponse::WorkspaceViewOk { view } => Ok(view),
-            DaemonResponse::Error { message, .. } => {
-                Err(IpcError::new(IpcErrorCode::InternalError, message))
-            }
-            _ => Err(IpcError::internal("Unexpected daemon response")),
+            response => Err(document_refusal(response)),
         }
     }
 
@@ -5317,7 +5312,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                     conflict: true,
                 })
             }
-            response => Err(workspace_view_refusal(response)),
+            response => Err(document_refusal(response)),
         }
     }
 

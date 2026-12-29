@@ -4,7 +4,7 @@ import { useSyncExternalStore } from "react";
 
 import { createPairedDaemonProjectAdapter, PairedOperationError } from "../lib/pairedDaemonProject";
 import { isStructuredIpcError, workspaceViewGet, workspaceViewPut, type RegisteredProject } from "../lib/tauri";
-import type { PaneMarkRead, WorkspaceView } from "../lib/workspaceView";
+import { isOwnerUnreached, type PaneMarkRead, type WorkspaceView } from "../lib/workspaceView";
 import type { RemoteHostState } from "./remoteHostStore";
 
 export type ViewChange = { worktreeOrder?: string[]; read: PaneMarkRead[] };
@@ -45,6 +45,13 @@ type Follow = {
   readonly ownerKey: string;
   readonly transport: WorkspaceViewTransport;
   view?: WorkspaceView;
+  /**
+   * The last read failed, so `view` may not be the document its owner answers with next: an equal
+   * revision proves nothing until it is read again.
+   */
+  stale?: boolean;
+  /** Episodes read here whose write did not reach the owner, by leaf; sent again with its next answer. */
+  readonly unsentReads: Map<string, string>;
   /** Settles with the owner's first answer, or when the follow stops. */
   readonly answered: Promise<void>;
   readonly noteAnswered: () => void;
@@ -93,7 +100,11 @@ export function createWorkspaceViewStore() {
     const views: Record<string, WorkspaceView> = {};
     const orders: Record<string, readonly string[]> = {};
     for (const [workspaceId, follow] of follows) {
-      if (!follow.view) continue;
+      if (!follow.view) {
+        // The owner has not been reached yet: a drag is shown while it waits.
+        if (follow.stale && follow.pendingOrder) orders[workspaceId] = follow.pendingOrder;
+        continue;
+      }
       const view = follow.pendingOrder
         ? { ...follow.view, worktreeOrder: follow.pendingOrder }
         : follow.view;
@@ -103,7 +114,8 @@ export function createWorkspaceViewStore() {
     const sameOrders = JSON.stringify(orders) === JSON.stringify(snapshot.orders);
     // An owner that answers "unsupported" changes nothing, and subscribers must not re-render for it.
     const ids = Object.keys(views);
-    const unsentOrder = [...follows.values()].some((follow) => follow.unsent === true);
+    const unsentOrder = [...follows.values()].some((follow) =>
+      follow.unsent === true || (follow.stale === true && follow.pendingOrder !== undefined));
     const refusedOrder = [...follows.values()].some((follow) => follow.refused === true);
     if (sameOrders && unsentOrder === snapshot.unsentOrder && refusedOrder === snapshot.refusedOrder && ids.length === Object.keys(snapshot.views).length
       && ids.every((id) => views[id] === snapshot.views[id])) return;
@@ -128,6 +140,7 @@ export function createWorkspaceViewStore() {
         const startedAt = Date.now();
         const view = await follow.transport.read(after);
         if (follow.stopped) return;
+        follow.stale = false;
         if (!view) {
           follow.view = undefined;
           if (follow.unsent) settle(follow);
@@ -151,12 +164,22 @@ export function createWorkspaceViewStore() {
             console.warn("The owner refused a worktree order:", error);
           });
         }
+        for (const [leafId, episodeId] of [...follow.unsentReads]) {
+          follow.unsentReads.delete(leafId);
+          void sendRead(follow, { leafId, episodeId }).catch((error: unknown) => {
+            console.warn("The owner refused a read mark:", error);
+          });
+        }
         if (unchanged && Date.now() - startedAt < MIN_POLL_INTERVAL_MS) {
           await pause(follow, MIN_POLL_INTERVAL_MS);
         }
       } catch (error) {
         if (follow.stopped) return;
         console.warn("Workspace view read failed:", error);
+        // Ask for whatever the owner holds: its revision may equal that of another document.
+        after = undefined;
+        follow.stale = true;
+        publish();
         await pause(follow, backoff);
         backoff = Math.min(backoff * 2, RECONNECT_MAX_MS);
       }
@@ -174,6 +197,13 @@ export function createWorkspaceViewStore() {
     const next = follow.writes.then(async () => {
       for (let round = 0; round < MAX_WRITE_ROUNDS; round += 1) {
         if (follow.stopped || !follow.view) return;
+        if (follow.stale) {
+          const current = await follow.transport.read();
+          if (follow.stopped || !current) return;
+          follow.view = current;
+          follow.stale = false;
+          publish();
+        }
         const change = changeFor(follow.view);
         if (!change) return;
         const result = await follow.transport.write(follow.view.revision, change);
@@ -189,6 +219,19 @@ export function createWorkspaceViewStore() {
     });
     follow.writes = next.catch(() => undefined);
     return next;
+  };
+
+  /** Marks one episode as read. A write that did not reach the owner waits for its next answer. */
+  const sendRead = async (follow: Follow, read: PaneMarkRead): Promise<void> => {
+    try {
+      await write(follow, (view) =>
+        view.marks.some((mark) => mark.leafId === read.leafId && mark.episodeId === read.episodeId && mark.readAt === undefined)
+          ? { read: [read] }
+          : null);
+    } catch (error) {
+      if (!isOwnerUnreached(error)) throw error;
+      follow.unsentReads.set(read.leafId, read.episodeId);
+    }
   };
 
   /** Ends a drag: from here on the owner's document is what is shown. */
@@ -266,6 +309,7 @@ export function createWorkspaceViewStore() {
           transport: owner.connect(),
           answered,
           noteAnswered,
+          unsentReads: new Map(),
           writes: Promise.resolve(),
           importing: false,
           stopped: false,
@@ -296,7 +340,7 @@ export function createWorkspaceViewStore() {
       }
       // The owner refuses repeated keys.
       const keys = [...new Set(rowKeys)];
-      const ifUnmoved = !follow.view || follow.unsent === true;
+      const ifUnmoved = !follow.view || follow.unsent === true || follow.stale === true;
       // A second drag starts from the first one's result, which the owner may never have seen.
       // The owner's own order is compared later, not the shown one, which this desktop's pins change.
       const held = follow.view?.worktreeOrder;
@@ -325,11 +369,7 @@ export function createWorkspaceViewStore() {
       const follow = follows.get(workspaceId);
       const seen = follow?.view?.marks.find((mark) => mark.leafId === leafId && mark.readAt === undefined);
       if (!follow || !seen) return;
-      const read = { leafId, episodeId: seen.episodeId };
-      await write(follow, (view) =>
-        view.marks.some((mark) => mark.leafId === leafId && mark.episodeId === read.episodeId && mark.readAt === undefined)
-          ? { read: [read] }
-          : null);
+      await sendRead(follow, { leafId, episodeId: seen.episodeId });
     },
 
     setUnreadKeys(unreadKeys: Readonly<Record<string, boolean>>): void {

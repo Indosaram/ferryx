@@ -18,6 +18,14 @@ fn machine_service_unavailable() -> DaemonResponse {
     }
 }
 
+/// `None`: what the document's owner holds is unknown for now.
+fn layout_answer(layout: Option<crate::remote::machine_protocol::SharedLayout>) -> DaemonResponse {
+    match layout {
+        Some(layout) => DaemonResponse::LayoutOk { layout },
+        None => machine_service_unavailable(),
+    }
+}
+
 pub(super) fn daemon_session_not_found(session_id: &str, source: &'static str) -> DaemonResponse {
     DaemonResponse::Error {
         message: format!("Session '{session_id}' not found"),
@@ -1079,8 +1087,8 @@ impl DaemonServer {
                     pending_leaves,
                     must_be_current,
                 }) => match after_revision {
-                    Some(after) => DaemonResponse::LayoutOk {
-                        layout: Box::pin(self.session_service.await_layout(
+                    Some(after) => layout_answer(
+                        Box::pin(self.session_service.await_layout(
                             &workspace_id,
                             worktree_key.as_deref(),
                             after,
@@ -1088,23 +1096,21 @@ impl DaemonServer {
                             crate::daemon::session_service::LAYOUT_LONG_POLL_TIMEOUT,
                         ))
                         .await,
-                    },
-                    None if must_be_current => {
-                        let read = self
-                            .session_service
-                            .read_current_layout(&workspace_id, worktree_key.as_deref());
-                        match Box::pin(read).await {
-                            Some(layout) => DaemonResponse::LayoutOk { layout },
-                            None => machine_service_unavailable(),
-                        }
-                    }
-                    None => DaemonResponse::LayoutOk {
-                        layout: Box::pin(
+                    ),
+                    None if must_be_current => layout_answer(
+                        Box::pin(
+                            self.session_service
+                                .read_current_layout(&workspace_id, worktree_key.as_deref()),
+                        )
+                        .await,
+                    ),
+                    None => layout_answer(
+                        Box::pin(
                             self.session_service
                                 .read_layout(&workspace_id, worktree_key.as_deref()),
                         )
                         .await,
-                    },
+                    ),
                 },
                 Ok(DaemonRequest::LayoutPut {
                     workspace_id,
@@ -1141,7 +1147,10 @@ impl DaemonServer {
                         }
                         None => self.session_service.read_view(&workspace_id).await,
                     };
-                    DaemonResponse::WorkspaceViewOk { view }
+                    match view {
+                        Some(view) => DaemonResponse::WorkspaceViewOk { view },
+                        None => machine_service_unavailable(),
+                    }
                 }
                 Ok(DaemonRequest::WorkspaceViewPut {
                     workspace_id,

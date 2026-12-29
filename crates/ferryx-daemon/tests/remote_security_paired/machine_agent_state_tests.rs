@@ -2383,7 +2383,8 @@ async fn a_refused_close_of_a_restored_ssh_pane_returns_and_frees_its_locks() {
         // spawn lock, and neither of these returns.
         let shown =
             tokio::time::timeout(Duration::from_secs(30), sessions.read_layout(&ssh_id, None))
-                .await?;
+                .await?
+                .expect("a linked machine");
         anyhow::ensure!(leaf_session(&shown) != old, "the pane was not rebound");
         let local = std::fs::canonicalize(root.path())?.join("local-project");
         std::fs::create_dir_all(&local)?;
@@ -3049,7 +3050,11 @@ async fn removal_of_another_desktops_session(first_in_control: bool) {
 
         let viewer_root = root.path().join("viewer");
         let (viewer, ssh_id) = ssh_desktop(&fixture, &viewer_root, &workspace);
-        let shown = viewer.session_service().read_layout(&ssh_id, None).await;
+        let shown = viewer
+            .session_service()
+            .read_layout(&ssh_id, None)
+            .await
+            .expect("a linked machine");
         let pane = leaf_session(&shown).to_owned();
         // With no reservation the target takes the creating device to be in control, which is
         // the paired device here: its bare close would be accepted.
@@ -3117,7 +3122,11 @@ async fn ssh_project_removal_leaves_a_restored_session_of_another_desktop_runnin
             .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
         let viewer_root = root.path().join("viewer");
         let (viewer, ssh_id) = ssh_desktop(&fixture, &viewer_root, &workspace);
-        let shown = viewer.session_service().read_layout(&ssh_id, None).await;
+        let shown = viewer
+            .session_service()
+            .read_layout(&ssh_id, None)
+            .await
+            .expect("a linked machine");
         let pane = leaf_session(&shown).to_owned();
 
         assert_removal_leaves_running(
@@ -3236,7 +3245,10 @@ async fn ssh_layout_close_of_a_pending_pane_does_not_wait_for_a_silent_target() 
             .await
             .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
         target.plan_pane_recovery(false, None).await;
-        let shown = sessions.read_layout(&ssh_id, None).await;
+        let shown = sessions
+            .read_layout(&ssh_id, None)
+            .await
+            .expect("a linked machine");
         let pending = leaf_session(&shown).to_owned();
         assert!(pending.starts_with("ssh-pending:"), "{pending}");
 
@@ -4091,49 +4103,107 @@ fn ssh_desktop(fixture: &Fixture, root: &Path, repo_root: &Path) -> (DaemonServe
     (desktop, workspace_id)
 }
 
-/// A desktop not linked to its SSH machine yet: its own empty document is never given as the
-/// machine's, and none is written that could later pass for the machine's by its revision.
+/// Desktops not linked to their SSH machine yet, each with an old document of its own at the
+/// machine's revision: no read, poll or write is answered from it. After the link an edit based on
+/// it is refused once and then applied onto the machine's document.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn ssh_layout_of_an_unlinked_machine_is_unknown_and_not_written() {
-    use crate::daemon::session_service::LayoutPutError;
+async fn ssh_documents_of_an_unlinked_machine_are_unknown_and_never_overwrite_its_own() {
+    use crate::daemon::session_service::{LayoutPutError, ViewPutError};
     let root = tempfile::tempdir().unwrap();
     let workspace = ssh_target_project(root.path());
     let fixture = Fixture::new(root.path()).await.unwrap();
     let outcome = async {
         let host = fixture.pair().await?;
         let remote_id = register_workspace(&fixture.host_state, &workspace).await?;
-        let (desktop, ssh_id) = ssh_desktop(&fixture, &root.path().join("viewer"), &workspace);
-        let sessions = desktop.session_service();
+        let (writer, ssh_id) = ssh_desktop(&fixture, &root.path().join("writer"), &workspace);
+        let (reader, _) = ssh_desktop(&fixture, &root.path().join("reader"), &workspace);
+        let (writer, reader) = (writer.session_service(), reader.session_service());
         let target = fixture.host.session_service();
         target
             .put_layout_for(&remote_id, None, 0, one_leaf("theirs"))
             .await
             .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
+        writer
+            .put_layout_for(&ssh_id, None, 0, one_leaf("ours"))
+            .await
+            .map_err(|error| anyhow::anyhow!("local put: {error:?}"))?;
+        for revision in 0..3 {
+            reader
+                .put_layout_for(&ssh_id, None, revision, one_leaf("ours"))
+                .await
+                .map_err(|error| anyhow::anyhow!("local put: {error:?}"))?;
+        }
+        let order = |keys: [&str; 2]| Some(keys.map(str::to_owned).to_vec());
+        target
+            .write_view(&remote_id, 0, order(["main", "wt:a"]), Vec::new())
+            .await
+            .map_err(|error| anyhow::anyhow!("target view: {error:?}"))?;
 
         // The host name resolves to nothing, so the machine cannot be linked either.
-        assert_eq!(sessions.read_current_layout(&ssh_id, None).await, None);
+        let poll = Duration::from_secs(20);
+        assert_eq!(writer.read_current_layout(&ssh_id, None).await, None);
+        assert_eq!(writer.read_layout(&ssh_id, None).await, None);
+        assert_eq!(writer.await_layout(&ssh_id, None, 0, &[], poll).await, None);
         assert!(matches!(
-            sessions.write_layout(&ssh_id, None, 0, Vec::new()).await,
+            writer.write_layout(&ssh_id, None, 1, Vec::new()).await,
             Err(LayoutPutError::Unavailable)
         ));
-        assert_eq!(sessions.layout_for(&ssh_id, None).revision, 0);
+        assert_eq!(writer.read_view(&ssh_id).await, None);
+        assert_eq!(writer.await_view(&ssh_id, 1, poll).await, None);
+        let dragged = order(["wt:a", "main"]);
+        assert!(matches!(
+            writer
+                .write_view(&ssh_id, 0, dragged.clone(), Vec::new())
+                .await,
+            Err(ViewPutError::Unavailable)
+        ));
 
         fixture
             .paired_service
             .adopt_verified_ssh_link(host.host_id.clone(), host.generation, SSH_HOST.into())
             .await
             .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
-        let current = sessions
-            .read_current_layout(&ssh_id, None)
-            .await
-            .expect("the target answers");
-        assert_eq!((current.revision, current.tabs.len()), (1, 1));
-        assert!(matches!(
-            sessions.write_layout(&ssh_id, None, 0, Vec::new()).await,
-            Err(LayoutPutError::Conflict(_))
-        ));
+
+        // The same writes again, still based on the documents of this desktop.
+        let Err(LayoutPutError::Conflict(current)) =
+            writer.write_layout(&ssh_id, None, 1, Vec::new()).await
+        else {
+            anyhow::bail!("an edit of another document was taken for one of the machine's");
+        };
+        assert_eq!((current.revision, current.tabs.len()), (2, 1));
         assert_eq!(leaf_session(&target.layout_for(&remote_id, None)), "theirs");
+        let mut tabs = current.tabs;
+        tabs[0].label = "renamed".into();
+        writer
+            .write_layout(&ssh_id, None, current.revision, tabs)
+            .await
+            .map_err(|error| anyhow::anyhow!("rebased put: {error:?}"))?;
+        let held = target.layout_for(&remote_id, None);
+        assert_eq!(held.revision, 3);
+        assert_eq!(held.tabs[0].label, "renamed");
+        assert_eq!(leaf_session(&held), "theirs");
+
+        let Err(ViewPutError::Conflict(view)) = writer
+            .write_view(&ssh_id, 0, dragged.clone(), Vec::new())
+            .await
+        else {
+            anyhow::bail!("an order based on no view of the machine was accepted");
+        };
+        writer
+            .write_view(&ssh_id, view.revision, dragged.clone(), Vec::new())
+            .await
+            .map_err(|error| anyhow::anyhow!("rebased view: {error:?}"))?;
+        let stored = target.read_view(&remote_id).await.expect("its own view");
+        assert_eq!(Some(stored.worktree_order), dragged);
+
+        // A poll that holds the other document's revision hears of the machine's at once.
+        let heard = reader
+            .await_layout(&ssh_id, None, 3, &[], poll)
+            .await
+            .expect("a linked machine");
+        assert_eq!(heard.revision, 4);
+        assert_eq!(heard.tabs[0].label, "renamed");
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -4224,7 +4294,11 @@ async fn ssh_layout_is_served_by_the_target_with_ids_translated_both_ways() {
             .await
             .map_err(|error| anyhow::anyhow!("local put: {error:?}"))?;
 
-        let seeded = first.session_service().read_layout(&ssh_id, None).await;
+        let seeded = first
+            .session_service()
+            .read_layout(&ssh_id, None)
+            .await
+            .expect("a linked machine");
         assert_eq!(leaf_session(&seeded), proxy);
         assert_eq!(seeded.revision, 1);
         let held = target.layout_for(&remote_id, None);
@@ -4234,16 +4308,21 @@ async fn ssh_layout_is_served_by_the_target_with_ids_translated_both_ways() {
             .read_current_layout(&ssh_id, None)
             .await
             .expect("the target answers");
-        assert_eq!(other.revision, 1);
+        // This desktop kept another document at the target's revision, so the target's was raised.
+        assert_eq!(other.revision, 2);
         assert_eq!(leaf_session(&other), proxy);
 
         // The target now shows a session this desktop has no pane for.
         let restored = &unseen.target.session_id;
         target
-            .put_layout_for(&remote_id, None, 1, one_leaf(restored))
+            .put_layout_for(&remote_id, None, 2, one_leaf(restored))
             .await
             .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
-        let moved = second.session_service().read_layout(&ssh_id, None).await;
+        let moved = second
+            .session_service()
+            .read_layout(&ssh_id, None)
+            .await
+            .expect("a linked machine");
         let opened = leaf_session(&moved).to_owned();
         assert_eq!(
             second
@@ -4260,7 +4339,7 @@ async fn ssh_layout_is_served_by_the_target_with_ids_translated_both_ways() {
             .await
             .map_err(|error| anyhow::anyhow!("forwarded put: {error:?}"))?;
         let held = target.layout_for(&remote_id, None);
-        assert_eq!(held.revision, 3);
+        assert_eq!(held.revision, 4);
         assert_eq!(leaf_session(&held), restored);
         // A client that lost that answer sends the edit again: it is not applied a second time.
         second
@@ -4277,7 +4356,11 @@ async fn ssh_layout_is_served_by_the_target_with_ids_translated_both_ways() {
             .put_layout_for(&remote_id, None, held.revision, one_leaf("not-started"))
             .await
             .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
-        let waiting = second.session_service().read_layout(&ssh_id, None).await;
+        let waiting = second
+            .session_service()
+            .read_layout(&ssh_id, None)
+            .await
+            .expect("a linked machine");
         let pending = leaf_session(&waiting).to_owned();
         assert_ne!(pending, "not-started");
         assert!(pending.starts_with("ssh-pending:"));
@@ -4311,8 +4394,12 @@ async fn ssh_layout_is_served_by_the_target_with_ids_translated_both_ways() {
             })
             .await
             .map_err(|error| anyhow::anyhow!("{error}"))?;
-        let cached = second.session_service().read_layout(&ssh_id, None).await;
-        assert_eq!(cached.revision, 6);
+        let cached = second
+            .session_service()
+            .read_layout(&ssh_id, None)
+            .await
+            .expect("a linked machine");
+        assert_eq!(cached.revision, 7);
         assert_eq!(leaf_session(&cached), opened);
         // The kept copy is not an answer to a read that must be current.
         assert!(second
@@ -4324,7 +4411,7 @@ async fn ssh_layout_is_served_by_the_target_with_ids_translated_both_ways() {
         assert!(matches!(
             second
                 .session_service()
-                .write_layout(&ssh_id, None, 6, Vec::new())
+                .write_layout(&ssh_id, None, 7, Vec::new())
                 .await,
             Err(crate::daemon::session_service::LayoutPutError::Unavailable)
         ));
@@ -4437,7 +4524,10 @@ async fn ssh_layout_moves_a_pane_its_target_restored_between_two_reads() {
         let sessions = desktop.session_service();
         sessions.record_ssh_paired_pane_for_test(&old, &ssh_id);
 
-        let before = sessions.read_layout(&ssh_id, None).await;
+        let before = sessions
+            .read_layout(&ssh_id, None)
+            .await
+            .expect("a linked machine");
         assert_eq!(before.tabs.len(), 2);
         assert_eq!(leaf_session(&before), old);
 
@@ -4454,7 +4544,10 @@ async fn ssh_layout_moves_a_pane_its_target_restored_between_two_reads() {
         let replacement = leaf_session(&held).to_owned();
         assert_ne!(replacement, "lost-pane");
 
-        let after = sessions.read_layout(&ssh_id, None).await;
+        let after = sessions
+            .read_layout(&ssh_id, None)
+            .await
+            .expect("a linked machine");
         assert_eq!(after.tabs.len(), 1, "{:?}", after.tabs);
         assert_eq!(after.tabs[0].id, "tab");
         let current = leaf_session(&after).to_owned();
@@ -4489,7 +4582,10 @@ async fn ssh_layout_moves_a_pane_its_target_restored_between_two_reads() {
         assert_eq!(records.get(&current), Some(&ssh_id));
         assert!(!records.contains_key(&old));
 
-        let again = sessions.read_layout(&ssh_id, None).await;
+        let again = sessions
+            .read_layout(&ssh_id, None)
+            .await
+            .expect("a linked machine");
         assert_eq!(again, after);
         Ok::<_, anyhow::Error>(())
     }
@@ -4599,7 +4695,10 @@ async fn ssh_layout_follows_a_target_pane_that_has_no_process_yet() {
             .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
         target.plan_pane_recovery(false, None).await;
 
-        let restoring = sessions.read_layout(&ssh_id, None).await;
+        let restoring = sessions
+            .read_layout(&ssh_id, None)
+            .await
+            .expect("a linked machine");
         let pending = leaf_session(&restoring).to_owned();
         assert!(pending.starts_with("ssh-pending:"), "{pending}");
         assert_eq!(
@@ -4618,6 +4717,7 @@ async fn ssh_layout_follows_a_target_pane_that_has_no_process_yet() {
             target.settle_pending_restores().await;
             Arc::clone(target).run_pane_restores().await;
         });
+        let started = started.expect("a linked machine");
         assert_eq!(started.revision, restoring.revision);
         assert_eq!(
             target.layout_for(&remote_id, None).revision,
@@ -4635,7 +4735,7 @@ async fn ssh_layout_follows_a_target_pane_that_has_no_process_yet() {
                 Duration::from_secs(20),
             )
             .await;
-        assert_eq!(late, started);
+        assert_eq!(late.as_ref(), Some(&started));
         // One that holds the renamed document waits for the next change.
         let current = sessions.await_layout(
             &ssh_id,
@@ -4653,7 +4753,7 @@ async fn ssh_layout_follows_a_target_pane_that_has_no_process_yet() {
         );
         changed.map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
         // An answer given at once would still carry the revision the client holds.
-        assert!(woken.revision > started.revision);
+        assert!(woken.expect("a linked machine").revision > started.revision);
 
         let failed = processless_record(
             "failed-pane",
@@ -4674,7 +4774,10 @@ async fn ssh_layout_follows_a_target_pane_that_has_no_process_yet() {
             .put_layout_for(&remote_id, None, held.revision, one_leaf("failed-pane"))
             .await
             .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
-        let shown = sessions.read_layout(&ssh_id, None).await;
+        let shown = sessions
+            .read_layout(&ssh_id, None)
+            .await
+            .expect("a linked machine");
         let pending = leaf_session(&shown).to_owned();
         let continuity = continuity_of(sessions.processless_details_for_test(&pending));
         assert_eq!(continuity.state, PaneContinuityState::Failed);
@@ -4684,7 +4787,10 @@ async fn ssh_layout_follows_a_target_pane_that_has_no_process_yet() {
             .retry_pane_restore(&pending)
             .await
             .map_err(|error| anyhow::anyhow!("retry: {error:?}"))?;
-        let opened = sessions.read_layout(&ssh_id, None).await;
+        let opened = sessions
+            .read_layout(&ssh_id, None)
+            .await
+            .expect("a linked machine");
         assert!(!leaf_session(&opened).starts_with("ssh-pending:"));
         assert!(desktop
             .terminal_service()

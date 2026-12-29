@@ -605,11 +605,13 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
 
     fn remote_may_resume_size(&self, session_id: &str, device: &str) -> bool;
 
+    /// `None`, here and for the other document reads: what the owner holds is unknown for now, as
+    /// for an SSH machine without a link. Retryable.
     fn layout_for<'a>(
         &'a self,
         workspace_id: &'a str,
         worktree_key: Option<&'a str>,
-    ) -> BoxFuture<'a, SharedLayout>;
+    ) -> BoxFuture<'a, Option<SharedLayout>>;
 
     fn put_layout_for<'a>(
         &'a self,
@@ -625,9 +627,9 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
         worktree_key: Option<&'a str>,
         after_revision: u64,
         timeout: Duration,
-    ) -> BoxFuture<'a, SharedLayout>;
+    ) -> BoxFuture<'a, Option<SharedLayout>>;
 
-    fn view_for<'a>(&'a self, workspace_id: &'a str) -> BoxFuture<'a, WorkspaceView>;
+    fn view_for<'a>(&'a self, workspace_id: &'a str) -> BoxFuture<'a, Option<WorkspaceView>>;
 
     fn put_view<'a>(
         &'a self,
@@ -642,7 +644,7 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
         workspace_id: &'a str,
         after_revision: u64,
         timeout: Duration,
-    ) -> BoxFuture<'a, WorkspaceView>;
+    ) -> BoxFuture<'a, Option<WorkspaceView>>;
 
     fn has_legacy_peer_for_session(&self, session_id: &str) -> bool;
 
