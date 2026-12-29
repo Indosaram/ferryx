@@ -5,6 +5,7 @@ import type {
   BrowserTab,
   FileTab,
   LayoutState,
+  PaneContent,
   TabPaneLayout,
   TerminalSession,
   TerminalTab,
@@ -61,6 +62,22 @@ vi.mock("./FilePreviewPane", () => ({
   FilePreviewPane: ({ path, visible }: { path: string; visible?: boolean }) => (
     <div data-testid="file-preview-pane" data-path={path} data-visible={String(visible)} />
   ),
+}));
+
+vi.mock("./MailPane", () => ({
+  MailPane: () => <div data-testid="mail-pane" />,
+}));
+
+vi.mock("./RemoteDesktopPane", () => ({
+  RemoteDesktopPane: () => <div data-testid="remote-desktop-pane" />,
+}));
+
+vi.mock("./RemoteBrowserPane", () => ({
+  RemoteBrowserPane: () => <div data-testid="remote-browser-pane" />,
+}));
+
+vi.mock("./dag/DagGraphView", () => ({
+  DagGraphView: () => <div data-testid="dag-graph-view" />,
 }));
 
 import { TerminalSplitView } from "./TerminalSplitView";
@@ -337,9 +354,153 @@ describe("TerminalSplitView mixed terminal and browser pane layout", () => {
     const browserToolbar = within(paneLeaves[1]).getByTestId("pane-toolbar");
     expect(within(browserToolbar).queryByRole("button", { name: "Copy Debug Info" })).not.toBeInTheDocument();
 
-    // File leaf: no Copy Debug Info
+    // File leaf: no Copy Debug Info, and pane toolbar stays clear above its own file header bar
     const fileToolbar = within(paneLeaves[2]).getByTestId("pane-toolbar");
     expect(within(fileToolbar).queryByRole("button", { name: "Copy Debug Info" })).not.toBeInTheDocument();
+    expect(fileToolbar).toHaveClass("pointer-events-auto", "opacity-100", "h-5");
+    const fileContent = within(paneLeaves[2]).getByTestId("pane-content");
+    expect(fileContent).toHaveAttribute("data-pane-content-kind", "file");
+    expect(fileContent).toHaveAttribute("data-pane-toolbar-inset", "20");
+    expect(fileContent).toHaveClass("pt-5");
+    expect(fileContent.style.paddingTop).toBe("20px");
+    expect(fileContent.contains(fileToolbar)).toBe(false);
+    expect(within(paneLeaves[0]).getByTestId("pane-content")).toHaveAttribute("data-pane-toolbar-inset", "0");
+  });
+
+  it("keeps standalone file tab preview content below the permanent pane toolbar strip", () => {
+    const tab: FileTab = {
+      kind: "file",
+      id: "tab-file-standalone",
+      label: "notes.md",
+      path: "/repo/notes.md",
+      backendSessionId: "backend-1",
+      line: null,
+      col: null,
+      workspaceId: null,
+      previewId: "preview-standalone",
+    };
+    const layout: LayoutState = {
+      tabs: [tab],
+      activeTabId: tab.id,
+      tabGroups: {
+        "group-default": { id: "group-default", tabIds: [tab.id], activeTabId: tab.id },
+      },
+      tabGroupLayout: { type: "group", groupId: "group-default" },
+      focusedGroupId: "group-default",
+      layoutsByTabId: {},
+    };
+
+    render(
+      <TerminalSplitView layout={layout} sessions={{}} onNavigateBrowserTab={vi.fn()} onReloadBrowserTab={vi.fn()} />,
+    );
+
+    const toolbar = screen.getByTestId("pane-toolbar");
+    const content = screen.getByTestId("pane-content");
+
+    expect(toolbar).toHaveClass("pointer-events-auto", "opacity-100", "h-5");
+    expect(content).toHaveAttribute("data-pane-content-kind", "file");
+    expect(content).toHaveAttribute("data-pane-toolbar-inset", "20");
+    expect(content).toHaveClass("pt-5");
+    expect(content.style.paddingTop).toBe("20px");
+    expect(content.contains(toolbar)).toBe(false);
+  });
+
+  it.each<{ label: string; content: PaneContent }>([
+    {
+      label: "browser",
+      content: { kind: "browser", browserId: "b-1", url: "https://example.com" },
+    },
+    {
+      label: "file",
+      content: {
+        kind: "file",
+        path: "/repo/notes.md",
+        previewId: "preview-1",
+        backendSessionId: "",
+        line: null,
+        col: null,
+        workspaceId: null,
+      },
+    },
+    {
+      label: "mail",
+      content: { kind: "mail" },
+    },
+    {
+      label: "remoteDesktop",
+      content: { kind: "remoteDesktop", hostId: "host-1" },
+    },
+    {
+      label: "remoteBrowser",
+      content: { kind: "remoteBrowser", hostId: "host-1", browserId: "rb-1" },
+    },
+    {
+      label: "dag",
+      content: { kind: "dag", runId: "run-1" },
+    },
+  ])("keeps $label pane content below the permanent pane toolbar strip while keeping terminal inset at 0", ({ label, content }) => {
+    const tab: TerminalTab = {
+      kind: "terminal",
+      id: "tab-term-1",
+      label: "Terminal Workspace",
+      sessionId: "session-term-1",
+    };
+    const layout: LayoutState = {
+      tabs: [tab],
+      activeTabId: tab.id,
+      tabGroups: {
+        "group-default": { id: "group-default", tabIds: [tab.id], activeTabId: tab.id },
+      },
+      tabGroupLayout: { type: "group", groupId: "group-default" },
+      focusedGroupId: "group-default",
+      layoutsByTabId: {
+        [tab.id]: {
+          root: {
+            type: "split",
+            direction: "horizontal",
+            first: { type: "leaf", leafId: "leaf-term" },
+            second: { type: "leaf", leafId: "leaf-other" },
+            ratio: 0.5,
+          },
+          activeLeafId: "leaf-term",
+          expandedLeafId: null,
+          sessionIdsByLeafId: { "leaf-term": "session-term-1", "leaf-other": "" },
+          contentsByLeafId: {
+            "leaf-term": { kind: "terminal", sessionId: "session-term-1" },
+            "leaf-other": content,
+          },
+        },
+      },
+    };
+
+    render(
+      <TerminalSplitView
+        layout={layout}
+        sessions={{ "session-term-1": createSession("session-term-1") }}
+        onNavigateBrowserTab={vi.fn()}
+        onReloadBrowserTab={vi.fn()}
+      />,
+    );
+
+    const paneLeaves = screen.getAllByTestId("pane-leaf");
+    expect(paneLeaves).toHaveLength(2);
+
+    const termToolbar = within(paneLeaves[0]).getByTestId("pane-toolbar");
+    const termContent = within(paneLeaves[0]).getByTestId("pane-content");
+    expect(termToolbar).toHaveClass("pointer-events-none", "opacity-0");
+    expect(termContent).toHaveAttribute("data-pane-content-kind", "terminal");
+    expect(termContent).toHaveAttribute("data-pane-toolbar-inset", "0");
+    expect(termContent).not.toHaveClass("pt-5");
+    expect(termContent.style.paddingTop).toBe("");
+
+    const otherToolbar = within(paneLeaves[1]).getByTestId("pane-toolbar");
+    const otherContent = within(paneLeaves[1]).getByTestId("pane-content");
+    expect(otherToolbar).toHaveClass("pointer-events-auto", "opacity-100", "h-5");
+    expect(otherContent).toHaveAttribute("data-pane-content-kind", label);
+    expect(otherContent).toHaveAttribute("data-pane-toolbar-inset", "20");
+    expect(otherContent).toHaveClass("pt-5");
+    expect(otherContent.style.paddingTop).toBe("20px");
+    expect(otherContent.contains(otherToolbar)).toBe(false);
   });
 
   it("marks only the active file tab's preview pane visible", () => {

@@ -74,4 +74,39 @@ describe("useReferenceImageCache", () => {
     expect(screen.getAllByRole("img")).toHaveLength(32);
     expect(revoked.mock.calls).toEqual([[oldest]]);
   });
+
+  it("asks for the original only once an image is opened", async () => {
+    const image = { ref: "img", mediaType: "image/png" };
+    const load = vi.fn(async (_image: ReferenceImageRef, _signal: AbortSignal, original: boolean) => ({
+      mediaType: "image/png", contentBase64: "AA==", byteLength: 1, thumbnail: !original,
+    }));
+    function One({ open }: { open: boolean }) {
+      const resolve = useReferenceImageCache({ enabled: true, targetKey: "pane", loadImage: load });
+      return <img alt="one" src={(open ? resolve(image, true) : resolve(image)) ?? undefined} />;
+    }
+    const { rerender } = render(<One open={false} />);
+    await act(async () => {});
+    expect(load.mock.calls.map((call) => call[2])).toEqual([false]);
+    const preview = screen.getByAltText("one").getAttribute("src");
+
+    rerender(<One open />);
+    await act(async () => {});
+    expect(load.mock.calls.map((call) => call[2])).toEqual([false, true]);
+    expect(screen.getByAltText("one").getAttribute("src")).not.toBe(preview);
+  });
+
+  it("does not fetch an original the host already sent", async () => {
+    const image = { ref: "img", mediaType: "image/png" };
+    const load = vi.fn(async () => ({ mediaType: "image/png", contentBase64: "AA==", byteLength: 1 }));
+    function One({ open }: { open: boolean }) {
+      const resolve = useReferenceImageCache({ enabled: true, targetKey: "pane", loadImage: load });
+      return <img alt="one" src={resolve(image, open) ?? undefined} />;
+    }
+    const { rerender } = render(<One open={false} />);
+    await act(async () => {});
+    rerender(<One open />);
+    await act(async () => {});
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(screen.getByAltText("one")).toHaveAttribute("src");
+  });
 });

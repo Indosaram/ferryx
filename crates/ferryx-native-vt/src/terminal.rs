@@ -583,6 +583,24 @@ impl NativeTerminal {
         NativeTerminalError::from_c_result(result, "ghostty_terminal_set(ScrollbackMaxBytes)")
     }
 
+    /// Drops stored images, unplaced and oldest first, until each screen holds at most `bytes`.
+    /// Text and the cursor stay where the images put them, and later images are still accepted
+    /// up to the usual limit.
+    pub fn trim_images(&mut self, bytes: usize) -> Result<(), NativeTerminalError> {
+        for limit in [bytes as u64, super::png_decoder::IMAGE_LIMIT as u64] {
+            // SAFETY: The live terminal copies this u64 option synchronously.
+            let result = unsafe {
+                ghostty_terminal_set(
+                    self.handle.as_ptr(),
+                    super::sys::kitty::STORAGE_LIMIT,
+                    (&limit as *const u64).cast(),
+                )
+            };
+            NativeTerminalError::from_c_result(result, "set(KittyImageStorageLimit)")?;
+        }
+        Ok(())
+    }
+
     /// `None` means unlimited. A set limit can read back above the requested value: libghostty-vt
     /// never caps below one page of history.
     pub fn scrollback_limit_bytes(&self) -> Result<Option<usize>, NativeTerminalError> {

@@ -39,7 +39,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::{broadcast, mpsc, watch, Notify};
@@ -419,6 +419,8 @@ struct FairQueueState {
     control: VecDeque<Vec<u8>>,
     channels: HashMap<u32, ChannelQueue>,
     order: VecDeque<u32>,
+    /// Client writers waiting for their channel to get back under its budget.
+    blocked_writers: HashMap<u32, Waker>,
     dead: bool,
 }
 
@@ -436,6 +438,7 @@ impl FairQueue {
                 control: VecDeque::new(),
                 channels: HashMap::new(),
                 order: VecDeque::new(),
+                blocked_writers: HashMap::new(),
                 dead: false,
             }),
             notify: Notify::new(),
@@ -496,7 +499,11 @@ impl FairQueue {
         state.control.clear();
         state.channels.clear();
         state.order.clear();
+        let writers = std::mem::take(&mut state.blocked_writers);
         drop(state);
+        for (_, writer) in writers {
+            writer.wake();
+        }
         self.notify.notify_waiters();
         self.drained.notify_waiters();
     }
@@ -522,6 +529,20 @@ impl FairQueue {
         }
     }
 
+    /// [`Self::wait_for_budget`] for a poll-based writer: `Ready(false)` once the queue is dead.
+    fn poll_budget(&self, channel: u32, cx: &mut Context<'_>) -> Poll<bool> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.dead {
+            return Poll::Ready(false);
+        }
+        let queued = state.channels.get(&channel).map_or(0, |queue| queue.bytes);
+        if queued < CHANNEL_OUTBOUND_BUDGET {
+            return Poll::Ready(true);
+        }
+        state.blocked_writers.insert(channel, cx.waker().clone());
+        Poll::Pending
+    }
+
     async fn pop_next(&self) -> Option<Vec<u8>> {
         loop {
             {
@@ -537,13 +558,22 @@ impl FairQueue {
                     if let Some(frame) = &next {
                         queue.bytes -= frame.len();
                     }
+                    let under_budget = queue.bytes < CHANNEL_OUTBOUND_BUDGET;
                     if queue.frames.is_empty() {
                         state.channels.remove(&channel);
                     } else {
                         state.order.push_back(channel);
                     }
                     if let Some(frame) = next {
+                        let writer = if under_budget {
+                            state.blocked_writers.remove(&channel)
+                        } else {
+                            None
+                        };
                         drop(state);
+                        if let Some(writer) = writer {
+                            writer.wake();
+                        }
                         self.drained.notify_waiters();
                         return Some(frame);
                     }
@@ -586,7 +616,8 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// One open server-side channel: the input to its gateway connection and the task serving it.
+/// One open channel's input. On the host it feeds a gateway connection and `task` serves it; on
+/// the client the channel's stream reads it.
 struct InboundChannel {
     sender: mpsc::UnboundedSender<Vec<u8>>,
     load: Arc<InboundLoad>,
@@ -595,7 +626,7 @@ struct InboundChannel {
     task: Option<tokio::task::AbortHandle>,
 }
 
-/// Bytes queued toward one gateway connection and the total it has taken so far.
+/// Bytes queued toward one channel's reader and the total it has taken so far.
 #[derive(Default)]
 struct InboundLoad {
     queued: AtomicUsize,
@@ -900,7 +931,7 @@ where
 }
 
 struct ClientChannels {
-    inbound: HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>,
+    inbound: HashMap<u32, InboundChannel>,
     dead: bool,
     last_inbound: Instant,
     pong_seq: u64,
@@ -1207,6 +1238,7 @@ impl RelayMuxClient {
             channel = self.next_channel.fetch_add(1, Ordering::Relaxed);
         }
         let (tx, rx) = mpsc::unbounded_channel();
+        let load = Arc::new(InboundLoad::default());
         {
             let mut state = self.channels.lock().unwrap_or_else(|p| p.into_inner());
             if state.dead {
@@ -1218,7 +1250,9 @@ impl RelayMuxClient {
             if state.inbound.len() >= RELAY_MUX_MAX_CHANNELS {
                 return Err(io::Error::other("relay mux channel limit reached"));
             }
-            state.inbound.insert(channel, tx);
+            state
+                .inbound
+                .insert(channel, InboundChannel::new(tx, Arc::clone(&load)));
             state.last_channel_change = tokio::time::Instant::now();
         }
         if !self
@@ -1239,6 +1273,7 @@ impl RelayMuxClient {
             mux: Arc::clone(self),
             channel,
             inbound: rx,
+            load,
             pending: Vec::new(),
             pending_at: 0,
             eof: false,
@@ -1290,14 +1325,45 @@ async fn client_read_task<R: AsyncRead + Unpin>(
         let Some((channel, kind, payload)) = decode_mux_frame(&plaintext) else {
             break;
         };
+        if matches!(kind, MuxKind::Data) {
+            // As on the host: a reader far behind slows the tunnel for a bounded time.
+            let full = {
+                let state = mux.channels.lock().unwrap_or_else(|p| p.into_inner());
+                state
+                    .inbound
+                    .get(&channel)
+                    .filter(|entry| entry.is_full(payload.len()))
+                    .map(|entry| (entry.sender.clone(), Arc::clone(&entry.load)))
+            };
+            if let Some((reader, load)) = full {
+                tokio::select! {
+                    () = load.drain() => {}
+                    () = reader.closed() => {}
+                }
+            }
+        }
         {
             let mut state = mux.channels.lock().unwrap_or_else(|p| p.into_inner());
             state.last_inbound = Instant::now();
             match kind {
                 MuxKind::Data => {
-                    if let Some(sender) = state.inbound.get(&channel) {
-                        let _ = sender.send(payload.to_vec());
+                    let Some(entry) = state.inbound.get_mut(&channel) else {
+                        continue;
+                    };
+                    if entry.admit(payload.len(), Instant::now()) {
+                        entry.load.queued.fetch_add(payload.len(), Ordering::AcqRel);
+                        // Fails only when the stream was dropped, which detaches the channel.
+                        let _ = entry.sender.send(payload.to_vec());
+                        continue;
                     }
+                    state.inbound.remove(&channel);
+                    state.last_channel_change = tokio::time::Instant::now();
+                    drop(state);
+                    tracing::warn!(
+                        channel,
+                        "relay mux channel reset: its reader stopped reading"
+                    );
+                    mux.close_write(channel);
                 }
                 MuxKind::Close => {
                     state.inbound.remove(&channel);
@@ -1387,6 +1453,7 @@ pub struct RelayMuxStream {
     mux: Arc<RelayMuxClient>,
     channel: u32,
     inbound: mpsc::UnboundedReceiver<Vec<u8>>,
+    load: Arc<InboundLoad>,
     pending: Vec<u8>,
     pending_at: usize,
     eof: bool,
@@ -1444,6 +1511,7 @@ impl AsyncRead for RelayMuxStream {
             }
             match self.inbound.poll_recv(cx) {
                 Poll::Ready(Some(bytes)) => {
+                    self.load.took(bytes.len());
                     self.pending = bytes;
                     self.pending_at = 0;
                 }
@@ -1459,7 +1527,7 @@ impl AsyncRead for RelayMuxStream {
 impl AsyncWrite for RelayMuxStream {
     fn poll_write(
         self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if self.write_closed.load(Ordering::Acquire) {
@@ -1471,13 +1539,19 @@ impl AsyncWrite for RelayMuxStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if !self.mux.queue.push_data(self.channel, buf) {
+        // An upload faster than the relay waits here instead of piling up in memory.
+        let accepted = &buf[..buf.len().min(CHANNEL_OUTBOUND_BUDGET)];
+        let open = match self.mux.queue.poll_budget(self.channel, cx) {
+            Poll::Ready(open) => open && self.mux.queue.push_data(self.channel, accepted),
+            Poll::Pending => return Poll::Pending,
+        };
+        if !open {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "relay mux transport closed",
             )));
         }
-        Poll::Ready(Ok(buf.len()))
+        Poll::Ready(Ok(accepted.len()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {

@@ -26,7 +26,8 @@ async function copyText(text: string): Promise<boolean> {
  * expands on press (touch has no tooltip), with a copy button.
  */
 function CommandBlock({ command, touch }: { command: string; touch?: boolean }) {
-  const [expanded, setExpanded] = useState(false);
+  // A command of several lines opens in full: one truncated line would hide most of it.
+  const [expanded, setExpanded] = useState(() => command.includes("\n"));
   const [copied, setCopied] = useState(false);
   return (
     <div
@@ -44,7 +45,7 @@ function CommandBlock({ command, touch }: { command: string; touch?: boolean }) 
         className={cn(
           "min-w-0 flex-1 rounded-md px-2.5 py-1.5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
           touch && "min-h-11",
-          expanded ? "whitespace-pre-wrap break-all" : "truncate",
+          expanded ? "max-h-56 overflow-auto whitespace-pre-wrap break-all" : "truncate",
         )}
       >
         {command}
@@ -145,16 +146,22 @@ function ReplyForm({
 }) {
   return (
     <form onSubmit={onSubmit} className="flex items-center gap-2">
-      <input
-        type="text"
+      <textarea
+        rows={2}
         aria-label={`${label ?? "Reply to"} ${sessionName}`}
         value={value}
         disabled={locked}
         onChange={(event) => onChange(event.target.value)}
+        onKeyDown={(event) => {
+          // Enter sends as in the chat's message box; Shift+Enter and an IME's own Enter stay text.
+          if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+          event.preventDefault();
+          event.currentTarget.form?.requestSubmit();
+        }}
         placeholder={label ?? "Write a reply"}
         className={cn(
-          "min-w-0 flex-1 rounded-lg border border-input bg-background px-3 text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
-          touch ? "min-h-11 text-phone-input" : "h-8 text-[13px]",
+          "min-w-0 flex-1 resize-none rounded-lg border border-input bg-background px-3 py-1.5 text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+          touch ? "min-h-11 text-phone-input" : "min-h-8 text-[13px]",
         )}
       />
       <button
@@ -359,7 +366,7 @@ export function DecisionCard({
     if (touch || event.defaultPrevented || event.nativeEvent.isComposing) return;
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     // Digits and Enter typed into the reply field are text, not a choice.
-    if (event.target instanceof HTMLInputElement) return;
+    if (event.target instanceof HTMLTextAreaElement) return;
     if (event.key === "Escape" && queued && onCancelQueued) {
       event.preventDefault();
       onCancelQueued();
