@@ -560,10 +560,7 @@ mod tests {
     /// The values the UI's `worktreePathDigest` gives for the same paths.
     #[test]
     fn an_external_layout_key_is_the_one_the_desktop_saves_under() {
-        assert_eq!(
-            external_layout_key("/repo/wt/feat"),
-            "ext:a02f472d64efd099"
-        );
+        assert_eq!(external_layout_key("/repo/wt/feat"), "ext:a02f472d64efd099");
         for spelled in [r"C:\Repo\wt\Feat", r"\\?\c:\repo\wt\feat\"] {
             assert_eq!(external_layout_key(spelled), "ext:7b5d2652bc11432e");
         }
