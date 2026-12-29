@@ -358,6 +358,10 @@ impl SupervisorGatewayBridge for HubSupervisorGatewayBridge {
                 get(supervisor_chat_api::http_outbox_list),
             )
             .route(
+                "/api/v1/supervisor/chat/pane",
+                post(supervisor_chat_api::http_supervisor_pane),
+            )
+            .route(
                 "/api/v1/supervisor/chat/outbox/{requestId}",
                 delete(supervisor_chat_api::http_outbox_discard),
             )

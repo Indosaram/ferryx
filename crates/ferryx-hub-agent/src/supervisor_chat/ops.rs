@@ -490,6 +490,14 @@ pub async fn run_op(
         | ChatOp::ForgetMemory { .. }) => run_memory_op(memory, op, &installed_machine_id())
             .await
             .map(|answer| answer.value),
+        ChatOp::SupervisorSessions {}
+        | ChatOp::SupervisorMessages { .. }
+        | ChatOp::SupervisorOpenSession { .. }
+        | ChatOp::SupervisorChoose { .. }
+        | ChatOp::SupervisorPane { .. } => Err(RequestFailure::new(
+            "SUPERVISOR_UNAVAILABLE",
+            "supervisor sessions are served by the daemon's message route",
+        )),
         ChatOp::OutboxList {} | ChatOp::OutboxDiscard { .. } => Err(RequestFailure::new(
             "INVALID_REQUEST",
             "the chat outbox is a daemon's own; a hub does not serve it",
