@@ -677,7 +677,14 @@ fn own_reply(entries: &[WorkEntry], at_ms: u64, now_ms: u64) -> OwnReply {
         None => true,
         Some(notice) => !mine.iter().any(|text| text.entry > notice),
     });
-    let last = mine.last().map(|text| text.text.clone());
+    // Its answer is what it wrote to the message itself; with nothing of that, its reply to the
+    // notice of its own work. Every other reply to a notice is delivered as one the agent started.
+    let last = mine
+        .iter()
+        .rev()
+        .find(|text| !text.notice_reply)
+        .or(mine.last())
+        .map(|text| text.text.clone());
     if !outstanding {
         if let Some(text) = last {
             return OwnReply::Reply(text);
@@ -1908,7 +1915,11 @@ mod tests {
         );
         let mut answered = started.to_vec();
         answered.extend([(50, Notice("bash_1")), (52, Text("R1-DONE"))]);
-        assert_eq!(mhc_verdict("r1-app", 0, &answered, 53), finished("R1-DONE"));
+        assert_eq!(
+            mhc_verdict("r1-app", 0, &answered, 53),
+            finished("NO_REPLY"),
+            "its answer is what it wrote to the message; R1-DONE goes out as an agent-started reply"
+        );
     }
 
     #[test]
@@ -1932,6 +1943,27 @@ mod tests {
                 reason: Some(BACKGROUND_REPLY_LAPSED.to_string())
             })
         );
+    }
+
+    // Live on bd81e657 (nirvana sps-v5-g, g1-d): maho answered G1D, then the notice of the shell
+    // it had moved to the background woke it and it wrote NO_REPLY. The row's answer is G1D.
+    #[test]
+    fn a_reply_to_its_own_notice_does_not_replace_the_answer_to_the_message() {
+        use Mhc::*;
+        let rows = [
+            (0, User("g1-d")),
+            (2, Tool),
+            (7, Custody("open", "bash_2")),
+            (8, Text("G1D")),
+            (17, Custody("passive", "bash_2")),
+            (17, Notice("bash_2")),
+            (19, Text("NO_REPLY")),
+        ];
+        assert_eq!(
+            mhc_verdict("g1-d", 0, &rows[..4], 9),
+            TurnVerdict::Pending(TurnResult::Running)
+        );
+        assert_eq!(mhc_verdict("g1-d", 0, &rows, 20), finished("G1D"));
     }
 
     #[test]
