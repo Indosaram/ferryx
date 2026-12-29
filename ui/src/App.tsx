@@ -8183,7 +8183,9 @@ function WorkspaceApp({
     (sshInitializing || Boolean(activeRegistrationError));
 
   // Surface workspace-level errors via the unified Sonner toast stack instead of top banners.
-  const showPairedTerminalsUnavailableToast = !activeRemoteHost && pairedTerminalsUnavailable;
+  // Until the paired machines are read at the start, nothing is known to be unavailable.
+  const showPairedTerminalsUnavailableToast =
+    !activeRemoteHost && pairedTerminalsUnavailable && pairedInventory.nativeStatus !== undefined;
   useEffect(() => {
     const toastId = "paired-terminals-unavailable";
     if (!showPairedTerminalsUnavailableToast) {
