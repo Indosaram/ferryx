@@ -268,6 +268,7 @@ pub async fn respond(route: &HolderRoute<'_>, request: &DaemonRequest) -> Option
                 | AgentControlOp::Read { .. }
                 | AgentControlOp::Wait { .. }
                 | AgentControlOp::WaitMulti { .. }
+                | AgentControlOp::TurnResult { .. }
                 | AgentControlOp::Events { .. },
             ..
         }

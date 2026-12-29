@@ -19,6 +19,9 @@ use crate::agent_control::{
 use crate::scoped_contracts::{Epoch, ScopeError, ScopeErrorCode, TargetRef};
 use futures_util::stream::{self, StreamExt as _};
 
+#[path = "agent_control_turns.rs"]
+pub mod turns;
+
 /// Record that a person typed into `session_id` through the daemon input path.
 pub fn note_human_keystrokes(session_id: &str) {
     let clock = reference_input::SystemReferenceClock;
@@ -1256,18 +1259,6 @@ fn outcome_result(
     }
 }
 
-fn joined(
-    result: Result<reference_input::ReferenceInputOutcome, tokio::task::JoinError>,
-) -> Result<serde_json::Value, ScopeError> {
-    match result {
-        Ok(outcome) => outcome_result(outcome),
-        Err(error) => Err(reference_chat_scope(
-            ScopeErrorCode::OperationOutcomeUnknown,
-            format!("the input transaction did not finish; its outcome is unknown: {error}"),
-        )),
-    }
-}
-
 fn request_id_or_new(request_id: Option<String>) -> String {
     request_id
         .map(|id| id.trim().to_string())
@@ -1766,6 +1757,7 @@ pub async fn dispatch_with_runtime(
             serde_json::to_value(&outcome)
                 .map_err(|err| reference_chat_scope(ScopeErrorCode::InvalidRequest, err.to_string()))
         }
+        AgentControlOp::TurnResult { request_id } => turns::query(state, request_id).await,
         AgentControlOp::Events { instance, after } => Ok(replay_value(
             state
                 .agent_events
@@ -1869,7 +1861,9 @@ async fn stop_pane(
         &state.agent_events,
         &request_id,
     );
-    outcome_result(reference_chat_runtime().input.stop(&stop, &writer).await)
+    let reply = outcome_result(reference_chat_runtime().input.stop(&stop, &writer).await)?;
+    turns::stopped(state, &session_id).await;
+    Ok(reply)
 }
 
 /// Desktop event a spawned agent pane is announced with; the desktop adopts the live session
@@ -2050,7 +2044,16 @@ async fn spawn_agent(
             }
         },
     };
-    let session_id = sessions
+    // Recorded before the pane exists. A store that cannot be written does not refuse the spawn:
+    // the prompt's result is then Unknown. Only the same id with another brief refuses it.
+    let prompt_request_id = turns::spawn_prompt_id(&request_id);
+    let prompt_record = match &prompt {
+        Some(prompt) => {
+            turns::record_queued(state, &prompt_request_id, "", prompt, None).await?
+        }
+        None => None,
+    };
+    let spawned = sessions
         .spawn_agent_pane(crate::daemon::session_service::AgentPaneRequest {
             client_request_id: &request_id,
             agent: spec.id,
@@ -2061,8 +2064,19 @@ async fn spawn_agent(
             args,
             lineage: lineage.clone(),
         })
-        .await
-        .map_err(|failure| coded(failure.code, failure.wire, failure.message))?;
+        .await;
+    let session_id = match spawned {
+        Ok(session_id) => session_id,
+        Err(failure) => {
+            if let Some(record) = prompt_record {
+                record.undo().await;
+            }
+            return Err(coded(failure.code, failure.wire, failure.message));
+        }
+    };
+    if let Some(record) = prompt_record {
+        record.attach(&session_id).await;
+    }
     drop(admission);
     state.emit_desktop_event(
         AGENT_SPAWNED_EVENT,
@@ -2080,9 +2094,8 @@ async fn spawn_agent(
     if let Some(prompt) = prompt {
         let state = Arc::clone(state);
         let session_id = session_id.clone();
-        let request_id = format!("{request_id}:prompt");
         ferryx_foundation::task::spawn(async move {
-            deliver_spawn_prompt(&state, &session_id, prompt, request_id, authorize).await;
+            deliver_spawn_prompt(&state, &session_id, prompt, prompt_request_id, authorize).await;
         });
     }
     Ok(spawn_reply(&session_id, lineage.as_ref(), spec.id))
@@ -2162,6 +2175,7 @@ async fn deliver_spawn_prompt(
             session_id,
             "a spawned pane never read idle; its prompt was not delivered"
         );
+        fail_prompt(state, &request_id, None, "the pane never read idle").await;
         return;
     }
     // Straight to the delivery, not through `handle_as`: that path dispatches spawns, and a
@@ -2197,9 +2211,31 @@ async fn deliver_spawn_prompt(
         Err(error) => control_wire_code(error).to_string(),
     };
     record_audit(state, AuditRecord::for_op("owner", &op, outcome));
-    if let Err(error) = result {
-        tracing::warn!(session_id, code = ?error.code, "a spawned pane's prompt was not delivered");
+    match result {
+        Ok(crate::agent_control::delivery::DeliveryReport::NotReady { code, .. }) => {
+            fail_prompt(state, &request_id, Some(&code), "the pane was not ready").await;
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(session_id, code = ?error.code, "a spawned pane's prompt was not delivered");
+            fail_prompt(
+                state,
+                &request_id,
+                Some(control_wire_code(&error)),
+                &error.message,
+            )
+            .await;
+        }
     }
+}
+
+async fn fail_prompt(
+    state: &Arc<RemoteGatewayState>,
+    request_id: &str,
+    code: Option<&str>,
+    message: &str,
+) {
+    turns::not_delivered(state, request_id, code, message).await;
 }
 
 /// The companion store file beside the machine journal (`remote::companion_state`).
@@ -2484,6 +2520,22 @@ impl crate::agent_control::send_queue::SendDispatcher for DaemonSendDispatcher {
             };
             let deadline = ferryx_agent_control_proto::delivery::observe_deadline(0);
             let authorize = queued_send_authorize(&state, &row);
+            // Inbox mail is asked for by the request id of the answer it carries.
+            if let crate::agent_control::send_queue::SendKind::InboxMail { mail_key, .. } =
+                &row.kind
+            {
+                if let Err(error) = turns::record_queued(
+                    &state,
+                    &row.request_id,
+                    &row.session_id,
+                    &row.text,
+                    Some(mail_key),
+                )
+                .await
+                {
+                    tracing::error!(message = %error.message, "inbox mail was not recorded");
+                }
+            }
             let result = match enforce_conversation_guard(
                 &state,
                 &row.session_id,
@@ -2580,6 +2632,9 @@ impl crate::agent_control::send_queue::SendDispatcher for DaemonSendDispatcher {
     fn mutation_failed(&self, event: crate::remote::machine_protocol::MutationFailedEvent) {
         if let Some(state) = self.state.upgrade() {
             publish_mutation_failed(&state, &event);
+            ferryx_foundation::task::spawn(async move {
+                fail_prompt(&state, &event.request_id, Some(&event.code), &event.message).await;
+            });
         }
     }
 
@@ -3261,11 +3316,32 @@ async fn team_scheduled_send(
     live(state, &payload.session_id).await?;
     let team = team_machine(state).await?;
     let session_id = payload.session_id.clone();
-    let row = team
-        .worker
-        .submit(payload, submitted_by)
-        .await
-        .map_err(queue_scope_error)?;
+    // Recorded before the row exists, since the queue may type it at once.
+    let request_id = payload.request_id.clone();
+    let text = payload.text.clone();
+    let record =
+        turns::record_queued(state, &request_id, &session_id, &payload.text, None).await?;
+    let row = match team.worker.submit(payload, submitted_by).await {
+        Ok(row) => row,
+        Err(error) => {
+            // A submit can fail after its row was written; that row still types.
+            let queue = team.worker.store().clone();
+            let queued = team_blocking(move || {
+                queue.get(&request_id).map_err(queue_scope_error)
+            })
+            .await;
+            // A row for another message means this one was refused: its record goes back.
+            let ours = |row: &crate::agent_control::send_queue::QueuedSend| {
+                row.session_id == session_id && row.text == text
+            };
+            if queued.is_ok_and(|row| !row.as_ref().is_some_and(ours)) {
+                if let Some(record) = record {
+                    record.undo().await;
+                }
+            }
+            return Err(queue_scope_error(error));
+        }
+    };
     publish_supervisor_changed(state, serde_json::json!({ "sessionId": session_id }));
     Ok(serde_json::json!({ "requestId": row.request_id, "delivery": row.status.canonical() }))
 }
@@ -3369,7 +3445,7 @@ async fn send_text_async(
             origin: reference_types::ReferenceSubmitOrigin::Chat,
         };
         let paste_session = session_id.clone();
-        let clock = reference_input::SystemReferenceClock;
+        let clock = turns::SubmitClock::default();
         let submit = reference_input::ReferenceSubmitRequest {
             target: &target,
             request_id: &request_id,
@@ -3380,6 +3456,9 @@ async fn send_text_async(
             last_typed_at_ms: None,
             authorize: authorize.as_ref(),
         };
+        let recorded = parking_lot::Mutex::new(None);
+        let recording = std::sync::atomic::AtomicBool::new(false);
+        let record_failure = parking_lot::Mutex::new(None);
         let probe = || async {
             let seen = reference_chat_blocked_prompt(&state, &target, agent.as_deref()).await;
             if !matches!(seen, reference_input::ReferencePromptProbe::Clear) {
@@ -3387,10 +3466,35 @@ async fn send_text_async(
             }
             // Asked after the awaited screen read, so a reading or an input that arrived during
             // it is still seen before the first byte.
-            if ready.as_ref().is_some_and(|ready| !ready()) {
-                return reference_input::ReferencePromptProbe::Blocked(
+            let unready = || ready.as_ref().is_some_and(|ready| !ready());
+            let refused = || {
+                reference_input::ReferencePromptProbe::Blocked(
                     "the pane is no longer observed ready".to_string(),
+                )
+            };
+            if unready() {
+                return refused();
+            }
+            if !recording.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let write = turns::record_typing(
+                    &state,
+                    &session_id,
+                    agent.as_deref(),
+                    &request_id,
+                    &payload.text,
                 );
+                match clock.exclude(write).await {
+                    Ok(record) => *recorded.lock() = record,
+                    Err(error) => {
+                        let message = error.message.clone();
+                        *record_failure.lock() = Some(error);
+                        return reference_input::ReferencePromptProbe::Blocked(message);
+                    }
+                }
+            }
+            // The record was written across an await: ask once more.
+            if unready() {
+                return refused();
             }
             seen
         };
@@ -3399,12 +3503,28 @@ async fn send_text_async(
             &state.agent_events,
             &request_id,
         );
-        reference_chat_runtime()
+        let outcome = reference_chat_runtime()
             .input
             .submit_with_probe(&submit, probe, &writer, &clock)
-            .await
+            .await;
+        if let Some(error) = record_failure.into_inner() {
+            return Err(error);
+        }
+        if let Some(record) = recorded.into_inner() {
+            if matches!(outcome, reference_input::ReferenceInputOutcome::NotTyped { .. }) {
+                record.undo().await;
+            } else {
+                record.confirm(&state).await;
+            }
+        }
+        outcome_result(outcome)
     });
-    joined(transaction.await)
+    transaction.await.unwrap_or_else(|error| {
+        Err(reference_chat_scope(
+            ScopeErrorCode::OperationOutcomeUnknown,
+            format!("the input transaction did not finish; its outcome is unknown: {error}"),
+        ))
+    })
 }
 
 /// The pane's agent for a prompt read or answer: the one the caller names, else the one agent
@@ -4951,6 +5071,35 @@ pub async fn http_events(
             AgentControlOp::Events {
                 instance: query.instance,
                 after: query.after,
+            },
+        )
+        .await,
+    )
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnResultQuery {
+    pub request_id: String,
+}
+
+pub async fn http_turn_result(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    query: Result<Query<TurnResultQuery>, QueryRejection>,
+) -> Response {
+    if let Err(response) = http_device_async(&state, &headers, false).await {
+        return response;
+    }
+    let query = match query {
+        Ok(Query(query)) => query,
+        Err(rejection) => return query_error(rejection),
+    };
+    control_finish(
+        handle(
+            &state,
+            AgentControlOp::TurnResult {
+                request_id: query.request_id,
             },
         )
         .await,

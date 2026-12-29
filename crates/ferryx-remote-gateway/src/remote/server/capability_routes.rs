@@ -147,6 +147,7 @@ pub fn gateway_capability_names(
         capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_WAIT_MULTI_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_CHILD_RESULT_CAPABILITY);
+        capabilities.push(crate::agent_control::AGENT_CONTROL_TURN_RESULT_CAPABILITY);
         // The machine event socket carries a `panel.session` frame for every agent transition.
         capabilities.push(crate::remote::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY);
         // ... and answers the peer's text heartbeat itself.

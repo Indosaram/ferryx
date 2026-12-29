@@ -1,0 +1,152 @@
+//! Per-message turn result types for `AgentControlOp::TurnResult`.
+//!
+//! A caller that delivered a message with `requestId` queries `TurnResult { requestId }`
+//! (or observes `TurnResultEvent`) to obtain the correlated outcome from the provider
+//! transcript and lifecycle signals: `Running`, `Finished { text }`, `Failed { code, message }`,
+//! `Stopped`, or `Unknown`. Events carry only the status ([`TurnResultNotice`]); reply text is
+//! read through the authorized operation or route.
+
+use serde::{Deserialize, Serialize};
+
+/// Capability string advertised when a host supports `AgentControlOp::TurnResult` and
+/// correlated transcript-backed turn results.
+pub const AGENT_CONTROL_TURN_RESULT_CAPABILITY: &str = "agentControlTurnResultV1";
+
+/// Error code emitted when the agent process exits during an active turn.
+pub const TURN_RESULT_AGENT_EXITED_CODE: &str = "AGENT_EXITED";
+
+/// Error code emitted when the provider transcript records a provider/API error.
+pub const TURN_RESULT_PROVIDER_ERROR_CODE: &str = "PROVIDER_ERROR";
+
+/// Error code emitted when the provider transcript records a quota/rate-limit error.
+pub const TURN_RESULT_QUOTA_EXCEEDED_CODE: &str = "QUOTA_EXCEEDED";
+
+/// Maximum characters retained in `TurnResult::Finished::text`.
+pub const MAX_TURN_RESULT_TEXT_CHARS: usize = 64_000;
+
+/// Maximum characters retained in `TurnResult::Failed::message`.
+pub const MAX_TURN_RESULT_MESSAGE_CHARS: usize = 2_000;
+
+/// Outcome of a single delivered message identified by `requestId`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum TurnResult {
+    /// The turn is still in progress.
+    Running,
+    /// The turn finished and the correlated final assistant text was read from the transcript.
+    /// `truncated` says the reply was longer than [`MAX_TURN_RESULT_TEXT_CHARS`] and was cut.
+    Finished {
+        text: String,
+        #[serde(default)]
+        truncated: bool,
+    },
+    /// The turn failed (e.g. `AGENT_EXITED`, `PROVIDER_ERROR`, `QUOTA_EXCEEDED`).
+    Failed { code: String, message: String },
+    /// The turn was stopped (e.g. via `Stop` or user abort) before finishing.
+    Stopped,
+    /// Correlation could not be established with certainty (never guessed from screen/idle).
+    Unknown {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+impl TurnResult {
+    /// Returns `true` if this result is terminal (no further state transitions expected).
+    pub const fn is_terminal(&self) -> bool {
+        !matches!(self, Self::Running)
+    }
+
+    /// `Unknown` without a stated reason.
+    pub const fn unknown() -> Self {
+        Self::Unknown { reason: None }
+    }
+
+    /// The wire `status` tag.
+    pub const fn status(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Finished { .. } => "finished",
+            Self::Failed { .. } => "failed",
+            Self::Stopped => "stopped",
+            Self::Unknown { .. } => "unknown",
+        }
+    }
+}
+
+/// What subscribers are told when a result settles. No reply or error text: these channels also
+/// reach devices that may not read the pane. Consumers deduplicate by `request_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnResultNotice {
+    pub request_id: String,
+    pub session_id: String,
+    pub status: String,
+}
+
+/// The reply of the `TurnResult` operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnResultEvent {
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub result: TurnResult,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_result_serializes_with_camel_case_status_tag() {
+        let finished = TurnResult::Finished {
+            text: "hello".to_string(),
+            truncated: false,
+        };
+        let json = serde_json::to_value(&finished).unwrap();
+        assert_eq!(json["status"], "finished");
+        assert_eq!(json["text"], "hello");
+
+        let failed = TurnResult::Failed {
+            code: TURN_RESULT_AGENT_EXITED_CODE.to_string(),
+            message: "exited".to_string(),
+        };
+        let json = serde_json::to_value(&failed).unwrap();
+        assert_eq!(json["status"], "failed");
+        assert_eq!(json["code"], "AGENT_EXITED");
+        assert_eq!(json["message"], "exited");
+
+        assert_eq!(
+            serde_json::to_value(&TurnResult::Running).unwrap()["status"],
+            "running"
+        );
+        assert_eq!(
+            serde_json::to_value(&TurnResult::Stopped).unwrap()["status"],
+            "stopped"
+        );
+        assert_eq!(
+            serde_json::to_value(TurnResult::unknown()).unwrap()["status"],
+            TurnResult::unknown().status()
+        );
+    }
+
+    #[test]
+    fn turn_result_event_round_trips() {
+        let ev = TurnResultEvent {
+            request_id: "req-1".to_string(),
+            session_id: Some("sess-1".to_string()),
+            result: TurnResult::Finished {
+                text: "done".to_string(),
+                truncated: true,
+            },
+        };
+        let raw = serde_json::to_string(&ev).unwrap();
+        let decoded: TurnResultEvent = serde_json::from_str(&raw).unwrap();
+        assert_eq!(decoded, ev);
+    }
+}

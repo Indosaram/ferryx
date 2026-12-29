@@ -77,6 +77,7 @@ pub fn audit_op_name(op: &AgentControlOp) -> &'static str {
         AgentControlOp::Stop { .. } => "stop",
         AgentControlOp::Wait { .. } => "wait",
         AgentControlOp::WaitMulti { .. } => "waitMulti",
+        AgentControlOp::TurnResult { .. } => "turnResult",
         AgentControlOp::Events { .. } => "events",
         AgentControlOp::Acknowledge { .. } => "ack",
         AgentControlOp::Spawn { .. } => "spawn",
@@ -108,9 +109,10 @@ pub fn audit_session(op: &AgentControlOp) -> Option<String> {
         | AgentControlOp::ScheduledSend(_)
         | AgentControlOp::ClearUnknownDraft(_) => op.team_session_id().map(str::to_string),
         AgentControlOp::InboxAnswer(_) | AgentControlOp::InboxCancel(_) => None,
-        AgentControlOp::List | AgentControlOp::Events { .. } | AgentControlOp::HostResources(_) => {
-            None
-        }
+        AgentControlOp::List
+        | AgentControlOp::TurnResult { .. }
+        | AgentControlOp::Events { .. }
+        | AgentControlOp::HostResources(_) => None,
     }
 }
 
@@ -119,9 +121,9 @@ pub fn audit_request(op: &AgentControlOp) -> Option<String> {
         AgentControlOp::Send { request_id, .. }
         | AgentControlOp::Answer { request_id, .. }
         | AgentControlOp::Stop { request_id, .. } => request_id.clone(),
-        AgentControlOp::Deliver { request_id, .. } | AgentControlOp::Spawn { request_id, .. } => {
-            Some(request_id.clone())
-        }
+        AgentControlOp::Deliver { request_id, .. }
+        | AgentControlOp::Spawn { request_id, .. }
+        | AgentControlOp::TurnResult { request_id } => Some(request_id.clone()),
         AgentControlOp::Ask(_)
         | AgentControlOp::InboxAnswer(_)
         | AgentControlOp::InboxCancel(_)

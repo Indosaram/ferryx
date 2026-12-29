@@ -745,6 +745,7 @@ pub fn request_is_retry_safe(req: &DaemonRequest) -> bool {
                     | ferryx_agent_control_proto::AgentControlOp::Events { .. }
                     | ferryx_agent_control_proto::AgentControlOp::Wait { .. }
                     | ferryx_agent_control_proto::AgentControlOp::WaitMulti { .. }
+                    | ferryx_agent_control_proto::AgentControlOp::TurnResult { .. }
                     | ferryx_agent_control_proto::AgentControlOp::HostResources(_),
                 ..
             }
