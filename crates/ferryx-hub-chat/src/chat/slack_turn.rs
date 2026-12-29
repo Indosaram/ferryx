@@ -2630,7 +2630,7 @@ mod tests {
         post_watch_notice(&pool, "D1", "100.1", "local:pane", Some("prompt-1")).await;
         let control = crate::agent_control::RecordingControl::default();
         *control.result.lock().unwrap() = json!({
-            "session": {"sessionId": "pane", "pending": {"id": "prompt-1"}, "screenRevision": "r9"}
+            "session": {"sessionId": "pane", "pending": {"id": "prompt-1", "options": [{"label": "Proceed"}, {"label": "Stop"}]}, "screenRevision": "r9"}
         });
         let taken = answers_the_notice(&control, &pool, &watch_admitted("2")).await;
         assert!(taken);

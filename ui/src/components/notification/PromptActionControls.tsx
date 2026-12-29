@@ -38,6 +38,11 @@ export interface PromptActionControlsProps {
  * Dispatches `RespondPromptAction` and handles already-settled episodes with
  * non-crashing inline feedback that notifies the parent to reconcile shelf state.
  */
+/** An approval's options are not known here, so no button may stand for one. */
+const TERMINAL_ONLY_HINT = (
+  <p className="text-[11px] text-muted-foreground">Look at the terminal to answer.</p>
+);
+
 export function PromptActionControls({
   action,
   episodeId,
@@ -102,24 +107,7 @@ export function PromptActionControls({
             <span className="shrink-0 font-semibold text-status-warning">{action.toolName}</span>
             <span className="min-w-0 truncate text-muted-foreground">{action.summary}</span>
           </div>
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              disabled={disabled}
-              onClick={() => void dispatch("approve")}
-              className="rounded border border-border bg-muted px-2 py-0.5 text-[11px] font-medium text-status-success transition-colors hover:bg-accent disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              Approve
-            </button>
-            <button
-              type="button"
-              disabled={disabled}
-              onClick={() => void dispatch("deny")}
-              className="rounded border border-border bg-muted px-2 py-0.5 text-[11px] font-medium text-destructive transition-colors hover:bg-accent disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              Deny
-            </button>
-          </div>
+          {TERMINAL_ONLY_HINT}
         </>
       ) : null}
 
@@ -128,24 +116,7 @@ export function PromptActionControls({
           <div className="text-[11px] text-muted-foreground">
             Permission scope: <span className="font-medium text-foreground">{action.scope}</span>
           </div>
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              disabled={disabled}
-              onClick={() => void dispatch("approve")}
-              className="rounded border border-border bg-muted px-2 py-0.5 text-[11px] font-medium text-status-success transition-colors hover:bg-accent disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              Approve
-            </button>
-            <button
-              type="button"
-              disabled={disabled}
-              onClick={() => void dispatch("deny")}
-              className="rounded border border-border bg-muted px-2 py-0.5 text-[11px] font-medium text-destructive transition-colors hover:bg-accent disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              Deny
-            </button>
-          </div>
+          {TERMINAL_ONLY_HINT}
         </>
       ) : null}
 

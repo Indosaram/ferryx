@@ -10,7 +10,7 @@ use super::adapter::{
     split_text, Abilities, Attachment, Capabilities, ChannelAdapter, ChannelHealth, Delivery,
     DeliveryError, HealthProbe, LengthUnit, ListenContext, Listener, Received, ScopeOwner, Secret,
 };
-use super::approval::{parse_omon_approval, ApprovalClick};
+use super::approval::ApprovalClick;
 use super::intake::{intake, keep, Incoming, Intake};
 use super::reply::PostedMessage;
 use super::router::Inbound;
@@ -441,21 +441,7 @@ fn interaction(data: &Value) -> Result<Option<ApprovalClick>> {
         .pointer("/data/custom_id")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if !custom_id.starts_with("omon:approval:") && !custom_id.starts_with("ferryx:approval:") {
-        return Ok(None);
-    }
-    let session_id = data
-        .pointer("/ferryx/sessionId")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let revision = data
-        .pointer("/ferryx/screenRevision")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if let Some(click) = super::approval::parse_approval_value(custom_id) {
-        return Ok(Some(click));
-    }
-    Ok(parse_omon_approval(custom_id, session_id, revision))
+    Ok(super::approval::parse_approval_value(custom_id))
 }
 
 /// REST body for a channel message. The caller posts it with the bot token.
@@ -1994,7 +1980,7 @@ mod tests {
             "op": 0,
             "t": "INTERACTION_CREATE",
             "d": {
-                "data": {"custom_id": "omon:approval:prompt-9:once"},
+                "data": {"custom_id": "ferryx:approval:pane-1:prompt-9:rev-1:0:once"},
                 "ferryx": {"sessionId": "pane-1", "screenRevision": "rev-1"}
             }
         });

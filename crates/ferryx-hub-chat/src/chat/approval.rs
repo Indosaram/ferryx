@@ -5,7 +5,9 @@ use crate::agent_control::AgentOp;
 use crate::error::{HubError, Result};
 
 const FERRYX_PREFIX: &str = "ferryx:approval:";
-const OMON_PREFIX: &str = "omon:approval:";
+/// Buttons an older gateway posted. They name a decision word, not an option of a shown card,
+/// so a click only says the card is stale.
+const RETIRED_PREFIX: &str = "omon:approval:";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalClick {
@@ -40,37 +42,6 @@ pub fn parse_approval_value(value: &str) -> Option<ApprovalClick> {
         });
     }
     None
-}
-
-/// `omon:approval:{id}:{decision}` plus the session and revision the card was rendered from.
-pub fn parse_omon_approval(
-    value: &str,
-    session_id: &str,
-    screen_revision: &str,
-) -> Option<ApprovalClick> {
-    let rest = value.strip_prefix(OMON_PREFIX)?;
-    let (prompt_id, decision) = rest.split_once(':')?;
-    if prompt_id.is_empty()
-        || decision.is_empty()
-        || session_id.is_empty()
-        || screen_revision.is_empty()
-    {
-        return None;
-    }
-    let option_index = match decision {
-        "once" | "approve" => 0,
-        "session" => 1,
-        "always" => 2,
-        "deny" | "reject" => 3,
-        _ => return None,
-    };
-    Some(ApprovalClick {
-        session_id: session_id.to_owned(),
-        prompt_id: prompt_id.to_owned(),
-        screen_revision: screen_revision.to_owned(),
-        option_index,
-        decision: decision.to_owned(),
-    })
 }
 
 pub fn answer_op(click: &ApprovalClick, request_id: &str) -> AgentOp {
@@ -150,7 +121,7 @@ pub fn slack_approval_op(
             actions
                 .iter()
                 .filter_map(|action| action.get("value").and_then(Value::as_str))
-                .filter(|value| value.starts_with(FERRYX_PREFIX) || value.starts_with(OMON_PREFIX))
+                .filter(|value| value.starts_with(FERRYX_PREFIX) || value.starts_with(RETIRED_PREFIX))
                 .collect()
         })
         .unwrap_or_default();
@@ -162,23 +133,16 @@ pub fn slack_approval_op(
             "slack approval click is not from the owner",
         ));
     }
-    let session_hint = payload
-        .pointer("/ferryx/sessionId")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let revision_hint = payload
-        .pointer("/ferryx/screenRevision")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    for value in values {
-        let click = parse_approval_value(value)
-            .or_else(|| parse_omon_approval(value, session_hint, revision_hint));
-        if let Some(click) = click {
-            return Ok(Some(answer_op(
-                &click,
-                &approval_request_id(host_id, &click),
-            )));
-        }
+    if let Some(click) = values.iter().find_map(|value| parse_approval_value(value)) {
+        return Ok(Some(answer_op(
+            &click,
+            &approval_request_id(host_id, &click),
+        )));
+    }
+    if values.iter().any(|value| value.starts_with(RETIRED_PREFIX)) {
+        return Err(HubError::message(
+            "this question is no longer on screen; look at the terminal",
+        ));
     }
     Err(HubError::message("slack approval value is malformed"))
 }
