@@ -1,7 +1,7 @@
 //! Scenarios A-K of the pane continuity plan.
 
 use crate::harness::{
-    bounded, pane_records, Pair, Stub, PROPAGATION, STUB_IGNORE_HUP_ENV, WAIT, WORKSPACE,
+    bounded, pane_records, step, Pair, Stub, PROPAGATION, STUB_IGNORE_HUP_ENV, WAIT, WORKSPACE,
 };
 use ferryx_daemon::daemon::protocol::{DaemonResponse, DaemonStreamMessage};
 use rand::{rngs::StdRng, Rng as _, SeedableRng as _};
@@ -182,7 +182,7 @@ async fn record_until(
         }
         None
     }
-    eprintln!("step: {what}");
+    step(what);
     let mut last = Value::Null;
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     let found = tokio::time::timeout(WAIT, async {
@@ -360,7 +360,7 @@ fn session_of(tabs: &Value, leaf: &str) -> String {
 
 /// Re-reads the owner's layout on each new revision until `done` holds.
 async fn owner_layout_until(pair: &Pair, what: &str, done: impl Fn(&Value) -> bool) -> Value {
-    eprintln!("step: {what}");
+    step(what);
     tokio::time::timeout(WAIT, async {
         let (mut revision, mut tabs) = owner_layout(pair, None).await;
         while !done(&tabs) {
@@ -374,7 +374,7 @@ async fn owner_layout_until(pair: &Pair, what: &str, done: impl Fn(&Value) -> bo
 
 /// Session rows have no change feed on this route, so the observable state is re-read.
 async fn session_row_until(pair: &Pair, session: &str, done: impl Fn(&Value) -> bool) -> Value {
-    eprintln!("step: session row {session}");
+    step(&format!("session row {session}"));
     let mut last = Value::Null;
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     let found = tokio::time::timeout(WAIT, async {
@@ -926,7 +926,7 @@ async fn order_and_mark(pair: &Pair, pane: &Pane) -> Value {
     pair.stubs.tell(pid, "osc working:app=claude");
     pair.stubs.tell(pid, "osc done:app=claude");
     let mut revision = None;
-    eprintln!("step: an unread mark");
+    step("an unread mark");
     tokio::time::timeout(WAIT, async {
         loop {
             let view = pair
@@ -1210,6 +1210,7 @@ async fn scenario_j_thirty_kills_never_duplicate_or_resurrect() {
     // Closed panes, with how often their conversation had started when they were closed.
     let mut closed: Vec<(String, u32, usize)> = Vec::new();
     for round in 0..30 {
+        step(&format!("round {round}"));
         pair.stubs
             .round
             .store(round, std::sync::atomic::Ordering::SeqCst);
@@ -1239,6 +1240,8 @@ async fn scenario_j_thirty_kills_never_duplicate_or_resurrect() {
         }
         pair.owner.kill();
         panes_hung_up(&pair).await;
+        // Read while no daemon runs, so that it disturbs no write.
+        step(&format!("records left:{}", verdicts(&pair.owner.root)));
         let mark = pair.stubs.all().len();
         pair.restart_owner().await;
         pair.stubs
@@ -1329,6 +1332,28 @@ fn records_of(root: &std::path::Path, conversation: &str) -> String {
             format!(
                 "\n  record {id} state {} processes {}",
                 record["state"], record["processes"]
+            )
+        })
+        .collect()
+}
+
+/// The state, attempts and reason of every pane that was not closed, by the end of its
+/// conversation id.
+fn verdicts(root: &std::path::Path) -> String {
+    pane_records(root)
+        .into_iter()
+        .filter(|(_, record)| record["replacementId"].is_null() && record["state"] != "closed")
+        .map(|(id, record)| {
+            let conversation = record["providerSession"]["id"].as_str().unwrap_or(&id);
+            format!(
+                " {}={}/{}{}",
+                &conversation[conversation.len().saturating_sub(3)..],
+                record["state"].as_str().unwrap_or("?"),
+                record["attempts"],
+                record["continuity"]["reason"]
+                    .as_str()
+                    .map(|reason| format!("/{reason}"))
+                    .unwrap_or_default(),
             )
         })
         .collect()
