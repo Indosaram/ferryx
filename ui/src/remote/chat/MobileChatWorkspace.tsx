@@ -1285,6 +1285,7 @@ const MobileChatWorkspaceBody: React.FC<
                   durationLabel={msg.durationLabel}
                   durationStartedAt={msg.durationStartedAt}
                   pending={msg.pending ?? msg.id.startsWith("pending-")}
+                  pendingLabel={msg.pendingLabel}
                   referenceParts={msg.referenceParts}
                   referenceSource={msg.referenceSource}
                   referenceMeta={msg.referenceMeta}

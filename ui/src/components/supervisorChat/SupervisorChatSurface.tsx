@@ -23,6 +23,8 @@ import {
   supervisorPaneTransport,
   supervisorHolderOutdatedText,
   supervisorHolderAwayText,
+  supervisorHeldBubbleText,
+  useHeldRequestIds,
   type SupervisorPaneFiles,
 } from "../../lib/supervisorPaneChat";
 import type { VoiceCallPort } from "../../lib/voiceCall";
@@ -239,6 +241,7 @@ export function SupervisorChatSurface({
     [client, filesNow, hostId, language, ownSession, readOnly, selected],
   );
 
+  const heldIds = useHeldRequestIds(client.botId, selected);
   const decorate = useCallback(
     <Row extends { readonly id: string; readonly role: string; readonly content: string; readonly requestIds?: readonly string[]; readonly timestamp?: number | string }>(
       rows: readonly Row[],
@@ -258,7 +261,11 @@ export function SupervisorChatSurface({
           </span>
         );
       };
-      const labelled = rows.map((row) => {
+      const labelled = rows.map((shown) => {
+        // A message held on this device has not left it: its bubble says so instead of "Sending…".
+        const row = shown.id.startsWith("pending-") && heldIds.has(shown.id.slice("pending-".length))
+          ? { ...shown, pendingLabel: supervisorHeldBubbleText(language) }
+          : shown;
         const mine = sent.get(row.id);
         if (!mine) return row;
         return {
@@ -305,7 +312,7 @@ export function SupervisorChatSurface({
       }
       return merged as Row[];
     },
-    [feed, focusRequest, labels, language, records],
+    [feed, focusRequest, heldIds, labels, language, records],
   );
 
   const openSession = async () => {
