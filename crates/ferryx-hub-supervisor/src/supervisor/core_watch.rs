@@ -105,7 +105,10 @@ async fn core_state() -> (bool, Option<String>) {
         Ok(status) => (status.available, status.reason),
         Err(error) => {
             tracing::warn!(%error, "the core's state was not read");
-            (false, Some(format!("its state could not be read ({error})")))
+            (
+                false,
+                Some(format!("its state could not be read ({error})")),
+            )
         }
     }
 }

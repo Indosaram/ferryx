@@ -237,17 +237,15 @@ pub(super) fn guard_wait(failure: Option<&str>) -> bool {
 /// The pause after `streak` guard waits in a row.
 fn guard_pause(streak: u32) -> std::time::Duration {
     let doublings = streak.saturating_sub(1).min(16);
-    GUARD_RETRY.saturating_mul(1 << doublings).min(GUARD_RETRY_MAX)
+    GUARD_RETRY
+        .saturating_mul(1 << doublings)
+        .min(GUARD_RETRY_MAX)
 }
 
 /// Whether a run that ended with `failure` at `ended_at`, the newest of `streak` guard waits in a
 /// row, was given up for want of a command guard less than its pause ago: its work starts again
 /// only after that pause.
-pub(super) fn guard_paused(
-    failure: Option<&str>,
-    ended_at: Option<&str>,
-    streak: u32,
-) -> bool {
+pub(super) fn guard_paused(failure: Option<&str>, ended_at: Option<&str>, streak: u32) -> bool {
     let Some(ended_at) = ended_at.filter(|_| guard_wait(failure)) else {
         return false;
     };
@@ -255,7 +253,9 @@ pub(super) fn guard_paused(
         return false;
     };
     let since = chrono::Utc::now().signed_duration_since(ended_at);
-    since.to_std().map_or(true, |since| since < guard_pause(streak))
+    since
+        .to_std()
+        .map_or(true, |since| since < guard_pause(streak))
 }
 
 /// The goals whose newest runs are at least [`GUARD_TELL_AFTER`] guard waits in a row: work that

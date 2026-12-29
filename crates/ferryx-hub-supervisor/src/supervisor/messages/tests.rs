@@ -1580,16 +1580,11 @@ async fn a_slack_threads_own_binding_is_found_whatever_account_made_it() {
         thread_id: "1.1".to_owned(),
         owner_principal: owner,
     };
-    let routed = crate::supervisor::bind_channel(
-        &rig.pool,
-        &identity.supervisor_id,
-        &address,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    let key = SessionKey::new("slack", None, "C1", Some("1.1"), "");
+    let routed =
+        crate::supervisor::bind_channel(&rig.pool, &identity.supervisor_id, &address, None, None)
+            .await
+            .unwrap();
+    let key = SessionKey::new("slack", None::<String>, "C1", Some("1.1"), "");
     assert_eq!(
         bind_origin(&rig.pool, ChannelProvider::messenger("slack"), &key)
             .await

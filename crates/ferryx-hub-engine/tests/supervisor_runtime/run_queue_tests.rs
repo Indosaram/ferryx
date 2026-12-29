@@ -802,9 +802,7 @@ async fn guard_waits_in_a_row_back_off_and_the_owner_is_told_once() {
     );
     assert!(f.runs.try_recv().is_err(), "the third wait pauses longer");
 
-    let tell = || {
-        ferryx_hub_engine::supervisor::core_watch::guard_tick(&f.pool, "slack:C:U")
-    };
+    let tell = || ferryx_hub_engine::supervisor::core_watch::guard_tick(&f.pool, "slack:C:U");
     assert!(tell().await.unwrap(), "the owner hears of it");
     assert!(!tell().await.unwrap(), "once");
 
