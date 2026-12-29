@@ -434,6 +434,8 @@ async fn an_older_paired_host_starts_a_supervisor_pane_without_the_opener() {
     use crate::paired_host::service::PairedHostService;
     use crate::remote::machine_protocol as m;
     use axum::{
+        extract::Path,
+        http::StatusCode,
         routing::{get, post},
         Json, Router,
     };
@@ -449,6 +451,19 @@ async fn an_older_paired_host_starts_a_supervisor_pane_without_the_opener() {
                     "capabilities": ["machineWorkspaceV1", "terminalCreateV1"],
                     "limits": { "directoryEntries": 1000, "terminalSessions": 64 },
                 }))
+            }),
+        )
+        // Asked before every create; a host answers this for a request it has not seen.
+        .route(
+            "/api/v1/workspace/operations/{requestId}",
+            get(|Path(id): Path<String>| async move {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": {
+                        "code": "OPERATION_NOT_FOUND", "message": "OPERATION_NOT_FOUND",
+                        "retryable": false, "requestId": id, "details": {},
+                    } })),
+                )
             }),
         )
         .route(
