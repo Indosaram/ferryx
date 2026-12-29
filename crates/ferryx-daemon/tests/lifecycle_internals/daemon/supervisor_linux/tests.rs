@@ -691,6 +691,9 @@ fn generation_unit_runs_the_staged_executable() {
     assert!(!unit.contains(".AppImage"), "{unit}");
     let lines = service_lines(&unit);
     assert!(lines.contains(&"KillMode=process"), "{unit}");
+    // The daemon owns its cgroup subtree, so a resource drop-in cannot make the vault-off pane
+    // cgroups impossible (review round 4, M2).
+    assert!(lines.contains(&"Delegate=yes"), "{unit}");
     assert!(lines.contains(&"Restart=on-failure"), "{unit}");
     assert!(lines.contains(&"WantedBy=default.target"), "{unit}");
     assert_eq!(unit_exec_start(&unit), Some(PathBuf::from(STAGED)));

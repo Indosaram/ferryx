@@ -234,6 +234,41 @@ impl Vault {
 
     /// Starts a pane whose program is [`probe`].
     async fn pane(&self, name: &str, vault: bool, extra: &[(&str, &str)]) -> String {
+        self.try_pane(name, vault, extra)
+            .await
+            .map_err(|error| error.to_string())
+            .unwrap()
+    }
+
+    /// Whether this host refuses vault-off panes: a Linux host where the daemon may not create a
+    /// cgroup below its own (a container, WSL without systemd). The refusal is then the typed
+    /// `VAULT_OFF_UNMARKABLE`, never an unmarked pane; the tests of a vault-off pane's mark have
+    /// nothing to run there.
+    async fn refuses_vault_off_panes(&self) -> bool {
+        match self.try_pane("mark-check", false, &[]).await {
+            Ok(session) => {
+                let _ = self.server.handle_close(&session).await;
+                false
+            }
+            Err(ferryx_daemon::daemon::session_service::SpawnError::Structured(error))
+                if error.code
+                    == ferryx_foundation::ipc_error::IpcErrorCode::Custom(
+                        ferryx_daemon::terminal::pty::VAULT_OFF_UNMARKABLE.into(),
+                    ) =>
+            {
+                assert!(cfg!(target_os = "linux"), "only Linux refuses: {error:?}");
+                true
+            }
+            Err(error) => panic!("mark check: {error}"),
+        }
+    }
+
+    async fn try_pane(
+        &self,
+        name: &str,
+        vault: bool,
+        extra: &[(&str, &str)],
+    ) -> Result<String, ferryx_daemon::daemon::session_service::SpawnError> {
         let dir = self.root.path().join(name);
         fs::create_dir_all(&dir).unwrap();
         let agent = dir.join("claude");
@@ -284,8 +319,6 @@ impl Vault {
                 }),
             )
             .await
-            .map_err(|error| error.to_string())
-            .unwrap()
     }
 
     async fn report(&self) -> Value {
@@ -314,6 +347,10 @@ impl Vault {
 #[tokio::test]
 async fn a_barred_pane_is_denied_everything_and_a_permitted_pane_is_not() {
     let vault = Vault::start().await;
+    if vault.refuses_vault_off_panes().await {
+        vault.close(&[]).await;
+        return;
+    }
 
     let barred = vault
         .pane("barred", false, &[("PROBE_REGISTER", "1")])
@@ -367,6 +404,10 @@ impl Vault {
 #[tokio::test]
 async fn a_detached_descendant_of_a_barred_pane_is_never_silently_allowed() {
     let vault = Vault::start().await;
+    if vault.refuses_vault_off_panes().await {
+        vault.close(&[]).await;
+        return;
+    }
     let barred = vault.pane("detacher", false, &[(DETACH, "1")]).await;
     assert_eq!(
         vault.report().await["replies"],
@@ -527,12 +568,16 @@ impl Vault {
 /// B2-3 (LV-6): a process that left a vault-off pane (`setsid`, a double fork, with or without a
 /// new terminal) is served none of the owner's requests and is never let through the vault
 /// silently, whether or not the daemon runs in a service unit of its own: it carries the pane's
-/// mark (Linux its cgroup or, where none can be made, its subreaper ancestry; macOS the pane child
-/// held responsible for it). On 68f2b087e the terminal was tested first, and without a unit it was
+/// mark (Linux its cgroup, without which the pane is not started; macOS the pane child held
+/// responsible for it). On 68f2b087e the terminal was tested first, and without a unit it was
 /// served everything.
 #[tokio::test]
 async fn a_process_that_left_a_barred_pane_gets_no_owner_request_with_or_without_a_terminal() {
     let vault = Vault::start().await;
+    if vault.refuses_vault_off_panes().await {
+        vault.close(&[]).await;
+        return;
+    }
     let other = vault.owners_pane().await;
     let mut sessions = vec![other.clone()];
     for terminal in [false, true] {
@@ -542,7 +587,14 @@ async fn a_process_that_left_a_barred_pane_gets_no_owner_request_with_or_without
         assert_eq!(
             vault.standing(pid).await,
             ferryx_vault::peer_gate::PeerStanding::Barred,
-            "{name}"
+            "{name}: mark {:?}, records and their own marks {:?}",
+            ferryx_daemon::daemon::supervisor_peer::pane_mark(pid),
+            LaunchProfileStore::beside(&vault.server.remote_sessions_path)
+                .barred_records()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(pane, _)| (pane, ferryx_daemon::daemon::supervisor_peer::pane_mark(pane)))
+                .collect::<Vec<_>>()
         );
         for (what, frame) in owner_requests(&other) {
             let code = vault.request_as(pid, frame).await;

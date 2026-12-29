@@ -482,6 +482,7 @@ pub fn render_unit(executable: &Path, vars: &[(OsString, OsString)]) -> Result<S
          Restart=on-failure\n\
          RestartSec=1\n\
          KillMode=process\n\
+         Delegate=yes\n\
          LimitNOFILE=4096\n\
          EnvironmentFile=-%t/{}/%N.env\n",
         quoted(exe, true),

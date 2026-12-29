@@ -158,6 +158,10 @@ impl DaemonVaultGate {
         // A process that left a vault-off pane (C1-11, B2-3), by the mark it took there. Windows:
         // it is in the job of a recorded vault-off pane, running or exited.
         #[cfg(windows)]
+        super::supervisor_peer_win::sys::open_recorded_jobs(
+            &self.launch_profiles.barred_job_names(),
+        );
+        #[cfg(windows)]
         let membership = table.pane_job_of(peer);
         #[cfg(windows)]
         let left = {

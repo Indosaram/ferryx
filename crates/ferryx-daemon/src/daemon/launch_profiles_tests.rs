@@ -543,3 +543,61 @@ fn a_handover_that_fails_midway_leaves_every_pane_record_for_the_successor() {
         Some("pane")
     );
 }
+
+/// Review round 4, M3: a daemon that takes over (handover, restart) still finds a process that
+/// left a vault-off pane in that pane's job. The record names the job; the successor's boot sweep
+/// opens it by that name while some handle keeps it (here the predecessor's, as during a
+/// handover). On 4f796d862 the successor knew no job and the process was outside every pane.
+#[cfg(windows)]
+#[test]
+fn a_successor_finds_a_vault_off_panes_job_by_its_recorded_name() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir);
+    // The pane's process, placed by "the predecessor" in a named job it keeps open.
+    let mut pane = std::process::Command::new("cmd.exe")
+        .args(["/c", "ping -n 60 127.0.0.1 >NUL"])
+        .spawn()
+        .unwrap();
+    let name = format!("Local\\ferryx-pane-test-{}", uuid::Uuid::new_v4().simple());
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: null attributes, a NUL-terminated name that outlives the call.
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), wide.as_ptr()) };
+    assert!(!job.is_null());
+    // SAFETY: a fresh job handle owned here.
+    let predecessor = unsafe { OwnedHandle::from_raw_handle(job) };
+    // SAFETY: both handles are valid; the child keeps its process handle open.
+    let assigned =
+        unsafe { AssignProcessToJobObject(predecessor.as_raw_handle(), pane.as_raw_handle()) };
+    assert_ne!(assigned, 0);
+    let pid = pane.id();
+    let record = store.barred_file("vault-off-pane");
+    store
+        .write_bytes(&record.with_extension("job"), name.as_bytes())
+        .unwrap();
+    store
+        .write(
+            &record,
+            &(pid, ferryx_foundation::util::process_start_time(pid)),
+        )
+        .unwrap();
+
+    store.sweep();
+
+    use crate::daemon::supervisor_peer::ProcTable as _;
+    let table = crate::daemon::supervisor_peer_win::sys::SystemWinProcs::snapshot().unwrap();
+    let peer = crate::daemon::supervisor_peer::PeerProcess {
+        pid,
+        start: table.info(pid).expect("the pane process is readable").start,
+    };
+    let membership = table.pane_job_of(peer);
+    let _ = pane.kill();
+    let _ = pane.wait();
+    assert_eq!(
+        membership,
+        Ok(crate::daemon::supervisor_peer_win::sys::JobMembership::Pane(pid))
+    );
+    drop(predecessor);
+}

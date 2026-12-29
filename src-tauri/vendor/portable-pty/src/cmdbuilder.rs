@@ -219,13 +219,9 @@ pub struct CommandBuilder {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InheritedMark {
     /// Linux: join this cgroup v2 directory. A process can leave it only by writing its pid to
-    /// another cgroup's `cgroup.procs` itself. Should that write fail, the process becomes a
-    /// child subreaper instead.
+    /// another cgroup's `cgroup.procs` itself. Should that write fail, the spawn fails: the
+    /// process never runs unmarked.
     Cgroup(std::path::PathBuf),
-    /// Linux: become a child subreaper (`PR_SET_CHILD_SUBREAPER`, kept across `execve`), so a
-    /// descendant orphaned by a double fork or `setsid` is reparented to this process and not to
-    /// init while it lives.
-    Subreaper,
     /// macOS: run with responsibility disclaimed, so the kernel holds this process responsible
     /// for itself, and every process it starts names it as the responsible one unless that
     /// process disclaims again.

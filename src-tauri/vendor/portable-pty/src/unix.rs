@@ -284,6 +284,10 @@ impl PtyFd {
                         }
                     }
 
+                    // Before the fds are closed: std reports a failure here through its own
+                    // pipe, so a child that cannot join its cgroup fails the spawn.
+                    mark.join()?;
+
                     close_random_fds();
 
                     if let Some(mask) = configured_umask {
@@ -322,8 +326,6 @@ mod mark {
         None,
         #[cfg(target_os = "linux")]
         Cgroup(std::ffi::CString),
-        #[cfg(target_os = "linux")]
-        Subreaper,
         #[cfg(target_os = "macos")]
         Disclaim(Box<Disclaim>),
     }
@@ -350,8 +352,6 @@ mod mark {
                             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
                     )
                 }
-                #[cfg(target_os = "linux")]
-                Some(InheritedMark::Subreaper) => Kind::Subreaper,
                 #[cfg(target_os = "macos")]
                 Some(InheritedMark::DisclaimResponsibility) => {
                     Kind::Disclaim(Box::new(Disclaim::new(builder, cmd)?))
@@ -366,43 +366,37 @@ mod mark {
             }))
         }
 
-        /// Takes the mark. Runs between fork and exec.
-        pub(super) fn apply(&self) -> io::Result<()> {
-            match &self.0 {
-                Kind::None => Ok(()),
-                #[cfg(target_os = "linux")]
-                Kind::Cgroup(procs) => {
-                    // SAFETY: open, write and close are async-signal-safe; `procs` is a valid
-                    // NUL-terminated path owned by `self`.
-                    let joined = unsafe {
-                        let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-                        let written = fd >= 0 && libc::write(fd, b"0".as_ptr().cast(), 1) == 1;
-                        if fd >= 0 {
-                            libc::close(fd);
-                        }
-                        written
-                    };
-                    if joined {
-                        Ok(())
-                    } else {
-                        subreaper()
+        /// Joins the mark's cgroup (Linux). Runs between fork and exec, while std's error pipe
+        /// is still open.
+        pub(super) fn join(&self) -> io::Result<()> {
+            #[cfg(target_os = "linux")]
+            if let Kind::Cgroup(procs) = &self.0 {
+                // SAFETY: open, write and close are async-signal-safe; `procs` is a valid
+                // NUL-terminated path owned by `self`.
+                let joined = unsafe {
+                    let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                    let written = fd >= 0 && libc::write(fd, b"0".as_ptr().cast(), 1) == 1;
+                    if fd >= 0 {
+                        libc::close(fd);
                     }
+                    written
+                };
+                // A child that could not join runs unmarked: refuse it rather than start it.
+                if !joined {
+                    return Err(io::Error::from_raw_os_error(libc::EPERM));
                 }
-                #[cfg(target_os = "linux")]
-                Kind::Subreaper => subreaper(),
-                #[cfg(target_os = "macos")]
-                Kind::Disclaim(disclaim) => disclaim.exec(),
             }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn subreaper() -> io::Result<()> {
-        // SAFETY: prctl is a plain syscall, async-signal-safe.
-        if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } == 0 {
             Ok(())
-        } else {
-            Err(io::Error::last_os_error())
+        }
+
+        /// Takes the rest of the mark, last before exec: on macOS it replaces this process with
+        /// the program. Runs between fork and exec.
+        pub(super) fn apply(&self) -> io::Result<()> {
+            #[cfg(target_os = "macos")]
+            if let Kind::Disclaim(disclaim) = &self.0 {
+                return disclaim.exec();
+            }
+            Ok(())
         }
     }
 
