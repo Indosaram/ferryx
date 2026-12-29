@@ -523,7 +523,7 @@ describe("MobileChatComposer", () => {
     writeMailLanguageOverride("ko");
     try {
       render(<MobileChatComposer onSend={vi.fn()} queuedMessages={rows} />);
-      expect(screen.getByTestId("queued-follow-up-q1")).toHaveTextContent("패널을 열어 확인하세요");
+      expect(screen.getByTestId("queued-follow-up-q1")).toHaveTextContent("터미널을 열어 확인하세요");
       expect(screen.getByTestId("queued-follow-up-q2")).toHaveTextContent("보내지 않고");
     } finally {
       writeMailLanguageOverride(null);

@@ -940,7 +940,7 @@ describe("session triage", () => {
     const unrecognised = deliveryPill({ state: "queued", reason: "SCREEN_UNRECOGNIZED" });
     expect(unrecognised.label).not.toMatch(/screen_unrecognized/i);
     expect(unrecognised.label).toContain("open the pane");
-    expect(deliveryPill({ state: "queued", reason: "SCREEN_UNRECOGNIZED" }, "ko").label).toContain("패널을 열어");
+    expect(deliveryPill({ state: "queued", reason: "SCREEN_UNRECOGNIZED" }, "ko").label).toContain("터미널을 열어");
     expect(deliveryPill({ state: "queued", reason: "SOME_NEW_REASON" }).label).toBe("queued(waiting)");
     // A pane with no agent refuses outright; that is not a wait.
     expect(deliveryPill(deliveryStateOfRefusal("NO_AGENT", "start an agent first")).tone).toBe("failed");

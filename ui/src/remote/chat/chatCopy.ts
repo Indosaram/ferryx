@@ -104,7 +104,7 @@ export const CHAT_COPY = localized<typeof CHAT_EN>({
     yourAnswer: "내 답변",
     theAgent: "에이전트",
     queuedOpen: (name) => `그동안 ${name} 작업은 계속됩니다. 여기서 답하세요. 답하거나 닫을 때까지 이 질문이 터미널 입력을 차지합니다.`,
-    queuedCollapsed: (name) => `그동안 ${name} 작업은 계속됩니다. 여기서 답하세요. 메시지 입력창은 계속 ${target}에게 보냅니다.`,
+    queuedCollapsed: (name, target) => `그동안 ${name} 작업은 계속됩니다. 여기서 답하세요. 메시지 입력창은 계속 ${target}에게 보냅니다.`,
     hintNumbers: "고를 번호를 입력하세요. 예: 1 3",
     hintReply: "답변을 입력하세요…",
     hintRangeOwn: (range) => `${range} 중에서 고르거나 직접 답변을 입력하세요…`,
