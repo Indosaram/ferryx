@@ -2141,6 +2141,7 @@ export function createLayoutSyncLoop({
       const sent = savedUnanswered(layout);
       if (sent) {
         recordOwn(layout, sent);
+        if (place) placeLater(PLACEMENT_RETRY_MS);
         return;
       }
       // Another writer got there first: re-apply this window's changes onto its document.

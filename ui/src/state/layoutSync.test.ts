@@ -1560,6 +1560,48 @@ describe("layouts that converge", () => {
     one.loop.stop();
   });
 
+  it("gives a phone's pane one tab when it is looked for before a saved write is known", async () => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [paneTab("a")] });
+    const running = new Set(["a", "b"]);
+    const list = listingOf(owner, running);
+    const ownerSessions = async () => {
+      const listing = list(true);
+      return { ...listing, rows: listing.rows.map((item) => ({ ...item, unclaimed: item.sessionId === "phone" })) };
+    };
+    const direct = owner.transport();
+    let isLosing = false;
+    const conflicts: boolean[] = [];
+    const transport = {
+      get: async (after: number | null) => {
+        const doc = await direct.get(after);
+        // No read tells the window that its write was saved.
+        return isLosing ? new Promise<never>(() => {}) : doc;
+      },
+      put: async (base: number, tabs: SharedTab[]) => {
+        const answer = await direct.put(base, tabs);
+        conflicts.push(answer.conflict);
+        if (conflicts.length === 1) throw Object.assign(new Error("answer lost"), { code: "TIMEOUT" });
+        return answer;
+      },
+    };
+    const window = windowOn(owner, [paneTab("a")], undefined, { transport, ownerSessions, placesTabless: () => true });
+    void window.loop.start();
+    // The first look finds nothing.
+    await vi.advanceTimersByTimeAsync(15_000);
+    isLosing = true;
+    window.edit([paneTab("a"), paneTab("b")]);
+    await vi.advanceTimersByTimeAsync(900);
+    expect(conflicts).toEqual([false]);
+    running.add("phone");
+    window.loop.panesChanged();
+    await settle();
+    expect(conflicts[1]).toBe(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(owner.stored().tabs.map((tab) => tab.id)).toEqual(["tab-a", "tab-b", "tab:owner-phone"]);
+    expect(window.shown.tabs).toEqual(owner.stored().tabs);
+    window.loop.stop();
+  });
+
   it("places a pane no list could name once, but neither a closed one nor one another window is opening", async () => {
     const owner = ownerMock();
     const running = new Set(["a", "closing", "phone"]);
