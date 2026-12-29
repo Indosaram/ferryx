@@ -662,8 +662,8 @@ pub(super) async fn passed_on(
     )
     .bind(fallback.note())
     .bind(&row.request_id)
-        .execute(&mut *conn)
-        .await?;
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
