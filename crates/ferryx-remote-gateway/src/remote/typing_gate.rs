@@ -11,9 +11,10 @@
 use super::*;
 
 use crate::agent_control::delivery::{
-    pane_verdict, GateRefusal, PaneOccupant, PaneVerdict, Rederived, TypingMode,
+    pane_verdict, GateRefusal, PaneOccupant, PaneVerdict, TypingMode,
 };
 use crate::daemon::protocol::AgentStateOrigin;
+use ferryx_agent_control::delivery::Rederived;
 use ferryx_terminal::session_lifecycle::SessionProcessState;
 
 /// Who holds `session_id` now, as this daemon knows it. `named_registry` is the agent a caller

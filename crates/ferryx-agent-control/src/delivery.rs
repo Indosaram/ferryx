@@ -461,25 +461,30 @@ pub enum Rederived {
     Unreadable,
 }
 
-/// Whether `session_id` has read busy past [`REDERIVE_BOUND`]: its newest uncovered input and,
-/// when it reports working, that report are both at least that old, and no prompt is open.
-pub fn busy_past_bound(bus: &AgentEventBus, session_id: &str) -> bool {
-    let Some(reading) = bus.latest(session_id) else {
-        return false;
-    };
+/// How long until `session_id` has read busy for [`REDERIVE_BOUND`]: its newest uncovered input
+/// and, when it reports working, that report both that old. `None` while a prompt is open (the
+/// gate keeps that hold) or nothing was read.
+pub fn rederive_due_in(bus: &AgentEventBus, session_id: &str) -> Option<Duration> {
+    let reading = bus.latest(session_id)?;
     if reading.prompt_id.is_some() || reading.state == AgentControlState::Blocked {
-        return false;
+        return None;
     }
-    if bus
+    let input_left = bus
         .input_awaiting(session_id)
-        .is_some_and(|(_, at)| at.elapsed() < REDERIVE_BOUND)
-    {
-        return false;
-    }
-    let bound = i64::try_from(REDERIVE_BOUND.as_millis()).unwrap_or(i64::MAX);
-    let now = bus.lease_deadline(0);
-    reading.state == AgentControlState::Idle
-        || now.saturating_sub(reading.state_since_ms.unwrap_or(now)) >= bound
+        .map_or(Duration::ZERO, |(_, at)| REDERIVE_BOUND.saturating_sub(at.elapsed()));
+    let report_left = if reading.state == AgentControlState::Idle {
+        Duration::ZERO
+    } else {
+        let now = bus.lease_deadline(0);
+        let age = now.saturating_sub(reading.state_since_ms.unwrap_or(now));
+        REDERIVE_BOUND.saturating_sub(Duration::from_millis(u64::try_from(age).unwrap_or(0)))
+    };
+    Some(input_left.max(report_left))
+}
+
+/// Whether `session_id` has read busy past [`REDERIVE_BOUND`] ([`rederive_due_in`] is zero).
+pub fn busy_past_bound(bus: &AgentEventBus, session_id: &str) -> bool {
+    rederive_due_in(bus, session_id) == Some(Duration::ZERO)
 }
 
 /// The `refusalCode` of a pane that was gone.

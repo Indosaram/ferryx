@@ -2647,11 +2647,11 @@ impl crate::agent_control::send_queue::SendDispatcher for DaemonSendDispatcher {
     fn rederive_busy(
         &self,
         session_id: String,
-    ) -> futures_util::future::BoxFuture<'static, crate::agent_control::delivery::Rederived> {
+    ) -> futures_util::future::BoxFuture<'static, ferryx_agent_control::delivery::Rederived> {
         let state = self.state.upgrade();
         Box::pin(async move {
             let Some(state) = state else {
-                return crate::agent_control::delivery::Rederived::Held;
+                return ferryx_agent_control::delivery::Rederived::Held;
             };
             let registry = state
                 .machine_services
