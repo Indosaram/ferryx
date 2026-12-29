@@ -245,6 +245,7 @@ async fn every_forwarding_table_row_is_sent_to_the_holder_exactly_once() {
             agent_control(
                 Some(&pro()),
                 AgentControlOp::Send {
+                    expected_conversation_id: None,
                     session_id: "s9".into(),
                     text: "go".into(),
                     request_id: None,
@@ -538,6 +539,7 @@ async fn team_triage_and_draft_clear_of_a_holder_pane_reach_the_holder_once() {
         json!({ "op": "clearUnknownDraft", "requestId": "c1", "sessionId": "s9", "draftRequestId": "d1" }),
     );
     let send = AgentControlOp::Send {
+        expected_conversation_id: None,
         session_id: "s9".into(),
         text: "carry on".into(),
         request_id: Some("t2".into()),
@@ -944,6 +946,7 @@ async fn pane_reads_to_an_outdated_holder_take_the_agent_control_path() {
             "PAIRED_HOST_CAPABILITY_UNAVAILABLE",
         )));
     let send = AgentControlOp::Send {
+        expected_conversation_id: None,
         session_id: "s9".into(),
         text: "go".into(),
         request_id: Some("t1".into()),

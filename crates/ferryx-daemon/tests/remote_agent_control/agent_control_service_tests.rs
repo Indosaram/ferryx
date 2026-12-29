@@ -3044,6 +3044,7 @@ async fn a_person_who_just_typed_blocks_supervisor_input() {
     let error = handle(
         &state,
         AgentControlOp::Send {
+            expected_conversation_id: None,
             session_id: session_id.to_string(),
             text: "echo hi".into(),
             request_id: Some("human-1".into()),
@@ -3137,6 +3138,7 @@ async fn an_outcome_unknown_send_is_not_retried() {
         .fail_writes
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let op = AgentControlOp::Send {
+        expected_conversation_id: None,
         session_id: session_id.to_string(),
         text: "echo hi".into(),
         request_id: Some("unknown-1".into()),
@@ -3188,6 +3190,7 @@ async fn a_revoked_authorizer_types_nothing() {
     let error = handle_as(
         &state,
         AgentControlOp::Send {
+            expected_conversation_id: None,
             session_id: session_id.to_string(),
             text: "echo hi".into(),
             request_id: Some("revoked-1".into()),
@@ -3235,6 +3238,7 @@ async fn a_disabled_policy_refuses_injection() {
     );
     let send = |request_id: &str| {
         Ok(Json(SendBody {
+            expected_conversation_id: None,
             text: "echo hi".into(),
             request_id: Some(request_id.into()),
             observe_ms: None,
@@ -3299,6 +3303,7 @@ fn supervisor(
 
 fn send_op(session_id: &str, request_id: &str) -> AgentControlOp {
     AgentControlOp::Send {
+        expected_conversation_id: None,
         session_id: session_id.to_string(),
         text: "echo hi".into(),
         request_id: Some(request_id.into()),
@@ -3444,6 +3449,7 @@ async fn a_paired_send_with_a_stale_fence_is_refused_before_typing() {
         headers.clone(),
         AxumPath(session_id.to_string()),
         Ok(Json(SendBody {
+            expected_conversation_id: None,
             text: "echo hi".into(),
             request_id: Some("paired-stale".into()),
             observe_ms: None,
@@ -3511,6 +3517,7 @@ async fn a_paired_send_with_a_stale_fence_is_refused_before_typing() {
         headers.clone(),
         AxumPath(session_id.to_string()),
         Ok(Json(SendBody {
+            expected_conversation_id: None,
             text: "echo hi".into(),
             request_id: Some("paired-malformed".into()),
             observe_ms: None,
@@ -3540,6 +3547,7 @@ async fn a_paired_send_with_a_stale_fence_is_refused_before_typing() {
         headers,
         AxumPath(session_id.to_string()),
         Ok(Json(SendBody {
+            expected_conversation_id: None,
             text: "echo hi".into(),
             request_id: Some("paired-manual".into()),
             observe_ms: None,

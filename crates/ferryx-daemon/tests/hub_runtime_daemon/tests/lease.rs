@@ -395,6 +395,7 @@ async fn an_observation_is_attributed_to_the_calling_devices_paired_host() {
     let (launch, _) = test_launch(pool.clone(), HubConfig::default(), &effects);
     publish_hub(&launch, &Arc::new(tokio::sync::Mutex::new(None)));
     let op = AgentControlOp::Send {
+        expected_conversation_id: None,
         session_id: "pane-1".into(),
         text: "please also fix the docs".into(),
         request_id: Some("lane-ledger-owner-msg9".into()),
@@ -635,6 +636,7 @@ async fn forwarded_keystrokes_and_input_match_the_lane_of_the_senders_host() {
     );
 
     let op = AgentControlOp::Send {
+        expected_conversation_id: None,
         session_id: "pane-1".into(),
         text: "please also fix the docs".into(),
         request_id: Some("lane-ledger-owner-msg9".into()),
