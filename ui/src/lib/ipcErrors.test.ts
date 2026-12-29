@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { StructuredIpcError } from "./types";
 import { supervisorErrorMessage, worktreeErrorMessage } from "./ipcErrors";
 import { holderFailureOf } from "../components/supervisorPanel/HolderBanner";
+import { writeMailLanguageOverride } from "../mail/app/i18n/language";
 
 function error(code: string, message: string): StructuredIpcError {
   return { code, message, details: {} };
@@ -104,5 +105,23 @@ describe("supervisorErrorMessage", () => {
 
   it("keeps the backend's message for any other code, never parsing it", () => {
     expect(supervisorErrorMessage(error("FORBIDDEN", "SUPERVISOR_OWNED: text only"))).toBe("SUPERVISOR_OWNED: text only");
+  });
+});
+
+describe("supervisorErrorMessage in Korean", () => {
+  it("says a known code in Korean and never shows backend prose for an unknown one", () => {
+    writeMailLanguageOverride("ko");
+    try {
+      expect(supervisorErrorMessage(error("MHC_NOT_RUNNING", "raw"))).toBe("수퍼바이저가 다시 시작하는 중입니다. 잠시 후 다시 보내세요.");
+      expect(supervisorErrorMessage(error("MHC_SOMETHING_NEW", "raw"))).toContain("수퍼바이저 에이전트");
+      expect(supervisorErrorMessage(error("SOMETHING_UNKNOWN", "raw backend text"))).toBe(
+        "수퍼바이저가 요청을 처리하지 못했습니다. 잠시 후 다시 시도하세요.",
+      );
+      // A code with only an English sentence keeps it.
+      expect(supervisorErrorMessage(error("SUPERVISOR_OWNED", "raw"))).toBe("The supervisor already runs this session.");
+    } finally {
+      writeMailLanguageOverride(null);
+    }
+    expect(supervisorErrorMessage(error("SOMETHING_UNKNOWN", "raw backend text"))).toBe("raw backend text");
   });
 });

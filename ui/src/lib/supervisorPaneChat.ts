@@ -14,6 +14,7 @@ import { DRAFT_KEY_PREFIX, SUPERVISOR_HELD } from "../remote/chat/composer/draft
 import { REFERENCE_DRAFT_STORAGE_PREFIX, referenceDrafts } from "../remote/chat/referenceDraft";
 import { REFERENCE_ALLOWED_MEDIA_TYPES, ReferenceFileError, referenceMediaTypeLabel } from "../remote/chat/referenceFiles";
 import type { ReferenceFileReceipt, ReferenceFileStagePayload } from "../remote/chat/referenceTypes";
+import { resolveMailLanguage } from "../mail/app/i18n/language";
 import { desktopChatReply } from "./desktopChatIpc";
 import { DESKTOP_CHAT_FILE_CAPABILITY, type DesktopChatFileStaging } from "./desktopChatLane";
 import { ATTACHMENT_UNREFERENCED_TTL_MS, type AttachmentMediaType, type ScopeErrorCode } from "./scopedContracts";
@@ -650,8 +651,11 @@ const SURFACES: Readonly<Record<string, string>> = {
   discord: "Discord",
 };
 
+/** The surfaces whose name is a word, in Korean; the rest are names and stay as they are. */
+const SURFACES_KO: Readonly<Record<string, string>> = { desktop: "앱", phone: "휴대폰" };
+
 export function originLabel(surface: string): string {
-  return SURFACES[surface] ?? surface;
+  return (resolveMailLanguage() === "ko" ? SURFACES_KO[surface] : undefined) ?? SURFACES[surface] ?? surface;
 }
 
 /** The records behind each row the hub typed, in order. A row without a request id gets none. */
