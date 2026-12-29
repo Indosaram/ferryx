@@ -149,12 +149,14 @@ describe("shell replacement", () => {
       expect(spawn).not.toHaveBeenCalled();
     });
 
-    it("starts a new shell without asking after a recorded end", async () => {
-      const adopt = vi.fn(async () => live);
-      const { result, spawn } = start({ adopt }, pane({ recoveryState: { phase: "exited", reason: "remote_session_gone" } }));
-      await result;
-      expect(adopt).not.toHaveBeenCalled();
-      expect(spawn).toHaveBeenCalledTimes(1);
+    it.each<Partial<TerminalSession>>([
+      { recoveryState: { phase: "exited", reason: "remote_session_gone" } },
+      { remoteConnectionState: "expired" },
+      { backendSessionId: "standby:pane" },
+    ])("asks for a running terminal after a recorded end too (%o)", async (ended) => {
+      const { result, spawn } = start({ adopt: async () => live }, pane(ended));
+      await expect(result).resolves.toBe(live);
+      expect(spawn).not.toHaveBeenCalled();
     });
 
     it("gives one running terminal to one of two panes", async () => {

@@ -24,6 +24,7 @@ fn record(session_id: &str) -> PaneRecord {
         remove_panes: false,
         tab: None,
         unclaimed: false,
+        awaited_since_ms: None,
         account_id: None,
         client_request_id: format!("request-{session_id}"),
         processes: vec![PaneProcess {

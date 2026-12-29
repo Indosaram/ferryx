@@ -760,6 +760,16 @@ mod spawned {
         assert!(row("phone").unclaimed);
         recorder.stage_spawned(pane("phone"), None);
         assert!(row("phone").unclaimed, "a restore keeps it");
+
+        // The desktop that opened a pane died before it named it: after its time any may show it.
+        recorder.stage_spawned(pane("orphan"), None);
+        assert!(!row("orphan").unclaimed);
+        let mut record = recorder.get("orphan").unwrap();
+        record.awaited_since_ms = record.awaited_since_ms.map(|since| since - TAB_GRACE_MS);
+        recorder.stage(record);
+        assert!(row("orphan").unclaimed);
+        recorder.stage_spawned(pane("orphan"), None);
+        assert!(row("orphan").unclaimed, "a restore does not start its time again");
     }
 
     #[tokio::test]

@@ -248,7 +248,7 @@ export type PaneContinuity = {
   reason?: string | null;
   /** The workspace whose layouts have to show this running pane, which no layout ever named. */
   awaitsTabIn?: string | null;
-  /** With `awaitsTabIn`: no desktop opened the pane, so any may give it a tab at once. */
+  /** With `awaitsTabIn`: no desktop opened the pane, or the one that did had its time, so any may show it. */
   unclaimed?: boolean;
   /** A supervisor started this pane for its own work. */
   background?: boolean;

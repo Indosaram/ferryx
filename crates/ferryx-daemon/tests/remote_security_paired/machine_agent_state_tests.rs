@@ -3086,8 +3086,17 @@ async fn removal_of_another_desktops_session(first_in_control: bool, reattached:
                 .session_service()
                 .durable_ssh_panes_for_test()
                 .is_empty());
-            let named = reattach(&viewer, descriptor, Some(ssh_id.clone())).await?;
+            let named = reattach(&viewer, descriptor.clone(), Some(ssh_id.clone())).await?;
             assert_eq!(unnamed, named);
+            // A project that overlaps this one never takes the pane from it.
+            reattach(&viewer, descriptor, Some("ssh:overlapping".into())).await?;
+            let sessions = viewer.session_service();
+            for recorded in [
+                sessions.durable_ssh_panes_for_test(),
+                sessions.adopted_ssh_panes_for_test(),
+            ] {
+                assert_eq!(recorded.get(&named), Some(&ssh_id));
+            }
             named
         } else {
             let shown = viewer
@@ -5114,6 +5123,7 @@ fn processless_record(
         remove_panes: false,
         tab: None,
         unclaimed: false,
+        awaited_since_ms: None,
         account_id: None,
         client_request_id: format!("{session_id}-request"),
         processes: Vec::new(),

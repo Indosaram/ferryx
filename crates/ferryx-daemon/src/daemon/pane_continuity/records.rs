@@ -39,6 +39,10 @@ const SYNC_FALLBACK: Duration = Duration::from_secs(60);
 const FIRST_RETRY: Duration = Duration::from_millis(200);
 const MAX_RETRY: Duration = Duration::from_secs(30);
 
+/// How long the desktop that opened a pane has to name it in a layout before any may show it. The
+/// desktops wait as long (`PLACEMENT_GRACE_MS` in `layoutSync.ts`).
+const TAB_GRACE_MS: u64 = 10_000;
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -125,6 +129,7 @@ impl SpawnedPane<'_> {
             client_request_id: self.client_request_id.to_string(),
             tab: None,
             unclaimed: false,
+            awaited_since_ms: None,
             processes: self.pid.map(process_of).into_iter().collect(),
             state: PaneState::Running,
             continuity: self
@@ -563,6 +568,9 @@ impl PaneRecorder {
             },
             |replaced| replaced.unclaimed,
         );
+        record.awaited_since_ms = replaced
+            .as_ref()
+            .map_or_else(|| Some(now_ms()), |replaced| replaced.awaited_since_ms);
         record.tab = match replaced {
             Some(replaced) => replaced.tab,
             None if opener == Some(SessionOpener::Supervisor) || is_background(&record) => {
@@ -1157,7 +1165,12 @@ impl DaemonSessionService {
             owned: saved && restorable,
             recovered_from: record.recovered_from,
             awaits_tab_in: (awaited && !background).then_some(record.workspace_id),
-            unclaimed: awaited && !background && record.unclaimed,
+            unclaimed: awaited
+                && !background
+                && (record.unclaimed
+                    || record
+                        .awaited_since_ms
+                        .is_none_or(|since| now_ms().saturating_sub(since) >= TAB_GRACE_MS)),
             background,
             may_return: None,
             reason: if saved {

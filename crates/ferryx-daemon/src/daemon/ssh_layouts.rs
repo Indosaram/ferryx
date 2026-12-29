@@ -885,6 +885,7 @@ impl DaemonSessionService {
         self.record_ssh_pane_project(id, workspace_id).await
     }
 
+    /// A pane of one project stays there when an overlapping one attaches to it as well.
     async fn record_ssh_pane_project(&self, id: &str, workspace_id: &str) -> Result<(), IpcError> {
         let (panes, pane, workspace) = (
             self.paired_ssh_panes_path(),
@@ -892,20 +893,20 @@ impl DaemonSessionService {
             workspace_id.to_owned(),
         );
         let adopted = self.adopted_ssh_panes_path();
-        ferryx_foundation::blocking::run_blocking(move || {
-            let record = || -> Result<(), String> {
+        let project = ferryx_foundation::blocking::run_blocking(move || {
+            let record = || -> Result<String, String> {
                 // A pane with a record but no mark is one this desktop created. The mark goes
                 // first: a crash in between must not leave the pane looking like its own.
                 if !super::paired_ssh_panes::load(&panes)?.contains_key(&pane) {
                     super::paired_ssh_panes::insert(&adopted, &pane, &workspace)?;
                 }
-                super::paired_ssh_panes::insert(&panes, &pane, &workspace)
+                super::paired_ssh_panes::link(&panes, &pane, &workspace)
             };
             record().map_err(IpcError::internal)
         })
         .await?;
         self.session_router
-            .register_workspace(id, workspace_id, Some(self.ssh_store_path.clone()));
+            .register_workspace(id, &project, Some(self.ssh_store_path.clone()));
         Ok(())
     }
 

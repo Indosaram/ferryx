@@ -28,6 +28,18 @@ pub fn insert(path: &Path, session_id: &str, workspace_id: &str) -> Result<(), S
     })
 }
 
+/// Ties a pane to a project unless it belongs to one already, and returns the project it is in.
+pub fn link(path: &Path, session_id: &str, workspace_id: &str) -> Result<String, String> {
+    let mut owner = workspace_id.to_owned();
+    update(path, |panes| {
+        owner = panes
+            .entry(session_id.to_owned())
+            .or_insert_with(|| workspace_id.to_owned())
+            .clone();
+    })?;
+    Ok(owner)
+}
+
 pub fn remove(path: &Path, session_id: &str) -> Result<(), String> {
     update(path, |panes| {
         panes.remove(session_id);

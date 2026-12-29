@@ -24,7 +24,7 @@ export type ShellReplacementDependencies = {
   close?: (backendSessionId: string) => Promise<void>;
   persist?: (result: SpawnTerminalResult, localSession: TerminalSession) => void | Promise<void>;
   createRequestId?: () => string;
-  /** Attaches to a terminal of the pane's worktree that no pane shows; null when there is none. */
+  /** Attaches to the terminal the pane should show instead of a new shell; null when there is none. */
   adopt?: (pane: TerminalSession, claim: (backendSessionId: string) => boolean) => Promise<SpawnTerminalResult | null>;
 };
 
@@ -41,10 +41,10 @@ const inFlightReplacements = new Map<string, Promise<SpawnTerminalResult>>();
 /** Running terminals that a replacement is attaching to, so that two panes never take the same one. */
 const adopting = new Set<string>();
 
-/** Whether a terminal may run for this SSH pane that it does not know: its start failed or was never confirmed. */
+/** Whether an SSH pane holds no terminal, so that one may run which it does not know. */
 function mayHaveUnknownTerminal(session: TerminalSession): boolean {
-  return isRemoteWorkspaceId(session.workspaceId) && session.backendSessionId === null &&
-    session.recoveryState?.phase !== "exited" && session.remoteConnectionState !== "expired";
+  return isRemoteWorkspaceId(session.workspaceId) &&
+    (session.backendSessionId === null || isStandbyBackendSessionId(session.backendSessionId));
 }
 
 function invalidReplacement(message: string): StructuredIpcError {

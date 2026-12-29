@@ -121,7 +121,7 @@ describe("closeUnusedSession", () => {
 
     function serve(answer: {
       capabilities?: string[]; shown?: string | null; owner?: string | null; revision?: number; completeness?: string;
-      sessions?: { id: string; cwd: string; continuity?: object }[];
+      sessions?: { id: string; cwd: string; running?: boolean; continuity?: object }[];
     }) {
       const { capabilities = ["layoutSyncV1"], shown = null, owner = "owner-late", revision = 1, completeness = "complete", sessions = [] } = answer;
       ipc.invoke.mockImplementation(async (command: string, args: { request: { hostId: string; generation: string; operation: { kind: string } } }) => {
@@ -130,9 +130,9 @@ describe("closeUnusedSession", () => {
         const result = operation.kind === "capabilities"
           ? { kind: "capabilities", data: { ...fixtures.find((row) => row.kind === "capabilities")?.value, machineId, capabilities } }
           : operation.kind === "sessions"
-          ? { kind: "sessions", data: { revision: "1", completeness, unavailableWorkspaceIds: [], sessions: sessions.map(({ id, cwd, continuity }) => ({
+          ? { kind: "sessions", data: { revision: "1", completeness, unavailableWorkspaceIds: [], sessions: sessions.map(({ id, cwd, running = true, continuity }) => ({
               target: { machineId, daemonEpoch: "7", sessionId: id }, workspaceId: "project-a", worktree: null, cwd, cols: 80, rows: 24,
-              running: true, providerSession: null, startSequence: "0", endSequence: "0", ...(continuity ? { continuity } : {}),
+              running, providerSession: null, startSequence: "0", endSequence: "0", ...(continuity ? { continuity } : {}),
             })) } }
           : { kind: "layout", data: { ...layout(shown), revision } };
         return { hostId: target, generation, result };
@@ -187,7 +187,8 @@ describe("closeUnusedSession", () => {
       function connect(answer: Parameters<typeof serve>[0], linked = true) {
         serve(answer);
         const operate = ipc.invoke.getMockImplementation()!;
-        ipc.invoke.mockImplementation(async (command: string, args: { descriptor: { target: { sessionId: string } } }) => {
+        ipc.invoke.mockImplementation(async (command: string, args: { sessionId: string; descriptor: { target: { sessionId: string } } }) => {
+          if (command === "cmd_paired_session_owner") return args.sessionId.replace("daemon-session:", "");
           if (command === "paired_host_list") return linked ? [{ hostId, generation: "7", sshHostId: "server" }] : [];
           if (command === "cmd_paired_terminal_reattach") return `daemon-session:${args.descriptor.target.sessionId}`;
           if (command === "paired_host_operation") return operate(command, args);
@@ -197,57 +198,81 @@ describe("closeUnusedSession", () => {
         vi.mocked(layoutGetCurrent).mockResolvedValue(layout(null));
         setEffectiveProjects([{ workspaceId: sshWorkspace, repoRoot: "/repo", target: { kind: "ssh", hostId: "server" } }]);
       }
-      const adopt = (shown: Record<string, TerminalSession> = {}, tabId?: string) => adoptUnshownTerminal(
-        { workspaceId: sshWorkspace, worktree: null, worktreePath: "/repo" },
-        { worktreePaths: ["/repo"], tabId, getSessions: () => shown, claim: () => true },
+      const adopt = (sessions: Record<string, TerminalSession> = {}, lastBackendSessionId: string | null = null) => adoptUnshownTerminal(
+        { id: "asking", workspaceId: sshWorkspace, worktree: null, worktreePath: "/repo", lastBackendSessionId },
+        { worktreePaths: ["/repo"], at: { tabId: "tab", leafId: "two" }, getSessions: () => sessions, claim: () => true },
       );
-      /** The documents as another desktop left them when the terminals had been listed. */
-      function publishAfterListing(documents: { worktree?: string; workspace?: string }) {
-        vi.mocked(layoutGetCurrent).mockImplementation(async (_workspaceId, worktreeKey) => {
-          const hasListed = ipc.invoke.mock.calls.some(([, args]) => args?.request?.operation?.kind === "sessions");
-          return layout((hasListed && (worktreeKey ? documents.worktree : documents.workspace)) || null);
-        });
-      }
+      const proxy = (id: string) => `daemon-session:${id}`;
+      const otherPane = (overrides: Partial<TerminalSession>) =>
+        ({ other: { id: "other", workspaceId: sshWorkspace, backendSessionId: null, lifecycle: "running", ...overrides } as TerminalSession });
+      const awaited = { state: "none", owned: true, awaitsTabIn: "project-a" };
+      const own = { id: "own", cwd: "/repo" };
+      const restored = { id: "again", cwd: "/repo", continuity: { state: "restored", owned: true, recoveredFrom: "own" } };
+      const restoring = { id: "own", cwd: "/repo", running: false, continuity: { state: "restoring", owned: true } };
+      const elsewhere = { ...layout(proxy("here")), tabs: layout(proxy("here")).tabs.map((tab) => ({ ...tab, id: "another-tab" })) };
+      type Row = NonNullable<Parameters<typeof serve>[0]["sessions"]>[number];
+      type Cell = {
+        last?: string; rows: Row[]; document?: SharedLayout; workspaceDocument?: SharedLayout; neighbour?: SharedLayout;
+        sessions?: Record<string, TerminalSession>; partial?: boolean; noFerryx?: boolean; then: string;
+      };
+      const shell = "start a shell";
+      const wait = "TERMINAL_STILL_STARTING";
+      const unknown = "WORKTREE_PANES_UNKNOWN";
 
-      it("attaches to a terminal of the worktree that no pane shows", async () => {
+      it.each<[string, Cell]>([
+        ["its own terminal runs", { last: "own", rows: [here, own], then: "own" }],
+        ["its own terminal runs and the document shows it here", { last: "own", rows: [own], document: layout(proxy("own")), then: "own" }],
+        ["its own terminal was never named", { last: "own", rows: [{ ...own, continuity: awaited }], then: "own" }],
+        ["its own terminal works in another folder", { last: "own", rows: [{ ...own, cwd: "/other" }], then: "own" }],
+        ["its own terminal was restored under a new id", { last: "own", rows: [restored], then: "again" }],
+        ["its own terminal runs in an incomplete list", { last: "own", rows: [own], partial: true, then: "own" }],
+        ["its own terminal is being restored", { last: "own", rows: [restoring, here], then: wait }],
+        ["its own terminal is shown by another pane", { last: "own", rows: [own], sessions: otherPane({ backendSessionId: proxy("own") }), then: shell }],
+        ["its own terminal ended", { last: "own", rows: [{ ...own, running: false }], then: shell }],
+        ["its own terminal is gone", { last: "own", rows: [], then: shell }],
+        ["its own terminal ended and another one is lost", { last: "own", rows: [here], then: "here" }],
+        ["its own terminal is missing from an incomplete list", { last: "own", rows: [here], partial: true, then: unknown }],
+        ["its own terminal was on a server without Ferryx", { last: "own", rows: [own], noFerryx: true, then: shell }],
+        ["the document shows a terminal in its place", { rows: [here, own], document: layout(proxy("own")), then: "own" }],
+        ["the document of the worktree names it elsewhere", { rows: [here], document: elsewhere, then: shell }],
+        ["the document of the workspace names it elsewhere", { rows: [here], workspaceDocument: elsewhere, then: shell }],
+        ["the document names it while it had no process", {
+          rows: [here], document: { ...elsewhere, tabs: layout(`ssh-pending:${hostId.length}:${hostId}here`).tabs.map((tab) => ({ ...tab, id: "another-tab" })) }, then: shell,
+        }],
+        ["an overlapping project shows it", { rows: [here], neighbour: elsewhere, then: shell }],
+        ["another pane here shows it", { rows: [here], sessions: otherPane({ backendSessionId: proxy("here") }), then: shell }],
+        ["another pane here had it last", { rows: [here], sessions: otherPane({ lastBackendSessionId: proxy("here") }), then: shell }],
+        ["its desktop may still name it", { rows: [{ ...here, continuity: awaited }], then: wait }],
+        ["its desktop never named it", { rows: [{ ...here, continuity: { ...awaited, unclaimed: true } }], then: "here" }],
+        ["a lost one runs beside one just opened", { rows: [{ ...own, continuity: awaited }, here], then: "here" }],
+        ["nobody shows it", { rows: [here], then: "here" }],
+        ["a supervisor runs it", { rows: [{ ...here, continuity: { state: "none", owned: true, background: true } }], then: shell }],
+        ["nothing runs", { rows: [], then: shell }],
+        ["the list is incomplete", { rows: [here], partial: true, then: unknown }],
+        ["the server has no Ferryx", { rows: [here], noFerryx: true, then: shell }],
+      ])("Retry when %s", async (_name, cell) => {
+        connect({ ...listed, sessions: cell.rows, completeness: cell.partial ? "partial" : "complete" }, !cell.noFerryx);
+        setEffectiveProjects([sshWorkspace, ...(cell.neighbour ? ["ssh:overlapping"] : [])].map((workspaceId) =>
+          ({ workspaceId, repoRoot: workspaceId === sshWorkspace ? "/repo" : "/", target: { kind: "ssh", hostId: "server" } })));
+        // Another desktop publishes while this one asks: only what is read after the list counts.
+        vi.mocked(layoutGetCurrent).mockImplementation(async (workspaceId, worktreeKey) => {
+          const hasListed = ipc.invoke.mock.calls.some(([, args]) => args?.request?.operation?.kind === "sessions");
+          const document = workspaceId !== sshWorkspace ? cell.neighbour : worktreeKey ? cell.document : cell.workspaceDocument;
+          return (hasListed && document) || layout(null);
+        });
+        const outcome = await adopt(cell.sessions, cell.last ? proxy(cell.last) : null)
+          .then((taken) => taken?.sessionId ?? shell, (error: { code: string }) => error.code);
+        const isTaken = ![shell, wait, unknown].includes(cell.then);
+        expect(outcome).toBe(isTaken ? proxy(cell.then) : cell.then);
+        // Only the terminal taken becomes one of the project's.
+        const linked = ipc.invoke.mock.calls.filter(([command, args]) => command === "cmd_paired_terminal_reattach" && args.workspaceId);
+        expect(linked.map(([, args]) => [args.descriptor.target.sessionId, args.workspaceId]))
+          .toEqual(isTaken ? [[cell.then, sshWorkspace]] : []);
+      });
+
+      it("describes the terminal it attaches to", async () => {
         connect(listed);
         await expect(adopt()).resolves.toMatchObject({ sessionId: "daemon-session:here", daemonEpoch: "7", session: { cwd: "/repo", running: true, incarnation: "life" } });
-        expect(ipc.invoke).toHaveBeenCalledWith("cmd_paired_terminal_reattach", expect.objectContaining({ workspaceId: sshWorkspace }));
-      });
-
-      it.each([
-        ["worktree", "daemon-session:here"],
-        ["workspace", "daemon-session:here"],
-        ["worktree", `ssh-pending:${hostId.length}:${hostId}here`],
-      ])("leaves a terminal to the tab another desktop just gave it in the %s document (%s)", async (document, pane) => {
-        connect(listed);
-        publishAfterListing({ [document]: pane });
-        await expect(adopt({}, "mine")).resolves.toBeNull();
-      });
-
-      it("leaves a terminal alone that waits for its desktop to give it a tab", async () => {
-        connect({ ...listed, sessions: [{ ...here, continuity: { state: "none", owned: true, awaitsTabIn: "project-a" } }] });
-        await expect(adopt()).resolves.toBeNull();
-        expect(ipc.invoke).not.toHaveBeenCalledWith("cmd_paired_terminal_reattach", expect.anything());
-      });
-
-      it("opens nothing when the document shows a running terminal in the pane's own tab", async () => {
-        connect({ ...listed, sessions: [{ id: "unshown", cwd: "/repo" }, here] });
-        publishAfterListing({ worktree: "daemon-session:here" });
-        await expect(adopt({}, "tab")).rejects.toMatchObject({
-          code: "TERMINAL_OPENS_FROM_LAYOUT", message: expect.stringContaining("already running on the server"),
-        });
-      });
-
-      it("leaves a terminal alone that a pane shows", async () => {
-        connect(listed);
-        const shown = { id: "other", workspaceId: sshWorkspace, backendSessionId: "daemon-session:here", lifecycle: "running" } as TerminalSession;
-        await expect(adopt({ other: shown })).resolves.toBeNull();
-      });
-
-      it("finds nothing to attach to on a server without Ferryx", async () => {
-        connect(listed, false);
-        await expect(adopt()).resolves.toBeNull();
       });
 
       it("does not take a silent machine or an incomplete list for an empty worktree", async () => {

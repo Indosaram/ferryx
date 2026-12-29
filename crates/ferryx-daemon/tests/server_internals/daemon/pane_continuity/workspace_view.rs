@@ -289,6 +289,7 @@ async fn workspace_view_mark_leaves_with_its_pane() {
         remove_panes: false,
         tab: None,
         unclaimed: false,
+        awaited_since_ms: None,
         account_id: None,
         client_request_id: "request-s1".into(),
         processes: Vec::new(),

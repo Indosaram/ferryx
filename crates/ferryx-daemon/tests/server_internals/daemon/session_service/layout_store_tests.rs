@@ -1422,6 +1422,7 @@ async fn layout_eviction_spares_documents_with_a_live_or_restorable_pane() {
                     remove_panes: false,
                     tab: None,
                     unclaimed: false,
+                    awaited_since_ms: None,
                     account_id: None,
                     shell: None,
                     client_request_id: "lost-request".into(),

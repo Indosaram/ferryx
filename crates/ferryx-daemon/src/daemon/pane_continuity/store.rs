@@ -234,6 +234,9 @@ pub struct PaneRecord {
     /// No desktop opened the pane, so an awaited tab need not wait for the one of its opener.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unclaimed: bool,
+    /// Since when a tab is awaited; absent from records written before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaited_since_ms: Option<u64>,
     #[serde(default)]
     pub processes: Vec<PaneProcess>,
     pub state: PaneState,

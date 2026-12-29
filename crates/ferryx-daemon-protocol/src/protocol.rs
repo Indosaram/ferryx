@@ -121,8 +121,8 @@ pub struct PaneContinuity {
     /// no layout ever named it. Absent from older daemons, and for a pane that needs no tab.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awaits_tab_in: Option<String>,
-    /// With `awaits_tab_in`: no desktop opened the pane, so none is about to give it a tab and any
-    /// may do so at once. Not told by older daemons.
+    /// With `awaits_tab_in`: no desktop opened the pane, or the one that did had its time, so none is
+    /// about to give it a tab and any may do so at once. Not told by older daemons.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unclaimed: bool,
     /// A supervisor started this pane for its own work.
