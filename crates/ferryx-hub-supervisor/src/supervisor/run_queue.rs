@@ -30,7 +30,7 @@ use tokio::sync::{broadcast, Mutex};
 
 use super::changes::Change;
 use super::orchestration::{AgentHost, HarnessInfo};
-use super::pane_host::{Handover, PaneLauncher, PaneRole, TurnOutcome};
+use super::pane_host::{AgentMemory, Handover, PaneLauncher, PaneRole, TurnOutcome};
 use super::receipts::PAIRED_SETTLE_UNOBSERVED;
 use super::usage_limits::record_turn;
 use super::{
@@ -775,6 +775,7 @@ impl RunQueue {
         let mut env = BTreeMap::from([(SESSION_ENV.to_owned(), run.run_id.clone())]);
         env.extend(run.account_env.iter().cloned());
         let (reuse, resume) = self.continued(run).await?;
+        let owner_ordered = vault_for(&self.pool, &run.goal.goal_id).await?;
         let spec = pane::WorkerSpec {
             request_id: run.run_id.clone(),
             agent: run.harness.id.clone(),
@@ -782,7 +783,9 @@ impl RunQueue {
             role: PaneRole::Worker,
             title: format!("{title} ({})", run.goal.goal_id),
             env,
-            vault: vault_for(&self.pool, &run.goal.goal_id).await?,
+            vault: owner_ordered,
+            memory: worker_memory(owner_ordered),
+            args: Vec::new(),
             model,
             effort: None,
             permission: None,
@@ -1742,10 +1745,20 @@ pub(super) fn cannot_work(failure: &str) -> bool {
         || super::fault::is_sign_in(failure)
 }
 
+/// The agent memory of a worker: the folder's, as when the owner starts the agent there himself,
+/// for work he ordered; none for work anyone else ordered.
+pub(super) fn worker_memory(owner_ordered: bool) -> AgentMemory {
+    if owner_ordered {
+        AgentMemory::Folder
+    } else {
+        AgentMemory::Off
+    }
+}
+
 /// Whether work of `goal_id` may use the vault: only work the owner ordered on his own surfaces.
 /// Work a pane session submitted for a channel, another person or a webhook starts with the vault
 /// off, and so do its parts.
-async fn vault_for(pool: &SqlitePool, goal_id: &str) -> Result<bool, SupervisorError> {
+pub(super) async fn vault_for(pool: &SqlitePool, goal_id: &str) -> Result<bool, SupervisorError> {
     let parent: Option<String> = sqlx::query_scalar(
         "SELECT parent_goal_id FROM supervisor_goal_parts WHERE child_goal_id = ?",
     )

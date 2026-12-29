@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use super::super::command_guard::LiveRequest;
 use super::super::pane_host::{
-    Handover, PaneError, PaneLaunch, PaneLauncher, PanePermission, PaneRole, TurnOutcome,
+    AgentMemory, Handover, PaneError, PaneLaunch, PaneLauncher, PanePermission, PaneRole, TurnOutcome,
     AGENT_UNSUPPORTED, GUARD_UNAVAILABLE, LAUNCH_CHOICE_UNSUPPORTED,
 };
 
@@ -59,6 +59,10 @@ pub struct WorkerSpec {
     /// Values may be secrets: they never reach a log.
     pub env: BTreeMap<String, String>,
     pub vault: bool,
+    /// The agent's own memory: the folder's for work the owner ordered, else none.
+    pub memory: AgentMemory,
+    /// Appended to the agent's command line (a job's tool limits).
+    pub args: Vec<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub permission: Option<PanePermission>,
@@ -141,6 +145,8 @@ pub async fn start(launcher: &Arc<PaneLauncher>, spec: WorkerSpec, prompt: &str)
                 permission: spec.permission,
                 env: spec.env.clone(),
                 vault: spec.vault,
+                memory: spec.memory.clone(),
+                args: spec.args.clone(),
                 model: spec.model.clone(),
                 effort: spec.effort.clone(),
                 resume: spec.resume.clone(),

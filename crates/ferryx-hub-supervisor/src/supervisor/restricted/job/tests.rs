@@ -98,6 +98,9 @@ async fn a_job_runs_in_a_job_pane_of_its_folder_with_the_vault_off() {
     let launch = s.host.state().launches[0].clone();
     assert_eq!(launch.role, PaneRole::Job);
     assert!(!launch.vault);
+    assert_eq!(launch.memory, AgentMemory::Folder);
+    assert_eq!(launch.title, "digest", "the pane is named after the job");
+    assert!(launch.args.is_empty());
     assert_eq!(launch.cwd, s.dir.0.to_string_lossy());
     assert_eq!(launch.launch_request, worker::launch_request("run-1"));
     assert!(launch.permission.is_some());
@@ -211,9 +214,9 @@ async fn a_restart_interrupts_a_recovered_run_and_reconciles_its_pane() {
 }
 
 #[tokio::test]
-async fn a_job_that_names_toolsets_is_refused_before_any_pane() {
+async fn a_job_whose_tools_the_agent_cannot_be_limited_to_is_refused_before_any_pane() {
     let s = setup("omo-compatible").await;
-    let tools = ["web".to_owned()];
+    let tools = ["no-such-toolset".to_owned()];
     let job = JobTurn {
         toolsets: &tools,
         ..turn(None, &s.dir.0)

@@ -14,6 +14,8 @@ fn spec(request: &str) -> WorkerSpec {
         title: "worker".to_owned(),
         env: BTreeMap::new(),
         vault: false,
+        memory: AgentMemory::Off,
+        args: Vec::new(),
         model: None,
         effort: None,
         permission: Some(PanePermission::Auto),

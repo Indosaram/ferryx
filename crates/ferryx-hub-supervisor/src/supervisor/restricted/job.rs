@@ -18,11 +18,11 @@ use crate::supervisor::core_agent;
 use crate::supervisor::model_turn::JobTurn;
 use crate::supervisor::obligations::OwnerLanguage;
 use crate::supervisor::pane_host::{
-    PaneActivity, PaneLauncher, PanePermission, PaneRole, TurnOutcome,
+    AgentMemory, PaneActivity, PaneLauncher, PanePermission, PaneRole, TurnOutcome,
 };
 use crate::supervisor::run_queue::pane::{self as worker, Ended, WorkerSpec};
 use crate::supervisor::run_queue::NO_PANES;
-use ferryx_hub_proto::harness::{unattended_preset, Unattendee};
+use ferryx_hub_proto::harness::{tool_args, unattended_preset, Unattendee};
 
 /// The model of scheduled agent jobs: one turn per run in a `job` pane on this machine.
 pub struct JobModel {
@@ -141,14 +141,10 @@ pub async fn run_job(
         .ok_or_else(|| HubError::message(format!("{JOB_HELD}{NO_AGENT}")))?;
     let (permission, preset) =
         job_permission(&agent).map_err(|why| HubError::message(format!("{JOB_REFUSED}{why}")))?;
-    // A pane has no way to narrow an agent to named tools: a job that names some is refused
-    // rather than run with more than it was given.
-    if !job.toolsets.is_empty() {
-        return Err(HubError::message(format!(
-            "{JOB_REFUSED}a job pane cannot be limited to the tools {}",
-            job.toolsets.join(", ")
-        )));
-    }
+    // The job's tools are held on the agent's command line; a set the agent cannot be limited
+    // to is refused rather than run with more than it was given.
+    let args = tool_args(&agent, job.toolsets)
+        .map_err(|why| HubError::message(format!("{JOB_REFUSED}{why}")))?;
     if let Err(refusal) = launcher.host().check_agent(&agent, job.model, None) {
         return Err(HubError::message(format!("{JOB_REFUSED}{refusal}")));
     }
@@ -179,13 +175,17 @@ pub async fn run_job(
         agent: agent.clone(),
         cwd: cwd.to_string_lossy().into_owned(),
         role: PaneRole::Job,
+        // The pane is named after the job (its id is its name).
         title: if job.job_id.is_empty() {
             "scheduled job".to_owned()
         } else {
-            format!("job {}", job.job_id)
+            job.job_id.to_owned()
         },
         env: std::collections::BTreeMap::new(),
         vault: false,
+        // Jobs are the owner's: the agent remembers what it does in that folder.
+        memory: AgentMemory::Folder,
+        args,
         model: job.model.map(str::to_owned).or(pinned),
         effort: None,
         permission: Some(permission),

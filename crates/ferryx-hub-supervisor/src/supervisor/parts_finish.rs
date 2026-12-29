@@ -24,7 +24,7 @@ use super::pane_host::{PaneRole, TurnOutcome};
 use super::run_queue::pane::{self as worker, Ended, WorkerSpec};
 use super::run_queue::Workers;
 use super::plan_parts::{parts_of, PartStatus};
-use super::run_queue::{cannot_work, RUN_HELD};
+use super::run_queue::{cannot_work, vault_for, worker_memory, RUN_HELD};
 use super::{RunState, SupervisorError, SupervisorGoal, SupervisorRuntime};
 pub use crate::lanes::worktree::{git, git_raw, is_agent_cache};
 use crate::storage::now_rfc3339;
@@ -679,6 +679,8 @@ impl Finisher {
             (None, None) => head.clone(),
         };
         let prompt = self.prompt(goal, &range, delivery).await?;
+        // A reviewer keeps the memory its goal's workers have.
+        let memory = worker_memory(vault_for(&self.pool, &goal.goal_id).await?);
         let run_id = format!("{prefix}{}", rows.len() + 1);
         {
             let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
@@ -715,6 +717,8 @@ impl Finisher {
             title: format!("review of {}", goal.goal_id),
             env: std::collections::BTreeMap::new(),
             vault: false,
+            memory,
+            args: Vec::new(),
             model,
             effort: None,
             permission: None,
