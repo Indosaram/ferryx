@@ -73,7 +73,7 @@ impl ScriptedPane {
         let text = match reply {
             Some(reply) => reply,
             None if text.contains("SAY_NOTHING") => "NO_REPLY".to_owned(),
-            None => format!("answer: {text}"),
+            None => format!("answer: {}", words(text)),
         };
         Some(TurnOutcome::Finished { text, truncated: false, usage: None })
     }

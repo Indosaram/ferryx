@@ -1772,7 +1772,22 @@ impl Messages {
         let _held = lock.lock().await;
         self.deliver_pending(session).await?;
         if let Some(leader) = self.leader(session).await? {
-            return self.follow(&leader).await;
+            self.follow(&leader).await?;
+            // A turn that just ended lets the queued message start now (C1-09), not at the next
+            // wake. A refused hand-over stays queued and is not offered again in the same step.
+            let ended = self.row(&leader.request_id).await?.is_some_and(|row| {
+                !matches!(
+                    row.state(),
+                    MessageState::Accepted | MessageState::Handed | MessageState::Typed
+                )
+            });
+            if !ended {
+                return Ok(());
+            }
+            self.deliver_pending(session).await?;
+            if self.leader(session).await?.is_some() {
+                return Ok(());
+            }
         }
         let Some(next) = self.next(session).await? else {
             return Ok(());
@@ -2056,6 +2071,8 @@ impl Messages {
     ) -> Result<(), MessageError> {
         match handover {
             Handover::Typed => {
+                // The result is awaited from the hand-over on, not from the next step.
+                self.watch(&live.pane, &leader.request_id);
                 self.open(leader, requester, false).await?;
                 if let Some(composed) = composed {
                     pane_context::commit(&self.pool, composed)
