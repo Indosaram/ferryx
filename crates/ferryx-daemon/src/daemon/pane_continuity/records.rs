@@ -460,6 +460,8 @@ pub struct PaneRecorder {
     store: Arc<PaneContinuityStore>,
     /// Records, or newer versions of records, that are not on disk yet. Never held across I/O.
     unsaved: Mutex<BTreeMap<String, PaneRecord>>,
+    /// Panes whose process this daemon saw end, so no plan brings them back.
+    ended_here: Mutex<HashSet<String>>,
     stopping: AtomicBool,
     retry: Mutex<Retry>,
     /// Process listings taken by the record sync.
@@ -479,6 +481,7 @@ impl PaneRecorder {
             bare_shells: Mutex::default(),
             store,
             unsaved: Mutex::new(BTreeMap::new()),
+            ended_here: Mutex::default(),
             stopping: AtomicBool::new(false),
             retry: Mutex::new(Retry::default()),
             #[cfg(feature = "test-support")]
@@ -746,6 +749,18 @@ impl PaneRecorder {
         self.stopping.load(Ordering::Acquire)
     }
 
+    /// Remembers an end that is final although recovery may not be planned yet. One during a
+    /// shutdown is left to the next start.
+    pub fn note_end(&self, session_id: &str, relinquished: bool) {
+        if !relinquished && !self.is_stopping() {
+            self.ended_here.lock().insert(session_id.to_owned());
+        }
+    }
+
+    pub(super) fn ended_here(&self, session_id: &str) -> bool {
+        self.ended_here.lock().contains(session_id)
+    }
+
     /// The pane's PTY output ended. A relinquished PTY still runs under a successor daemon.
     pub async fn process_ended(
         self: &Arc<Self>,
@@ -753,6 +768,7 @@ impl PaneRecorder {
         code: Option<i32>,
         relinquished: bool,
     ) {
+        self.note_end(session_id, relinquished);
         if !relinquished && !self.stopping.load(Ordering::Acquire) {
             let recorder = Arc::clone(self);
             let id = session_id.to_string();

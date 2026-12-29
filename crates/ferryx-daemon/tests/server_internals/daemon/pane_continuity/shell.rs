@@ -1,6 +1,6 @@
 //! Reopening interrupted shells and `RetryPaneRestore`. Every wait is on the restore itself or on
 //! the pane's output, never on timing.
-use super::single_resumer::Gateway;
+use super::single_resumer::{Gateway, EPOCH};
 use ferryx_daemon::daemon::pane_continuity::records::SpawnedPane;
 use ferryx_daemon::daemon::pane_continuity::shell::{REASON_CWD_MISSING, REASON_SPAWN_FAILED};
 use ferryx_daemon::daemon::pane_continuity::store::{
@@ -9,7 +9,11 @@ use ferryx_daemon::daemon::pane_continuity::store::{
 use ferryx_daemon::daemon::protocol::{DaemonResponse, PaneContinuityState};
 use ferryx_daemon::daemon::server::DaemonServer;
 use ferryx_daemon::daemon::session_service::DaemonSessionService;
-use ferryx_daemon::remote::machine_protocol::{SharedPane, SharedTab};
+use ferryx_daemon::remote::machine_operation_journal::MachineSession;
+use ferryx_daemon::remote::machine_protocol::{
+    ExitMetadata, RemoteTerminalTarget, Session, SharedPane, SharedTab,
+};
+use ferryx_foundation::scoped_contracts::Epoch;
 use std::{convert::Infallible, path::Path, sync::Arc, time::Duration};
 
 const BOUND: Duration = Duration::from_secs(30);
@@ -492,6 +496,110 @@ async fn an_exit_is_named_only_once_recovery_is_planned() {
             ended,
             "{id}, {planned}: {body}"
         );
+    }
+}
+
+/// A session of another machine's desktop whose exit the machine journal holds.
+fn journal_exit(daemon: &Daemon, session_id: &str) {
+    let session = Session {
+        title: None,
+        agent_type: None,
+        target: RemoteTerminalTarget {
+            machine_id: "machine".into(),
+            daemon_epoch: Epoch(EPOCH),
+            session_id: session_id.into(),
+        },
+        workspace_id: "ws".into(),
+        worktree: None,
+        cwd: daemon.repo.path().to_string_lossy().into_owned(),
+        cols: 80,
+        rows: 24,
+        running: false,
+        provider_session: None,
+        start_sequence: Epoch(0),
+        end_sequence: Epoch(0),
+        pid: None,
+        thread_title: None,
+        foreground: None,
+        launch_provider_session: None,
+        continuity: None,
+    };
+    daemon
+        .service
+        .workspace_service
+        .journal
+        .save_session(MachineSession {
+            creator_device: "device".into(),
+            session,
+            exit: Some(ExitMetadata {
+                code: Some(1),
+                signal: None,
+            }),
+            agent_stamps: None,
+        })
+        .unwrap();
+}
+
+/// The machine journal keeps the exit too, and does not know that the plan may bring the pane
+/// back. A close, and an exit this daemon saw itself, are named at once.
+#[tokio::test]
+async fn a_journaled_exit_is_named_only_once_recovery_is_planned() {
+    let daemon = Daemon::new();
+    for (id, state) in [("closed", PaneState::Closed), ("exited", PaneState::Exited)] {
+        let mut record = shell(id, daemon.repo.path());
+        record.state = state;
+        daemon.seed(record).await;
+        journal_exit(&daemon, id);
+    }
+    let gateway = Gateway::start(&daemon.server).await;
+    let path = daemon.root.path().join(PANE_RECORDS_FILE_NAME);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    daemon.plan().await;
+    // Opened since, and ended.
+    let recorder = &daemon.service.pane_records;
+    recorder.stage(shell("now", daemon.repo.path()));
+    recorder.process_ended("now", Some(1), false).await;
+    journal_exit(&daemon, "now");
+
+    for planned in [false, true] {
+        if planned {
+            std::fs::remove_dir(&path).unwrap();
+            tokio::time::timeout(BOUND, daemon.service.settle_pending_restores())
+                .await
+                .expect("planned in time");
+        }
+        for id in ["closed", "exited", "now"] {
+            let named = planned || id != "exited";
+            let (status, body) = gateway.get(&format!("/api/v1/sessions/{id}")).await;
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            if named {
+                assert_eq!(status, 200, "{id}, {planned}: {body}");
+                assert_eq!(body["status"], "exited", "{id}, {planned}");
+            } else {
+                assert_eq!(status, 503, "{id}, {planned}: {body}");
+                assert_eq!(body["error"]["code"], "MACHINE_SERVICE_UNAVAILABLE");
+            }
+
+            let (_, refusal) = gateway.refused_attach(id, EPOCH, false).await;
+            let expected = if named {
+                "SESSION_EXPIRED"
+            } else {
+                "MACHINE_SERVICE_UNAVAILABLE"
+            };
+            assert_eq!(refusal, expected, "{id}, {planned}");
+        }
+
+        let list = daemon.service.machine_sessions_routed(Epoch(EPOCH)).await;
+        let list = serde_json::to_value(list.unwrap()).unwrap();
+        let listed = list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["target"]["sessionId"] == "exited");
+        assert_eq!(listed, planned, "{list}");
+        let completeness = if planned { "complete" } else { "partial" };
+        assert_eq!(list["completeness"], completeness);
     }
 }
 

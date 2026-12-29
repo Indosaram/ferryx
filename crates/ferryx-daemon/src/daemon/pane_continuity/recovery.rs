@@ -12,7 +12,7 @@ use super::records::{awaits_exit, mark_awaiting_exit};
 use super::records::{current_id_in, RestoreSpawn};
 use super::store::{
     PaneContinuity, PaneContinuityStore, PaneKind, PaneProcess, PaneRecord, PaneRecords,
-    PaneRecordsHeader, PaneState, PaneStoreError,
+    PaneRecordsHeader, PaneState, PaneStoreError, PaneTab,
 };
 use crate::daemon::protocol::{PaneContinuityState, TerminalStartup};
 use crate::daemon::session_service::{

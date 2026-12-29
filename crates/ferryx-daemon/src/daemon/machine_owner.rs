@@ -74,7 +74,9 @@ impl DaemonSessionService {
                     return Ok(Ok(SessionDetail::Running { session }));
                 }
             }
-            Ok(service.machine_detail(&id, epoch))
+            Ok(service
+                .machine_detail(&id, epoch)
+                .and_then(|detail| service.judged_exit(detail)))
         })
         .await
         .map_err(machine_service_join_failed)?
@@ -292,7 +294,12 @@ impl DaemonSessionService {
                         .find_legacy_peer_for_session(&session.target.session_id)
                         .is_none()
                     {
-                        match service.machine_detail(&session.target.session_id, epoch)? {
+                        let detail = service.machine_detail(&session.target.session_id, epoch)?;
+                        // Not an end yet; a pane recovery has taken over is listed below.
+                        let Ok(detail) = service.judged_exit(detail) else {
+                            continue;
+                        };
+                        match detail {
                             SessionDetail::Running { session: current }
                             | SessionDetail::Exited {
                                 session: current, ..
@@ -346,8 +353,9 @@ impl DaemonSessionService {
                     }
                 }
 
-                // Until the earlier panes have been looked at, an absent pane proves nothing.
-                if service.recovery_unplanned() {
+                // Until the earlier panes have been looked at, an absent pane proves nothing. Nor
+                // does one that ends while this daemon stops.
+                if service.recovery_unplanned() || service.pane_records.is_stopping() {
                     completeness = Completeness::Partial;
                 }
 

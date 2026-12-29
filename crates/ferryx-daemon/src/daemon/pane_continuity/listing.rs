@@ -13,7 +13,7 @@ use crate::daemon::session_service::{
     command_name, launched_conversation, wire_worktree, DaemonSessionService, SpawnError,
     RESTORE_SPAWN,
 };
-use crate::remote::machine_protocol::{RemoteTerminalTarget, Session};
+use crate::remote::machine_protocol::{RemoteTerminalTarget, Session, SessionDetail};
 use crate::remote::workspace_catalog::Catalog;
 use crate::scoped_contracts::Epoch;
 use crate::terminal::foreground::same_agent_family;
@@ -140,10 +140,50 @@ impl DaemonSessionService {
         }
         match self.pane_records.get(&current)?.state {
             PaneState::Closed => Some("closed"),
-            // The plan can still turn a pane that ended with the machine into a retryable one.
-            PaneState::Exited if !self.recovery_unplanned() => Some("exited"),
+            PaneState::Exited if !self.exit_is_provisional(&current) => Some("exited"),
             _ => None,
         }
+    }
+
+    /// Whether recovery may still take over a pane that has an exit on record: the plan, or the
+    /// next start while this daemon stops, can turn one that ended with the machine into a
+    /// retryable one. An exit this daemon saw itself is final.
+    pub(crate) fn exit_is_provisional(&self, session_id: &str) -> bool {
+        // Read before the record: a plan that is written meanwhile shows in its state.
+        let stopping = self.pane_records.is_stopping();
+        let undecided = stopping || self.recovery_unplanned();
+        let state = self.pane_records.get(session_id).map(|record| record.state);
+        match state {
+            Some(PaneState::Closed | PaneState::Closing) => false,
+            // Recovery has taken it over.
+            Some(PaneState::Restoring | PaneState::NotRunning) => true,
+            // A layout can still name a pane that has no record.
+            Some(PaneState::Running | PaneState::Exited | PaneState::Hibernated) | None => {
+                undecided && (stopping || !self.pane_records.ended_here(session_id))
+            }
+        }
+    }
+
+    /// What another machine is told of a session with an exit in the machine journal, which does
+    /// not know what recovery makes of it. A sleeping pane has no process but did not end.
+    pub(crate) fn judged_exit(&self, detail: SessionDetail) -> Result<SessionDetail, String> {
+        let SessionDetail::Exited { session, .. } = &detail else {
+            return Ok(detail);
+        };
+        let id = &session.target.session_id;
+        if self.exit_is_provisional(id) {
+            return Err("MACHINE_SERVICE_UNAVAILABLE".into());
+        }
+        let asleep = self
+            .pane_records
+            .get(id)
+            .is_some_and(|record| record.state == PaneState::Hibernated);
+        if asleep {
+            return Ok(SessionDetail::Expired {
+                target: session.target.clone(),
+            });
+        }
+        Ok(detail)
     }
 
     /// The id that replaced a lost session. `None` while `session_id` itself has a PTY.

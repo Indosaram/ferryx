@@ -3491,7 +3491,20 @@ impl DaemonSessionService {
         if self.replaced_session(&target.session_id).is_some() {
             return Err("SESSION_NOT_FOUND".into());
         }
-        let meta = metadata.get(&target.session_id).ok_or("SESSION_EXPIRED")?;
+        let Some(meta) = metadata.get(&target.session_id) else {
+            // A phone shows an expired session as ended.
+            let provisional = self
+                .pane_records
+                .get(&target.session_id)
+                .is_some_and(|pane| pane.state == PaneState::Exited)
+                && self.exit_is_provisional(&target.session_id);
+            let code = if provisional {
+                "MACHINE_SERVICE_UNAVAILABLE"
+            } else {
+                "SESSION_EXPIRED"
+            };
+            return Err(code.into());
+        };
         let Some(session) = meta.machine_session.as_ref() else {
             drop(metadata);
             // A desktop-opened PTY keeps its session id across rolling handovers (ids are fresh
@@ -4073,7 +4086,11 @@ impl DaemonSessionService {
     /// disconnection and expiry do not independently prove remote process exit.
     pub fn machine_exit_status(&self, id: &str) -> Option<crate::terminal::PtySessionState> {
         if let Some(pty) = self.machine_pty(id) {
-            return Some(pty.state());
+            let state = pty.state();
+            // The next start brings back what ends with this daemon.
+            let ends_with_daemon =
+                matches!(state, PtySessionState::Exited { .. }) && self.pane_records.is_stopping();
+            return (!ends_with_daemon).then_some(state);
         }
         if let Some(outcome) = self.terminal_service.paired().recovery_outcome(id) {
             // Only these two states prove a process fact; `blocked` and
@@ -7547,6 +7564,8 @@ impl DaemonSessionService {
                     // lifecycle is not done before it is.
                     let exit_recorded = {
                         let session_id = cleanup_session_id.clone();
+                        // Before the journal says so, which asks whether the exit is final.
+                        exit_records.note_end(&session_id, handed_over);
                         ferryx_foundation::task::spawn(async move {
                             exit_records
                                 .process_ended(&session_id, exit_code, handed_over)

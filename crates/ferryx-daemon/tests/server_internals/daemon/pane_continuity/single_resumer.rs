@@ -246,7 +246,7 @@ pub(super) struct Gateway {
 }
 
 /// The gateway's running epoch, and one an earlier daemon generation issued.
-const EPOCH: u64 = 5;
+pub(super) const EPOCH: u64 = 5;
 const OLD_EPOCH: u64 = 2;
 
 impl Gateway {
@@ -294,7 +294,7 @@ impl Gateway {
     }
 
     /// The refusal of a terminal attach: its status and body.
-    async fn refused_attach(&self, id: &str, epoch: u64, json: bool) -> (u16, String) {
+    pub(super) async fn refused_attach(&self, id: &str, epoch: u64, json: bool) -> (u16, String) {
         let mut request = format!(
             "ws://{}/api/v1/terminal/{id}?daemonEpoch={epoch}",
             self.address
