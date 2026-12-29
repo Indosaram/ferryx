@@ -200,6 +200,10 @@ pub enum ChatOp {
     DeleteMcpServer {
         id: String,
     },
+    /// Opens an ordinary agent pane on the holder that continues an owner's History thread.
+    ContinueThread {
+        thread_id: String,
+    },
 }
 
 impl ChatOp {
@@ -227,6 +231,7 @@ impl ChatOp {
             Self::ListMcpServers {} => "listMcpServers",
             Self::UpsertMcpServer { .. } => "upsertMcpServer",
             Self::DeleteMcpServer { .. } => "deleteMcpServer",
+            Self::ContinueThread { .. } => "continueThread",
         }
     }
 
@@ -245,6 +250,7 @@ impl ChatOp {
                 | Self::CancelTurn { .. }
                 | Self::UpsertMcpServer { .. }
                 | Self::DeleteMcpServer { .. }
+                | Self::ContinueThread { .. }
         )
     }
 

@@ -56,6 +56,10 @@ pub struct SupervisorThread {
     pub child_count: i64,
     pub created_at: String,
     pub updated_at: String,
+    /// The owner's own thread, which History offers to continue in a pane
+    /// ([`crate::supervisor::history_continue`]).
+    #[serde(default)]
+    pub continuable: bool,
 }
 
 /// Input to create a supervisor chat thread (or delegated child thread).
@@ -268,6 +272,7 @@ type ThreadRow = (
     i64,
     Option<String>,
     Option<String>,
+    bool,
 );
 
 fn row_to_thread(row: ThreadRow) -> Result<SupervisorThread> {
@@ -287,6 +292,7 @@ fn row_to_thread(row: ThreadRow) -> Result<SupervisorThread> {
         child_count: row.12,
         core_harness: row.13,
         effort_override: row.14,
+        continuable: row.15,
     })
 }
 
@@ -585,15 +591,16 @@ pub async fn create_thread(
 
 /// Fetches one supervisor chat thread by ID.
 pub async fn get_thread(pool: &SqlitePool, thread_id: &str) -> Result<Option<SupervisorThread>> {
-    let row: Option<ThreadRow> = sqlx::query_as(
+    let row: Option<ThreadRow> = sqlx::query_as(&format!(
         "SELECT t.thread_id, t.parent_thread_id, t.title, t.project_binding, t.workspace_path,
                 t.host_id, t.harness_id, t.model_override, t.permission_mode, t.status,
                 t.created_at, t.updated_at,
                 (SELECT COUNT(*) FROM supervisor_chat_threads c WHERE c.parent_thread_id = t.thread_id),
-                t.core_harness, t.effort_override
+                t.core_harness, t.effort_override, {owner}
            FROM supervisor_chat_threads t
           WHERE t.thread_id = ?",
-    )
+        owner = crate::supervisor::history_continue::owner_thread_sql("t"),
+    ))
     .bind(thread_id)
     .fetch_optional(pool)
     .await?;
@@ -617,19 +624,20 @@ pub async fn list_threads(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let rows: Vec<ThreadRow> = sqlx::query_as(
+    let rows: Vec<ThreadRow> = sqlx::query_as(&format!(
         "SELECT t.thread_id, t.parent_thread_id, t.title, t.project_binding, t.workspace_path,
                 t.host_id, t.harness_id, t.model_override, t.permission_mode, t.status,
                 t.created_at, t.updated_at,
                 (SELECT COUNT(*) FROM supervisor_chat_threads c WHERE c.parent_thread_id = t.thread_id),
-                t.core_harness, t.effort_override
+                t.core_harness, t.effort_override, {owner}
            FROM supervisor_chat_threads t
           WHERE (? IS NULL OR t.project_binding = ?)
             AND (? IS NULL OR t.parent_thread_id = ?)
             AND (? = 0 OR t.parent_thread_id IS NULL)
           ORDER BY t.updated_at DESC
           LIMIT ?",
-    )
+        owner = crate::supervisor::history_continue::owner_thread_sql("t"),
+    ))
     .bind(project_filter)
     .bind(project_filter)
     .bind(parent_filter)

@@ -687,16 +687,15 @@ impl Plan {
         let core = ferryx_hub_proto::harness::HarnessKind::core()
             .as_str()
             .to_owned();
-        let last: Option<(String, String, String, String)> = sqlx::query_as(
+        let last: Option<(String, String, String, String)> = sqlx::query_as(&format!(
             "SELECT t.thread_id, t.request_id, t.content, t.created_at
                FROM supervisor_chat_turns t
                JOIN supervisor_chat_threads h ON h.thread_id = t.thread_id
-              WHERE t.role = 'user' AND t.request_id IS NOT NULL AND h.parent_thread_id IS NULL
+              WHERE t.role = 'user' AND t.request_id IS NOT NULL AND {owner}
                 AND h.harness_id IN (SELECT id FROM supervisor_harnesses WHERE kind = ?)
-                AND h.thread_id NOT IN (SELECT target_id FROM inbound_webhooks
-                                         WHERE target_kind = 'supervisor_thread')
               ORDER BY t.created_at DESC LIMIT 1",
-        )
+            owner = super::history_continue::owner_thread_sql("h"),
+        ))
         .bind(core)
         .fetch_optional(&mut *conn)
         .await?;

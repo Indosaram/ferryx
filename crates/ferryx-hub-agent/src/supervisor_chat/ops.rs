@@ -494,6 +494,24 @@ pub async fn run_op(
             "INVALID_REQUEST",
             "the chat outbox is a daemon's own; a hub does not serve it",
         )),
+        ChatOp::ContinueThread { thread_id } => {
+            let Some(launcher) = crate::supervisor::pane_host::launcher() else {
+                return Err(RequestFailure::new(
+                    "SUPERVISOR_UNAVAILABLE",
+                    "the supervisor's panes run on the holder's hub, which is not running here",
+                ));
+            };
+            let home = crate::hub_env::home_dir().unwrap_or_default();
+            let continued = crate::supervisor::history_continue::continue_thread(
+                pool,
+                launcher.host().as_ref(),
+                &thread_id,
+                &home.to_string_lossy(),
+            )
+            .await
+            .map_err(|refusal| RequestFailure::new(&refusal.code, refusal.message))?;
+            to_value(&continued)
+        }
         ChatOp::CancelTurn {
             thread_id,
             request_id,
