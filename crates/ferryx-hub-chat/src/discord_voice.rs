@@ -588,7 +588,93 @@ async fn speak_turn(
     }
     let samples = pcm_bytes_to_samples(&pcm);
     let input = pcm_input(OPENAI_PCM_RATE, u32::from(OPENAI_PCM_CHANNELS), &samples);
-    driver.lock().await.play_input(input);
+    let entered = notices().subscribe();
+    let playing = driver.lock().await.play_input(input);
+    if spoken.private && response == spoken.text {
+        let length = Duration::from_secs_f64(
+            samples.len() as f64 / (f64::from(OPENAI_PCM_RATE) * f64::from(OPENAI_PCM_CHANNELS)),
+        );
+        crate::running_bot::spawn(guard_private_clip(
+            driver,
+            playing,
+            entered,
+            length,
+            voice_channel_id,
+            tts,
+            voice,
+        ));
+    }
+}
+
+/// What a gateway update says about who is in a voice channel.
+#[cfg(any(feature = "hub-voice", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum RoomChange {
+    None,
+    /// Someone may have entered: the room is read again.
+    Maybe,
+    /// No more updates come.
+    Gone,
+}
+
+#[cfg(any(feature = "hub-voice", test))]
+fn room_change(
+    update: &Result<VoiceGatewayUpdate, broadcast::error::RecvError>,
+    voice_channel_id: u64,
+) -> RoomChange {
+    match update {
+        Ok(VoiceGatewayUpdate::State { channel_id, .. }) if *channel_id == Some(voice_channel_id) => {
+            RoomChange::Maybe
+        }
+        Ok(_) => RoomChange::None,
+        // Missed updates: the room is read as it is now.
+        Err(broadcast::error::RecvError::Lagged(_)) => RoomChange::Maybe,
+        Err(broadcast::error::RecvError::Closed) => RoomChange::Gone,
+    }
+}
+
+/// Stops a private answer while it plays as soon as someone else enters the room, and says only
+/// that the answer is in the owner's supervisor chat.
+#[cfg(feature = "hub-voice")]
+async fn guard_private_clip(
+    driver: Arc<Mutex<songbird::Driver>>,
+    playing: songbird::tracks::TrackHandle,
+    mut entered: broadcast::Receiver<VoiceGatewayUpdate>,
+    length: Duration,
+    voice_channel_id: u64,
+    tts: crate::voice::SpeechEndpoint,
+    voice: String,
+) {
+    let ends = tokio::time::sleep(length);
+    tokio::pin!(ends);
+    loop {
+        let update = tokio::select! {
+            () = &mut ends => return,
+            update = entered.recv() => update,
+        };
+        match room_change(&update, voice_channel_id) {
+            RoomChange::None => continue,
+            RoomChange::Gone => return,
+            RoomChange::Maybe => {}
+        }
+        if crate::voice_session::listeners_now(voice_channel_id) == crate::voice_session::Listeners::Owner {
+            continue;
+        }
+        if let Err(error) = playing.stop() {
+            tracing::warn!(%error, "a private voice answer was not stopped");
+        }
+        let notice = crate::voice_session::answer_kept_private();
+        match crate::voice::synthesize_pcm(&tts, &voice, &notice).await {
+            Ok(pcm) if !pcm.is_empty() => {
+                let samples = pcm_bytes_to_samples(&pcm);
+                let input = pcm_input(OPENAI_PCM_RATE, u32::from(OPENAI_PCM_CHANNELS), &samples);
+                driver.lock().await.play_input(input);
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "the notice of a stopped voice answer was not spoken"),
+        }
+        return;
+    }
 }
 
 #[cfg(feature = "hub-voice")]
@@ -632,6 +718,25 @@ mod tests {
         STATES.with(|states| states.entry(guild).or_default().insert(6, channel));
         assert!(others_in(guild, channel, owner), "someone joined");
         STATES.with(|states| states.remove(&guild));
+    }
+
+    /// Someone entering the channel, or updates that were missed, make a playing private answer
+    /// read the room again; other channels and other updates do not.
+    #[test]
+    fn an_entry_into_the_channel_reads_the_room_again() {
+        let state = |channel_id| {
+            Ok(VoiceGatewayUpdate::State {
+                guild_id: 1,
+                user_id: 6,
+                session_id: "s".into(),
+                channel_id,
+            })
+        };
+        assert_eq!(room_change(&state(Some(77)), 77), RoomChange::Maybe);
+        assert_eq!(room_change(&state(Some(78)), 77), RoomChange::None);
+        assert_eq!(room_change(&state(None), 77), RoomChange::None);
+        assert_eq!(room_change(&Err(broadcast::error::RecvError::Lagged(3)), 77), RoomChange::Maybe);
+        assert_eq!(room_change(&Err(broadcast::error::RecvError::Closed), 77), RoomChange::Gone);
     }
 
     /// A call whose driver never lets go of its lock does not hold up the hub that closes.
