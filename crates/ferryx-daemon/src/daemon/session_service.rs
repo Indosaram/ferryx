@@ -2276,7 +2276,7 @@ impl DaemonSessionService {
             Ok(Ok(())) | Err(PaneStoreError::HandedOver) => Ok(()),
             Err(error) => {
                 tracing::warn!(%error, workspace_id, "Could not record a project removal");
-                Err(format!("MACHINE_SERVICE_UNAVAILABLE: {error}"))
+                Err(format!("The project removal could not be recorded: {error}"))
             }
         }
     }
@@ -2295,7 +2295,7 @@ impl DaemonSessionService {
             .await;
         match cleared {
             Ok(Ok(())) | Err(PaneStoreError::HandedOver) => Ok(()),
-            Err(error) => Err(format!("MACHINE_SERVICE_UNAVAILABLE: {error}")),
+            Err(error) => Err(format!("The records of the project removal could not be cleared: {error}")),
         }
     }
 

@@ -1040,7 +1040,7 @@ impl DaemonServer {
                 }) => {
                     if Box::pin(self.session_service.removal_pending(&workspace_id)).await {
                         DaemonResponse::Error {
-                            message: "MACHINE_SERVICE_UNAVAILABLE: the earlier removal of this project is not finished".into(),
+                            message: "The earlier removal of this project is not finished".into(),
                             code: Some("MACHINE_SERVICE_UNAVAILABLE".into()),
                             details: Some(serde_json::json!({ "retryable": true })),
                         }

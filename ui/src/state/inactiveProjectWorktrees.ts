@@ -17,6 +17,10 @@ import { remoteHostStore } from "./remoteHostStore";
 import { updateListingFailures } from "./worktreeListingFailures";
 import { isAccountPlaceholderWorkspaceId } from "../lib/effectiveProjects";
 
+/** The root of a project whose git state is not known stands in for a listing, never against one. */
+const keepsListedRows = (isRootAlone: boolean, held: readonly unknown[] | undefined): boolean =>
+  isRootAlone && (held?.length ?? 0) > 1;
+
 export type WorktreeFreshness = {
   stale: boolean;
   offline: boolean;
@@ -224,9 +228,8 @@ export function useInactiveProjectWorktrees(
           const worktrees = target?.target?.kind === "ssh"
             ? sshProjectWorktrees(target, listed)
             : !target || listed.length > 0 || target.gitRoot !== null ? listed : [plainRootWorktree(target)];
-          // The root of a project whose git state is not known stands in for a listing, never against one.
           const isRootAlone = listed.length === 0 && target.gitRoot === null;
-          setWorktreesByProject((current) => isRootAlone && (current[workspaceId]?.length ?? 0) > 1
+          setWorktreesByProject((current) => keepsListedRows(isRootAlone, current[workspaceId])
             ? current
             : { ...current, [workspaceId]: withHeldRows(workspaceId, worktrees) });
         })
@@ -359,8 +362,7 @@ export function useInactiveProjectWorktrees(
         ...current,
         ...Object.fromEntries(resolved.flatMap(([id, rows]) => {
           const project = targets.find(target => target.workspaceId === id);
-          // The root of a project whose git state is not known stands in for a listing, never against one.
-          if (unlistedIds.has(id) && (current[id]?.length ?? 0) > 1) return [];
+          if (keepsListedRows(unlistedIds.has(id), current[id])) return [];
           if (rows !== null) {
             if (project?.target?.kind === "pairedDaemon") {
               const host = remoteHostStore.getState().hosts[project.target.hostId];

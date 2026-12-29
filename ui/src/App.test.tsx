@@ -4353,6 +4353,9 @@ describe("App project workspace flow", () => {
     // The takeover is gated on the native runtime, which beforeEach stubs off.
     native.isTauriRuntime.mockReturnValue(true);
     native.registerProject.mockResolvedValue({ workspaceId: "default", repoRoot: "/repo/main" });
+    // The closed window's project has to be a registered one, and the one this window restores.
+    localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([{ workspaceId: "default", repoRoot: "/repo/main" }]));
+    localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "default");
     workspace.dispatchWorkspaceAction.mockClear();
     return mocks;
   };

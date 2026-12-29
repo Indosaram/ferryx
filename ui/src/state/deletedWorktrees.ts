@@ -45,6 +45,12 @@ export function deletionIds(session: TerminalSession): string[] {
   return [session.backendSessionId ?? session.id, ...(session.ownerSessionId ? [session.ownerSessionId] : [])];
 }
 
+/** For a project that left the list with its sessions closed. */
+export function clearDeletedSessions(workspaceId: string): void {
+  const marks = read();
+  if (marks.delete(workspaceId)) save(marks);
+}
+
 export function forgetDeletedSessions(workspaceId: string, ids: Iterable<string>): void {
   const marks = read();
   const left = new Set(marks.get(workspaceId));

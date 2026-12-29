@@ -1,3 +1,4 @@
+import { canonicalPath as canonicalWorktreeKey } from "./shownPanes";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
 import { initialGridFields, measureInitialGeometry, type InitialGeometryTarget, type InitialPtyGrid } from "../lib/initialPtyGeometry";
@@ -7243,14 +7244,7 @@ export function getCloseBatchTabIds(state: WorkspaceState, tabId: string, mode: 
   return slice.filter((tab) => !tab.pinned).map((tab) => tab.id);
 }
 
-export function canonicalWorktreeKey(path: string): string {
-  if (!path) return "";
-  if (/^\\\\\?\\/.test(path) || /^[a-zA-Z]:[\\/]/.test(path)) {
-    const stripped = path.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
-    return stripped.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-  }
-  return path.replace(/\/+$/, "");
-}
+export { canonicalWorktreeKey };
 
 function findWorktreeLayoutEntry(layouts: Record<string, LayoutState>, path: string): [string, LayoutState] | undefined {
   const key = canonicalWorktreeKey(path);

@@ -24,11 +24,7 @@ export function shownPanes(state: WorkspaceState): ShownPane[] {
   return [...panes.values()];
 }
 
-/**
- * Path comparison key. Mirrors `canonicalWorktreeKey` in `workspaceStore.ts`; kept here because a
- * value import of the store would drag its whole runtime (IPC, React, reducers) into every unit
- * test that only needs a planning rule.
- */
+/** Path comparison key; the store exports it as `canonicalWorktreeKey`. */
 export function canonicalPath(path: string | null | undefined): string {
   if (!path) return "";
   if (/^\\\\\?\\/.test(path) || /^[a-zA-Z]:[\\/]/.test(path)) {

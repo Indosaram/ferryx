@@ -339,6 +339,7 @@ import { collectLeafIds, findLeaf, type PaneDirection, type PaneView } from "./s
 import { usePendingWorktree } from "./state/pendingWorktree";
 import { openCreatedWorktree, type WorktreeSetupIo } from "./lib/worktreeSetup";
 import { findDirectionalLeafId, type PaneFocusDirection } from "./state/paneGeometry";
+import { clearDeletedSessions } from "./state/deletedWorktrees";
 import { moveClosedWindowPanes } from "./state/closedWindow";
 import { ensureBrowserSessionOnShow, useBrowserSessionHydration } from "./state/browserSessionHydration";
 import { markBrowserSessionFailure } from "./state/browserSessionFailures";
@@ -1672,7 +1673,10 @@ function WorkspaceApp({
   // the primary window shows the existing restart notice once instead of an error.
   const closeAccountProjectSessions = useCallback((entry: SessionsKeptEntry) => {
     void closeProjectSessions({ workspaceId: entry.workspaceId }).then(
-      () => markSessionsKeptOnRemove(entry, false),
+      () => {
+        clearDeletedSessions(entry.workspaceId);
+        markSessionsKeptOnRemove(entry, false);
+      },
       (error: unknown) => {
         if (toIpcError(error).code === "DAEMON_UPGRADE_REQUIRED") markSessionsKeptOnRemove(entry, true);
         else reportRuntimeErrorRef.current(error);
@@ -4293,6 +4297,7 @@ function WorkspaceApp({
     }
     try {
       await unregisterProject({ workspaceId: target.workspaceId });
+      clearDeletedSessions(target.workspaceId);
       toast.success(`Removed project ${name}`);
     } catch (err) {
       reportRuntimeError(err);
@@ -5868,8 +5873,8 @@ function WorkspaceApp({
     };
     const takeOver = async ({ label, closedNow }: ClosedWindowSession) => {
       const saved = await loadClosedWindowSession(label);
-      // A file that cannot be read is left alone.
-      if (!saved) return;
+      // The loader moved an unreadable file aside, so it is not claimed again.
+      if (!saved) return void toast.warning("The terminals of a closed window could not be read.");
       const account = accountProjectsRef.current;
       if (accountDocumentIsSource() && account.ownProjects === null) return wait(label);
       // The stored list, not this window's copy: another window may have removed a project.

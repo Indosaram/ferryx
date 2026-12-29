@@ -143,7 +143,7 @@ it("retains cached rows with stale/offline freshness metadata on disconnect howe
   expect((reconnectedRows[0] as any).freshness).toBeUndefined();
 });
 
-it("replaces stale rows immediately on reconnect at generation N+1 before TTL expires", async () => {
+it("replaces stale rows immediately on reconnect at generation N+1", async () => {
   remoteHostStore.setState(s => ({
     ...s,
     nativeStatus: "ready",
@@ -196,7 +196,7 @@ it("replaces stale rows immediately on reconnect at generation N+1 before TTL ex
 
   expect((hook.result.current[project.workspaceId]?.[0] as any)?.stale).toBe(true);
 
-  // Reconnect before TTL
+  // Reconnect
   const rowGen2 = { ...projectRootWorktree(project), workspaceId: "repo", path: "/srv/repo/feature-gen2" };
   adapter.worktrees.mockResolvedValue({ worktrees: [rowGen2] });
   adapter.projects.mockResolvedValue({
