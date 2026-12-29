@@ -19,6 +19,7 @@ import {
 } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import { mapLimit } from "../lib/mapLimit";
+import { canonicalSessionId } from "../lib/pairedSessionOwners";
 import { isPairedProxySessionId, isPairedWorkspaceId, isPendingSshSessionId, isRemoteWorkspaceId } from "../lib/remoteProject";
 import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
 import type { MachineSession } from "../lib/pairedDaemonContracts";
@@ -1258,6 +1259,8 @@ export type LayoutSyncLoopOptions = {
   ownerSessions?: (asked: ReadonlySet<string>) => Promise<OwnerSessionList | null>;
   /** Whether a session's end is on record; proof that it is gone, whatever the owner's list says. */
   hasEnded?: (backendSessionId: string) => boolean;
+  /** Asks whether a session is over that the owner's list cannot judge. */
+  isOver?: (backendSessionId: string) => Promise<boolean>;
   /** Whether the owner takes its first document from a paired client; `null` while not known yet. */
   canSeed?: () => boolean | null;
   /** Whether the owner says which panes wait for a tab. The loop then asks now and again and places them. */
@@ -1435,6 +1438,8 @@ export type OwnerSessionList = {
   ended: ReadonlySet<string>;
   /** The asked sessions the owner has no trace of. They stay in this window and are not asked about again. */
   lost?: ReadonlySet<string>;
+  /** The asked sessions whose process crashed: their panes stay until a person closes them. */
+  crashed?: ReadonlySet<string>;
 };
 
 /**
@@ -1546,6 +1551,10 @@ export type LayoutMergeInput = {
   confirm?: (key: string, backendSessionId: string) => Existence;
   /** The id a session replaced by the owner has now. */
   currentId?: (backendSessionId: string) => string;
+  /** The panes this window started with under another session than `theirs`, or none (see `startBaseline`). */
+  contested?: ReadonlyMap<string, SharedLeaf>;
+  /** Asked about the session `theirs` has in a contested pane that was replaced or closed here. */
+  isOver?: (backendSessionId: string) => boolean;
 };
 
 export type MergedLayout = {
@@ -1564,10 +1573,13 @@ export type MergedLayout = {
  * from `theirs` or from a pane here that has an id valid on the owner, and a session gets one leaf.
  * What either side closed stays closed, what either side added stays, and a pane the document cannot
  * name yet stays in the view only, so it neither blocks the others nor gets lost.
+ *
+ * In a contested pane an edit made here wins only over a session that is over. Otherwise another
+ * desktop may have opened that one: it keeps the pane, and a session opened here gets its own tab.
  */
 export function mergeLayouts({
   base, isStart = false, seen, mine, offered = [], theirs, isLocalId = () => false, confirm = () => "live",
-  currentId = (id) => id,
+  currentId = (id) => id, contested = new Map(), isOver = () => false,
 }: LayoutMergeInput): MergedLayout {
   const baseTabs = new Map((base ?? []).map((tab) => [tab.id, tab]));
   const seenTabs = new Map((seen ?? mine).map((tab) => [tab.id, tab]));
@@ -1601,13 +1613,36 @@ export function mergeLayouts({
     .filter(([key]) => !mineLeaves.has(key))
     .map(([, leaf]) => sessionOf(leaf))
     .filter((session) => session && !mineSessions.has(session)));
+  /** The session a leaf shows in whatever form it is named; empty when this window cannot tell. */
+  const identityOf = (leaf: SharedLeaf) => {
+    const backendSessionId = canonicalSessionId(current(leaf.backendSessionId));
+    return nameless({ ...leaf, backendSessionId }) ? "" : backendSessionId;
+  };
+  const mineIdentities = new Set([...mineLeaves.values()].map(identityOf));
+  /** The contested panes where this window's edit applies, and those whose session here needs another place. */
+  const won = new Set<string>();
+  const displaced: [key: string, leaf: SharedLeaf][] = [];
+  for (const [key, start] of contested) {
+    const their = theirLeaves.get(key);
+    if (!their) continue;
+    const own = mineLeaves.get(key);
+    const before = identityOf(start);
+    const now = own ? identityOf(own) : "";
+    // Untouched, without a session, or moved to another place.
+    if (own ? !now || now === before : before && mineIdentities.has(before)) continue;
+    // The session it started with, restored under a new id, or the one it was attached to here.
+    const isSame = [before, now].some((id) => id && id === identityOf(their));
+    if (isSame || (isOver(sessionOf(their)) && !(own && confirm(key, sessionOf(own)) === "gone"))) won.add(key);
+    else if (own) displaced.push([key, own]);
+  }
   const closedHere = (key: string, leaf: SharedLeaf) =>
-    (hadLeaves.has(key) && !mineLeaves.has(key)) || closedSessions.has(sessionOf(leaf));
+    ((contested.has(key) ? won : hadLeaves).has(key) && !mineLeaves.has(key)) || closedSessions.has(sessionOf(leaf));
 
   /** This window's leaf where it says more than the document's: a change here, or a missing id. */
   const pick = (key: string, their: SharedLeaf): SharedLeaf => {
     const own = mineLeaves.get(key);
     if (!own || nameless(own)) return their;
+    if (won.has(key)) return own;
     const before = seenLeaves.get(key);
     const changed = before !== undefined && !same(own, before) && same(their, baseLeaves.get(key));
     return changed || nameless(their) ? own : their;
@@ -1640,6 +1675,17 @@ export function mergeLayouts({
         unconfirmed.add(key);
       }
     }
+  }
+  const openedHere: { tab: SharedTab; existence: Existence }[] = [];
+  for (const [key, leaf] of displaced) {
+    const session = sessionOf(leaf);
+    if (theirSessions.has(session) || placedByWindow.has(session)) continue;
+    const own = mine.find((tab) => paneLeaves(tab.paneTree).some((item) => paneKey(tab.id, item.leafId) === key));
+    const tab = ownerTab(session, own?.label ?? "", leaf);
+    const existence = confirm(paneKey(tab.id, `${OWNER_PANE_PREFIX}${session}`), session);
+    if (existence === "gone") continue;
+    placedByWindow.add(session);
+    openedHere.push({ tab, existence });
   }
   const placed = new Set<string>();
   const taken = new Set<string>();
@@ -1705,6 +1751,8 @@ export function mergeLayouts({
     }
   });
 
+  tabs.push(...openedHere.flatMap(({ tab, existence }) => (existence === "live" ? [tab] : [])));
+
   const view = tabs.map((tab) => ({
     ...tab,
     paneTree: mapPane(tab.paneTree, (leaf) => {
@@ -1730,6 +1778,11 @@ export function mergeLayouts({
     for (const leaf of paneLeaves(kept)) paneTree = insertLeaf(paneTree, own.paneTree, leaf);
     view[at] = { ...view[at], paneTree };
   });
+  for (const { tab, existence } of openedHere) {
+    if (existence === "live") continue;
+    view.push(tab);
+    for (const leaf of paneLeaves(tab.paneTree)) unconfirmed.add(paneKey(tab.id, leaf.leafId));
+  }
   return { tabs, view, unconfirmed, unnamed: new Set([...held].filter((key) => !unconfirmed.has(key))) };
 }
 
@@ -1751,22 +1804,28 @@ function editBaseline(theirs: SharedTab[], merged: SharedTab[], shown: SharedTab
 /**
  * What the edits of a window that has seen no document yet are measured against: the layout it
  * started with, as far as `theirs` still says the same. A pane that shows another session there was
- * replaced meanwhile and stays as it is. What `theirs` lacks is left out of `base`: the layout may
- * be old, so that is no sign that another window closed it.
+ * is `contested`, as is one that started without a session. What `theirs` lacks is left out of
+ * `base`: the layout may be old, so that is no sign that another window closed it.
  */
-function startBaseline(start: SharedTab[], theirs: SharedTab[]): { base: SharedTab[]; seen: SharedTab[] } {
+function startBaseline(start: SharedTab[], theirs: SharedTab[]): Pick<LayoutMergeInput, "contested"> & { base: SharedTab[]; seen: SharedTab[] } {
   const theirTabs = new Set(tabIdsOf(theirs));
   const theirLeaves = leavesByKey(theirs);
   const cut = (tabs: SharedTab[], map: (leaf: SharedLeaf, their: SharedLeaf | undefined) => SharedLeaf | null) =>
     tabs.map((tab) => ({
       ...tab, paneTree: mapPane(tab.paneTree, (leaf) => map(leaf, theirLeaves.get(paneKey(tab.id, leaf.leafId)))),
     }));
+  const isSame = (leaf: SharedLeaf, their: SharedLeaf) =>
+    canonicalSessionId(leaf.backendSessionId) === canonicalSessionId(their.backendSessionId);
   const isReplaced = (leaf: SharedLeaf, their: SharedLeaf) =>
-    Boolean(leaf.backendSessionId && their.backendSessionId) && leaf.backendSessionId !== their.backendSessionId;
+    !leaf.paneKind && Boolean(their.backendSessionId) && !isSame(leaf, their);
   return {
+    contested: new Map([...leavesByKey(start)].filter(([key, leaf]) => {
+      const their = theirLeaves.get(key);
+      return their !== undefined && isReplaced(leaf, their);
+    })),
     // The same session can carry another description, which is no other pane.
     base: cut(start.filter((tab) => theirTabs.has(tab.id)), (leaf, their) =>
-      (!their || isReplaced(leaf, their) ? null : leaf.backendSessionId === their.backendSessionId && !leaf.paneKind ? their : leaf)),
+      (!their || isReplaced(leaf, their) ? null : isSame(leaf, their) && !leaf.paneKind ? their : leaf)),
     seen: cut(start, (leaf, their) => (their && isReplaced(leaf, their) ? null : leaf)),
   };
 }
@@ -1790,25 +1849,25 @@ export function withoutLost(tabs: SharedTab[], last: SharedTab[], now: SharedTab
   });
 }
 
+/** The tab for a session that has no place. Its ids come from the session, so two windows writing at once name the same tab. */
+function ownerTab(session: string, label: string, leaf: Partial<SharedLeaf>): SharedTab {
+  return {
+    id: `tab:owner-${session}`,
+    kind: "terminal",
+    label: label || "Terminal",
+    pinned: false,
+    paneTree: { ...leaf, type: "leaf", leafId: `${OWNER_PANE_PREFIX}${session}`, backendSessionId: session },
+  };
+}
+
 /** Adds the running panes of the worktree that `tabs` does not name, each in a tab of its own. */
 export function withUnplacedSessions(tabs: SharedTab[], named: SharedTab[], owner: OwnerSessionList): SharedTab[] {
   const sessions = new Set([...leavesByKey(named).values()].map((leaf) => leaf.backendSessionId));
   const missing = owner.rows.filter((row) => row.inWorktree && !row.background && (row.running || row.held)
     && !named.some((tab) => tab.id === `tab:owner-${row.sessionId}`)
     && !sessions.has(row.sessionId) && !(row.recoveredFrom && sessions.has(row.recoveredFrom)));
-  return [...tabs, ...missing.map((row): SharedTab => ({
-    // Ids come from the session, so two windows writing at once name the same tab.
-    id: `tab:owner-${row.sessionId}`,
-    kind: "terminal",
-    label: row.label || "Terminal",
-    pinned: false,
-    paneTree: {
-      type: "leaf",
-      leafId: `${OWNER_PANE_PREFIX}${row.sessionId}`,
-      backendSessionId: row.sessionId,
-      ...sharedAgentIdentity({ id: row.sessionId, backendSessionId: row.sessionId, ...row }),
-    },
-  }))];
+  return [...tabs, ...missing.map((row) => ownerTab(row.sessionId, row.label ?? "",
+    sharedAgentIdentity({ id: row.sessionId, backendSessionId: row.sessionId, ...row })))];
 }
 
 /**
@@ -1825,6 +1884,7 @@ export function createLayoutSyncLoop({
   isPaired,
   ownerSessions,
   hasEnded = () => false,
+  isOver: askIsOver = async () => false,
   canSeed,
   placesTabless,
   readLocal,
@@ -1981,20 +2041,33 @@ export function createLayoutSyncLoop({
       return "unknown";
     };
     const offered = unanswered.flatMap((sent) => sent.mine);
-    const presumed = mergeLayouts({ ...since, isStart, mine: before, offered, theirs, isLocalId, confirm: presume });
+    // Which side a contested pane belongs to is asked before the document is shown.
+    const contenders = new Set<string>();
+    const presumeOver = (session: string) => {
+      if (hasEnded(session)) return true;
+      contenders.add(session);
+      if (ownerSessions) questioned.add(session);
+      return false;
+    };
+    const presumed = mergeLayouts({
+      ...since, isStart, mine: before, offered, theirs, isLocalId, confirm: presume, isOver: presumeOver,
+    });
     const due = questionTimer === null;
     const asked = new Set([...questioned].filter((session) => due || !askedAbout.has(session)));
-    if (!ownerSessions || later || (asked.size === 0 && !seed && !place)) return { merged: presumed, mine: before, owner: null, confirm: presume };
+    if (!ownerSessions || (later && contenders.size === 0) || (asked.size === 0 && !seed && !place)) return { merged: presumed, mine: before, owner: null, confirm: presume };
     askedAbout = new Set([...(due ? [] : askedAbout), ...asked]);
 
+    const answer: { owner: OwnerSessionList | null } = { owner: null };
     const listing = ownerSessions(asked).then((list) => {
       healthy("sessions");
-      return list;
-    }, (error: unknown) => {
-      fail(error, "sessions");
-      return null;
-    });
-    const owner = (await settledWithin(listing, ANSWER_WAIT_MS)) ? await listing : null;
+      answer.owner = list;
+    }, (error: unknown) => fail(error, "sessions"));
+    const over = new Set<string>();
+    const judging = Promise.all([...contenders].map(async (session) => {
+      if (await askIsOver(session).catch(() => false)) over.add(session);
+    }));
+    await settledWithin(Promise.all([listing, judging]), ANSWER_WAIT_MS);
+    const { owner } = answer;
     const mine = localDocument();
     if (mine === null) return null;
     const live = new Map<string, string>();
@@ -2016,7 +2089,9 @@ export function createLayoutSyncLoop({
       if (!judged.has(session)) return listedFor.has(key) ? "unknown" : "live";
       return owner?.ended.has(session) ? "gone" : "unknown";
     };
-    const merged = mergeLayouts({ ...since, isStart, mine, offered, theirs, isLocalId, confirm, currentId });
+    const isOver = (session: string) => !live.has(session) && (hasEnded(session) || over.has(session)
+      || [owner?.ended, owner?.crashed, owner?.lost].some((sessions) => sessions?.has(session)));
+    const merged = mergeLayouts({ ...since, isStart, mine, offered, theirs, isLocalId, confirm, currentId, isOver });
     const unplaced = seed && owner?.complete ? owner : owner && tabless(owner, merged.tabs);
     if (unplaced) {
       const tabs = withUnplacedSessions(merged.tabs, merged.tabs, unplaced);

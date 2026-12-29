@@ -9,6 +9,8 @@ import { localPaneSessionId } from "../lib/localPaneRebind";
 import { followOwnerSession, movedToOwnerSession, ownerPaneState, ownerSessionIdOf, readListedPane, settleLostPairedPane } from "../lib/pairedPaneRebind";
 import { owningBackendSessionId, pairedSessionOwnersVersion, subscribePairedSessionOwners } from "../lib/pairedSessionOwners";
 import { isPairedProxySessionId, isPairedWorkspaceId, isPendingSshSessionId } from "../lib/remoteProject";
+import { shellReplacementsSettled } from "../lib/shellReplacement";
+import { askAboutLastSession } from "../lib/sshRecovery";
 import { describeTerminal, layoutGet, layoutPut, listTerminalInventory, onLocalPanesChanged, onPairedHostPanesChanged, pairedTerminalReattach, toIpcError } from "../lib/tauri";
 import type { AgentProviderSession, PaneContinuity, RegisteredProject, TerminalSession } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
@@ -17,6 +19,7 @@ import {
   canonicalJson,
   createLayoutSyncLoop,
   createLeafSessionResolver,
+  forEachSharedLeaf,
   inDocumentOrder,
   isHeldPane,
   mergeLayouts,
@@ -169,6 +172,8 @@ export function usePairedLayoutAdapter(project: RegisteredProject): PairedDaemon
 
 /** How long a document waits for the daemon's pane rows before it is applied without them. */
 const LOCAL_PANE_FOLLOW_TIMEOUT_MS = 5_000;
+/** How long the first document waits for a new shell that is being opened in a pane it may replace. */
+const SHELL_REPLACEMENT_WAIT_MS = 30_000;
 
 /** Questions about single missing panes: how many at once, and how long one may take. */
 const PANE_QUESTION_LIMIT = 4;
@@ -387,9 +392,19 @@ export function useLayoutSync({
   useEffect(() => {
     if (!enabled) return;
     if (isPaired && (!adapter || !remoteWorkspaceId)) return;
-    const transport = adapter && remoteWorkspaceId && isPaired
+    const owner = adapter && remoteWorkspaceId && isPaired
       ? pairedTransport(adapter, remoteWorkspaceId, wireKey)
       : layoutSyncHostTransport(workspaceId, wireKey);
+    const transport: LayoutSyncTransport = {
+      ...owner,
+      get: async (afterRevision) => {
+        const doc = await owner.get(afterRevision);
+        // A pane that never had a session is only recognised as replaced once its new one is known.
+        const opening = doc && afterRevision === null ? shellReplacementsSettled(Object.keys(stateRef.current.sessions)) : null;
+        if (opening) await settledWithin(opening, SHELL_REPLACEMENT_WAIT_MS);
+        return doc;
+      },
+    };
     const resume = memoriesRef.current.get(documentKey)?.memory;
     orderRef.current = resume?.mine.map((tab) => tab.id) ?? [];
     unshownRef.current = [];
@@ -731,6 +746,10 @@ export function useLayoutSync({
       // A host that restores panes can name a new session for a leaf this window already shows:
       // the leaf's own frontend session moves there instead of being replaced.
       const moved = new Map<string, string>();
+      const namedHere = new Set<string>();
+      for (const { paneTree } of doc.tabs) {
+        if (paneTree) forEachSharedLeaf(paneTree, (leaf) => { namedHere.add(leaf.backendSessionId); });
+      }
       const boundAt = hostId && paneContinuitySupport(hostId) === true
         ? sessionsShownAt(current.layout, doc)
         : new Map<SharedLeaf, string>();
@@ -740,6 +759,8 @@ export function useLayoutSync({
         const shown = bound && (hostBackendOf(bound.id) ?? ownerSessionIdOf(bound));
         // A leaf that resolves to no session has nothing to move to.
         if (resolved === null || !bound || !shown || shown === backendSessionId || moved.has(bound.id)) return resolved;
+        // Its own session has another place in the document.
+        if (namedHere.has(shown)) return resolved;
         if (resolved !== bound.id && !minted.delete(resolved)) return resolved;
         moved.set(bound.id, backendSessionId);
         return bound.id;
@@ -820,6 +841,13 @@ export function useLayoutSync({
       hasEnded: (backendSessionId) => !isPaired && Object.values(stateRef.current.sessions).some((session) =>
         session.lifecycle === "exited" && session.continuity?.reason === OWNER_ENDED_REASON && !session.continuity.mayReturn
         && localPaneSessionId(session) === backendSessionId),
+      // Only an SSH machine itself records the end of its session.
+      isOver: async (backendSessionId) => {
+        if (isPaired || isLocal) return false;
+        const answer = askAboutLastSession(backendSessionId);
+        if (!(await settledWithin(answer, PANE_QUESTION_WAIT_MS))) return false;
+        return ["ended", "expired", "legacyLost"].includes((await answer).kind);
+      },
       ...(isPaired ? { canSeed } : {}),
       placesTabless: () => wireKey !== undefined && (isPaired ? canSeed() === true : isLocal),
       readLocal: () => (stillCurrent() ? localTabs() : null),

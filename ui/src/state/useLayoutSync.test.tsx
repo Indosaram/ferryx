@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   pairedTerminalReattach: vi.fn(),
   listTerminalSessions: vi.fn(),
   describeTerminal: vi.fn(),
+  getTerminalRemoteStatus: vi.fn(),
 }));
 
 const syncMocks = vi.hoisted(() => ({
@@ -29,6 +30,7 @@ vi.mock("../lib/tauri", async (importOriginal) => ({
   listTerminalSessions: mocks.listTerminalSessions,
   listTerminalInventory: mocks.listTerminalSessions,
   describeTerminal: async (sessionId: string) => mocks.describeTerminal(sessionId) ?? null,
+  getTerminalRemoteStatus: async (sessionId: string) => mocks.getTerminalRemoteStatus(sessionId),
 }));
 
 vi.mock("./layoutSync", async (importOriginal) => {
@@ -58,6 +60,8 @@ vi.mock("./layoutSync", async (importOriginal) => {
 
 import { notePaneContinuitySupport, resetPaneContinuitySupport } from "../lib/paneContinuity";
 import type { PairedDaemonProjectAdapter } from "../lib/pairedDaemonProject";
+import { replaceExitedShellSession } from "../lib/shellReplacement";
+import type { SpawnTerminalResult } from "../lib/tauri";
 import { createMailPaneContent, createTerminalPaneContent, isTerminalTab, type RegisteredProject, type TerminalSession, type WorkspaceTab, type Worktree } from "../lib/types";
 import { createLayoutState, layoutReducer } from "./layout";
 import { applySharedLayoutToState, type SharedLayout, type SharedTab } from "./layoutSync";
@@ -307,6 +311,55 @@ describe("useLayoutSync before the project is ready", () => {
     const shown = current.layout.layoutsByTabId.tab.sessionIdsByLeafId["tab-leaf"];
     expect(current.sessions[shown]).toMatchObject({ id: pane.id, backendSessionId: "new" });
     view.unmount();
+  });
+
+  it("holds the first document while a new shell is opened in a pane that has no session", async () => {
+    const project: RegisteredProject = { workspaceId: "ssh:host:noid", repoRoot: REPO_ROOT, target: { kind: "ssh", hostId: "host" } };
+    const saved: SharedLayout = { ...doc(1, [terminalTab("tab", "ended")]), workspaceId: project.workspaceId };
+    parkedRead(saved);
+    mocks.layoutGet.mockClear();
+    mocks.layoutPut.mockReset();
+    mocks.layoutPut.mockImplementation(async (workspaceId: string, baseRevision: number, tabs: SharedTab[]) =>
+      ({ layout: { workspaceId, revision: baseRevision + 1, tabs }, conflict: false }));
+    mocks.listTerminalSessions.mockResolvedValue([{ sessionId: "new", running: true }]);
+    mocks.getTerminalRemoteStatus.mockResolvedValue({
+      type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false,
+      paired: { state: "expired", generation: 0, failure: null, endedOnTarget: "ended" },
+    });
+    let current: WorkspaceState = applySharedLayoutToState({ ...stateWith([], null), workspaceId: project.workspaceId }, saved).state;
+    const [pane] = Object.values(current.sessions);
+    current = { ...current, sessions: { [pane.id]: {
+      ...pane, workspaceId: project.workspaceId, backendSessionId: null, lifecycle: "exited", recoveryState: { phase: "startFailed", reason: "refused" },
+    } } };
+    const view = renderHook(({ state }) => useLayoutSync({
+      project, state, getState: () => current, enabled: true, adapter: null, debounceMs: 0,
+      dispatch: (action) => { if (action.type === "RESTORE_WORKSPACE") current = action.state; },
+    }), { initialProps: { state: current } });
+    let answer!: (result: SpawnTerminalResult) => void;
+    const spawned = new Promise<SpawnTerminalResult>((resolve) => { answer = resolve; });
+    const opening = replaceExitedShellSession(pane.id, {
+      getSessions: () => current.sessions,
+      spawn: () => spawned,
+      dispatch: ({ sessionId, backendSessionId }) => {
+        current = { ...current, sessions: { ...current.sessions, [sessionId]: { ...current.sessions[sessionId], backendSessionId } } };
+      },
+    }, { allowSshEscape: true });
+
+    await waitFor(() => expect(mocks.layoutGet).toHaveBeenCalled());
+    // The document has arrived; the shell has not.
+    await act(async () => { await mocks.layoutGet.mock.results[0].value; });
+    expect(Object.keys(current.sessions)).toEqual([pane.id]);
+    await act(async () => {
+      answer({ sessionId: "new", daemonEpoch: "1", session: { sessionId: "new", cwd: REPO_ROOT, cols: 80, rows: 24, running: true } });
+      await opening;
+    });
+    await waitFor(() => expect(mocks.layoutPut).toHaveBeenCalled());
+    expect(mocks.layoutPut.mock.calls[0][2]).toEqual([terminalTab("tab", "new")]);
+    const shown = current.layout.layoutsByTabId.tab.sessionIdsByLeafId["tab-leaf"];
+    expect(current.sessions[shown]).toMatchObject({ id: pane.id, backendSessionId: "new" });
+    view.unmount();
+    mocks.listTerminalSessions.mockReset();
+    mocks.getTerminalRemoteStatus.mockReset();
   });
 
   /** A window on an SSH project that is not registered yet; the machine's document is `saved`. */

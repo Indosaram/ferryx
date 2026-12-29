@@ -231,6 +231,12 @@ export function replaceExitedShellSession(
   return attempt;
 }
 
+/** Settles once every new shell now being opened in one of these panes took its place or failed; null when none is. */
+export function shellReplacementsSettled(localSessionIds: readonly string[]): Promise<unknown> | null {
+  const attempts = localSessionIds.flatMap((id) => inFlightReplacements.get(id) ?? []);
+  return attempts.length > 0 ? Promise.allSettled(attempts) : null;
+}
+
 export function clearShellReplacementInflightForTests(): void {
   inFlightReplacements.clear();
 }

@@ -1957,8 +1957,11 @@ describe("a window that starts with panes against an existing document", () => {
       one.edit([shownIn("a", "near"), { ...paneTab("c"), label: "ours" }]);
       one.answer();
       await settle();
-      expect(one.shown.tabs).toEqual(theirs);
-      expect(owner.stored()).toEqual({ ...emptyDoc(4), tabs: theirs });
+      // The other desktop's session keeps the pane; the one opened here gets a tab of its own.
+      const both = [...theirs, { ...paneTab("near"), id: "tab:owner-near", label: "a",
+        paneTree: { type: "leaf", leafId: "pane:owner-near", backendSessionId: "near" } }];
+      expect(one.shown.tabs).toEqual(both);
+      expect(owner.stored()).toEqual({ ...emptyDoc(5), tabs: both });
       one.loop.stop();
     });
 
@@ -1984,6 +1987,89 @@ describe("a window that starts with panes against an existing document", () => {
       expect(owner.stored().tabs).toEqual(edited);
       one.loop.stop();
     });
+  });
+});
+
+describe("a pane edited before the first document came", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  const leaf = (backendSessionId: string): SharedPane => ({ type: "leaf", leafId: "leaf-p", backendSessionId });
+  const tabOf = (tree: SharedPane): SharedTab => ({ id: "tab-p", kind: "terminal", label: "p", pinned: false, paneTree: tree });
+  const pendingForm = (id: string) => `ssh-pending:4:host${id}`;
+  const documents = [["names the ended session", "ended"], ["names another desktop's live session", "live"], ["lacks the pane", null]] as const;
+  const starts = [
+    ["no id", () => "", false],
+    ["the document's id", (id: string) => id, true],
+    ["another form of the document's id", pendingForm, true],
+    ["a local proxy id not resolved yet", () => "daemon-session:0", false],
+    ["an older id", () => "older", false],
+  ] as const;
+  const edits = ["nothing", "new shell", "retry", "closed", "split", "moved"] as const;
+  const cells = [true, false].flatMap((isPaired) => documents.flatMap(([documentName, named]) =>
+    starts.flatMap(([startName, startId, isKnown]) => edits.map((edit) =>
+      ({ isPaired, documentName, named, startName, startId, isKnown, edit, kind: isPaired ? "paired" : "SSH" })))));
+
+  /** The sessions of the document afterwards. */
+  function expected(named: "ended" | "live" | null, isKnown: boolean, edit: (typeof edits)[number]): string[] {
+    const theirs = named ? [named] : [];
+    // Another desktop's live session stays unless this window was showing that very session.
+    const kept = named === "live" && !isKnown ? theirs : [];
+    if (edit === "new shell") return [...kept, "near"];
+    if (edit === "closed") return kept;
+    if (edit === "split") return [...theirs, "near"];
+    // The machine restored the ended session, or the one that runs was attached to.
+    if (edit === "retry") return named === "live" ? ["live"] : ["restored"];
+    return theirs;
+  }
+
+  it.each(cells)("$kind: $edit, started with $startName, document $documentName", async ({ isPaired, named, startId, isKnown, edit }) => {
+    const other = paneTab("c");
+    const session = named ?? "ended";
+    const before = leaf(startId(session));
+    const pane = tabOf(before);
+    const edited = {
+      nothing: [other, pane],
+      "new shell": [other, tabOf(leaf("near"))],
+      retry: [other, tabOf(leaf(named === "live" ? "live" : "restored"))],
+      closed: [other],
+      split: [other, tabOf(split(before, { ...leaf("near"), leafId: "leaf-near" } as SharedPane))],
+      moved: [pane, other],
+    }[edit];
+    const opened = edit === "new shell" || edit === "split" ? ["near"] : edit === "retry" && named !== "live" ? ["restored"] : [];
+    const running = ["c", "live", ...opened];
+    const owner = ownerMock({ ...emptyDoc(4), tabs: named ? [other, tabOf(leaf(named))] : [other] });
+    const one = windowOn(owner, edited, undefined, {
+      isPaired,
+      start: [other, pane],
+      ownerSessions: async (asked) => ({
+        rows: running.map((id) => ({ ...row(id), ...(id === "restored" ? { recoveredFrom: "ended" } : {}) })),
+        complete: isPaired,
+        ended: new Set([...asked].filter((id) => !running.includes(id))),
+      }),
+    });
+    void one.loop.start();
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(idsOf(owner.stored().tabs)).toEqual(["c", ...expected(named, isKnown, edit)].sort());
+    // Every running session has one pane here, a shell opened here among them.
+    const shown = idsOf(one.shown.tabs).filter((id) => running.includes(id));
+    expect(new Set(shown).size).toBe(shown.length);
+    expect(shown).toEqual(expect.arrayContaining(opened));
+    if (named && edit === "moved") expect(owner.stored().tabs.map((tab) => tab.id)).toEqual(["tab-p", "tab-c"]);
+    one.loop.stop();
+  });
+
+  it.each([true, false])("keeps both panes when the owner cannot tell whether the document's session runs (paired: %s)", async (isPaired) => {
+    const owner = ownerMock({ ...emptyDoc(4), tabs: [tabOf(leaf("other"))] });
+    const one = windowOn(owner, [tabOf(leaf("near"))], undefined, {
+      isPaired, start: [tabOf(leaf(""))], ownerSessions: async () => ({ ...listed("near"), complete: false }),
+    });
+    void one.loop.start();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(idsOf(owner.stored().tabs)).toEqual(["near", "other"]);
+    expect(idsOf(one.shown.tabs)).toEqual(["near", "other"]);
+    one.loop.stop();
   });
 });
 

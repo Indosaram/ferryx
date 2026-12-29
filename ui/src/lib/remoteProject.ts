@@ -66,6 +66,12 @@ export function isPendingSshSessionId(backendSessionId: string | null | undefine
   return backendSessionId?.startsWith("ssh-pending:") === true;
 }
 
+/** The machine's own id in an `ssh-pending:<length of host id>:<host id><session id>`. */
+export function pendingSshOwnerSessionId(backendSessionId: string): string | null {
+  const prefix = /^ssh-pending:(\d+):/.exec(backendSessionId);
+  return prefix && (backendSessionId.slice(prefix[0].length + Number(prefix[1])) || null);
+}
+
 /**
  * The per-pane chat rule. A pane in a local project always serves chat. A pane in a remote project
  * serves it only when this computer's daemon proxies it to the machine that owns it.
