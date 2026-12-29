@@ -85,7 +85,7 @@ dirs = "6"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 futures-util = "0.3"
 if-addrs = "0.13"
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "9d4428601bd3780c7f2f488c4db9388e5058da6c" }
+keyferryx-core = { path = "../keyferryx-core" }
 notify = "8"
 parking_lot = "0.12"
 rand = "0.8"
@@ -150,7 +150,7 @@ ferryx-worktree = { path = "../ferryx-worktree", features = ["test-support"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto"] }
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "9d4428601bd3780c7f2f488c4db9388e5058da6c", features = ["scripted-presence"] }
+keyferryx-core = { path = "../keyferryx-core", features = ["scripted-presence"] }
 portable-pty = { version = "0.9", path = "../../src-tauri/vendor/portable-pty" }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
