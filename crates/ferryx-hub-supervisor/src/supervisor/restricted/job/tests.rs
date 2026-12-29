@@ -387,14 +387,8 @@ async fn a_job_behind_its_agents_dialog_tells_the_owner_and_runs_once_answered()
         .push_back(crate::supervisor::pane_host::Handover::Queued {
             reason: "a prompt is open".to_owned(),
         });
-    tokio::time::pause();
     let digest = turn(Some("run-1"), &s.dir.0);
-    let waiting = run_job(
-        &s.pool,
-        &s.launcher,
-        &digest,
-        crate::supervisor::run_queue::pane::START_DIALOG_BOUND * 5,
-    );
+    let waiting = run_job(&s.pool, &s.launcher, &digest, Duration::from_secs(60));
     let driver = async {
         // The work is handed (and held by the queue) before the dialog shows.
         while s.host.state().handed.is_empty() {
@@ -414,15 +408,28 @@ async fn a_job_behind_its_agents_dialog_tells_the_owner_and_runs_once_answered()
             custom: None,
             approval: true,
         });
-        s.host.set_reading(&pane, Some(dialog));
-        // The dialog's bound is the behaviour under test.
+        s.host.set_reading(&pane, Some(dialog.clone()));
+        // The dialog's bound is the behaviour under test; the same reading again wakes the
+        // follow's read once the bound has passed.
         tokio::time::sleep(crate::supervisor::run_queue::pane::START_DIALOG_BOUND * 2).await;
-        let told: Vec<String> = sqlx::query_scalar(
-            "SELECT value FROM hub_meta WHERE key LIKE 'spend_notice:dialog-job:digest:%'",
-        )
-        .fetch_all(&s.pool)
-        .await
-        .unwrap();
+        s.host.set_reading(&pane, Some(dialog));
+        let notice = async {
+            loop {
+                let told: Vec<String> = sqlx::query_scalar(
+                    "SELECT value FROM hub_meta WHERE key LIKE 'spend_notice:dialog-job:digest:%'",
+                )
+                .fetch_all(&s.pool)
+                .await
+                .unwrap();
+                if !told.is_empty() {
+                    return told;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let told = tokio::time::timeout(Duration::from_secs(20), notice)
+            .await
+            .expect("the owner was told of the dialog");
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].contains("Trust project folder?"), "{}", told[0]);
         // Another job is not held by the waiting one.
@@ -466,12 +473,7 @@ async fn a_job_whose_pane_dies_under_its_turn_is_cut_short() {
     let s = setup("omo-compatible").await;
     add_run(&s.pool, "digest", "run-1").await;
     let digest = turn(Some("run-1"), &s.dir.0);
-    let running = run_job(
-        &s.pool,
-        &s.launcher,
-        &digest,
-        Duration::from_secs(60),
-    );
+    let running = run_job(&s.pool, &s.launcher, &digest, Duration::from_secs(60));
     let driver = async {
         while s.host.state().handed.is_empty() {
             tokio::task::yield_now().await;

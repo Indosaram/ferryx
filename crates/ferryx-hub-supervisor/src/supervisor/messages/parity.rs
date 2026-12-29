@@ -53,12 +53,15 @@ pub(super) struct Fallback {
     pub(super) choice: SessionChoice,
     /// The owner's own choice for the session, put back once no fallback of it runs any more.
     pub(super) original: SessionChoice,
+    /// Why the first agent failed, told with the fallback's failure when that fails too.
+    #[serde(default)]
+    pub(super) why: String,
 }
 
 impl Fallback {
     /// Stored when the message is handed over: it says only what is known then. The app shows
     /// it above the other agent's answer once there is one ([`Messages::passed_on_view`]), and
-    /// with both failures when the other agent failed too ([`Messages::both_failed`]).
+    /// with both failures when the other agent failed too ([`Self::both_failed`]).
     fn note(&self) -> String {
         crate::locale::text(
             &format!(
@@ -68,6 +71,20 @@ impl Fallback {
             &format!(
                 "{} did not answer; the message went to {}.",
                 self.from, self.to
+            ),
+        )
+    }
+
+    /// What the sender reads when the fallback failed too (`then`): both agents and both reasons.
+    fn both_failed(&self, then: &str) -> String {
+        crate::locale::text(
+            &format!(
+                "{}이(가) 답하지 못했고({}) {}도 실패해 아무도 답하지 못했습니다: {then}",
+                self.from, self.why, self.to
+            ),
+            &format!(
+                "{} did not answer ({}) and {} failed too, so neither answered: {then}",
+                self.from, self.why, self.to
             ),
         )
     }
@@ -106,13 +123,19 @@ impl Checked {
                     usage,
                 }
             }
-            TurnOutcome::Failed { code, message } => TurnOutcome::Failed {
-                message: match &self.kept {
-                    Some(kept) => format!("{message}\n{kept}"),
+            TurnOutcome::Failed { code, message } => {
+                let message = match &self.fallback {
+                    Some(fallback) => fallback.both_failed(&message),
                     None => message,
-                },
-                code,
-            },
+                };
+                TurnOutcome::Failed {
+                    message: match &self.kept {
+                        Some(kept) => format!("{message}\n{kept}"),
+                        None => message,
+                    },
+                    code,
+                }
+            }
             other => other,
         }
     }
@@ -437,6 +460,7 @@ impl Messages {
             to: label(&choice),
             choice,
             original,
+            why: format!("{code}: {message}"),
         };
         if let Err(error) = insert_fallback(&self.pool, &request_id, &fallback).await {
             tracing::warn!(%error, request = %leader.request_id, "a fallback was not recorded");
@@ -614,33 +638,6 @@ impl Messages {
             reply,
             accepted_at: row.accepted_at.clone(),
         }))
-    }
-}
-
-impl Messages {
-    /// The failure a fallback's own turn settles with when the message's first agent failed as
-    /// well: both failures, so the sender reads that neither answered and why. `None` for any
-    /// other turn.
-    pub(super) async fn both_failed(
-        &self,
-        leader: &Row,
-        outcome: &TurnOutcome,
-    ) -> Option<TurnOutcome> {
-        let TurnOutcome::Failed { code, message } = outcome else {
-            return None;
-        };
-        let first = leader.request_id.strip_suffix(FALLBACK_SUFFIX)?;
-        let first = match self.row(first).await {
-            Ok(first) => first?,
-            Err(error) => {
-                tracing::warn!(%error, "the first failure of a failed fallback was not read");
-                return None;
-            }
-        };
-        Some(TurnOutcome::Failed {
-            code: code.clone(),
-            message: both_failed_text(&first, &format!("{code}: {message}")),
-        })
     }
 }
 

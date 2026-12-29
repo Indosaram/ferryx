@@ -48,8 +48,13 @@ pub const PANE_RESULT_UNREADABLE: &str = "PANE_RESULT_UNREADABLE";
 /// The agent stood on a dialog of its own before it took the work.
 pub const PANE_START_DIALOG: &str = "PANE_START_DIALOG";
 /// How long a dialog may stay open in a pane whose work still waits in its queue before the work
-/// counts as stopped on it.
-pub const START_DIALOG_BOUND: Duration = Duration::from_secs(60);
+/// counts as stopped on it. Short in this crate's tests, whose job tests run on the real clock
+/// (a paused clock times the database pool out).
+pub const START_DIALOG_BOUND: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(60)
+};
 
 /// Whether `failure` says the agent cannot run here at all, so the same agent is not tried again.
 /// A command guard that is not armed yet (`GUARD_UNAVAILABLE`, a hub still starting) says nothing
