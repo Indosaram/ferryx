@@ -17,6 +17,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 pub use ferryx_hub_proto::supervisor::push_policy::{
+    pane_chat_deep_link,
     arbitrate_alert_surface, classify_attention_edge, classify_frame, decision_deep_link,
     session_deep_link, supervisor_chat_deep_link, Admission, AlertKind, AlertLoudness,
     AlertSurface, AttentionEdge, ChatReplyPush, DecisionGate, HeldAlert, PanelFrame, PanelPresence,
