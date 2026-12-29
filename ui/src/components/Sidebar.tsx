@@ -71,7 +71,7 @@ import { pruneWorktreeOrder, readSidebarDragData, worktreeOrdersEqual, type Side
 import { projectSortableId, SortableProjectSection } from "./sidebar-dnd/SortableProjectSection";
 import { SupervisorBotHost } from "./supervisorBots/SupervisorBotHost";
 import { isStandaloneRemoteGroup, projectDisplayLabel, projectHostLabel } from "./sidebar/sidebarLabels";
-import { worktreeActivityKey, hubOrdersByOwner, laneOrderScope, orderRowsByHolder, worktreeLifecycleKey, sidebarLiveState, type SidebarProjectNode, type SidebarRowLive, type SidebarWorktreeNode } from "./sidebar/sidebarModel";
+import { worktreeActivityKey, hubOrdersByOwner, isPinnedLane, laneOrderScope, orderRowsByHolder, worktreeLifecycleKey, sidebarLiveState, type SidebarProjectNode, type SidebarRowLive, type SidebarWorktreeNode } from "./sidebar/sidebarModel";
 import { applyWorktreeOrder, effectiveCollapsedGroupIds, emptyProjectGroupIds, groupAccountKeys, groupWorktreesByProject, initialCollapsedProjects, recordCollapseOverrides, seedCollapsedProjects } from "./sidebar/sidebarRows";
 import { liveAccountCollapse, useAccountCollapse } from "./sidebar/useAccountCollapse";
 import { SidebarProjectHeader } from "./sidebar/SidebarProjectHeader";
@@ -532,7 +532,7 @@ export function Sidebar({
       ? worktrees.length > 0
       : (inactiveProjectWorktrees?.[workspaceId]?.length ?? 0) > 0);
     const orders = localWorktreeOrderImported()
-      ? Object.fromEntries(Object.entries(hubOrdersByOwner(naturalWorktreesByProject, dedupedProjects, laneOrder, laneScopes))
+      ? Object.fromEntries(Object.entries(hubOrdersByOwner(naturalWorktreesByProject, dedupedProjects, laneOrder, laneScopes, laneLifecycles))
         .filter(([workspaceId]) => listed(workspaceId)))
       : localOrdersByOwner(worktreeOrder, naturalWorktreesByProject, dedupedProjects, listed);
     for (const [workspaceId, keys] of Object.entries(orders)) {
@@ -540,7 +540,7 @@ export function Sidebar({
         console.warn("Could not hand the worktree order to its owner:", error);
       });
     }
-  }, [activeProjectId, dedupedProjects, inactiveProjectWorktrees, laneOrder, laneScopes, naturalWorktreesByProject, ownerViews, worktreeOrder, worktrees]);
+  }, [activeProjectId, dedupedProjects, inactiveProjectWorktrees, laneLifecycles, laneOrder, laneScopes, naturalWorktreesByProject, ownerViews, worktreeOrder, worktrees]);
 
   useEffect(() => {
     if (previousLaneOrder.current === laneOrder) return;
@@ -930,7 +930,9 @@ export function Sidebar({
     const ownerKeysOf = (ordered: readonly Worktree[]) => ordered
       .filter((row) => (row.workspaceId ?? active.workspaceId) === movedWorkspaceId)
       .map((row) => ownerRowKey(row, dedupedProjects.find((project) => project.workspaceId === movedWorkspaceId)?.repoRoot));
-    const toOwner = workspaceViewStore.reorder(movedWorkspaceId, ownerKeysOf(moved), ownerKeysOf(rows));
+    // Pins move rows on this desktop only, so they say nothing about the order the owner has.
+    const unpinned = rows.filter((row) => !isPinnedLane(laneLifecycles?.[worktreeLifecycleKey(row, active.workspaceId, laneOwnerOf)]));
+    const toOwner = workspaceViewStore.reorder(movedWorkspaceId, ownerKeysOf(moved), ownerKeysOf(unpinned));
     void toOwner.catch((error: unknown) => {
       console.error("The owner refused the worktree order.", error);
       setLaneOrderError("Could not save worktree order.");

@@ -367,15 +367,22 @@ export function orderSidebarRows(
   return applyLaneOrder(local, workspaceId, order.laneOrder, order.scope);
 }
 
+/** Whether this desktop shows the row before its unpinned ones. */
+export function isPinnedLane(lifecycle: SidebarLaneLifecycle | undefined): boolean {
+  return lifecycle?.state === "pinned" || (lifecycle?.state === "active" && (lifecycle.pinnedTabs?.length ?? 0) > 0);
+}
+
 /**
  * The orders this desktop's hub holds from earlier builds, as owner keys per member workspace, for
- * owners that store none yet. A single ranked row is a pin or another lane state, not an order.
+ * owners that store none yet. The hub gives a pinned, settled or snoozed row the next free position
+ * and records no drag, so only rows without such a state count as ordered by one.
  */
 export function hubOrdersByOwner(
   rowsByGroup: ReadonlyMap<string, Worktree[]>,
   projects: readonly RegisteredProject[],
   laneOrder: Readonly<Record<string, readonly string[]>> | undefined,
   scopes: ReadonlyMap<string, LaneOrderScope>,
+  laneLifecycles?: Readonly<Record<string, SidebarLaneLifecycle>>,
 ): Record<string, string[]> {
   const orders: Record<string, string[]> = {};
   if (!laneOrder) return orders;
@@ -385,7 +392,12 @@ export function hubOrdersByOwner(
     const placed = applyLaneOrder(rows, groupId, laneOrder, scope);
     for (const memberId of new Set(rows.map((row) => row.workspaceId ?? groupId))) {
       const members = placed.filter((row) => (row.workspaceId ?? groupId) === memberId);
-      if (members.filter((row) => ranked.has(worktreeLifecycleKey(row, groupId, scope.ownerOf))).length < 2) continue;
+      const dragged = members.filter((row) => {
+        const key = worktreeLifecycleKey(row, groupId, scope.ownerOf);
+        const lifecycle = laneLifecycles?.[key];
+        return ranked.has(key) && (lifecycle?.state ?? "active") === "active" && !isPinnedLane(lifecycle);
+      });
+      if (dragged.length < 2) continue;
       const repoRoot = projects.find((project) => project.workspaceId === memberId)?.repoRoot;
       orders[memberId] = members.map((row) => ownerRowKey(row, repoRoot));
     }
@@ -408,10 +420,8 @@ export function orderRowsByHolder(
 ): Worktree[] {
   const placed = applyLaneOrder(rows, workspaceId, laneOrder, scope);
   if (!ownerOrders) return placed;
-  return applyOwnerOrder(placed, workspaceId, projects, ownerOrders, (row) => {
-    const lifecycle = laneLifecycles?.[worktreeLifecycleKey(row, workspaceId, scope?.ownerOf)];
-    return lifecycle?.state === "pinned" || (lifecycle?.state === "active" && (lifecycle.pinnedTabs?.length ?? 0) > 0);
-  });
+  return applyOwnerOrder(placed, workspaceId, projects, ownerOrders, (row) =>
+    isPinnedLane(laneLifecycles?.[worktreeLifecycleKey(row, workspaceId, scope?.ownerOf)]));
 }
 
 export type SidebarModelWithRows = {
