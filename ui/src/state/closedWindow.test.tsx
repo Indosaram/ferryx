@@ -13,7 +13,8 @@ import type { PersistedWorkspaceSession } from "../lib/types";
 import { moveClosedWindowPanes } from "./closedWindow";
 import { clearHmrWorkspaceState } from "./hmrWorkspaceState";
 import { shownPanes } from "./shownPanes";
-import { clearWorkspaceSnapshot, getWorkspaceSnapshot } from "./workspaceSnapshotCache";
+import { createLayoutState } from "./layout";
+import { clearWorkspaceSnapshot, getWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
 import { createOwnedWorkspaceAccess } from "./workspaceOwnerAccess";
 import { resetLocalRecoveryForTests, useWorkspaceStore, type WorkspaceAction, type WorkspaceState } from "./workspaceStore";
 import { readSavedWorkspace, resetWorkspaceRestore } from "./workspaceRestore";
@@ -162,5 +163,14 @@ describe("moving the panes of a closed window", () => {
     expect(shown(getWorkspaceSnapshot("other"))).toEqual(["ours@/repo", "theirs@/repo"]);
     expect(getWorkspaceSnapshot("ended")).toBeNull();
     expect(shown(main.state())).toEqual(["main@/repo"]);
+  });
+
+  it("reads this window's saved panes of a project that was opened but never restored", async () => {
+    tauriMocks.listTerminalSessions.mockResolvedValue([]);
+    const main = await openMain([{ id: "main", backend: "b-main" }]);
+    // What a switch away from a project that could not open leaves behind.
+    setWorkspaceSnapshot("other", { workspaceId: "other", activeWorktreePath: null, worktrees: [], sessions: {}, layout: createLayoutState() });
+    await main.move(saved({ other: [{ id: "theirs", backend: "b-theirs" }] }), saved({ other: [{ id: "ours", backend: "b-ours" }] }));
+    expect(shown(getWorkspaceSnapshot("other"))).toEqual(["ours@/repo", "theirs@/repo"]);
   });
 });

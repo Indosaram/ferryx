@@ -273,6 +273,37 @@ describe("useAccountProjects SSH-to-paired dedup guard", () => {
     expect(await show()).toEqual([]);
   });
 
+  it("reads this machine's id and its own projects again on focus after a failed start", async () => {
+    const { selfMachineId } = await import("./accountProjectIdentity");
+    vi.mocked(selfMachineId).mockResolvedValueOnce(null);
+    const entry = { key: "machine-air/own", machineId: "machine-air", workspaceId: "own", repoRoot: "/own", name: "own" };
+    const lists = [mocks.snapshot.confirmed.projects, mocks.snapshot.document.projects];
+    lists.forEach((list) => list.push(entry));
+    let readable = false;
+    mocks.resolveProject.mockImplementation(async (asked: { workspaceId: string }) => {
+      if (asked.workspaceId !== "own") return daemonProject;
+      if (!readable) throw new Error("daemon restarting");
+      return { workspaceId: "own", repoRoot: "/own" };
+    });
+    let latest = null as AccountProjects | null;
+    try {
+      await act(async () => {
+        render(<Harness localProjects={[]} liveSshWorkspaceIds={new Set()} onResult={(value) => { latest = value; }} />);
+      });
+      expect(latest?.active).toBe(false);
+
+      act(() => { window.dispatchEvent(new Event("focus")); });
+      await waitFor(() => expect(latest?.projects?.map((project) => project.workspaceId)).toContain("daemon:5e8f"));
+      expect(latest?.ownProjects).toBeNull();
+
+      readable = true;
+      act(() => { window.dispatchEvent(new Event("focus")); });
+      await waitFor(() => expect(latest?.ownProjects?.map((project) => project.workspaceId)).toEqual(["own"]));
+    } finally {
+      lists.forEach((list) => list.splice(list.indexOf(entry), 1));
+    }
+  });
+
   it("backfills an already-imported local ssh:* project once its machine recovers and never resurrects it after removal", async () => {
     mocks.accountProjectKey.mockImplementation((project: RegisteredProject) => {
       if (project.workspaceId === "ssh:omarchy") return "machine-omarchy/ferryx";
