@@ -556,7 +556,8 @@ async fn a_turn_without_a_known_requester_is_granted_nothing() {
         owner_authored: true,
     };
     let guard = AppTurnGuard::begin_on(hub.tools.runtime.turns(), channel, "req-1", "hello");
-    hub.registry.begin_turn(&scope, guard.token(), Grants::Requester);
+    hub.registry
+        .begin_turn(&scope, guard.token(), Grants::Requester);
     let refused = call(&hub, &secret, None, Value::Null).await.unwrap_err();
     assert_eq!(refused.code, PANE_NO_TURN);
     drop(guard);
