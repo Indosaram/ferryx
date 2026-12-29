@@ -131,9 +131,29 @@ export function useHeldRequestIds(botId: string | undefined, session: string): R
   return useMemo(() => new Set(joined === "" ? [] : joined.split("\n")), [joined]);
 }
 
-/** Drops a message held on this device before the holder has seen it. */
+/** Held messages handed to the holder right now, and those of them cancelled meanwhile. */
+const handing = new Set<string>();
+const cancelledWhileHanding = new Set<string>();
+/** Held messages cancelled while they were being handed over, which the holder took anyway. */
+const sentDespiteCancel = new Set<string>();
+
+/**
+ * Drops a message held on this device. One already being handed to the holder cannot be called
+ * back: it stays cancelled if the holder refuses it, and is listed as sent if the holder takes it.
+ */
 export function cancelHeldMessage(client: SupervisorChatClient, requestId: string): void {
+  if (handing.has(requestId)) cancelledWhileHanding.add(requestId);
   hold(client, heldRows(client).filter((row) => row.request.requestId !== requestId));
+}
+
+/** The request ids cancelled here that the holder took before the cancel, redrawn as they change. */
+export function useSentDespiteCancel(): ReadonlySet<string> {
+  const subscribe = useCallback((listener: () => void) => {
+    heldListeners.add(listener);
+    return () => void heldListeners.delete(listener);
+  }, []);
+  const joined = useSyncExternalStore(subscribe, () => [...sentDespiteCancel].join("\n"));
+  return useMemo(() => new Set(joined === "" ? [] : joined.split("\n")), [joined]);
 }
 
 /** What a message held on this device says in place of "Sending…". */
@@ -143,6 +163,11 @@ export function supervisorHeldBubbleText(language: Language): string {
 
 export function supervisorHeldCancelText(language: Language): string {
   return FILE_COPY[language].heldCancel;
+}
+
+/** What a message cancelled too late says: the holder already had it. */
+export function supervisorHeldSentAnywayText(language: Language): string {
+  return FILE_COPY[language].heldSentAnyway;
 }
 
 /** No answer from the holder: the message may be sent again under the same request id. */
@@ -174,6 +199,7 @@ const FILE_COPY = {
     chatWaiting: "Waiting for the supervisor's computer.",
     heldBubble: "Kept on this device until the supervisor's computer answers",
     heldCancel: "Cancel",
+    heldSentAnyway: "Already sent; it could not be cancelled",
   },
   ko: {
     away: "수퍼바이저 컴퓨터에 연결할 수 없어 지금은 파일을 첨부할 수 없습니다. 입력한 글은 남아 있으니, 연결되면 파일을 다시 첨부하세요.",
@@ -197,6 +223,7 @@ const FILE_COPY = {
     chatWaiting: "수퍼바이저 컴퓨터를 기다리는 중입니다.",
     heldBubble: "수퍼바이저 컴퓨터가 응답할 때까지 이 기기에 보관 중",
     heldCancel: "취소",
+    heldSentAnyway: "이미 보내져 취소할 수 없었습니다",
   },
 } as const;
 
@@ -479,7 +506,11 @@ export async function flushHeldMessages(client: SupervisorChatClient, language: 
   try {
     for (const item of heldRows(client)) {
       if (item.reason !== undefined) continue;
-      const answer = await client.supervisorPane(item.session, item.request);
+      const id = item.request.requestId;
+      handing.add(id);
+      const answer = await client.supervisorPane(item.session, item.request).finally(() => handing.delete(id));
+      // A cancel during the hand-over already removed the row; it never comes back.
+      const cancelled = cancelledWhileHanding.delete(id);
       if (!answer.ok && unanswered(answer.error.status)) return;
       const outdated = answer.ok ? bareMissingRoute(answer.value) : holderLacksPaneChat(answer.error);
       const reply = outdated
@@ -487,8 +518,9 @@ export async function flushHeldMessages(client: SupervisorChatClient, language: 
         : answer.ok
           ? desktopChatReply<unknown>(item.request, answer.value)
           : { ok: false as const, message: answer.error.message };
-      const rest = heldRows(client).filter((row) => row.request.requestId !== item.request.requestId);
-      hold(client, reply.ok ? rest : [...rest, { ...item, reason: reply.message }]);
+      const rest = heldRows(client).filter((row) => row.request.requestId !== id);
+      if (cancelled && reply.ok) sentDespiteCancel.add(id);
+      hold(client, reply.ok || cancelled ? rest : [...rest, { ...item, reason: reply.message }]);
     }
   } finally {
     flushing.delete(bot);

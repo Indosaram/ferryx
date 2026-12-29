@@ -738,6 +738,10 @@ describe("App SSH project lifecycle", () => {
     seed([remote, { workspaceId: "local", repoRoot: "/local", gitRoot: null }]);
     const registration = deferred<RegisteredRemoteProject>();
     native.registerRemoteProject.mockReturnValueOnce(registration.promise);
+    // The local project's worktree list is answered by the test, so its view appears on that
+    // answer and not within a polling window.
+    const localWorktrees = deferred<[]>();
+    native.listWorktrees.mockImplementation(async (workspaceId: string) => (workspaceId === "local" ? localWorktrees.promise : []));
     await mount();
     expect(screen.getByTestId("ssh-workspace-status")).toHaveAttribute("aria-busy", "true");
     // Switch the project alone, without opening a worktree: the sidebar no longer has such a path.
@@ -746,9 +750,13 @@ describe("App SSH project lifecycle", () => {
       registration.reject({ code: "SSH_CONNECT_FAILED", message: "Connection refused" });
       await registration.promise.catch(() => undefined);
     });
-    // The local project finishes loading on its own schedule (its registration and worktree list
-    // resolve after the switch), so wait for its view instead of assuming it already rendered.
-    expect(await screen.findByTestId("empty-workspace-view")).toBeInTheDocument();
+    expect(native.listWorktrees).toHaveBeenCalledWith("local");
+    await act(async () => {
+      localWorktrees.resolve([]);
+      await localWorktrees.promise;
+    });
+    await act(async () => {});
+    expect(screen.getByTestId("empty-workspace-view")).toBeInTheDocument();
     expect(screen.queryByTestId("ssh-workspace-status")).not.toBeInTheDocument();
   });
 

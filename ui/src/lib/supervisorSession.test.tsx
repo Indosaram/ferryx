@@ -50,6 +50,8 @@ describe("the stop question in the app's own dialog (D-04)", () => {
       answer = confirmStopSupervisor(undefined, "en");
     });
     expect(screen.getByRole("dialog", { name: "Stop supervisor" }).textContent).toContain(STOP_SUPERVISOR_CONFIRM.en);
+    // The question opens on Cancel, never on the destructive button.
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.click(screen.getByRole("button", { name: "Stop supervisor" }));
     await expect(answer).resolves.toBe(true);
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -68,7 +70,10 @@ describe("the stop question in the app's own dialog (D-04)", () => {
     act(() => {
       second = confirmStopSupervisor(undefined, "ko");
     });
-    fireEvent.keyDown(window, { key: "Escape" });
+    // A real Escape goes to the focused control, which the dialog has moved inside itself.
+    const focused = document.activeElement as HTMLElement;
+    expect(screen.getByRole("dialog").contains(focused)).toBe(true);
+    fireEvent.keyDown(focused, { key: "Escape" });
     await expect(second).resolves.toBe(false);
   });
 });

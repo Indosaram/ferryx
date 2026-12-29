@@ -49,6 +49,57 @@ impl crate::terminal::remote::AgentStateSink for TestSink {
     }
 }
 
+/// Waits until `session_id` has drawn visible text: its output holds a printable character
+/// outside escape sequences.
+async fn pane_shows_text(host: &DaemonServer, session_id: &str) {
+    fn visible(bytes: &[u8]) -> bool {
+        let mut index = 0;
+        while index < bytes.len() {
+            match bytes[index] {
+                0x1b => {
+                    index += 1;
+                    match bytes.get(index) {
+                        // CSI: parameters up to a final byte.
+                        Some(b'[') => {
+                            index += 1;
+                            while index < bytes.len() && !(0x40..=0x7e).contains(&bytes[index]) {
+                                index += 1;
+                            }
+                        }
+                        // OSC: up to BEL or ST.
+                        Some(b']') => {
+                            while index < bytes.len()
+                                && bytes[index] != 0x07
+                                && !(bytes[index] == b'\\' && bytes[index - 1] == 0x1b)
+                            {
+                                index += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                byte if byte.is_ascii_graphic() || byte >= 0x80 => return true,
+                _ => {}
+            }
+            index += 1;
+        }
+        false
+    }
+    let (mut output, mut live) = host
+        .terminal_service()
+        .output_hub()
+        .observe_for_test(session_id)
+        .expect("the pane publishes output");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !visible(&output) {
+            let chunk = live.recv().await.expect("the pane stays open");
+            output.extend_from_slice(&chunk.bytes);
+        }
+    })
+    .await
+    .expect("the pane draws its first screen");
+}
+
 struct Fixture {
     tasks: tokio::task::JoinSet<()>,
     host: Arc<DaemonServer>,
@@ -652,6 +703,11 @@ async fn loopback_relay_round_trips_agent_control_list_send_and_read() {
 
         // The success half: once an agent runs in the pane (its own report says so and it reads
         // idle), the same send crosses the relay, is accepted, and is audited under the device.
+        // An agent reports idle only after it drew its screen, and the typing gate reads that
+        // screen before the first byte (an unreadable or empty one types nothing). The faked
+        // agent stands over a shell, whose first screen a Windows ConPTY may still be drawing:
+        // wait until the pane shows text, as a real idle agent's does.
+        pane_shows_text(&fixture.host, &session.target.session_id).await;
         fixture
             .host
             .session_service()
@@ -669,6 +725,25 @@ async fn loopback_relay_round_trips_agent_control_list_send_and_read() {
             &fixture.host_state.agent_events,
             &session.target.session_id,
         );
+        // What the host's typing gate saw, printed when the send is refused.
+        let gate = || {
+            let bus = &fixture.host_state.agent_events;
+            format!(
+                "verdict {:?}; latest {:?}; input settles {:?}; audit {:?}",
+                ferryx_daemon::remote::server::agent_control_service::typing_gate::verdict(
+                    &fixture.host_state,
+                    &session.target.session_id,
+                    None,
+                ),
+                bus.latest(&session.target.session_id),
+                bus.input_settles_at(
+                    &session.target.session_id,
+                    ferryx_agent_control::delivery::input_settle_horizon(),
+                )
+                .map(|at| at.saturating_duration_since(tokio::time::Instant::now())),
+                fixture.host_state.agent_control_audit.recent(),
+            )
+        };
         let sent = machine_client
             .execute(
                 &fixture.paired_service,
@@ -687,7 +762,7 @@ async fn loopback_relay_round_trips_agent_control_list_send_and_read() {
                 },
             )
             .await
-            .map_err(|error| anyhow::anyhow!("agent send to a running agent: {error:?}"))?;
+            .map_err(|error| anyhow::anyhow!("agent send to a running agent: {error:?}; gate after: {}", gate()))?;
         match sent.result {
             OperationResult::AgentControl(value) => {
                 assert_eq!(value["receipt"]["stage"], "accepted", "{value}");

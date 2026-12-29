@@ -20,7 +20,7 @@ import {
   useBrowserSettings,
 } from "../lib/browserSettings";
 import { copyTextToClipboard } from "../lib/clipboard";
-import type { RolePane } from "../lib/rolePanes";
+import { rolePaneLabel, type RolePane } from "../lib/rolePanes";
 import type { SupervisorSessionOutcome } from "../lib/supervisorSession";
 import type { RolePaneMenu } from "../state/useRolePanes";
 import { toast } from "./ui/sonner";
@@ -369,6 +369,14 @@ export function TabBar({
         onError?.();
       });
   }, []);
+
+  // A hub pane's tab is named as the daemon lists it (a channel by its session title, a worker by
+  // its task), not by the agent's own terminal title; a name the owner gave it wins.
+  const roleTabText = (tab: WorkspaceTab): string | undefined => {
+    if (isTerminalTab(tab) && tab.customLabel) return undefined;
+    const rolePane = rolePaneOfTab?.(tab);
+    return rolePane && rolePane.pane.role !== "supervisor" && rolePane.pane.name ? rolePaneLabel(rolePane.pane) : undefined;
+  };
 
   const openNewTabMenuAt = useCallback((position: NativeMenuPoint, onError?: () => void) => {
     const language = resolveMailLanguage();
@@ -949,7 +957,7 @@ export function TabBar({
                 activity={activityByTabId?.[tab.id]}
                 supervisorActing={Boolean(supervisorActingTabIds?.[tab.id])}
                 connectionState={connectionStateByTabId?.[tab.id]}
-                displayText={tabDisplayById?.[tab.id]?.text ?? fileTabLabelById[tab.id]}
+                displayText={roleTabText(tab) ?? tabDisplayById?.[tab.id]?.text ?? fileTabLabelById[tab.id]}
                 displayTooltip={tabDisplayById?.[tab.id]?.tooltip}
                 fileTitle={fileTitle}
                 isRenaming={renamingTabId === tab.id}
