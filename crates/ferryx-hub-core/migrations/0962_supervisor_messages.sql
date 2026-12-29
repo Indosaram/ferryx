@@ -24,6 +24,10 @@ CREATE TABLE supervisor_messages (
     -- What was handed to the pane (the hub's block and the message): asked again by the same
     -- request id after a restart, never composed anew.
     handed_text TEXT,
+    -- Whose rights an internal message runs with: the person or webhook that ordered its goal in a
+    -- shared or other person's session. NULL runs it for the owner.
+    run_as_kind TEXT CHECK (run_as_kind IN ('person', 'webhook')),
+    run_as TEXT,
     -- Internal messages of one goal are handed over together.
     batch_key TEXT,
     state TEXT NOT NULL DEFAULT 'accepted' CHECK (state IN ('accepted', 'handed', 'typed',
