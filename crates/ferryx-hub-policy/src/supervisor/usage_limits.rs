@@ -1,7 +1,8 @@
 //! Token limits per owner command and per day, over `supervisor_usage_limits` and
 //! `supervisor_run_usage`. A command's usage is its goal and every part of it. At a limit no new
 //! run starts; near it the owner is told once ([`warn_near_limits`]). The day is the owner's local
-//! day, and a run's whole usage counts for the day it last reported.
+//! day, and a run's whole usage counts for the day it last reported. A run whose agent reported
+//! no usage has unknown (NULL) tokens: it is counted and named as such, never as zero.
 
 use chrono::{DateTime, NaiveTime, Utc};
 use sqlx::SqlitePool;
@@ -71,10 +72,33 @@ pub async fn record_usage(pool: &SqlitePool, run_id: &str, tokens: u64) -> Resul
     sqlx::query(
         "INSERT INTO supervisor_run_usage(run_id, tokens, updated_at) VALUES(?, ?, ?)
          ON CONFLICT(run_id) DO UPDATE SET
-             tokens = MAX(tokens, excluded.tokens), updated_at = excluded.updated_at",
+             tokens = MAX(COALESCE(tokens, 0), excluded.tokens), updated_at = excluded.updated_at",
     )
     .bind(run_id)
     .bind(i64::try_from(tokens).unwrap_or(i64::MAX))
+    .bind(now_rfc3339())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Records the finished turn of the message `request_id`, once: a repeat (a retry, a hub restart)
+/// changes nothing. `None` tokens means the agent reported no usage; a later report that knows
+/// them fills them in, without moving the turn to another day.
+pub async fn record_turn(
+    pool: &SqlitePool,
+    request_id: &str,
+    goal_id: Option<&str>,
+    tokens: Option<u64>,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO supervisor_run_usage(run_id, tokens, goal_id, updated_at) VALUES(?, ?, ?, ?)
+         ON CONFLICT(run_id) DO UPDATE SET tokens = excluded.tokens
+          WHERE supervisor_run_usage.tokens IS NULL AND excluded.tokens IS NOT NULL",
+    )
+    .bind(request_id)
+    .bind(tokens.map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX)))
+    .bind(goal_id)
     .bind(now_rfc3339())
     .execute(pool)
     .await?;
@@ -101,6 +125,17 @@ pub async fn used_today(pool: &SqlitePool, now: DateTime<Utc>) -> Result<i64> {
     .await?)
 }
 
+/// How many of today's runs reported no usage.
+pub async fn unknown_runs_today(pool: &SqlitePool, now: DateTime<Utc>) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT COUNT(*) FROM supervisor_run_usage
+          WHERE tokens IS NULL AND julianday(updated_at) >= julianday(?)",
+    )
+    .bind(day_start(now).to_rfc3339())
+    .fetch_one(pool)
+    .await?)
+}
+
 /// The owner command `goal_id` belongs to: its parent when it is a part, else itself.
 async fn command_of(pool: &SqlitePool, goal_id: &str) -> Result<String> {
     let parent: Option<String> = sqlx::query_scalar(
@@ -115,8 +150,8 @@ async fn command_of(pool: &SqlitePool, goal_id: &str) -> Result<String> {
 async fn used_by_command(pool: &SqlitePool, root: &str) -> Result<i64> {
     Ok(sqlx::query_scalar(
         "SELECT COALESCE(SUM(u.tokens), 0)
-           FROM supervisor_run_usage u JOIN supervisor_goal_runs r ON r.run_id = u.run_id
-          WHERE r.goal_id = ?1 OR r.goal_id IN
+           FROM supervisor_run_usage u LEFT JOIN supervisor_goal_runs r ON r.run_id = u.run_id
+          WHERE COALESCE(u.goal_id, r.goal_id) = ?1 OR COALESCE(u.goal_id, r.goal_id) IN
                 (SELECT child_goal_id FROM supervisor_goal_parts WHERE parent_goal_id = ?1)",
     )
     .bind(root)
@@ -132,23 +167,75 @@ pub async fn may_start(pool: &SqlitePool, goal_id: &str) -> Result<Option<String
     if crate::control_state::supervisor_stopped(pool).await? {
         return Ok(Some(STOPPED.to_owned()));
     }
+    Ok(reached(pool, goal_id).await?.map(|reached| reached.why))
+}
+
+/// A limit that is used up.
+struct Reached {
+    /// The `hub_meta` key under which the owner is told of it once; a new limit is told again.
+    told_key: String,
+    why: String,
+}
+
+async fn reached(pool: &SqlitePool, goal_id: &str) -> Result<Option<Reached>> {
     if let Some(max) = limit(pool, Scope::Day).await? {
-        let used = used_today(pool, Utc::now()).await?;
+        let now = Utc::now();
+        let used = used_today(pool, now).await?;
         if used >= max {
-            return Ok(Some(format!(
-                "the daily usage limit is reached ({used} of {max} tokens)"
-            )));
+            let unknown = unknown_runs_today(pool, now).await?;
+            let unknown = match unknown {
+                0 => String::new(),
+                runs => format!(", plus {runs} runs of unknown usage"),
+            };
+            return Ok(Some(Reached {
+                told_key: format!("{WARNED_PREFIX}day:held:{}", day_start(now).to_rfc3339()),
+                why: format!("the daily usage limit is reached ({used} of {max} tokens{unknown})"),
+            }));
         }
     }
     if let Some(max) = limit(pool, Scope::Goal).await? {
-        let used = used_by_command(pool, &command_of(pool, goal_id).await?).await?;
+        let root = command_of(pool, goal_id).await?;
+        let used = used_by_command(pool, &root).await?;
         if used >= max {
-            return Ok(Some(format!(
-                "this task's usage limit is reached ({used} of {max} tokens)"
-            )));
+            return Ok(Some(Reached {
+                told_key: format!("{WARNED_PREFIX}goal:held:{root}"),
+                why: format!("this task's usage limit is reached ({used} of {max} tokens)"),
+            }));
         }
     }
     Ok(None)
+}
+
+/// Tells the owner, once for each limit reached, that internal work is held at it. Says nothing
+/// when no limit is reached.
+pub async fn tell_held_once(pool: &SqlitePool, owner_session: &str, goal_id: &str) -> Result<()> {
+    let Some(reached) = reached(pool, goal_id).await? else {
+        return Ok(());
+    };
+    let told: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM hub_meta WHERE key = ?)")
+        .bind(&reached.told_key)
+        .fetch_one(pool)
+        .await?;
+    if told {
+        return Ok(());
+    }
+    let why = &reached.why;
+    // Kept in the outbox and retried there; marked only once it is queued.
+    crate::owner_alert::notify_owner(
+        pool,
+        owner_session,
+        &crate::locale::text(
+            &format!("사용량 한도 때문에 내부 작업을 보류했습니다: {why}\n한도가 풀리면 이어서 실행합니다."),
+            &format!("Internal work is on hold: {why}\nIt runs when the limit resets."),
+        ),
+    )
+    .await?;
+    sqlx::query("INSERT OR IGNORE INTO hub_meta(key, value) VALUES(?, ?)")
+        .bind(&reached.told_key)
+        .bind(now_rfc3339())
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 /// Tells the owner, once per day and once per command, that a limit is near. Returns how many
@@ -235,6 +322,58 @@ mod tests {
         .await
         .unwrap();
         record_usage(pool, run_id, tokens).await.unwrap();
+    }
+
+    async fn rows(pool: &SqlitePool) -> Vec<(String, Option<i64>)> {
+        sqlx::query_as("SELECT run_id, tokens FROM supervisor_run_usage ORDER BY run_id")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_turn_is_recorded_once_and_unknown_usage_is_never_zero() {
+        let pool = pool().await;
+        record_turn(&pool, "m1", Some("child"), Some(40)).await.unwrap();
+        record_turn(&pool, "m1", Some("child"), Some(40)).await.unwrap();
+        record_turn(&pool, "m1", Some("child"), None).await.unwrap();
+        record_turn(&pool, "m2", None, None).await.unwrap();
+        record_turn(&pool, "m2", None, None).await.unwrap();
+        assert_eq!(
+            rows(&pool).await,
+            [("m1".to_owned(), Some(40)), ("m2".to_owned(), None)]
+        );
+        assert_eq!(used_today(&pool, Utc::now()).await.unwrap(), 40);
+        assert_eq!(unknown_runs_today(&pool, Utc::now()).await.unwrap(), 1);
+        // A pane turn counts against its command without a goal run of its own.
+        assert_eq!(used_by_command(&pool, "parent").await.unwrap(), 40);
+        set_limit(&pool, Scope::Day, Some(40)).await.unwrap();
+        let why = may_start(&pool, "").await.unwrap().unwrap();
+        assert!(why.contains("1 runs of unknown usage"), "{why}");
+        // A later report that knows the usage fills it in, once.
+        record_turn(&pool, "m2", None, Some(5)).await.unwrap();
+        record_turn(&pool, "m2", None, Some(9)).await.unwrap();
+        assert_eq!(used_today(&pool, Utc::now()).await.unwrap(), 45);
+        assert_eq!(unknown_runs_today(&pool, Utc::now()).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn usage_recorded_before_the_migration_is_kept() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        for migration in crate::storage::migrator().iter() {
+            if migration.version == 959 {
+                sqlx::raw_sql(
+                    "PRAGMA foreign_keys = OFF;
+                     INSERT INTO supervisor_run_usage(run_id, tokens, updated_at)
+                     VALUES('old', 7, '2026-01-01T00:00:00Z')",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            sqlx::raw_sql(&migration.sql).execute(&pool).await.unwrap();
+        }
+        assert_eq!(rows(&pool).await, [("old".to_owned(), Some(7))]);
     }
 
     async fn pool() -> SqlitePool {
