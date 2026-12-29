@@ -51,6 +51,29 @@ describe("supervisor pane chat", () => {
     expect(sent).toHaveLength(1);
   });
 
+  it("a resend of a held message while away is not a second request", async () => {
+    window.localStorage.clear();
+    let away = true;
+    const sent: { readonly request: { readonly requestId: string } }[] = [];
+    const client = createSupervisorChatClient({
+      kind: "desktop",
+      async run(op: ChatOp) {
+        if (away) return { ok: false, error: { code: "AWAY", message: "away", status: null } };
+        sent.push(op as never);
+        return { ok: true, value: { status: 200, body: { ok: true, data: null } } };
+      },
+    } as unknown as SupervisorChatTransport);
+    const submit = (requestId: string) =>
+      ({ kind: "submit", requestId, target: {} as never, registryId: null, params: { text: "ship it" } as never }) as const;
+    const transport = supervisorPaneTransport(client, "default");
+    await transport(submit("r1"), new AbortController().signal);
+    await transport(submit("r2"), new AbortController().signal);
+    expect(heldMessageCount("default")).toBe(1);
+    away = false;
+    await flushHeldMessages(client);
+    expect(sent.map((op) => op.request.requestId)).toEqual(["r1"]);
+  });
+
   it("carries an old thread draft once, filed by bot so a move keeps it", () => {
     window.localStorage.clear();
     const key = `ferryx.chatDraft.${encodeURIComponent(JSON.stringify(["mac-a", "supervisor:work", "t1"]))}`;

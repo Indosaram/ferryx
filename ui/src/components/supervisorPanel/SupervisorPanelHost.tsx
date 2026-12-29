@@ -760,6 +760,7 @@ export function SupervisorPanelHost({
           banner={sidebarBanner}
           feed={sidebarFeed}
           decisionItems={decisionItems}
+          onOpenSession={awayBot ? undefined : onFocusSession}
           voicePort={awayBot || readOnlySidebar ? null : resolvedVoicePort}
           active={isVisible}
           readOnly={false}

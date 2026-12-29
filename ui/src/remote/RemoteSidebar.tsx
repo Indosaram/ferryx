@@ -24,8 +24,7 @@ import { openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../
 import { openExternalUrl } from "../lib/browserTauri";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../lib/agentIcon";
 import { rolePaneLabel } from "../lib/rolePanes";
-import { clockTime } from "../lib/supervisorPanel/timeFormat";
-import { resolveMailLanguage } from "../mail/app/i18n/language";
+import { intlLocale, resolveMailLanguage } from "../mail/app/i18n/language";
 import { phoneRolePaneKey, type PhoneStoppedSupervisor } from "./phoneRolePanes";
 import { isAbsoluteRemotePath, isPathWithinWorktree, normalizeRemotePath, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import { sessionLabels } from "./sessionLabel";
@@ -1186,7 +1185,7 @@ function StoppedSupervisorRow({ stopped, sidebar }: {
       {open && expandable ? (
         <div data-testid="remote-sidebar-stopped-supervisor-detail" className="flex flex-col gap-1 px-5 pb-3 pl-12 text-[13px] leading-[18px] text-chat-foreground-secondary select-text">
           {stopped.detail ? <p className="whitespace-pre-wrap break-words">{stopped.detail}</p> : null}
-          {Number.isFinite(retryMs) ? <p className="text-chat-foreground-tertiary">{copy.nextTry(clockTime(retryMs))}</p> : null}
+          {Number.isFinite(retryMs) ? <p className="text-chat-foreground-tertiary">{copy.nextTry(new Intl.DateTimeFormat(intlLocale(resolveMailLanguage()), { hour: "numeric", minute: "2-digit" }).format(new Date(retryMs)))}</p> : null}
         </div>
       ) : null}
     </div>
