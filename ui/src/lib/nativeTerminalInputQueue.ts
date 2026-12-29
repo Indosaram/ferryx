@@ -32,6 +32,15 @@ export function isUnattachedInputRefusal(error: unknown): boolean {
   return code === "SESSION_NOT_FOUND" && details?.inputWritten === false && details.kind !== "busy";
 }
 
+/** Nothing of the input was written, for whatever reason; a cancelled paste was the user's own wish. */
+function isRefusedBeforeWrite(error: unknown): boolean {
+  const details = (error as { details?: { inputWritten?: unknown; pasteCancelled?: unknown } | null } | null)?.details;
+  return details?.inputWritten === false && details.pasteCancelled !== true;
+}
+
+/** A pause this long after lost input means the user stopped typing that line. */
+export const LOST_LINE_QUIET_MS = 2_000;
+
 export type TerminalInputDropReason =
   | "dropped"
   | "outage"
@@ -182,7 +191,7 @@ export interface NativeTerminalEnqueueOptions {
    * still holds the session lane, so later items cannot overtake it. Rejecting, or failing again
    * after that, gives up the queued items behind it too: what follows lost input must not run
    * without it. A NativeTerminalInputDiscardedError says the caller has discarded those already.
-   * Input without it is given up with everything behind it when the pane turns out unattached.
+   * Input refused before any of it was written is given up with everything behind it as well.
    */
   readonly recover?: (error: unknown) => Promise<boolean>;
   /**
@@ -400,6 +409,16 @@ export class NativeTerminalInputQueueManager {
    */
   public getLostInputAt(sessionId: string): number | null {
     return this.sessions.get(sessionId)?.lostInputAt ?? null;
+  }
+
+  /** For writers outside the pane: whether this text must be dropped as the tail of a lost line. */
+  public isTailOfLostLine(sessionId: string, text: string): boolean {
+    const lostAt = this.getLostInputAt(sessionId);
+    if (lostAt === null) return false;
+    const isOver = text === "\u0003" || Date.now() - lostAt >= LOST_LINE_QUIET_MS;
+    if (isOver || /[\r\n]$/.test(text)) this.endLostInput(sessionId);
+    else this.markInputLost(sessionId);
+    return !isOver;
   }
 
   public markInputLost(sessionId: string): void {
@@ -877,7 +896,7 @@ export class NativeTerminalInputQueueManager {
       return await run();
     } catch (error: unknown) {
       if (!item.recover) {
-        if (item.kind === "input" && isUnattachedInputRefusal(error)) this.discardQueued(sessionId);
+        if (item.kind === "input" && isRefusedBeforeWrite(error)) this.discardQueued(sessionId);
         throw error;
       }
       // A control key may pass a paste that is being written, never one that waits for its pane.
@@ -905,6 +924,7 @@ export class NativeTerminalInputQueueManager {
         if (!(recoveryError instanceof NativeTerminalInputDiscardedError)) this.discardQueued(sessionId);
         throw recoveryError;
       }
+      if (isRefusedBeforeWrite(error)) this.discardQueued(sessionId);
       throw error;
     }
   }

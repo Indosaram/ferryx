@@ -1021,6 +1021,28 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
     expect(sent).toEqual(["c"]);
   });
 
+  it.each([
+    ["nothing", []], ["Enter", ["b"]], ["Ctrl+C", ["b"]],
+  ] as const)("after an outage sends new typing only if the lost line was ended (%s)", async (end, expected) => {
+    vi.useFakeTimers();
+    const sent: unknown[] = [];
+    tauriInvoke.mockImplementation(async (command, args) => {
+      if (command === "cmd_native_terminal_send_input") sent.push(args.input.text);
+      return command === "cmd_native_terminal_set_bounds" ? PRESENTED : undefined;
+    });
+    const base: TerminalSession = { ...session("outage-line"), workspaceId: "ssh:host:project", remoteConnectionState: "connected" };
+    const view = render(<NativeTerminalPane session={base} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const sink = view.getByTestId("native-terminal-focus-sink");
+    await act(async () => { view.rerender(<NativeTerminalPane session={{ ...base, remoteConnectionState: "reconnecting" }} />); });
+    await act(async () => { fireEvent.input(sink, { target: { value: "a" } }); });
+    if (end === "Enter") await act(async () => { fireEvent.keyDown(sink, { key: "Enter", code: "Enter" }); });
+    if (end === "Ctrl+C") await act(async () => { fireEvent.keyDown(sink, { key: "c", code: "KeyC", ctrlKey: true }); });
+    await act(async () => { view.rerender(<NativeTerminalPane session={base} />); });
+    await act(async () => { fireEvent.input(sink, { target: { value: "b" } }); });
+    expect(sent).toEqual(expected);
+  });
+
   it("takes held text and its Enter back when Ctrl+C is typed after them", async () => {
     vi.useFakeTimers();
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);

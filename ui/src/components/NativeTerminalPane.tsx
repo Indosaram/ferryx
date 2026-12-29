@@ -86,6 +86,7 @@ import { extractIpcErrorMessage } from "../lib/sshHosts";
 import {
   NativeTerminalInputDiscardedError,
   isUnattachedInputRefusal,
+  LOST_LINE_QUIET_MS,
   terminalInputQueue,
   NativeTerminalStaleGenerationError,
   NativeTerminalQueueOverflowError,
@@ -629,8 +630,6 @@ const COMPOSITION_TAIL_WINDOW_MS = 30;
 /** How long input typed into a pane that is still attaching waits for it before it is reported as not sent. */
 const HELD_INPUT_MAX_WAIT_MS = 10_000;
 const DISCARDED_INPUT_NOTICE_MS = 10_000;
-/** A pause this long after lost input means the user stopped typing that line. */
-const LOST_LINE_QUIET_MS = 2_000;
 
 /** The pane's machine refused it, or another device controls it. */
 function isInputRefused(session: TerminalSession | null | undefined): boolean {
@@ -1057,8 +1056,9 @@ export function NativeTerminalPane({
   const heldInputsRef = useRef(new Set<{ readonly attached: () => void; readonly discard: () => void }>());
   /** Counts the discards, so input in flight during one is not held afterwards. */
   const heldInputEpochRef = useRef(0);
-  /** Counts the input given up, for the notice; 0 shows none. */
-  const [discardedInput, setDiscardedInput] = useState(0);
+  /** The session whose input was last given up. The notice belongs to it, never to its replacement. */
+  const [discardedInput, setDiscardedInput] = useState<{ readonly sessionId: string } | null>(null);
+  const showsDiscardedInput = discardedInput !== null && discardedInput.sessionId === targetSessionId;
   /** When input was last dropped because the pane had no session yet. */
   const unboundInputLostAtRef = useRef<number | null>(null);
   const discardHeldInput = useCallback((backendSessionId: string, isLineOver = false) => {
@@ -1099,8 +1099,8 @@ export function NativeTerminalPane({
     if (refused && targetSessionId) discardHeldInput(targetSessionId);
   }, [discardHeldInput, refused, targetSessionId]);
   useEffect(() => {
-    if (discardedInput === 0 || !visible) return;
-    const timer = setTimeout(() => setDiscardedInput(0), DISCARDED_INPUT_NOTICE_MS);
+    if (discardedInput === null || !visible) return;
+    const timer = setTimeout(() => setDiscardedInput(null), DISCARDED_INPUT_NOTICE_MS);
     return () => clearTimeout(timer);
   }, [discardedInput, visible]);
   const previousTargetSessionIdRef = useRef(targetSessionId);
@@ -1952,6 +1952,8 @@ export function NativeTerminalPane({
       // Discarded while it was in flight; what was queued behind it went at that moment.
       if (heldInputEpochRef.current !== typedEpoch) throw new NativeTerminalInputDiscardedError();
       if (!isCurrentOwner() && !typedWhileAttaching) {
+        // Bound anew to the same session while the key was in flight: the user is told.
+        if (heldInputOwnerRef.current === heldOwner) throw giveUp();
         terminalInputQueue.discardQueued(currentSessionId);
         return false;
       }
@@ -2026,7 +2028,7 @@ export function NativeTerminalPane({
     if (!isAttaching && input && isEnterInput(input)) terminalInputQueue.endLostInput(currentSessionId);
     else terminalInputQueue.markInputLost(currentSessionId);
     recordTerminalInputDrop("dropped");
-    setDiscardedInput((count) => count + 1);
+    setDiscardedInput({ sessionId: currentSessionId });
     return true;
   }, []);
 
@@ -2037,7 +2039,7 @@ export function NativeTerminalPane({
       return;
     }
     if (!visible || !isTauri() || !targetSessionId) {
-      if (!targetSessionId) unboundInputLostAtRef.current = Date.now();
+      if (!targetSessionId) unboundInputLostAtRef.current = isEnterInput(input) || isInterruptInput(input) ? null : Date.now();
       recordTerminalInputDrop("dropped");
       switchDebug("terminal.surface.input.dropped", {
         backendSessionId: targetSessionId,
@@ -2058,7 +2060,8 @@ export function NativeTerminalPane({
     );
     if (isOutage) {
       recordTerminalInputDrop("outage");
-      terminalInputQueue.markInputLost(targetSessionId);
+      if (isEnterInput(input) || isInterruptInput(input)) terminalInputQueue.endLostInput(targetSessionId);
+      else terminalInputQueue.markInputLost(targetSessionId);
       setError("Input not sent: reconnecting");
       switchDebug("terminal.surface.input.dropped.outage", {
         backendSessionId: targetSessionId,
@@ -2160,7 +2163,7 @@ export function NativeTerminalPane({
         if (error instanceof NativeTerminalInputDiscardedError ||
             (recovery.attempted && error instanceof NativeTerminalStaleGenerationError)) {
           recordTerminalInputDrop("dropped");
-          setDiscardedInput((count) => count + 1);
+          setDiscardedInput({ sessionId: currentSessionId });
           return;
         }
         if (!isCurrentOwner()) return;
@@ -2363,7 +2366,7 @@ export function NativeTerminalPane({
           if (error instanceof NativeTerminalInputDiscardedError ||
               (recovery.attempted && error instanceof NativeTerminalStaleGenerationError)) {
             recordTerminalInputDrop("dropped");
-            setDiscardedInput((count) => count + 1);
+            setDiscardedInput({ sessionId: targetSessionId });
             return;
           }
           if (error instanceof NativeTerminalStaleGenerationError) {
@@ -5330,22 +5333,22 @@ export function NativeTerminalPane({
           {STREAM_END_LABEL[streamEndCause]}
         </div>
       ) : null}
-      {discardedInput > 0 || error ? (
+      {showsDiscardedInput || error ? (
         <button
           type="button"
           role="alert"
           onClick={(event) => {
             event.stopPropagation();
             // The passing notice goes first: a lasting error is still there once it is gone.
-            if (discardedInput > 0) {
-              setDiscardedInput(0);
+            if (showsDiscardedInput) {
+              setDiscardedInput(null);
               if (targetSessionId && !attachPendingRef.current) terminalInputQueue.endLostInput(targetSessionId);
             } else retryAttach();
           }}
-          title={discardedInput > 0 ? "Click to dismiss" : "Click to retry connecting terminal"}
+          title={showsDiscardedInput ? "Click to dismiss" : "Click to retry connecting terminal"}
           className="pointer-events-auto cursor-pointer absolute bottom-3 right-3 z-50 max-w-error rounded-md border border-destructive/30 bg-popover px-2 py-1 text-[11px] text-destructive shadow-sm hover:bg-accent transition-colors"
         >
-          {discardedInput > 0 ? "Your last input was not sent. Type it again." : error}
+          {showsDiscardedInput ? "Your last input was not sent. Type it again." : error}
         </button>
       ) : null}
     </div>

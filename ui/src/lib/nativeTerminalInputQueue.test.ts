@@ -323,6 +323,17 @@ describe("NativeTerminalInputQueueManager", () => {
     expect(queue.getLostInputAt("session-1")).not.toBeNull();
   });
 
+  it("gives up the tail of any input refused before it was written, and tells other writers", async () => {
+    const later = vi.fn(async () => undefined);
+    const head = queue.enqueue("session-1", null, 1, async () => {
+      throw { code: "INTERNAL_ERROR", message: "refused", details: { inputWritten: false } };
+    }, undefined, "input", undefined, { recover: async () => false });
+    await Promise.allSettled([head, queue.enqueue("session-1", null, 1, later)]);
+    expect(later).not.toHaveBeenCalled();
+    expect(queue.isTailOfLostLine("session-1", "tail\r")).toBe(true);
+    expect(queue.isTailOfLostLine("session-1", "next")).toBe(false);
+  });
+
   it("lets no control key pass a paste that waits for its pane", async () => {
     const recovery = createDeferred<boolean>();
     const writes: string[] = [];

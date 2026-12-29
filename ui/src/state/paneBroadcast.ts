@@ -209,6 +209,9 @@ async function sendToTerminal(
 ): Promise<BroadcastTargetOutcome> {
   const base = { leafId: target.leafId, backendSessionId: target.backendSessionId, route: "terminal" as const };
   if (target.draftHeld) return { ...base, status: "failed", reason: "HUMAN_DRAFT_HELD", preWrite: true };
+  if (terminalInputQueue.isTailOfLostLine(target.backendSessionId, payload.text)) {
+    return { ...base, status: "failed", reason: "QUEUE_REJECTED", preWrite: true };
+  }
   let writeStarted = false;
   try {
     await enqueue(

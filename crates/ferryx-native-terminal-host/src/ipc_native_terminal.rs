@@ -1917,6 +1917,14 @@ fn input_not_written(error: NativeTerminalError) -> IpcError {
     IpcError::from(error).with_details(serde_json::json!({ "inputWritten": false }))
 }
 
+fn encode_paste_for_ipc(
+    state: &NativeTerminalSurfaceHostState,
+    session_id: &str,
+    text: &str,
+) -> Result<Vec<u8>, IpcError> {
+    encode_attached_native_paste(state, session_id, text).map_err(input_not_written)
+}
+
 fn require_attached_surface(
     state: &NativeTerminalSurfaceHostState,
     session_id: &str,
@@ -2811,8 +2819,7 @@ pub async fn native_terminal_paste<R: Runtime, L: DaemonLifecycle>(
     text: String,
     generation: Option<u64>,
 ) -> Result<(), IpcError> {
-    let bytes = encode_attached_native_paste(state, &session_id, &text)
-        .map_err(input_not_written)?;
+    let bytes = encode_paste_for_ipc(state, &session_id, &text)?;
     state.emit_scrollbar_if_changed(Some(&app), &session_id);
     let client = daemon_client.paste_client();
     let probe_client = client.clone();
@@ -5684,8 +5691,7 @@ mod tests {
     fn rejected_native_paste_reports_the_unattached_pane_like_input_does() {
         let state = NativeTerminalSurfaceHostState::default();
 
-        let error = encode_attached_native_paste(&state, "unattached-paste", "cd /tmp/x")
-            .map_err(input_not_written)
+        let error = encode_paste_for_ipc(&state, "unattached-paste", "cd /tmp/x")
             .expect_err("an unattached surface cannot accept a paste");
         assert_eq!(error.code, IpcErrorCode::SessionNotFound);
         assert_eq!(
