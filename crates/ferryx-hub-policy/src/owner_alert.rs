@@ -1105,19 +1105,6 @@ pub async fn repair_misrouted(
 /// (docs/design/hub-owner-reporting.md section 5).
 const COMMITMENT_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// The thread a commitment names: the message route keys it by its conversation
-/// ([`crate::chat::session::SessionKey`]); rows from before name a Slack `channel` or
-/// `channel:thread_ts`.
-fn commitment_session(thread_ref: &str) -> crate::chat::session::SessionKey {
-    crate::chat::session::SessionKey::from_storage_key(thread_ref).unwrap_or_else(|_| {
-        let (channel, thread) = match thread_ref.split_once(':') {
-            Some((channel, thread)) => (channel, Some(thread)),
-            None => (thread_ref, None),
-        };
-        crate::chat::session::SessionKey::new("slack", None::<String>, channel, thread, "owner")
-    })
-}
-
 /// Posts one follow-up per overdue commitment in the conversation it was made in, on any
 /// messenger, and settles the report lessons nobody objected to for a week.
 pub async fn sweep_commitments(pool: &SqlitePool, now: DateTime<Utc>) {
@@ -1127,7 +1114,7 @@ pub async fn sweep_commitments(pool: &SqlitePool, now: DateTime<Utc>) {
                 let Some(outbox_id) = follow_up.outbox_id else {
                     continue;
                 };
-                let session = commitment_session(&follow_up.thread_ref);
+                let session = crate::commitments::conversation_of(&follow_up.thread_ref);
                 if let Err(error) =
                     post_queued(pool, outbox_id, &session.storage_key(), &follow_up.body_ko).await
                 {
@@ -1295,7 +1282,7 @@ mod tests {
 
     #[test]
     fn a_commitment_of_an_older_build_still_names_its_slack_thread() {
-        let key = super::commitment_session("C1:1.0");
+        let key = crate::commitments::conversation_of("C1:1.0");
         assert_eq!((key.platform.as_str(), key.channel_id.as_str(), key.thread_id.as_deref()), ("slack", "C1", Some("1.0")));
     }
 
