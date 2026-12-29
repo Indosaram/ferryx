@@ -209,9 +209,14 @@ async fn a_message_s_texts_reach_the_dm_once_in_the_order_they_were_written() {
     let posted = outbox(&rig).await;
     let done: Vec<&String> = posted.iter().filter(|text| text.contains("DONE")).collect();
     assert_eq!(done.len(), 1, "one post: {posted:?}");
-    assert!(in_written_order(done[0]), "promise before the result: {posted:?}");
     assert!(
-        posted.iter().all(|text| !text.contains("I will tell you") || text.contains("DONE")),
+        in_written_order(done[0]),
+        "promise before the result: {posted:?}"
+    );
+    assert!(
+        posted
+            .iter()
+            .all(|text| !text.contains("I will tell you") || text.contains("DONE")),
         "the earlier text is not posted again on its own: {posted:?}"
     );
 
@@ -221,7 +226,11 @@ async fn a_message_s_texts_reach_the_dm_once_in_the_order_they_were_written() {
     restarted.tick().await.unwrap();
     let row = restarted.row("o1").await.unwrap().unwrap();
     restarted.deliver_later_of(&row).await.unwrap();
-    assert_eq!(outbox(&rig).await, posted, "nothing posted twice after a restart");
+    assert_eq!(
+        outbox(&rig).await,
+        posted,
+        "nothing posted twice after a restart"
+    );
 }
 
 #[tokio::test]

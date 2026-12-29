@@ -2208,7 +2208,10 @@ mod tests {
             (52, Text("DONE")),
         ];
         let both = "bash_1 runs; I will tell you when it ends\n\nDONE";
-        assert_eq!(mhc_verdict("run sleep then DONE", 0, &rows, 53), finished(both));
+        assert_eq!(
+            mhc_verdict("run sleep then DONE", 0, &rows, 53),
+            finished(both)
+        );
         let work = work_entries(Kind::Omo, mhc(&rows).as_bytes()).unwrap();
         let answered = settled("r1", finished_result(both));
         assert!(
@@ -2229,7 +2232,8 @@ mod tests {
 
     #[test]
     fn the_length_limit_leaves_out_the_earlier_texts_before_it_cuts_the_answer() {
-        let answer = "a".repeat(MAX_TURN_RESULT_TEXT_CHARS - 10);
+        // Room for "new" and its blank line, not for "old" as well.
+        let answer = "a".repeat(MAX_TURN_RESULT_TEXT_CHARS - 8);
         let fits = composed(&["old", "new"], &answer);
         assert_eq!(fits.text, format!("new\n\n{answer}"));
         assert!(fits.truncated);
