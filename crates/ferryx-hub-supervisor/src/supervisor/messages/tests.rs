@@ -80,9 +80,14 @@ fn handed_ids(host: &FakeHost) -> Vec<String> {
 /// wakes the route once it read the result, and the next step settles the message.
 async fn settle(route: &Messages, host: &FakeHost, request_id: &str, outcome: TurnOutcome) {
     host.set_result(request_id, outcome);
-    tokio::time::timeout(Duration::from_secs(10), route.wake.notified())
-        .await
-        .expect("the result task wakes the route");
+    // A wake stored by an earlier submit is no result: wait for the result task's own report.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !route.outcomes.lock().unwrap().contains_key(request_id) {
+            route.wake.notified().await;
+        }
+    })
+    .await
+    .expect("the result task wakes the route");
     route.tick().await.unwrap();
 }
 

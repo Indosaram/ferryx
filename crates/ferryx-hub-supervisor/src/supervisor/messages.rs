@@ -1241,6 +1241,34 @@ impl Messages {
         })
     }
 
+    /// "Send now" on a queued message: the stored row itself joins the running turn under
+    /// [`Self::steer`]'s rules, keeping its sender and origin. Where it may not join it stays
+    /// queued. `by` needs the right to cancel it.
+    pub async fn steer_queued(
+        &self,
+        request_id: &str,
+        by: &SenderIn,
+    ) -> Result<Accepted, MessageError> {
+        let unknown = || MessageError::new(MESSAGE_UNKNOWN, format!("no message {request_id}"));
+        let row = self.row(request_id).await?.ok_or_else(unknown)?;
+        self.may_cancel(&row, by).await?;
+        let lock = self.step_lock(&row.session);
+        let _held = lock.lock().await;
+        let row = self.row(request_id).await?.ok_or_else(unknown)?;
+        if row.state() == MessageState::Accepted && row.sender_kind != "internal" {
+            self.join_running(&row).await?;
+        }
+        self.wake.notify_one();
+        let row = self.row(request_id).await?.ok_or_else(unknown)?;
+        Ok(Accepted {
+            request_id: row.request_id.clone(),
+            session: row.session.clone(),
+            state: row.state(),
+            repeated: false,
+            joined: row.joined.clone(),
+        })
+    }
+
     /// Joins `row` to its session's running turn when [`Self::steer`] allows it.
     async fn join_running(&self, row: &Row) -> Result<(), MessageError> {
         let Some(leader) = self.leader(&row.session).await? else {
@@ -1369,7 +1397,7 @@ impl Messages {
                 .bind(request_id)
                 .execute(&self.pool)
                 .await?;
-                Ok(())
+                self.reopen(request_id).await
             }
             Handover::Unknown { code, message } => {
                 self.settle_alone(request_id, &format!("{code}: {message}"))
@@ -2002,6 +2030,13 @@ impl Messages {
         .await?)
     }
 
+    /// A refused hand-over typed nothing: the message may start again.
+    async fn reopen(&self, request_id: &str) -> Result<(), MessageError> {
+        held_work::reopen(&self.pool, request_id)
+            .await
+            .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))
+    }
+
     async fn note(&self, request_id: &str, detail: &str) -> Result<(), MessageError> {
         sqlx::query("UPDATE supervisor_messages SET detail = ? WHERE request_id = ?")
             .bind(detail)
@@ -2049,7 +2084,7 @@ impl Messages {
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
-                Ok(())
+                self.reopen(&leader.request_id).await
             }
             Handover::Unknown { code, message } => {
                 tracing::warn!(session = %live.session, request_id = %leader.request_id, code, message, "a supervisor message may have been typed; it is not handed over again");
@@ -2336,7 +2371,7 @@ impl Messages {
             Arc::clone(&self.wake),
         );
         let (pane, request_id) = (pane.to_owned(), request_id.to_owned());
-        tokio::spawn(async move {
+        crate::running_bot::spawn(async move {
             loop {
                 match host.wait_result(&pane, &request_id, WAIT_SLICE).await {
                     Ok(TurnOutcome::Running) => {}

@@ -217,7 +217,7 @@ mod tests {
             .insert("app-1".to_owned(), finished("All green."));
         let running = tokio::spawn(Arc::clone(&hub.messages).run());
         let input = ConverseInput {
-            text: "status?".to_owned(),
+            text: "is the build green?".to_owned(),
             mentions: Vec::new(),
             request_id: "app-1".to_owned(),
             question_id: None,

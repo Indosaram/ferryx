@@ -40,6 +40,7 @@ use super::panel_contract::SessionRef;
 use super::turns::{Requester, TurnRecord};
 use super::{ChannelProvider, SupervisorRuntime};
 use crate::secretary::SecretaryCall;
+use crate::supervisor::memory::MemoryCall;
 use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::session_tools::SessionTools;
 use crate::supervisor::work_call::{
@@ -870,6 +871,17 @@ impl PaneWorkTools {
         ))
     }
 
+    /// Whether the running turn itself asked the question `question_id`.
+    fn asked_in_turn(&self, turn: Option<u64>, question_id: &str) -> bool {
+        let turns = self.runtime.turns();
+        let asked = turn.and_then(|token| {
+            let state = turns.lock();
+            let outcomes = &state.live.get(&token)?.record.outcomes;
+            serde_json::to_string(outcomes).ok()
+        });
+        asked.is_some_and(|outcomes| !question_id.is_empty() && outcomes.contains(question_id))
+    }
+
     /// The turn's own outcomes and the open work of this session.
     async fn status(&self, session: &str, turn: Option<u64>) -> Result<Value, WorkToolRejection> {
         let turns = self.runtime.turns();
@@ -939,6 +951,14 @@ impl PaneWorkTools {
     }
 }
 
+/// The refusal of a tool that reads or changes what is the owner's alone.
+fn owners_own() -> WorkToolRejection {
+    WorkToolRejection::new(
+        PANE_NOT_THIS_SESSION,
+        "that is the owner's own: ask for it in his private conversation",
+    )
+}
+
 #[async_trait]
 impl WorkToolHandler for PaneWorkTools {
     async fn handle(&self, request: WorkToolRequest) -> Result<Value, WorkToolRejection> {
@@ -949,8 +969,23 @@ impl WorkToolHandler for PaneWorkTools {
             .ok_or_else(no_turn)?;
         // A shared channel, another person or a webhook never reaches the owner's panes or
         // another session's: only the workers of the work it ordered itself (E2E-13).
+        // Neither is anything the owner keeps for himself read or changed there, even in his own
+        // turn (Grants::All): the reply is visible to others.
         if !self.is_owner_session(session).await? {
             match &request.call {
+                WorkToolCall::BacklogList { .. }
+                | WorkToolCall::BacklogUpdate { .. }
+                | WorkToolCall::Memory(MemoryCall::Recall { .. } | MemoryCall::Forget { .. })
+                | WorkToolCall::Secretary(
+                    SecretaryCall::ListJobs { .. }
+                    | SecretaryCall::CancelJob { .. }
+                    | SecretaryCall::CalendarList { .. },
+                ) => return Err(owners_own()),
+                WorkToolCall::RecommendOption { question_id, .. }
+                    if !self.asked_in_turn(request.turn, question_id) =>
+                {
+                    return Err(owners_own())
+                }
                 WorkToolCall::ReadSession { session_ref, .. }
                 | WorkToolCall::SendToSession { session_ref, .. }
                 | WorkToolCall::StopSession { session_ref }

@@ -794,7 +794,7 @@ impl crate::supervisor::session_tools::FleetSource for Panes {
                     "title": pane.backend_session_id(), "cwd": "/work", "agent": "claude",
                     "state": "working", "stateSource": "provider", "stateSinceMs": null,
                     "screenChangedAtMs": null, "pendingPrompt": null, "lastAssistantLine": null,
-                    "updatedAtMs": 0,
+                    "updatedAtMs": 0, "stale": false,
                 }))
                 .unwrap()
             })
@@ -908,6 +908,29 @@ async fn a_non_owner_session_reaches_only_the_panes_of_its_own_work() {
         .await
         .unwrap();
     refused_everywhere(b.clone(), false).await;
+    // Nor does any tool without a session reference show the other channel's work, or anything
+    // the owner keeps for himself, although this turn is the owner's.
+    let status = call(&hub, &b, Some("supervisor_status"), json!({})).await.unwrap();
+    assert!(status.get("openGoals").is_none(), "{status}");
+    for (tool, arguments) in [
+        ("supervisor_status", json!({"goalId": goal})),
+        ("supervisor_correct", json!({"goalId": goal, "text": "faster"})),
+        ("supervisor_cancel", json!({"goalId": goal})),
+        ("supervisor_backlog_list", json!({})),
+        ("supervisor_backlog_update", json!({"itemId": "b1", "cancel": true})),
+        ("supervisor_recall", json!({})),
+        ("supervisor_forget", json!({"memoryId": "m1"})),
+        ("supervisor_jobs", json!({})),
+        ("supervisor_cancel_job", json!({"jobId": "j1"})),
+        ("supervisor_calendar_list", json!({})),
+        (
+            "supervisor_recommend_option",
+            json!({"questionId": "q1", "optionIndex": 1, "reason": "newest"}),
+        ),
+    ] {
+        let refused = call(&hub, &b, Some(tool), arguments).await.unwrap_err();
+        assert_eq!(refused.code, PANE_NOT_THIS_SESSION, "{tool}");
+    }
     let seen = call(&hub, &b, Some("supervisor_list_sessions"), json!({})).await.unwrap();
     assert!(listed_refs(&seen).is_empty(), "{seen}");
     hub.tools.close_turn("req-b", TurnEnd::Completed).await.unwrap();
