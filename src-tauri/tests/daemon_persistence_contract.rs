@@ -411,6 +411,7 @@ impl TestDaemonClient {
             .send_request(&DaemonRequest::Write {
                 session_id: session_id.to_string(),
                 data: data.to_vec(),
+                expected_conversation_id: None,
             })
             .await?;
         match resp {

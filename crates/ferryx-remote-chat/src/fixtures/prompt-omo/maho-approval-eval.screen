@@ -1,0 +1,32 @@
+ ╭─ ⠋ Run touch approved-marker.txt · eval js streaming
+ │ await tool.bash({ command: "touch approved-marker.txt" })
+ │
+ │
+ │
+ │
+ │
+ ╰─
+
+
+ Tip: Use /websearch to check which web-search provider is currently active.
+ ↳ Want the full story on any tip? Ask about it — the give-me-tips skill has the tour.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+ Permission required: eval
+
+ Tool: eval
+
+ Patterns:
+   - *
+
+ → Allow once
+   Allow always
+   Deny
+   Deny with feedback
+
+ ↑↓ navigate  enter select  esc/ctrl+c cancel
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+~/…/sps-t10/proj-a                                                          ctx 7% 26K/400K   mahoquot gemini-helium-low
+🌟 Maho Code

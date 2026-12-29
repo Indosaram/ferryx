@@ -2136,10 +2136,11 @@ const APPROVAL_TITLE: &str = "Permission required: ";
 /// How far above its options a permission dialog's title is looked for.
 const APPROVAL_BODY_MAX_LINES: usize = 60;
 
-/// The newest unanswered tool call of a session whose own argument the dialog shows, as the full
-/// text of that argument: the screen wraps and clips a long command, the session does not.
-fn approval_subject(jsonl: &str, shown: &str) -> Option<String> {
-    let mut open: Vec<(String, Value)> = Vec::new();
+/// What the dialog asks about, in full, from the session's newest unanswered tool call: the call
+/// whose argument the dialog shows (the screen wraps and clips a long command), or the call of the
+/// tool a dialog names without showing any argument (`Tool: eval`).
+fn approval_subject(jsonl: &str, shown: &str, tool: &str) -> Option<String> {
+    let mut open: Vec<(String, String, Value)> = Vec::new();
     for line in jsonl.split('\n') {
         if !ask_record_re().is_match(line) {
             continue;
@@ -2160,26 +2161,28 @@ fn approval_subject(jsonl: &str, shown: &str) -> Option<String> {
                     .filter(|part| part.get("type").and_then(Value::as_str) == Some("toolCall"))
                     .filter_map(|part| {
                         let id = part.get("id").and_then(Value::as_str)?;
-                        Some((id.to_string(), part.get("arguments")?.clone()))
+                        let name = part.get("name").and_then(Value::as_str)?;
+                        Some((id.to_string(), name.to_string(), part.get("arguments")?.clone()))
                     }),
             ),
             Some("toolResult") => {
                 if let Some(id) = message.get("toolCallId").and_then(Value::as_str) {
-                    open.retain(|(call, _)| call != id);
+                    open.retain(|(call, _, _)| call != id);
                 }
             }
             _ => {}
         }
     }
+    let generic = shown.lines().any(|line| line.strip_prefix("Tool: ") == Some(tool));
     let shown: String = shown.split_whitespace().collect();
-    open.iter().rev().find_map(|(_, arguments)| {
-        ["command", "filePath", "file_path", "path"]
+    open.iter().rev().find_map(|(_, name, arguments)| {
+        ["command", "filePath", "file_path", "path", "code"]
             .iter()
             .filter_map(|key| arguments.get(key).and_then(Value::as_str))
             .find(|value| {
                 let start: String = value.split_whitespace().collect::<String>();
                 let start: String = start.chars().take(48).collect();
-                !start.is_empty() && shown.contains(&start)
+                !start.is_empty() && (shown.contains(&start) || (generic && name == tool))
             })
             .map(str::to_string)
     })
@@ -2249,7 +2252,8 @@ pub fn omo_approval_card(screen: &str, session_jsonl: Option<&str>) -> Option<Om
     if !prompt_tail_is_active(card.responder, screen) {
         return None;
     }
-    if let Some(subject) = session_jsonl.and_then(|jsonl| approval_subject(jsonl, &body)) {
+    let tool = lines[title].trim_start_matches(APPROVAL_TITLE);
+    if let Some(subject) = session_jsonl.and_then(|jsonl| approval_subject(jsonl, &body, tool)) {
         if !body.contains(&subject) {
             let full = format!("{body}\n\nIn full:\n{subject}");
             card.prompt.body = Some(full.chars().take(OMO_PROMPT_BODY_MAX_CHARS).collect());
@@ -2429,6 +2433,16 @@ mod tests {
         assert_eq!(labels, ["Allow once", "Allow always", "Deny", "Deny with feedback"]);
         assert_eq!(card.prompt.custom_option_index, Some(3));
         assert!(omo_dialog_on_screen(MAHO_APPROVAL));
+    }
+
+    #[test]
+    fn an_approval_that_only_names_its_tool_shows_the_call_waiting_in_the_session() {
+        let screen = include_str!("fixtures/prompt-omo/maho-approval-eval.screen");
+        let session = include_str!("fixtures/prompt-omo/maho-approval-eval.jsonl");
+        let card = omo_approval_card(screen, Some(session)).expect("an approval card");
+        let body = card.prompt.body.expect("what is approved");
+        assert!(body.contains("Tool: eval"), "{body}");
+        assert!(body.contains(r#"await tool.bash({ command: "touch approved-marker.txt" })"#), "{body}");
     }
 
     #[test]

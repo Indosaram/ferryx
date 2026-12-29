@@ -1064,7 +1064,10 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                         }
                     } else {
                         daemon.send_request_one_shot(req).await.map_err(|err| {
-                            crate::mcp::tools_ask_user::map_ask_user_error(&err.code.to_string(), err.message)
+                            crate::mcp::tools_ask_user::map_ask_user_error(
+                                &err.code.to_string(),
+                                err.message,
+                            )
                         })?
                     };
                     match resp {
@@ -1074,9 +1077,12 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                             )?;
                             Ok(McpToolCallResult::ok_json(&formatted))
                         }
-                        DaemonResponse::Error { code, message, .. } => Err(
-                            crate::mcp::tools_ask_user::map_ask_user_error(code.as_deref().unwrap_or_default(), message),
-                        ),
+                        DaemonResponse::Error { code, message, .. } => {
+                            Err(crate::mcp::tools_ask_user::map_ask_user_error(
+                                code.as_deref().unwrap_or_default(),
+                                message,
+                            ))
+                        }
                         _ => Err(McpToolError::internal(
                             "UNEXPECTED_RESPONSE",
                             "unexpected daemon response for AgentControlOp::Ask",
