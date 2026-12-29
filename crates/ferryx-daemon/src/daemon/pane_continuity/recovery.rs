@@ -11,8 +11,8 @@ use super::generation::{Generation, GenerationGap, PendingGeneration};
 use super::records::{awaits_exit, mark_awaiting_exit};
 use super::records::{current_id_in, RestoreSpawn};
 use super::store::{
-    PaneContinuity, PaneContinuityStore, PaneKind, PaneProcess, PaneRecord, PaneRecords,
-    PaneRecordsHeader, PaneState, PaneStoreError, PaneTab,
+    PaneContinuity, PaneContinuityStore, PaneKind, PaneProcess, PaneRecord, PaneRecords, PaneState,
+    PaneStoreError, PaneTab,
 };
 use crate::daemon::protocol::{PaneContinuityState, TerminalStartup};
 use crate::daemon::session_service::{
@@ -39,7 +39,8 @@ use std::{
 #[cfg(feature = "test-support")]
 use tokio::sync::oneshot;
 
-/// An exit this close before a shutdown or reboot is taken to be caused by it.
+/// An exit this close before a shutdown, a reboot or the last sign of a killed daemon is taken to be
+/// caused by it.
 const SHUTDOWN_WINDOW_MS: u64 = 30_000;
 /// Boot times further apart than this name different boots; platforms report them with jitter.
 const BOOT_TIME_JITTER_MS: u64 = 10_000;
@@ -233,13 +234,16 @@ struct Evidence {
     stopped_at_ms: Option<u64>,
     /// This boot, when the previous daemon ran under another one.
     rebooted_at_ms: Option<u64>,
+    /// The last sign of life of a previous daemon that neither stopped nor lost its boot: it was
+    /// killed, and a kill of its whole process group can end the panes first.
+    died_at_ms: Option<u64>,
     boot_time_ms: Option<u64>,
     now_ms: u64,
 }
 
 impl Evidence {
-    fn ended_at_shutdown(&self, at_ms: u64) -> bool {
-        [self.stopped_at_ms, self.rebooted_at_ms]
+    fn ended_with_daemon(&self, at_ms: u64) -> bool {
+        [self.stopped_at_ms, self.rebooted_at_ms, self.died_at_ms]
             .into_iter()
             .flatten()
             .any(|end| at_ms <= end && end - at_ms < SHUTDOWN_WINDOW_MS)
@@ -355,13 +359,13 @@ pub(super) fn park(record: &mut PaneRecord, state: PaneContinuityState, reason: 
     };
 }
 
-/// An agent that quit because the machine was going down is still the pane's agent.
+/// An agent that quit because the machine or the daemon was going down is still the pane's agent.
 fn restore_ended_agent(record: &mut PaneRecord, evidence: &Evidence) -> bool {
     let ended = record.kind == PaneKind::Shell
         && record.agent_type.is_some()
         && record
             .agent_ended_at_ms
-            .is_some_and(|at| evidence.ended_at_shutdown(at));
+            .is_some_and(|at| evidence.ended_with_daemon(at));
     if ended {
         record.kind = PaneKind::Agent;
         record.agent_ended_at_ms = None;
@@ -535,7 +539,7 @@ fn classify(
         PaneState::Exited => {
             if !evidence.handover
                 && exit_may_return(record.exit_code)
-                && evidence.ended_at_shutdown(record.updated_at_ms)
+                && evidence.ended_with_daemon(record.updated_at_ms)
             {
                 restore_ended_agent(record, evidence);
                 park_ended_at_shutdown(record);
@@ -1041,10 +1045,10 @@ impl DaemonSessionService {
     }
 
     /// Plans the recovery of this start. Call it after adopted sessions and routes are in place
-    /// and before any client is accepted. `previous` is the records header the previous daemon
-    /// left, when the generation check could stamp over it. A write that fails is tried again by
+    /// and before any client is accepted. `generation` is what the previous daemon left, when the
+    /// generation check could stamp over it. A write that fails is tried again by
     /// [`Self::settle_pending_restores`].
-    pub async fn plan_pane_recovery(&self, handover: bool, previous: Option<PaneRecordsHeader>) {
+    pub async fn plan_pane_recovery(&self, handover: bool, generation: Option<Generation>) {
         #[cfg(feature = "test-support")]
         {
             let gate = self.recovery.planning_gate.lock().take();
@@ -1057,18 +1061,25 @@ impl DaemonSessionService {
         let store = Arc::clone(&self.pane_continuity);
         let input = ferryx_foundation::task::spawn_blocking(move || {
             let records = store.records();
-            let previous = previous.unwrap_or_else(|| records.header.clone());
+            // Without a stamp the file is still as the previous daemon left it.
+            let (previous, last_alive_ms) = generation.map_or_else(
+                || (records.header.clone(), store.last_alive_ms()),
+                |generation| (generation.previous, generation.last_alive_ms),
+            );
             let boot = ferryx_foundation::host_boot::host_boot_time_ms();
+            let rebooted_at_ms = previous
+                .host_boot_time_ms
+                .zip(boot)
+                .filter(|(before, now)| *now > before.saturating_add(BOOT_TIME_JITTER_MS))
+                .map(|(_, now)| now);
+            let killed = !handover && previous.stopping_at_ms.is_none() && rebooted_at_ms.is_none();
             PlanInput {
                 evidence: Evidence {
                     handover,
                     stopped_at_ms: previous.stopping_at_ms,
                     boot_time_ms: boot,
-                    rebooted_at_ms: previous
-                        .host_boot_time_ms
-                        .zip(boot)
-                        .filter(|(before, now)| *now > before.saturating_add(BOOT_TIME_JITTER_MS))
-                        .map(|(_, now)| now),
+                    rebooted_at_ms,
+                    died_at_ms: last_alive_ms.filter(|_| killed),
                     now_ms: SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map_or(0, |elapsed| elapsed.as_millis() as u64),

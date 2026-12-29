@@ -110,7 +110,10 @@ impl Daemon {
 
     async fn plan(&self) {
         self.service
-            .plan_pane_recovery(false, Some(PaneRecordsHeader::default()))
+            .plan_pane_recovery(
+                false,
+                Some(super::recovery::left(PaneRecordsHeader::default())),
+            )
             .await;
     }
 

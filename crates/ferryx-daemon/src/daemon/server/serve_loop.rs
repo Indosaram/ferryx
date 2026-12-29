@@ -1613,10 +1613,7 @@ impl DaemonServer {
 
         // Every session this daemon has is known by now, and nothing has been accepted yet.
         self.session_service
-            .plan_pane_recovery(
-                handover_from.is_some(),
-                generation.map(|generation| generation.previous),
-            )
+            .plan_pane_recovery(handover_from.is_some(), generation)
             .await;
         // One release of compatibility: GUIs from before the rename dial /tmp/rorca-{uid}. This
         // listener accepts at once, so it opens only now that recovery is planned.

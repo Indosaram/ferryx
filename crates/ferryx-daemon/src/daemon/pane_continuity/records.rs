@@ -1396,6 +1396,14 @@ impl DaemonSessionService {
                     .send_modify(|passes| passes.0 += 1);
                 let again = service.sync_pane_records().await;
                 let survival = service.pane_records.forgive_survivors(now_ms()).await;
+                // Part of a pass, so that an idle daemon is not woken for it.
+                let (store, epoch) = (Arc::clone(&service.pane_continuity), service.epoch);
+                match ferryx_foundation::task::spawn_blocking(move || store.note_alive(epoch)).await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::warn!(%error, "Could not date the pane records"),
+                    Err(error) => tracing::warn!(%error, "Dating the pane records failed"),
+                }
                 #[cfg(feature = "test-support")]
                 service
                     .pane_records

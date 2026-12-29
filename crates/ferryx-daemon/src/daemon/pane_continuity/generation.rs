@@ -269,6 +269,8 @@ pub struct Generation {
     pub gap: GenerationGap,
     /// The header before this start stamped it.
     pub previous: PaneRecordsHeader,
+    /// [`PaneContinuityStore::last_alive_ms`] before this start wrote anything.
+    pub last_alive_ms: Option<u64>,
 }
 
 /// Everything this start learned from the files the previous daemon left, and what follows from
@@ -278,6 +280,7 @@ pub struct PendingGeneration {
     start: GenerationStart,
     gap: GenerationGap,
     previous: PaneRecordsHeader,
+    last_alive_ms: Option<u64>,
     remote_sessions: RemoteSessionsFile,
     /// The records the gap may mark; panes recorded later are this daemon's own.
     ids: HashSet<String>,
@@ -288,6 +291,7 @@ impl PendingGeneration {
         Generation {
             gap: self.gap,
             previous: self.previous.clone(),
+            last_alive_ms: self.last_alive_ms,
         }
     }
 }
@@ -327,6 +331,7 @@ pub fn read_generation(store: &PaneContinuityStore, start: GenerationStart) -> P
         start,
         gap,
         previous,
+        last_alive_ms: store.last_alive_ms(),
         remote_sessions,
         ids: store.records().records.keys().cloned().collect(),
     }
@@ -345,6 +350,7 @@ pub fn stamp_generation(
         previous,
         remote_sessions,
         ids,
+        ..
     } = pending;
     let gap = *gap;
     // Layouts are emptied only after the stamp is on disk; the flag makes a later start finish it.

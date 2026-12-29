@@ -34,6 +34,8 @@ pub const PANE_LAYOUTS_FILE_NAME: &str = "pane-layouts.v1.json";
 pub const PANE_RECORDS_FILE_NAME: &str = "pane-records.v1.json";
 pub const WORKSPACE_VIEWS_FILE_NAME: &str = "workspace-views.v1.json";
 pub const PANE_CONTINUITY_SCHEMA_VERSION: u32 = 1;
+/// How old the records file may get while its daemon lives and something wakes it.
+const ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Content of `pane-layouts.v1.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -565,6 +567,48 @@ impl PaneContinuityStore {
             .ok()?;
         let elapsed = modified.duration_since(UNIX_EPOCH).ok()?;
         Some(elapsed.as_millis() as u64)
+    }
+
+    /// Blocking: the last sign that the daemon which owns the records was alive: its last write of
+    /// them, or [`Self::note_alive`]. The times in the records count too, because a file system
+    /// may date a write some milliseconds early.
+    pub(super) fn last_alive_ms(&self) -> Option<u64> {
+        let written = self.records_modified_ms()?;
+        Some(
+            self.records()
+                .records
+                .values()
+                .flat_map(|record| [Some(record.updated_at_ms), record.agent_ended_at_ms])
+                .flatten()
+                .fold(written, u64::max),
+        )
+    }
+
+    /// Blocking: dates the records file to now, at most once per [`ALIVE_INTERVAL`], so that a
+    /// start after a kill can tell the ends of that kill from older ones. The content stays.
+    pub(super) fn note_alive(&self, epoch: u64) -> std::io::Result<()> {
+        // Held in the order of `Document::update`; a handover or a write waits for it.
+        let _writer = self.records.writer.lock();
+        let closed = self.writes_closed.read();
+        if *closed || self.records().header.daemon_epoch != epoch {
+            return Ok(());
+        }
+        let now = SystemTime::now();
+        let written = match std::fs::metadata(&self.records.path) {
+            Ok(file) => file.modified()?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if now
+            .duration_since(written)
+            .is_ok_and(|age| age < ALIVE_INTERVAL)
+        {
+            return Ok(());
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(&self.records.path)?
+            .set_modified(now)
     }
 
     /// The last committed records.
