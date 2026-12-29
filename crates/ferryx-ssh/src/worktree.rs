@@ -758,9 +758,15 @@ mod tests {
     #[test]
     fn scripts_whose_git_text_is_read_fix_its_language() {
         let list = worktree_list_script(RemotePlatform::Posix, "/r", "MARKER");
-        assert!(list.contains("$(LC_ALL=C git -C '/r' worktree list"), "{list}");
+        assert!(
+            list.contains("$(LC_ALL=C git -C '/r' worktree list"),
+            "{list}"
+        );
         let posix = worktree_remove_script(RemotePlatform::Posix, "/r", "/r/wt", false);
-        assert!(posix.contains("$(LC_ALL=C git -C '/r' worktree remove"), "{posix}");
+        assert!(
+            posix.contains("$(LC_ALL=C git -C '/r' worktree remove"),
+            "{posix}"
+        );
         let windows = worktree_remove_script(RemotePlatform::Windows, r"C:\r", r"C:\r\wt", false);
         let locale = windows.find("$env:LC_ALL='C';").expect("a fixed language");
         assert!(locale < windows.find("$g=Invoke-FerryxGit $args").unwrap());
