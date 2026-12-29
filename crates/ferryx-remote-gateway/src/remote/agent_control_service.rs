@@ -5898,31 +5898,74 @@ pub async fn http_session_ref_stop(
     stop_session(&state, &headers, &device, host_id, session_id, body).await
 }
 
-/// `POST /api/v1/supervisor/decisions/{sessionRef}/answer` body: the owner's tap on one option.
-/// `screenRevision` is the stale guard; the screen is re-read before any key is typed.
+/// `POST /api/v1/supervisor/decisions/{sessionRef}/answer` body: the owner's tap on one option,
+/// or the owner's own reply. `screenRevision` is the stale guard; the screen is re-read before
+/// any key is typed.
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(try_from = "DecisionAnswerWire")]
 pub struct DecisionAnswerBody {
     pub prompt_id: String,
     pub screen_revision: String,
-    pub option_index: u32,
-    #[serde(default)]
+    /// Exactly one of the option the owner tapped and the text the owner wrote.
+    pub option_index: Option<u32>,
+    pub custom_text: Option<String>,
     pub request_id: Option<String>,
+    pub supervisor_id: Option<String>,
+}
+
+/// Advertised by a gateway whose decision route takes `customText`; a phone offers a reply field
+/// on a decision card only for an owner that advertises it.
+pub const SUPERVISOR_DECISION_REPLY_CAPABILITY: &str = "supervisorDecisionReplyV1";
+
+/// `DecisionAnswerBody` as it arrives. `customText` is newer: an older phone sends only
+/// `optionIndex`, which reads as before.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct DecisionAnswerWire {
+    prompt_id: String,
+    screen_revision: String,
+    #[serde(default)]
+    option_index: Option<u32>,
+    #[serde(default)]
+    custom_text: Option<String>,
+    #[serde(default)]
+    request_id: Option<String>,
     #[serde(
         default,
         deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
     )]
-    pub supervisor_id: Option<String>,
+    supervisor_id: Option<String>,
 }
 
-/// The agent-control answer an owner's decision tap becomes: exactly one option, no gate.
+impl TryFrom<DecisionAnswerWire> for DecisionAnswerBody {
+    type Error = &'static str;
+
+    fn try_from(wire: DecisionAnswerWire) -> Result<Self, Self::Error> {
+        let custom_text = wire.custom_text.filter(|text| !text.trim().is_empty());
+        if wire.option_index.is_some() == custom_text.is_some() {
+            return Err("a decision answer is exactly one of optionIndex and a non-empty customText");
+        }
+        Ok(Self {
+            prompt_id: wire.prompt_id,
+            screen_revision: wire.screen_revision,
+            option_index: wire.option_index,
+            custom_text,
+            request_id: wire.request_id,
+            supervisor_id: wire.supervisor_id,
+        })
+    }
+}
+
+/// The agent-control answer an owner's decision becomes: exactly one option or the owner's own
+/// text, through the same fenced answer path (stale-screen guard, no gate) a tap takes.
 pub fn decision_answer_op(session_id: String, body: DecisionAnswerBody) -> AgentControlOp {
     AgentControlOp::Answer {
         session_id,
         prompt_id: body.prompt_id,
         screen_revision: body.screen_revision,
         answer: reference_types::ReferencePromptAnswer {
-            option_index: Some(body.option_index),
+            option_index: body.option_index,
+            custom_text: body.custom_text,
             ..Default::default()
         },
         request_id: body.request_id,
@@ -5945,7 +5988,7 @@ pub async fn http_decision_answer(
         Err(_) => {
             return reference_chat_error(
                 ScopeErrorCode::InvalidRequest,
-                "the body must be {promptId, screenRevision, optionIndex}",
+                "the body must be {promptId, screenRevision} with optionIndex or customText",
             )
         }
     };

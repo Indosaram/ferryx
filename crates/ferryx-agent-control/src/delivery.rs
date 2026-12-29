@@ -483,7 +483,8 @@ pub fn pane_verdict(bus: &AgentEventBus, session_id: &str, occupant: &PaneOccupa
 
 /// The prompt open in `session_id`, whether its agent reads working or idle: the one question
 /// the typing gate asks about prompts. Backed by the observer's newest reading (its prompt id, or
-/// a blocked state with no card).
+/// a blocked state with no card), which `classify_screen` derives from
+/// `prompts_core::reference_open_prompt`; the gate's own screen read uses that function too.
 pub fn open_prompt(bus: &AgentEventBus, session_id: &str) -> Option<String> {
     bus.latest(session_id).and_then(|reading| {
         reading.prompt_id.or_else(|| {

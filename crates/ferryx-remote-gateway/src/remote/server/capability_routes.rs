@@ -164,6 +164,9 @@ pub fn gateway_capability_names(
             capabilities.extend_from_slice(
                 crate::supervisor_bridge::supervisor_gateway_bridge().supervisor_capabilities(),
             );
+            capabilities.push(
+                crate::remote::server::agent_control_service::SUPERVISOR_DECISION_REPLY_CAPABILITY,
+            );
         }
     } else if control && terminal_ready {
         capabilities.extend(reference_chat_control_capabilities());

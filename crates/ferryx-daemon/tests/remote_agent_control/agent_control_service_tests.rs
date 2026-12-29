@@ -82,12 +82,37 @@ fn a_decision_tap_is_exactly_one_option_with_the_stale_guard() {
         serde_json::json!({"promptId": "p", "optionIndex": 0}),
         serde_json::json!({"promptId": "p", "screenRevision": "r"}),
         serde_json::json!({"promptId": "p", "screenRevision": "r", "optionIndex": 0, "customText": "x"}),
+        serde_json::json!({"promptId": "p", "screenRevision": "r", "customText": "  "}),
+        serde_json::json!({"promptId": "p", "screenRevision": "r", "optionIndex": 0, "extra": 1}),
     ] {
         assert!(
             serde_json::from_value::<DecisionAnswerBody>(bad.clone()).is_err(),
             "{bad}"
         );
     }
+}
+
+#[test]
+fn a_decision_reply_is_the_owner_s_text_through_the_same_answer() {
+    let body: DecisionAnswerBody = serde_json::from_value(serde_json::json!({
+        "promptId": "p1", "screenRevision": "rev-3", "customText": "use the staging bucket",
+        "requestId": "r-1"
+    }))
+    .unwrap();
+    let AgentControlOp::Answer {
+        screen_revision,
+        answer,
+        request_id,
+        ..
+    } = decision_answer_op("pane-1".into(), body)
+    else {
+        panic!("a decision reply is an answer");
+    };
+    assert_eq!(screen_revision, "rev-3");
+    assert_eq!(answer.custom_text.as_deref(), Some("use the staging bucket"));
+    assert_eq!(answer.option_index, None);
+    assert!(answer.is_single_choice());
+    assert_eq!(request_id.as_deref(), Some("r-1"));
 }
 
 #[test]
@@ -593,7 +618,8 @@ async fn a_decision_tap_on_a_stale_screen_is_a_typed_conflict_and_types_nothing(
         let body = DecisionAnswerBody {
             prompt_id: prompt_id.clone(),
             screen_revision: revision.to_string(),
-            option_index: 0,
+            option_index: Some(0),
+            custom_text: None,
             request_id: None,
             supervisor_id: None,
         };

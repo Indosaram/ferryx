@@ -153,3 +153,12 @@ fn browser_login_handoff_capability_is_advertised_only_for_machine_control() {
     assert!(!gateway_capability_names(true, false, false, true, true, true).contains(&cap));
     assert!(!gateway_capability_names(false, true, true, true, true, true).contains(&cap));
 }
+
+#[test]
+fn a_decision_reply_is_advertised_only_where_the_supervisor_routes_are() {
+    let cap = crate::remote::server::agent_control_service::SUPERVISOR_DECISION_REPLY_CAPABILITY;
+    assert!(gateway_capability_names(true, true, true, false, false, true).contains(&cap));
+    assert!(!gateway_capability_names(true, true, true, false, false, false).contains(&cap));
+    assert!(!gateway_capability_names(true, false, true, true, true, true).contains(&cap));
+    assert!(!gateway_capability_names(true, true, false, true, true, true).contains(&cap));
+}

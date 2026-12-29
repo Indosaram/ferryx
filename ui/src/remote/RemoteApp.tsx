@@ -370,7 +370,7 @@ import {
   panelSessionTarget,
   pickSetupHost,
   pinPanelHost,
-  readReferenceHostId,
+  readPanelHost,
   SEVERAL_HUB_HOSTS_MESSAGE,
 } from "./supervisorPanel/panelHost";
 import { WidePanel } from "./supervisorPanel/WidePanel";
@@ -5017,15 +5017,20 @@ export const RemoteHostConnection: React.FC<{
   );
   // A panel sessionRef's host part is that machine's own reference host id (`referenceHostId`
   // from /api/v1/capabilities), never its account machineId; until it answers, no ref resolves.
-  const [panelReferenceHost, setPanelReferenceHost] = useState<{ machineId: string; referenceHostId: string | null } | null>(null);
+  // The same document says whether its decision cards take a written reply.
+  const [panelReferenceHost, setPanelReferenceHost] = useState<{
+    machineId: string;
+    referenceHostId: string | null;
+    decisionReply: boolean;
+  } | null>(null);
   useEffect(() => {
     if (!supervisorFeedEnabled || !panelHostId || !panelFetch) {
       setPanelReferenceHost(null);
       return;
     }
     let cancelled = false;
-    void readReferenceHostId(panelFetch).then((referenceHostId) => {
-      if (!cancelled) setPanelReferenceHost({ machineId: panelHostId, referenceHostId });
+    void readPanelHost(panelFetch).then((host) => {
+      if (!cancelled) setPanelReferenceHost({ machineId: panelHostId, ...host });
     });
     return () => {
       cancelled = true;
@@ -5038,6 +5043,7 @@ export const RemoteHostConnection: React.FC<{
     bus: supervisorBus,
     enabled: supervisorFeedEnabled,
     scope: phoneBots.scope,
+    decisionReply: panelReferenceHost?.machineId === panelHostId && panelReferenceHost.decisionReply,
   });
   // Done / Snooze / Undo, inbox answers (sealed secrets included) and held-draft clears go to the
   // pinned panel host's team route through its authenticated request function; `mutation.failed`

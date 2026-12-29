@@ -5,7 +5,12 @@
 // card leaves.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { parseConverseReply, type PanelActionResult, type PanelActions } from "../../lib/supervisorPanel/actions";
+import {
+  parseConverseReply,
+  type PanelActionResult,
+  type PanelActions,
+  type PanelDecisionTarget,
+} from "../../lib/supervisorPanel/actions";
 import type { PanelEvent, PanelSnapshot, PrLane } from "../../lib/supervisorPanel/contract";
 import { botTrouble } from "../../lib/supervisorBots";
 import { parseTranscriptPage, type TranscriptPageLoader } from "../../lib/supervisorPanel/transcript";
@@ -141,8 +146,10 @@ export function usePhonePanel(input: {
   readonly enabled: boolean;
   /** The bot and computer being shown; an answer read for another one is dropped. */
   readonly scope?: string;
+  /** Whether the owner takes a written reply to a decision; an older one does not. */
+  readonly decisionReply?: boolean;
 }): PhonePanel {
-  const { hostId, fetchFor, bus, enabled, scope = "" } = input;
+  const { hostId, fetchFor, bus, enabled, scope = "", decisionReply = false } = input;
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
   const [held, setHeld] = useState<Held>(() => emptyHeld(scope));
@@ -228,13 +235,26 @@ export function usePhonePanel(input: {
     [refresh, scope],
   );
 
+  const answerPath = (decision: PanelDecisionTarget) =>
+    `/api/v1/supervisor/decisions/${encodeURIComponent(decision.sessionRef)}/answer`;
   const actions: PhonePanel["actions"] = {
     answer: (decision, optionIndex) =>
-      act(`/api/v1/supervisor/decisions/${encodeURIComponent(decision.sessionRef)}/answer`, {
+      act(answerPath(decision), {
         promptId: decision.promptId,
         screenRevision: decision.screenRevision,
         optionIndex,
       }),
+    // Fenced like a tap: the owner re-reads the screen against this revision before typing.
+    ...(decisionReply
+      ? {
+          reply: (decision: PanelDecisionTarget, customText: string) =>
+            act(answerPath(decision), {
+              promptId: decision.promptId,
+              screenRevision: decision.screenRevision,
+              customText,
+            }),
+        }
+      : {}),
     setPaused: (paused) => act("/api/v1/supervisor/pause", { paused }),
     setLanePaused: (laneKey, paused) => act("/api/v1/supervisor/pause", { laneKey, paused }),
     converse: (text, mentions) =>
