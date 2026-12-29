@@ -359,10 +359,8 @@ async fn a_stop_the_agent_ignores_restarts_the_pane_and_the_next_message_goes_on
             tokio::task::yield_now().await;
         }
     };
-    let (stopped, seen_stopping) = tokio::join!(
-        route.stop(&session, &SenderIn::Person(OWNER.to_owned())),
-        watch
-    );
+    let owner = SenderIn::Person(OWNER.to_owned());
+    let (stopped, seen_stopping) = tokio::join!(route.stop(&session, &owner), watch);
     let stopped = stopped.unwrap();
 
     assert!(
