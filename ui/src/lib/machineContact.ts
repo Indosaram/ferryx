@@ -1,5 +1,5 @@
-import { toIpcError } from "./ipcErrors";
 import { isMachineUnreachable } from "./recoveryReasonCopy";
+import { toIpcError } from "./tauri";
 
 /**
  * What this window knows about reaching the machines of its projects, by key: an SSH host's

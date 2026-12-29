@@ -2147,7 +2147,6 @@ function WorkspaceApp({
               }
               return listed;
             }).catch((error: unknown) => {
-              noteMachineFailure(activeProject.workspaceId, error);
               keepListingFailure(activeProject.workspaceId, error);
               throw error;
             }).finally(() => {
