@@ -13,7 +13,7 @@ use sqlx::SqlitePool;
 
 use super::{
     answers, installed_shims, lock, BotScope, GuardUnavailable, Installed, LiveRequest, Run,
-    GOAL_TOKEN_PREFIX, GUARD_RUN_ENV, RUNS,
+    EXITED, GOAL_TOKEN_PREFIX, GUARD_RUN_ENV, RUNS,
 };
 
 /// What the hub knows about a pane it guards.
@@ -55,17 +55,29 @@ pub async fn create(spec: PaneSpec) -> Result<GuardLaunch, GuardUnavailable> {
 }
 
 /// Guards again the running pane `pane_id`, which [`create`] named: the shims are written for
-/// this daemon and the registration reads this hub. `None` for an id that names no pane.
+/// this daemon and the registration reads this hub. `None` for an id that names no pane, or one
+/// that exited.
 pub async fn renew(pane_id: &str, spec: PaneSpec) -> Option<Result<GuardLaunch, GuardUnavailable>> {
     if !pane_id.starts_with(&pane_prefix()) {
         return None;
     }
-    Some(arm_pane(pane_id.to_owned(), spec).await)
+    let armed = arm_pane(pane_id.to_owned(), spec).await;
+    // It may have exited while the shims were written.
+    let runs = lock(&RUNS);
+    let exited = lock(&EXITED).contains(pane_id);
+    drop(runs);
+    (!exited).then_some(armed)
 }
 
-/// Ends the registration of a pane that exited. Returns whether there was one.
+/// Ends the registration of a pane that exited, for good: the pane must be gone, not merely its
+/// agent. Returns whether there was one.
 pub fn drop_pane(pane_id: &str) -> bool {
-    pane_id.starts_with(&pane_prefix()) && lock(&RUNS).remove(pane_id).is_some()
+    if !pane_id.starts_with(&pane_prefix()) {
+        return false;
+    }
+    let mut runs = lock(&RUNS);
+    lock(&EXITED).insert(pane_id.to_owned());
+    runs.remove(pane_id).is_some()
 }
 
 async fn arm_pane(pane_id: String, spec: PaneSpec) -> Result<GuardLaunch, GuardUnavailable> {
@@ -82,6 +94,12 @@ async fn arm_pane(pane_id: String, spec: PaneSpec) -> Result<GuardLaunch, GuardU
     Ok(launch)
 }
 
+/// What a restart of the daemon or hub does: the registration is gone, the pane is not.
+#[cfg(any(test, feature = "test-support"))]
+pub fn forget(pane_id: &str) -> bool {
+    lock(&RUNS).remove(pane_id).is_some()
+}
+
 pub(super) fn enroll(pane_id: &str, spec: PaneSpec) {
     let run = Run {
         pool: spec.pool,
@@ -90,7 +108,10 @@ pub(super) fn enroll(pane_id: &str, spec: PaneSpec) {
         live: spec.live_request,
         goal_id: spec.goal_id,
     };
-    lock(&RUNS).insert(pane_id.to_owned(), run);
+    let mut runs = lock(&RUNS);
+    if !lock(&EXITED).contains(pane_id) {
+        runs.insert(pane_id.to_owned(), run);
+    }
 }
 
 fn launch(pane_id: String, installed: Installed) -> GuardLaunch {

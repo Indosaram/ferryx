@@ -232,7 +232,7 @@ async fn scenario(home: &Path) {
 
         // A daemon that took over knows no pane until it is renewed.
         rule(Decision::Allow).await.unwrap();
-        assert!(pane::drop_pane(&pane.launch.pane_id));
+        assert!(pane::forget(&pane.launch.pane_id));
         let branch = format!("{name}-handover");
         pane.refused(&shell, &push(&branch), "no live run has this token")
             .await;
@@ -268,6 +268,33 @@ async fn scenario(home: &Path) {
             pane.allowed(&shell, &remove).await;
             assert!(!file.exists(), "{name}");
         }
+    }
+    // The daemon crashed: nothing serves the socket the shim was told.
+    let gone = home.join("gone.sock");
+    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .arg(command_guard::GUARD_SUBCOMMAND)
+        .arg(&gone)
+        .args(["git", "push", "origin", "HEAD:refs/heads/crashed"])
+        .envs(pane.launch.env.iter().cloned())
+        .current_dir(&repo)
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(BOUND, output).await.unwrap().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("cannot be reached"), "{stderr}");
+    assert!(!pushed("crashed"));
+    // A folder that cannot be read is not judged as the pane's own.
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(repo.join("leaving")).unwrap();
+        let (ran, stderr) = pane
+            .run(
+                &shells().remove(0),
+                "cd leaving && /bin/rmdir ../leaving && git push origin x",
+            )
+            .await;
+        assert!(!ran && stderr.contains("folder"), "{stderr}");
     }
     // The pane exited.
     assert!(pane::drop_pane(&pane.launch.pane_id));

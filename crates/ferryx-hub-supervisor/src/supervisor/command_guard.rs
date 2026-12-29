@@ -48,7 +48,7 @@ pub mod pane;
 #[cfg(windows)]
 pub mod windows;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -290,6 +290,9 @@ impl GuardUnavailable {
 
 static CONTROL: Mutex<Option<Control>> = Mutex::new(None);
 static RUNS: LazyLock<Mutex<HashMap<String, Run>>> = LazyLock::new(Mutex::default);
+/// Panes that exited, so that a renewal still under way cannot guard one of them again. Locked
+/// only while [`RUNS`] is.
+static EXITED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 static GAP: Mutex<Option<String>> = Mutex::new(None);
 static SECRET: LazyLock<uuid::Uuid> = LazyLock::new(uuid::Uuid::new_v4);
 
@@ -595,11 +598,13 @@ fn on_lane_branch(git: &Path, argv: &[String], write: &BranchWrite) -> bool {
 fn check(socket: &Path, program: &str, argv: Vec<String>) -> std::result::Result<(), String> {
     let token = std::env::var(GUARD_RUN_ENV)
         .map_err(|_| format!("this shell has no {GUARD_RUN_ENV}, so no run is asking"))?;
+    // The hub would judge a folder it was not told as the run's own.
     let cwd = std::env::current_dir()
-        .ok()
-        .map(|dir| dir.to_string_lossy().into_owned());
+        .map_err(|error| format!("the folder it would run in was not read ({error})"))?
+        .to_string_lossy()
+        .into_owned();
     let line =
-        crate::control_state::guard_check_control_line(&token, program, &argv, cwd.as_deref());
+        crate::control_state::guard_check_control_line(&token, program, &argv, Some(&cwd));
     let unreachable = |error: std::io::Error| {
         format!("the Ferryx hub cannot be reached ({error}), so no governed command runs")
     };
@@ -646,14 +651,22 @@ pub async fn reply(token: &str, program: &str, argv: &[String], cwd: Option<&str
         Some(run) => {
             let cwd = cwd.unwrap_or(&run.cwd);
             let request = (run.live)();
-            run.bot
+            let refused = run
+                .bot
                 .clone()
-                .scope(refusal(&run, token, request.as_deref(), cwd, program, argv))
+                .scope(refusal(&run, request.as_deref(), cwd, program, argv))
                 .await
                 .unwrap_or_else(|error| {
                     tracing::warn!(%error, "an agent's command was not decided");
                     Some(format!("the hub could not decide it: {error}"))
+                });
+            // Closing a turn, or ending the run or pane, takes its permissions with it, also
+            // while a command is being decided or the owner asked.
+            refused.or_else(|| {
+                (!lock(&RUNS).contains_key(token) || (run.live)() != request).then(|| {
+                    "its turn or run ended while the command was being decided".to_owned()
                 })
+            })
         }
     };
     let reply = match refused {
@@ -899,7 +912,6 @@ async fn push_targets_target_branch(cwd: &str, argv: &[String]) -> Result<bool> 
 /// nobody to ask.
 async fn refusal(
     run: &Run,
-    token: &str,
     request: Option<&str>,
     cwd: &str,
     program: &str,
@@ -1012,10 +1024,7 @@ async fn refusal(
     let shown = format!("{command}\n({cwd})");
     let asked = queue.ask_command(&goal_id, request, &shown);
     Ok(match tokio::time::timeout(OWNER_WAIT, asked).await {
-        // Closing a turn, or the pane, takes its permissions with it.
-        Ok(Ok(true)) => (!lock(&RUNS).contains_key(token)
-            || (run.live)().as_deref() != Some(request))
-        .then(|| "the turn that asked ended before the owner answered".to_owned()),
+        Ok(Ok(true)) => None,
         Ok(Ok(false)) => Some("the owner did not allow it".to_owned()),
         Ok(Err(error)) => return Err(error.into()),
         Err(_) => Some("the owner did not answer in time".to_owned()),
@@ -1586,6 +1595,61 @@ mod tests {
         assert_eq!(verdict(&other.token, "gh pr merge 5").await, "allow");
         *lock(&turn) = Some("message-2".to_owned());
         assert_eq!(verdict(&other.token, "gh pr merge 5").await, "deny");
+    }
+
+    #[tokio::test]
+    async fn a_turn_or_pane_that_ends_while_a_command_is_decided_takes_the_permission_with_it() {
+        let pool = crate::storage::memory().await.unwrap();
+        set_rule(&pool, "", Action::PushBranch, Decision::Allow)
+            .await
+            .unwrap();
+        let push = "git push origin feat/x";
+        // The turn closes right after the check read it.
+        let read = Arc::new(Mutex::new(false));
+        let mut spec = pane_spec(&pool, "/tmp", None, &Arc::default());
+        spec.live_request = Arc::new(move || {
+            let closed = std::mem::replace(&mut *lock(&read), true);
+            (!closed).then(|| "message-1".to_owned())
+        });
+        let closing = enrolled(spec);
+        assert_eq!(verdict(&closing.token, push).await, "deny");
+        // The pane exits during the check.
+        let id = Arc::new(Mutex::new(String::new()));
+        let mut spec = pane_spec(&pool, "/tmp", None, &Arc::default());
+        let exiting_id = Arc::clone(&id);
+        spec.live_request = Arc::new(move || {
+            pane::drop_pane(&lock(&exiting_id));
+            Some("message-1".to_owned())
+        });
+        let exiting = enrolled(spec);
+        *lock(&id) = exiting.token.clone();
+        assert_eq!(verdict(&exiting.token, push).await, "deny");
+    }
+
+    #[tokio::test]
+    async fn an_exited_pane_is_not_guarded_again_by_a_late_renewal() {
+        let pool = crate::storage::memory().await.unwrap();
+        let turn = Arc::new(Mutex::new(None));
+        let pane = enrolled(pane_spec(&pool, "/tmp", None, &turn));
+        assert!(pane::drop_pane(&pane.token));
+        let spec = pane_spec(&pool, "/tmp", None, &turn);
+        assert!(pane::renew(&pane.token, spec.clone()).await.is_none());
+        pane::enroll(&pane.token, spec);
+        assert_eq!(verdict(&pane.token, "git status").await, "deny");
+    }
+
+    #[tokio::test]
+    async fn rules_that_cannot_be_read_allow_nothing() {
+        let pool = crate::storage::memory().await.unwrap();
+        set_rule(&pool, "", Action::PushBranch, Decision::Allow)
+            .await
+            .unwrap();
+        let turn = Arc::new(Mutex::new(Some("message-1".to_owned())));
+        let pane = enrolled(pane_spec(&pool, "/tmp", None, &turn));
+        pool.close().await;
+        let (verdict, reason) = verdict_in(&pane.token, "git push origin feat/x", None).await;
+        assert_eq!(verdict, "deny");
+        assert!(reason.unwrap().contains("could not decide"));
     }
 
     #[tokio::test]
