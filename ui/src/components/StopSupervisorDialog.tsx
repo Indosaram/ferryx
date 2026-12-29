@@ -22,10 +22,11 @@ export function StopSupervisorDialog({ language = resolveMailLanguage() }: { lan
         <DialogTitle>{copy.title}</DialogTitle>
         <DialogDescription>{question?.message ?? ""}</DialogDescription>
         <div className="flex justify-end gap-2">
-          <button type="button" onClick={() => question?.answer(false)} className="rounded-md px-3 py-2 text-xs text-muted-foreground hover:bg-accent hover:text-foreground">
+          {/* Focus starts on Cancel: Enter right after the question opens must not stop anything. */}
+          <button type="button" autoFocus onClick={() => question?.answer(false)} className="rounded-md px-3 py-2 text-xs text-muted-foreground hover:bg-accent hover:text-foreground">
             {copy.cancel}
           </button>
-          <button type="button" autoFocus onClick={() => question?.answer(true)} className="rounded-md bg-destructive px-3 py-2 text-xs font-semibold text-destructive-foreground">
+          <button type="button" onClick={() => question?.answer(true)} className="rounded-md bg-destructive px-3 py-2 text-xs font-semibold text-destructive-foreground">
             {copy.stop}
           </button>
         </div>

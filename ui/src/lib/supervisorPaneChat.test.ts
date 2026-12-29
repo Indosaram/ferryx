@@ -5,6 +5,7 @@ import { createSupervisorChatClient } from "./supervisorChat";
 import type { ChatOp, SupervisorChatTransport, SupervisorMessageRecord } from "./supervisorChatTypes";
 import { revokeDrafts } from "../remote/chat/composer/draftStorage";
 import {
+  cancelHeldMessage,
   carryOldDrafts,
   flushHeldMessages,
   heldMessageCount,
@@ -14,6 +15,7 @@ import {
   supervisorPaneTransport,
   useHeldMessageCount,
   useHeldMessageDelivery,
+  useSentDespiteCancel,
 } from "./supervisorPaneChat";
 
 const record = (requestId: string, text: string, surface: string): SupervisorMessageRecord => ({
@@ -84,6 +86,46 @@ describe("supervisor pane chat", () => {
     away = false;
     await flushHeldMessages(client);
     expect(sent.map((op) => op.request.requestId).sort()).toEqual(["r1", "r2"]);
+  });
+
+  it("a cancel during the hand-over stays cancelled when refused and is listed as sent when taken", async () => {
+    window.localStorage.clear();
+    let away = true;
+    const answers: ((value: unknown) => void)[] = [];
+    const client = createSupervisorChatClient({
+      kind: "desktop",
+      run(op: ChatOp) {
+        if (away) return Promise.resolve({ ok: false, error: { code: "AWAY", message: "away", status: null } });
+        void op;
+        return new Promise((resolve) => answers.push(resolve));
+      },
+    } as unknown as SupervisorChatTransport);
+    const submit = (requestId: string) =>
+      supervisorPaneTransport(client, "default")(
+        { kind: "submit", requestId, target: {} as never, registryId: null, params: { text: requestId } as never },
+        new AbortController().signal,
+      );
+    const outbox = () => JSON.parse(window.localStorage.getItem("ferryx.supervisorPane.outbox.default") ?? "[]") as unknown[];
+    const { result } = renderHook(() => useSentDespiteCancel());
+    await submit("hand-refused");
+    await submit("hand-taken");
+    away = false;
+
+    const flush = flushHeldMessages(client);
+    await vi.waitFor(() => expect(answers).toHaveLength(1));
+    cancelHeldMessage(client, "hand-refused");
+    answers[0]!({ ok: true, value: { status: 409, body: { error: { code: "NO", message: "no" } } } });
+    await vi.waitFor(() => expect(answers).toHaveLength(2));
+    // Refused after the cancel: it does not come back as a failed row.
+    expect(outbox()).toHaveLength(1);
+    cancelHeldMessage(client, "hand-taken");
+    await act(async () => {
+      answers[1]!({ ok: true, value: { status: 200, body: { ok: true, data: null } } });
+      await flush;
+    });
+    expect(outbox()).toEqual([]);
+    expect(result.current.has("hand-taken")).toBe(true);
+    expect(result.current.has("hand-refused")).toBe(false);
   });
 
   it("carries an old thread draft once, filed by bot so a move keeps it", () => {

@@ -50,6 +50,8 @@ describe("the stop question in the app's own dialog (D-04)", () => {
       answer = confirmStopSupervisor(undefined, "en");
     });
     expect(screen.getByRole("dialog", { name: "Stop supervisor" }).textContent).toContain(STOP_SUPERVISOR_CONFIRM.en);
+    // The question opens on Cancel, never on the destructive button.
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.click(screen.getByRole("button", { name: "Stop supervisor" }));
     await expect(answer).resolves.toBe(true);
     expect(screen.queryByRole("dialog")).toBeNull();

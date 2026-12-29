@@ -26,7 +26,9 @@ import {
   supervisorHeldBubbleText,
   supervisorHeldCancelText,
   cancelHeldMessage,
+  supervisorHeldSentAnywayText,
   useHeldRequestIds,
+  useSentDespiteCancel,
   type SupervisorPaneFiles,
 } from "../../lib/supervisorPaneChat";
 import type { VoiceCallPort } from "../../lib/voiceCall";
@@ -245,6 +247,8 @@ export function SupervisorChatSurface({
 
   const heldIds = useHeldRequestIds(client.botId, selected);
   const [cancelledHeld, setCancelledHeld] = useState<ReadonlySet<string>>(() => new Set());
+  // A cancel that came too late: the holder already took the message, so it is shown as sent.
+  const sentAnyway = useSentDespiteCancel();
   const decorate = useCallback(
     <Row extends { readonly id: string; readonly role: string; readonly content: string; readonly requestIds?: readonly string[]; readonly timestamp?: number | string }>(
       rows: readonly Row[],
@@ -264,7 +268,10 @@ export function SupervisorChatSurface({
         );
       };
       const held = (shown: Row) => (shown.id.startsWith("pending-") ? shown.id.slice("pending-".length) : null);
-      const labelled = rows.filter((shown) => !cancelledHeld.has(held(shown) ?? "")).map((shown) => {
+      const labelled = rows.filter((shown) => {
+        const id = held(shown) ?? "";
+        return !cancelledHeld.has(id) || sentAnyway.has(id);
+      }).map((shown) => {
         // A message held on this device has not left it: its bubble says so instead of "Sending…",
         // and it can still be cancelled here.
         const heldId = held(shown);
@@ -286,7 +293,16 @@ export function SupervisorChatSurface({
                 </button>
               ),
             }
-          : shown;
+          : heldId !== null && sentAnyway.has(heldId)
+            ? {
+                ...shown,
+                footerSlot: (
+                  <span data-testid="chat-held-sent-anyway" className="self-end px-1 text-[11px] text-chat-foreground-secondary">
+                    {supervisorHeldSentAnywayText(language)}
+                  </span>
+                ),
+              }
+            : shown;
         const mine = sent.get(row.id);
         if (!mine) return row;
         return {
@@ -333,7 +349,7 @@ export function SupervisorChatSurface({
       }
       return merged as Row[];
     },
-    [cancelledHeld, client, feed, focusRequest, heldIds, labels, language, records],
+    [cancelledHeld, client, feed, focusRequest, heldIds, labels, language, records, sentAnyway],
   );
 
   const openSession = async () => {

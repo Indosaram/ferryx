@@ -45,6 +45,7 @@ function holderRoutes() {
     [PANE]: (body: unknown) => {
       const op = body as { readonly op: string; readonly request?: { readonly kind: string } };
       if (op.op === "supervisorSessions") return json(200, { sessions: [paneSession()] });
+      if (op.op === "supervisorMessages") return json(200, { messages: [] });
       if (op.op !== "supervisorPane") return json(200, {});
       switch (op.request?.kind) {
         case "prompt":
