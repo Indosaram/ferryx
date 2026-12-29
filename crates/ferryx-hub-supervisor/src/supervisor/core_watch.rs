@@ -95,24 +95,13 @@ pub async fn tick(
     Ok(true)
 }
 
-/// Whether the supervisor is up, and why not when it is down. The supervisor the owner talks to
-/// is his own pane session: it is down only while its pane cannot run (a start that keeps failing
-/// or an agent that cannot run in a pane), never while it starts, runs or waits for a message, and
-/// not when the owner stopped it himself. No session yet is not down either: the owner's first
-/// message creates it.
+/// Whether the supervisor is up, and why not when it is down: the one answer every screen gives
+/// ([`super::core_agent::pane_status`]).
 async fn core_state(pool: &SqlitePool) -> Result<(bool, Option<String>)> {
-    let row: Option<(String, Option<String>)> = sqlx::query_as(
-        "SELECT state, last_error FROM supervisor_pane_sessions WHERE session = ?",
-    )
-    .bind(super::pane_session::DEFAULT_SESSION)
-    .fetch_optional(pool)
-    .await?;
-    Ok(match row {
-        Some((state, last_error)) if matches!(state.as_str(), "failing" | "refused") => {
-            (false, last_error)
-        }
-        _ => (true, None),
-    })
+    let host =
+        super::pane_host::installed().map(|launcher| std::sync::Arc::clone(launcher.host()));
+    let status = super::core_agent::pane_status(pool, host.as_deref()).await?;
+    Ok((status.available, status.reason))
 }
 
 /// One watchdog look at the owner's supervisor session at `now`. Returns whether the owner was
@@ -216,6 +205,15 @@ mod tests {
     #[tokio::test]
     async fn the_core_is_the_owners_pane_session() {
         let pool = crate::storage::memory().await.unwrap();
+        use crate::supervisor::core_agent::{save_settings, CoreChoice, CoreSettings};
+        let settings = CoreSettings {
+            core: CoreChoice {
+                harness: "omo-compatible".to_owned(),
+                model: None,
+            },
+            fallback: None,
+        };
+        save_settings(&pool, &settings).await.unwrap();
         let owner = "slack:C:U";
         let start = Utc::now();
         let at = |secs| start + chrono::Duration::seconds(secs);

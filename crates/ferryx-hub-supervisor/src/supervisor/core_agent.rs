@@ -676,36 +676,67 @@ impl SupervisorCore for AgentCore {
     }
 
     async fn readiness(&self) -> Result<CoreStatus> {
-        let Some(settings) = load_settings(&self.pool).await?.map(for_host) else {
-            return Ok(CoreStatus {
-                harness: None,
-                available: false,
-                reason: Some("no core harness is configured".to_owned()),
-                fallback: None,
-            });
-        };
-        let (available, reason) = match self.host.unsupported() {
-            Some(reason) => (false, Some(reason)),
-            None => {
-                let info = self
-                    .host
-                    .listing()
-                    .await?
-                    .into_iter()
-                    .find(|info| info.id == settings.core.harness);
-                match info {
-                    Some(info) => (info.available, info.unavailable_reason),
-                    None => (false, Some("the harness is not registered".to_owned())),
+        let host = super::pane_host::installed().map(|launcher| Arc::clone(launcher.host()));
+        pane_status(&self.pool, host.as_deref()).await
+    }
+}
+
+/// The one answer to "is the supervisor up" for every screen and the watchdog: the supervisor the
+/// owner talks to is his own pane session. It is down only while that session cannot run (a start
+/// that keeps failing, an agent refused for a pane), with the session's own reason; starting,
+/// running, waiting for a message or stopped by the owner is up. Before the first session exists
+/// it is up when the chosen agent is installed here and can run in a pane (`host`, the hub's pane
+/// host; `None` when this hub runs none). `harness` stays the configured core harness, as older
+/// apps compare it with the settings.
+pub async fn pane_status(
+    pool: &SqlitePool,
+    host: Option<&dyn super::pane_host::PaneHost>,
+) -> Result<CoreStatus> {
+    let Some(settings) = load_settings(pool).await? else {
+        return Ok(CoreStatus {
+            harness: None,
+            available: false,
+            reason: Some("no core harness is configured".to_owned()),
+            fallback: None,
+        });
+    };
+    let session: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT state, last_error FROM supervisor_pane_sessions WHERE session = ?",
+    )
+    .bind(super::pane_session::DEFAULT_SESSION)
+    .fetch_optional(pool)
+    .await?;
+    let (available, reason) = match session {
+        Some((state, last_error)) => match state.as_str() {
+            "failing" | "refused" => (false, last_error),
+            _ => (true, None),
+        },
+        None => {
+            let agent = ferryx_hub_proto::harness::pane_agent(&settings.core.harness);
+            match host {
+                None => (false, Some("no pane host runs in this hub".to_owned())),
+                Some(host) => {
+                    let agents = host
+                        .agents()
+                        .await
+                        .map_err(|error| HubError::message(error.to_string()))?;
+                    match agents.into_iter().find(|info| info.id == agent) {
+                        Some(info) => (info.available, info.unavailable_reason),
+                        None => (
+                            false,
+                            Some(format!("{agent} is not installed on this computer")),
+                        ),
+                    }
                 }
             }
-        };
-        Ok(CoreStatus {
-            harness: Some(settings.core.harness),
-            available,
-            reason,
-            fallback: settings.fallback.map(|choice| choice.harness),
-        })
-    }
+        }
+    };
+    Ok(CoreStatus {
+        harness: Some(settings.core.harness),
+        available,
+        reason,
+        fallback: settings.fallback.map(|choice| choice.harness),
+    })
 }
 
 static CORE: BotSlot<Arc<AgentCore>> = BotSlot::new();
@@ -1028,6 +1059,77 @@ mod tests {
         );
     }
 
+    async fn owner_session_in(pool: &SqlitePool, state: &str, last_error: Option<&str>) {
+        sqlx::query(
+            "INSERT INTO supervisor_pane_sessions(session, kind, title, agent, wanted_agent, cwd,
+                 state, last_error)
+             VALUES('default', 'owner', 'Supervisor', 'maho', 'maho', '/tmp', ?, ?)
+             ON CONFLICT(session) DO UPDATE SET state = excluded.state,
+                 last_error = excluded.last_error",
+        )
+        .bind(state)
+        .bind(last_error)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// Every screen reads the core through `readiness`: the owner's pane session decides it, not
+    /// the harness host's list (which never lists the configured core harness).
+    #[tokio::test]
+    async fn readiness_is_the_owners_pane_session() {
+        let (core, _, _data) = agent(only("omo-compatible")).await;
+        for state in ["starting", "live", "idle", "stopped"] {
+            owner_session_in(&core.pool, state, None).await;
+            let status = core.readiness().await.expect("status");
+            assert!(status.available, "{state}: {status:?}");
+            assert_eq!(status.reason, None);
+            assert_eq!(status.harness.as_deref(), Some("omo-compatible"));
+        }
+        owner_session_in(&core.pool, "failing", Some("PANE_LAUNCH_FAILED: no program")).await;
+        let status = core.readiness().await.expect("status");
+        assert!(!status.available);
+        assert_eq!(status.reason.as_deref(), Some("PANE_LAUNCH_FAILED: no program"));
+    }
+
+    /// Before the first session: up when the chosen agent is installed and can run in a pane here,
+    /// down with the pane host's own reason, or because it is not installed.
+    #[tokio::test]
+    async fn before_the_first_session_the_chosen_agent_decides() {
+        use crate::supervisor::orchestration::HarnessInfo;
+        use crate::supervisor::pane_host::tests::FakeHost;
+        let pool = crate::storage::memory().await.unwrap();
+        save_settings(&pool, &only("omo-compatible")).await.unwrap();
+        let agent = ferryx_hub_proto::harness::pane_agent("omo-compatible");
+        let fake = FakeHost::default();
+        let host: &dyn crate::supervisor::pane_host::PaneHost = &fake;
+
+        let status = pane_status(&pool, Some(host)).await.unwrap();
+        assert!(!status.available);
+        assert_eq!(
+            status.reason,
+            Some(format!("{agent} is not installed on this computer"))
+        );
+
+        fake.state().agents = vec![HarnessInfo {
+            id: agent.clone(),
+            available: false,
+            unavailable_reason: Some("no transcript reader".into()),
+            ..HarnessInfo::default()
+        }];
+        let status = pane_status(&pool, Some(host)).await.unwrap();
+        assert!(!status.available);
+        assert_eq!(status.reason.as_deref(), Some("no transcript reader"));
+
+        fake.state().agents[0].available = true;
+        fake.state().agents[0].unavailable_reason = None;
+        let status = pane_status(&pool, Some(host)).await.unwrap();
+        assert!(status.available, "{status:?}");
+
+        let status = pane_status(&pool, None).await.unwrap();
+        assert!(!status.available, "no pane host in this hub");
+    }
+
     #[tokio::test]
     async fn a_machine_that_runs_no_core_says_so_without_running() {
         let host = Echo {
@@ -1035,8 +1137,6 @@ mod tests {
             ..Echo::default()
         };
         let (core, host, _data) = agent_on(only("up"), host).await;
-        let status = core.readiness().await.expect("status");
-        assert_eq!(status.reason.as_deref(), Some("unsupported here"));
         core.decide("judge", Duration::from_secs(5))
             .await
             .expect_err("unsupported");
