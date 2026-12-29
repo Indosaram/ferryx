@@ -244,6 +244,10 @@ export type PaneContinuity = {
   /** The lost session this one replaces. */
   recoveredFrom?: string | null;
   reason?: string | null;
+  /** The workspace whose layouts have to show this running pane, which no layout ever named. */
+  awaitsTabIn?: string | null;
+  /** A supervisor started this pane for its own work. */
+  background?: boolean;
 };
 
 export type TerminalSessionSummary = {

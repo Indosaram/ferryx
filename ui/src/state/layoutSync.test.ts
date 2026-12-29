@@ -1001,6 +1001,7 @@ describe("a put the owner saved but whose answer was lost", () => {
 /** An owner that keeps what is put: compare-and-set, and a read waits for a newer document. */
 function ownerMock(initial: SharedLayout = emptyDoc(0)) {
   let stored = initial;
+  const named = new Set(ids(initial));
   let saved = deferred<void>();
   const transport = (offline: () => string | null = () => null) => ({
     get: async (after: number | null) => {
@@ -1012,13 +1013,14 @@ function ownerMock(initial: SharedLayout = emptyDoc(0)) {
       if (code) throw Object.assign(new Error(code), { code });
       if (base !== stored.revision) return { layout: stored, conflict: true };
       stored = { ...emptyDoc(base + 1), tabs };
+      for (const id of ids(stored)) named.add(id);
       saved.resolve();
       saved = deferred<void>();
       return { layout: stored, conflict: false };
     },
   });
   const running = new Set(["a", "b", "c", "near", "offline", "mine", "other"]);
-  return { transport, stored: () => stored, running };
+  return { transport, stored: () => stored, running, named };
 }
 
 const pane = (id: string): SharedPane => ({ type: "leaf", leafId: `leaf-${id}`, backendSessionId: id });
@@ -1037,6 +1039,17 @@ const ids = (doc: SharedLayout) => doc.tabs.flatMap((tab) => {
   return tab.paneTree ? walk(tab.paneTree) : [tab.id];
 }).sort();
 
+/** The owner's list of `running`; a complete one also says which of them no document ever named. */
+function listingOf(owner: ReturnType<typeof ownerMock>, running: ReadonlySet<string>, background: ReadonlySet<string> = new Set()) {
+  return (complete: boolean): OwnerSessionList => ({
+    rows: [...running].map((id) => ({
+      ...row(id), background: background.has(id), awaitsTab: complete && !owner.named.has(id) && !background.has(id),
+    })),
+    complete,
+    ended: new Set(),
+  });
+}
+
 /** One window on the owner: what it shows follows what is applied to it. */
 function windowOn(
   owner: ReturnType<typeof ownerMock>,
@@ -1052,6 +1065,7 @@ function windowOn(
     ownerSessions: options.ownerSessions ?? (async (asked) =>
       ({ ...listed(...owner.running), ended: new Set([...asked].filter((id) => !owner.running.has(id))) })),
     canSeed: options.canSeed ?? (() => true),
+    placesTabless: options.placesTabless,
     readLocal: () => shown.tabs,
     applyRemote: (doc) => { shown.tabs = doc.tabs; },
     onError: options.onError,
@@ -1430,9 +1444,11 @@ describe("layouts that converge", () => {
     const owner = ownerMock();
     let complete = false;
     // Neither window hears more than the other: "b" is a row that no window shows.
-    const ownerSessions = async () => ({ ...listed("a", "b"), complete, ended: new Set(complete ? ["unlisted"] : []) });
-    const one = windowOn(owner, [paneTab("a"), paneTab("unlisted")], undefined, { ownerSessions });
-    const two = windowOn(owner, [], undefined, { ownerSessions });
+    const list = listingOf(owner, new Set(["a", "b"]));
+    const ownerSessions = async () => ({ ...list(complete), ended: new Set(complete ? ["unlisted"] : []) });
+    const placesTabless = () => true;
+    const one = windowOn(owner, [paneTab("a"), paneTab("unlisted")], undefined, { ownerSessions, placesTabless });
+    const two = windowOn(owner, [], undefined, { ownerSessions, placesTabless });
     void one.loop.start();
     void two.loop.start();
     await settle();
@@ -1450,13 +1466,95 @@ describe("layouts that converge", () => {
     two.loop.stop();
   });
 
+  it("gives a phone's pane one tab on every desktop, after a restart too, and none to a supervisor's or an unmarked pane", async () => {
+    const owner = ownerMock();
+    const running = new Set(["a", "phone", "worker"]);
+    const list = listingOf(owner, running, new Set(["worker"]));
+    let complete = false;
+    const ownerSessions = async () => {
+      const listing = list(complete);
+      return { ...listing, rows: [...listing.rows, row("older")] };
+    };
+    const options = { ownerSessions, placesTabless: () => true };
+    const before = [windowOn(owner, [paneTab("a")], undefined, options), windowOn(owner, [], undefined, options)];
+    for (const window of before) void window.loop.start();
+    await vi.advanceTimersByTimeAsync(60_000);
+    for (const window of before) window.loop.stop();
+    expect(ids(owner.stored())).toEqual(["a"]);
+
+    // Both apps start again and know only what they show; their timers run in step.
+    complete = true;
+    const after = before.map((window) => windowOn(owner, window.shown.tabs, undefined, options));
+    for (const window of after) void window.loop.start();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(ids(owner.stored())).toEqual(["a"]);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(owner.stored().tabs.map((tab) => tab.id)).toEqual(["tab-a", "tab:owner-phone"]);
+
+    running.add("later");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(ids(owner.stored())).toEqual(["a", "later", "phone"]);
+    for (const window of after) expect(window.shown.tabs).toEqual(owner.stored().tabs);
+
+    // Closed by a person, and running on for a while.
+    after[1].edit(after[1].shown.tabs.filter((tab) => tab.id !== "tab:owner-later"));
+    await vi.advanceTimersByTimeAsync(5_000);
+    for (const window of after) window.loop.stop();
+    const again = windowOn(owner, after[0].shown.tabs, undefined, options);
+    void again.loop.start();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(ids(owner.stored())).toEqual(["a", "phone"]);
+    again.loop.stop();
+  });
+
+  it("leaves a new pane to the desktop that opened it, and settles with a client that places none", async () => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [paneTab("a")] });
+    const running = new Set(["a"]);
+    const list = listingOf(owner, running);
+    const ownerSessions = async () => list(true);
+    const one = windowOn(owner, [], undefined, { ownerSessions, placesTabless: () => true });
+    const older = windowOn(owner, [], undefined, { ownerSessions });
+    void one.loop.start();
+    void older.loop.start();
+    // Listed just before the check, published by its own desktop during the wait.
+    await vi.advanceTimersByTimeAsync(9_000);
+    running.add("fresh");
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(ids(owner.stored())).toEqual(["a"]);
+    older.edit([...older.shown.tabs, paneTab("fresh")]);
+    running.add("phone");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(owner.stored().tabs.map((tab) => tab.id)).toEqual(["tab-a", "tab-fresh", "tab:owner-phone"]);
+
+    const settled = owner.stored().revision;
+    older.edit(older.shown.tabs.map((tab) => (tab.id === "tab-a" ? { ...tab, label: "renamed" } : tab)));
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(owner.stored().revision).toBe(settled + 1);
+    for (const window of [one, older]) {
+      expect(window.shown.tabs).toEqual(owner.stored().tabs);
+      window.loop.stop();
+    }
+  });
+
+  it("writes the first document without a supervisor's pane", async () => {
+    const owner = ownerMock();
+    const list = listingOf(owner, new Set(["a", "worker"]), new Set(["worker"]));
+    const one = windowOn(owner, [], undefined, { ownerSessions: async () => list(true) });
+    void one.loop.start();
+    await settle();
+    expect(ids(owner.stored())).toEqual(["a"]);
+    one.loop.stop();
+  });
+
   it("places a pane no list could name once, but neither a closed one nor one another window is opening", async () => {
     const owner = ownerMock();
     const running = new Set(["a", "closing", "phone"]);
     let complete = false;
-    const ownerSessions = async () => ({ ...listed(...running), complete });
-    const one = windowOn(owner, [paneTab("a"), paneTab("closing")], undefined, { ownerSessions });
-    const two = windowOn(owner, [], undefined, { ownerSessions });
+    const list = listingOf(owner, running);
+    const ownerSessions = async () => list(complete);
+    const placesTabless = () => true;
+    const one = windowOn(owner, [paneTab("a"), paneTab("closing")], undefined, { ownerSessions, placesTabless });
+    const two = windowOn(owner, [], undefined, { ownerSessions, placesTabless });
     void one.loop.start();
     void two.loop.start();
     await vi.advanceTimersByTimeAsync(20_000);

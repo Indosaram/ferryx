@@ -4,7 +4,8 @@ use ferryx_daemon::daemon::pane_continuity::records::{
     PaneObservation, SpawnedPane, ENDED_RECORD_RETENTION_MS, MAX_ENDED_RECORDS, QUIT_CONFIRM,
 };
 use ferryx_daemon::daemon::pane_continuity::store::{
-    PaneContinuity, PaneContinuityStore, PaneProcess, PaneRecord, PaneState, PANE_RECORDS_FILE_NAME,
+    PaneContinuity, PaneContinuityStore, PaneProcess, PaneRecord, PaneState, PaneTab,
+    PANE_RECORDS_FILE_NAME,
 };
 use ferryx_daemon::daemon::protocol::PaneContinuityState;
 use ferryx_daemon::daemon::server::DaemonServer;
@@ -483,7 +484,7 @@ mod spawned {
     use ferryx_daemon::daemon::session_service::{
         SpawnOptions, SpawnRequestFingerprint, StoredSessionMeta,
     };
-    use ferryx_daemon_client::remote::machine_protocol::SharedTab;
+    use ferryx_daemon_client::remote::machine_protocol::{SharedPane, SharedTab};
     use ferryx_foundation::scoped_contracts::Epoch;
 
     fn options() -> SpawnOptions {
@@ -543,6 +544,81 @@ mod spawned {
         assert_eq!(record.workspace_id, "ws");
         assert_eq!(record.processes.len(), 1);
         daemon.service.handle_close(&id).await.unwrap();
+    }
+
+    fn tab_showing(session_id: &str) -> SharedTab {
+        SharedTab {
+            content: None,
+            id: "tab".into(),
+            kind: "terminal".into(),
+            label: "tab".into(),
+            pinned: false,
+            pane_tree: Some(SharedPane::leaf("leaf", session_id)),
+        }
+    }
+
+    /// Where the listed row of `session_id` still needs a tab, and whether it is a worker's.
+    async fn tab_of(daemon: &Daemon, session_id: &str) -> (Option<String>, bool) {
+        let rows = daemon
+            .service
+            .machine_sessions_routed(Epoch(1))
+            .await
+            .unwrap();
+        let row = rows
+            .sessions
+            .into_iter()
+            .find(|row| row.target.session_id == session_id)
+            .expect("a listed pane");
+        let continuity = row.continuity.expect("continuity");
+        (continuity.awaits_tab_in, continuity.background)
+    }
+
+    #[tokio::test]
+    async fn a_pane_awaits_a_tab_until_a_layout_names_it_and_never_again() {
+        let daemon = daemon_running("exec sleep 60");
+        let id = spawn(&daemon).await;
+        assert_eq!(tab_of(&daemon, &id).await, (Some("ws".into()), false));
+        assert_eq!(
+            daemon.on_disk(&id).unwrap().tab,
+            Some(PaneTab::Awaited),
+            "a daemon started next must know it too"
+        );
+
+        let put = daemon.service.put_layout("ws", 0, vec![tab_showing(&id)]);
+        put.await.unwrap();
+        assert_eq!(tab_of(&daemon, &id).await, (None, false));
+        // Its tab was closed while the session still runs.
+        daemon.service.put_layout("ws", 1, vec![]).await.unwrap();
+        assert_eq!(tab_of(&daemon, &id).await, (None, false));
+        assert_eq!(daemon.on_disk(&id).unwrap().tab, None);
+        daemon.service.handle_close(&id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_supervisors_pane_awaits_no_tab() {
+        let daemon = daemon_running("exec sleep 60");
+        let id = daemon
+            .service
+            .handle_spawn("hub-1-worker", "ws", options(), None)
+            .await
+            .unwrap();
+        assert_eq!(tab_of(&daemon, &id).await, (None, true));
+        daemon.service.handle_close(&id).await.unwrap();
+
+        // A lane on this machine that a supervisor elsewhere asked for.
+        let mut lane = pane("lane");
+        lane.worktree = Some(ferryx_daemon::worktree::WorktreeIdentity {
+            ws_id: "ws".into(),
+            slug: "lane-7".into(),
+        });
+        daemon.service.pane_records.stage_spawned(lane);
+        let lane = daemon.service.pane_records.get("lane").unwrap();
+        assert_eq!(lane.tab, Some(PaneTab::Background));
+
+        // A pane from before the marker was kept says nothing, also once it is restored.
+        daemon.seed(pane("older")).await;
+        daemon.service.pane_records.stage_spawned(pane("older"));
+        assert_eq!(daemon.service.pane_records.get("older").unwrap().tab, None);
     }
 
     #[tokio::test]

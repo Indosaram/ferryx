@@ -288,7 +288,7 @@ impl Gateway {
             .await
     }
 
-    async fn get(&self, path: &str) -> (u16, String) {
+    pub(super) async fn get(&self, path: &str) -> (u16, String) {
         let url = format!("http://{}{path}", self.address);
         self.answer(reqwest::Client::new().get(url)).await
     }

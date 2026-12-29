@@ -49,7 +49,7 @@ vi.mock("./layoutSync", async (importOriginal) => {
         start: syncMocks.start,
         stop: syncMocks.stop,
         localChanged: syncMocks.localChanged,
-        memory: () => ({ known: null, seen: null, unanswered: [], doubted: new Set<string>(), mine: [], owed: false, named: new Set<string>() }),
+        memory: () => ({ known: null, seen: null, unanswered: [], doubted: new Set<string>(), mine: [], named: new Set<string>() }),
       };
     },
   };
@@ -1434,7 +1434,7 @@ describe("useLayoutSync panes this computer does not list", () => {
   const wait = () => act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
 
   /** A window that shows `sessions` against a document another window wrote with only "near" in it. */
-  function windowWith(sessions: TerminalSession[]) {
+  function windowWith(sessions: TerminalSession[], worktrees: Worktree[] = []) {
     let stored = doc(1, [terminalTab("near", "near")]);
     const waiting: (() => void)[] = [];
     mocks.layoutGet.mockImplementation(async (_id: string, after: number | null) => {
@@ -1449,7 +1449,7 @@ describe("useLayoutSync panes this computer does not list", () => {
     });
     mocks.listTerminalSessions.mockImplementation(async () => [{ sessionId: "near", worktreePath: null, running: true }]);
     const { calls, handle } = renderSync({ project: localProject(), state: {
-      ...stateWith([], null),
+      ...stateWith(worktrees, worktrees[0]?.path ?? null),
       sessions: Object.fromEntries(sessions.map((session) => [session.id, session])),
       layout: createLayoutState(sessions.map(({ id }) => ({ id: `tab-${id}`, label: id, sessionId: id })), `tab-${sessions[0].id}`),
     } });
@@ -1475,6 +1475,23 @@ describe("useLayoutSync panes this computer does not list", () => {
     expect(tabs()).toEqual(["near", "tab-agent"]);
     expect(stored()).toEqual(published ? ["near", "tab-agent"] : ["near"]);
     expect(calls.filter((action) => action.type === "PANE_CONTINUITY")).toEqual([]);
+  });
+
+  it("gives a terminal a phone opened in this project one tab, and none to another project's or a supervisor's", async () => {
+    const { tabs, stored } = windowWith([shellPane("near")], [mainCheckout]);
+    const opened = (sessionId: string, continuity: object, worktreePath: string | null = REPO_ROOT) =>
+      ({ sessionId, worktreePath, running: true, continuity: { state: "none", owned: true, ...continuity } });
+    mocks.listTerminalSessions.mockImplementation(async () => [
+      { sessionId: "near", worktreePath: null, running: true },
+      opened("phone", { awaitsTabIn: "ws" }),
+      opened("elsewhere", { awaitsTabIn: "other" }),
+      opened("worker", { background: true }),
+      opened("nowhere", { awaitsTabIn: "ws" }, null),
+      opened("unknown", {}),
+    ]);
+    await wait();
+    expect(stored()).toEqual(["near", "tab:owner-phone"].sort());
+    expect(tabs()).toEqual(stored());
   });
 
   it.each(["closed", "exited"])("drops a pane once the daemon has it recorded as %s", async (paneEnded) => {

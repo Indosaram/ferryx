@@ -570,7 +570,11 @@ export function useLayoutSync({
       const lost = new Set(missed.filter((id) => missedOnce.has(id)));
       for (const id of missed) missedOnce.add(id);
       return {
-        rows: [...rows, ...named("kept").map((sessionId) => ({ sessionId, running: false, held: true, inWorktree: false }))],
+        // A partial list can hold rows nobody vouches for, so none of them gets a tab.
+        rows: [
+          ...rows.map((row) => ({ ...row, awaitsTab: complete && row.awaitsTab })),
+          ...named("kept").map((sessionId) => ({ sessionId, running: false, held: true, inWorktree: false })),
+        ],
         complete,
         ended: new Set(named("ended")),
         lost,
@@ -592,14 +596,16 @@ export function useLayoutSync({
       const started = Date.now();
       if (!isPaired) {
         const listed = await listTerminalInventory();
+        const worktrees = stateRef.current.worktrees.map((worktree) => worktree.path);
+        const rows = ownerLayoutSessions(listed.map((row) => ({
+          target: { sessionId: row.sessionId }, cwd: row.worktreePath ?? "", running: row.running !== false,
+          continuity: row.continuity ?? undefined,
+        })), wireKey ?? "", project.repoRoot, localWorktreePath, worktrees);
         const list = await judgeMissing(
-          listed.map((row) => ({
-            sessionId: row.sessionId,
-            running: row.running !== false,
-            held: isHeldPane(row.continuity),
-            recoveredFrom: row.continuity?.recoveredFrom,
-            // Only a paired owner's first document is filled from this list.
-            inWorktree: false,
+          // One daemon lists the panes of every project here, and a directory can belong to two of them.
+          rows.map((row, index) => ({
+            ...row,
+            awaitsTab: Boolean(listed[index].worktreePath) && listed[index].continuity?.awaitsTabIn === workspaceId,
           })),
           // The local daemon cannot say that it knows every session of an SSH target.
           isLocal && listed.completeness !== "partial",
@@ -611,7 +617,8 @@ export function useLayoutSync({
       if (!adapter || !remoteWorkspaceId) return null;
       const listed = await adapter.sessions(remoteWorkspaceId);
       const worktrees = stateRef.current.worktrees.map((worktree) => worktree.path);
-      const rows = ownerLayoutSessions(listed.sessions, wireKey ?? "", project.repoRoot, localWorktreePath, worktrees);
+      const rows = ownerLayoutSessions(listed.sessions, wireKey ?? "", project.repoRoot, localWorktreePath, worktrees)
+        .map((row, index) => ({ ...row, awaitsTab: listed.sessions[index].continuity?.awaitsTabIn === remoteWorkspaceId }));
       return judgeMissing(rows, listed.completeness === "complete", asked, started, (id) =>
         missingPairedPane(adapter, id, listed.sessions.find((row) => row.target.sessionId === id)?.target.daemonEpoch));
     };
@@ -749,6 +756,7 @@ export function useLayoutSync({
         session.lifecycle === "exited" && session.continuity?.reason === OWNER_ENDED_REASON
         && localPaneSessionId(session) === backendSessionId),
       ...(isPaired ? { canSeed } : {}),
+      placesTabless: () => wireKey !== undefined && (isPaired ? canSeed() === true : isLocal),
       readLocal: () => (stillCurrent() ? localTabs() : null),
       applyRemote,
       onPublished: (doc) => {

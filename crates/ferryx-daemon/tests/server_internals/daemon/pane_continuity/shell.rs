@@ -4,7 +4,7 @@ use super::single_resumer::Gateway;
 use ferryx_daemon::daemon::pane_continuity::records::SpawnedPane;
 use ferryx_daemon::daemon::pane_continuity::shell::{REASON_CWD_MISSING, REASON_SPAWN_FAILED};
 use ferryx_daemon::daemon::pane_continuity::store::{
-    PaneKind, PaneProcess, PaneRecord, PaneRecordsHeader, PaneState,
+    PaneKind, PaneProcess, PaneRecord, PaneRecordsHeader, PaneState, PANE_RECORDS_FILE_NAME,
 };
 use ferryx_daemon::daemon::protocol::{DaemonResponse, PaneContinuityState};
 use ferryx_daemon::daemon::server::DaemonServer;
@@ -443,6 +443,55 @@ async fn a_local_not_found_answer_names_a_recorded_end_a_sleeping_pane_and_a_los
             }
             other => panic!("unexpected answer for {id}: {other:?}"),
         }
+    }
+}
+
+/// The plan can turn a pane that died with the machine into a retryable one, so until it is
+/// written an exit is not named as an end: a window would drop the tab.
+#[tokio::test]
+async fn an_exit_is_named_only_once_recovery_is_planned() {
+    let daemon = Daemon::new();
+    for (id, state) in [("closed", PaneState::Closed), ("exited", PaneState::Exited)] {
+        let mut record = shell(id, daemon.repo.path());
+        record.state = state;
+        daemon.seed(record).await;
+    }
+    let gateway = Gateway::start(&daemon.server).await;
+    // A file cannot be renamed over a directory.
+    let path = daemon.root.path().join(PANE_RECORDS_FILE_NAME);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    daemon.plan().await;
+
+    for (planned, id, ended) in [
+        (false, "closed", Some("closed")),
+        (false, "exited", None),
+        (true, "closed", Some("closed")),
+        (true, "exited", Some("exited")),
+    ] {
+        if planned && path.is_dir() {
+            std::fs::remove_dir(&path).unwrap();
+            tokio::time::timeout(BOUND, daemon.service.settle_pending_restores())
+                .await
+                .expect("planned in time");
+        }
+        assert_eq!(daemon.service.ended_pane(id), ended, "{id}, {planned}");
+        match daemon.server.describe_session_identity(id).await {
+            DaemonResponse::Error { details, .. } => {
+                let details = details.unwrap();
+                assert_eq!(details["paneEnded"].as_str(), ended, "{id}, {planned}");
+                // Nor as a pane without a record.
+                assert_eq!(details["paneRecord"].as_str(), None, "{id}, {planned}");
+            }
+            other => panic!("unexpected answer for {id}: {other:?}"),
+        }
+        let (_, body) = gateway.get(&format!("/api/v1/sessions/{id}")).await;
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            body["error"]["details"]["paneEnded"].as_str(),
+            ended,
+            "{id}, {planned}: {body}"
+        );
     }
 }
 

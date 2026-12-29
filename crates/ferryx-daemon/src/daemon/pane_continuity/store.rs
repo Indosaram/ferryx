@@ -192,6 +192,16 @@ pub struct PaneContinuity {
     pub reason: Option<String>,
 }
 
+/// How a pane stands to the shared layouts before any of them names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PaneTab {
+    /// Opened for someone, and not named by a layout yet.
+    Awaited,
+    /// A supervisor's worker: it has no tab until someone opens it.
+    Background,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaneRecord {
@@ -218,6 +228,9 @@ pub struct PaneRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
     pub client_request_id: String,
+    /// `None` once a layout named the pane, and for a pane whose origin is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<PaneTab>,
     #[serde(default)]
     pub processes: Vec<PaneProcess>,
     pub state: PaneState,

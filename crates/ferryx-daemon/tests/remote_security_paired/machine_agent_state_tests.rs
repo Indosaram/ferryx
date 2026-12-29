@@ -4453,6 +4453,7 @@ fn processless_record(
         provider_session: None,
         agent_ended_at_ms: None,
         remove_panes: false,
+        tab: None,
         account_id: None,
         client_request_id: format!("{session_id}-request"),
         processes: Vec::new(),

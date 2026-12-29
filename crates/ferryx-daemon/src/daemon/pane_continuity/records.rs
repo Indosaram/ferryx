@@ -7,15 +7,16 @@
 use super::recovery::process_alive;
 use super::store::{
     PaneContinuity, PaneContinuityStore, PaneKind, PaneProcess, PaneRecord, PaneRecords, PaneState,
-    PaneStoreError,
+    PaneStoreError, PaneTab,
 };
 use crate::daemon::protocol::{PaneContinuityState, TerminalStartup};
 use crate::daemon::session_service::DaemonSessionService;
+use crate::remote::machine_protocol::{SharedLayout, SharedPane};
 use crate::worktree::WorktreeIdentity;
 use ferryx_foundation::agent_session::AgentProviderSession;
 use parking_lot::Mutex;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     convert::Infallible,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -122,6 +123,7 @@ impl SpawnedPane<'_> {
                 .filter(|shell| !shell.is_empty() && !shell.eq_ignore_ascii_case("default"))
                 .map(str::to_owned),
             client_request_id: self.client_request_id.to_string(),
+            tab: None,
             processes: self.pid.map(process_of).into_iter().collect(),
             state: PaneState::Running,
             continuity: self
@@ -137,6 +139,17 @@ impl SpawnedPane<'_> {
             updated_at_ms: now_ms(),
         }
     }
+}
+
+/// Whether a supervisor hub started the pane for its own work: its request ids say so, and a lane
+/// on another machine runs in a worktree of its own.
+pub(super) fn is_background(record: &PaneRecord) -> bool {
+    record.tab == Some(PaneTab::Background)
+        || record.client_request_id.starts_with("hub-")
+        || record
+            .worktree
+            .as_ref()
+            .is_some_and(|worktree| worktree.slug.starts_with("lane-"))
 }
 
 /// What the daemon currently sees of the agent in a pane.
@@ -539,6 +552,19 @@ impl PaneRecorder {
         self.unsaved.lock().contains_key(session_id)
     }
 
+    /// [`Self::stage`] for a pane a spawn just opened. One that takes the place of a recorded pane
+    /// keeps how that one stood to the layouts.
+    pub fn stage_spawned(&self, mut record: PaneRecord) {
+        record.tab = match self.get(&record.session_id) {
+            Some(replaced) => replaced.tab,
+            None if is_background(&record) => Some(PaneTab::Background),
+            // The path of a pane on an SSH host says nothing about the projects here.
+            None if crate::ssh::projects::is_remote(&record.workspace_id) => None,
+            None => Some(PaneTab::Awaited),
+        };
+        self.stage(record);
+    }
+
     /// Holds a new record in memory; [`Self::flush_blocking`] or any later change writes it.
     pub fn stage(&self, record: PaneRecord) {
         self.unsaved
@@ -912,6 +938,53 @@ impl PaneRecorder {
         .await;
     }
 
+    /// A layout names these panes: none of them waits for a tab any more, also after it is closed.
+    pub(crate) async fn mark_named(self: &Arc<Self>, layout: &SharedLayout) {
+        let mut named = BTreeSet::new();
+        for tree in layout.tabs.iter().filter_map(|tab| tab.pane_tree.as_ref()) {
+            super::recovery::for_each_leaf(&mut tree.clone(), &mut |leaf| {
+                if let SharedPane::Leaf {
+                    backend_session_id, ..
+                } = leaf
+                {
+                    named.insert(backend_session_id.clone());
+                }
+            });
+        }
+        let awaited = |record: &PaneRecord| record.tab == Some(PaneTab::Awaited);
+        named.retain(|id| self.get(id).as_ref().is_some_and(awaited));
+        if named.is_empty() {
+            return;
+        }
+        self.record(move |file| {
+            for id in &named {
+                if let Some(record) = file.records.get_mut(id) {
+                    if record.tab == Some(PaneTab::Awaited) {
+                        record.tab = None;
+                    }
+                }
+            }
+        })
+        .await;
+    }
+
+    /// A pane that a supervisor's worker started is a worker itself.
+    pub(crate) async fn follow_parent(self: &Arc<Self>, session_id: &str, parent: &str) {
+        if !self
+            .get(parent)
+            .is_some_and(|record| is_background(&record))
+        {
+            return;
+        }
+        let id = session_id.to_owned();
+        self.record(move |file| {
+            if let Some(record) = file.records.get_mut(&id) {
+                record.tab = Some(PaneTab::Background);
+            }
+        })
+        .await;
+    }
+
     /// An error means the observations are not on disk yet; they are kept and retried. Observations
     /// that say what the records already hold cost no write and wake nobody.
     pub async fn observe(
@@ -1042,10 +1115,14 @@ impl DaemonSessionService {
         ) && super::recovery::resumable(&record)
             && record.continuity.reason.as_deref()
                 != Some(super::recovery::REASON_AGENT_NOT_RESUMABLE);
+        let background = is_background(&record);
+        let awaited = record.tab == Some(PaneTab::Awaited) && record.state == PaneState::Running;
         Some(crate::daemon::protocol::PaneContinuity {
             state: record.continuity.state,
             owned: saved && restorable,
             recovered_from: record.recovered_from,
+            awaits_tab_in: (awaited && !background).then_some(record.workspace_id),
+            background,
             reason: if saved {
                 record.continuity.reason
             } else {

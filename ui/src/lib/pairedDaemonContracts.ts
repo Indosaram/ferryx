@@ -98,7 +98,9 @@ export function decodePaneContinuity(value: unknown): { continuity?: PaneContinu
     const v = object(value);
     return { continuity: { state: choice(v.state, ["none", "restoring", "restored", "interrupted", "failed"]), owned: bool(v.owned),
       ...(v.recoveredFrom === undefined || v.recoveredFrom === null ? {} : { recoveredFrom: text(v.recoveredFrom) }),
-      ...(v.reason === undefined || v.reason === null ? {} : { reason: text(v.reason) }) } };
+      ...(v.reason === undefined || v.reason === null ? {} : { reason: text(v.reason) }),
+      ...(v.awaitsTabIn === undefined || v.awaitsTabIn === null ? {} : { awaitsTabIn: text(v.awaitsTabIn) }),
+      ...(v.background === true ? { background: true } : {}) } };
   } catch (error) {
     if (error instanceof MachineDecodeError) return {};
     throw error;

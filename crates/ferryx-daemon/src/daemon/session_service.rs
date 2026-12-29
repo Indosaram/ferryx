@@ -2150,7 +2150,10 @@ impl DaemonSessionService {
         })
         .await;
         match written {
-            Ok(Ok(Ok(layout))) => Ok(layout),
+            Ok(Ok(Ok(layout))) => {
+                self.pane_records.mark_named(&layout).await;
+                Ok(layout)
+            }
             Ok(Ok(Err(current))) => Err(LayoutPutError::Conflict(current)),
             Ok(Err(error)) => {
                 tracing::warn!(%error, workspace_id, "Could not save a shared layout");
@@ -3257,6 +3260,11 @@ impl DaemonSessionService {
             )
             .await
             .map_err(classify_spawn_failure)?;
+        if let Some(lineage) = &lineage {
+            self.pane_records
+                .follow_parent(&session_id, &lineage.parent)
+                .await;
+        }
         if let Some(meta) = self.session_metadata.write().get_mut(&session_id) {
             meta.spawned_agent.get_or_insert_with(|| agent.to_string());
             if let Some(lineage) = lineage {
@@ -7351,7 +7359,7 @@ impl DaemonSessionService {
                 // Held in memory before anything can see the pane, so an exit or a close that
                 // beats the write applies to it. Written once the spawn gates are released.
                 let pane_pty = terminal_service.get_session(&session_id);
-                pane_records.stage(
+                pane_records.stage_spawned(
                     SpawnedPane {
                         session_id: &session_id,
                         workspace_id: &workspace_id_owned,

@@ -140,7 +140,8 @@ impl DaemonSessionService {
         }
         match self.pane_records.get(&current)?.state {
             PaneState::Closed => Some("closed"),
-            PaneState::Exited => Some("exited"),
+            // The plan can still turn a pane that ended with the machine into a retryable one.
+            PaneState::Exited if !self.recovery_unplanned() => Some("exited"),
             _ => None,
         }
     }

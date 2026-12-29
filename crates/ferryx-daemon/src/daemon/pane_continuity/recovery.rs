@@ -189,6 +189,8 @@ impl RecoveryPlan {
                 state: PaneContinuityState::Interrupted,
                 owned: false,
                 recovered_from: None,
+                awaits_tab_in: None,
+                background: false,
                 reason: Some(REASON_NO_RECORD.into()),
             })
     }
@@ -696,6 +698,10 @@ pub(super) fn file_restore(
         uuid::Uuid::new_v4().to_string()
     };
     next.session_id.clone_from(&next_id);
+    // The new request id no longer tells a supervisor's pane.
+    if super::records::is_background(&next) {
+        next.tab = Some(PaneTab::Background);
+    }
     next.client_request_id = format!("pane-restore-{next_id}");
     next.state = PaneState::Restoring;
     next.continuity = PaneContinuity {

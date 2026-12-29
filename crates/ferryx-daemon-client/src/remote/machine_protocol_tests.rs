@@ -588,6 +588,8 @@ fn details_and_summaries_carry_continuity_only_when_present() {
         owned: true,
         recovered_from: Some("old".into()),
         reason: None,
+        awaits_tab_in: None,
+        background: false,
     };
 
     let older = json!({

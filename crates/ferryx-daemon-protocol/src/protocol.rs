@@ -117,6 +117,13 @@ pub struct PaneContinuity {
     pub recovered_from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The workspace whose layouts have to show this running pane: it was opened for someone, and
+    /// no layout ever named it. Absent from older daemons, and for a pane that needs no tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaits_tab_in: Option<String>,
+    /// A supervisor started this pane for its own work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
 }
 
 /// `deserialize_with` of every `continuity` field. A malformed value, or a state added by a newer

@@ -41,10 +41,15 @@ const project: RegisteredProject = {
 function ownerMachine({ refusals = 0, restoresPanes = true, running = [] as string[], tabs = [] as SharedTab[] } = {}) {
   let stored = { workspaceId: "project-a", worktreeKey: "main", revision: tabs.length > 0 ? 1 : 0, tabs };
   let refusing = refusals;
-  const owner = { restoresPanes, running, closed: new Set<string>(), exited: new Set<string>() };
+  const owner = {
+    restoresPanes, running, complete: true, closed: new Set<string>(), exited: new Set<string>(),
+    /** Panes a phone opened that no document named yet. */
+    tabless: new Set<string>(),
+  };
   const rowOf = (sessionId: string, isRunning: boolean) => ({
     target: { machineId: MACHINE, daemonEpoch: "7", sessionId }, workspaceId: "project-a", worktree: null,
     cwd: REPO_ROOT, cols: 120, rows: 36, running: isRunning, providerSession: null, startSequence: "0", endSequence: "0",
+    ...(owner.tabless.has(sessionId) ? { continuity: { state: "none", owned: true, awaitsTabIn: "project-a" } } : {}),
   });
   let waiting: { wake: () => void; cut: (error: Error) => void }[] = [];
   const answer = async ({ operation }: PairedHostOperationRequest): Promise<{ kind: string; data: unknown }> => {
@@ -61,7 +66,7 @@ function ownerMachine({ refusals = 0, restoresPanes = true, running = [] as stri
         } };
       case "sessions":
         return { kind: "sessions", data: {
-          revision: "1", completeness: "complete", unavailableWorkspaceIds: [],
+          revision: "1", completeness: owner.complete ? "complete" : "partial", unavailableWorkspaceIds: [],
           sessions: owner.running.map((sessionId) => rowOf(sessionId, true)),
         } };
       case "session":
@@ -87,6 +92,7 @@ function ownerMachine({ refusals = 0, restoresPanes = true, running = [] as stri
       case "layoutPut": {
         if (operation.baseRevision !== stored.revision) return { kind: "layoutConflict", data: stored };
         stored = { ...stored, revision: stored.revision + 1, tabs: operation.tabs as SharedTab[] };
+        for (const id of sessionsIn(stored.tabs)) owner.tabless.delete(id);
         const woken = waiting;
         waiting = [];
         for (const { wake } of woken) wake();
@@ -209,6 +215,24 @@ it("keeps every tab two desktops saved before the first document, and each termi
   const stored = owner.stored().tabs.map((tab) => tab.id).sort();
   expect(stored).toHaveLength(3);
   for (const window of [one, two]) expect(window.tabs().sort()).toEqual(stored);
+});
+
+it("gives a terminal opened on a phone one tab on both desktops, also when they restart before the list is complete", async () => {
+  const owner = ownerMachine({ running: ["pty-1"], tabs: [sharedTab("near", "pty-1")] });
+  owner.complete = false;
+  desktop({ near: paneOf("pty-1") });
+  desktop({ near: paneOf("pty-1") });
+  owner.running.push("pty-phone");
+  owner.tabless.add("pty-phone");
+  await settle(60_000);
+  expect(sessionsIn(owner.stored().tabs)).toEqual(["pty-1"]);
+
+  cleanup();
+  owner.complete = true;
+  const windows = [desktop({ near: paneOf("pty-1") }), desktop({ near: paneOf("pty-1") })];
+  await settle(60_000);
+  expect(owner.stored().tabs.map((tab) => tab.id)).toEqual(["near", "tab:owner-pty-phone"]);
+  for (const window of windows) expect(window.tabs()).toEqual(["near", "tab:owner-pty-phone"]);
 });
 
 it("goes on in both directions after the connection was lost and came back", async () => {
