@@ -1708,6 +1708,7 @@ impl DaemonServer {
                             if recovery.is_err() { return None; }
                             match self.describe_session_identity(&session_id).await {
                                 DaemonResponse::DescribeSessionOk { session, daemon_epoch } => {
+                                    let role_pane = self.session_service.role_pane(&session_id);
                                     Some(crate::daemon::protocol::SessionSummaryEntry {
                                         session_id,
                                         cwd: session.cwd,
@@ -1715,6 +1716,7 @@ impl DaemonServer {
                                         daemon_epoch,
                                         incarnation: session.incarnation,
                                         target_epoch: session.target_epoch,
+                                        role_pane,
                                     })
                                 }
                                 _ => None,

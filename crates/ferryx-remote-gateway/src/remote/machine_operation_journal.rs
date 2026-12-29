@@ -1726,6 +1726,7 @@ mod agent_stamp_tests {
                 thread_title: None,
                 foreground: None,
                 launch_provider_session: None,
+                role_pane: None,
             },
             exit: None,
             agent_stamps: None,

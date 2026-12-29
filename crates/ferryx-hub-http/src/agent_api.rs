@@ -550,6 +550,8 @@ async fn session_answer(
             &session_id,
             text,
             request,
+            body.get("screenRevision").and_then(Value::as_str),
+            None,
         )
         .await,
     )

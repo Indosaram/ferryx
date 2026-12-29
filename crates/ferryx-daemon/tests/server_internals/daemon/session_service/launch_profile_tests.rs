@@ -508,6 +508,7 @@ async fn an_adopted_pane_that_exits_loses_its_secret_files() {
         id.clone(),
         StoredSessionMeta {
             launch_profile: Some(stored),
+            pane_name: None,
             lineage: None,
             spawned_agent: None,
             client_request_id: "adopted".into(),
@@ -545,4 +546,107 @@ async fn an_adopted_pane_that_exits_loses_its_secret_files() {
         .expect("the exit is observed")
         .unwrap();
     assert!(!secrets.exists());
+}
+
+fn spawned_meta(
+    profile: Option<LaunchProfile>,
+    parent: Option<&str>,
+    agent: Option<&str>,
+    name: Option<&str>,
+) -> StoredSessionMeta {
+    StoredSessionMeta {
+        launch_profile: profile.map(|profile| {
+            ferryx_daemon::daemon::launch_profiles::StoredLaunchProfile {
+                record: "record".into(),
+                profile,
+            }
+        }),
+        pane_name: name.map(str::to_owned),
+        lineage: parent.map(|parent| ferryx_agent_control_proto::Lineage {
+            parent: parent.into(),
+            depth: 1,
+            name: name.map(str::to_owned),
+        }),
+        spawned_agent: agent.map(str::to_owned),
+        client_request_id: "spawn".into(),
+        machine_session: None,
+        workspace_id: "ws".into(),
+        worktree: None,
+        cwd: PathBuf::from("/repo"),
+        provider_claim: None,
+        spawn_fingerprint: SpawnRequestFingerprint {
+            workspace_id: "ws".into(),
+            worktree: None,
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            shell: None,
+            provider_claim: None,
+            startup: None,
+            requested_session_id: None,
+        },
+    }
+}
+
+fn role_profile(role: LaunchRole) -> LaunchProfile {
+    let mut profile = ferryx_daemon::daemon::launch_profiles::vault_off();
+    profile.role = role;
+    profile
+}
+
+#[test]
+fn a_parentless_profiled_agent_spawn_is_a_role_pane_with_its_name() {
+    let role = ferryx_daemon::daemon::session_service::role_pane_of;
+    let channel = spawned_meta(
+        Some(role_profile(LaunchRole::Channel)),
+        None,
+        Some("claude"),
+        Some("#ops"),
+    );
+    assert_eq!(
+        role(&channel),
+        Some(ferryx_agent_control_proto::RolePane {
+            role: LaunchRole::Channel,
+            name: Some("#ops".into()),
+        })
+    );
+    let supervisor = spawned_meta(
+        Some(role_profile(LaunchRole::Supervisor)),
+        None,
+        Some("claude"),
+        None,
+    );
+    assert_eq!(role(&supervisor).map(|pane| pane.role), Some(LaunchRole::Supervisor));
+}
+
+#[test]
+fn a_child_a_shell_or_an_unprofiled_spawn_is_no_role_pane() {
+    let role = ferryx_daemon::daemon::session_service::role_pane_of;
+    // A child of a vault-off pane carries the vault-off profile, and still is no role pane.
+    let child = spawned_meta(
+        Some(ferryx_daemon::daemon::launch_profiles::vault_off()),
+        Some("parent"),
+        Some("claude"),
+        Some("helper"),
+    );
+    assert_eq!(role(&child), None);
+    let shell = spawned_meta(Some(role_profile(LaunchRole::Worker)), None, None, None);
+    assert_eq!(role(&shell), None);
+    let plain = spawned_meta(None, None, Some("claude"), None);
+    assert_eq!(role(&plain), None);
+}
+
+#[test]
+fn stored_metadata_without_a_pane_name_still_decodes() {
+    let mut value = serde_json::to_value(spawned_meta(
+        Some(role_profile(LaunchRole::Job)),
+        None,
+        Some("codex"),
+        Some("nightly"),
+    ))
+    .unwrap();
+    assert_eq!(value["pane_name"], json!("nightly"));
+    value.as_object_mut().unwrap().remove("pane_name");
+    let decoded: StoredSessionMeta = serde_json::from_value(value).unwrap();
+    assert_eq!(decoded.pane_name, None);
 }
