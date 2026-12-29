@@ -91,6 +91,123 @@ async fn a_stop_with_no_hub_takes_a_working_session_out_of_working() {
     drop(directory);
 }
 
+/// The "still starting" gate (A11): a real quiet agent in a real pane, read idle by the real
+/// observer before the daemon noted it as the pane's agent, and never read again, accepts its
+/// first message, with no other input before it. Its agent state comes from the process table
+/// (no hook), published here after its idle screen was read, the order the race produces.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_quiet_agent_read_idle_before_its_presence_takes_its_first_message() {
+    use crate::agent_control::delivery::TypingMode;
+    use crate::agent_control::AgentControlState;
+    let (directory, script) = ferryx_foundation::blocking::run_blocking(|| {
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("quiet-agent");
+        std::fs::write(
+            &script,
+            "printf 'STANDIN-READY\\n> '\nIFS= read -r line\nprintf 'GOT[%s]\\nGOT-END\\n' \"$line\"\nexec sleep 60\n",
+        )
+        .unwrap();
+        Ok((directory, script))
+    })
+    .await
+    .unwrap();
+    let server = Arc::new(DaemonServer::new());
+    let mut command = portable_pty::CommandBuilder::new("/bin/bash");
+    command.args(["--noprofile", "--norc", "-i"]);
+    let (id, _lifecycle) = server
+        .terminal_service
+        .spawn_resolved_with_id(
+            uuid::Uuid::new_v4().to_string(),
+            command,
+            80,
+            24,
+            crate::terminal::pty::ResolvedSpawnContext {
+                root: directory.path().to_owned(),
+                cwd: directory.path().to_owned(),
+                managed_workspace_id: None,
+            },
+        )
+        .unwrap();
+    server.remote_state.agent_observers.watch(&id);
+    let (_, mut output) = server.terminal_service.attach(&id).unwrap();
+    let mut observations = server.remote_state.agent_events.subscribe();
+    server
+        .terminal_service
+        .write_input(&id, format!("/bin/sh '{}'\n", script.display()).as_bytes())
+        .unwrap();
+    let mut seen = Vec::new();
+    let mut until_output = async |marker: &[u8]| {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !seen.windows(marker.len()).any(|window| window == marker) {
+                seen.extend_from_slice(&output.recv().await.unwrap().bytes);
+            }
+        })
+        .await
+        .expect("the pane's output");
+    };
+    until_output(b"STANDIN-READY").await;
+    // The observer reads the agent's idle screen.
+    let ready_at = server.remote_state.agent_events.head();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match observations.recv().await {
+                Ok(observation)
+                    if observation.session_id == id
+                        && observation.sequence > ready_at
+                        && observation.state == AgentControlState::Idle =>
+                {
+                    return;
+                }
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => panic!("observation bus closed"),
+            }
+        }
+    })
+    .await
+    .expect("the agent's idle screen is read");
+    // Only now does the daemon name the pane's agent, from its process table.
+    server
+        .session_service
+        .agent_state_hub()
+        .publish_canonical(crate::daemon::agent_state::AgentState {
+            session_id: id.clone(),
+            state: "idle".into(),
+            agent: Some("omo".into()),
+            provider_session: None,
+            detail: None,
+            origin: AgentStateOrigin::ProcessObserved,
+            outcome: None,
+            kind: None,
+        });
+
+    crate::remote::server::agent_control_service::typing_gate::wait_admissible(
+        &server.remote_state,
+        &id,
+        None,
+        TypingMode::Explicit,
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("the quiet agent is admitted without any newer reading or input");
+    crate::remote::server::agent_control_service::send_text(
+        &server.remote_state,
+        id.clone(),
+        "first message".into(),
+        Some("quiet-first-1".into()),
+        None,
+        TypingMode::Explicit,
+    )
+    .await
+    .expect("the first message is typed");
+    until_output(b"GOT-END").await;
+    let got = String::from_utf8_lossy(&seen).into_owned();
+    let answer = &got[got.rfind("GOT[").expect("the agent read a line")..];
+    assert!(answer.contains("first message"), "{got:?}");
+    server.terminal_service.close_session(&id).await.unwrap();
+    drop(directory);
+}
+
 /// F3: a session that first shows up after the desktop subscribed reaches the desktop as a
 /// `panel.session` `supervisor_panel_event` carrying its fleet entry, so the panel grows the
 /// row without a reload. The desktop receiver is subscribed before the pane exists.
