@@ -135,8 +135,7 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
   const dc = chatDensityClasses(useChatDensity());
   const [editingHeldId, setEditingHeldId] = useState<string | null>(null);
   const [editingHeldText, setEditingHeldText] = useState("");
-  // Staged files and held rows fold behind count chips so they never push the box off screen.
-  const [filesOpen, setFilesOpen] = useState(false);
+  // Held rows fold behind a count chip so they never push the box off screen.
   const [heldOpen, setHeldOpen] = useState(false);
 
   const beginHeldEdit = useCallback((message: HeldMessage) => {
@@ -162,7 +161,6 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
     heldMessages.length > 0 ||
     queuedMessages.length > 0;
   if (!hasExtras) return null;
-  const fileCountLabel = `${attachments.length} ${attachments.length === 1 ? "file" : "files"}`;
   const heldCountLabel = `${heldMessages.length} held`;
 
   return (
@@ -221,25 +219,8 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
           {promptLengthMessage(text)}
         </p>
       )}
-      {(attachments.length > 0 || heldMessages.length > 0) && (
+      {heldMessages.length > 0 && (
         <div className="flex items-center gap-2 px-3 pt-2 pb-1">
-          {attachments.length > 0 && (
-            <button
-              type="button"
-              data-testid="chat-composer-files-toggle"
-              aria-expanded={filesOpen}
-              aria-controls="chat-composer-attachments"
-              onClick={() => setFilesOpen((open) => !open)}
-              className={cn(
-                "flex items-center gap-1.5 rounded-full border border-chat-border bg-chat-surface px-3 text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                dc.trayActionButton,
-              )}
-            >
-              <FileText aria-hidden="true" className="size-4" />
-              <span>{fileCountLabel}</span>
-              <ChevronDown aria-hidden="true" className={cn("size-4 transition-transform motion-reduce:transition-none", filesOpen && "rotate-180")} />
-            </button>
-          )}
           {heldMessages.length > 0 && (
             <button
               type="button"
@@ -261,10 +242,8 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
       )}
       {attachments.length > 0 && (
         <div
-          id="chat-composer-attachments"
           data-testid="chat-composer-attachments"
-          hidden={!filesOpen}
-          className={cn("flex items-center gap-2 px-3 pt-2 pb-1 overflow-x-auto scrollbar-none", !filesOpen && "hidden")}
+          className="flex items-center gap-2 px-3 pt-2 pb-1 overflow-x-auto scrollbar-none"
         >
           {attachments.map((att) => {
             const id = att.receipt.attachmentId;
@@ -306,7 +285,7 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
                         {att.displayName}
                       </span>
                       <span className="truncate text-xs font-mono text-chat-foreground-secondary">
-                        {formatFileSize(att.receipt.sizeBytes)} · {att.mentionText.trim()}
+                        {formatFileSize(att.receipt.sizeBytes)}
                       </span>
                     </div>
                   </>
@@ -319,10 +298,16 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
                   className={cn(
                     "flex shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                     dc.trayIconButton,
-                    isImage && "absolute right-1 top-1 bg-chat-screen/80",
+                    isImage && "absolute right-0 top-0 items-start justify-end p-1 hover:bg-transparent",
                   )}
                 >
-                  <X className="size-4" aria-hidden="true" />
+                  {isImage ? (
+                    <span className="flex size-5 items-center justify-center rounded-full bg-chat-screen/80">
+                      <X className="size-3.5" aria-hidden="true" />
+                    </span>
+                  ) : (
+                    <X className="size-4" aria-hidden="true" />
+                  )}
                 </button>
               </div>
             );

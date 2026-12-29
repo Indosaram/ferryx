@@ -20,6 +20,9 @@ export interface RemoteSessionCreateRequest {
   readonly startup: SessionCreateStartup;
 }
 
+/** Rows of a session started for a chat. */
+export const CHAT_SESSION_ROWS = 60;
+
 export function buildRemoteSessionCreateRequest(args: {
   readonly requestId: string;
   readonly workspaceId: string;
@@ -38,7 +41,9 @@ export function buildRemoteSessionCreateRequest(args: {
     worktree,
     ...(args.worktreePath ? { worktreePath: args.worktreePath } : {}),
     cols: args.cols ?? 80,
-    rows: args.rows ?? 24,
+    // A chat reads the agent's questions off its screen, and nobody sizes that screen until the
+    // terminal is opened: 24 rows cut a longer question off.
+    rows: args.rows ?? (args.startup && args.startup.kind !== "shell" ? CHAT_SESSION_ROWS : 24),
     inheritFromSessionId: null,
     cwdRelative: null,
     startup: args.startup ?? { kind: "shell" },

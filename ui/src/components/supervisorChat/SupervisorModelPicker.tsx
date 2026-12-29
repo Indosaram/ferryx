@@ -221,6 +221,7 @@ export type SupervisorModelPickerProps = {
   /** Said under the rows, such as what changing the harness does to this conversation. */
   readonly notice?: string | null;
   readonly mobile: boolean;
+  readonly className?: string;
 };
 
 export function SupervisorModelPicker({
@@ -234,6 +235,7 @@ export function SupervisorModelPicker({
   onToggleFavorite,
   notice = null,
   mobile,
+  className,
 }: SupervisorModelPickerProps) {
   const [tab, setTab] = useState(selectedHarnessId);
   const [query, setQuery] = useState("");
@@ -401,6 +403,7 @@ export function SupervisorModelPicker({
         mobile
           ? "h-[min(60dvh,520px)] w-full flex-col"
           : "h-[360px] w-full rounded-xl border border-chat-border shadow-[0_12px_32px_rgba(0,0,0,0.35)]",
+        className,
       )}
     >
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">

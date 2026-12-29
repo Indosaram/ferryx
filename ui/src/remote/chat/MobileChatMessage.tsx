@@ -39,6 +39,7 @@ import {
   ThinkingBlock,
   ToolCallCard,
 } from "./MobileChatComponents";
+import { referenceSplitStagedFiles } from "./referenceFiles";
 import { ReferenceTurnUsage } from "./referenceWorkGroup";
 import type {
   ReferenceAbandonedBranch,
@@ -221,7 +222,9 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
     : "";
   // `content` of a native turn also carries its thinking and compaction text; only the text
   // parts are the prose a reader sees, copies, or (on a user turn) wrote.
-  const copyText = hasRichParts ? richText : content;
+  const prose = hasRichParts ? richText : content;
+  const sent = isUser ? referenceSplitStagedFiles(prose) : { text: prose, files: [] };
+  const copyText = sent.text;
   const hasProse = Boolean(copyText && copyText.trim().length > 0);
   // A skill chip is drawn by the turn's skill list, never inside the parts drawn in order: the
   // reference filters `skill` out of the parts it renders (`ChatView.tsx:322`).
@@ -461,7 +464,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
                 dc.userBubble,
               )}
             >
-              <p className="whitespace-pre-wrap">{findMessage.highlight(copyText, 0)}</p>
+              {hasProse && <p className="whitespace-pre-wrap">{findMessage.highlight(copyText, 0)}</p>}
               {pending && (
                 <span
                   data-testid="user-message-sending"
@@ -473,6 +476,16 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
               )}
               {attachments.length > 0 && (
                 <AttachmentList attachments={attachments} className="mt-1" />
+              )}
+              {attachments.length === 0 && !userExtraParts.some((part) => part.kind === "image") && (
+                <AttachmentList
+                  attachments={sent.files.map(({ name, image }, index) => {
+                    // A picture shows once its host serves it; until then, or from an older host, its name does.
+                    const url = image && referenceContext?.resolveImageUrl?.(image);
+                    return { id: `staged-${index}`, name, type: url ? "image" : "file", ...(url ? { url } : {}) };
+                  })}
+                  className={hasProse ? "mt-1" : "pt-0"}
+                />
               )}
               {userExtraParts.length > 0 && (
                 <ReferencePartList

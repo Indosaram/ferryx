@@ -108,6 +108,9 @@ pub fn pi_image_ref(call_id: &str, index: usize) -> String {
     format!("pi:{call_id}:{index}")
 }
 
+/// Marks a ref whose id is the entry of a user's message rather than a tool call.
+pub(crate) const PI_USER_IMAGE_PREFIX: &str = "user-message/";
+
 /// The call id and image position a [`pi_image_ref`] names. The id is whatever the provider wrote
 /// (OpenAI Responses ids hold a `|` and can run to hundreds of characters) and is only compared,
 /// so its shape is not restricted.

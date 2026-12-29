@@ -26,6 +26,7 @@ import {
   type ReferencePayloadRef,
   type ReferencePart,
   type ReferencePartKind,
+  type ReferenceSessionSelection,
   type ReferenceTargetRef,
   type ReferenceTextPhase,
   type ReferenceToolStatus,
@@ -1418,6 +1419,14 @@ export function parseReferenceHistoryChanged(body: unknown): ReferenceHistoryCha
   };
 }
 
+function toSessionSelection(raw: unknown): ReferenceSessionSelection {
+  const detail = "Reference history delta response.selection";
+  const entry = requireRecord(raw, detail);
+  const model = optionalString(entry, "model", detail);
+  const effort = optionalString(entry, "effort", detail);
+  return { ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
+}
+
 /** Parse a rev3 delta or inline reset. This does not apply the delta. */
 export function parseReferenceHistoryDeltaResponse(body: unknown): ReferenceHistoryDeltaResponse {
   const entry = requireRecord(body, "Reference history delta response");
@@ -1434,6 +1443,7 @@ export function parseReferenceHistoryDeltaResponse(body: unknown): ReferenceHist
       ),
       nextAnchor: toHistoryAnchor(entry.nextAnchor, "Reference history delta response.nextAnchor"),
       tailOpen: requireBoolean(entry, "tailOpen", "Reference history delta response"),
+      ...(entry.selection == null ? {} : { selection: toSessionSelection(entry.selection) }),
     };
   }
   if (mode === "reset") {

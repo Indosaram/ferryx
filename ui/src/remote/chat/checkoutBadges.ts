@@ -1,6 +1,8 @@
 // The open checkout's branch and pull request for the phone chat header, read from the same
 // sidebar rows (and lane lifecycle) the desktop takes its badges from.
 import type { SidebarModel, SidebarWorktreeNode } from "../../components/sidebar/sidebarModel";
+import { workspaceDisplayLabel } from "../RemoteSessionList";
+import { phoneProjectLabel } from "../RemoteSidebar";
 import type { MobileChatWorkspaceProps } from "./MobileChatWorkspace";
 
 export type CheckoutRef = {
@@ -15,6 +17,16 @@ export type CheckoutBadges = {
 };
 
 const NONE: CheckoutBadges = { headerBranch: null, headerPr: null };
+
+/** The project's name in the sidebar; its workspace id can be an opaque handle. */
+export function checkoutProjectLabel(
+  model: SidebarModel | null | undefined,
+  workspaceId: string | null | undefined,
+): string | null {
+  if (!workspaceId) return null;
+  const project = model?.projects.find((node) => node.members.some((member) => member.workspaceId === workspaceId));
+  return (project && phoneProjectLabel(project).name) || workspaceDisplayLabel(workspaceId);
+}
 
 /** No badge unless exactly one row is the open checkout: another checkout's PR must never show. */
 export function checkoutBadges(model: SidebarModel | null | undefined, checkout: CheckoutRef): CheckoutBadges {

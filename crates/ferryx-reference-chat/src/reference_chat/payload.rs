@@ -347,8 +347,15 @@ fn walk_value(
     }
 }
 
-fn collect_bodies(bytes: &[u8]) -> Vec<FoundBody> {
+fn collect_bodies(kind: ReferenceNativeHistoryKind, bytes: &[u8]) -> Vec<FoundBody> {
     let mut found = Vec::new();
+    // agy records carry no call id: its parser pairs outputs by step index and mints one.
+    if kind == ReferenceNativeHistoryKind::Antigravity {
+        for (call_id, body) in super::history_antigravity::antigravity_tool_outputs(bytes) {
+            record_output(&mut found, Some(&call_id), body);
+        }
+        return found;
+    }
     let mut line_start = 0usize;
     while line_start < bytes.len() {
         let line_end = bytes[line_start..]
@@ -387,11 +394,16 @@ fn part_id_of(part: &ReferencePart) -> Option<&str> {
 
 /// Stamp generation, turn, part and call identity onto payload refs this page can re-resolve.
 /// A part whose body is not uniquely present in `bytes` keeps no fetchable ref.
-pub fn bind_reference_payload_refs(generation: &str, bytes: &[u8], turns: &mut [ReferenceTurn]) {
+pub fn bind_reference_payload_refs(
+    kind: ReferenceNativeHistoryKind,
+    generation: &str,
+    bytes: &[u8],
+    turns: &mut [ReferenceTurn],
+) {
     if !field_is_locator_safe(generation, false) {
         return;
     }
-    let found = collect_bodies(bytes);
+    let found = collect_bodies(kind, bytes);
     for turn in turns {
         let Some(turn_id) = turn
             .id
@@ -546,7 +558,7 @@ pub fn resolve_reference_payload_from_bytes(
             "the payload ref names no part in this generation",
         ));
     }
-    let found = collect_bodies(bytes);
+    let found = collect_bodies(stream.kind, bytes);
     let bodies: Vec<&FoundBody> = found
         .iter()
         .filter(|body| {

@@ -393,6 +393,15 @@ fn the_open_card_is_found_by_session_and_screen_revision() {
         open_for_screen(&journal, "s1", "v1-aaa").unwrap().is_none(),
         "a card the pane stopped showing is no longer offered"
     );
+
+    // One reader missed the card for one read; the next read finds it on the pane again.
+    open_observed(&journal, card("p1", "v1-aaa"), at + 2).unwrap();
+    assert!(open_for_screen(&journal, "s1", "v1-aaa").unwrap().is_some());
+    assert_eq!(
+        claim_for_delivery(&journal, "p1", "s1", "r1", &serde_json::json!({}), at + 3).unwrap(),
+        Claim::Claimed,
+        "an unanswered card that is back on the pane can be answered"
+    );
 }
 
 #[test]

@@ -341,6 +341,28 @@ describe("useAccountWorktrees machine discovery and plan limits", () => {
     expect(result.current.machineStatuses[sampleMachine.machineId]?.status).toBe("offline");
   });
 
+  it("asks an offline computer again within seconds while the app stays on the screen", async () => {
+    vi.mocked(listMachines).mockResolvedValue([{ ...sampleMachine, online: false }]);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { result } = renderHook(() => useAccountWorktrees("https://relay.test", "token-xyz", true));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(result.current.machineStatuses[sampleMachine.machineId]?.status).toBe("offline");
+
+      vi.mocked(listMachines).mockResolvedValue([sampleMachine]);
+      vi.mocked(requestGrant).mockRejectedValueOnce(new AccountSessionError("GRANT_FAILED", "HTTP 400: unknown host", 400));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      expect(requestGrant).toHaveBeenCalledTimes(1);
+      expect(result.current.machines[0]?.online).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("returns MACHINE_OFFLINE without opening a tunnel when presence is offline", async () => {
     // Given an offline machine in the account inventory.
     const listed = createDeferred<AccountMachineView[]>();

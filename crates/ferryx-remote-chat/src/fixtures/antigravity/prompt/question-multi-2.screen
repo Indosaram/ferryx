@@ -1,0 +1,29 @@
+status: running
+      ▄▀▀▄        Antigravity CLI 1.6.5
+     ▀▀▀▀▀▀       framelink.official@gmail.com (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      Gemini Helium (Low)
+   ▄▀▀    ▀▀▄     /workspace/demo-app
+  ▄▀▀      ▀▀▄
+────────────────────────────────────────────────────────────
+> Run this exact shell command and nothing else: curl -s https://example.com -o page.html
+● Ran (curl -s https://example.com -o page.html) (ctrl+o to expand)
+  Ran curl -s https://example.com -o page.html — exited with code 0 (no output).
+────────────────────────────────────────────────────────────
+> Use your ask-question tool to ask me one multiple choice question: tea, coffee or water.
+? Which drink would you like?
+> Coffee
+  Got it — coffee!
+────────────────────────────────────────────────────────────
+> Use your ask-question tool again. Two questions in one call. First, single choice: size small or large. Second,
+  multi-select: toppings nuts, honey, cream.
+? What size would you like?
+? Which toppings would you like?
+Question
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Question 2/2: Which toppings would you like?
+> 1. [ ] Nuts
+  2. [ ] Honey
+  3. [ ] Cream
+  4. Write-in...
+  ↑/↓ Navigate · ← Back · space Toggle · enter Submit All · esc Skip
+esc to cancel                                                  auto · Gemini Helium · low · ⚑ 1 needs you · alt+[ agents

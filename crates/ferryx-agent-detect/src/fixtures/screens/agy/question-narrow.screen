@@ -1,0 +1,35 @@
+status: running
+     claude-opus-5-5-low,
+     claude-opus-5-5-medium,
+     claude-opus-5-5-high,
+     claude-sonnet-5-5-low,
+     claude-sonnet-5-5-medium,
+     claude-sonnet-5-5-high)
+
+> /model
+  ⎿  Model set to Gemini Helium (Low)
+
+───────────────────────────────────────────
+> Use your ask-question tool: ask one
+  multi-select question, 'Which of these
+  deployment targets should be updated
+  today?', with long options: 'Production
+  cluster in the Seoul region', 'Staging
+  cluster in the Tokyo region'.
+
+? Which of these deployment targets should be
+updated today?
+
+Question
+──────────────────────────────────────────────
+
+Question 1/1: Which of these deployment
+targets should be updated today?
+
+> 1. [ ] Production cluster in the Seoul
+region
+  2. [ ] Staging cluster in the Tokyo region
+  3. Write-in...
+
+  ↑/↓ Navigate · space Toggle · enter Submit ·
+esc to cancel     ⚑ 1 needs you · alt+[ agents

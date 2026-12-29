@@ -36,6 +36,19 @@ all = [
   { line_regex = ['(?i)submit \(\d+/\d+ answered\)'] },
 ]
 
+# The question form of mhc 2026.12.28, whose rows can fill the pane: its key hint sits right over
+# the footer.
+[[rules]]
+id = "ask_user_form_blocked"
+state = "blocked"
+priority = 350
+region = "bottom_non_empty_lines(8)"
+visible_blocker = true
+all = [
+  { line_regex = ['(?i)submit \(\d+/\d+ answered\)'] },
+  { line_regex = ['^\s*(↑↓ move\s+1-9 select|enter submit\s+↑)'] },
+]
+
 [[rules]]
 id = "spinner_working"
 state = "working"

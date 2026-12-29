@@ -10,6 +10,7 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, fireEvent } from "@testing-library/react";
+import { ChatDensityProvider } from "./ChatDensityContext";
 import { MobileChatComposer } from "./MobileChatComposer";
 import { writeMailLanguageOverride } from "../../mail/app/i18n/language";
 import type { VoiceConversationProps } from "../../components/supervisor/VoiceConversationButton";
@@ -63,6 +64,7 @@ describe("MobileChatComposer touch safety", () => {
     fireEvent.click(screen.getByTestId("stop-button"));
     expect(onStop).not.toHaveBeenCalled();
     expect(screen.getByTestId("stop-button")).toHaveAccessibleName("Tap again to stop the running turn");
+    expect(screen.getByTestId("stop-button")).toHaveTextContent("Tap again");
     fireEvent.click(screen.getByTestId("stop-button"));
     expect(onStop).toHaveBeenCalledTimes(1);
   });
@@ -134,7 +136,7 @@ describe("MobileChatComposer touch safety", () => {
     expect(screen.queryByTestId("chat-composer-prompt")).not.toBeInTheDocument();
   });
 
-  it("folds staged files and held rows behind count chips that expand on tap", () => {
+  it("shows staged files as tiles and folds held rows behind a count chip", () => {
     render(
       <MobileChatComposer
         onSend={vi.fn()}
@@ -142,18 +144,9 @@ describe("MobileChatComposer touch safety", () => {
         heldMessages={[{ id: "h", text: "later" }]}
       />,
     );
-    const files = screen.getByTestId("chat-composer-files-toggle");
     const held = screen.getByTestId("chat-composer-held-toggle");
-    expect(files).toHaveTextContent("2 files");
     expect(held).toHaveTextContent("1 held");
-    expect(files).toHaveClass("min-h-11");
     expect(held).toHaveClass("min-h-11");
-    expect(files).toHaveAttribute("aria-expanded", "false");
-    expect(screen.getByTestId("chat-composer-attachments")).not.toBeVisible();
-    expect(screen.getByTestId("chat-composer-held")).not.toBeVisible();
-
-    fireEvent.click(files);
-    expect(files).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByTestId("chat-composer-attachments")).toBeVisible();
     expect(screen.getByTestId("chat-composer-held")).not.toBeVisible();
 
@@ -185,7 +178,7 @@ describe("MobileChatComposer", () => {
       />);
       const image = new File(["image"], "image.png", { type: "image/png" });
       fireEvent.change(screen.getByTestId("file-upload-input"), { target: { files: [image] } });
-      expect(attach).toHaveBeenCalledWith([image], expect.any(Number));
+      expect(attach).toHaveBeenCalledWith([image]);
       fireEvent.click(screen.getByTestId("send-button"));
       expect(send).toHaveBeenCalledWith("@notes.txt");
       fireEvent.click(screen.getByTestId("remove-attachment-att-1"));
@@ -306,23 +299,7 @@ describe("MobileChatComposer", () => {
     expect((textarea as HTMLTextAreaElement).value).toBe("held text");
   });
 
-  it("reports the caret it wants a staged file inserted at", () => {
-    const onAttachFiles = vi.fn();
-    render(<MobileChatComposer onSend={vi.fn()} onAttachFiles={onAttachFiles} />);
-
-    const textarea = screen.getByTestId("chat-composer-textarea") as HTMLTextAreaElement;
-    fireEvent.change(textarea, { target: { value: "look at this" } });
-    Object.defineProperty(textarea, "selectionStart", { value: 5, configurable: true });
-
-    const file = new File(["abc"], "notes.txt", { type: "text/plain" });
-    fireEvent.change(screen.getByTestId("file-upload-input"), { target: { files: [file] } });
-
-    expect(onAttachFiles).toHaveBeenCalledTimes(1);
-    expect(onAttachFiles.mock.calls[0][0]).toEqual([file]);
-    expect(onAttachFiles.mock.calls[0][1]).toBe(5);
-  });
-
-  it("shows a staged file with its mention and removes it explicitly", () => {
+  it("shows a staged file by name and removes it explicitly", () => {
     const onRemoveAttachment = vi.fn();
     render(
       <MobileChatComposer onSend={vi.fn()} attachments={[stagedFile()]} onRemoveAttachment={onRemoveAttachment} />
@@ -330,7 +307,7 @@ describe("MobileChatComposer", () => {
 
     const chip = screen.getByTestId("attachment-preview-att-1");
     expect(chip).toHaveTextContent("notes.txt");
-    expect(chip).toHaveTextContent("@notes.txt");
+    expect(chip).not.toHaveTextContent("@notes.txt");
     fireEvent.click(screen.getByTestId("remove-attachment-att-1"));
     expect(onRemoveAttachment).toHaveBeenCalledWith("att-1");
   });
@@ -568,6 +545,45 @@ describe("composer capabilities and dictation", () => {
     );
     expect(screen.queryByTestId("composer-session-options")).not.toBeInTheDocument();
     expect(screen.queryByTestId("composer-slash-list")).not.toBeInTheDocument();
+  });
+
+  it("picks a model by provider and opens another agent instead of switching this one", () => {
+    const onApplyControl = vi.fn();
+    const onOpen = vi.fn();
+    render(
+      <ChatDensityProvider value="desktop">
+        <MobileChatComposer
+          onSend={vi.fn()}
+          agentType="maho"
+          harnessChoices={{ others: [{ id: "codex", label: "Codex" }], onOpen }}
+          onApplyControl={onApplyControl}
+          composerCapabilities={{
+            models: {
+              current: "mahoquot/a",
+              choices: ["mahoquot/a", "xai/b"].map((id) => ({ id, label: id, efforts: [] })),
+              apply: "command",
+            },
+            options: [],
+            slashCommands: [],
+            followUp: { queue: false, steer: false },
+          }}
+        />
+      </ChatDensityProvider>,
+    );
+    const pill = screen.getByTestId("composer-model-pill");
+    fireEvent.click(pill);
+    expect(screen.getByRole("heading", { name: "mahoquot" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "xai" })).toBeInTheDocument();
+    fireEvent.change(screen.getByTestId("chat-model-search"), { target: { value: "xai" } });
+    fireEvent.click(screen.getByRole("button", { name: /^b on / }));
+    expect(onApplyControl).toHaveBeenCalledWith({ controlId: "model", valueId: "xai/b", label: "xai/b", apply: "command" });
+    expect(screen.queryByTestId("composer-model-pill-popover")).toBeNull();
+
+    fireEvent.click(pill);
+    fireEvent.click(screen.getByRole("button", { name: "Codex" }));
+    fireEvent.click(screen.getByRole("button", { name: "Default model" }));
+    expect(onOpen).toHaveBeenCalledWith("codex");
+    expect(onApplyControl).toHaveBeenCalledTimes(1);
   });
 
   it("inserts a slash command at the caret and does not send", () => {

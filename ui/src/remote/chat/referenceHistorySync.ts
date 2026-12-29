@@ -16,15 +16,18 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import {
   parseReferenceHistoryChanged,
 } from "../agentConversation";
+import { REFERENCE_CONTROL_EFFORT_ID } from "./referenceControl";
 import {
   referenceTargetKey,
   sameReferenceTarget,
+  type ReferenceComposerCapabilities,
   type ReferenceHistoryAnchor,
   type ReferenceHistoryChanged,
   type ReferenceHistoryDeltaResponse,
   type ReferenceHistoryPage,
   type ReferenceHistorySource,
   type ReferencePart,
+  type ReferenceSessionSelection,
   type ReferenceTargetRef,
   type ReferenceTurn,
 } from "./referenceTypes";
@@ -189,8 +192,27 @@ export function mergeHistoryPage(
   turns: readonly ReferenceTurn[],
   generation: string,
   source: ReferenceHistorySource,
+  selection?: ReferenceSessionSelection,
 ): ReferenceHistoryPage {
-  return { ...page, turns, generation, source };
+  const composer = page.composer && selection ? composerAt(page.composer, selection) : page.composer;
+  return { ...page, turns, generation, source, ...(composer === undefined ? {} : { composer }) };
+}
+
+function composerAt(
+  composer: ReferenceComposerCapabilities,
+  { model, effort }: ReferenceSessionSelection,
+): ReferenceComposerCapabilities {
+  return {
+    ...composer,
+    ...(composer.models && model ? { models: { ...composer.models, current: model } } : {}),
+    ...(effort
+      ? {
+          options: composer.options.map((option) =>
+            option.id === REFERENCE_CONTROL_EFFORT_ID ? { ...option, current: effort } : option,
+          ),
+        }
+      : {}),
+  };
 }
 
 export interface ReferenceHistorySync {
@@ -355,7 +377,13 @@ export function createReferenceHistorySync(): ReferenceHistorySync {
         }
         turns = applied.turns;
         anchor = applied.anchor;
-        lastPage = mergeHistoryPage(lastPage, applied.turns, input.delta.generation, input.delta.source);
+        lastPage = mergeHistoryPage(
+          lastPage,
+          applied.turns,
+          input.delta.generation,
+          input.delta.source,
+          input.delta.selection,
+        );
         inFlight = false;
         flightAfter = null;
         return { kind: "page", page: lastPage, followUp: takeFollowUp() };

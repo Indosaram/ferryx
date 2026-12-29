@@ -334,20 +334,19 @@ export function useComposerAttach(
     fileInputRef,
   }: {
     readonly disabled: boolean;
-    readonly onAttachFiles: ((files: readonly File[], caret: number) => void) | undefined;
+    readonly onAttachFiles: ((files: readonly File[]) => void) | undefined;
     readonly fileInputRef: React.RefObject<HTMLInputElement>;
   },
 ) {
-  const { activeCaret, caret, textareaRef, textRef, writeAt } = draft;
+  const { caret, textareaRef, textRef, writeAt } = draft;
   /** Whether the keydown right before a paste held the keep-it-editable chord. */
   const pasteChordRef = useRef(false);
 
   const attachFilesAt = useCallback((files: readonly File[]) => {
     if (files.length === 0 || onAttachFiles === undefined) return false;
-    const at = activeCaret;
-    onAttachFiles(files, at);
+    onAttachFiles(files);
     return true;
-  }, [activeCaret, onAttachFiles]);
+  }, [onAttachFiles]);
 
   const handlePaste = useCallback(
     (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -375,7 +374,7 @@ export function useComposerAttach(
           : 0;
       if (decideTextPaste(pasted, textRef.current.length, at, keepShortcut, replaced).attach) {
         event.preventDefault();
-        onAttachFiles?.([pasteTextFile(pasted)], at);
+        onAttachFiles?.([pasteTextFile(pasted)]);
         return;
       }
       if (keepShortcut) {
@@ -404,14 +403,12 @@ export function useComposerAttach(
       const files = e.target.files;
       if (!files || files.length === 0) return;
       const chosen = Array.from(files);
-      // read the caret before the input takes the focus
-      const at = caret();
       if (fileInputRef.current) {
         fileInputRef.current.value = "";
       }
-      onAttachFiles?.(chosen, at);
+      onAttachFiles?.(chosen);
     },
-    [caret, fileInputRef, onAttachFiles],
+    [fileInputRef, onAttachFiles],
   );
 
   return { pasteChordRef, handlePaste, handleDrop, handleFileChange };

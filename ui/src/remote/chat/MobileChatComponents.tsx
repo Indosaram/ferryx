@@ -1115,14 +1115,16 @@ export const ReferenceImagePart: React.FC<{
 
 /**
  * One tool call of a native transcript: the row reads as verb + object until opened, and
- * the opened detail is the call's own input, output, skill evidence and returned images.
+ * the opened detail is the call's own input, output and skill evidence. Returned images stand
+ * under the row, open or not, unless the list around the card draws them itself.
  */
 export const ReferenceToolPartCard: React.FC<{
   part: ReferenceToolPart;
   context?: ReferencePartRenderContext;
   className?: string;
   partKey?: string;
-}> = ({ part, context, className, partKey }) => {
+  showImages?: boolean;
+}> = ({ part, context, className, partKey, showImages = true }) => {
   const dc = chatDensityClasses(useChatDensity());
   const status = part.status ?? null;
   const isError = Boolean(part.error) || status === "failed";
@@ -1133,7 +1135,6 @@ export const ReferenceToolPartCard: React.FC<{
     if (isError && !wasErrorRef.current) setExpanded(true);
     wasErrorRef.current = isError;
   }, [isError]);
-  const images = part.images ?? [];
   const outputRef = part.outputRef ?? null;
   const onRequestWholeOutput = context?.onRequestWholeOutput;
   const canRequestWholeOutput = outputRef !== null && onRequestWholeOutput !== undefined;
@@ -1153,10 +1154,12 @@ export const ReferenceToolPartCard: React.FC<{
   const showLoadPayloadButton =
     canLoadPayload && payloadRef !== null && loadedPayload?.status !== "loaded" && loadedPayload?.status !== "truncated";
   const canExpand = Boolean(
-    part.input || effectiveOutput || images.length > 0 || canRequestWholeOutput || canLoadPayload || loadedPayload !== null,
+    part.input || effectiveOutput || canRequestWholeOutput || canLoadPayload || loadedPayload !== null,
   );
   const loading = outputRef !== null && context?.loadingOutputRef === outputRef;
-  const firstLine = part.input.trim().split("\n")[0] ?? "";
+  // Pretty-printed arguments open with a lone brace, which says nothing about the call.
+  const inputLine = part.input.trim().split("\n")[0] ?? "";
+  const firstLine = /[\p{L}\p{N}]/u.test(inputLine) ? inputLine : "";
 
   const labelNode = part.summary ? (
     <span>{part.summary}</span>
@@ -1220,17 +1223,6 @@ export const ReferenceToolPartCard: React.FC<{
           exit {exitCode}
         </p>
       )}
-      {images.length > 0 && (
-        <div className="flex flex-wrap gap-2">
-          {images.map((image) => (
-            <ReferenceImagePart
-              key={image.ref}
-              part={{ kind: "image", mediaType: image.mediaType, ref: image.ref }}
-              context={context}
-            />
-          ))}
-        </div>
-      )}
       {canRequestWholeOutput && (
         <button
           type="button"
@@ -1267,7 +1259,7 @@ export const ReferenceToolPartCard: React.FC<{
     </div>
   );
 
-  return (
+  const row = (
     <WorkRow
       containerTestId="reference-tool-part"
       label={
@@ -1298,6 +1290,33 @@ export const ReferenceToolPartCard: React.FC<{
       partKey={partKey}
       expandedContent={expandedPanel}
     />
+  );
+  if (!showImages) return row;
+  return (
+    <>
+      {row}
+      <ReferenceToolImages parts={[part]} context={context} />
+    </>
+  );
+};
+
+/** The images tool calls returned. */
+const ReferenceToolImages: React.FC<{
+  parts: readonly ReferencePart[];
+  context?: ReferencePartRenderContext;
+}> = ({ parts, context }) => {
+  const images = parts.flatMap((part) => (part.kind === "tool" ? part.images ?? [] : []));
+  if (images.length === 0) return null;
+  return (
+    <div data-testid="reference-tool-images" className="flex flex-wrap items-start gap-2">
+      {images.map((image) => (
+        <ReferenceImagePart
+          key={image.ref}
+          part={{ kind: "image", mediaType: image.mediaType, ref: image.ref }}
+          context={context}
+        />
+      ))}
+    </div>
   );
 };
 
@@ -1442,7 +1461,7 @@ function renderReferenceWorkMember(
     const nested = nestedTasksForTool(part, nesting);
     return (
       <div key={key} className="flex flex-col gap-1">
-        <ReferenceToolPartCard part={part} context={context} partKey={key} />
+        <ReferenceToolPartCard part={part} context={context} partKey={key} showImages={false} />
         {nested.length > 0 && (
           <div data-testid="reference-nested-tasks" className="ml-7 flex flex-col gap-1">
             {nested.map((nestedTask) => (
@@ -1470,7 +1489,10 @@ function renderReferenceWorkMember(
 /** Every part of one turn, in the order the transcript recorded them. */
 export const ReferencePartList: React.FC<{
   parts: readonly ReferencePart[];
-  /** Skip tool and thinking parts; keys stay on the original index so the rest never remount. */
+  /**
+   * Skip tool and thinking parts, but keep the images the tools returned: those are for the reader.
+   * Keys stay on the original index so the rest never remount.
+   */
   hideWork?: boolean;
   context?: ReferencePartRenderContext;
   timestamp?: string | number | null;
@@ -1495,6 +1517,7 @@ export const ReferencePartList: React.FC<{
   const anyVisible = segments.some((segment) => {
     if (segment.kind === "part") return !referenceMemberHidden(segment.part, hideWork);
     return segment.members.some((member) => {
+      if (member.part.kind === "tool" && (member.part.images?.length ?? 0) > 0) return true;
       if (referenceMemberHidden(member.part, hideWork)) return false;
       if (member.part.kind === "taskResult") {
         return (nesting.localTasks.get(member.index) ?? member.part.tasks).length > 0;
@@ -1524,22 +1547,24 @@ export const ReferencePartList: React.FC<{
         const rowNodes = visible
           .map((member) => renderReferenceWorkMember(member, nesting, context))
           .filter((node) => node !== null);
-        if (rowNodes.length === 0) return null;
-        if (!referenceWorkGroupNeedsChrome(segment.members)) {
-          return <React.Fragment key={segment.key}>{rowNodes}</React.Fragment>;
-        }
         return (
-          <ReferenceWorkGroup
-            key={segment.key}
-            groupKey={segment.key}
-            label={referenceWorkGroupLabel(segment.members, nesting)}
-            summary={referenceWorkActivitySummary(segment.members, nesting)}
-            running={referenceWorkGroupRunning(segment.members)}
-            completed={referenceWorkGroupCompleted(segment.members)}
-            status={referenceWorkGroupSharedStatus(segment.members)}
-          >
-            {rowNodes}
-          </ReferenceWorkGroup>
+          <React.Fragment key={segment.key}>
+            {rowNodes.length > 0 && referenceWorkGroupNeedsChrome(segment.members) ? (
+              <ReferenceWorkGroup
+                groupKey={segment.key}
+                label={referenceWorkGroupLabel(segment.members, nesting)}
+                summary={referenceWorkActivitySummary(segment.members, nesting)}
+                running={referenceWorkGroupRunning(segment.members)}
+                completed={referenceWorkGroupCompleted(segment.members)}
+                status={referenceWorkGroupSharedStatus(segment.members)}
+              >
+                {rowNodes}
+              </ReferenceWorkGroup>
+            ) : (
+              rowNodes
+            )}
+            <ReferenceToolImages parts={segment.members.map((member) => member.part)} context={context} />
+          </React.Fragment>
         );
       })}
     </div>

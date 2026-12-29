@@ -347,6 +347,12 @@ export type ReferenceHistoryResetReason =
   | "notNative"
   | "unsupportedProjection";
 
+/** Where the composer controls of a running session stand. */
+export interface ReferenceSessionSelection {
+  readonly model?: string;
+  readonly effort?: string;
+}
+
 export type ReferenceHistoryDeltaResponse =
   | {
       readonly mode: "delta";
@@ -356,6 +362,8 @@ export type ReferenceHistoryDeltaResponse =
       readonly turns: readonly ReferenceTurn[];
       readonly nextAnchor: ReferenceHistoryAnchor;
       readonly tailOpen: boolean;
+      /** A delta has no `composer`; this moves the held one to the model running now. */
+      readonly selection?: ReferenceSessionSelection;
     }
   | {
       readonly mode: "reset";

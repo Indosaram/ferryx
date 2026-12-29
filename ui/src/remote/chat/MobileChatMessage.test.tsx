@@ -35,6 +35,39 @@ describe("MobileChatComponents & MobileChatMessage", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
+  it("shows a sent file by its name, never by the path the agent was given", () => {
+    render(
+      <MobileChatMessage
+        id="sent"
+        role="user"
+        content="@.ferryx-reference-chat-files/4a3f294b-a99a/icon.png What is this?"
+      />,
+    );
+    const bubble = screen.getByTestId("user-message-bubble");
+    expect(bubble).toHaveTextContent("What is this?");
+    expect(bubble).toHaveTextContent("icon.png");
+    expect(bubble).not.toHaveTextContent(".ferryx-reference-chat-files");
+  });
+
+  it("shows a sent picture once its host serves it", () => {
+    const resolveImageUrl = vi.fn(() => "blob:sent-picture");
+    render(
+      <MobileChatMessage
+        id="sent"
+        role="user"
+        content="@.ferryx-reference-chat-files/4a3f294b-a99a/icon.png What is this?"
+        referenceContext={{ resolveImageUrl }}
+      />,
+    );
+    expect(screen.getByAltText("icon.png")).toHaveAttribute("src", "blob:sent-picture");
+    expect(resolveImageUrl).toHaveBeenCalledWith({ mediaType: "image/png", ref: "staged:4a3f294b-a99a/icon.png" });
+  });
+
+  it("shows a message that is only a file", () => {
+    render(<MobileChatMessage id="sent" role="user" content="@.ferryx-reference-chat-files/4a3f294b-a99a/notes.txt " />);
+    expect(screen.getByTestId("user-message-bubble").textContent).toBe("notes.txt");
+  });
+
   it("renders AttachmentList images and files", () => {
     const attachments = [
       { id: "1", name: "diagram.png", type: "image" as const, url: "https://example.com/img.png" },
