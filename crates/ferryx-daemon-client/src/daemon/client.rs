@@ -1515,9 +1515,6 @@ const MAIL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// pane to start the turn (up to the 120s turn-start maximum), so the client must outlast it
 /// and let the daemon report the outcome. Matches the CLI's `GOAL_CLI_TIMEOUT`.
 const SUPERVISOR_GOAL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
-/// A chat send: the 600 s turn ceiling plus the forward and storage margin.
-const SUPERVISOR_CHAT_TURN_REQUEST_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(660);
 /// Setup run: the import turn plus, on the first macOS/Linux run, the agent runtime download.
 const SUPERVISOR_SETUP_RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 const REMOTE_DESKTOP_SET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
@@ -1565,14 +1562,10 @@ fn carries_launch_profile(request: &DaemonRequest) -> bool {
 }
 
 /// Whether the daemon answers only after a model turn or an equally long supervisor action: the
-/// requests of the chat-turn, supervisor-goal and setup-run timeout classes that change something.
+/// requests of the supervisor-goal and setup-run timeout classes that change something.
 fn answered_after_a_turn(request: &DaemonRequest) -> bool {
     use crate::daemon::protocol::{SupervisorBotsAction, SupervisorSetupAction};
     match request {
-        DaemonRequest::SupervisorChatV1 { op, .. } => matches!(
-            op,
-            ferryx_hub_proto::supervisor_chat::ChatOp::SendTurn { .. }
-        ),
         DaemonRequest::SupervisorConverseV1 { .. }
         | DaemonRequest::SupervisorRequestV1 { .. }
         | DaemonRequest::SupervisorMoveHere { .. } => true,
@@ -1598,11 +1591,6 @@ pub fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         DaemonRequest::SupervisorRequestV1 { .. } | DaemonRequest::SupervisorConverseV1 { .. } => {
             SUPERVISOR_GOAL_REQUEST_TIMEOUT
         }
-        // A send runs the harness turn on the holder (up to 600 s), possibly after a forward.
-        DaemonRequest::SupervisorChatV1 {
-            op: ferryx_hub_proto::supervisor_chat::ChatOp::SendTurn { .. },
-            ..
-        } => SUPERVISOR_CHAT_TURN_REQUEST_TIMEOUT,
         DaemonRequest::SupervisorChatV1 { .. } => SUPERVISOR_GOAL_REQUEST_TIMEOUT,
         // A stop or answer for a paired computer's pane runs the paired mutation: capabilities,
         // journal and the mutation itself. A flat 15 s would call a slow success outcome-unknown.
@@ -8089,23 +8077,18 @@ mod forwarded_timeout_tests {
 
     #[test]
     fn a_forwarded_request_waits_as_long_as_the_request_it_wraps() {
-        let turn = DaemonRequest::SupervisorChatV1 {
-            op: ferryx_hub_proto::supervisor_chat::ChatOp::SendTurn {
-                thread_id: "t".into(),
-                input: serde_json::from_value(serde_json::json!({ "prompt": "p" })).unwrap(),
-            },
-            supervisor_id: None,
-        };
+        let run: DaemonRequest = serde_json::from_value(serde_json::json!({
+            "type": "supervisorSetup",
+            "request": {"action": "run", "importMemory": false, "projects": []},
+        }))
+        .unwrap();
         let forwarded = DaemonRequest::SupervisorBots {
             request: crate::daemon::protocol::SupervisorBotsAction::Forward {
                 supervisor_id: "work".into(),
-                request: Box::new(turn),
+                request: Box::new(run),
             },
         };
-        assert_eq!(
-            request_timeout(&forwarded),
-            SUPERVISOR_CHAT_TURN_REQUEST_TIMEOUT
-        );
+        assert_eq!(request_timeout(&forwarded), SUPERVISOR_SETUP_RUN_TIMEOUT);
     }
 }
 
