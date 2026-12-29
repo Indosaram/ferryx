@@ -13,7 +13,7 @@ use super::compression::{CompressionScheduler, CompressionStep};
 use super::engine::TerminalEngine;
 use super::error::NativeTerminalError;
 use super::input::{cursor_style_for_focus, NativeTerminalInput};
-use super::platform::PlatformCompositorTarget;
+use super::platform::{ExposedHandler, PlatformCompositorTarget};
 use super::renderer::font_manager;
 use super::renderer::{NativeTerminalRenderer, RendererConfig, RendererTheme, SelectionSnapshot};
 use super::scroll::ScrollbarOverlayState;
@@ -2458,7 +2458,16 @@ fn dispatch_owned_render_inner<W: SurfaceWindow>(
                     }
                     return;
                 };
-                target.map_redraw.frame_submitted();
+                target.frame_submitted(|| {
+                    exposed_redraw(
+                        &surface_window,
+                        &hosts,
+                        &slot,
+                        &session_id,
+                        &coordinator,
+                        &gpu_worker,
+                    )
+                });
                 #[cfg(feature = "local-split-qa")]
                 if ferryx_foundation::qa_barrier::active_channel().is_some() && frame_generation <= 5 {
                     eprintln!(
@@ -2587,6 +2596,12 @@ fn dispatch_owned_render_inner<W: SurfaceWindow>(
                                     error = %err,
                                     "Failed to render native terminal snapshot"
                                 );
+                                retry |= viewer_host_mut(
+                                    &mut completion_hosts.lock(),
+                                    &completion_session_id,
+                                    completion_host_window.label(),
+                                )
+                                .is_some_and(|host| host.map_redraw().frame_failed());
                                 NativeTerminalSurfaceReceipt::from_snapshot(
                                     layout,
                                     &render_input.snapshot,
@@ -2772,11 +2787,19 @@ fn dispatch_owned_render_inner<W: SurfaceWindow>(
                             }
                         }
                     }
-                    Err(err) => tracing::warn!(
-                        session_id = %session_id,
-                        error = %err,
-                        "Failed to render native terminal snapshot"
-                    ),
+                    Err(err) => {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            error = %err,
+                            "Failed to render native terminal snapshot"
+                        );
+                        retry |= viewer_host_mut(
+                            &mut hosts.lock(),
+                            &session_id,
+                            surface_window.label(),
+                        )
+                        .is_some_and(|host| host.map_redraw().frame_failed());
+                    }
                 }
 
                 if coordinator.finish_owned_render(owner, retry) {
@@ -2826,18 +2849,82 @@ fn gpu_completion_requires_retry(
 #[derive(Debug, Default)]
 struct MapRedraw {
     owed: bool,
+    /// The submitted frame is the owed one.
+    paying: bool,
+    failures: u8,
 }
 
 impl MapRedraw {
+    /// How often an owed frame that failed to render is tried again without anything new to draw.
+    const RETRIES: u8 = 3;
+
+    fn owe(&mut self) {
+        self.owed = true;
+        self.failures = 0;
+    }
+
     fn frame_submitted(&mut self) {
-        self.owed = false;
+        self.paying = std::mem::take(&mut self.owed);
     }
 
     /// Returns true while another frame is needed. `map_lost_frame` is what the reveal reported.
     fn presentation_finished(&mut self, map_lost_frame: bool) -> bool {
-        self.owed |= map_lost_frame;
+        self.paying = false;
+        if map_lost_frame {
+            self.owe();
+        }
         self.owed
     }
+
+    /// Returns true when the owed frame has to be tried again now. After the last retry it stays
+    /// owed, and the next frame drawn for any reason pays it.
+    fn frame_failed(&mut self) -> bool {
+        if std::mem::take(&mut self.paying) {
+            self.owed = true;
+            self.failures = self.failures.saturating_add(1);
+        }
+        self.owed && self.failures <= Self::RETRIES
+    }
+}
+
+/// What a surface does when the system shows it again without its pixels. Holds no strong reference
+/// to the hosts, which own the surface.
+fn exposed_redraw<W: SurfaceWindow>(
+    window: &W,
+    hosts: &SharedHosts,
+    slot: &Arc<SnapshotSlot>,
+    session_id: &str,
+    coordinator: &Arc<RenderScheduleCoordinator>,
+    gpu_worker: &Arc<GpuWorker>,
+) -> ExposedHandler {
+    let window = window.clone();
+    let hosts = Arc::downgrade(hosts);
+    let slot = Arc::clone(slot);
+    let session_id = session_id.to_string();
+    let coordinator = Arc::clone(coordinator);
+    let gpu_worker = Arc::clone(gpu_worker);
+    Arc::new(move || {
+        let Some(hosts) = hosts.upgrade() else {
+            return;
+        };
+        {
+            let mut hosts = hosts.lock();
+            let Some(host) = viewer_host_mut(&mut hosts, &session_id, window.label()) else {
+                return;
+            };
+            host.map_redraw().owe();
+        }
+        if coordinator.schedule_render() {
+            defer_scheduled_render(
+                window.clone(),
+                hosts,
+                Arc::clone(&slot),
+                session_id.clone(),
+                Arc::clone(&coordinator),
+                Arc::clone(&gpu_worker),
+            );
+        }
+    })
 }
 
 fn run_gpu_frame<T>(
@@ -3056,7 +3143,16 @@ fn dispatch_viewer_frame<W: SurfaceWindow>(
                     // frame is still owed since the window was mapped.
                     return;
                 };
-                target.map_redraw.frame_submitted();
+                target.frame_submitted(|| {
+                    exposed_redraw(
+                        &surface_window,
+                        &hosts,
+                        &slot,
+                        &session_id,
+                        &coordinator,
+                        &gpu_worker,
+                    )
+                });
                 drop(hosts_guard);
                 let completion_window = surface_window.clone();
                 let worker_slot = Arc::clone(&slot);
@@ -3095,6 +3191,10 @@ fn dispatch_viewer_frame<W: SurfaceWindow>(
                             {
                                 retry |= host.finish_presentation(&completion_window);
                             }
+                        }
+                        if receipt.is_err() {
+                            retry |= viewer_host_mut(&mut hosts.lock(), &session_id, &label)
+                                .is_some_and(|host| host.map_redraw().frame_failed());
                         }
                         let newer = worker_slot
                             .consume()
@@ -8353,6 +8453,14 @@ impl NativeTerminalSurfaceHost {
         }
     }
 
+    fn map_redraw(&mut self) -> &mut MapRedraw {
+        match &mut self.frame_target {
+            HostFrameTarget::Native(target) => &mut target.map_redraw,
+            #[cfg(any(test, feature = "test-support"))]
+            HostFrameTarget::Injected(target) => &mut target.map_redraw,
+        }
+    }
+
     /// Returns true when another frame has to be drawn, see [`MapRedraw`].
     fn finish_presentation<W: SurfaceWindow>(&mut self, window: &W) -> bool {
         match &mut self.frame_target {
@@ -9016,6 +9124,13 @@ impl NativeSurfaceFrameTarget {
     fn update_viewport(&self, bounds: Option<LogicalBounds>) {
         if let Some(target) = &self.target {
             target.update_viewport(bounds);
+        }
+    }
+
+    fn frame_submitted(&mut self, exposed: impl FnOnce() -> ExposedHandler) {
+        self.map_redraw.frame_submitted();
+        if let Some(target) = &self.target {
+            target.on_exposed(exposed);
         }
     }
 
@@ -11223,6 +11338,89 @@ mod tests {
                 2 * shown
             );
         }
+        assert!(harness.dispatched.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_pane_presented_in_a_hidden_window_is_drawn_once_when_the_window_is_shown() {
+        use SimulatedAcquisition::{Fatal, Frame};
+        // An unexpected frame would drain the script and panic.
+        let mut harness = DirectRenderHarness::with_deferred_direct_frames(vec![
+            // Presented while the window is hidden.
+            Frame,
+            Frame,
+            // The window is shown.
+            Frame,
+            // Shown again, and the owed frame fails once.
+            Fatal,
+            Frame,
+            // Shown again, and rendering stays broken.
+            Fatal,
+            Fatal,
+            Fatal,
+            Fatal,
+            // A later frame for another reason.
+            Frame,
+        ]);
+        let id = harness.request.session_id.clone();
+        let presented = |harness: &DirectRenderHarness| {
+            let events = harness.events.lock();
+            events
+                .iter()
+                .filter(|event| **event == FrameEvent::Presented)
+                .count()
+        };
+        for _ in 0..2 {
+            harness
+                .state
+                .render(&harness.window, harness.request.clone())
+                .unwrap();
+            harness.execute_dispatched().await;
+        }
+        assert!(!harness.state.is_session_render_pending(&id));
+        assert_eq!(presented(&harness), 2);
+
+        let (coordinator, slot) = harness.state.attached_render_target(&id).unwrap();
+        let shown = exposed_redraw(
+            &harness.window,
+            &harness.state.hosts,
+            &slot,
+            &id,
+            &coordinator,
+            harness.state.gpu_worker(),
+        );
+        shown();
+        shown(); // the server may report more than one change
+        harness.execute_dispatched().await;
+        assert_eq!(presented(&harness), 3, "the shown window got its frame");
+        assert!(!harness.state.is_session_render_pending(&id), "and only one");
+
+        shown();
+        harness.execute_dispatched().await;
+        assert!(
+            harness.state.is_session_render_pending(&id),
+            "a render error keeps the frame owed"
+        );
+        harness.execute_dispatched().await;
+        assert_eq!(presented(&harness), 4);
+        assert!(!harness.state.is_session_render_pending(&id));
+
+        shown();
+        for _ in 0..=MapRedraw::RETRIES {
+            assert!(harness.state.is_session_render_pending(&id));
+            harness.execute_dispatched().await;
+        }
+        assert!(
+            !harness.state.is_session_render_pending(&id),
+            "a renderer that stays broken is not tried forever"
+        );
+        harness
+            .state
+            .render(&harness.window, harness.request.clone())
+            .unwrap();
+        harness.execute_dispatched().await;
+        assert_eq!(presented(&harness), 5);
+        assert!(!harness.state.is_session_render_pending(&id));
         assert!(harness.dispatched.try_recv().is_err());
     }
 

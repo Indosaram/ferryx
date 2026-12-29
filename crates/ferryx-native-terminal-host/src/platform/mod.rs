@@ -43,6 +43,9 @@ pub use linux::NativeChildViewHandle;
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub use fallback::NativeChildViewHandle;
 
+/// Draws a surface again after the system started to show it and has no pixels of it.
+pub type ExposedHandler = Arc<dyn Fn() + Send + Sync>;
+
 /// Platform-agnostic compositor target wrapping platform-specific child view handles.
 pub struct PlatformCompositorTarget {
     #[cfg(target_os = "macos")]
@@ -114,6 +117,15 @@ impl PlatformCompositorTarget {
             self.inner.reveal();
             false
         }
+    }
+
+    /// Sets what to do when the surface, already revealed, is shown again without its pixels. Only
+    /// an X11 child loses them, when the window around it was hidden or minimized.
+    pub fn on_exposed(&self, redraw: impl FnOnce() -> ExposedHandler) {
+        #[cfg(target_os = "linux")]
+        self.inner.on_exposed(redraw);
+        #[cfg(not(target_os = "linux"))]
+        let _ = redraw;
     }
 
     /// Restores the hosting WKWebView as the window's first responder on macOS.
