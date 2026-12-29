@@ -5723,6 +5723,7 @@ impl DaemonSessionService {
         let environment = crate::ssh::runtime::detect_for(&host, project.platform)
             .await
             .map_err(SpawnError::Structured)?;
+        self.forget_failed_ssh_logins(&host.id);
         if project
             .platform
             .unwrap_or(crate::ssh::runtime::RemotePlatform::Posix)

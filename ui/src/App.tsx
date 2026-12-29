@@ -317,7 +317,7 @@ import {
 } from "./lib/types";
 import { countWorktreePanes, endWorktreePanes } from "./lib/endWorktreePanes";
 import { staticTabLabel } from "./lib/tabTitle";
-import { WORKTREE_PANES_UNKNOWN } from "./lib/unusedSession";
+import { askSshMachineAgain, WORKTREE_PANES_UNKNOWN } from "./lib/unusedSession";
 import type { TerminalActivity } from "./lib/activity";
 import { ensureTerminalEvents } from "./lib/terminalEvents";
 import { useTerminalSettings } from "./lib/terminalSettings";
@@ -2518,6 +2518,8 @@ function WorkspaceApp({
         registrationInFlightRef.current = false;
         registrationRetryStateRef.current = null;
         setRegisteredProjectId(activeProject.workspaceId);
+        // A retry got through.
+        if (registrationAttempt > 0 && activeProject.target?.kind === "ssh") void askSshMachineAgain(activeProject.target.hostId);
       })
       .catch((error) => {
         switchDebug("project.register.error", {

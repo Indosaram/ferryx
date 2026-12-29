@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { forEachSharedLeaf, ownerLayoutSessions, withUnplacedSessions, wireWorktreeKey, type SharedLayout } from "../state/layoutSync";
 import { remoteHostStore } from "../state/remoteHostStore";
 import { listWorkspaceSnapshots } from "../state/workspaceSnapshotCache";
-import { findListedProject } from "./effectiveProjects";
+import { findListedProject, listedProjects } from "./effectiveProjects";
 import { createPairedDaemonProjectAdapter, PairedOperationError, type PairedDaemonProjectAdapter } from "./pairedDaemonProject";
 import { paneContinuitySupport } from "./paneContinuity";
 import { switchDebug } from "./switchDebug";
@@ -123,6 +123,20 @@ export async function readSharedLayout(workspaceId: string, place: SharedLayoutP
   // The sync waits for a complete list too, so an incomplete one leaves the question open.
   if (listed.completeness !== "complete") throw new Error("The paired computer could not list all its terminals");
   return { ...layout, tabs: withUnplacedSessions(layout.tabs, layout.tabs, { rows, complete: true, ended: new Set() }) };
+}
+
+/**
+ * After the person reached an SSH machine again: the background service stops asking a machine that
+ * refused its login until it is asked for a current layout.
+ */
+export async function askSshMachineAgain(hostId: string): Promise<void> {
+  const project = listedProjects().find(({ target }) => target?.kind === "ssh" && target.hostId === hostId);
+  if (!project) return;
+  try {
+    await layoutGetCurrent(project.workspaceId);
+  } catch (error) {
+    console.warn("Could not ask an SSH machine for its shared layout:", error);
+  }
 }
 
 function hasTerminals(layout: SharedLayout): boolean {

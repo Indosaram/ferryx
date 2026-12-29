@@ -10,6 +10,7 @@ import {
   updateSshHost,
   type SshHost,
 } from "../../../lib/sshHosts";
+import { askSshMachineAgain } from "../../../lib/unusedSession";
 import type { HostFormData } from "../AddMachineModal";
 import type { SshTestState } from "./MachineDrawer";
 import { sameConnection } from "./remoteModel";
@@ -115,6 +116,7 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
 
     try {
       const summary = await testSshConnection(host);
+      if (summary.reachable) void askSshMachineAgain(host.id);
       if (!isCurrentHost(host)) return;
       setSshTestResults(prev => ({
         ...prev,

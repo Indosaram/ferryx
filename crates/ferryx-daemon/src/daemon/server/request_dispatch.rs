@@ -725,12 +725,18 @@ impl DaemonServer {
                     self.tunnel_dispatch.forget_host(request, is_local).await
                 }
                 Ok(DaemonRequest::SshPassword { host, password }) => {
+                    let new_password_for = password.is_some().then(|| host.id.clone());
                     let result = ferryx_foundation::blocking::run_blocking(move || match password {
                         Some(password) => crate::ssh::password::set(&host, password),
                         None => crate::ssh::password::clear(&host),
                     }).await;
                     match result {
-                        Ok(()) => DaemonResponse::Pong,
+                        Ok(()) => {
+                            if let Some(host_id) = new_password_for {
+                                self.session_service.forget_failed_ssh_logins(&host_id);
+                            }
+                            DaemonResponse::Pong
+                        }
                         Err(error) => DaemonResponse::WorktreeError { error },
                     }
                 }

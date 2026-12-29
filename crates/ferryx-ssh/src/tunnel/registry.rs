@@ -847,6 +847,28 @@ pub async fn wait_generations(mut pending: Vec<Generation>) -> Result<(), IpcErr
     .map_err(|_| io_error("child_reap_timeout"))?
 }
 
+/// Whether `error` of a finished SSH command says that the machine refused the login or that its
+/// host key was refused. Trying again changes neither, and a machine may lock out who does.
+pub fn is_login_refused(error: &IpcError) -> bool {
+    let Some(details) = error.details.as_ref() else {
+        return false;
+    };
+    // The stage of a password that was refused, or that is not known.
+    if details.get("stage").and_then(|stage| stage.as_str()) == Some("authentication") {
+        return true;
+    }
+    details.get("exitCode").and_then(|code| code.as_i64()) == Some(255)
+        && details
+            .get("stderr")
+            .and_then(|stderr| stderr.as_str())
+            .is_some_and(|stderr| {
+                matches!(
+                    classify_ssh_stderr(stderr, false),
+                    Some(TunnelFailureCode::AuthFailed | TunnelFailureCode::HostKeyRejected)
+                )
+            })
+}
+
 /// Classify complete bounded diagnostics in contract order. Raw text never
 /// enters a view or transition. At exit only terminal attempt failures persist;
 /// a channel complaint after establishment cannot mask later transport loss.
@@ -2161,6 +2183,23 @@ mod tests {
         assert_eq!(error.details.unwrap()["reason"], "empty_config_unwritable");
         let error = ensure_empty_config(&dir.path().join("space path")).unwrap_err();
         assert_eq!(error.details.unwrap()["piece"], "config_path");
+    }
+
+    #[test]
+    fn only_a_refusal_of_ssh_itself_is_a_refused_login() {
+        let failed = |details| io_error("failed").with_details(details);
+        for (exit_code, stderr, refused) in [
+            (255, "Permission denied (publickey).", true),
+            (255, "Host key verification failed.", true),
+            (255, "ssh: connect to host h port 22: No route to host", false),
+            (1, "Permission denied (publickey).", false),
+        ] {
+            let error = failed(serde_json::json!({"exitCode": exit_code, "stderr": stderr}));
+            assert_eq!(is_login_refused(&error), refused, "{exit_code} {stderr}");
+        }
+        let password = failed(serde_json::json!({"stage": "authentication"}));
+        assert!(is_login_refused(&password));
+        assert!(!is_login_refused(&io_error("failed")));
     }
 
     #[test]
