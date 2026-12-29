@@ -79,6 +79,8 @@ fn handed_ids(host: &FakeHost) -> Vec<String> {
 /// Settles `request_id` in the fake daemon and lets the route take it in: the result task
 /// wakes the route once it read the result, and the next step settles the message.
 async fn settle(route: &Messages, host: &FakeHost, request_id: &str, outcome: TurnOutcome) {
+    // The step the running route takes on its own (also after a restart) awaits the result.
+    route.tick().await.unwrap();
     host.set_result(request_id, outcome);
     // A wake stored by an earlier submit is no result: wait for the result task's own report.
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -521,6 +523,11 @@ async fn an_idle_person_pane_is_parked_keeping_its_conversation_and_a_busy_one_i
 
     settle(&route, &rig.host, "m1", finished("looked")).await;
     let conversation = rig.sessions.load(&session).await.unwrap().conversation;
+    // Times are compared as whole seconds: idle means settled in an earlier one.
+    sqlx::query("UPDATE supervisor_messages SET settled_at = '2000-01-01T00:00:00Z'")
+        .execute(&rig.pool)
+        .await
+        .unwrap();
     assert_eq!(
         route.park_idle(Duration::ZERO).await.unwrap(),
         vec![session.clone()]
