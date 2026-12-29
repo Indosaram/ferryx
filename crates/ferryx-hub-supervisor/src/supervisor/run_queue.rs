@@ -220,23 +220,80 @@ pub enum RunAdmission {
 /// The failure of a run given up because its pane's command guard could not be armed (no hub
 /// control socket yet). Temporary: it is no failed attempt, and says nothing about the agent.
 pub const GUARD_WAIT: &str = "the command guard is not ready yet; the goal waits: ";
-/// How long a goal waits after [`GUARD_WAIT`] before it is started again.
+/// How long a goal waits after its first [`GUARD_WAIT`] before it is started again. Each further
+/// wait in a row doubles the pause, up to [`GUARD_RETRY_MAX`]: a guard that never comes up (a
+/// control socket that cannot be served) costs a few runs an hour, not one every few seconds.
 const GUARD_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+/// The longest pause between starts while the guard stays unavailable.
+const GUARD_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// After this many waits in a row the owner is told, once (see [`guard_stalled`]).
+pub(super) const GUARD_TELL_AFTER: u32 = 3;
 
-/// Whether a run that ended with `failure` at `ended_at` was given up within [`GUARD_RETRY`] for
-/// want of a command guard: its work starts again only after that pause.
-pub(super) fn guard_paused(failure: Option<&str>, ended_at: Option<&str>) -> bool {
-    let (Some(failure), Some(ended_at)) = (failure, ended_at) else {
+/// Whether a run ended for want of a command guard.
+pub(super) fn guard_wait(failure: Option<&str>) -> bool {
+    failure.is_some_and(|failure| failure.starts_with(GUARD_WAIT))
+}
+
+/// The pause after `streak` guard waits in a row.
+fn guard_pause(streak: u32) -> std::time::Duration {
+    let doublings = streak.saturating_sub(1).min(16);
+    GUARD_RETRY.saturating_mul(1 << doublings).min(GUARD_RETRY_MAX)
+}
+
+/// Whether a run that ended with `failure` at `ended_at`, the newest of `streak` guard waits in a
+/// row, was given up for want of a command guard less than its pause ago: its work starts again
+/// only after that pause.
+pub(super) fn guard_paused(
+    failure: Option<&str>,
+    ended_at: Option<&str>,
+    streak: u32,
+) -> bool {
+    let Some(ended_at) = ended_at.filter(|_| guard_wait(failure)) else {
         return false;
     };
-    if !failure.starts_with(GUARD_WAIT) {
-        return false;
-    }
     let Ok(ended_at) = chrono::DateTime::parse_from_rfc3339(ended_at) else {
         return false;
     };
     let since = chrono::Utc::now().signed_duration_since(ended_at);
-    since.to_std().map_or(true, |since| since < GUARD_RETRY)
+    since.to_std().map_or(true, |since| since < guard_pause(streak))
+}
+
+/// The goals whose newest runs are at least [`GUARD_TELL_AFTER`] guard waits in a row: work that
+/// cannot start because no command guard can be armed, the guard's last refusal with it.
+pub async fn guard_stalled(pool: &SqlitePool) -> Result<Option<String>, SupervisorError> {
+    let waiting: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT goal_id FROM supervisor_goal_runs WHERE instr(failure, ?) = 1",
+    )
+    .bind(GUARD_WAIT)
+    .fetch_all(pool)
+    .await?;
+    for goal_id in waiting {
+        let runs = latest_runs(pool, &goal_id).await?;
+        let streak = runs
+            .iter()
+            .take_while(|(failure, _)| guard_wait(failure.as_deref()))
+            .count();
+        if streak >= GUARD_TELL_AFTER as usize {
+            let why = runs[0].0.as_deref().unwrap_or_default();
+            return Ok(Some(why.trim_start_matches(GUARD_WAIT).to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+/// The failure and end of a goal's newest ended runs (reviews aside), newest first.
+async fn latest_runs(
+    pool: &SqlitePool,
+    goal_id: &str,
+) -> Result<Vec<(Option<String>, Option<String>)>, SupervisorError> {
+    Ok(sqlx::query_as(
+        "SELECT failure, ended_at FROM supervisor_goal_runs
+          WHERE goal_id = ? AND state <> 'queued' AND instr(run_id, 'review:') <> 1
+          ORDER BY attempt DESC LIMIT 16",
+    )
+    .bind(goal_id)
+    .fetch_all(pool)
+    .await?)
 }
 
 enum Outcome {
@@ -672,19 +729,16 @@ impl RunQueue {
         Ok(None)
     }
 
-    /// Whether the goal's latest run was given up within [`GUARD_RETRY`] because its pane's
-    /// command guard could not be armed: it starts again only after that pause.
+    /// Whether the goal's latest run was given up because its pane's command guard could not be
+    /// armed, less than its pause ago: it starts again only after that pause.
     async fn guard_waiting(&self, goal_id: &str) -> Result<bool, SupervisorError> {
-        let ended: Option<(Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT failure, ended_at FROM supervisor_goal_runs
-              WHERE goal_id = ? AND state <> 'queued' AND instr(run_id, 'review:') <> 1
-              ORDER BY attempt DESC LIMIT 1",
-        )
-        .bind(goal_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(ended.is_some_and(|(failure, ended_at)| {
-            guard_paused(failure.as_deref(), ended_at.as_deref())
+        let runs = latest_runs(&self.pool, goal_id).await?;
+        let streak = runs
+            .iter()
+            .take_while(|(failure, _)| guard_wait(failure.as_deref()))
+            .count();
+        Ok(runs.first().is_some_and(|(failure, ended_at)| {
+            guard_paused(failure.as_deref(), ended_at.as_deref(), streak as u32)
         }))
     }
 

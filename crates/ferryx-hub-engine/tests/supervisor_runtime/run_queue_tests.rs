@@ -769,6 +769,56 @@ async fn a_start_refused_for_want_of_a_guard_waits_without_using_up_a_retry() {
     assert_eq!(request.harness_id, "alpha");
 }
 
+/// R2A-6: a guard that never comes up does not restart the goal every ten seconds forever: each
+/// wait in a row doubles the pause, and the owner is told once (and again only after the goals
+/// could start in between).
+#[tokio::test]
+async fn guard_waits_in_a_row_back_off_and_the_owner_is_told_once() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    let ended = |seconds_ago: i64| {
+        (chrono::Utc::now() - chrono::TimeDelta::seconds(seconds_ago)).to_rfc3339()
+    };
+    // Three runs in a row given up for want of a guard; the newest 30 s ago, past the first pause
+    // (10 s) but inside the third (40 s).
+    for (attempt, ago) in [(1, 120), (2, 90), (3, 30)] {
+        sqlx::query(
+            "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state, failure, created_at, ended_at)
+             VALUES(?, ?, ?, 'alpha', 'stopped', ?, 'now', ?)",
+        )
+        .bind(format!("waited-{attempt}"))
+        .bind(&goal)
+        .bind(attempt)
+        .bind(format!("{GUARD_WAIT}GUARD_UNAVAILABLE: no control socket"))
+        .bind(ended(ago))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    }
+    let results = f.dispatcher.drain().await;
+    assert!(
+        matches!(results.as_slice(), [DispatchResult::Skipped { code, .. }] if code == RUN_QUEUED),
+        "{results:?}"
+    );
+    assert!(f.runs.try_recv().is_err(), "the third wait pauses longer");
+
+    let tell = || {
+        ferryx_hub_engine::supervisor::core_watch::guard_tick(&f.pool, "slack:C:U")
+    };
+    assert!(tell().await.unwrap(), "the owner hears of it");
+    assert!(!tell().await.unwrap(), "once");
+
+    // Past the longer pause the goal is tried again.
+    sqlx::query("UPDATE supervisor_goal_runs SET ended_at = ? WHERE run_id = 'waited-3'")
+        .bind(ended(60))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.dispatcher.drain().await;
+    let (request, _) = next(&mut f.runs).await;
+    assert_eq!(request.harness_id, "alpha");
+}
+
 /// A launch refused because the hub's command guard is not armed yet (a hub still starting) is
 /// "not yet", never "this agent cannot work": the run is stopped without a failed attempt, the
 /// goal stays ready, and once the guard is there the same agent takes the work.

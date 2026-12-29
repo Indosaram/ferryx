@@ -601,10 +601,20 @@ impl Finisher {
         let mut tried = Vec::new();
         let mut attempts = 0;
         let mut guard_paused = false;
+        let mut guard_streak = 0;
         for (run_id, state, failure, harness, ended_at) in &rows {
             // A review whose pane had no command guard yet (a hub still starting) used up nothing;
-            // the next one waits out the pause.
-            guard_paused = super::run_queue::guard_paused(failure.as_deref(), ended_at.as_deref());
+            // the next one waits out the pause, longer with each such wait in a row.
+            guard_streak = if super::run_queue::guard_wait(failure.as_deref()) {
+                guard_streak + 1
+            } else {
+                0
+            };
+            guard_paused = super::run_queue::guard_paused(
+                failure.as_deref(),
+                ended_at.as_deref(),
+                guard_streak,
+            );
             let failure = failure.as_deref().unwrap_or_default();
             match state.as_str() {
                 "succeeded" => return Ok(Review::Passed),

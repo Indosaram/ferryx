@@ -1808,17 +1808,30 @@ impl Messages {
     }
 
     /// The requester of the session's previous turn, if any.
-    async fn last_requester(&self, session: &str) -> Result<Option<Requester>, MessageError> {
-        let last: Option<(String, String)> = sqlx::query_as(
-            "SELECT requester_kind, requester FROM supervisor_pane_turns
+    /// The rank of the newest turn of `session`'s pane ([`rank`]): a turn that answered hub events
+    /// or quoted words had no owner authority, whoever it ran for, so it ranks 0, below every
+    /// person's.
+    async fn last_rank(
+        &self,
+        session: &str,
+        owner: Option<&str>,
+    ) -> Result<Option<u8>, MessageError> {
+        let last: Option<(String, String, bool)> = sqlx::query_as(
+            "SELECT requester_kind, requester, hub_event FROM supervisor_pane_turns
               WHERE session = ? ORDER BY opened_at DESC, rowid DESC LIMIT 1",
         )
         .bind(session)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(last.map(|(kind, principal)| match kind.as_str() {
-            "webhook" => Requester::Webhook(principal),
-            _ => Requester::Person(principal),
+        Ok(last.map(|(kind, principal, hub_event)| {
+            if hub_event {
+                return 0;
+            }
+            let requester = match kind.as_str() {
+                "webhook" => Requester::Webhook(principal),
+                _ => Requester::Person(principal),
+            };
+            rank(&requester, owner)
         }))
     }
 
@@ -1829,8 +1842,16 @@ impl Messages {
             // An internal message of the owner's own work waits while no owner is set.
             return Ok(());
         };
-        let fresh_process = match self.last_requester(&next.session).await? {
-            Some(last) => rank(&requester, owner.as_deref()) > rank(&last, owner.as_deref()),
+        // A turn of more rights than the pane's last never shares that turn's processes. Whether a
+        // hub-event turn left none cannot be known for certain (its agent's own shell is not
+        // watched), so the owner's next turn always gets a fresh process after one.
+        let own = if matches!(next.sender(), Sender::Internal(_)) || next.quoted {
+            0
+        } else {
+            rank(&requester, owner.as_deref())
+        };
+        let fresh_process = match self.last_rank(&next.session, owner.as_deref()).await? {
+            Some(last) => own > last,
             None => false,
         };
         match self.admit(next).await? {
@@ -3199,18 +3220,21 @@ async fn bind_origin(
         thread_id: key.thread_id.clone().unwrap_or_default(),
         owner_principal,
     };
-    // An existing binding keeps the project and goal scope the owner gave it.
+    // An existing binding keeps the project and goal scope the owner gave it, whichever account
+    // made it: Slack's own routing binds a thread with its bot user and team, which a message's
+    // key does not carry. The workspace narrows the search only where the key names one.
     let existing: Option<String> = sqlx::query_scalar(
         "SELECT binding_id FROM supervisor_channel_bindings
-          WHERE provider = ? AND workspace_id = ? AND account_id = ? AND channel_id = ?
-            AND thread_id = ? AND owner_principal = ?",
+          WHERE provider = ? AND channel_id = ? AND thread_id = ? AND owner_principal = ?
+            AND (? = '' OR workspace_id = ?)
+          ORDER BY created_at, rowid LIMIT 1",
     )
     .bind(address.provider.as_str())
-    .bind(&address.workspace_id)
-    .bind(&address.account_id)
     .bind(&address.channel_id)
     .bind(&address.thread_id)
     .bind(&address.owner_principal)
+    .bind(&address.workspace_id)
+    .bind(&address.workspace_id)
     .fetch_optional(pool)
     .await
     .map_err(|error| tracing::warn!(%error, "a chat's binding was not read"))

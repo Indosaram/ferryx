@@ -366,6 +366,47 @@ async fn a_stopped_turn_whose_agent_works_on_stays_open_and_its_answer_is_delive
     assert_eq!(message.reply.as_deref(), Some("DONE"));
 }
 
+/// R2A-3: a hub-event turn ran with no owner authority, so the owner's next turn in that pane
+/// starts in a fresh process that resumes the conversation, never beside a process the event
+/// turn left behind. Turns of the same rank after it share the process, as before.
+#[tokio::test]
+async fn the_owners_turn_after_a_hub_event_turn_gets_a_fresh_process() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route
+        .submit(event("e1", None, "lane: the build broke"))
+        .await
+        .unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "e1").await, MessageState::Typed);
+    settle(&route, &rig.host, "e1", finished("noted")).await;
+    let first = rig.host.state().launches.len();
+
+    route.submit(owner_says("o1", "what now?")).await.unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "o1").await, MessageState::Typed);
+    {
+        let state = rig.host.state();
+        assert_eq!(state.closed.len(), 1, "the event turn's process is ended");
+        assert_eq!(state.launches.len(), first + 1);
+        assert_eq!(
+            state.launches.last().unwrap().resume.as_deref(),
+            Some("conversation-pane-1"),
+            "the conversation goes on"
+        );
+    }
+    settle(&route, &rig.host, "o1", finished("this")).await;
+
+    route.submit(owner_says("o2", "and then?")).await.unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "o2").await, MessageState::Typed);
+    assert_eq!(
+        rig.host.state().closed.len(),
+        1,
+        "an owner turn after an owner turn keeps its process"
+    );
+}
+
 #[tokio::test]
 async fn after_a_restart_a_running_turn_is_followed_and_settled() {
     let rig = rig(true).await;
@@ -1516,6 +1557,50 @@ async fn a_messenger_thread_is_bound_once_for_the_work_ordered_there() {
         bind_origin(&rig.pool, ChannelProvider::DESKTOP, &key).await,
         None
     );
+}
+
+/// R2A-5: the binding Slack's routing already made for the owner's thread (with the bot's account
+/// and the team, which a message's key does not carry) is the one a pane turn uses, so the project
+/// scope the owner gave it holds; no second, unscoped binding is made.
+#[tokio::test]
+async fn a_slack_threads_own_binding_is_found_whatever_account_made_it() {
+    let rig = rig(true).await;
+    let owner = crate::chat::owner_turn::owner_principal(&rig.pool)
+        .await
+        .expect("an owner");
+    let identity = crate::supervisor::identity_of(&rig.pool, &owner)
+        .await
+        .unwrap()
+        .expect("the owner's supervisor");
+    let address = crate::supervisor::ChannelAddress {
+        provider: ChannelProvider::messenger("slack"),
+        workspace_id: "T1".to_owned(),
+        account_id: "UBOT".to_owned(),
+        channel_id: "C1".to_owned(),
+        thread_id: "1.1".to_owned(),
+        owner_principal: owner,
+    };
+    let routed = crate::supervisor::bind_channel(
+        &rig.pool,
+        &identity.supervisor_id,
+        &address,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let key = SessionKey::new("slack", None, "C1", Some("1.1"), "");
+    assert_eq!(
+        bind_origin(&rig.pool, ChannelProvider::messenger("slack"), &key)
+            .await
+            .as_deref(),
+        Some(routed.binding_id.as_str())
+    );
+    let bindings: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_channel_bindings")
+        .fetch_one(&rig.pool)
+        .await
+        .unwrap();
+    assert_eq!(bindings, 1);
 }
 
 /// Decision 10 (corrected): a messenger turn that definitely failed climbs origin/main's resume
