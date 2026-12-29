@@ -463,7 +463,7 @@ fn abandoned() -> RequestFailure {
 /// same request id and gets the reply once it is stored, never a second turn.
 pub const REPLY_HANDED_OVER: &str = "SUPERVISOR_REPLY_HANDED_OVER";
 
-fn handed_over() -> RequestFailure {
+pub fn handed_over() -> RequestFailure {
     RequestFailure::new(
         REPLY_HANDED_OVER,
         "the daemon is handing over; the message is stored and its turn goes on: ask again with the same requestId for the reply",
@@ -532,7 +532,7 @@ impl Flights {
 
     /// Resolves while the flights are released for a handover. Level-triggered, so a request
     /// that starts waiting after the release ends at once too.
-    async fn handing_over(&self) {
+    pub async fn handing_over(&self) {
         let mut released = self.released.subscribe();
         if released.wait_for(|released| *released).await.is_err() {
             std::future::pending::<()>().await;

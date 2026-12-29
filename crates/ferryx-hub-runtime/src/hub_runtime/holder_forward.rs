@@ -83,6 +83,24 @@ pub async fn holder_response_via(
             snapshot: holder_snapshot(route, local).await,
         });
     }
+    // A converse forwarded to the holder waits for the whole turn. Like a local one it is a
+    // reply wait, not in-flight work: this daemon's handover gate ends it with the typed
+    // answer, and the caller asks again with the same request id (the holder joins it).
+    if matches!(request, DaemonRequest::SupervisorConverseV1 { .. }) {
+        let flights = &super::supervisor_ext(state).flights;
+        return tokio::select! {
+            biased;
+            () = flights.handing_over() => {
+                let failure = ferryx_hub::supervisor::transcript::handed_over();
+                Some(DaemonResponse::Error {
+                    message: failure.message.clone(),
+                    code: Some(failure.code.clone()),
+                    details: Some(failure.to_json()),
+                })
+            }
+            answer = respond(route, request) => answer,
+        };
+    }
     respond(route, request).await
 }
 

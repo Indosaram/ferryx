@@ -88,27 +88,82 @@ function jsonPost(body: unknown) {
     : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
 }
 
-async function post(fetchLike: SupervisorFetch, path: string, body?: unknown): Promise<PanelActionResult> {
+/**
+ * The codes a daemon handover answers with while the owner updates: the request was refused before
+ * it ran (or, for a converse, its wait ended with the message stored and the turn going on), so the
+ * same request goes again and nothing runs twice.
+ */
+const HANDOVER_RETRY_CODES: ReadonlySet<string> = new Set([
+  "SUPERVISOR_REPLY_HANDED_OVER",
+  "HANDOVER_BUSY",
+  "DAEMON_DRAINING",
+  "DAEMON_RETIRING",
+]);
+/** As many tries as the desktop app makes (`REPLY_REATTACH_ATTEMPTS`). */
+export const HANDOVER_RETRY_ATTEMPTS = 8;
+
+function refusalCodes(body: Uint8Array | string): string[] {
+  const error = (decode(body) as { error?: { code?: unknown; details?: { code?: unknown } } } | null)?.error;
+  return [error?.code, error?.details?.code].filter((code): code is string => typeof code === "string");
+}
+
+type Sent = { readonly result: PanelActionResult; readonly handover: boolean; readonly unreachable: boolean };
+
+async function postOnce(fetchLike: SupervisorFetch, path: string, body?: unknown): Promise<Sent> {
   try {
     const res = await fetchLike(path, jsonPost(body));
     if (res.status >= 200 && res.status < 300) {
       const reply = parseConverseReply(decode(res.body));
-      return reply ? { ok: true, reply } : { ok: true };
+      return { result: reply ? { ok: true, reply } : { ok: true }, handover: false, unreachable: false };
     }
+    const handover = res.status === 503 && refusalCodes(res.body).some((code) => HANDOVER_RETRY_CODES.has(code));
     return {
-      ok: false,
-      stale: res.status === 409,
-      message:
-        res.status === 403
-          ? "This phone can only view the panel."
-          : res.status === 404
-            ? "This computer doesn't support that yet. Update Ferryx on it."
-            : "That didn't go through.",
+      handover,
+      unreachable: false,
+      result: {
+        ok: false,
+        stale: res.status === 409,
+        message:
+          res.status === 403
+            ? "This phone can only view the panel."
+            : res.status === 404
+              ? "This computer doesn't support that yet. Update Ferryx on it."
+              : "That didn't go through.",
+      },
     };
   } catch {
-    return { ok: false, stale: false, message: "This computer is not reachable right now." };
+    return {
+      result: { ok: false, stale: false, message: "This computer is not reachable right now." },
+      handover: false,
+      unreachable: true,
+    };
   }
 }
+
+/**
+ * One write that rides out a daemon update: a handover refusal sends the same body again after a
+ * bounded backoff. A converse (`sameRequest`, keyed by its requestId) also goes again when the
+ * computer drops the connection mid-update, since the hub joins a repeated id to its one turn.
+ */
+export async function postThroughHandover(
+  fetchLike: SupervisorFetch,
+  path: string,
+  body: unknown,
+  options: { readonly sameRequest: boolean; readonly wait: (attempt: number) => Promise<void> },
+): Promise<PanelActionResult> {
+  let handedOver = false;
+  for (let attempt = 0; ; attempt += 1) {
+    const sent = await postOnce(fetchLike, path, body);
+    handedOver ||= sent.handover;
+    const again = sent.handover || (options.sameRequest && handedOver && sent.unreachable);
+    if (!again || attempt + 1 >= HANDOVER_RETRY_ATTEMPTS) {
+      return again ? { ok: false, stale: false, message: "Ferryx is updating on this computer. Try again in a moment." } : sent.result;
+    }
+    await options.wait(attempt + 1);
+  }
+}
+
+const backoff = (attempt: number) => new Promise<void>((resolve) => setTimeout(resolve, 250 * attempt));
 
 /** One transcript page from `GET /api/v1/supervisor/transcript?cursor=`, the same page the desktop reads. */
 export function transcriptLoaderFor(fetchLike: SupervisorFetch): TranscriptPageLoader {
@@ -148,8 +203,10 @@ export function usePhonePanel(input: {
   readonly scope?: string;
   /** Whether the owner takes a written reply to a decision; an older one does not. */
   readonly decisionReply?: boolean;
+  /** The pause before the next try of a write a daemon update refused; tests resolve it at once. */
+  readonly handoverWait?: (attempt: number) => Promise<void>;
 }): PhonePanel {
-  const { hostId, fetchFor, bus, enabled, scope = "", decisionReply = false } = input;
+  const { hostId, fetchFor, bus, enabled, scope = "", decisionReply = false, handoverWait = backoff } = input;
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
   const [held, setHeld] = useState<Held>(() => emptyHeld(scope));
@@ -222,17 +279,17 @@ export function usePhonePanel(input: {
   }, [enabled, hostId, fetchLike, bus, refresh, refreshTranscript, scope, write]);
 
   const act = useCallback(
-    async (path: string, body?: unknown): Promise<PanelActionResult> => {
+    async (path: string, body?: unknown, sameRequest = false): Promise<PanelActionResult> => {
       // Drawn for another bot: nothing is sent.
       if (scopeRef.current !== scope) return { ok: false, stale: false, message: "You switched bots, so nothing was sent." };
       const current = fetchRef.current;
       if (!current) return { ok: false, stale: false, message: "This computer is not connected right now." };
-      const result = await post(current, path, body);
+      const result = await postThroughHandover(current, path, body, { sameRequest, wait: handoverWait });
       // A stale answer means the card moved on: read the truth again.
       if (result.ok || result.stale) await refresh();
       return result;
     },
-    [refresh, scope],
+    [refresh, scope, handoverWait],
   );
 
   const answerPath = (decision: PanelDecisionTarget) =>
@@ -257,8 +314,10 @@ export function usePhonePanel(input: {
       : {}),
     setPaused: (paused) => act("/api/v1/supervisor/pause", { paused }),
     setLanePaused: (laneKey, paused) => act("/api/v1/supervisor/pause", { laneKey, paused }),
+    // One requestId per message, kept across every try: the hub joins a repeated id to its one
+    // turn and answers the stored reply, so a daemon update never types the message twice.
     converse: (text, mentions) =>
-      act("/api/v1/supervisor/converse", { text, mentions: [...mentions], requestId: globalThis.crypto.randomUUID() }),
+      act("/api/v1/supervisor/converse", { text, mentions: [...mentions], requestId: globalThis.crypto.randomUUID() }, true),
     stop: (sessionRef) => act(`/api/v1/sessions/${encodeURIComponent(sessionRef)}/stop`),
     undo: (actionId) => act(`/api/v1/supervisor/actions/${actionId}/undo`),
     turnOn: () => act("/api/v1/supervisor/start"),

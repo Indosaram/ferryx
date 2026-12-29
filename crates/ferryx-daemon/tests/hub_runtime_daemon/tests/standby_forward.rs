@@ -767,6 +767,48 @@ async fn converse_mentions_and_holder_answers_are_translated() {
     );
 }
 
+/// A converse forwarded to the holder is a reply wait, not in-flight work: while this standby's
+/// handover gate is closed it answers the typed retryable code at once (it never holds the
+/// drain), and once the gate reopens the same request id is forwarded and answered.
+#[tokio::test]
+async fn the_handover_gate_ends_a_forwarded_converse_wait_and_the_same_id_goes_through_after() {
+    let standby = Standby::seeded().await;
+    let server = DaemonServer::new();
+    let converse = DaemonRequest::SupervisorConverseV1 {
+        text: "look".into(),
+        mentions: Vec::new(),
+        request_id: "r-handover".into(),
+        question_id: None,
+        supervisor_id: None,
+    };
+    crate::hub_runtime::release_reply_waits(server.remote_state(), true);
+    let ended = holder_response_via(&standby.route(), server.remote_state(), &converse, false).await;
+    let Some(DaemonResponse::Error { code, details, .. }) = ended else {
+        panic!("{ended:?}")
+    };
+    assert_eq!(
+        code.as_deref(),
+        Some(ferryx_hub::supervisor::transcript::REPLY_HANDED_OVER)
+    );
+    assert_eq!(details.expect("details")["status"], 503, "retryable");
+    assert!(standby.sent().is_empty(), "nothing reached the holder");
+
+    crate::hub_runtime::release_reply_waits(server.remote_state(), false);
+    standby
+        .hosts
+        .replies
+        .lock()
+        .push_back(Ok(json!({ "reply": { "text": "done" } })));
+    let answer = holder_response_via(&standby.route(), server.remote_state(), &converse, false).await;
+    let Some(DaemonResponse::SupervisorConverseV1Ok { value }) = answer else {
+        panic!("{answer:?}")
+    };
+    assert_eq!(value["reply"]["text"], "done");
+    let sent = standby.sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["converse"]["requestId"], "r-handover");
+}
+
 /// The desktop snapshot on a standby: lease fields stay local, the supervisor state is the
 /// holder's, and a later failed read keeps the last view with the reason.
 #[tokio::test]
