@@ -1,4 +1,4 @@
-import { canAskMachine, isMachineOffline, machineLossCount, machineSuccessCount, noteLoginRefusal, noteMachineAnswered, noteMachineFailure, noteMachineInUse, notePaneAnswered, notePaneLoss, sshMachineKey, subscribeMachineContact } from "../lib/machineContact";
+import { canAskMachine, isMachineOffline, machineLossCount, machineRefusalCount, machineSuccessCount, noteLoginRefusal, noteMachineAnswered, noteMachineFailure, noteMachineInUse, notePaneAnswered, notePaneLoss, sshMachineKey, subscribeMachineContact } from "../lib/machineContact";
 import { isPaneEndedByOwner, isRemoteSessionGoneCode } from "../lib/paneContinuity";
 import type { RegisteredProject, TerminalSession } from "../lib/types";
 import { getWorkspaceSnapshot, subscribeWorkspaceSnapshots } from "./workspaceSnapshotCache";
@@ -58,12 +58,13 @@ export function watchSshPaneContact(
     if (asked.get(key) === loss || !canAskMachine(key)) return;
     asked.set(key, loss);
     const successCount = machineSuccessCount(key);
+    const refusalCount = machineRefusalCount(key);
     // What any project of the machine learned since then is newer than this answer.
     const isCurrent = () => !stopped && machineLossCount(key) === loss && machineSuccessCount(key) === successCount;
     listWorktrees(workspaceId).then(() => {
       if (!isCurrent()) return;
       excuseLost(key);
-      noteMachineAnswered(key);
+      noteMachineAnswered(key, loss, refusalCount);
     }, (error: unknown) => {
       noteLoginRefusal(key, error);
       if (!isCurrent()) return;

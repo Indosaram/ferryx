@@ -751,6 +751,7 @@ fn test_p09_outer_budget_covers_all_underlying_phase_budgets() {
             },
             after_sequence: None,
         },
+        workspace_id: None,
     };
     let reattach_timeout = DaemonClient::outer_deadline_for_request(&reattach_req);
     assert!(

@@ -2066,7 +2066,7 @@ impl DaemonServer {
                         Err(e) => daemon_error(e),
                     }
                 }
-                Ok(DaemonRequest::PairedTerminalReattach { descriptor }) => {
+                Ok(DaemonRequest::PairedTerminalReattach { descriptor, workspace_id }) => {
                     // A replacement proxy re-asserts the size this desktop last gave the pane.
                     let geometry = crate::remote::machine_protocol::proxy_backend_id(&descriptor.host_id, &descriptor.target)
                         .ok()
@@ -2074,7 +2074,16 @@ impl DaemonServer {
                     let result = self.terminal_service.paired().get_or_rearm(
                         descriptor, self.terminal_service.output_hub().clone(), self.paired_hosts.clone(), geometry,
                     );
-                    match result {
+                    let recorded = match (&result, workspace_id) {
+                        (Ok((session_id, _)), Some(workspace_id)) if crate::ssh::projects::is_remote(&workspace_id) => {
+                            self.record_target_pane(session_id, &workspace_id).await.map_err(|error| {
+                                tracing::warn!(%session_id, message = %error.message, "Could not record a reattached SSH pane");
+                                crate::paired_host::client::ClientError::local("PAIRED_DESCRIPTOR_STORE_UNAVAILABLE")
+                            })
+                        }
+                        _ => Ok(()),
+                    };
+                    match recorded.and(result) {
                         Ok((session_id, generation)) => DaemonResponse::PairedTerminalReattachOk { session_id, generation },
                         Err(error) => DaemonResponse::PairedHostOperationError { error },
                     }

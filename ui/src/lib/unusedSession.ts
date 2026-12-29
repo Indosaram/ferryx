@@ -94,13 +94,13 @@ async function readSharedLayouts(backendSessionId: string, place: SessionPlace):
   const owner = pairedOwnerOf(project);
   if (!owner) {
     const documents = await Promise.all(keys.map((worktreeKey) => layoutGetCurrent(place.workspaceId, worktreeKey)));
-    return documents.some((document) => document !== null && namesSession(document, backendSessionId));
+    return documents.some((document) => document !== null && namesSession(document, (id) => id === backendSessionId));
   }
   // The owner's document names its own session, never this computer's proxy id for it.
   const ownerSessionId = await invoke<string | null>("cmd_paired_session_owner", { sessionId: backendSessionId });
   if (!ownerSessionId) throw new Error("The owner's session id is not known");
   const documents = await Promise.all(keys.map((worktreeKey) => pairedLayout(owner, worktreeKey)));
-  return documents.some((document) => document !== null && namesSession(document, ownerSessionId));
+  return documents.some((document) => document !== null && namesSession(document, (id) => id === ownerSessionId));
 }
 
 /** Where a worktree is, and every worktree of its project. */
@@ -167,6 +167,11 @@ export async function hasSharedTerminals(
   }
 }
 
+const TERMINAL_OPENS_FROM_LAYOUT_COPY =
+  "This tab's terminal is already running on the server, so Ferryx didn't start another one. It appears here once the tab is up to date.";
+/** How the background service names a pane of an SSH document whose session has no process now. */
+const PENDING_PANE_PREFIX = "ssh-pending:";
+
 function refuseUnlessOlderDaemon(error: unknown): void {
   const { code, message } = toIpcError(error);
   // An older local daemon never says it, so waiting for its answer would keep the worktree shut.
@@ -185,11 +190,15 @@ async function linkedOwner(sshHostId: string): Promise<PairedDaemonProjectAdapte
 
 /**
  * Attaches to a terminal that runs in the worktree of an SSH pane while no pane shows it, such as
- * one whose id was never saved. Null when the machine lists none or has no Ferryx to ask.
- * Rejects with {@link WORKTREE_PANES_UNKNOWN} when it does not say so in time.
+ * one whose id was never saved. Null when the machine lists none or has no Ferryx to ask. One that a
+ * shared document names, or that still waits for its desktop to name it, belongs to another tab.
+ * Rejects with {@link WORKTREE_PANES_UNKNOWN} when the machine does not say so in time, and with
+ * TERMINAL_OPENS_FROM_LAYOUT when the document will show such a terminal in the caller's own tab.
  */
 export async function adoptUnshownTerminal(place: SessionPlace, options: {
   worktreePaths: readonly string[];
+  /** The tab of the pane that asks. */
+  tabId?: string;
   getSessions: () => Readonly<Record<string, TerminalSession>>;
   /** Reserves the terminal for the caller; false when another caller has it. */
   claim: (backendSessionId: string) => boolean;
@@ -204,36 +213,58 @@ export async function adoptUnshownTerminal(place: SessionPlace, options: {
   const ask = async () => {
     await layoutGetCurrent(place.workspaceId, worktreeKey);
     const owner = await linkedOwner(hostId);
-    return owner && { owner, listed: await owner.sessions() };
+    if (!owner) return null;
+    const listed = await owner.sessions();
+    // Read after the list: a terminal that no longer waited for its tab there is named by now.
+    // An older client publishes the workspace-level document only.
+    const [document, workspaceDocument] = await Promise.all(
+      [worktreeKey, undefined].map((key) => layoutGetCurrent(place.workspaceId, key)),
+    );
+    return { owner, listed, document, workspaceDocument };
   };
+  let opensInOwnTab = false;
   try {
     const answer = await withTimeout(ask(), WORKTREE_PANES_TIMEOUT_MS, "Terminal list read");
     if (!answer) return null;
-    const { owner, listed: { sessions, completeness } } = answer;
+    const { owner, listed: { sessions, completeness }, document, workspaceDocument } = answer;
+    const ownTab = document && { ...document, tabs: document.tabs.filter((tab) => tab.id === options.tabId) };
+    // Nothing is taken before each terminal this tab may be waiting for was looked at.
+    const tabWaits = ownTab !== null && namesSession(ownTab, (id) => id !== "" && !isShownInPane(id, options.getSessions()));
+    let free: SpawnTerminalResult | null = null;
     const rows = ownerLayoutSessions(sessions, worktreeKey, project.repoRoot, worktreePath, options.worktreePaths);
     for (const [index, row] of rows.entries()) {
       if (!row.inWorktree || !row.running || row.background) continue;
-      const { target, cwd, cols, rows: lines } = sessions[index];
-      const sessionId = await pairedTerminalReattach({ ...owner.context, target });
-      if (isShownInPane(sessionId, options.getSessions()) || !options.claim(sessionId)) continue;
-      const incarnation = (await describeTerminal(sessionId))?.incarnation ?? null;
-      return {
+      const { target, cwd, cols, rows: lines, continuity } = sessions[index];
+      if (continuity?.awaitsTabIn) continue;
+      const sessionId = await pairedTerminalReattach({ ...owner.context, target }, place.workspaceId);
+      if (isShownInPane(sessionId, options.getSessions())) continue;
+      const names = (shared: SharedLayout | null) => shared !== null && namesSession(shared, (id) => id === sessionId
+        || (id.startsWith(PENDING_PANE_PREFIX) && [row.sessionId, row.recoveredFrom].some((pane) => pane && id.endsWith(pane))));
+      opensInOwnTab ||= names(ownTab);
+      if (names(document) || names(workspaceDocument) || free || !options.claim(sessionId)) continue;
+      free = {
         sessionId, daemonEpoch: target.daemonEpoch,
-        session: { sessionId, cwd: cwd.startsWith("/") ? cwd : null, cols, rows: lines, running: true, incarnation },
+        session: { sessionId, cwd: cwd.startsWith("/") ? cwd : null, cols, rows: lines, running: true, incarnation: null },
       };
+      if (!tabWaits) break;
+    }
+    if (free && !opensInOwnTab) {
+      const incarnation = (await describeTerminal(free.sessionId))?.incarnation ?? null;
+      return { ...free, session: { ...free.session, incarnation } };
     }
     if (completeness !== "complete") throw new Error("The machine could not list all its terminals");
-    return null;
   } catch (error) {
     refuseUnlessOlderDaemon(error);
     return null;
   }
+  if (opensInOwnTab) throw { code: "TERMINAL_OPENS_FROM_LAYOUT", message: TERMINAL_OPENS_FROM_LAYOUT_COPY };
+  return null;
 }
 
-function namesSession(document: SharedLayout, backendSessionId: string): boolean {
+function namesSession(document: SharedLayout, isSession: (backendSessionId: string) => boolean): boolean {
   let named = false;
   for (const tab of document.tabs) {
-    if (tab.paneTree) forEachSharedLeaf(tab.paneTree, (leaf) => { named ||= leaf.backendSessionId === backendSessionId; });
+    if (tab.paneTree) forEachSharedLeaf(tab.paneTree, (leaf) => { named ||= isSession(leaf.backendSessionId); });
   }
   return named;
 }

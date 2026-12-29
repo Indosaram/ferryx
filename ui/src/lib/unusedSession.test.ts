@@ -197,14 +197,46 @@ describe("closeUnusedSession", () => {
         vi.mocked(layoutGetCurrent).mockResolvedValue(layout(null));
         setEffectiveProjects([{ workspaceId: sshWorkspace, repoRoot: "/repo", target: { kind: "ssh", hostId: "server" } }]);
       }
-      const adopt = (shown: Record<string, TerminalSession> = {}) => adoptUnshownTerminal(
+      const adopt = (shown: Record<string, TerminalSession> = {}, tabId?: string) => adoptUnshownTerminal(
         { workspaceId: sshWorkspace, worktree: null, worktreePath: "/repo" },
-        { worktreePaths: ["/repo"], getSessions: () => shown, claim: () => true },
+        { worktreePaths: ["/repo"], tabId, getSessions: () => shown, claim: () => true },
       );
+      /** The documents as another desktop left them when the terminals had been listed. */
+      function publishAfterListing(documents: { worktree?: string; workspace?: string }) {
+        vi.mocked(layoutGetCurrent).mockImplementation(async (_workspaceId, worktreeKey) => {
+          const hasListed = ipc.invoke.mock.calls.some(([, args]) => args?.request?.operation?.kind === "sessions");
+          return layout((hasListed && (worktreeKey ? documents.worktree : documents.workspace)) || null);
+        });
+      }
 
       it("attaches to a terminal of the worktree that no pane shows", async () => {
         connect(listed);
         await expect(adopt()).resolves.toMatchObject({ sessionId: "daemon-session:here", daemonEpoch: "7", session: { cwd: "/repo", running: true, incarnation: "life" } });
+        expect(ipc.invoke).toHaveBeenCalledWith("cmd_paired_terminal_reattach", expect.objectContaining({ workspaceId: sshWorkspace }));
+      });
+
+      it.each([
+        ["worktree", "daemon-session:here"],
+        ["workspace", "daemon-session:here"],
+        ["worktree", `ssh-pending:${hostId.length}:${hostId}here`],
+      ])("leaves a terminal to the tab another desktop just gave it in the %s document (%s)", async (document, pane) => {
+        connect(listed);
+        publishAfterListing({ [document]: pane });
+        await expect(adopt({}, "mine")).resolves.toBeNull();
+      });
+
+      it("leaves a terminal alone that waits for its desktop to give it a tab", async () => {
+        connect({ ...listed, sessions: [{ ...here, continuity: { state: "none", owned: true, awaitsTabIn: "project-a" } }] });
+        await expect(adopt()).resolves.toBeNull();
+        expect(ipc.invoke).not.toHaveBeenCalledWith("cmd_paired_terminal_reattach", expect.anything());
+      });
+
+      it("opens nothing when the document shows a running terminal in the pane's own tab", async () => {
+        connect({ ...listed, sessions: [{ id: "unshown", cwd: "/repo" }, here] });
+        publishAfterListing({ worktree: "daemon-session:here" });
+        await expect(adopt({}, "tab")).rejects.toMatchObject({
+          code: "TERMINAL_OPENS_FROM_LAYOUT", message: expect.stringContaining("already running on the server"),
+        });
       });
 
       it("leaves a terminal alone that a pane shows", async () => {
@@ -224,6 +256,13 @@ describe("closeUnusedSession", () => {
         connect(listed);
         vi.mocked(layoutGetCurrent).mockRejectedValue({ code: "MACHINE_SERVICE_UNAVAILABLE", message: "" });
         await expect(adopt()).rejects.toMatchObject({ code: "WORKTREE_PANES_UNKNOWN" });
+        connect(listed);
+        vi.mocked(layoutGetCurrent).mockImplementation(async (_workspaceId, worktreeKey) => {
+          if (worktreeKey) return layout(null);
+          throw { code: "TIMEOUT", message: "" };
+        });
+        await expect(adopt()).rejects.toMatchObject({ code: "WORKTREE_PANES_UNKNOWN" });
+        expect(ipc.invoke).not.toHaveBeenCalledWith("cmd_paired_terminal_reattach", expect.anything());
       });
     });
 

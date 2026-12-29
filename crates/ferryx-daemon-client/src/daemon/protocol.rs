@@ -1421,8 +1421,13 @@ pub enum DaemonRequest {
     PairedHostPlatformList,
     /// Gated by `pairedHostRouteV1`; an older daemon never receives it.
     PairedHostRouteList,
+    #[serde(rename_all = "camelCase")]
     PairedTerminalReattach {
         descriptor: crate::terminal::paired_daemon::Descriptor,
+        /// The `ssh:` project the pane is shown in, to be recorded as one of its panes. Absent
+        /// from an older client and for any other pane; an older daemon ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<String>,
     },
     PairedTerminalDetach {
         session_id: String,

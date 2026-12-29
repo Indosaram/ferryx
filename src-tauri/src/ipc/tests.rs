@@ -3665,7 +3665,7 @@ async fn test_p13_attach_routes_through_descriptor_and_reinstalls_proxy() {
                                 DaemonResponse::PairedTerminalDescriptorOk { descriptor: None }
                             }
                         }
-                        DaemonRequest::PairedTerminalReattach { descriptor } => {
+                        DaemonRequest::PairedTerminalReattach { descriptor, .. } => {
                             assert_eq!(descriptor.host_id, "host-p13");
                             // The UI cursor belongs to the local hub, never to the host.
                             assert_eq!(descriptor.after_sequence, None);

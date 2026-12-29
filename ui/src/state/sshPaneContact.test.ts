@@ -281,6 +281,21 @@ it("keeps a refused login when a request sent before it succeeds late", () => {
   expect(canAskMachine(key)).toBe(true);
 });
 
+it("keeps a login refused while the machine was being asked", async () => {
+  const listing = deferred<unknown>();
+  listWorktrees.mockReturnValue(listing.promise);
+  stop = watchSshPaneContact(() => [project], listWorktrees);
+  const key = sshMachineKey("build");
+  show("connected");
+  show("reconnecting");
+  show();
+  expect(listWorktrees).toHaveBeenCalledTimes(1);
+  noteMachineFailure(key, { code: "IO_ERROR", message: "failed", details: { exitCode: 255, stderr: "Permission denied (publickey)." } });
+  listing.resolve([]);
+  await listing.promise;
+  expect(canAskMachine(key)).toBe(false);
+});
+
 it("remembers a refused login that is told only after a newer loss", async () => {
   const listing = deferred<unknown>();
   listWorktrees.mockReturnValue(listing.promise);

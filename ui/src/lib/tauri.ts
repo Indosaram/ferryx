@@ -1353,13 +1353,16 @@ export async function retryTerminalRemoteSession(sessionId: string): Promise<
   return invokeCommand("cmd_terminal_remote_retry", { sessionId });
 }
 
-/** Adopts an existing host PTY as a local paired proxy; returns the proxy session id. Never spawns. */
+/**
+ * Adopts an existing host PTY as a local paired proxy; returns the proxy session id. Never spawns.
+ * `workspaceId` is the SSH project the terminal is shown in, which then lists it among its panes.
+ */
 export async function pairedTerminalReattach(descriptor: {
   hostId: string;
   generation: string;
   target: { machineId: string; daemonEpoch: string; sessionId: string };
-}): Promise<string> {
-  return invokeCommand<string>("cmd_paired_terminal_reattach", { descriptor });
+}, workspaceId?: string): Promise<string> {
+  return invokeCommand<string>("cmd_paired_terminal_reattach", { descriptor, ...(workspaceId ? { workspaceId } : {}) });
 }
 
 /**

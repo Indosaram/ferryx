@@ -2932,6 +2932,8 @@ function WorkspaceApp({
         dispatch: dispatchWorkspaceAction,
         adopt: (pane, claim) => adoptUnshownTerminal(pane, {
           worktreePaths: stateRef.current.worktrees.map((worktree) => worktree.path),
+          tabId: Object.entries(stateRef.current.layout.layoutsByTabId)
+            .find(([, tab]) => Object.values(tab.sessionIdsByLeafId).includes(sessionId))?.[0],
           getSessions: () => stateRef.current.sessions,
           claim,
         }),

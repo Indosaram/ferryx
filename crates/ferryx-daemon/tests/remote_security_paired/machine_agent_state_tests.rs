@@ -18,6 +18,7 @@ use crate::terminal::{
     output_hub::TerminalOutputHub,
     paired_daemon::{Descriptor, Proxy},
 };
+use ferryx_remote_gateway::machine_backend::AsMachineDaemonBackend as _;
 use std::{path::Path, sync::Arc, time::Duration};
 
 struct TestSink {
@@ -2011,7 +2012,9 @@ async fn send_request(
     let mut line = String::new();
     let mut reader = tokio::io::BufReader::new(read_half);
     tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line)).await??;
+    // Its task holds the server, which the caller may be about to replace.
     serving.abort();
+    let _ = serving.await;
     Ok(serde_json::from_str(line.trim())?)
 }
 
@@ -2970,7 +2973,7 @@ async fn removing_an_ssh_project_detaches_a_pane_the_target_opened() {
 /// is closed on the target, whoever holds control, and no record of the pane stays behind.
 async fn assert_removal_leaves_running(
     fixture: &Fixture,
-    viewer: DaemonServer,
+    viewer: Arc<DaemonServer>,
     viewer_root: &Path,
     workspace: &Path,
     pane: &str,
@@ -2988,6 +2991,13 @@ async fn assert_removal_leaves_running(
     drop(viewer);
     let (restarted, ssh_id) = ssh_desktop(fixture, viewer_root, workspace);
     let sessions = restarted.session_service();
+    // So is the link to the project, whose pane list names the pane.
+    let listed = Arc::clone(sessions)
+        .as_machine_daemon_backend()
+        .workspace_panes(&ssh_id)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert!(listed.iter().any(|row| row.id == pane));
     sessions
         .handle_unregister_workspace(&ssh_id)
         .await
@@ -3011,8 +3021,9 @@ async fn assert_removal_leaves_running(
 }
 
 /// Two desktops on one target: the first creates a session, the second shows it and then removes
-/// its project. `first_in_control` decides whose control the target sees at that moment.
-async fn removal_of_another_desktops_session(first_in_control: bool) {
+/// its project. `first_in_control` decides whose control the target sees at that moment; `reattached`,
+/// whether the second attaches to the session itself or finds it in the shared layout.
+async fn removal_of_another_desktops_session(first_in_control: bool, reattached: bool) {
     let root = tempfile::tempdir().unwrap();
     let workspace = ssh_target_project(root.path());
     let fixture = Fixture::new(root.path()).await.unwrap();
@@ -3053,6 +3064,12 @@ async fn removal_of_another_desktops_session(first_in_control: bool) {
             anyhow::bail!("expected a session, got {:?}", created.result);
         };
         let running = session.target.session_id.clone();
+        let descriptor = Descriptor {
+            host_id: host.host_id.clone(),
+            generation: host.generation,
+            target: session.target,
+            after_sequence: None,
+        };
         let target = fixture.host.session_service();
         target
             .put_layout_for(&remote_id, None, 0, one_leaf(&running))
@@ -3061,12 +3078,25 @@ async fn removal_of_another_desktops_session(first_in_control: bool) {
 
         let viewer_root = root.path().join("viewer");
         let (viewer, ssh_id) = ssh_desktop(&fixture, &viewer_root, &workspace);
-        let shown = viewer
-            .session_service()
-            .read_layout(&ssh_id, None)
-            .await
-            .expect("a linked machine");
-        let pane = leaf_session(&shown).to_owned();
+        let viewer = Arc::new(viewer);
+        let pane = if reattached {
+            // An older client does not name the project, and nothing is recorded for it.
+            let unnamed = reattach(&viewer, descriptor.clone(), None).await?;
+            assert!(viewer
+                .session_service()
+                .durable_ssh_panes_for_test()
+                .is_empty());
+            let named = reattach(&viewer, descriptor, Some(ssh_id.clone())).await?;
+            assert_eq!(unnamed, named);
+            named
+        } else {
+            let shown = viewer
+                .session_service()
+                .read_layout(&ssh_id, None)
+                .await
+                .expect("a linked machine");
+            leaf_session(&shown).to_owned()
+        };
         // With no reservation the target takes the creating device to be in control, which is
         // the paired device here: its bare close would be accepted.
         let _other = if first_in_control {
@@ -3102,12 +3132,33 @@ async fn removal_of_another_desktops_session(first_in_control: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ssh_project_removal_passes_over_a_session_another_desktop_controls() {
-    removal_of_another_desktops_session(true).await;
+    removal_of_another_desktops_session(true, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ssh_project_removal_never_ends_a_session_it_did_not_create() {
-    removal_of_another_desktops_session(false).await;
+    removal_of_another_desktops_session(false, false).await;
+}
+
+/// The project of a pane the desktop attached to itself outlives a restart of its daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reattached_ssh_pane_stays_with_its_project_after_a_restart() {
+    removal_of_another_desktops_session(false, true).await;
+}
+
+async fn reattach(
+    server: &Arc<DaemonServer>,
+    descriptor: Descriptor,
+    workspace_id: Option<String>,
+) -> anyhow::Result<String> {
+    let request = DaemonRequest::PairedTerminalReattach {
+        descriptor,
+        workspace_id,
+    };
+    match send_request(server, request).await? {
+        DaemonResponse::PairedTerminalReattachOk { session_id, .. } => Ok(session_id),
+        other => anyhow::bail!("the reattach was answered {other:?}"),
+    }
 }
 
 /// The target restored a session, which makes it open to a bare close from any paired client.
@@ -3142,7 +3193,7 @@ async fn ssh_project_removal_leaves_a_restored_session_of_another_desktop_runnin
 
         assert_removal_leaves_running(
             &fixture,
-            viewer,
+            Arc::new(viewer),
             &viewer_root,
             &workspace,
             &pane,

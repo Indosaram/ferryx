@@ -865,9 +865,30 @@ impl DaemonSessionService {
             self.abandon_ssh_proxy(&id).await;
             return Err(IpcError::internal(error));
         }
+        self.record_ssh_pane_project(&id, workspace_id).await?;
+        self.record_desktop_geometry(&id, session.cols, session.rows);
+        Ok(id)
+    }
+
+    /// Records a pane that was attached to a running target session as one of the `ssh:` project
+    /// `workspace_id`, so that a restarted daemon still knows both.
+    pub(super) async fn record_target_pane(
+        &self,
+        id: &str,
+        workspace_id: &str,
+    ) -> Result<(), IpcError> {
+        self.terminal_service
+            .paired()
+            .persist_descriptors()
+            .await
+            .map_err(IpcError::internal)?;
+        self.record_ssh_pane_project(id, workspace_id).await
+    }
+
+    async fn record_ssh_pane_project(&self, id: &str, workspace_id: &str) -> Result<(), IpcError> {
         let (panes, pane, workspace) = (
             self.paired_ssh_panes_path(),
-            id.clone(),
+            id.to_owned(),
             workspace_id.to_owned(),
         );
         let adopted = self.adopted_ssh_panes_path();
@@ -883,13 +904,9 @@ impl DaemonSessionService {
             record().map_err(IpcError::internal)
         })
         .await?;
-        self.session_router.register_workspace(
-            &id,
-            workspace_id,
-            Some(self.ssh_store_path.clone()),
-        );
-        self.record_desktop_geometry(&id, session.cols, session.rows);
-        Ok(id)
+        self.session_router
+            .register_workspace(id, workspace_id, Some(self.ssh_store_path.clone()));
+        Ok(())
     }
 
     /// Turns a document the target answered with into the local one and keeps it for when the

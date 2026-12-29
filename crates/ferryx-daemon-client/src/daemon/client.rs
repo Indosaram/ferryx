@@ -3279,9 +3279,22 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         descriptor: crate::terminal::paired_daemon::Descriptor,
     ) -> Result<(String, crate::scoped_contracts::Epoch), crate::paired_host::client::ClientError>
     {
+        self.paired_terminal_reattach_in(descriptor, None).await
+    }
+
+    /// [`Self::paired_terminal_reattach`], recording the pane for the `ssh:` project it is shown in.
+    pub async fn paired_terminal_reattach_in(
+        &self,
+        descriptor: crate::terminal::paired_daemon::Descriptor,
+        workspace_id: Option<String>,
+    ) -> Result<(String, crate::scoped_contracts::Epoch), crate::paired_host::client::ClientError>
+    {
         use crate::paired_host::client::ClientError;
         match self
-            .paired_host_request(DaemonRequest::PairedTerminalReattach { descriptor })
+            .paired_host_request(DaemonRequest::PairedTerminalReattach {
+                descriptor,
+                workspace_id,
+            })
             .await
             .map_err(|e| ClientError::local(&e.code))?
         {
