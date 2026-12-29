@@ -58,6 +58,23 @@ function withHeldRows(workspaceId: string, listed: readonly Worktree[]): Worktre
   return [...listed, ...snapshot.worktrees.filter((row) => !listedPaths.has(canonicalPath(row.path)) && held.has(canonicalPath(row.path)))];
 }
 
+/** Lists an SSH project and records what the answer, or its absence, says about the machine. */
+async function listSshProject(
+  services: InactiveProjectWorktreeServices,
+  project: RegisteredProject,
+  hostId: string,
+): Promise<{ worktrees: Worktree[] } | { error: unknown }> {
+  try {
+    const listed = await services.listWorktrees(project.workspaceId);
+    noteMachineAnswered(sshMachineKey(hostId));
+    return { worktrees: sshProjectWorktrees(project, listed) };
+  } catch (error) {
+    switchDebug("inactive-worktrees.error", { workspaceId: project.workspaceId, error: String(error) });
+    noteMachineFailure(sshMachineKey(hostId), error);
+    return { error };
+  }
+}
+
 function describeListingError(error: unknown): string {
   if (error && typeof error === "object" && typeof (error as { message?: unknown }).message === "string") {
     return (error as { message: string }).message;
@@ -288,18 +305,13 @@ export function useInactiveProjectWorktrees(
               unlistedIds.add(project.workspaceId);
               return [project.workspaceId, [plainRootWorktree(project)]] as const;
             }
-            try {
-              const listed = await services.listWorktrees(project.workspaceId);
-              noteMachineAnswered(sshMachineKey(project.target.hostId));
-              listedIds.push(project.workspaceId);
-              const worktrees = sshProjectWorktrees(project, listed);
-              return [project.workspaceId, worktrees] as const;
-            } catch (error) {
-              switchDebug("inactive-worktrees.error", { workspaceId: project.workspaceId, error: String(error) });
-              noteMachineFailure(sshMachineKey(project.target.hostId), error);
-              listingFailures.push({ project, error });
+            const outcome = await listSshProject(services, project, project.target.hostId);
+            if ("error" in outcome) {
+              listingFailures.push({ project, error: outcome.error });
               return [project.workspaceId, null] as const;
             }
+            listedIds.push(project.workspaceId);
+            return [project.workspaceId, outcome.worktrees] as const;
           }
           let registrationSucceeded = false;
           try {
@@ -424,16 +436,15 @@ export function useInactiveProjectWorktrees(
         const key = sshMachineKey(target.hostId);
         if ((returnedKey !== null && key !== returnedKey) || !worktreeListingFailureStore.getState()[workspaceId]) continue;
         asking.add(workspaceId);
-        void servicesRef.current.listWorktrees(workspaceId).then((listed) => {
+        void listSshProject(servicesRef.current, project, target.hostId).then((outcome) => {
           if (stopped) return;
-          noteMachineAnswered(key);
+          if ("error" in outcome) {
+            const message = describeListingError(outcome.error);
+            updateListingFailures((current) => current[workspaceId] === message ? current : { ...current, [workspaceId]: message });
+            return;
+          }
           updateListingFailures((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== workspaceId)));
-          setWorktreesByProject((current) => ({ ...current, [workspaceId]: withHeldRows(workspaceId, sshProjectWorktrees(project, listed)) }));
-        }).catch((error: unknown) => {
-          if (stopped) return;
-          noteMachineFailure(key, error);
-          const message = describeListingError(error);
-          updateListingFailures((current) => current[workspaceId] === message ? current : { ...current, [workspaceId]: message });
+          setWorktreesByProject((current) => ({ ...current, [workspaceId]: withHeldRows(workspaceId, outcome.worktrees) }));
         }).finally(() => asking.delete(workspaceId));
       }
     };

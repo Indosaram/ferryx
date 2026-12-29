@@ -89,14 +89,6 @@ pub async fn put(
         Err(ViewPutError::Conflict(view)) => {
             response(409, serde_json::json!({"view": view, "conflict": true}))
         }
-        Err(ViewPutError::HubOwnsOrder(view)) => response(
-            409,
-            serde_json::json!({
-                "view": view,
-                "conflict": false,
-                "code": crate::daemon::protocol::HUB_OWNS_ORDER,
-            }),
-        ),
         Err(ViewPutError::Invalid) => failure("INVALID_REQUEST", &id),
         Err(ViewPutError::Unavailable) => failure("MACHINE_SERVICE_UNAVAILABLE", &id),
     }

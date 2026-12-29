@@ -59,8 +59,6 @@ pub enum ViewPutError {
     Invalid,
     /// The base revision is stale; carries the stored document.
     Conflict(WorkspaceView),
-    /// The write names an order the supervisor hub owns; carries the stored document.
-    HubOwnsOrder(WorkspaceView),
     /// The write could not be saved, so the stored document is unchanged. Retryable.
     Unavailable,
 }

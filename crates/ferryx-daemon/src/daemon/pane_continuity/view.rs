@@ -300,7 +300,7 @@ impl WorkspaceViewService {
                 }
                 let mut next = current.clone();
                 if let Some(order) = worktree_order {
-                    next.worktree_order = Some(order);
+                    next.worktree_order = order;
                 }
                 let now = now_ms();
                 for mark in &mut next.marks {

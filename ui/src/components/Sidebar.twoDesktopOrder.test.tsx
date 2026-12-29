@@ -18,6 +18,8 @@ type DragEvent = { active: { data: { current: DragData } }; over: { data: { curr
 
 const dndHarness = vi.hoisted(() => ({
   props: null as null | { onDragStart?: (event: Omit<DragEvent, "over">) => void; onDragEnd?: (event: DragEvent) => void },
+  /** What each rendered row hands to a drag, by path. */
+  rows: new Map<string, DragData>(),
 }));
 
 vi.mock("@dnd-kit/core", async (importOriginal) => {
@@ -43,10 +45,13 @@ vi.mock("@dnd-kit/sortable", async (importOriginal) => {
     ...original,
     SortableContext: ({ children }: { children: ReactNode }) => children,
     sortableKeyboardCoordinates: vi.fn(),
-    useSortable: (args: { id: string }) => ({
-      setNodeRef: vi.fn(), setActivatorNodeRef: vi.fn(), attributes: { "data-sortable-id": args.id },
-      listeners: {}, transform: null, transition: undefined, isDragging: false,
-    }),
+    useSortable: (args: { id: string; data?: DragData }) => {
+      if (args.data?.type === "sidebar-worktree") dndHarness.rows.set(args.data.worktreePath, args.data);
+      return {
+        setNodeRef: vi.fn(), setActivatorNodeRef: vi.fn(), attributes: { "data-sortable-id": args.id },
+        listeners: {}, transform: null, transition: undefined, isDragging: false,
+      };
+    },
   };
 });
 
@@ -55,11 +60,13 @@ import { Sidebar } from "./Sidebar";
 const row = (path: string, branch: string): Worktree => ({
   path, head: branch, branch, bare: false, detached: false, locked: null, prunable: null,
 });
+// A machine lists its own checkout too; the sidebar adds the row when a listing lacks it.
+const main = row("/srv/repo", "main");
 const one = row("/srv/repo-one", "one");
 const two = row("/srv/repo-two", "two");
 const keyOf = (worktree: Worktree) => ownerRowKey(worktree, "/srv/repo");
-const ONE_TWO = [keyOf(one), keyOf(two)];
-const TWO_ONE = [keyOf(two), keyOf(one)];
+const ONE_TWO = [keyOf(main), keyOf(one), keyOf(two)];
+const TWO_ONE = [keyOf(main), keyOf(two), keyOf(one)];
 
 const remote = { repoRoot: "/srv/repo", gitRoot: "/srv/repo", gitRemote: "git@example.com:me/repo.git" };
 const local: RegisteredProject = { workspaceId: "repo", repoRoot: "/home/me/repo", gitRoot: "/home/me/repo", gitRemote: remote.gitRemote };
@@ -86,8 +93,8 @@ function Desktop({ setup, hub, initial }: { setup: Setup; hub: ReturnType<typeof
   return (
     <Sidebar
       projects={setup.projects} activeProjectId={primary.workspaceId}
-      worktrees={alone ? [one, two] : [row(primary.repoRoot, "main")]}
-      inactiveProjectWorktrees={alone ? {} : { [setup.member.workspaceId]: [one, two] }}
+      worktrees={alone ? [main, one, two] : [row(primary.repoRoot, "main")]}
+      inactiveProjectWorktrees={alone ? {} : { [setup.member.workspaceId]: [main, one, two] }}
       agents={[]} activePath="" onSelectWorktree={vi.fn()} onCreateWorktree={vi.fn()}
       laneOrder={lane.laneOrder} laneLifecycles={lane.laneLifecycles}
       onRefreshLaneOrder={async () => setLane(sidebarLaneState(await hub.transport.read()))}
@@ -99,19 +106,14 @@ function Desktop({ setup, hub, initial }: { setup: Setup; hub: ReturnType<typeof
 function shown(): string[] {
   return [...document.querySelectorAll("[data-shortcut-worktree-path]")]
     .map((element) => element.getAttribute("data-shortcut-worktree-path"))
-    .flatMap((path) => (path === one.path ? [keyOf(one)] : path === two.path ? [keyOf(two)] : []));
+    .flatMap((path) => [main, one, two].filter((worktree) => worktree.path === path).map(keyOf));
 }
 
-/** Drops the upper of the two rows of the first desktop onto the lower one. */
-async function dragUpperDown(setup: Setup) {
-  const primary = setup.projects[0].workspaceId;
-  const upperIsOne = shown()[0] === keyOf(one);
-  const dataOf = (worktree: Worktree): DragData => ({
-    type: "sidebar-worktree", workspaceId: primary, worktreePath: worktree.path,
-    ...(primary === setup.member.workspaceId ? {} : { rowWorkspaceId: setup.member.workspaceId }),
-  });
-  const active = { data: { current: dataOf(upperIsOne ? one : two) } };
-  const over = { data: { current: dataOf(upperIsOne ? two : one) } };
+/** Drops the upper of the first desktop's rows "one" and "two" onto the lower one. */
+async function dragUpperDown() {
+  const upperIsOne = shown().indexOf(keyOf(one)) < shown().indexOf(keyOf(two));
+  const active = { data: { current: dndHarness.rows.get((upperIsOne ? one : two).path)! } };
+  const over = { data: { current: dndHarness.rows.get((upperIsOne ? two : one).path)! } };
   await act(async () => {
     dndHarness.props!.onDragStart!({ active });
     dndHarness.props!.onDragEnd!({ active, over });
@@ -142,7 +144,7 @@ async function open(setup: Setup, lanes: Lane = NO_LANES, stored = ONE_TWO, expe
     }) }]);
     second.follow([owner.owner]);
     await Promise.all([workspaceViewStore, second].map((store) =>
-      whenViews(store, () => store.getSnapshot().orders[id] !== undefined)));
+      whenViews(store, () => store.getSnapshot().views[id] !== undefined)));
   });
   expect(shown()).toEqual(expected);
   return { id, owner, gate, hub };
@@ -165,13 +167,14 @@ afterEach(() => {
   setLaneLifecycleTransport(null);
   remoteHostStore.reset();
   dndHarness.props = null;
+  dndHarness.rows.clear();
 });
 
 describe.each(setups)("worktree order of $name on two desktops", (setup) => {
   it("follows each desktop's drag in turn", async () => {
     const { id, owner } = await open(setup);
     for (let turn = 0; turn < 2; turn += 1) {
-      await dragUpperDown(setup);
+      await dragUpperDown();
       await act(() => whenViews(second, () => sameOrder(second.getSnapshot().orders[id], TWO_ONE)));
       expect(owner.view.worktreeOrder).toEqual(TWO_ONE);
       expect(shown()).toEqual(TWO_ONE);
@@ -188,7 +191,7 @@ describe.each(setups)("worktree order of $name on two desktops", (setup) => {
   it("keeps an order the owner could not be reached for, and sends it with the owner's next answer", async () => {
     const { owner, gate } = await open(setup);
     gate.fail = { code: "MACHINE_SERVICE_UNAVAILABLE", message: "offline", details: {} };
-    await dragUpperDown(setup);
+    await dragUpperDown();
     expect(shown()).toEqual(TWO_ONE);
     expect(screen.getByRole("alert")).toHaveTextContent("The displayed order is temporary.");
     expect(owner.view.worktreeOrder).toEqual(ONE_TWO);
@@ -203,10 +206,29 @@ describe.each(setups)("worktree order of $name on two desktops", (setup) => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("says so when the owner refuses an order that was sent late", async () => {
+    const { owner, gate } = await open(setup);
+    gate.fail = { code: "MACHINE_SERVICE_UNAVAILABLE", message: "offline", details: {} };
+    await dragUpperDown();
+
+    gate.fail = { code: "INVALID_REQUEST", message: "refused", details: {} };
+    await act(async () => {
+      owner.change({ marks: [] });
+      await whenViews(workspaceViewStore, () => workspaceViewStore.getSnapshot().refusedOrder);
+    });
+    expect(screen.getByRole("alert").textContent).toBe("Could not save worktree order.");
+    expect(shown()).toEqual(ONE_TWO);
+
+    gate.fail = null;
+    await dragUpperDown();
+    expect(owner.view.worktreeOrder).toEqual(TWO_ONE);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("goes back to the owner's order when the owner refuses the drag", async () => {
     const { owner, gate } = await open(setup);
     gate.fail = { code: "INVALID_REQUEST", message: "refused", details: {} };
-    await dragUpperDown(setup);
+    await dragUpperDown();
 
     expect(screen.getByRole("alert")).toHaveTextContent("Could not save worktree order.");
     expect(shown()).toEqual(ONE_TWO);
@@ -214,20 +236,11 @@ describe.each(setups)("worktree order of $name on two desktops", (setup) => {
   });
 });
 
-it("gives a lone project's order to its owner only, and to the hub when the owner's hub holds it", async () => {
-  const setup = setups[1];
-  const { owner, hub } = await open(setup);
-  await dragUpperDown(setup);
+it("gives a lone project's order to its owner only", async () => {
+  const { owner, hub } = await open(setups[1]);
+  await dragUpperDown();
   expect(owner.writes).toHaveLength(1);
   expect(hub.reorderCalls).toEqual([]);
-
-  await act(async () => {
-    owner.change({ worktreeOrder: undefined });
-    await whenViews(workspaceViewStore, () => workspaceViewStore.getSnapshot().views[setup.member.workspaceId]?.worktreeOrder === undefined);
-  });
-  await dragUpperDown(setup);
-  expect(owner.writes).toHaveLength(1);
-  expect(hub.reorderCalls).toHaveLength(1);
 });
 
 const laneKey = (setup: Setup, worktree: Worktree) => worktreeLifecycleKey(worktree, setup.member.workspaceId);
@@ -237,19 +250,19 @@ it.each([setups[0], setups[1]])("keeps two desktops of $name together after one 
   const { id, owner } = await open(setup, {
     laneOrder: { [setup.member.workspaceId]: [pinned] }, laneLifecycles: { [pinned]: { state: "active", pullRequest: null } },
   });
-  await dragUpperDown(setup);
+  await dragUpperDown();
   await act(() => whenViews(second, () => sameOrder(second.getSnapshot().orders[id], TWO_ONE)));
   expect(owner.view.worktreeOrder).toEqual(TWO_ONE);
   expect(shown()).toEqual(TWO_ONE);
 });
 
 it.each([setups[0], setups[1]])("keeps a drag between two pinned rows of $name", async (setup) => {
-  const keys = [laneKey(setup, one), laneKey(setup, two)];
+  const keys = [main, one, two].map((worktree) => laneKey(setup, worktree));
   const { owner } = await open(setup, {
     laneOrder: { [setup.member.workspaceId]: keys },
     laneLifecycles: Object.fromEntries(keys.map((key) => [key, { state: "pinned" as const, pullRequest: null }])),
   });
-  await dragUpperDown(setup);
+  await dragUpperDown();
   expect(owner.view.worktreeOrder).toEqual(TWO_ONE);
   expect(shown()).toEqual(TWO_ONE);
 });
@@ -257,7 +270,7 @@ it.each([setups[0], setups[1]])("keeps a drag between two pinned rows of $name",
 it("copies a hub's order into an empty owner document once", async () => {
   const setup = setups[0];
   const id = setup.member.workspaceId;
-  const lanes = { laneOrder: { [id]: [laneKey(setup, two), laneKey(setup, one)] }, laneLifecycles: {} };
+  const lanes = { laneOrder: { [id]: [main, two, one].map((worktree) => laneKey(setup, worktree)) }, laneLifecycles: {} };
   const { owner } = await open(setup, lanes, [], TWO_ONE);
   await act(() => whenViews(second, () => sameOrder(second.getSnapshot().orders[id], TWO_ONE)));
   expect(owner.writes).toHaveLength(1);
@@ -282,25 +295,25 @@ it("sends a drag beside a pinned row made before the owner's first answer", asyn
     read: async (after) => { await reachable; return transport.read(after); },
     write: transport.write,
   }) }]);
-  render(<Sidebar projects={setup.projects} activeProjectId={id} worktrees={[one, two, three]}
+  render(<Sidebar projects={setup.projects} activeProjectId={id} worktrees={[main, one, two, three]}
     agents={[]} activePath="" onSelectWorktree={vi.fn()} onCreateWorktree={vi.fn()}
     laneOrder={{ [id]: [laneKey(setup, three)] }}
     laneLifecycles={{ [laneKey(setup, three)]: { state: "pinned", pullRequest: null } }} />);
-  await dragUpperDown(setup);
+  await dragUpperDown();
   expect(owner.writes).toEqual([]);
 
   await act(async () => {
     answer();
     await whenViews(workspaceViewStore, () => owner.writes.length === 1
-      && sameOrder(workspaceViewStore.getSnapshot().orders[id], owner.view.worktreeOrder ?? []));
+      && sameOrder(workspaceViewStore.getSnapshot().orders[id], owner.view.worktreeOrder));
   });
   expect(owner.view.worktreeOrder).toEqual([keyOf(three), ...TWO_ONE]);
 });
 
 it("takes no order from a hub that only holds pins and settled rows", () => {
   const id = paired.workspaceId;
-  const keys = [laneKey(setups[1], two), laneKey(setups[1], one)];
-  const copied = (state: "pinned" | "settled" | "active") => hubOrdersByOwner(new Map([[id, [one, two]]]), [paired],
+  const keys = [main, two, one].map((worktree) => laneKey(setups[1], worktree));
+  const copied = (state: "pinned" | "settled" | "active") => hubOrdersByOwner(new Map([[id, [main, one, two]]]), [paired],
     { [id]: keys }, new Map(), Object.fromEntries(keys.map((key) => [key, { state, pullRequest: null }])));
   expect(copied("pinned")).toEqual({});
   expect(copied("settled")).toEqual({});

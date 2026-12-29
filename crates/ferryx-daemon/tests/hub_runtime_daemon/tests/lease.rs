@@ -1123,9 +1123,9 @@ async fn workspace_view_read_and_put_leave_a_parked_hub_parked() {
     let written = views
         .put("ws", view.revision, Some(order.clone()), Vec::new())
         .await
-        .expect("a parked hub holds no order");
+        .expect("stored");
 
-    assert_eq!(written.worktree_order, Some(order));
+    assert_eq!(written.worktree_order, order);
     assert!(hub_parked() && supervisor_view().is_none());
     assert!(slot_get(&OPEN_FAILED_AT).is_none(), "no open was attempted");
     assert!(!root.path().join("hub.sqlite").exists());
@@ -1166,10 +1166,10 @@ async fn workspace_view_put_does_not_touch_the_hub() {
     ));
     reading.notified().await;
     let views = &server.session_service().workspace_views;
-    let order = Some(vec!["wt:lane".to_owned()]);
+    let order = vec!["wt:lane".to_owned()];
     let stored = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        views.put("ws", 0, order.clone(), Vec::new()),
+        views.put("ws", 0, Some(order.clone()), Vec::new()),
     )
     .await
     .expect("the write does not wait for the boot")

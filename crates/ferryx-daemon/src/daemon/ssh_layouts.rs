@@ -1081,7 +1081,6 @@ impl DaemonSessionService {
                 Forwarded::Local => return local(worktree_order, read).await,
                 Forwarded::Unreachable => return Err(ViewPutError::Unavailable),
             };
-            let ordered = worktree_order.is_some();
             let written = target
                 .execute(Operation::ViewPut {
                     workspace_id: remote,
@@ -1093,13 +1092,7 @@ impl DaemonSessionService {
             match written {
                 Ok(OperationResult::View(view)) => Ok(self.remember_view(workspace_id, view)),
                 Ok(OperationResult::ViewConflict(view)) => {
-                    let view = self.remember_view(workspace_id, view);
-                    // Both refusals are a 409; only a hub-owned order is answered without one.
-                    if ordered && view.worktree_order.is_none() {
-                        Err(ViewPutError::HubOwnsOrder(view))
-                    } else {
-                        Err(ViewPutError::Conflict(view))
-                    }
+                    Err(ViewPutError::Conflict(self.remember_view(workspace_id, view)))
                 }
                 Ok(_) => Err(ViewPutError::Unavailable),
                 Err(error) => match target.failed::<()>(error) {

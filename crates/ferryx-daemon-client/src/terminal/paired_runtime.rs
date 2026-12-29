@@ -33,7 +33,8 @@ pub struct PairedRecoveryOutcome {
     /// The host announced that a user may take the pane over from its holder.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub takeover: bool,
-    /// When the holder's user took the pane; none for a holder that attached by itself.
+    /// When the holder's user took the pane; 0 for a holder that attached by itself, none from an
+    /// older owner that does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taken_generation: Option<u64>,
     pub exit_code: Option<i32>,

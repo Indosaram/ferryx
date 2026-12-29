@@ -1387,6 +1387,19 @@ describe("session title activity", () => {
     expect(result.current.state.sessions["session-1"]).toBeUndefined();
   });
 
+  it("killing a session that is already gone still removes its panes", async () => {
+    const { services } = createServices();
+    vi.mocked(services.closeTerminal).mockRejectedValueOnce({ code: "SESSION_NOT_FOUND", message: "gone", details: {} });
+    const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree], services }));
+    act(() => result.current.restoreWorkspace(twoViewState()));
+
+    await act(async () => {
+      await result.current.killSession("restored-backend-1");
+    });
+
+    expect(result.current.state.layout.tabs).toEqual([]);
+  });
+
   it("closing the window sends no close", async () => {
     const { services } = createServices();
     const { result, unmount } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree], services }));

@@ -333,7 +333,7 @@ export function Sidebar({
   const [worktreeOrder, setWorktreeOrder] = useState<WorktreeOrder>(loadWorktreeOrder);
   const worktreeOrderRef = useRef(worktreeOrder);
   worktreeOrderRef.current = worktreeOrder;
-  const { views: ownerViews, orders: ownerOrders, unreadKeys: ownerUnreadKeys, unsentOrder } = useWorkspaceViews();
+  const { views: ownerViews, orders: ownerOrders, unreadKeys: ownerUnreadKeys, unsentOrder, refusedOrder } = useWorkspaceViews();
   const [activeDrag, setActiveDrag] = useState<SidebarDragData | null>(null);
   const [laneOrderError, setLaneOrderError] = useState<string | null>(null);
   const [optimisticLaneOrder, setOptimisticLaneOrder] = useState<Record<string, readonly string[]>>({});
@@ -932,10 +932,8 @@ export function Sidebar({
       .map((row) => ownerRowKey(row, dedupedProjects.find((project) => project.workspaceId === movedWorkspaceId)?.repoRoot));
     // Pins move rows on this desktop only, so they say nothing about the order the owner has.
     const unpinned = rows.filter((row) => !isPinnedLane(laneLifecycles?.[worktreeLifecycleKey(row, active.workspaceId, laneOwnerOf)]));
-    const toOwner = workspaceViewStore.reorder(movedWorkspaceId, ownerKeysOf(moved), ownerKeysOf(unpinned));
-    void toOwner.catch((error: unknown) => {
+    void workspaceViewStore.reorder(movedWorkspaceId, ownerKeysOf(moved), ownerKeysOf(unpinned)).catch((error: unknown) => {
       console.error("The owner refused the worktree order.", error);
-      setLaneOrderError("Could not save worktree order.");
     });
     // After the one-time import the order is server-owned: the write goes to the server in
     // lifecycle keys and `localStorage` is left alone. Before it, the local copy still stands and
@@ -988,10 +986,9 @@ export function Sidebar({
     if (localWorktreeOrderImported()) {
       // An order has one holder. The hub gets it when the owner keeps none; beside the owner it
       // only places the rows of a group's machines among each other.
-      const ownerKeeps = ownerViews[movedWorkspaceId]?.worktreeOrder !== undefined
+      const ownerKeeps = ownerViews[movedWorkspaceId] !== undefined
         && rows.every((row) => (row.workspaceId ?? active.workspaceId) === movedWorkspaceId);
-      if (ownerKeeps) void toOwner.then((kept) => { if (!kept) saveInHub(); }, () => undefined);
-      else saveInHub();
+      if (!ownerKeeps) saveInHub();
     }
     persistWorktreeOrder(nextOrder);
   };
@@ -1029,8 +1026,8 @@ export function Sidebar({
         className="relative flex h-full shrink-0 flex-col overflow-hidden bg-worktree-sidebar text-worktree-sidebar-foreground"
         style={{ width: `${width}px`, minWidth: `${widthRange.min}px`, maxWidth: `${widthRange.max}px` }}
       >
-        {(laneOrderError || unsentOrder) && <div role="alert" className="px-3 py-2 text-xs text-destructive">
-          {laneOrderError ?? "Could not save worktree order. The displayed order is temporary."}
+        {(laneOrderError || refusedOrder || unsentOrder) && <div role="alert" className="px-3 py-2 text-xs text-destructive">
+          {laneOrderError ?? (refusedOrder ? "Could not save worktree order." : "Could not save worktree order. The displayed order is temporary.")}
         </div>}
         <SidebarView
           model={model}

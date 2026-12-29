@@ -1157,11 +1157,6 @@ impl DaemonServer {
                     Err(ViewPutError::Conflict(view)) => {
                         DaemonResponse::WorkspaceViewConflict { view }
                     }
-                    Err(ViewPutError::HubOwnsOrder(view)) => DaemonResponse::Error {
-                        message: crate::daemon::protocol::HUB_OWNS_ORDER.into(),
-                        code: Some(crate::daemon::protocol::HUB_OWNS_ORDER.into()),
-                        details: Some(serde_json::json!({ "view": view })),
-                    },
                     Err(ViewPutError::Invalid) => DaemonResponse::Error {
                         message: "INVALID_REQUEST".into(),
                         code: Some("INVALID_REQUEST".into()),

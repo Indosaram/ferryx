@@ -12,6 +12,8 @@ import { toIpcError } from "./tauri";
 const awaited = new Map<string, string>();
 const answered = new Set<string>();
 const unreachable = new Set<string>();
+/** How often a machine did what it was asked; a refusal does not count. */
+const successes = new Map<string, number>();
 const listeners = new Set<() => void>();
 const returnListeners = new Set<(key: string) => void>();
 
@@ -32,6 +34,14 @@ export function noteMachineAsked(key: string, machineKey = key): void {
 }
 
 export function noteMachineAnswered(key: string): void {
+  successes.set(key, machineSuccessCount(key) + 1);
+  noteMachineHeard(key);
+}
+
+/** Changes whenever a request to the machine succeeds, so a caller can tell whether one did since it last looked. */
+export const machineSuccessCount = (key: string): number => successes.get(key) ?? 0;
+
+function noteMachineHeard(key: string): void {
   answered.add(key);
   let isWaitOver = false;
   for (const [askedKey, machineKey] of awaited) {
@@ -56,7 +66,7 @@ export function noteMachineUnreachable(key: string): void {
 /** Records how a request to the machine failed: a refusal is an answer too. */
 export function noteMachineFailure(key: string, error: unknown): void {
   if (isMachineUnreachable(toIpcError(error))) noteMachineUnreachable(key);
-  else noteMachineAnswered(key);
+  else noteMachineHeard(key);
 }
 
 /** Whether the machine was asked and has not answered once since this window started. */
@@ -79,5 +89,6 @@ export function resetMachineContactForTests(): void {
   awaited.clear();
   answered.clear();
   unreachable.clear();
+  successes.clear();
   notify();
 }

@@ -91,7 +91,8 @@ pub struct ControlConflict {
     pub holder: Option<String>,
     /// The host lets the user take the pane over.
     pub takeover: bool,
-    /// When the holder's user took the pane; none for a holder that attached by itself.
+    /// When the holder's user took the pane; 0 for a holder that attached by itself, none from an
+    /// older owner that does not say.
     pub taken_generation: Option<u64>,
 }
 

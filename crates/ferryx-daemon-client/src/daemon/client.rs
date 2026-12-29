@@ -643,62 +643,28 @@ pub fn acknowledge_outcome_response(resp: DaemonResponse) -> Result<(), IpcError
     }
 }
 
-/// A view write that was not stored. A hub that owns the order answers with the document, which has
-/// none, exactly as a paired host does; any other refusal keeps its code.
-fn workspace_view_refusal(
-    response: DaemonResponse,
-) -> Result<crate::remote::machine_protocol::WorkspaceViewPutOutcome, IpcError> {
-    let DaemonResponse::Error {
-        message,
-        code,
-        details,
-    } = response
-    else {
-        return Err(IpcError::internal("Unexpected daemon response"));
+/// A view write that was not stored. The code says whether the owner refused it.
+fn workspace_view_refusal(response: DaemonResponse) -> IpcError {
+    let DaemonResponse::Error { message, code, .. } = response else {
+        return IpcError::internal("Unexpected daemon response");
     };
-    if code.as_deref() == Some(crate::daemon::protocol::HUB_OWNS_ORDER) {
-        let view = details
-            .and_then(|mut details| details.get_mut("view").map(serde_json::Value::take))
-            .and_then(|view| serde_json::from_value(view).ok());
-        if let Some(view) = view {
-            return Ok(crate::remote::machine_protocol::WorkspaceViewPutOutcome {
-                view,
-                conflict: true,
-            });
-        }
-    }
     let code = code.map_or(IpcErrorCode::InternalError, |code| {
         IpcErrorCode::from_code_str(&code)
     });
-    Err(IpcError::new(code, message))
+    IpcError::new(code, message)
 }
 
 #[cfg(test)]
 mod workspace_view_refusal_tests {
     use super::*;
 
-    fn refused(code: &str, details: Option<serde_json::Value>) -> DaemonResponse {
-        DaemonResponse::Error {
-            message: code.into(),
-            code: Some(code.into()),
-            details,
-        }
-    }
-
-    #[test]
-    fn a_hub_owned_order_is_answered_with_the_document() {
-        let view = json!({ "workspaceId": "ws", "revision": 3, "marks": [] });
-        let outcome =
-            workspace_view_refusal(refused("HUB_OWNS_ORDER", Some(json!({ "view": view }))))
-                .unwrap();
-        assert!(outcome.conflict);
-        assert_eq!(outcome.view.revision, 3);
-        assert_eq!(outcome.view.worktree_order, None);
-    }
-
     #[test]
     fn an_invalid_order_keeps_its_code() {
-        let error = workspace_view_refusal(refused("INVALID_REQUEST", None)).unwrap_err();
+        let error = workspace_view_refusal(DaemonResponse::Error {
+            message: "INVALID_REQUEST".into(),
+            code: Some("INVALID_REQUEST".into()),
+            details: None,
+        });
         assert_eq!(error.code, IpcErrorCode::InvalidRequest);
     }
 }
@@ -5357,7 +5323,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                     conflict: true,
                 })
             }
-            response => workspace_view_refusal(response),
+            response => Err(workspace_view_refusal(response)),
         }
     }
 

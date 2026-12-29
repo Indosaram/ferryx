@@ -150,7 +150,8 @@ pub struct RemoteFailure {
     /// The host lets this client take the pane over when the user asks for it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub takeover: bool,
-    /// When the holder's user took the pane; none for a holder that attached by itself.
+    /// When the holder's user took the pane; 0 for a holder that attached by itself, none from an
+    /// older owner that does not say.
     #[serde(
         default,
         rename = "takenGeneration",

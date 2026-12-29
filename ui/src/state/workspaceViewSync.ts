@@ -32,6 +32,8 @@ export type WorkspaceViewSnapshot = {
   readonly unreadKeys: Readonly<Record<string, boolean>>;
   /** Whether a shown order still waits for an owner that could not be reached. */
   readonly unsentOrder: boolean;
+  /** Whether an owner refused the last dropped order. */
+  readonly refusedOrder: boolean;
 };
 
 const UNSUPPORTED_REPROBE_MS = 10 * 60_000;
@@ -54,6 +56,8 @@ type Follow = {
   unanswered?: (readonly string[])[];
   /** The write of `pendingOrder` failed; it is sent again with the owner's next answer. */
   unsent?: boolean;
+  /** The owner refused the last dropped order; said until the next drag. */
+  refused?: boolean;
   writes: Promise<void>;
   importing: boolean;
   stopped: boolean;
@@ -79,7 +83,7 @@ function isSameOrder(one: readonly string[], other: readonly string[]): boolean 
 export function createWorkspaceViewStore() {
   const follows = new Map<string, Follow>();
   const listeners = new Set<() => void>();
-  let snapshot: WorkspaceViewSnapshot = { views: {}, orders: {}, unreadKeys: {}, unsentOrder: false };
+  let snapshot: WorkspaceViewSnapshot = { views: {}, orders: {}, unreadKeys: {}, unsentOrder: false, refusedOrder: false };
 
   const notify = () => {
     for (const listener of [...listeners]) listener();
@@ -90,19 +94,20 @@ export function createWorkspaceViewStore() {
     const orders: Record<string, readonly string[]> = {};
     for (const [workspaceId, follow] of follows) {
       if (!follow.view) continue;
-      const view = follow.pendingOrder && follow.view.worktreeOrder
+      const view = follow.pendingOrder
         ? { ...follow.view, worktreeOrder: follow.pendingOrder }
         : follow.view;
       views[workspaceId] = view;
-      if (view.worktreeOrder && view.worktreeOrder.length > 0) orders[workspaceId] = view.worktreeOrder;
+      if (view.worktreeOrder.length > 0) orders[workspaceId] = view.worktreeOrder;
     }
     const sameOrders = JSON.stringify(orders) === JSON.stringify(snapshot.orders);
     // An owner that answers "unsupported" changes nothing, and subscribers must not re-render for it.
     const ids = Object.keys(views);
     const unsentOrder = [...follows.values()].some((follow) => follow.unsent === true);
-    if (sameOrders && unsentOrder === snapshot.unsentOrder && ids.length === Object.keys(snapshot.views).length
+    const refusedOrder = [...follows.values()].some((follow) => follow.refused === true);
+    if (sameOrders && unsentOrder === snapshot.unsentOrder && refusedOrder === snapshot.refusedOrder && ids.length === Object.keys(snapshot.views).length
       && ids.every((id) => views[id] === snapshot.views[id])) return;
-    snapshot = { ...snapshot, views, orders: sameOrders ? snapshot.orders : orders, unsentOrder };
+    snapshot = { ...snapshot, views, orders: sameOrders ? snapshot.orders : orders, unsentOrder, refusedOrder };
     notify();
   };
 
@@ -132,8 +137,7 @@ export function createWorkspaceViewStore() {
           await pause(follow, UNSUPPORTED_REPROBE_MS);
           continue;
         }
-        // A hub that takes the order over, or gives it up, moves no revision.
-        const unchanged = view.revision === after && !view.worktreeOrder === !follow.view?.worktreeOrder;
+        const unchanged = view.revision === after;
         after = view.revision;
         backoff = MIN_POLL_INTERVAL_MS;
         if (!unchanged) {
@@ -198,18 +202,16 @@ export function createWorkspaceViewStore() {
   /**
    * Sends a dropped order, which is shown until the owner has it, refuses it or, when it is only
    * sent late (`ifUnmoved`), has another desktop's order by then. An unreachable owner leaves it
-   * shown and unsent. Resolves to whether the owner keeps the order.
+   * shown and unsent. Rejects when the owner refuses it.
    */
-  const deliver = async (follow: Follow, keys: string[], ifUnmoved: boolean): Promise<boolean> => {
+  const deliver = async (follow: Follow, keys: string[], ifUnmoved: boolean): Promise<void> => {
     let unsent = false;
     let sent = false as boolean;
     try {
       if (ifUnmoved) await follow.answered;
       await write(follow, (view) => {
-        if (!view.worktreeOrder) return null;
-        const held = view.worktreeOrder;
         const ours = [follow.draggedFrom ?? [], ...(follow.unanswered ?? [])];
-        if (ifUnmoved && (follow.pendingOrder !== keys || !ours.some((order) => isSameOrder(order, held)))) return null;
+        if (ifUnmoved && (follow.pendingOrder !== keys || !ours.some((order) => isSameOrder(order, view.worktreeOrder)))) return null;
         sent = true;
         return { worktreeOrder: keys, read: [] };
       });
@@ -219,10 +221,14 @@ export function createWorkspaceViewStore() {
         follow.unanswered = undefined;
       }
     } catch (error) {
-      if (isRefusal(error)) throw error;
+      if (isRefusal(error)) {
+        if (follow.pendingOrder === keys) follow.refused = true;
+        throw error;
+      }
       console.warn("Worktree order not sent; it waits for its owner:", error);
       unsent = true;
-      if (sent && follow.pendingOrder) follow.unanswered = [...(follow.unanswered ?? []), keys];
+      const known = follow.unanswered ?? [];
+      if (sent && follow.pendingOrder && !known.some((order) => order.join("\0") === keys.join("\0"))) follow.unanswered = [...known, keys];
     } finally {
       if (follow.pendingOrder === keys) {
         if (unsent) follow.unsent = true;
@@ -230,7 +236,6 @@ export function createWorkspaceViewStore() {
         publish();
       }
     }
-    return follow.stopped || unsent || Boolean(follow.view?.worktreeOrder);
   };
 
   return {
@@ -272,14 +277,17 @@ export function createWorkspaceViewStore() {
     },
 
     /**
-     * A drag. Resolves to whether the owner keeps the order; an older owner or one whose hub holds
-     * it does not. One made while the owner cannot be reached is kept, and sent with its next answer
+     * A drag, ignored for an older owner. One made while the owner cannot be reached is kept, and sent with its next answer
      * only if the owner still has the rows in the order they were dragged from (`fromKeys`):
      * another desktop's newer order wins. Rejects when the owner refuses the order.
      */
-    async reorder(workspaceId: string, rowKeys: readonly string[], fromKeys: readonly string[]): Promise<boolean> {
+    async reorder(workspaceId: string, rowKeys: readonly string[], fromKeys: readonly string[]): Promise<void> {
+      for (const other of follows.values()) other.refused = false;
       const follow = follows.get(workspaceId);
-      if (!follow || (follow.view && !follow.view.worktreeOrder)) return false;
+      if (!follow) {
+        publish();
+        return;
+      }
       // The owner refuses repeated keys.
       const keys = [...new Set(rowKeys)];
       const ifUnmoved = !follow.view || follow.unsent === true;
@@ -290,17 +298,17 @@ export function createWorkspaceViewStore() {
       follow.pendingOrder = keys;
       follow.unsent = false;
       publish();
-      return deliver(follow, keys, ifUnmoved);
+      await deliver(follow, keys, ifUnmoved);
     },
 
     /** Hands this desktop's local order to an owner that stores none. */
     async importOrder(workspaceId: string, rowKeys: readonly string[]): Promise<void> {
       const keys = [...new Set(rowKeys)];
       const follow = follows.get(workspaceId);
-      if (!follow || follow.importing || keys.length === 0 || follow.view?.worktreeOrder?.length !== 0) return;
+      if (!follow || follow.importing || keys.length === 0 || follow.view?.worktreeOrder.length !== 0) return;
       follow.importing = true;
       try {
-        await write(follow, (view) => (view.worktreeOrder?.length === 0 ? { worktreeOrder: keys, read: [] } : null));
+        await write(follow, (view) => (view.worktreeOrder.length === 0 ? { worktreeOrder: keys, read: [] } : null));
       } finally {
         follow.importing = false;
       }

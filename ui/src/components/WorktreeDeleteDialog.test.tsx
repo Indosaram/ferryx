@@ -88,6 +88,7 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
+  vi.useRealTimers();
   delete (window as any).isTauri;
   cleanup();
   clearMocks();
@@ -344,6 +345,36 @@ describe("WorktreeDeleteDialog", () => {
       message: expect.stringContaining("Another desktop"),
     });
     expect(native.deleteRemoteWorktree).toHaveBeenCalledTimes(1);
+  });
+
+  it("tries again until the owner released the lock of the ended panes", async () => {
+    vi.useFakeTimers();
+    const locked = { code: "WORKTREE_LOCKED", message: "locked", details: { sessionHeld: true } };
+    for (let refusal = 0; refusal < 3; refusal += 1) native.deleteRemoteWorktree.mockRejectedValueOnce(locked);
+    const endPanes = vi.fn(async () => true);
+    const removal = createRemoteWorktreeDeleteServices("ssh:host-1", endPanes).deleteDestructive(worktree);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(native.deleteRemoteWorktree).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    await removal;
+    expect(native.deleteRemoteWorktree).toHaveBeenCalledTimes(4);
+    expect(endPanes).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops trying when the lock outlives the ended panes", async () => {
+    vi.useFakeTimers();
+    native.deleteRemoteWorktree.mockRejectedValue({ code: "WORKTREE_LOCKED", message: "locked", details: { sessionHeld: true } });
+    const settled = vi.fn();
+    void createRemoteWorktreeDeleteServices("ssh:host-1", async () => true).deleteDestructive(worktree).catch(settled);
+    await vi.advanceTimersByTimeAsync(4_499);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toHaveBeenCalledWith(expect.objectContaining({
+      code: "WORKTREE_LOCKED",
+      message: expect.stringContaining("Another desktop"),
+    }));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(native.deleteRemoteWorktree).toHaveBeenCalledTimes(11);
   });
 
   it("deletes a remote SSH worktree using cmd_ssh_delete_remote_worktree", async () => {

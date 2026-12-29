@@ -117,7 +117,7 @@ async fn workspace_view_order_and_marks_survive_a_restart() {
     let restarted = daemon_in(root.path());
     let after = restarted.session_service().workspace_views.view("ws").await;
     assert_eq!(after, before);
-    assert_eq!(after.worktree_order, order(&["wt:b", "main"]));
+    assert_eq!(Some(after.worktree_order), order(&["wt:b", "main"]));
     let mark = mark(&after, "leaf-1").expect("the unread mark is kept");
     assert_eq!((mark.state, mark.read_at), (PaneMarkState::Unread, None));
 }

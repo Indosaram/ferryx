@@ -274,7 +274,7 @@ async function readOwner(fetchLike: SidebarFetch, removed?: ReadonlySet<string>)
         // Optional: a machine without `workspaceViewV1` keeps its own listing order, as does one
         // whose view read fails.
         const decoded = await readRemoteView(fetchLike, workspaceId);
-        if (decoded?.worktreeOrder?.length) ownerOrders[workspaceId] = decoded.worktreeOrder;
+        if (decoded?.worktreeOrder.length) ownerOrders[workspaceId] = decoded.worktreeOrder;
         const unreadLeaves = new Set(decoded?.marks.filter((mark) => mark.readAt === undefined).map((mark) => mark.leafId));
         if (unreadLeaves.size > 0) {
           const repoRoot = ready.find((project) => project.workspaceId === workspaceId)?.repoRoot;

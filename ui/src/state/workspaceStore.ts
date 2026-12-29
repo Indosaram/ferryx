@@ -3216,8 +3216,11 @@ function useWorkspaceStoreCore({
       try {
         await services.closeTerminal(backendSessionId, { removePanes: true });
       } catch (error) {
-        resume?.();
-        throw error;
+        // A session that is already gone is closed; only its panes are left to remove.
+        if (toIpcError(error).code !== "SESSION_NOT_FOUND") {
+          resume?.();
+          throw error;
+        }
       }
       terminalEventBus.clearSession(backendSessionId);
       sshRecoveryRef.current?.closeSession(backendSessionId);

@@ -186,7 +186,7 @@ vi.mock("./components/TerminalSplitView", () => ({ TerminalSplitView: ({ onAddTa
 
 import { App } from "./App";
 import { OUTAGE_NOTICE_GRACE_MS, TerminalPane } from "./components/TerminalPane";
-import { resetMachineContactForTests } from "./lib/machineContact";
+import { noteMachineAnswered, noteMachineUnreachable, resetMachineContactForTests, sshMachineKey } from "./lib/machineContact";
 import { ACTIVE_PROJECT_STORAGE_KEY, PROJECTS_STORAGE_KEY, SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY } from "./lib/storageKeys";
 import { getWorkspaceRestoreStatus, resetWorkspaceRestore, setWorkspaceRestoreStatus } from "./state/workspaceRestore";
 import { saveGeneralSettings } from "./lib/generalSettings";
@@ -1081,15 +1081,21 @@ describe("App SSH project lifecycle", () => {
     };
 
     it("shows a restored pane as reconnecting until the machine answers, whatever the local proxy last said", async () => {
-      vi.useFakeTimers();
       savePanes();
-      const silent = deferred<Worktree[] | null>();
-      native.listPairedProjectWorktrees.mockReturnValue(silent.promise);
-      setHost(true);
+      // Saved panes are on screen only once the project is open; a machine not seen online yet lets it open unasked.
+      native.listPairedProjectWorktrees.mockResolvedValue(null);
+      setHost(false);
       seed([paired]);
       await mount();
+      await waitFor(() => expect(sessionIds()).toContain("root"));
+
+      vi.useFakeTimers();
+      const silent = deferred<Worktree[] | null>();
+      native.listPairedProjectWorktrees.mockReturnValue(silent.promise);
+      await act(async () => { setHost(true); });
       await passTime(100);
-      const saved = Object.values(getWorkspaceSnapshot(paired.workspaceId)!.sessions)[0]!;
+      const saved = getWorkspaceSnapshot(paired.workspaceId)!.sessions.root!;
+      expect(saved.backendSessionId).toBe("proxy-root");
       // The local daemon still holds the proxy of the last run and calls it attached.
       const attached = { ...saved, lifecycle: "running" as const, remoteConnectionState: "connected" as const };
       const pane = render(<TerminalPane session={attached} active />);
@@ -1712,6 +1718,37 @@ describe("App SSH project lifecycle", () => {
     native.listWorktrees.mockResolvedValue([]);
     await act(async () => { window.dispatchEvent(new Event("focus")); });
     await waitFor(() => expect(screen.queryByText(/git: not found/)).not.toBeInTheDocument());
+  });
+
+  it("pauses between failed listings of an open SSH project, except after a sign that asking is worth it", async () => {
+    seed([remote]);
+    native.registerRemoteProject.mockResolvedValue(registered);
+    native.listWorktrees.mockRejectedValue(noGit);
+    await mount();
+    await waitFor(() => expect(screen.getAllByText(/git: not found/).length).toBeGreaterThan(0));
+    await showWorktrees();
+    const asked = () => native.listWorktrees.mock.calls.length;
+    const focus = () => act(async () => { window.dispatchEvent(new Event("focus")); });
+
+    const first = asked();
+    await focus();
+    expect(asked()).toBe(first + 1);
+    await focus();
+    expect(asked()).toBe(first + 1);
+
+    // Another request to the same machine succeeded.
+    await act(async () => { noteMachineAnswered(sshMachineKey("build")); });
+    await focus();
+    expect(asked()).toBe(first + 2);
+    await focus();
+    expect(asked()).toBe(first + 2);
+
+    await act(async () => { noteMachineUnreachable(sshMachineKey("build")); });
+    await act(async () => { noteMachineAnswered(sshMachineKey("build")); });
+    expect(asked()).toBe(first + 3);
+
+    await openRoot();
+    expect(asked()).toBeGreaterThan(first + 3);
   });
 
   it("backs off repeated focus retries after consecutive failures and ignores focus while in flight", async () => {

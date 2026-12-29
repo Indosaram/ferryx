@@ -174,19 +174,6 @@ describe("owner workspace view", () => {
     expect(owner.writes).toEqual([]);
   });
 
-  it("writes no order while a hub owns it", async () => {
-    const owner = createFakeViewOwner("ws", { worktreeOrder: undefined });
-    const store = client();
-    store.follow([owner.owner]);
-    await whenViews(store, () => store.getSnapshot().views.ws !== undefined);
-
-    await store.reorder("ws", ["main"], ["main"]);
-    await store.importOrder("ws", ["main"]);
-
-    expect(owner.writes).toEqual([]);
-    expect(store.getSnapshot().orders).toEqual({});
-  });
-
   it("ignores a late write answer older than the view it already holds", async () => {
     const owner = createFakeViewOwner("ws", { worktreeOrder: ["main"] });
     const inner = owner.owner.connect();

@@ -1094,9 +1094,9 @@ pub struct PaneMark {
 pub struct WorkspaceView {
     pub workspace_id: String,
     pub revision: u64,
-    /// Worktree keys in sidebar order; absent while a supervisor hub owns the order.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worktree_order: Option<Vec<String>>,
+    /// Worktree keys in sidebar order; empty until a desktop stores one.
+    #[serde(default)]
+    pub worktree_order: Vec<String>,
     #[serde(default)]
     pub marks: Vec<PaneMark>,
 }
@@ -1107,7 +1107,7 @@ impl WorkspaceView {
         Self {
             workspace_id: workspace_id.to_owned(),
             revision: 0,
-            worktree_order: Some(Vec::new()),
+            worktree_order: Vec::new(),
             marks: Vec::new(),
         }
     }

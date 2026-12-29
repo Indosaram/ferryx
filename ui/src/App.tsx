@@ -155,7 +155,7 @@ import {
 import { getCurrentVersion } from "./lib/updater";
 import { installCliLauncher } from "./lib/tauri";
 import { isMachineUnreachable, projectConnectFailureCopy, recoveryReasonCopy, spawnFailureReason } from "./lib/recoveryReasonCopy";
-import { noteMachineAnswered, noteMachineAsked, noteMachineFailure, onMachineReturned, pairedMachineKey, sshMachineKey } from "./lib/machineContact";
+import { machineSuccessCount, noteMachineAnswered, noteMachineAsked, noteMachineFailure, onMachineReturned, pairedMachineKey, sshMachineKey } from "./lib/machineContact";
 import { watchSshPaneContact } from "./state/sshPaneContact";
 import { usePairedHostReachability } from "./lib/pairedHostReachability";
 import { AgentValueMomentObserver } from "./components/star-nag/AgentValueMomentObserver";
@@ -315,6 +315,7 @@ import {
   type PersistedWorkspaceSession,
   type SystemPermissionsStatus,
 } from "./lib/types";
+import { endWorktreePanes } from "./lib/endWorktreePanes";
 import { staticTabLabel } from "./lib/tabTitle";
 import type { TerminalActivity } from "./lib/activity";
 import { ensureTerminalEvents } from "./lib/terminalEvents";
@@ -541,6 +542,20 @@ const SLOW_CONNECT_NOTICE_MS = 10_000;
 /** How long to leave a machine alone after `failures` failed attempts in a row. */
 function registrationCooldownMs(failures: number): number {
   return Math.min(30_000 * 2 ** Math.max(0, failures - 2), 120_000);
+}
+
+type RemoteRetryState = {
+  workspaceId: string;
+  failures: number;
+  lastFailedAt: number;
+  dismissed: boolean;
+  /** `machineSuccessCount` of an open project's SSH machine when its listing failed. */
+  successCount?: number;
+};
+
+function afterFailedAttempt(previous: RemoteRetryState | null, workspaceId: string): RemoteRetryState {
+  const isSameProject = previous?.workspaceId === workspaceId;
+  return { workspaceId, failures: isSameProject ? previous.failures + 1 : 1, lastFailedAt: Date.now(), dismissed: false };
 }
 
 const healedSshWorkspaceIds = new Set<string>();
@@ -1783,12 +1798,7 @@ function WorkspaceApp({
   const registeredProjectIdRef = useRef<string | null>(null);
   registeredProjectIdRef.current = registeredProjectId;
   const registrationInFlightRef = useRef(false);
-  const registrationRetryStateRef = useRef<{
-    workspaceId: string;
-    failures: number;
-    lastFailedAt: number;
-    dismissed: boolean;
-  } | null>(null);
+  const registrationRetryStateRef = useRef<RemoteRetryState | null>(null);
   const lastRegistrationWorkspaceRef = useRef<string | null>(null);
   /** The remote project whose last listing failed. */
   const failedListingRef = useRef<string | null>(null);
@@ -2110,6 +2120,14 @@ function WorkspaceApp({
     const { code, message, details } = toIpcError(error);
     suppressedRegistrationRuntimeErrorRef.current = { workspaceId, code, message };
     failedListingRef.current = workspaceId;
+    if (sshContactKey) {
+      const previous = registrationRetryStateRef.current;
+      registrationRetryStateRef.current = {
+        ...afterFailedAttempt(previous, workspaceId),
+        dismissed: previous?.workspaceId === workspaceId && previous.dismissed,
+        successCount: machineSuccessCount(sshContactKey),
+      };
+    }
     setRegistrationError({ workspaceId, code, message, details });
   };
   /** Whatever asked again, an answer ends the failure. */
@@ -2495,7 +2513,8 @@ function WorkspaceApp({
           workspaceId: activeProject.workspaceId,
         });
         registrationInFlightRef.current = false;
-        registrationRetryStateRef.current = null;
+        // The project opens although its listing failed; that failure still counts.
+        if (failedListingRef.current !== activeProject.workspaceId) registrationRetryStateRef.current = null;
         setRegisteredProjectId(activeProject.workspaceId);
       })
       .catch((error) => {
@@ -2507,15 +2526,7 @@ function WorkspaceApp({
         if (!cancelled) {
           registrationInFlightRef.current = false;
           if (activeProject.target?.kind === "ssh") noteMachineFailure(sshMachineKey(activeProject.target.hostId), error);
-          const previous = registrationRetryStateRef.current;
-          const failures =
-            previous?.workspaceId === activeProject.workspaceId ? previous.failures + 1 : 1;
-          registrationRetryStateRef.current = {
-            workspaceId: activeProject.workspaceId,
-            failures,
-            lastFailedAt: Date.now(),
-            dismissed: false,
-          };
+          registrationRetryStateRef.current = afterFailedAttempt(registrationRetryStateRef.current, activeProject.workspaceId);
           const ipcError = toIpcError(error);
           suppressedRegistrationRuntimeErrorRef.current = {
             workspaceId: activeProject.workspaceId,
@@ -2543,25 +2554,29 @@ function WorkspaceApp({
   // A failed registration leaves the runtime gated, so retry when the window
   // regains focus rather than staying empty until the app restarts, while
   // avoiding cancelling in-flight attempts or hammering repeatedly failing hosts.
-  const retryRegistration = useCallback(() => {
+  const retryRegistration = useCallback((isMachineBack = false) => {
     if (registrationInFlightRef.current) return;
-    const retryState = registrationRetryStateRef.current;
-    const isDismissed = retryState?.workspaceId === activeProjectRef.current.workspaceId && retryState.dismissed;
-    if (isDismissed) return;
+    const { workspaceId, target } = activeProjectRef.current;
+    const retryState = registrationRetryStateRef.current?.workspaceId === workspaceId ? registrationRetryStateRef.current : null;
+    if (retryState?.dismissed) return;
+    const isPaused = retryState !== null && retryState.failures >= 2 &&
+      Date.now() - retryState.lastFailedAt < registrationCooldownMs(retryState.failures);
     if (registeredProjectIdRef.current !== null) {
       // The project is open and only its listing failed.
-      if (failedListingRef.current === activeProjectRef.current.workspaceId) void refreshWorktreesRef.current({ allowCreate: false });
+      if (failedListingRef.current !== workspaceId) return;
+      // A machine that has done something else since is worth asking at once.
+      const hasSucceededSince = target?.kind === "ssh" &&
+        machineSuccessCount(sshMachineKey(target.hostId)) !== retryState?.successCount;
+      if (!isPaused || isMachineBack || hasSucceededSince) void refreshWorktreesRef.current({ allowCreate: false });
       return;
     }
-    if (retryState?.workspaceId === activeProjectRef.current.workspaceId) {
-      if (retryState.failures >= 2 &&
-          Date.now() - retryState.lastFailedAt < registrationCooldownMs(retryState.failures)) return;
-    }
+    if (isPaused) return;
     setRegistrationAttempt((attempt) => attempt + 1);
   }, []);
   useEffect(() => {
-    window.addEventListener("focus", retryRegistration);
-    return () => window.removeEventListener("focus", retryRegistration);
+    const onFocus = () => retryRegistration();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
   }, [retryRegistration]);
 
   // Nothing announces that an SSH machine is back, so one that did not answer is asked again after
@@ -2578,7 +2593,7 @@ function WorkspaceApp({
     const stopWatching = watchSshPaneContact(() => projectsRef.current);
     const stopReturned = onMachineReturned((key) => {
       const { target } = activeProjectRef.current;
-      if (target?.kind === "ssh" && sshMachineKey(target.hostId) === key) retryRegistration();
+      if (target?.kind === "ssh" && sshMachineKey(target.hostId) === key) retryRegistration(true);
     });
     return () => { stopWatching(); stopReturned(); };
   }, [retryRegistration]);
@@ -6398,17 +6413,9 @@ function WorkspaceApp({
     selectActivityMode("supervisor");
   }, [selectActivityMode]);
   const handleCloseSearch = useCallback(() => setSearchLeafId(null), []);
-  const handleEndWorktreePanes = useCallback(async (worktree: Worktree) => {
-    const running = new Set<string>();
+  const handleEndWorktreePanes = useCallback((worktree: Worktree) => {
     const states = [stateRef.current, ...listWorkspaceSnapshots().map(([, state]) => state)];
-    for (const state of states) {
-      for (const session of Object.values(state.sessions)) {
-        if (session.workspaceId === worktree.workspaceId && session.backendSessionId
-          && (session.worktreePath ?? session.cwd) === worktree.path) running.add(session.backendSessionId);
-      }
-    }
-    for (const id of running) await killSession(id);
-    return running.size > 0;
+    return endWorktreePanes(states, worktree, killSession);
   }, [killSession]);
   const handleCloseDeleteTarget = useCallback(() => setDeleteTarget(null), []);
   const handleDeleteWorktree = useCallback((worktree: Worktree) => {

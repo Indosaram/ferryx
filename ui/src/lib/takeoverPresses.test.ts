@@ -155,7 +155,10 @@ describe("an unanswered Use here press", () => {
 
   it("knows the takeover the user saw after its own daemon restarted on the same session", () => {
     const pane = heldPane(refusal({ takenGeneration: 3 }));
-    pane.press()({ kind: "rebound" });
+    const answer = pane.press();
+    // The rebind lifts the hold before the answer comes; on the same session it leaves no connection state.
+    pane.become({ ...bound("proxy-old"), remoteConnectionState: undefined });
+    answer({ kind: "rebound" });
     pane.become(held(refusal({ takenGeneration: 3 })));
     pane.asked[0]!.answer(CONFLICT);
 

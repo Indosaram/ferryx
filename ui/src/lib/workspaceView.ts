@@ -11,8 +11,8 @@ export type PaneMark = PaneMarkRead & {
 export type WorkspaceView = {
   readonly workspaceId: string;
   readonly revision: number;
-  /** Shared worktree keys (`main`, `wt:<slug>`, `ext:<hex>`); absent while a hub owns the order. */
-  readonly worktreeOrder?: readonly string[];
+  /** Shared worktree keys (`main`, `wt:<slug>`, `ext:<hex>`); empty until a desktop stores an order. */
+  readonly worktreeOrder: readonly string[];
   readonly marks: readonly PaneMark[];
 };
 
@@ -21,8 +21,8 @@ export function decodeWorkspaceView(value: unknown): WorkspaceView | null {
   const row = value as Record<string, unknown>;
   const revision = typeof row.revision === "string" ? Number(row.revision) : row.revision;
   if (typeof row.workspaceId !== "string" || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) return null;
-  const order = row.worktreeOrder;
-  if (order !== undefined && order !== null && !(Array.isArray(order) && order.every((key) => typeof key === "string"))) return null;
+  const order = row.worktreeOrder ?? [];
+  if (!Array.isArray(order) || !order.every((key) => typeof key === "string")) return null;
   const marks = row.marks ?? [];
   if (!Array.isArray(marks)) return null;
   const decoded: PaneMark[] = [];
@@ -40,7 +40,7 @@ export function decodeWorkspaceView(value: unknown): WorkspaceView | null {
   return {
     workspaceId: row.workspaceId,
     revision,
-    ...(Array.isArray(order) ? { worktreeOrder: order as string[] } : {}),
+    worktreeOrder: order,
     marks: decoded,
   };
 }
