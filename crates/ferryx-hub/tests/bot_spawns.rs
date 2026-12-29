@@ -26,6 +26,11 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "std::thread::spawn(move || {",
         "reads the pipe of the login shell and nothing of a bot",
     ),
+    (
+        "supervisor/command_guard/windows.rs",
+        "std::thread::spawn(move || {",
+        "reads the one answer line of the hub's control pipe and nothing of a bot",
+    ),
 ];
 
 fn is_test_file(path: &str) -> bool {

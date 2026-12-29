@@ -119,6 +119,6 @@ pub async fn route(pool: &SqlitePool) -> ScriptedRoute {
             choice: SessionChoice::agent(DEFAULT_AGENT),
         },
     ));
-    tokio::spawn(Arc::clone(&route).run());
+    crate::running_bot::spawn(Arc::clone(&route).run());
     ScriptedRoute { route, pane, _dirs: (dir, root) }
 }

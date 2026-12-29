@@ -120,6 +120,19 @@ pub fn observe(frame: &Value) {
     let _ = notices().send(update);
 }
 
+/// Whether anyone but `owner` and the bot is in `voice_channel` of `guild` now, as the gateway's
+/// voice states last said.
+pub fn others_in(guild: u64, voice_channel: u64, owner: u64) -> bool {
+    let bot = BOT_USER.get();
+    STATES.with(|states| {
+        states.get(&guild).is_some_and(|users| {
+            users.iter().any(|(user, channel)| {
+                *channel == voice_channel && *user != owner && Some(*user) != bot
+            })
+        })
+    })
+}
+
 pub async fn answer(data: &Value) -> Result<String, String> {
     let settings = VoiceSettings::from_lookup(&|name| crate::hub_env::var(name).ok());
     match voice_subcommand(data).unwrap_or("") {
@@ -210,7 +223,7 @@ async fn join(settings: &VoiceSettings, data: &Value) -> Result<String, String> 
         let silence = settings.silence();
         let min_speech = settings.min_speech();
         let max_speech = settings.max_speech();
-        crate::voice_session::bind(voice_channel, user_id);
+        crate::voice_session::bind(guild_id, voice_channel, user_id);
         let owned = settings.clone();
         crate::running_bot::spawn(listen(
             packet_rx,

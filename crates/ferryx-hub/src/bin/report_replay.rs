@@ -500,12 +500,28 @@ async fn admit(
             );
             (session.storage_key(), report)
         }
-        // Supervisor replies to a person's message are no longer judged by the report gate: they
-        // answer that message on the message route, filtered by `chat::reply::outgoing_text`.
-        Producer::SlackTurn { .. } => {
-            return Err(
-                "a Slack turn reply is no longer gated; the message route answers it directly".into(),
-            );
+        // A supervisor turn's text, as the message route treats it now: interim narration is never
+        // posted, and the final answer is queued for its conversation after
+        // `chat::reply::outgoing_text` (reasoning, scaffolding and claim markers removed; nothing
+        // left, such as `[SILENT]`, posts nothing). The report gate no longer judges it.
+        Producer::SlackTurn {
+            session,
+            final_answer,
+            ..
+        } => {
+            if !final_answer {
+                return Ok(("internal".to_owned(), None));
+            }
+            let queued = ferryx_hub::chat::reply::enqueue_reply(
+                &mut *pool.acquire().await?,
+                &session,
+                text,
+            )
+            .await?;
+            return Ok(match queued {
+                Some(id) => ("sent".to_owned(), Some(id)),
+                None => ("empty".to_owned(), None),
+            });
         }
         // turn_status::may_post identity; production final edits bypass the gate.
         Producer::TurnStatus { session } => {

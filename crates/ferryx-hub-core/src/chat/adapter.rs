@@ -375,6 +375,13 @@ pub trait ChannelAdapter: Send + Sync {
         false
     }
 
+    /// Whether `chat` is proven to be a conversation of one person with the bot (a private chat or
+    /// direct message), so nobody else reads what is posted there. Unknown is `false`.
+    fn is_private(&self, chat: &str) -> bool {
+        let _ = chat;
+        false
+    }
+
     /// Whether [`Self::resume`] can run now; until then a stored request waits without using up an
     /// attempt.
     fn can_resume(&self) -> bool {

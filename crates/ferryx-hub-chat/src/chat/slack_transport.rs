@@ -210,6 +210,11 @@ impl ChannelAdapter for SlackChannel {
         chat.starts_with('D')
     }
 
+    /// Slack names direct-message conversations `D...`.
+    fn is_private(&self, chat: &str) -> bool {
+        chat.starts_with('D')
+    }
+
     fn attaches_tables(&self) -> bool {
         true
     }
