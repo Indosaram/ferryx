@@ -132,32 +132,9 @@ pub async fn respond(
         .await
         .ok_or_else(|| HubError::message("this installation has no single supervisor owner"))?;
     let failed = |error: MessageError| HubError::message(error.to_string());
-    let place = match listeners {
-        Listeners::Owner => Place::Private,
-        Listeners::Shared => Place::Channel {
-            address: crate::chat::intake::channel_address(
-                crate::chat::discord::PLATFORM,
-                Some(&guild.to_string()),
-                &voice_channel.to_string(),
-            ),
-        },
-    };
-    let origin = Origin {
-        surface: crate::chat::discord::PROVIDER,
-        place,
-        reply: Reply::App {
-            client: "discord-voice".to_owned(),
-        },
-    };
+    let submission = submission(principal, guild, voice_channel, transcript, listeners);
+    let origin = submission.origin.clone();
     let results = messages.subscribe();
-    let submission = Submission {
-        request_id: format!("{SPOKEN_PREFIX}{}", Uuid::new_v4()),
-        sender: SenderIn::Person(principal),
-        origin: origin.clone(),
-        text: transcript.to_owned(),
-        session: None,
-        cwd: None,
-    };
     // Its own task: speech that interrupts this turn must not drop a half-stored message.
     let route = Arc::clone(messages);
     let accepted = crate::running_bot::spawn(async move { route.steer(submission).await })
@@ -174,6 +151,41 @@ pub async fn respond(
             text,
             private: listeners == Listeners::Owner,
         }))
+}
+
+/// The owner's utterance as a message: of his default session while he is alone, of the voice
+/// channel's own session while anyone else may hear the answer.
+fn submission(
+    principal: String,
+    guild: u64,
+    voice_channel: u64,
+    transcript: &str,
+    listeners: Listeners,
+) -> Submission {
+    let place = match listeners {
+        Listeners::Owner => Place::Private,
+        Listeners::Shared => Place::Channel {
+            address: crate::chat::intake::channel_address(
+                crate::chat::discord::PLATFORM,
+                Some(&guild.to_string()),
+                &voice_channel.to_string(),
+            ),
+        },
+    };
+    Submission {
+        request_id: format!("{SPOKEN_PREFIX}{}", Uuid::new_v4()),
+        sender: SenderIn::Person(principal),
+        origin: Origin {
+            surface: crate::chat::discord::PROVIDER,
+            place,
+            reply: Reply::App {
+                client: "discord-voice".to_owned(),
+            },
+        },
+        text: transcript.to_owned(),
+        session: None,
+        cwd: None,
+    }
 }
 
 #[cfg(test)]
@@ -193,30 +205,37 @@ mod tests {
     async fn a_voice_channel_with_someone_else_in_it_uses_its_own_session() {
         let pool = owner_pool().await;
         let scripted = crate::supervisor::scripted_pane::route(&pool).await;
-        bind(900, 77, 5);
-        let alone = respond(&scripted.route, &pool, 77, Some(5), "status?", Listeners::Owner)
+        let owner = crate::chat::owner_turn::owner_principal(&pool).await.unwrap();
+        let alone = scripted
+            .route
+            .submit(submission(owner.clone(), 900, 77, "status?", Listeners::Owner))
             .await
             .unwrap();
-        let alone = alone.unwrap();
-        assert!(alone.private && alone.text.starts_with("answer: "));
-        let shared = respond(&scripted.route, &pool, 77, Some(5), "status?", Listeners::Shared)
+        assert_eq!(alone.session, DEFAULT_SESSION);
+        let shared = scripted
+            .route
+            .submit(submission(owner, 900, 77, "status?", Listeners::Shared))
             .await
             .unwrap();
-        let shared = shared.unwrap();
-        assert!(!shared.private && shared.text.starts_with("answer: "));
-        let sessions: Vec<String> = sqlx::query_scalar(
-            "SELECT session FROM supervisor_messages ORDER BY seq",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap();
         let room = crate::chat::intake::channel_address(crate::chat::discord::PLATFORM, Some("900"), "77");
-        assert_eq!(sessions, vec![DEFAULT_SESSION.to_owned(), room]);
-        // Someone else speaking is never taken, alone or not.
-        let other = respond(&scripted.route, &pool, 77, Some(6), "delete it", Listeners::Shared)
+        assert_eq!(shared.session, room);
+    }
+
+    /// Someone else speaking in the room is never taken, alone or not.
+    #[tokio::test]
+    async fn only_the_owner_s_speech_is_taken() {
+        let pool = owner_pool().await;
+        let scripted = crate::supervisor::scripted_pane::route(&pool).await;
+        bind(901, 78, 5);
+        let other = respond(&scripted.route, &pool, 78, Some(6), "delete it", Listeners::Shared)
             .await
             .unwrap();
         assert_eq!(other, None);
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_messages")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, 0);
     }
 
     /// Someone who joined while the answer was on its way never hears the owner's private one;
