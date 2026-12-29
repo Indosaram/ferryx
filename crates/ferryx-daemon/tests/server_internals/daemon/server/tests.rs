@@ -2589,6 +2589,100 @@ async fn test_server_reset_agent_state_request() {
         server.agent_states.current(&session_id).unwrap().state,
         "idle"
     );
+    server_task.abort();
+}
+
+/// A role pane's state is the hub's: Reset Agent State from any client leaves its activity and
+/// provider session id alone, so a running turn is not ended and the hub's guarded writes still
+/// find their conversation.
+#[tokio::test]
+async fn reset_agent_state_leaves_a_role_pane_alone() {
+    use crate::daemon::launch_profiles::{vault_off, StoredLaunchProfile};
+    use crate::daemon::session_service::{SpawnRequestFingerprint, StoredSessionMeta};
+
+    let server = Arc::new(DaemonServer::new());
+    let session_id = "worker-pane".to_string();
+    server.session_service.session_metadata.write().insert(
+        session_id.clone(),
+        StoredSessionMeta {
+            created_at_unix_ms: None,
+            lineage: None,
+            spawned_agent: Some("claude".into()),
+            machine_session: None,
+            client_request_id: "worker-launch".into(),
+            workspace_id: "ws".into(),
+            worktree: None,
+            cwd: std::env::temp_dir(),
+            provider_claim: None,
+            spawn_fingerprint: SpawnRequestFingerprint {
+                workspace_id: "ws".into(),
+                worktree: None,
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                shell: None,
+                provider_claim: None,
+                startup: None,
+                requested_session_id: None,
+            },
+            launch_profile: Some(StoredLaunchProfile {
+                record: "worker-record".into(),
+                profile: vault_off(),
+            }),
+            pane_name: Some("fix the flaky test".into()),
+        },
+    );
+    assert!(server.session_service.role_pane(&session_id).is_some());
+    server.agent_states.publish_canonical(AgentState {
+        session_id: session_id.clone(),
+        state: "working".to_string(),
+        agent: Some("claude".to_string()),
+        provider_session: None,
+        detail: None,
+        origin: crate::daemon::protocol::AgentStateOrigin::Agent,
+        outcome: None,
+        kind: None,
+    });
+    server
+        .remote_state
+        .agent_events
+        .set_provider_session_id(&session_id, Some("conversation-1"));
+
+    let (client_stream, server_stream) = tokio::io::duplex(4096);
+    let server_clone = Arc::clone(&server);
+    let server_task = tokio::spawn(async move {
+        server_clone.handle_client(server_stream).await;
+    });
+    let (read_half, mut write_half) = tokio::io::split(client_stream);
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    let mut req_json = serde_json::to_string(&DaemonRequest::ResetAgentState {
+        session_id: session_id.clone(),
+    })
+    .unwrap();
+    req_json.push('\n');
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        write_half.write_all(req_json.as_bytes()).await.unwrap();
+        write_half.flush().await.unwrap();
+        reader.read_line(&mut line).await.unwrap();
+    })
+    .await
+    .expect("reset request/response within timeout");
+
+    let resp: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
+    assert!(matches!(resp, DaemonResponse::ResetAgentStateOk));
+    assert_eq!(
+        server.agent_states.current(&session_id).unwrap().state,
+        "working"
+    );
+    assert_eq!(
+        server
+            .remote_state
+            .agent_events
+            .provider_session_id(&session_id)
+            .as_deref(),
+        Some("conversation-1")
+    );
 
     server_task.abort();
 }

@@ -1109,8 +1109,16 @@ pub struct DaemonSessionService {
 
 impl DaemonSessionService {
     /// Releases a terminal's observed agent state, on the legacy peer that still owns it when
-    /// there is one. Returns whether the terminal is this daemon's own.
-    pub(super) async fn reset_agent_state(&self, session_id: &str) -> Result<bool, String> {
+    /// there is one. A pane the supervisor's hub launched is left as it is, whoever asks.
+    pub(super) async fn reset_agent_state(
+        &self,
+        session_id: &str,
+    ) -> Result<ferryx_remote_gateway::machine_backend::AgentStateReset, String> {
+        use ferryx_remote_gateway::machine_backend::AgentStateReset;
+        if self.role_pane(session_id).is_some() {
+            tracing::info!(session_id, "agent state reset skipped for a role pane");
+            return Ok(AgentStateReset::RolePane);
+        }
         let local = self.session_router.is_local_session(session_id)
             || self.agent_states.current(session_id).is_some();
         if !local {
@@ -1132,7 +1140,11 @@ impl DaemonSessionService {
             }
         }
         self.agent_states.release_manual(session_id);
-        Ok(local)
+        Ok(if local {
+            AgentStateReset::Local
+        } else {
+            AgentStateReset::Peer
+        })
     }
 }
 
@@ -1290,7 +1302,10 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
     fn reset_agent_state<'a>(
         &'a self,
         session_id: &'a str,
-    ) -> futures_util::future::BoxFuture<'a, Result<bool, String>> {
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<ferryx_remote_gateway::machine_backend::AgentStateReset, String>,
+    > {
         Box::pin(self.0.reset_agent_state(session_id))
     }
 

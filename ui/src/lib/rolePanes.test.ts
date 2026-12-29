@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { hideRolePane, parseRolePane, readHiddenRolePanes, rolePaneKey, rolePaneLabel, showRolePane } from "./rolePanes";
+import { hideRolePane, parseRolePane, readHiddenRolePanes, rolePaneKey, rolePaneLabel, rolePanesBlockDelete, rolePanesKeepWorking, showRolePane } from "./rolePanes";
 import { ROLE_PANES_HIDDEN_STORAGE_KEY } from "./storageKeys";
 
 describe("parseRolePane", () => {
@@ -59,5 +59,18 @@ describe("hidden role panes", () => {
     expect(readHiddenRolePanes().size).toBe(0);
     window.localStorage.setItem(ROLE_PANES_HIDDEN_STORAGE_KEY, JSON.stringify(["supervisor", 3]));
     expect(readHiddenRolePanes()).toEqual(new Set(["supervisor"]));
+  });
+});
+
+describe("role panes in a worktree that is filed away or deleted", () => {
+  it("says nothing without role panes", () => {
+    expect(rolePanesKeepWorking([])).toBeNull();
+    expect(rolePanesBlockDelete([])).toBeNull();
+  });
+
+  it("names every running role pane, so the work is never lost silently", () => {
+    expect(rolePanesKeepWorking(["Worker: fix login"])).toContain("Worker: fix login is still working");
+    expect(rolePanesKeepWorking(["Worker: a", "Job: b"])).toContain("Worker: a, Job: b are still working");
+    expect(rolePanesBlockDelete(["Worker: fix login"])).toContain("Worker: fix login is still working in this worktree");
   });
 });

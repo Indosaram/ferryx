@@ -11,6 +11,7 @@ import {
 import { createRemoteWorktreeDeleteServices, isPairedWorkspaceId } from "../lib/remoteProject";
 import { createPairedWorktreeActions, pairedActionMessage } from "../lib/pairedWorktreeActions";
 import { PairedOperationError } from "../lib/pairedDaemonProject";
+import { rolePanesBlockDelete } from "../lib/rolePanes";
 import {
   worktreeIdentity,
   type BranchDeletionPreview,
@@ -71,6 +72,8 @@ type WorktreeDeleteDialogProps = {
   services?: WorktreeDeleteServices;
   initialDirty?: boolean;
   dirtyFiles?: DirtyFile[];
+  /** The role panes running in it, by name: the daemon refuses the delete while they run. */
+  rolePanes?: readonly string[];
 };
 
 function createDefaultServices(workspaceId: string, paired: boolean): WorktreeDeleteServices {
@@ -104,6 +107,7 @@ export function WorktreeDeleteDialog({
   services,
   initialDirty = false,
   dirtyFiles: knownDirtyFiles,
+  rolePanes = [],
 }: WorktreeDeleteDialogProps) {
   const paired = project?.target?.kind === "pairedDaemon" || isPairedWorkspaceId(workspaceId) || isPairedWorkspaceId(worktree.workspaceId);
   const isRemoteWorkspace = paired || Boolean(
@@ -425,6 +429,12 @@ export function WorktreeDeleteDialog({
                   This removes the worktree directory on the SSH host. The Git branch is kept.
                 </p>
               ) : null}
+            </div>
+          ) : null}
+
+          {rolePanes.length > 0 ? (
+            <div data-testid="worktree-delete-role-panes" className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-[11px] text-destructive">
+              {rolePanesBlockDelete(rolePanes)}
             </div>
           ) : null}
 

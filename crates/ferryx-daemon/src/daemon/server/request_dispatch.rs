@@ -1377,11 +1377,8 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::ResetAgentState { session_id }) => {
                     match self.session_service.reset_agent_state(&session_id).await {
-                        Ok(local) => {
-                            self.remote_state.agent_events.acknowledge(&session_id);
-                            if local {
-                                self.remote_state.agent_events.set_provider_session_id(&session_id, None);
-                            }
+                        Ok(reset) => {
+                            crate::remote::workspace_api::worktrees::finish_agent_state_reset(&self.remote_state, &session_id, reset);
                             DaemonResponse::ResetAgentStateOk
                         }
                         Err(message) => daemon_error(message),

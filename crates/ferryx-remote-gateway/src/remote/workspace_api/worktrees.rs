@@ -1238,6 +1238,27 @@ pub async fn lane_action(
     }
 }
 
+/// The gateway's half of a Reset Agent State, after the daemon released what it observed: the
+/// outcome is acknowledged and, for this daemon's own terminal, the provider session id goes.
+/// A role pane keeps both (`AgentStateReset::RolePane`).
+pub fn finish_agent_state_reset(
+    state: &RemoteGatewayState,
+    session_id: &str,
+    reset: crate::machine_backend::AgentStateReset,
+) {
+    use crate::machine_backend::AgentStateReset;
+    match reset {
+        AgentStateReset::RolePane => {}
+        AgentStateReset::Peer => {
+            state.agent_events.acknowledge(session_id);
+        }
+        AgentStateReset::Local => {
+            state.agent_events.acknowledge(session_id);
+            state.agent_events.set_provider_session_id(session_id, None);
+        }
+    }
+}
+
 /// Desktop's Reset Agent State for one terminal on this computer.
 pub async fn reset_agent_state(
     State(state): State<Arc<RemoteGatewayState>>,
@@ -1251,13 +1272,8 @@ pub async fn reset_agent_state(
     };
     let sessions = &state.machine_services.as_ref().expect("admitted").sessions;
     match sessions.reset_agent_state(&session_id).await {
-        Ok(local) => {
-            state.agent_events.acknowledge(&session_id);
-            if local {
-                state
-                    .agent_events
-                    .set_provider_session_id(&session_id, None);
-            }
+        Ok(reset) => {
+            finish_agent_state_reset(&state, &session_id, reset);
             StatusCode::NO_CONTENT.into_response()
         }
         Err(cause) => {
