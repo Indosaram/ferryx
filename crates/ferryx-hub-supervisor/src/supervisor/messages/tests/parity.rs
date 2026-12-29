@@ -470,11 +470,24 @@ async fn a_queued_message_sent_now_teaches_and_is_owed_an_answer_once() {
     .await
     .unwrap();
     assert_eq!(owed, 1);
+    let messages: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT request_id, state, joined FROM supervisor_messages ORDER BY seq",
+    )
+    .fetch_all(&rig.pool)
+    .await
+    .unwrap();
+    let obligations: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT adapter, source_message_id, answered_at, turn_status FROM owner_answer_obligations",
+    )
+    .fetch_all(&rig.pool)
+    .await
+    .unwrap();
     assert_eq!(
         obligation(&rig.pool, "o2")
             .await
             .map(|(answered, _)| answered),
-        Some(true)
+        Some(true),
+        "{messages:?} {obligations:?}"
     );
     assert_eq!(
         route.message("o2").await.unwrap().unwrap().reply.as_deref(),
