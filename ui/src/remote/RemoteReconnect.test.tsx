@@ -2,7 +2,7 @@ import { openRemoteChatView, openRemoteTerminalView, openRemoteSessionSwitcher }
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
-import { CHAT_NO_AGENT } from "../lib/chatHostRefusal";
+import { CHAT_NO_AGENT, CHAT_NO_READER } from "../lib/chatHostRefusal";
 import { RemoteApp } from "./RemoteApp";
 import { findSidebarRow } from "./remoteSidebarTestUtils";
 import { referenceDrafts } from "./chat/referenceDraft";
@@ -459,12 +459,14 @@ async function openWithoutDesktop(restoreRefused = true, takesText = false) {
       events.onmessage?.({ data: JSON.stringify({ type: "inventoryInvalidated", sequence: "2", payload: {} }) } as MessageEvent);
     });
   };
-  /** A desktop window opens on the running agent pane of worktree "mix". */
-  const openDesktop = async () => {
-    desktop = { workspaceId: "ws-other", worktreeSlug: "mix", worktreeLabel: "mix", sessionId: "s-mix-running",
+  /** A desktop window shows the running pane of worktree "mix", with the agent it runs now. */
+  const openDesktop = async (agentType: string | null = "claude", sessionId = "s-mix-running") => {
+    const agent = agentType ? { agentType } : {};
+    desktop = { workspaceId: "ws-other", worktreeSlug: "mix", worktreeLabel: "mix", sessionId,
       tabId: "tab-mix", attentionInventory: [],
-      terminalTabs: [{ id: "tab-mix", sessionId: "s-mix-running", label: "Claude", agentType: "claude" }] };
-    await report(rows);
+      terminalTabs: [{ id: "tab-mix", sessionId, label: "Terminal", ...agent }] };
+    await report(rows.map((entry) => entry.target.sessionId === sessionId
+      ? row(sessionId, { ...mixed, running: true, ...agent }) : entry));
   };
   return { row, live, elsewhere, pickFromSheet, report, openDesktop };
 }
@@ -701,6 +703,59 @@ it("sends text to the pane of a desktop window that opens after an ended pick", 
   await waitFor(() => { expect(screen.getByTestId("chat-composer-textarea")).toHaveValue(""); });
   expect(textDeliveredTo()).toEqual(["s-mix-running"]);
   expect(agentsStarted()).toEqual([]);
+});
+
+/** The desktop's agent pane is on the phone's screen, picked by nobody. */
+async function followDesktop(agentType: string | null, sessionId: string) {
+  const opened = await openWithoutDesktop(true, true);
+  act(() => { openRemoteChatView(); });
+  await opened.openDesktop(agentType, sessionId);
+  await waitFor(() => { expectPhoneTitle("mix"); });
+  return opened;
+}
+
+it("keeps text typed after the shown pane's agent quit, until a list names the agent again", async () => {
+  const { openDesktop } = await followDesktop("claude", "s-mix-running");
+  await openDesktop(null);
+  await waitFor(() => { expect(screen.getByTestId("chat-history-warning")).toHaveTextContent(CHAT_NO_READER); });
+  await sendText("carry on");
+
+  expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("carry on");
+  expect(screen.getByTestId("chat-composer-warning")).toHaveTextContent(CHAT_NO_AGENT);
+  expect(screen.getByTestId("mobile-topbar-new-chat")).toBeEnabled();
+  expect(textDeliveredTo()).toEqual([]);
+  expect(agentsStarted()).toEqual([]);
+
+  await openDesktop("claude");
+  await waitFor(() => { expect(screen.queryByText(CHAT_NO_READER, { exact: false })).toBeNull(); });
+  await act(async () => { fireEvent.click(screen.getByTestId("send-button")); });
+  await waitFor(() => { expect(screen.getByTestId("chat-composer-textarea")).toHaveValue(""); });
+  expect(textDeliveredTo()).toEqual(["s-mix-running"]);
+  expect(agentsStarted()).toEqual([]);
+});
+
+it("starts a chat from a shown plain shell that never had an agent", async () => {
+  await followDesktop(null, "s-mix-shell");
+  await sendText("explain this repo");
+
+  await waitFor(() => { expect(agentsStarted()).toHaveLength(1); });
+  expect(textDeliveredTo()).toEqual([]);
+});
+
+it("says that a queued message stays in its row when the shown pane's agent quit", async () => {
+  localStorage.setItem("ferryx.referenceChat.followUp:local|s-mix-running", JSON.stringify({ version: 1, messages: [
+    { id: "q1", text: "queued text", ownerId: "owner-1", epoch: "7", phase: "queued", requestId: null },
+  ] }));
+  const { openDesktop } = await followDesktop("claude", "s-mix-running");
+  await openDesktop(null);
+  await waitFor(() => { expect(screen.getByTestId("chat-history-warning")).toHaveTextContent(CHAT_NO_READER); });
+  await act(async () => { fireEvent.click(await screen.findByTestId("queued-follow-up-send-now-q1")); });
+
+  expect(screen.getByTestId("chat-composer-warning")).toHaveTextContent(
+    "No agent is running in this terminal, so that message wasn't sent. It is still in the list by the message box.");
+  expect(screen.getByTestId("queued-follow-up-q1")).toHaveTextContent("queued text");
+  expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("");
+  expect(textDeliveredTo()).toEqual([]);
 });
 
 async function findDrawerRow(workspaceId: string, slug: string) {

@@ -1610,6 +1610,14 @@ const CHAT_VIEW_ONLY_WARNING =
   "This phone can only view this session, so that message wasn't sent. It is back in the message box.";
 const CHAT_OUTCOME_UNKNOWN_WARNING =
   "That message may have reached the session, but your computer didn't confirm it. It is back in the message box, held read-only, and won't be sent again on its own.";
+/** The same refusals for a held or queued message, whose row keeps the text. */
+const CHAT_ROW_NO_AGENT_WARNING =
+  "No agent is running in this terminal, so that message wasn't sent. It is still in the list by the message box.";
+const CHAT_ROW_SEND_FAILED_WARNING = "That message was not delivered. It is still in the list by the message box.";
+const CHAT_ROW_VIEW_ONLY_WARNING =
+  "This phone can only view this session, so that message wasn't sent. It is still in the list by the message box.";
+const CHAT_ROW_OUTCOME_UNKNOWN_WARNING =
+  "That message may have reached the session, but your computer didn't confirm it. It is still in the list by the message box and won't be sent again on its own.";
 const CHAT_STOP_REFUSED_WARNING =
   "Stop isn't available for this agent here, so nothing was sent. Open the terminal and press Ctrl-C to interrupt it.";
 const CHAT_STOP_FAILED_WARNING = "The stop request was not delivered.";
@@ -2434,8 +2442,10 @@ export const RemoteHostConnection: React.FC<{
   /** Bumped when a history read is refused TARGET_EXPIRED, so the pane's session rows are re-read. */
   const [chatSessionRowsTick, setChatSessionRowsTick] = useState(0);
   const [chatComposerNotice, setChatComposerNotice] = useState<string | null>(null);
-  /** The pane that last refused typed text; the reason is shown for as long as it holds. */
-  const [chatRefusedSessionId, setChatRefusedSessionId] = useState<string | null>(null);
+  /** The pane that last refused a message, and whether a row kept its text; the reason is shown for as long as it holds. */
+  const [chatRefused, setChatRefused] = useState<{ readonly sessionId: string | null; readonly keptInRow: boolean } | null>(null);
+  /** Sessions shown here that had an agent: without one now, they are no plain shell to start another in. */
+  const agentSessionsRef = useRef(new Set<string>());
   const [chatComposerNoticeAction, setChatComposerNoticeAction] = useState<{ readonly label: string; readonly onAction: () => void } | null>(null);
   // The fence the newest read was issued under: a response for another one is dropped.
   const chatFenceRef = useRef<ReferenceHistoryFence | null>(null);
@@ -5988,9 +5998,16 @@ export const RemoteHostConnection: React.FC<{
   const chatAgentType = (heldPick
     ? listedChatSession ? listedChatSession.agentType : heldPick.agentType
     : activeObservedTab?.agentType ?? listedChatSession?.agentType) ?? null;
-  /** The held pane had an agent and is a plain shell now, where chat text would run as a command. */
-  const heldPaneLostAgent =
-    Boolean(heldPick?.agentType) && listedChatSession?.running === true && !listedChatSession.agentType;
+  const shownChatSessionId = activeChatSessionId === effectiveSessionId ? activeChatSessionId : null;
+  // A pane launched here names the agent that was asked for, which no list has confirmed yet.
+  if (shownChatSessionId !== null && chatAgentType && !launchPendingSessionsRef.current.has(shownChatSessionId)) {
+    agentSessionsRef.current.add(shownChatSessionId);
+  }
+  /** The shown pane had an agent and names none now: chat text would run as a command or start
+      another agent. The next list that names its agent ends this. */
+  const paneLostAgent =
+    !chatAgentType &&
+    (Boolean(heldPick?.agentType) || (shownChatSessionId !== null && agentSessionsRef.current.has(shownChatSessionId)));
   const chatActivity = activeObservedTab?.activityState ?? (activeObservedTab?.explicitIdle ? "idle" : null);
   // The gateway's own capabilities answer is the exact value the route compares a target
   // against, so it wins for existing sessions; a freshly launched session prefers the epoch
@@ -6064,7 +6081,7 @@ export const RemoteHostConnection: React.FC<{
     return () => clearInterval(timer);
   }, [activeTunnelConnection, chatObservedIdle, directLaunchPollNonce, token]);
   const chatFollowUpQueue = chatPage?.composer?.followUp.queue === true;
-  const canDrainFollowUps = !heldPaneLostAgent && (chatFollowUpQueue || hasLaunchQueuedMessage);
+  const canDrainFollowUps = !paneLostAgent && (chatFollowUpQueue || hasLaunchQueuedMessage);
   chatFollowUpIdleRef.current = chatObservedIdle;
   chatFollowUpQueueRef.current = canDrainFollowUps;
   chatActivityRef.current = chatActivity;
@@ -7247,7 +7264,11 @@ export const RemoteHostConnection: React.FC<{
                 warning !== CHAT_NO_AGENT &&
                 warning !== CHAT_OUTCOME_UNKNOWN_WARNING &&
                 warning !== CHAT_QUEUE_BUSY_WARNING &&
-                warning !== CHAT_VIEW_ONLY_WARNING,
+                warning !== CHAT_VIEW_ONLY_WARNING &&
+                warning !== CHAT_ROW_SEND_FAILED_WARNING &&
+                warning !== CHAT_ROW_NO_AGENT_WARNING &&
+                warning !== CHAT_ROW_OUTCOME_UNKNOWN_WARNING &&
+                warning !== CHAT_ROW_VIEW_ONLY_WARNING,
             ),
           );
         }
@@ -7281,15 +7302,13 @@ export const RemoteHostConnection: React.FC<{
         if (unknown) referenceFollowUps.holdUnknown(target, followUp.id);
         else referenceFollowUps.complete(target, followUp.id);
         referenceDrafts.end(target);
+        // The row is gone, so its own pane's draft takes the text back, in front of anything typed
+        // there since, also when another pane is on screen.
+        if (!unknown) referenceDrafts.set(target, (current) => (current.length === 0 ? text : `${text}\n${current}`));
         if (stillCurrent) {
           setChatQueued([...referenceFollowUps.read(target)]);
           setChatMessages((prev) => prev.filter((message) => message.id !== pending.id));
-          if (!unknown) {
-            const current = referenceDrafts.read(target).text;
-            if (current.length === 0) referenceDrafts.set(target, text);
-            else if (!current.startsWith(text)) referenceDrafts.set(target, `${text}\n${current}`);
-            setChatDraftText(referenceDrafts.read(target).text);
-          }
+          if (!unknown) setChatDraftText(referenceDrafts.read(target).text);
           const refusal = unknown
             ? "A queued message may have reached the session, but your computer didn't confirm it. It will not be sent again on its own."
             : outcome.code === "FORBIDDEN"
@@ -7317,14 +7336,15 @@ export const RemoteHostConnection: React.FC<{
       }
       // A refusal or an uncertain outcome removes the unconfirmed echo and restores the draft.
       // FORBIDDEN is the host's role refusal, whatever the pane runs, so it names the View role.
+      const isRow = heldId !== undefined;
       const refusal =
         outcome.code === "FORBIDDEN"
-          ? CHAT_VIEW_ONLY_WARNING
+          ? isRow ? CHAT_ROW_VIEW_ONLY_WARNING : CHAT_VIEW_ONLY_WARNING
           : unknown
-            ? CHAT_OUTCOME_UNKNOWN_WARNING
+            ? isRow ? CHAT_ROW_OUTCOME_UNKNOWN_WARNING : CHAT_OUTCOME_UNKNOWN_WARNING
             : chatRefusedWithoutAgent(outcome)
-              ? CHAT_NO_AGENT
-              : CHAT_SEND_FAILED_WARNING;
+              ? isRow ? CHAT_ROW_NO_AGENT_WARNING : CHAT_NO_AGENT
+              : isRow ? CHAT_ROW_SEND_FAILED_WARNING : CHAT_SEND_FAILED_WARNING;
       setChatComposerNotice(refusal);
       setChatMessages((prev) => prev.filter((message) => message.id !== pending.id));
       if (heldId === undefined) {
@@ -7885,10 +7905,10 @@ export const RemoteHostConnection: React.FC<{
       shell, so text typed there must not start another agent either. */
   const chatPaneBlock = ((): "ended" | "starting" | "noAgent" | null => {
     if (selectedSessionEnded) return "ended";
-    if (!heldPick) return null;
+    if (!heldPick) return paneLostAgent ? "noAgent" : null;
     if (!selectedSessionEntry) return heldPick.started || !selectedInventory ? "starting" : "ended";
     if (!selectedSessionEntry.running) return selectedSessionRestoring ? "starting" : "ended";
-    if (heldPaneLostAgent) return "noAgent";
+    if (paneLostAgent) return "noAgent";
     // The first message still waits for the agent; a second one must not overtake it.
     return hasLaunchQueuedMessage && !chatObservedIdle && chatActivity !== "working" && chatPrompt === null
       ? "starting"
@@ -10833,7 +10853,7 @@ export const RemoteHostConnection: React.FC<{
                       : "idle"
                 }
                 onSendMessage={(text) => {
-                  setChatRefusedSessionId(chatPaneBlock === null ? null : effectiveSessionId);
+                  setChatRefused(chatPaneBlock === null ? null : { sessionId: effectiveSessionId, keptInRow: false });
                   if (chatPaneBlock !== null) return false;
                   if (!normalizedChatProvider && model.context.workspaceId) {
                     const trimmed = text.trim();
@@ -10887,7 +10907,7 @@ export const RemoteHostConnection: React.FC<{
                 onEditQueued={editChatQueued}
                 onSendQueuedNow={(id) => {
                   const refused = chatPaneBlock === "noAgent" || chatPaneBlock === "ended";
-                  setChatRefusedSessionId(refused ? effectiveSessionId : null);
+                  setChatRefused(refused ? { sessionId: effectiveSessionId, keptInRow: true } : null);
                   if (!refused) sendChatQueuedNow(id);
                 }}
                 onInterruptQueued={() => void stopChatExecution()}
@@ -10896,7 +10916,7 @@ export const RemoteHostConnection: React.FC<{
                 onEditHeld={editChatHeld}
                 onSendHeld={(id) => {
                   if (chatHeldSendingRef.current.has(id)) return;
-                  setChatRefusedSessionId(chatPaneBlock === null ? null : effectiveSessionId);
+                  setChatRefused(chatPaneBlock === null ? null : { sessionId: effectiveSessionId, keptInRow: true });
                   if (chatPaneBlock !== null) return;
                   const held = chatHeld.find((message) => message.id === id);
                   if (held) void sendChatMessage(held.text, id);
@@ -10907,10 +10927,10 @@ export const RemoteHostConnection: React.FC<{
                 composerWarning={
                   chatReferenceTarget !== null && referenceDrafts.isUnknownHeld(chatReferenceTarget)
                     ? CHAT_OUTCOME_UNKNOWN_WARNING
-                    : chatPaneBlock !== null && chatRefusedSessionId === effectiveSessionId
+                    : chatPaneBlock !== null && chatRefused?.sessionId === effectiveSessionId
                       ? chatPaneBlock === "starting"
                         ? CHAT_PANE_STARTING_WARNING
-                        : chatPaneBlock === "noAgent" ? CHAT_NO_AGENT
+                        : chatPaneBlock === "noAgent" ? (chatRefused?.keptInRow ? CHAT_ROW_NO_AGENT_WARNING : CHAT_NO_AGENT)
                         : `This terminal has ended, so nothing was sent. ${
                             canRetrySelectedPane
                               ? "Press Retry to bring it back."

@@ -4484,6 +4484,69 @@ describe("reference chat lane review fixes", () => {
     expect(screen.getByTestId("queued-follow-up-q2")).toHaveTextContent("second");
   });
 
+  it("T10: a row refused after a pane switch returns to its own pane's draft, ahead of what was typed there", async () => {
+    const submit = deferred<Response>();
+    const posted = deferred<void>();
+    const desktop = followingDesktop();
+    seedFollowUps([
+      { id: "q1", text: "and", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
+    ]);
+    installLane((call) => {
+      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) {
+        return jsonResponse(nativePage({ composer: followUpComposer(true, false) }));
+      }
+      if (call.url.includes("/submit")) {
+        posted.resolve();
+        return submit.promise;
+      }
+      return desktop(call);
+    });
+    render(<RemoteApp />);
+    await posted.promise;
+    // Typed while the row is on its way; it only happens to begin with the row's text.
+    fireEvent.change(screen.getByTestId("chat-composer-textarea"), { target: { value: "android next" } });
+    await switchToSecondTab();
+    await act(async () => {
+      submit.resolve(jsonResponse({ ok: false, error: { code: "INVALID_REQUEST", message: "no", retryable: false } }, false, 400));
+    });
+    await drainSettledResponses();
+    expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("");
+
+    await switchBackToFirstTab();
+    await waitFor(() => {
+      expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("and\nandroid next");
+    });
+    expect(screen.queryByTestId("queued-follow-up-q1")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["FORBIDDEN", undefined, "This phone can only view this session, so that message wasn't sent. "],
+    ["UNSUPPORTED", { cause: "noAgent" }, "No agent is running in this terminal, so that message wasn't sent. "],
+    ["INVALID_REQUEST", undefined, "That message was not delivered. "],
+  ])("says that a held message refused with %s %o stays in its row", async (code, details, reason) => {
+    installLane(({ url }) => {
+      if (url.includes("/prompt")) return jsonResponse(promptBody("P", false));
+      if (url.includes("/submit")) {
+        return jsonResponse({ ok: false, error: { code, message: "no", retryable: false, details } }, false, 400);
+      }
+      return undefined;
+    });
+    render(<RemoteApp />);
+    await screen.findByText("Question P");
+    const box = screen.getByTestId("chat-composer-textarea");
+    fireEvent.change(box, { target: { value: "note one" } });
+    await act(async () => { fireEvent.click(screen.getByTestId("send-button")); });
+    fireEvent.change(box, { target: { value: "" } });
+    await act(async () => { fireEvent.click(screen.getByTestId(/^held-message-send-/)); });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("chat-composer-warning"))
+        .toHaveTextContent(`${reason}It is still in the list by the message box.`);
+    });
+    expect(screen.getByTestId("chat-composer-held")).toHaveTextContent("note one");
+    expect(box).toHaveValue("");
+  });
+
   it("T10: a submitted user tail does not release the next row while activity stays idle", async () => {
     const posted: HarnessCall[] = [];
     const first = deferred<HarnessCall>();
