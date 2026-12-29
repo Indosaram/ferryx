@@ -19,10 +19,10 @@
 //! by `kill(pid, 0)`) ends the walk; pane descendants of another uid are still caught by the
 //! session and terminal signals above.
 //!
-//! Not caught: a pane process that both calls `setsid` and gives up the pane's terminal and
-//! is then reparented away from the pane. Such a process is a deliberate escape and the
-//! limit of what a same-uid owner socket can tell; the request still needs the owner's
-//! authority on the hub side.
+//! Not caught by these three signals: a pane process that both calls `setsid` and gives up the
+//! pane's terminal (or takes a new one) and is then reparented away from the pane. The daemon's
+//! pane gates and the vault hold such a process by its [`Kinship`] instead (`vault_gate`): one
+//! that may have left a pane is served only what a vault-off pane may have.
 //!
 //! What is gated (see `server.rs`): `SupervisorRequestV1` (including every write
 //! `ferryx-cli mcp` forwards: submit, adopt, a message with work, goal control, memory), a
@@ -42,15 +42,32 @@
 //! gated request with `FORBIDDEN`, like an `Unknown` peer. Reads stay served.
 use std::collections::HashSet;
 
-/// Whether a process that is no longer in any pane was started by this daemon's process tree,
-/// by a record the kernel keeps across `setsid`, a dropped terminal and reparenting (decision
-/// 7, C1-11): such a process is a pane's descendant that left its pane, never the owner's app or
-/// shell. Linux: its cgroup is the daemon's own service unit's (a process keeps its cgroup).
-/// macOS: its responsible process is this daemon, which launchd started as its own. Where the
-/// daemon has no unit or responsibility of its own (started from a shell) nothing is known and
-/// this is false. Windows keeps such a process in its pane's job instead. Blocking.
-pub fn spawned_by_this_daemon(pid: u32) -> bool {
-    spawned::by_this_daemon(pid)
+/// How a process outside every pane is related to this daemon, by a record the kernel keeps for
+/// it across `setsid`, a new or dropped terminal and reparenting, so a process that left a pane
+/// cannot shed it (decision 7, C1-11, B2-3): on Linux its cgroup, on macOS the process launchd or
+/// the kernel holds responsible for it. A terminal says nothing here: a pane's descendant can take
+/// a new one (`tmux`, `script`). Windows keeps such a process in its pane's job instead.
+///
+/// Escaping the record takes a broker that starts the process for it (`systemd-run`, a cgroup
+/// write, `launchctl`, a spawn that disclaims responsibility): the deliberate escape this module
+/// documents, as on Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kinship {
+    /// Its record differs from the daemon's: it was not started below this daemon (the owner's
+    /// app, a terminal of his, an ssh login).
+    Separate,
+    /// It shares the daemon's record and that record is the daemon's own (its systemd unit, or
+    /// launchd made it responsible for itself): only a process started below this daemon has it.
+    Descendant,
+    /// It shares the daemon's record, which is not the daemon's own (the daemon was started from a
+    /// shell or by another program, with which it shares it), or a record could not be read: it
+    /// may be the owner's process as well as one that left a pane.
+    Unknown,
+}
+
+/// [`Kinship`] of `pid` (never this daemon itself). Blocking.
+pub fn kinship(pid: u32) -> Kinship {
+    kin::of(pid)
 }
 
 /// Whether `pid`'s parent chain still reaches `ancestor`: `Some(true)` for a process the daemon
@@ -75,8 +92,70 @@ pub fn descends_from(pid: u32, ancestor: u32, table: &impl ProcTable) -> Option<
     None
 }
 
+/// Whether `cgroup` (a `/proc/<pid>/cgroup` path) is the daemon's own systemd unit: the one
+/// `supervisor_linux` writes for the daemon of `base`, `<base>.service` or
+/// `<base>-<generation key>.service`. Any other unit, even one whose name starts with `ferryx`
+/// (a QA script's, a relay's), is not: whoever started the daemon in it may share it (LV-2).
+#[cfg(unix)]
+pub fn is_daemon_unit(cgroup: &str, base: &str) -> bool {
+    let Some(unit) = cgroup
+        .rsplit('/')
+        .next()
+        .and_then(|unit| unit.strip_suffix(".service"))
+    else {
+        return false;
+    };
+    unit == base
+        || unit
+            .strip_prefix(base)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(crate::daemon::supervisor_linux::is_generation_key)
+}
+
+/// Whether `pid` runs below a pane child the daemon has started and not recorded yet: its
+/// session's leader, or the ancestor the daemon started, is a session leader the daemon (`daemon`)
+/// started that is not in `recorded`. A pane child calls `setsid`; the daemon's own helpers stay
+/// in its session, so they are not taken for it (B2-4). Unreadable means no.
+pub fn below_unrecorded_session(
+    pid: u32,
+    daemon: u32,
+    recorded: &HashSet<u32>,
+    table: &impl ProcTable,
+) -> bool {
+    let daemon_session = table.info(daemon).ok().and_then(|info| info.session);
+    let unrecorded_leader = |leader: u32| {
+        !recorded.contains(&leader)
+            && Some(leader) != daemon_session
+            && table
+                .info(leader)
+                .is_ok_and(|info| info.ppid == daemon && info.session == Some(leader))
+    };
+    let Ok(info) = table.info(pid) else {
+        return false;
+    };
+    if info.session.is_some_and(unrecorded_leader) {
+        return true;
+    }
+    let mut current = pid;
+    for _ in 0..MAX_ANCESTRY {
+        let Ok(info) = table.info(current) else {
+            return false;
+        };
+        if info.ppid == daemon {
+            return unrecorded_leader(current);
+        }
+        if info.ppid <= 1 || info.ppid == current {
+            return false;
+        }
+        current = info.ppid;
+    }
+    false
+}
+
 #[cfg(target_os = "linux")]
-mod spawned {
+mod kin {
+    use super::Kinship;
+
     fn cgroup(process: &str) -> Option<String> {
         std::fs::read_to_string(format!("/proc/{process}/cgroup"))
             .ok()?
@@ -84,24 +163,29 @@ mod spawned {
             .find_map(|line| line.strip_prefix("0::").map(str::to_owned))
     }
 
-    /// The daemon's own systemd unit (`ferryx-daemon*.service`, see `supervisor_linux`).
-    fn own_unit(cgroup: &str) -> bool {
-        cgroup
-            .rsplit('/')
-            .next()
-            .is_some_and(|unit| unit.starts_with("ferryx") && unit.ends_with(".service"))
-    }
-
-    pub(super) fn by_this_daemon(pid: u32) -> bool {
-        let Some(own) = cgroup("self").filter(|own| own_unit(own)) else {
-            return false;
+    pub(super) fn of(pid: u32) -> Kinship {
+        let (Some(own), Some(peer)) = (cgroup("self"), cgroup(&pid.to_string())) else {
+            return Kinship::Unknown;
         };
-        pid != std::process::id() && cgroup(&pid.to_string()).as_deref() == Some(own.as_str())
+        if own != peer {
+            return Kinship::Separate;
+        }
+        let base = crate::daemon::supervisor_linux::unit_name(
+            std::env::var_os(crate::daemon::supervisor::SUPERVISOR_NAME_ENV).as_deref(),
+        )
+        .unwrap_or_else(|_| crate::daemon::supervisor_linux::DEFAULT_UNIT_NAME.to_owned());
+        if super::is_daemon_unit(&own, &base) {
+            Kinship::Descendant
+        } else {
+            Kinship::Unknown
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
-mod spawned {
+mod kin {
+    use super::Kinship;
+
     extern "C" {
         // libSystem; the process launchd or the kernel holds responsible for `pid`.
         fn responsibility_get_pid_responsible_for_pid(pid: libc::pid_t) -> libc::pid_t;
@@ -114,16 +198,25 @@ mod spawned {
         u32::try_from(responsible).ok().filter(|pid| *pid > 0)
     }
 
-    pub(super) fn by_this_daemon(pid: u32) -> bool {
+    pub(super) fn of(pid: u32) -> Kinship {
         let own = std::process::id();
-        responsible(own) == Some(own) && pid != own && responsible(pid) == Some(own)
+        let (Some(daemon), Some(peer)) = (responsible(own), responsible(pid)) else {
+            return Kinship::Unknown;
+        };
+        if peer != daemon {
+            Kinship::Separate
+        } else if daemon == own {
+            Kinship::Descendant
+        } else {
+            Kinship::Unknown
+        }
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-mod spawned {
-    pub(super) fn by_this_daemon(_pid: u32) -> bool {
-        false
+mod kin {
+    pub(super) fn of(_pid: u32) -> super::Kinship {
+        super::Kinship::Unknown
     }
 }
 

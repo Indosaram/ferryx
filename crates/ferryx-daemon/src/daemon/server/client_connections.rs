@@ -182,8 +182,12 @@ impl DaemonServer {
         }
     }
 
-    /// Whether the process behind this control connection runs in a vault-off pane. A peer
-    /// the daemon cannot identify is not one: paired and relay frames have no local process.
+    /// Whether the process behind this connection is served only what a vault-off pane may have:
+    /// it runs in a vault-off pane or below one, or it is outside every pane and the daemon cannot
+    /// tell whether it left one ([`Placement::restricted`]). A peer the daemon cannot identify is
+    /// not one: paired and relay frames have no local process.
+    ///
+    /// [`Placement::restricted`]: crate::daemon::vault_gate::Placement::restricted
     pub(super) async fn peer_is_vault_barred(
         &self,
         origin: crate::daemon::supervisor_peer::PeerOrigin,
@@ -194,7 +198,7 @@ impl DaemonServer {
         }
         let gate = self.vault_gate();
         ferryx_foundation::task::spawn_blocking(move || {
-            gate.standing(origin, None) == ferryx_vault::peer_gate::PeerStanding::Barred
+            gate.placement(origin, None).restricted()
         })
         .await
         .unwrap_or(true)

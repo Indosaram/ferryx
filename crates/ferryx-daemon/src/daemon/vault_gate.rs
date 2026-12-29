@@ -77,11 +77,11 @@ pub fn pane_and_descendants<'a>(
 }
 
 impl DaemonVaultGate {
-    /// The panes a caller in a vault-off pane may reach: the one pane its process runs in and the
-    /// panes spawned below it. `None` when the daemon cannot tell which vault-off pane that is (the
+    /// The vault-off pane a caller runs in, and the panes it may reach: that pane and the panes
+    /// spawned below it. `None` when the daemon cannot tell which vault-off pane that is (the
     /// process cannot be read, or it sits in none or in more than one), which refuses. Judged from
     /// the connection's kernel-verified process, never from anything the request names. Blocking.
-    pub fn barred_scope(&self, origin: PeerOrigin) -> Option<HashSet<String>> {
+    pub fn barred_scope(&self, origin: PeerOrigin) -> Option<(String, HashSet<String>)> {
         if !matches!(origin, PeerOrigin::Process(_)) {
             return None;
         }
@@ -111,22 +111,31 @@ impl DaemonVaultGate {
             return None;
         };
         let recorded = self.session_metadata.read();
-        Some(pane_and_descendants(
+        let scope = pane_and_descendants(
             &own,
             recorded.iter().filter_map(|(id, meta)| {
                 Some((id.as_str(), meta.lineage.as_ref()?.parent.as_str()))
             }),
-        ))
+        );
+        Some((own, scope))
     }
 
     /// Where `origin` stands for the vault, from the panes as they are now. Blocking.
     pub fn standing(&self, origin: PeerOrigin, principal: Option<&str>) -> PeerStanding {
+        self.placement(origin, principal).vault()
+    }
+
+    /// Where `origin` stands, for the vault and for the daemon's own pane gates, from the panes as
+    /// they are now. Judged from the connection's kernel-verified process, never from a terminal
+    /// it has or a name it gives. Blocking.
+    pub fn placement(&self, origin: PeerOrigin, principal: Option<&str>) -> Placement {
+        use PeerStanding::{Barred, Detached, Foreign, Open};
         let PeerOrigin::Process(peer) = origin else {
-            return PeerStanding::Detached;
+            return Placement::Standing(Detached);
         };
         #[cfg(windows)]
         let Some(table) = super::supervisor_peer_win::sys::SystemWinProcs::snapshot() else {
-            return PeerStanding::Barred;
+            return Placement::Standing(Barred);
         };
         #[cfg(not(windows))]
         let table = supervisor_peer::SystemProcs;
@@ -136,10 +145,10 @@ impl DaemonVaultGate {
                 && supervisor_peer::refusal(origin, &PaneSet::of(pids, &table), &table).is_some()
         };
         let Ok(barred) = self.launch_profiles.barred_pids() else {
-            return PeerStanding::Barred;
+            return Placement::Standing(Barred);
         };
         if within(barred.clone()) {
-            return PeerStanding::Barred;
+            return Placement::Standing(Barred);
         }
 
         let recorded = self.session_metadata.read();
@@ -164,63 +173,112 @@ impl DaemonVaultGate {
             }
         }
         drop(recorded);
-        // The recorded panes whose vault is on.
-        #[cfg(windows)]
-        let vault_on: HashSet<u32> = panes
-            .iter()
-            .copied()
-            .filter(|pid| !barred.contains(pid))
-            .collect();
+        let recorded_panes: HashSet<u32> = panes.iter().copied().collect();
         if let Some(own) = own {
-            return if within(vec![own]) {
-                PeerStanding::Open
-            } else {
-                PeerStanding::Foreign
-            };
+            return Placement::Standing(if within(vec![own]) { Open } else { Foreign });
         }
         if within(panes) {
-            return PeerStanding::Open;
+            return Placement::Standing(Open);
         }
         #[cfg(windows)]
         let membership = table.pane_job_of(peer);
-        // Spawned by this daemon but not recorded yet, while a vault-off spawn is under way.
+        // The pane being spawned on a vault-off pane's behalf, before it is recorded, and what it
+        // starts (B2-4): on Windows a process in the pane job of no recorded pane; elsewhere a
+        // process below a session leader the daemon started and has not recorded. The daemon's
+        // own helpers (the hub's headless model call, its MCP tools, the remote desktop bridge)
+        // run in the daemon's session and in no pane job, so they keep their requests.
         if self.barred_spawns.load(Ordering::SeqCst) > 0 {
-            let daemon = PaneSet {
-                pids: HashSet::from([std::process::id()]),
-                ..PaneSet::default()
+            #[cfg(windows)]
+            let spawning = match &membership {
+                Ok(super::supervisor_peer_win::sys::JobMembership::Outside) => false,
+                Ok(super::supervisor_peer_win::sys::JobMembership::Pane(pane)) => {
+                    !recorded_panes.contains(pane)
+                }
+                Ok(super::supervisor_peer_win::sys::JobMembership::UnknownPane) | Err(_) => true,
             };
-            if supervisor_peer::refusal(origin, &daemon, &table).is_some() {
-                return PeerStanding::Barred;
+            #[cfg(not(windows))]
+            let spawning = supervisor_peer::below_unrecorded_session(
+                peer.pid,
+                std::process::id(),
+                &recorded_panes,
+                &table,
+            );
+            if spawning {
+                return Placement::Standing(Barred);
             }
         }
-        // A detached pane process: on Windows it stays in its pane's job; elsewhere it gave up
-        // the terminal it had.
-        #[cfg(windows)]
-        let detached = membership != Ok(super::supervisor_peer_win::sys::JobMembership::Outside);
-        #[cfg(not(windows))]
-        let detached = table.info(peer.pid).map_or(true, |info| info.tty.is_none());
-        if !detached {
-            return PeerStanding::Open;
-        }
         // A pane's descendant that left its pane (C1-11): on Windows it is still in its pane's
-        // job; elsewhere the kernel still ties it to this daemon, while its parent chain no
-        // longer reaches the daemon (it was reparented when it left). It is held to what a
-        // vault-off pane may do, unless (Windows, where the job names the pane) the pane it left
-        // is a recorded one whose vault is on. What the daemon itself starts and still parents
-        // (the hub's headless model call and its MCP tools, helper commands), the owner's app,
-        // a vault-on pane's leaver and other processes stay Detached and are asked for.
+        // job, which names the pane: it is held to what a vault-off pane may do unless that pane
+        // is a recorded one whose vault is on, whose leaver is asked for.
         #[cfg(windows)]
-        let left_a_pane = !matches!(
-            membership,
-            Ok(super::supervisor_peer_win::sys::JobMembership::Pane(pane)) if vault_on.contains(&pane)
-        );
-        #[cfg(not(windows))]
-        let left_a_pane = supervisor_peer::spawned_by_this_daemon(peer.pid)
-            && supervisor_peer::descends_from(peer.pid, std::process::id(), &table) != Some(true);
-        if left_a_pane {
-            PeerStanding::Barred
-        } else {
-            PeerStanding::Detached
+        {
+            use super::supervisor_peer_win::sys::JobMembership;
+            let vault_on: HashSet<u32> = recorded_panes
+                .iter()
+                .copied()
+                .filter(|pid| !barred.contains(pid))
+                .collect();
+            return Placement::Standing(match membership {
+                Ok(JobMembership::Outside) => Open,
+                Ok(JobMembership::Pane(pane)) if vault_on.contains(&pane) => Detached,
+                _ => Barred,
+            });
         }
+        // Elsewhere the kernel's record of where the process comes from decides (B2-3), never its
+        // terminal: a pane's descendant can take a new one.
+        #[cfg(not(windows))]
+        {
+            let terminal = table.info(peer.pid).is_ok_and(|info| info.tty.is_some());
+            let parented =
+                supervisor_peer::descends_from(peer.pid, std::process::id(), &table) == Some(true);
+            Placement::from_kinship(supervisor_peer::kinship(peer.pid), parented, terminal)
+        }
+    }
+}
+
+/// Where a connection's process stands: its [`PeerStanding`] for the vault, or a process the
+/// daemon cannot place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    Standing(PeerStanding),
+    /// Outside every pane, and the daemon cannot tell whether it left one (it shares the record
+    /// of a daemon started from a shell or by another program): the vault asks the owner for
+    /// whatever it wants, and the daemon serves it only what a vault-off pane may have.
+    Unplaced,
+}
+
+impl Placement {
+    /// A process outside every pane and every pane being spawned, from its [`Kinship`] to the
+    /// daemon, whether the daemon still parents it, and whether it has a terminal.
+    ///
+    /// [`Kinship`]: supervisor_peer::Kinship
+    pub fn from_kinship(kinship: supervisor_peer::Kinship, parented: bool, terminal: bool) -> Self {
+        use supervisor_peer::Kinship;
+        match kinship {
+            // Not started below this daemon: the owner's app, a terminal of his, an ssh login.
+            Kinship::Separate if terminal => Placement::Standing(PeerStanding::Open),
+            Kinship::Separate => Placement::Standing(PeerStanding::Detached),
+            // Started by the daemon and still its child: the hub's helpers, asked for.
+            _ if parented => Placement::Standing(PeerStanding::Detached),
+            // Below the daemon but reparented away: it left a pane, which one is not known.
+            Kinship::Descendant => Placement::Standing(PeerStanding::Barred),
+            Kinship::Unknown => Placement::Unplaced,
+        }
+    }
+
+    /// What the vault's peer gate is told: an unplaced process is asked for.
+    pub fn vault(self) -> PeerStanding {
+        match self {
+            Placement::Standing(standing) => standing,
+            Placement::Unplaced => PeerStanding::Detached,
+        }
+    }
+
+    /// Whether the daemon serves this process only what a vault-off pane may have.
+    pub fn restricted(self) -> bool {
+        matches!(
+            self,
+            Placement::Standing(PeerStanding::Barred) | Placement::Unplaced
+        )
     }
 }

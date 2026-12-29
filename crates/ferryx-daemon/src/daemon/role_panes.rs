@@ -5,7 +5,10 @@
 //! conversation and process. A clean exit removes it; a crash leaves it. The hub resumes the
 //! conversation of a pane that is gone (`PaneSessions::ensure`), and the daemon admits that
 //! resume only:
-//! - from the hub's own launch ([`hub_launch`]); the UI's resume path is refused;
+//! - from this daemon's own process, where the hub and the job scheduler run
+//!   ([`from_this_daemon`], set by the dispatcher from the connection's kernel-verified peer, never
+//!   from the request): any other caller (the UI, a pane, a script) is refused every role pane, new
+//!   or resumed;
 //! - while this computer may run the supervisor, checked before the spawn and again once the
 //!   process exists (a lease lost in between ends the new pane);
 //! - once per conversation at a time;
@@ -116,28 +119,6 @@ pub async fn process_ends_within(pid: u32, started: Option<u64>, wait: Duration)
     }
 }
 
-tokio::task_local! {
-    static HUB_LAUNCH: ();
-}
-
-/// Runs `spawn` as the hub's own launch of a pane: only such a spawn may resume a role pane's
-/// conversation. The hub's `PaneHost` wraps every launch in it.
-pub async fn hub_launch<F: std::future::Future>(spawn: F) -> F::Output {
-    HUB_LAUNCH.scope((), spawn).await
-}
-
-/// Whether `request` is the supervisor's launch of one of its panes: only the hub builds a spawn
-/// with a role profile (`DaemonBridge::launch`). The UI's resume of an exited pane carries none.
-pub fn is_role_launch(request: &ferryx_agent_control_proto::AgentControlOp) -> bool {
-    matches!(
-        request,
-        ferryx_agent_control_proto::AgentControlOp::Spawn {
-            profile: Some(profile),
-            ..
-        } if is_role(profile.role)
-    )
-}
-
 /// The agent and conversation `startup` resumes: a resume startup, or a launch whose arguments
 /// begin with the agent's own resume arguments and the conversation (`DaemonBridge::launch`).
 pub fn resumed_conversation(startup: Option<&TerminalStartup>) -> Option<(String, String)> {
@@ -157,10 +138,6 @@ pub fn resumed_conversation(startup: Option<&TerminalStartup>) -> Option<(String
             .zip(spec.resume_args)
             .all(|(arg, flag)| arg == flag);
     resumes.then(|| (agent.to_owned(), args[flags].clone()))
-}
-
-fn is_hub_launch() -> bool {
-    HUB_LAUNCH.try_with(|()| ()).is_ok()
 }
 
 tokio::task_local! {
@@ -185,13 +162,6 @@ pub fn is_this_daemon(origin: crate::daemon::supervisor_peer::PeerOrigin) -> boo
 /// Whether the running request came from this daemon's own process ([`from_this_daemon`]).
 pub(crate) fn is_this_daemon_caller() -> bool {
     THIS_DAEMON.try_with(|()| ()).is_ok()
-}
-
-/// Whether a pane of `role` may start without the supervisor lease: only a job pane, and only
-/// when this daemon's own scheduler asks for it. An agent job assigned to this computer runs here
-/// whether or not it holds the lease; every other role pane is the supervisor's.
-fn starts_off_lease(role: LaunchRole) -> bool {
-    role == LaunchRole::Job && is_this_daemon_caller()
 }
 
 /// Whether panes of `role` are role panes this module keeps.
@@ -454,7 +424,7 @@ impl RolePanes {
     /// The session id a resume of `startup`'s conversation takes: that of the recorded pane it
     /// replaces, so what was queued for that pane reaches it.
     pub async fn resume_session_id(&self, startup: Option<&TerminalStartup>) -> Option<String> {
-        if !is_hub_launch() {
+        if !is_this_daemon_caller() {
             return None;
         }
         let key =
@@ -487,14 +457,18 @@ impl RolePanes {
         let Some(role) = role.filter(|role| is_role(*role)) else {
             return Ok(None);
         };
-        let resumed = resumed_conversation(startup);
-        if resumed.is_some() && !is_hub_launch() {
+        // Who asks is the connection's peer, never the role the request names: a pane, the UI or
+        // a script that names a role would otherwise start or resume a supervisor pane.
+        if !is_this_daemon_caller() {
             return Err(refused(
                 ROLE_PANE_HUB_ONLY,
-                "this conversation belongs to a supervisor pane; only the supervisor resumes it",
+                "only the supervisor on this computer starts or resumes its panes",
             ));
         }
-        let off_lease = starts_off_lease(role);
+        let resumed = resumed_conversation(startup);
+        // An agent job assigned to this computer runs here whether or not it holds the lease;
+        // every other role pane is the supervisor's.
+        let off_lease = role == LaunchRole::Job;
         if !off_lease && !may_run_supervisor() {
             return Err(refused(
                 ROLE_PANE_STANDBY,

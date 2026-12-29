@@ -56,6 +56,8 @@ struct PaneGates {
     barred: bool,
     barred_listing: bool,
     vault_scope: Option<std::collections::HashSet<String>>,
+    /// The vault-off pane the caller runs in, when the daemon can tell which one it is.
+    vault_own: Option<String>,
 }
 
 /// A session listing as a caller in a vault-off pane may see it: only the panes in its `scope`
@@ -398,7 +400,7 @@ impl DaemonServer {
                     };
                     // One boxed future: each `.await` here adds to this loop's poll frame (see
                     // `DAEMON_WORKER_STACK_BYTES`).
-                    let PaneGates { peer_refusal, barred, barred_listing, vault_scope } = Box::pin(self.pane_gates(
+                    let PaneGates { peer_refusal, barred, barred_listing, vault_scope, vault_own } = Box::pin(self.pane_gates(
                         origin,
                         req.as_ref().ok(),
                         is_local,
@@ -3609,8 +3611,16 @@ impl DaemonServer {
                         Err(message) => daemon_error(message),
                     }
                 }
-                Ok(DaemonRequest::AgentControl { request, host_id, supervisor_fence, supervisor_account, supervisor_id }) => {
-                    let role_launch = crate::daemon::role_panes::is_role_launch(&request);
+                Ok(DaemonRequest::AgentControl { mut request, host_id, supervisor_fence, supervisor_account, supervisor_id }) => {
+                    // A child a vault-off pane spawns without naming a parent is recorded below the
+                    // caller's own pane, so it stays in the caller's reach (B2-5).
+                    if let (
+                        crate::agent_control::AgentControlOp::Spawn { parent_session_id: parent @ None, .. },
+                        Some(own),
+                    ) = (&mut request, vault_own.as_ref())
+                    {
+                        *parent = Some(own.clone());
+                    }
                     // Each layer boxed: an inline layer holds the future it wraps, and the frame
                     // would double per layer past the worker stack (A16).
                     let serve = Box::pin(async {
@@ -3671,16 +3681,9 @@ impl DaemonServer {
                             }
                         }
                     });
-                    // The supervisor's own launch of its pane may resume that pane's conversation.
-                    let serve = Box::pin(async {
-                        if role_launch {
-                            crate::daemon::role_panes::hub_launch(serve).await
-                        } else {
-                            serve.await
-                        }
-                    });
-                    // A request this daemon's own process sent (its scheduler opening the pane of an
-                    // agent job assigned here), known from the connection's peer.
+                    // A request this daemon's own process sent (the hub launching or resuming its
+                    // panes, the scheduler opening the pane of an agent job assigned here), known
+                    // from the connection's peer: only such a request starts a role pane.
                     let this_daemon = crate::daemon::role_panes::is_this_daemon(origin);
                     let serve = Box::pin(async {
                         if this_daemon {
@@ -4069,14 +4072,15 @@ impl DaemonServer {
         };
         // What a vault-off caller may reach, from its own verified process: its pane and the
         // panes spawned below it. Unknown reaches nothing.
-        let vault_scope = if barred {
+        let (vault_own, vault_scope) = if barred {
             let gate = self.vault_gate();
             ferryx_foundation::task::spawn_blocking(move || gate.barred_scope(origin))
                 .await
                 .ok()
                 .flatten()
+                .unzip()
         } else {
-            None
+            (None, None)
         };
         let barred_listing = barred && request.is_some_and(Self::lists_sessions_to_vault_barred);
         let vault_refused = barred
@@ -4134,6 +4138,7 @@ impl DaemonServer {
             barred,
             barred_listing,
             vault_scope,
+            vault_own,
         }
     }
 
