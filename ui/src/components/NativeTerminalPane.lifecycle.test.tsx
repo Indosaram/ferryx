@@ -1072,6 +1072,35 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
     expect(sent).toEqual(expected);
   });
 
+  it.each(["typed", "pasted"] as const)("gives up text held for the attach when what follows it is lost in an outage (%s)", async (lane) => {
+    vi.useFakeTimers();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      let admitted = false;
+      const pane = await renderUnattachedPane(({ fresh }) => admitted ? { kind: "ready", session: fresh } : { kind: "cancelled" });
+      await pane.type("a");
+      await pane.show({ ...pane.stale, workspaceId: "ssh:host:project", remoteConnectionState: "disconnected" });
+      await (lane === "typed" ? pane.type("b") : pane.paste("b"));
+      await pane.press({ key: "Enter", code: "Enter" });
+      await pane.show(pane.stale);
+
+      // When: the user types on before the pane is attached.
+      await pane.type("c");
+      await pane.press({ key: "Enter", code: "Enter" });
+      admitted = true;
+      await pane.elapse(4_000);
+
+      // Then: neither the held beginning nor the later line runs, and new typing does.
+      expect(pane.sent).toEqual([]);
+      await pane.type("d");
+      expect(pane.sent).toEqual([["held-input", "d"]]);
+      await act(async () => { pane.view.unmount(); });
+    } finally {
+      consoleError.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("takes held text and its Enter back when Ctrl+C is typed after them", async () => {
     vi.useFakeTimers();
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
