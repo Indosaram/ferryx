@@ -669,6 +669,26 @@ async fn loopback_relay_round_trips_agent_control_list_send_and_read() {
             &fixture.host_state.agent_events,
             &session.target.session_id,
         );
+        // What the host's typing gate sees, printed when the send is refused.
+        let gate = || {
+            let bus = &fixture.host_state.agent_events;
+            format!(
+                "verdict {:?}; latest {:?}; input settles {:?}; audit {:?}",
+                ferryx_daemon::remote::server::agent_control_service::typing_gate::verdict(
+                    &fixture.host_state,
+                    &session.target.session_id,
+                    None,
+                ),
+                bus.latest(&session.target.session_id),
+                bus.input_settles_at(
+                    &session.target.session_id,
+                    ferryx_agent_control::delivery::input_settle_horizon(),
+                )
+                .map(|at| at.saturating_duration_since(tokio::time::Instant::now())),
+                fixture.host_state.agent_control_audit.recent(),
+            )
+        };
+        eprintln!("gate before send: {}", gate());
         let sent = machine_client
             .execute(
                 &fixture.paired_service,
@@ -687,7 +707,7 @@ async fn loopback_relay_round_trips_agent_control_list_send_and_read() {
                 },
             )
             .await
-            .map_err(|error| anyhow::anyhow!("agent send to a running agent: {error:?}"))?;
+            .map_err(|error| anyhow::anyhow!("agent send to a running agent: {error:?}; gate after: {}", gate()))?;
         match sent.result {
             OperationResult::AgentControl(value) => {
                 assert_eq!(value["receipt"]["stage"], "accepted", "{value}");
