@@ -2905,7 +2905,9 @@ mod tests {
             let mut payload = send("slow", SendMode::AfterTurn);
             payload.expected_conversation_id = Some("conv-A".into());
             fx.worker.submit(payload, None).await.unwrap();
-            fx.worker.drain().await;
+            fx.worker
+                .drain_sessions([SESSION.to_string()].into_iter().collect())
+                .await;
             assert_eq!(
                 fx.row("slow").status,
                 SendStatus::Queued { reason: QueueReason::AgentBooting },
@@ -2913,14 +2915,21 @@ mod tests {
             );
             now.fetch_add(start_ms, SeqCst);
             fx.read(AgentControlState::Idle);
-            fx.worker.drain().await;
+            fx.worker
+                .drain_sessions([SESSION.to_string()].into_iter().collect())
+                .await;
             assert!(fx.deliveries().is_empty(), "ready, but its conversation is not named yet");
             assert!(matches!(fx.row("slow").status, SendStatus::Queued { .. }));
             now.fetch_add(5_000, SeqCst);
             fx.bus.set_provider_session_id(SESSION, Some("conv-A"));
-            fx.worker.drain().await;
+            fx.read(AgentControlState::Idle);
+            fx.worker
+                .drain_sessions([SESSION.to_string()].into_iter().collect())
+                .await;
             assert_eq!(fx.deliveries(), ["slow"], "start {start_ms} ms");
-            fx.worker.drain().await;
+            fx.worker
+                .drain_sessions([SESSION.to_string()].into_iter().collect())
+                .await;
             assert_eq!(fx.deliveries(), ["slow"], "typed once");
         }
 
@@ -2930,12 +2939,18 @@ mod tests {
         let mut payload = send("never", SendMode::AfterTurn);
         payload.expected_conversation_id = Some("conv-A".into());
         fx.worker.submit(payload, None).await.unwrap();
-        fx.worker.drain().await;
+        fx.worker
+                .drain_sessions([SESSION.to_string()].into_iter().collect())
+                .await;
         fx.read(AgentControlState::Idle);
-        fx.worker.drain().await;
+        fx.worker
+                .drain_sessions([SESSION.to_string()].into_iter().collect())
+                .await;
         assert!(matches!(fx.row("never").status, SendStatus::Queued { .. }));
         now.fetch_add(delivery::REDERIVE_BOUND.as_millis() as u64, SeqCst);
-        fx.worker.drain().await;
+        fx.worker
+                .drain_sessions([SESSION.to_string()].into_iter().collect())
+                .await;
         assert!(fx.deliveries().is_empty());
         assert!(
             matches!(&fx.row("never").status, SendStatus::Failed { code, .. } if code == crate::CONVERSATION_IDENTITY_UNKNOWN_CODE),
