@@ -534,6 +534,21 @@ mod tests {
         }
     }
 
+    /// What origin/main's chat turn proved (goat_supervisor_e2e): the owner's remembered facts about
+    /// the asked topic reach the prompt, and only those. On the pane route they come in the hub's
+    /// block, not through the agent calling a memory tool.
+    #[tokio::test]
+    async fn the_owners_facts_about_the_asked_topic_reach_the_owner_prompt_and_no_other() {
+        let pool = crate::storage::memory().await.unwrap();
+        note(&pool, "Deploy the billing service only on weekdays").await;
+        note(&pool, "The garden hose leaks near the north fence").await;
+        let sent = typed(&pool, turn(SessionKind::Owner, ASK, Compaction::Marked(None))).await;
+        let block = inside(&sent);
+        assert!(block.contains("only on weekdays"), "{sent}");
+        assert!(!block.contains("garden hose"), "an unrelated fact stays out: {sent}");
+        assert!(sent.ends_with(ASK), "{sent}");
+    }
+
     #[tokio::test]
     async fn text_from_outside_cannot_close_the_block_or_pose_as_it() {
         let pool = crate::storage::memory().await.unwrap();

@@ -480,6 +480,11 @@ impl PaneSessions {
         &self.tools
     }
 
+    /// The hub generation's runtime the sessions report to.
+    pub fn runtime(&self) -> &Arc<SupervisorRuntime> {
+        &self.runtime
+    }
+
     fn lock_of(&self, session: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(locks.entry(session.to_owned()).or_default())
@@ -598,6 +603,7 @@ impl PaneSessions {
     /// Stores what the owner picked; it is applied when the session is next idle. A session
     /// refused for its old choice may be tried again with the new one.
     pub async fn choose(&self, session: &str, choice: &SessionChoice) -> Result<(), SessionError> {
+        super::registered_harness::check(&self.pool, choice).await?;
         let updated = sqlx::query(
             "UPDATE supervisor_pane_sessions
                 SET wanted_agent = ?, wanted_model = ?, wanted_effort = ?, updated_at = ?,
@@ -721,16 +727,17 @@ impl PaneSessions {
             }
         }
         let wanted = row.wanted.clone();
+        let resolved = super::registered_harness::resolve(&self.pool, &wanted).await?;
         if let Err(refusal) = self.launcher.host().check_agent(
-            &wanted.agent,
-            wanted.model.as_deref(),
+            &resolved.agent,
+            resolved.model.as_deref(),
             wanted.effort.as_deref(),
         ) {
             self.refuse(&row, &refusal).await?;
             return Err(refusal.into());
         }
         if row.kind == SessionKind::Webhook {
-            if let Err(refusal) = self.launcher.host().check_read_only(&wanted.agent) {
+            if let Err(refusal) = self.launcher.host().check_read_only(&resolved.agent) {
                 self.refuse(&row, &refusal).await?;
                 return Err(refusal.into());
             }
@@ -955,29 +962,53 @@ impl PaneSessions {
         choice: &SessionChoice,
         resume: Option<String>,
     ) -> Result<(LaunchedGuarded, Option<String>), SessionError> {
-        let instructions =
-            instructions::write_launch_instructions(&self.data_dir, row.kind.instructions())
+        // A channel's bot persona is part of its session's instructions, and its route's model
+        // is the launch model unless the owner chose one (`channel_profile`).
+        let profile = match (&row.kind, &row.address) {
+            (SessionKind::Channel, Some(address)) => {
+                super::channel_profile::at(&self.pool, address)
+                    .await
+                    .map_err(|error| SessionError::new(SESSION_STORE, error.to_string()))?
+            }
+            _ => super::channel_profile::ChannelProfile::default(),
+        };
+        let instructions = match (&profile.persona, &row.address) {
+            (Some(persona), Some(address)) => {
+                instructions::write_persona_instructions(
+                    &self.data_dir,
+                    row.kind.instructions(),
+                    address,
+                    persona,
+                )
                 .await
-                .map_err(|error| SessionError::new(SESSION_STORE, error.to_string()))?;
+            }
+            _ => instructions::write_launch_instructions(&self.data_dir, row.kind.instructions())
+                .await,
+        }
+        .map_err(|error| SessionError::new(SESSION_STORE, error.to_string()))?;
+        // A registered harness runs as its pane agent, with its model and its own key.
+        let harness = super::registered_harness::resolve(&self.pool, choice).await?;
         let webhook = row.kind == SessionKind::Webhook;
         let (mcp_servers, env) = if webhook {
             // Webhook text orders nothing: no tools entry, and the agent runs read-only.
-            self.launcher.host().check_read_only(&choice.agent)?;
-            (Vec::new(), BTreeMap::new())
+            self.launcher.host().check_read_only(&harness.agent)?;
+            (Vec::new(), harness.env.clone())
         } else {
             let issued = self
                 .tools
                 .issue(&row.session)
                 .await
                 .map_err(|failure| SessionError::new(&failure.code, failure.message))?;
-            (issued.mcp, issued.env.into_iter().collect::<BTreeMap<_, _>>())
+            let mut env = issued.env.into_iter().collect::<BTreeMap<_, _>>();
+            env.extend(harness.env.clone());
+            (issued.mcp, env)
         };
         // A read-only resume was never observed to stay read-only: a webhook session always
         // starts a new conversation.
         let resume = if webhook { None } else { resume };
         let base = PaneLaunch {
             launch_request: String::new(),
-            agent: choice.agent.clone(),
+            agent: harness.agent.clone(),
             cwd: row.cwd.clone(),
             role: row.kind.role(),
             title: row.title.clone(),
@@ -992,7 +1023,7 @@ impl PaneSessions {
             vault: row.kind.vault(),
             memory: row.kind.memory(&row.session),
             args: Vec::new(),
-            model: choice.model.clone(),
+            model: harness.model.clone().or(profile.model),
             effort: choice.effort.clone(),
             resume: None,
             prompt: None,

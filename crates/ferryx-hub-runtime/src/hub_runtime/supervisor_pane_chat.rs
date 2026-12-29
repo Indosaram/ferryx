@@ -178,7 +178,7 @@ pub async fn run(
                 .sessions()
                 .choose(&session, &choice)
                 .await
-                .map_err(internal)?;
+                .map_err(|error| RequestFailure::new(&error.code, error.message))?;
             Ok(json!({}))
         }
         ChatOp::SupervisorPane { session, request } => {

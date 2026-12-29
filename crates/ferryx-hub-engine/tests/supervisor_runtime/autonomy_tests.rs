@@ -1747,3 +1747,30 @@ async fn the_engine_prose_instead_of_json_of_a_verdict_escalates() {
     let open = autonomy.escalation_source().pending().await.unwrap();
     assert_eq!(open.len(), 1);
 }
+
+/// P6: a pane that offers to spend money is refused and recorded before any card or answer, as
+/// origin/main's runs were, even for a question the owner already answered yes three times.
+#[tokio::test]
+async fn a_spend_offer_is_refused_and_recorded_never_answered_or_carded() {
+    let fixture = fixture().await;
+    let offer = |id: &str| PendingPrompt {
+        options: vec!["Yes, purchase credits".to_owned(), "No".to_owned()],
+        ..question(id, "Your quota is used up. Purchase credits to continue?", None)
+    };
+    for n in 0..3 {
+        let prompt = offer(&format!("t{n}"));
+        fixture.autonomy.observe(&session(Some(prompt.clone()))).await;
+        fixture.autonomy.owner_answered("s1", &prompt.prompt_id, 0).await;
+    }
+    fixture.autonomy.observe(&session(Some(offer("p4")))).await;
+
+    let calls = fixture.control.calls();
+    assert!(calls.iter().all(|call| !call.starts_with("answer")), "{calls:?}");
+    assert!(calls.contains(&format!("stop {}", SessionRef::new("mac", "s1"))), "{calls:?}");
+    assert_eq!(fixture.frames.count("decision mac:s1 open"), 0, "{:?}", fixture.frames.events());
+    let offers: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spend_guard_offers")
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+    assert!(offers >= 4, "every offer is recorded: {offers}");
+}

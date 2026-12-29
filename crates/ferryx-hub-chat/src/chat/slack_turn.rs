@@ -676,6 +676,65 @@ async fn unseen_thread_context(pool: &SqlitePool, admitted: &Admitted) -> Option
     super::intake::quoted_context("earlier messages in this thread", &unseen(&messages, seen.as_deref(), admitted))
 }
 
+const THREAD_CONTEXT_HOURS: i64 = 24;
+const THREAD_CONTEXT_LINES: usize = 12;
+const THREAD_CONTEXT_CHARS: usize = 300;
+
+/// The latest messages of the other threads of a top-level conversation (the owner DM) within
+/// the last day, from the chat transcript the message route writes: the owner's answers to
+/// questions asked there, with the bot's text they answer, as origin/main's lead turns carried
+/// them, so a decision made in a thread stays visible to later top-level messages. `None` for a
+/// message in a thread or when nobody said anything in another thread.
+pub(crate) async fn thread_replies_context(
+    pool: &SqlitePool,
+    key: &SessionKey,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    if key.thread_id.as_deref().is_some_and(|thread| !thread.is_empty()) {
+        return None;
+    }
+    let since = now - chrono::Duration::hours(THREAD_CONTEXT_HOURS);
+    let rows: Vec<(String, String, String)> = match sqlx::query_as(
+        "SELECT session_key, role, content FROM messages
+          WHERE session_key <> ? AND role IN ('user', 'assistant')
+            AND julianday(created_at) > julianday(?)
+          ORDER BY sequence",
+    )
+    .bind(key.storage_key())
+    .bind(since.to_rfc3339())
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "thread replies were not loaded for a top-level message");
+            return None;
+        }
+    };
+    let lines: Vec<String> = rows
+        .into_iter()
+        .filter_map(|(session, role, content)| {
+            let session = SessionKey::from_storage_key(&session).ok()?;
+            let thread = session.thread_id.as_deref().filter(|thread| !thread.is_empty())?;
+            if session.platform != key.platform || session.channel_id != key.channel_id {
+                return None;
+            }
+            let text: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
+            let text: String = text.chars().take(THREAD_CONTEXT_CHARS).collect();
+            let who = if role == "user" { "owner" } else { "bot" };
+            (!text.is_empty()).then(|| format!("- thread {thread} {who}: {text}"))
+        })
+        .collect();
+    if !lines.iter().any(|line| line.contains(" owner: ")) {
+        return None;
+    }
+    let newest = &lines[lines.len().saturating_sub(THREAD_CONTEXT_LINES)..];
+    Some(format!(
+        "[Recent messages in this conversation's threads (last 24 hours). The owner's answers there are decisions already made: do not ask them again.]\n{}",
+        newest.join("\n")
+    ))
+}
+
 /// The (author, text) of `messages` after `seen` and before `admitted`, not the bot's own.
 fn unseen(messages: &[Value], seen: Option<&str>, admitted: &Admitted) -> Vec<(String, String)> {
     let ts_of = |message: &Value| message.get("ts").and_then(Value::as_str).and_then(|ts| ts.parse::<f64>().ok());
@@ -770,6 +829,11 @@ fn show_status(
 /// at least that turn's rights; else it waits as an ordinary message.
 pub async fn steer_admitted(pool: &SqlitePool, admitted: Admitted) {
     Box::pin(hand_over(pool, &admitted, true)).await;
+}
+
+/// `/omo-retry`: `admitted` waits as an ordinary message of its sender.
+pub async fn submit_admitted(pool: &SqlitePool, admitted: Admitted) {
+    Box::pin(hand_over(pool, &admitted, false)).await;
 }
 
 /// The supervisor session a Slack conversation's messages go to, as the message route names it,
@@ -868,8 +932,16 @@ async fn hand_over(pool: &SqlitePool, admitted: &Admitted, steer: bool) {
         reply: reply_session(&admitted.channel, thread.as_deref()),
         text: super::intake::with_context(
             super::intake::with_context(
-                labelled(admitted, &prepared),
-                unseen_thread_context(pool, admitted).await,
+                super::intake::with_context(
+                    labelled(admitted, &prepared),
+                    unseen_thread_context(pool, admitted).await,
+                ),
+                thread_replies_context(
+                    pool,
+                    &reply_session(&admitted.channel, thread.as_deref()),
+                    chrono::Utc::now(),
+                )
+                .await,
             ),
             briefings.as_ref().map(|briefings| briefings.text.clone()),
         ),
@@ -1189,6 +1261,34 @@ pub async fn intercept(config: &Arc<SlackTurnConfig>, pool: &SqlitePool, frame: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the owner answered in a thread of his DM reaches his next top-level message, as on
+    /// origin/main; a message in a thread, and another channel's threads, get none of it.
+    #[tokio::test]
+    async fn a_top_level_message_carries_the_owners_answers_from_other_threads() {
+        let pool = crate::storage::memory().await.unwrap();
+        let thread = reply_session("D1", Some("100.1"));
+        let other_channel = reply_session("D2", Some("200.1"));
+        for (key, role, text) in [
+            (&thread, "assistant", "Deploy to staging or production?"),
+            (&thread, "user", "production, after the backup"),
+            (&other_channel, "user", "never shown here"),
+        ] {
+            crate::chat::transcript::record(&pool, &key.storage_key(), role, text)
+                .await
+                .unwrap();
+        }
+        let top = reply_session("D1", None);
+        let context = thread_replies_context(&pool, &top, chrono::Utc::now())
+            .await
+            .expect("the thread's answer is carried");
+        assert!(context.contains("- thread 100.1 owner: production, after the backup"), "{context}");
+        assert!(context.contains("- thread 100.1 bot: Deploy to staging or production?"), "{context}");
+        assert!(!context.contains("never shown here"), "{context}");
+        assert!(thread_replies_context(&pool, &thread, chrono::Utc::now()).await.is_none());
+        let later = chrono::Utc::now() + chrono::Duration::hours(THREAD_CONTEXT_HOURS + 1);
+        assert!(thread_replies_context(&pool, &top, later).await.is_none(), "a day later it is gone");
+    }
 
     fn watch_admitted(text: &str) -> Admitted {
         Admitted {

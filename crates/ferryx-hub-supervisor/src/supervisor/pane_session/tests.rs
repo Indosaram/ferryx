@@ -214,3 +214,110 @@ async fn the_supervisors_own_panes_are_known_for_the_prompt_judge_to_skip() {
     assert!(is_supervisor_pane(&rig.pool, &own).await.unwrap());
     assert!(!is_supervisor_pane(&rig.pool, &other).await.unwrap());
 }
+
+/// P12: the persona and model the owner set for a channel's bot reach that channel's pane: the
+/// persona in the session's launch instructions, the model at launch. Another channel keeps the
+/// plain instructions and the default model.
+#[tokio::test]
+async fn a_channels_persona_and_route_model_reach_its_pane() {
+    let rig = rig(true).await;
+    let persona = crate::supervisor::channel_profile::ChannelProfile {
+        persona: Some("You are Wawa, the release desk's terse helper.".into()),
+        model: Some("route-model-1".into()),
+    };
+    crate::supervisor::channel_profile::remember(&rig.pool, "address:slack:desk", &persona)
+        .await
+        .unwrap();
+    for session in ["slack:desk", "slack:other"] {
+        rig.sessions
+            .open(new_session(session, SessionKind::Channel))
+            .await
+            .unwrap();
+        rig.sessions.ensure(session, wanted()).await.unwrap();
+    }
+
+    let launches = rig.host.state().launches.clone();
+    let read = |index: usize| {
+        std::fs::read_to_string(launches[index].instructions_file.as_ref().unwrap()).unwrap()
+    };
+    assert_eq!(launches[0].model.as_deref(), Some("route-model-1"));
+    assert!(read(0).contains("Wawa, the release desk"), "{}", read(0));
+    assert!(read(0).contains("[ferryx-turn-rules"), "the channel rules stay first");
+    assert_eq!(launches[1].model, None);
+    assert!(!read(1).contains("Wawa"));
+}
+
+/// P13: a harness the owner registered runs as its pane agent with its default model; one that
+/// runs the owner's own command is refused by name when chosen, and the choice is not stored.
+#[tokio::test]
+async fn a_registered_harness_is_launched_and_a_custom_command_is_refused_by_name() {
+    let rig = rig(true).await;
+    for (id, kind, command, model) in [
+        ("my-maho", "mhc", "maho", Some("registered-model")),
+        ("my-script", "custom", "/opt/bin/agent.sh", None),
+    ] {
+        sqlx::query(
+            "INSERT INTO supervisor_harnesses
+                (id, name, kind, command, args_json, default_model, byok_env_var, enabled, created_at, updated_at)
+             VALUES (?, ?, ?, ?, '[]', ?, NULL, 1, '2026-12-29T00:00:00Z', '2026-12-29T00:00:00Z')",
+        )
+        .bind(id)
+        .bind(format!("{id} harness"))
+        .bind(kind)
+        .bind(command)
+        .bind(model)
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+    }
+    rig.sessions
+        .open(new_session("default", SessionKind::Owner))
+        .await
+        .unwrap();
+
+    let refused = rig
+        .sessions
+        .choose("default", &SessionChoice::agent("my-script"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, crate::supervisor::registered_harness::HARNESS_REFUSED);
+    assert!(refused.message.contains("my-script harness"), "{}", refused.message);
+    assert!(refused.message.contains("/opt/bin/agent.sh"), "{}", refused.message);
+    assert_eq!(rig.sessions.load("default").await.unwrap().wanted.agent, DEFAULT_AGENT);
+
+    rig.sessions
+        .choose("default", &SessionChoice::agent("my-maho"))
+        .await
+        .unwrap();
+    rig.sessions.ensure("default", wanted()).await.unwrap();
+    let launch = rig.host.state().launches.last().cloned().unwrap();
+    assert_eq!(launch.agent, DEFAULT_AGENT, "the registered mhc kind runs as the maho pane agent");
+    assert_eq!(launch.model.as_deref(), Some("registered-model"));
+}
+
+/// P14: owner sessions carry the owner's memory identity; a channel's and another person's
+/// sessions each get a memory of their own that is never the owner's or each other's.
+#[tokio::test]
+async fn only_owner_sessions_carry_the_owners_memory() {
+    let rig = rig(true).await;
+    for (session, kind) in [
+        ("default", SessionKind::Owner),
+        ("slack:desk", SessionKind::Channel),
+        ("slack:person", SessionKind::OtherPerson),
+    ] {
+        rig.sessions.open(new_session(session, kind)).await.unwrap();
+        rig.sessions.ensure(session, wanted()).await.unwrap();
+    }
+    let launches = rig.host.state().launches.clone();
+    use crate::supervisor::pane_host::AgentMemory;
+    assert_eq!(launches[0].memory, AgentMemory::Owner);
+    assert!(!launches[0].env.contains_key("MAHO_MEMORY_HOME"));
+    let home = |index: usize| launches[index].env.get("MAHO_MEMORY_HOME").cloned().unwrap();
+    assert!(matches!(launches[1].memory, AgentMemory::Session(_)));
+    assert!(matches!(launches[2].memory, AgentMemory::Session(_)));
+    assert_ne!(home(1), home(2));
+    for index in [1, 2] {
+        assert!(home(index).contains("sessions"), "{}", home(index));
+        assert_ne!(launches[index].cwd, launches[0].cwd, "never the owner's memory home");
+    }
+}

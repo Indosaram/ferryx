@@ -1,0 +1,174 @@
+//! A harness the owner registered (`supervisor_harnesses`) chosen as a supervisor session's
+//! agent. origin/main ran its chats on such a harness with its model and its own API key; a pane
+//! session runs it as the pane agent of its kind, with the registered default model and the key
+//! named by `byok_env_var` read on this computer at launch and handed only to that pane's
+//! environment (never stored, logged or typed). A profile that runs the owner's own command
+//! reports no turns, so it cannot be a supervisor session: choosing it is refused by name.
+
+use std::collections::BTreeMap;
+
+use sqlx::SqlitePool;
+
+use super::pane_session::{SessionChoice, SessionError};
+
+/// A registered harness that cannot run a supervisor session.
+pub const HARNESS_REFUSED: &str = "SUPERVISOR_HARNESS_REFUSED";
+
+/// Stored kinds that run the owner's own command line rather than an agent with turns.
+const OWN_COMMAND_KINDS: [&str; 2] = ["custom", "acp"];
+
+/// What a session's choice launches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    pub agent: String,
+    pub model: Option<String>,
+    /// The registered key, by its variable name.
+    pub env: BTreeMap<String, String>,
+}
+
+struct Profile {
+    name: String,
+    kind: String,
+    command: String,
+    default_model: Option<String>,
+    byok_env_var: Option<String>,
+    enabled: bool,
+}
+
+async fn profile(pool: &SqlitePool, id: &str) -> Result<Option<Profile>, SessionError> {
+    let row: Option<(String, String, String, Option<String>, Option<String>, bool)> =
+        sqlx::query_as(
+            "SELECT name, kind, command, default_model, byok_env_var, enabled
+               FROM supervisor_harnesses WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| SessionError::new(super::pane_session::SESSION_STORE, error.to_string()))?;
+    Ok(row.map(
+        |(name, kind, command, default_model, byok_env_var, enabled)| Profile {
+            name,
+            kind,
+            command,
+            default_model,
+            byok_env_var,
+            enabled,
+        },
+    ))
+}
+
+/// Refuses `choice` when it names a registered harness that cannot run a supervisor session.
+pub async fn check(pool: &SqlitePool, choice: &SessionChoice) -> Result<(), SessionError> {
+    resolve_with(pool, choice, |_| None).await.map(|_| ())
+}
+
+/// What `choice` launches: a registered harness's pane agent, model and key, or the choice as it
+/// is when it names no registered harness.
+pub async fn resolve(pool: &SqlitePool, choice: &SessionChoice) -> Result<Resolved, SessionError> {
+    resolve_with(pool, choice, |name| crate::hub_env::var(name).ok()).await
+}
+
+async fn resolve_with(
+    pool: &SqlitePool,
+    choice: &SessionChoice,
+    key: impl Fn(&str) -> Option<String>,
+) -> Result<Resolved, SessionError> {
+    let Some(profile) = profile(pool, &choice.agent).await? else {
+        return Ok(Resolved {
+            agent: choice.agent.clone(),
+            model: choice.model.clone(),
+            env: BTreeMap::new(),
+        });
+    };
+    if !profile.enabled {
+        return Err(SessionError::new(
+            HARNESS_REFUSED,
+            crate::locale::text(
+                &format!("등록된 하네스 '{}'은(는) 꺼져 있습니다. 켜거나 다른 에이전트를 고르세요.", profile.name),
+                &format!("The registered harness '{}' is turned off. Turn it on or pick another agent.", profile.name),
+            ),
+        ));
+    }
+    if OWN_COMMAND_KINDS.contains(&profile.kind.as_str()) {
+        return Err(SessionError::new(
+            HARNESS_REFUSED,
+            crate::locale::text(
+                &format!(
+                    "등록된 하네스 '{}'은(는) 직접 지정한 명령({})을 실행해 턴을 보고하지 않으므로 수퍼바이저 세션을 맡을 수 없습니다. 턴을 보고하는 에이전트(maho, claude, codex, opencode)를 고르세요.",
+                    profile.name, profile.command
+                ),
+                &format!(
+                    "The registered harness '{}' runs its own command ({}) and reports no turns, so it cannot run a supervisor session. Pick an agent that reports turns (maho, claude, codex, opencode).",
+                    profile.name, profile.command
+                ),
+            ),
+        ));
+    }
+    let mut env = BTreeMap::new();
+    if let Some(name) = profile.byok_env_var.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+        if let Some(value) = key(name).filter(|value| !value.trim().is_empty()) {
+            env.insert(name.to_owned(), value);
+        }
+    }
+    Ok(Resolved {
+        agent: ferryx_hub_proto::harness::pane_agent(&profile.kind),
+        model: choice.model.clone().or(profile.default_model),
+        env,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn register(pool: &SqlitePool, id: &str, kind: &str, command: &str, model: Option<&str>, key: Option<&str>) {
+        sqlx::query(
+            "INSERT INTO supervisor_harnesses
+                (id, name, kind, command, args_json, default_model, byok_env_var, enabled, created_at, updated_at)
+             VALUES (?, ?, ?, ?, '[]', ?, ?, 1, '2026-12-29T00:00:00Z', '2026-12-29T00:00:00Z')",
+        )
+        .bind(id)
+        .bind(format!("{id} profile"))
+        .bind(kind)
+        .bind(command)
+        .bind(model)
+        .bind(key)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// The owner's registered harness launches as its pane agent with its model and its key, read
+    /// from this computer; a custom command is refused by name with the reason.
+    #[tokio::test]
+    async fn a_registered_harness_runs_with_its_model_and_key_and_a_custom_command_is_refused() {
+        let pool = crate::storage::memory().await.unwrap();
+        register(&pool, "work-claude", "claude_code", "claude", Some("opus-test"), Some("FX_TEST_KEY")).await;
+        register(&pool, "mine", "custom", "/usr/local/bin/my-agent", None, None).await;
+        let resolved = resolve_with(&pool, &SessionChoice::agent("work-claude"), |name| {
+            (name == "FX_TEST_KEY").then(|| "secret-value".to_owned())
+        })
+        .await
+        .unwrap();
+        assert_eq!(resolved.agent, "claude");
+        assert_eq!(resolved.model.as_deref(), Some("opus-test"));
+        assert_eq!(resolved.env.get("FX_TEST_KEY").map(String::as_str), Some("secret-value"));
+
+        let chosen = SessionChoice {
+            model: Some("sonnet-test".into()),
+            ..SessionChoice::agent("work-claude")
+        };
+        let resolved = resolve_with(&pool, &chosen, |_| None).await.unwrap();
+        assert_eq!(resolved.model.as_deref(), Some("sonnet-test"), "the session's own model wins");
+        assert!(resolved.env.is_empty(), "no key on this computer, none handed over");
+
+        let refused = check(&pool, &SessionChoice::agent("mine")).await.unwrap_err();
+        assert_eq!(refused.code, HARNESS_REFUSED);
+        assert!(refused.message.contains("mine profile"), "{}", refused.message);
+        assert!(refused.message.contains("/usr/local/bin/my-agent"), "{}", refused.message);
+
+        let plain = resolve(&pool, &SessionChoice::agent("codex")).await.unwrap();
+        assert_eq!(plain.agent, "codex");
+        assert!(plain.env.is_empty());
+    }
+}

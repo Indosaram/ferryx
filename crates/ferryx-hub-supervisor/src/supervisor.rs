@@ -52,6 +52,8 @@ pub mod owner_memory;
 pub mod ownership;
 pub mod message_answers;
 pub mod messages;
+pub mod channel_profile;
+pub mod registered_harness;
 pub mod pane_context;
 pub mod pane_host;
 pub mod pane_session;

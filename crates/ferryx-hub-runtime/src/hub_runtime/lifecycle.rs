@@ -1483,6 +1483,8 @@ pub async fn open_hub(server: Arc<dyn HubDaemonHost>, config: HubConfig) -> Resu
     #[cfg(any(feature = "hub-slack", feature = "hub-discord"))]
     let profiles = ferryx_hub::chat::router::ProfileRouter::new(config.profile_routes.clone());
     #[cfg(any(feature = "hub-slack", feature = "hub-discord"))]
+    ferryx_hub::supervisor::channel_profile::install(profiles.clone());
+    #[cfg(any(feature = "hub-slack", feature = "hub-discord"))]
     let meta_session_id = config
         .meta_session_id
         .clone()

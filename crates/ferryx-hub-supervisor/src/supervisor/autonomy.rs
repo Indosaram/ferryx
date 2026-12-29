@@ -799,6 +799,38 @@ impl Autonomy {
         self.answered.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// A prompt offering to spend (credits, overage, a quota reset, another account, provider or
+    /// model) in any pane, the supervisor's, a channel's, a person's, a worker's or a job's, is
+    /// recorded and refused before any card or answer, as origin/main's runs were: it is never
+    /// answered yes, and the session is stopped so it does not wait on the offer. A prompt that
+    /// cannot be checked is refused too. True when it was refused.
+    async fn refused_spend(&self, session: &FleetSession, prompt: &PendingPrompt) -> bool {
+        let asked = serde_json::json!({
+            "request_kind": prompt.kind,
+            "title": prompt.question,
+            "options": prompt.options,
+        });
+        let offered = crate::spend_guard::observe_question(
+            self.pool(),
+            &session.agent,
+            &format!("{}:{}", session.session_ref, prompt.prompt_id),
+            &asked,
+        );
+        let why = match offered.await {
+            Ok(Some(refusal)) => refusal.message().to_owned(),
+            Ok(None) => return false,
+            Err(error) => format!("a question was not checked for a spend offer: {error}"),
+        };
+        tracing::warn!(session = %session.session_ref, %why, "a spend offer was refused");
+        if let Some(tracked) = self.tracked().get_mut(&session.session_ref) {
+            tracked.settled = true;
+        }
+        if let Err(error) = self.control.stop(&session.session_ref).await {
+            tracing::warn!(%error, session = %session.session_ref, "a session asking to spend was not stopped");
+        }
+        true
+    }
+
     /// The session has no pending prompt any more (answered, in the terminal or elsewhere, or
     /// gone): its card disappears.
     pub fn clear(&self, session_ref: &SessionRef) {
@@ -856,6 +888,9 @@ impl Autonomy {
         };
         if replaced && self.escalations.remove(&session.session_ref).is_some() {
             self.publisher.decision(&session.session_ref, None);
+        }
+        if self.refused_spend(session, &prompt).await {
+            return;
         }
         let paused = self.gate.session_paused(&session.session_ref).await;
         // While the supervisor is degraded, or the owner has paused it, every prompt goes to the

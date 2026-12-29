@@ -45,16 +45,8 @@ const REMINDER_LIMIT: i64 = 3;
 const PROGRESS_EVERY_SECS: i64 = 15 * 60;
 /// A progress phase is re-armed after a restart only for requests this recent.
 const PROGRESS_REARM_SECS: i64 = 24 * 60 * 60;
-/// Cataly discord-outbound rule 35: at most 5 requests in a continuation notice.
-pub const NOTICE_LIMIT: usize = 5;
-/// Cataly rule 35: each request causes at most 3 continuations.
-pub const CONTINUATION_LIMIT: i64 = 3;
-/// Cataly rule 34: only the 200 newest obligations count.
-pub const KEEP_NEWEST: i64 = 200;
 /// The first characters of a request kept for the continuation notice (Cataly: 500 units).
 const REQUEST_TEXT_CHARS: usize = 500;
-/// A request quoted in the continuation notice is cut to this many characters.
-const NOTICE_QUOTE_CHARS: usize = 160;
 /// A goal title in a holding or progress line is cut to this many characters.
 const TITLE_CHARS: usize = 80;
 
@@ -411,6 +403,27 @@ pub async fn load(pool: &SqlitePool, id: i64) -> crate::error::Result<Option<Obl
             .fetch_optional(pool)
             .await?,
     )
+}
+
+/// The supervisor's message route posted the answer to this request itself: it is answered and
+/// delivered, so no holding line follows and nothing answers it again.
+pub async fn answered_by_route(
+    pool: &SqlitePool,
+    adapter: &str,
+    source_message_id: &str,
+) -> crate::error::Result<()> {
+    sqlx::query(
+        "UPDATE owner_answer_obligations
+            SET answered_at = ?, turn_status = 'answered', delivery_state = 'delivered',
+                last_error = NULL, retry_at = NULL
+          WHERE adapter = ? AND source_message_id = ? AND answered_at IS NULL",
+    )
+    .bind(Utc::now().to_rfc3339())
+    .bind(adapter)
+    .bind(source_message_id)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Answers a request outright, for tests that need an answered one.
@@ -814,111 +827,6 @@ pub async fn reconstruct_pending_obligations(
         }));
     }
     Ok(timers)
-}
-
-/// One continuation of a lead turn that settled with owner requests still open.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Continuation {
-    /// The message the lead continues with.
-    pub notice: String,
-    /// The (adapter, source message id) of every request the notice covers; a delivered answer
-    /// to the continuation answers all of them.
-    pub requests: Vec<(String, String)>,
-}
-
-/// Cataly discord-outbound rule 35, for one conversation (and thread, where the adapter has
-/// threads): when its lead turn settled and
-/// requests there are still open, the turn continues once with a notice listing at most
-/// [`NOTICE_LIMIT`] of them (newest first, quoted) and how many more exist. A request older
-/// than 30 minutes, one that already caused [`CONTINUATION_LIMIT`] continuations, one outside the
-/// [`KEEP_NEWEST`] newest obligations, one still waiting for its own turn, one the owner
-/// stopped and one whose answer is in doubt (it may have reached the owner) are left out.
-/// Every listed request counts one continuation.
-pub async fn take_continuation(
-    pool: &SqlitePool,
-    adapter: &str,
-    conversation_id: &str,
-    thread_id: Option<&str>,
-    now: DateTime<Utc>,
-) -> crate::error::Result<Option<Continuation>> {
-    let window_start = (now - chrono::Duration::seconds(REMINDER_WINDOW_SECS)).to_rfc3339();
-    let open: Vec<Obligation> = sqlx::query_as(
-        "SELECT * FROM owner_answer_obligations
-          WHERE adapter = ? AND conversation_id = ? AND thread_id IS ? AND answered_at IS NULL
-            AND turn_status = ? AND delivery_state <> 'uncertain' AND continuations < ?
-            AND julianday(admitted_at) > julianday(?)
-            AND id IN (SELECT id FROM owner_answer_obligations
-                        ORDER BY julianday(admitted_at) DESC, id DESC LIMIT ?)
-          ORDER BY julianday(admitted_at) DESC, id DESC",
-    )
-    .bind(adapter)
-    .bind(conversation_id)
-    .bind(thread_id)
-    .bind(UNANSWERED)
-    .bind(CONTINUATION_LIMIT)
-    .bind(window_start)
-    .bind(KEEP_NEWEST)
-    .fetch_all(pool)
-    .await?;
-    if open.is_empty() {
-        return Ok(None);
-    }
-    let mut tx = pool.begin().await?;
-    for ob in &open {
-        sqlx::query(
-            "UPDATE owner_answer_obligations SET continuations = continuations + 1 WHERE id = ?",
-        )
-        .bind(ob.id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
-    for ob in open
-        .iter()
-        .filter(|ob| ob.continuations + 1 >= CONTINUATION_LIMIT)
-    {
-        tracing::info!(
-            obligation_id = ob.id,
-            "owner request reached its last lead continuation"
-        );
-    }
-    Ok(Some(Continuation {
-        notice: continuation_notice(&open),
-        requests: open
-            .iter()
-            .map(|ob| (ob.adapter.clone(), ob.source_message_id.clone()))
-            .collect(),
-    }))
-}
-
-/// The notice text: at most [`NOTICE_LIMIT`] requests with their time and quoted text, then
-/// `(+N more)`.
-fn continuation_notice(open: &[Obligation]) -> String {
-    let mut lines = vec![
-        "[hub notice] Your last turn ended without answering these owner requests. Answer each \
-         one now in this reply; if work is still running, say what it is doing and when it \
-         will be done. Do not promise an answer later without giving one."
-            .to_owned(),
-    ];
-    for ob in open.iter().take(NOTICE_LIMIT) {
-        let at = DateTime::parse_from_rfc3339(&ob.admitted_at)
-            .map(|at| at.with_timezone(&Utc).format("%H:%M UTC").to_string())
-            .unwrap_or_else(|_| ob.admitted_at.clone());
-        let quoted = short(&ob.request_text, NOTICE_QUOTE_CHARS);
-        let quoted = if quoted.is_empty() {
-            "(no text kept)".to_owned()
-        } else {
-            quoted
-        };
-        lines.push(format!(
-            "- {at} {} {}: \"{quoted}\"",
-            ob.adapter, ob.source_message_id
-        ));
-    }
-    if open.len() > NOTICE_LIMIT {
-        lines.push(format!("(+{} more)", open.len() - NOTICE_LIMIT));
-    }
-    lines.join("\n")
 }
 
 #[cfg(test)]

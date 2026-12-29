@@ -982,6 +982,7 @@ impl Messages {
         let row = self.row(&submission.request_id).await?.ok_or_else(|| {
             MessageError::new(MESSAGE_STORE, "a stored message could not be read back")
         })?;
+        self.after_store(&row).await;
         Ok((row, false))
     }
 
@@ -2219,6 +2220,7 @@ impl Messages {
         .bind(&leader.request_id)
         .execute(&self.pool)
         .await?;
+        self.obligation_running(leader).await;
         self.progress(&leader.request_id).await
     }
 
@@ -2609,7 +2611,11 @@ impl Messages {
         harness: Option<&str>,
         promoted: &[Row],
     ) -> Result<(), MessageError> {
-        self.tools().close_turn(&leader.request_id, end).await?;
+        let record = self
+            .tools()
+            .close_turn(&leader.request_id, end)
+            .await?
+            .map(|closed| closed.record);
         self.progress
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -2637,6 +2643,10 @@ impl Messages {
             (None, Some(row)) => row.current.agent.clone(),
             (None, None) => String::new(),
         };
+        let checked = self.checked(leader, &outcome, record.as_ref()).await;
+        let fallback = self
+            .fall_back(leader, &outcome, record.as_ref(), session_row.as_ref())
+            .await;
         let mut tx = self.pool.begin().await?;
         if let Some((next, rest)) = promoted.split_first() {
             sqlx::query("UPDATE supervisor_messages SET joined = NULL WHERE request_id = ?")
@@ -2667,14 +2677,17 @@ impl Messages {
             .iter()
             .any(|row| row.request_id == leader.request_id && row.state() == MessageState::Typed);
         // A failed messenger turn climbs its resume ladder; its reply says when it is tried again.
-        let rung = resume::record(&mut tx, leader, &outcome, chrono::Utc::now()).await?;
-        let shown = match (&outcome, resume::rung_words(rung)) {
+        let rung = match fallback {
+            Some(_) => resume::Rung::None,
+            None => resume::record(&mut tx, leader, &outcome, chrono::Utc::now()).await?,
+        };
+        let shown = checked.apply(match (&outcome, resume::rung_words(rung)) {
             (TurnOutcome::Failed { code, message }, Some(words)) => TurnOutcome::Failed {
                 code: code.clone(),
                 message: format!("{message} {words}"),
             },
             _ => outcome.clone(),
-        };
+        });
         for row in &rows {
             // A steered message the pane never took is not part of the turn's outcome.
             let row_state = if row.request_id != leader.request_id
@@ -2702,17 +2715,23 @@ impl Messages {
             .bind(&row.request_id)
             .execute(&mut *tx)
             .await?;
-            posted.extend(
-                post(
-                    &mut tx,
-                    row,
-                    row_state,
-                    Some(&shown),
-                    row_detail.as_deref(),
-                    &mut seen,
-                )
-                .await?,
-            );
+            if fallback.is_some() {
+                parity::passed_on(&mut tx, row).await?;
+            } else {
+                let asked = parity::asked_again(&mut tx, row, row_state).await?;
+                posted.extend(
+                    post(
+                        &mut tx,
+                        row,
+                        row_state,
+                        Some(&shown),
+                        row_detail.as_deref(),
+                        asked.as_deref(),
+                        &mut seen,
+                    )
+                    .await?,
+                );
+            }
             if row.sender_kind != "internal" {
                 let ended = match row_state {
                     MessageState::Finished => TurnEnded::Completed,
@@ -2744,6 +2763,12 @@ impl Messages {
         tx.commit().await?;
         if ran {
             self.observe_spend(leader, &outcome, &harness).await;
+            self.log_call(leader, &outcome, &harness, session_row.as_ref())
+                .await;
+        }
+        if fallback.is_none() {
+            self.answer_obligations(&rows).await;
+            self.end_fallback(leader, &checked).await;
         }
         self.pass_claims(&outcome, &posted, session_row.as_ref());
         // The next waiting message is handed over now, not at the next tick.
@@ -2954,18 +2979,20 @@ async fn cancel_in(
         ));
     }
     let mut seen = HashSet::new();
-    post(conn, row, MessageState::Cancelled, None, None, &mut seen).await
+    post(conn, row, MessageState::Cancelled, None, None, None, &mut seen).await
 }
 
 /// Queues the reply of `row` in the same transaction as its result: a messenger origin through
 /// the chat outbox (returned, to post after the commit), an app origin as pending. A place already
-/// in `seen` gets no second reply of the same turn.
+/// in `seen` gets no second reply of the same turn. `asked` (a question to answer again) follows
+/// a messenger reply.
 async fn post(
     conn: &mut SqliteConnection,
     row: &Row,
     state: MessageState,
     outcome: Option<&TurnOutcome>,
     detail: Option<&str>,
+    asked: Option<&str>,
     seen: &mut HashSet<String>,
 ) -> Result<Option<(i64, SessionKey)>, MessageError> {
     let origin = row.origin()?;
@@ -2990,7 +3017,11 @@ async fn post(
             .await?;
         return Ok(None);
     };
-    let text = reply_text(state, outcome, detail);
+    let mut text = reply_text(state, outcome, detail);
+    if let Some(asked) = asked {
+        text = format!("{text}\n\n{asked}");
+    }
+    parity::transcribe(&mut *conn, row, &session, &text).await?;
     let queued = crate::chat::reply::enqueue_reply(&mut *conn, &session, &text)
         .await
         .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
@@ -3060,6 +3091,7 @@ async fn report_events(
     Ok(())
 }
 
+mod parity;
 mod resume;
 #[cfg(test)]
 pub(crate) mod tests;
