@@ -110,7 +110,3 @@ test = false
 [[bin]]
 name = "report_replay"
 path = "src/bin/report_replay.rs"
-
-[[bin]]
-name = "supervisor_eval"
-path = "src/bin/supervisor_eval.rs"
