@@ -116,6 +116,8 @@ type Sent = {
   readonly handover: boolean;
   readonly unreachable: boolean;
   readonly stored: boolean;
+  /** `MHC_NOT_RUNNING`: right after a handover commit the successor's hub is not up yet. */
+  readonly starting: boolean;
 };
 
 async function postOnce(fetchLike: SupervisorFetch, path: string, body?: unknown): Promise<Sent> {
@@ -123,7 +125,7 @@ async function postOnce(fetchLike: SupervisorFetch, path: string, body?: unknown
     const res = await fetchLike(path, jsonPost(body));
     if (res.status >= 200 && res.status < 300) {
       const reply = parseConverseReply(decode(res.body));
-      return { result: reply ? { ok: true, reply } : { ok: true }, handover: false, unreachable: false, stored: false };
+      return { result: reply ? { ok: true, reply } : { ok: true }, handover: false, unreachable: false, stored: false, starting: false };
     }
     const codes = res.status === 503 ? refusalCodes(res.body) : [];
     const handover = codes.some((code) => HANDOVER_RETRY_CODES.has(code));
@@ -131,6 +133,7 @@ async function postOnce(fetchLike: SupervisorFetch, path: string, body?: unknown
       handover,
       unreachable: false,
       stored: codes.includes("SUPERVISOR_REPLY_HANDED_OVER"),
+      starting: codes.includes("MHC_NOT_RUNNING"),
       result: {
         ok: false,
         stale: res.status === 409,
@@ -148,6 +151,7 @@ async function postOnce(fetchLike: SupervisorFetch, path: string, body?: unknown
       handover: false,
       unreachable: true,
       stored: false,
+      starting: false,
     };
   }
 }
@@ -169,7 +173,9 @@ export async function postThroughHandover(
     const sent = await postOnce(fetchLike, path, body);
     handedOver ||= sent.handover;
     stored ||= sent.stored;
-    const again = sent.handover || (options.sameRequest && handedOver && sent.unreachable);
+    // After a hand-over the computer may drop the connection mid-update, and for about a second
+    // the successor answers MHC_NOT_RUNNING until its hub is up: the same converse goes again.
+    const again = sent.handover || (options.sameRequest && handedOver && (sent.unreachable || sent.starting));
     if (!again || attempt + 1 >= HANDOVER_RETRY_ATTEMPTS) {
       if (!again) return sent.result;
       // The holder kept the message and its turn goes on: it is sent, and its reply comes with

@@ -773,8 +773,23 @@ pub async fn supervisor_transcript_export(
 /// How often the app asks again with the same request id after its wait for the reply ended at
 /// a daemon handover. Each ask reaches whichever daemon serves the socket then; the stored
 /// request joins its running turn there, so it is never typed twice. While the commit is still
-/// being decided the daemon refuses it `HANDOVER_BUSY`, so the app backs off and asks again.
+/// being decided the daemon refuses it `HANDOVER_BUSY`, and for about a second after it the
+/// successor answers `MHC_NOT_RUNNING` until its hub is up, so the app backs off and asks again.
 const REPLY_REATTACH_ATTEMPTS: u32 = 8;
+
+/// Whether the app asks again after an answer with `code`, once an earlier answer of the same
+/// request was handed over (`handed_over`) or not.
+fn reattaches(code: Option<&str>, handed_over: bool) -> bool {
+    match code {
+        Some(code) if code == ferryx_hub::supervisor::transcript::REPLY_HANDED_OVER => true,
+        Some(code) => {
+            handed_over
+                && (code == ferryx_daemon_client::daemon::handover::HANDOVER_BUSY
+                    || code == "MHC_NOT_RUNNING")
+        }
+        None => false,
+    }
+}
 const REPLY_REATTACH_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// One owner message from the panel composer: the supervisor answers on the `app` channel and
@@ -788,6 +803,8 @@ pub async fn supervisor_converse<L: DaemonLifecycle>(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     let mut attempt = 0;
+    // The last answer that said the message is stored and its turn goes on.
+    let mut handed: Option<IpcError> = None;
     loop {
         let answer = converse_from(
             send(
@@ -802,11 +819,31 @@ pub async fn supervisor_converse<L: DaemonLifecycle>(
             )
             .await?,
         );
-        let handed_over = matches!(&answer, Err(error) if matches!(&error.code,
-            IpcErrorCode::Custom(code) if code == ferryx_hub::supervisor::transcript::REPLY_HANDED_OVER
-                || (attempt > 0 && code == ferryx_daemon_client::daemon::handover::HANDOVER_BUSY)));
-        if !handed_over || attempt == REPLY_REATTACH_ATTEMPTS {
-            return answer;
+        let code = match &answer {
+            Err(IpcError {
+                code: IpcErrorCode::Custom(code),
+                ..
+            }) => Some(code.clone()),
+            _ => None,
+        };
+        let again = reattaches(code.as_deref(), handed.is_some());
+        if !again || attempt == REPLY_REATTACH_ATTEMPTS {
+            // Out of tries while the successor still starts: the message is stored and its turn
+            // goes on, so the caller hears that, never the start-up refusal (which reads as a
+            // failure and invites a resend under a new request id, a second turn).
+            return match handed {
+                Some(handed)
+                    if again
+                        && code.as_deref()
+                            != Some(ferryx_hub::supervisor::transcript::REPLY_HANDED_OVER) =>
+                {
+                    Err(handed)
+                }
+                _ => answer,
+            };
+        }
+        if code.as_deref() == Some(ferryx_hub::supervisor::transcript::REPLY_HANDED_OVER) {
+            handed = answer.err();
         }
         attempt += 1;
         tokio::time::sleep(REPLY_REATTACH_BACKOFF * attempt).await;
@@ -2030,6 +2067,21 @@ mod tests {
                 after: Some(2)
             }
         );
+    }
+
+    // sps b-m2: for about a second after a handover commit the successor answers MHC_NOT_RUNNING
+    // until its hub is up. On 44433dd01 the app stopped there and showed the refusal.
+    #[test]
+    fn a_reattach_rides_out_the_successor_start_only_after_a_hand_over() {
+        let handed = ferryx_hub::supervisor::transcript::REPLY_HANDED_OVER;
+        let busy = ferryx_daemon_client::daemon::handover::HANDOVER_BUSY;
+        assert!(reattaches(Some(handed), false));
+        assert!(reattaches(Some("MHC_NOT_RUNNING"), true));
+        assert!(reattaches(Some(busy), true));
+        // A supervisor that is simply not running, or a first busy refusal, is answered as is.
+        assert!(!reattaches(Some("MHC_NOT_RUNNING"), false));
+        assert!(!reattaches(Some(busy), false));
+        assert!(!reattaches(None, true));
     }
 
     #[test]
