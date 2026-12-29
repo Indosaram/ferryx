@@ -295,7 +295,11 @@ pub enum PaneOccupant {
     /// An agent runs in the pane. `reported` says its own hook or extension reported a state
     /// since it took the pane, which proves it finished starting.
     Agent { registry: String, reported: bool },
-    /// This host cannot tell (a pane it does not hold); only the readings decide.
+    /// The caller names the agent of a pane this host holds but cannot see an agent in (an agent
+    /// run over SSH from the pane): it stands for that agent once the pane has been read at all.
+    Named { registry: String },
+    /// This host cannot see the pane (one it does not hold, or a host without a process table
+    /// for it); only the readings decide, as they always did for such panes.
     Unverified,
 }
 
@@ -466,12 +470,15 @@ pub fn pane_verdict(bus: &AgentEventBus, session_id: &str, occupant: &PaneOccupa
             }
             Some(registry.clone())
         }
-        PaneOccupant::Unverified => {
+        PaneOccupant::Named { registry } => {
             if bus.latest(session_id).is_none() {
-                return PaneVerdict::Booting { registry: None };
+                return PaneVerdict::Booting {
+                    registry: Some(registry.clone()),
+                };
             }
-            None
+            Some(registry.clone())
         }
+        PaneOccupant::Unverified => None,
     };
     PaneVerdict::Agent {
         registry,
@@ -882,6 +889,45 @@ mod tests {
             GateRefusal::of_error(&suspended.scope_error()),
             Some(PANE_SUSPENDED)
         );
+    }
+
+    /// Who holds a pane decides when it boots: a detected agent until it is read idle after it
+    /// arrived, a named one until the pane has been read at all, and a pane this host cannot see
+    /// never (only its readings decide).
+    #[test]
+    fn a_pane_boots_by_who_holds_it() {
+        let bus = AgentEventBus::new(16);
+        let booting = |verdict: PaneVerdict| matches!(verdict, PaneVerdict::Booting { .. });
+        let named = PaneOccupant::Named {
+            registry: "claude".into(),
+        };
+        let detected = PaneOccupant::Agent {
+            registry: "claude".into(),
+            reported: false,
+        };
+        assert!(booting(pane_verdict(&bus, "s", &named)));
+        assert!(booting(pane_verdict(&bus, "s", &detected)));
+        assert!(!booting(pane_verdict(&bus, "s", &PaneOccupant::Unverified)));
+
+        bus.publish(crate::events::ObservationDraft {
+            session_id: "s".into(),
+            state: AgentControlState::Idle,
+            state_source: AgentStateSource::Screen,
+            tier: AgentTier::Screen,
+            prompt_id: None,
+            kind: None,
+            screen_revision: Some("idle".into()),
+            workspace_id: None,
+            outcome: None,
+            interrupted: false,
+            lease_expires_at_ms: None,
+        });
+        assert!(matches!(
+            pane_verdict(&bus, "s", &named),
+            PaneVerdict::Agent { registry: Some(ref registry), .. } if registry == "claude"
+        ));
+        // The idle reading came after the agent was first seen here: it finished starting.
+        assert!(!booting(pane_verdict(&bus, "s", &detected)));
     }
 
     #[test]
