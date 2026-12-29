@@ -154,6 +154,37 @@ impl OwnerChannel {
     }
 }
 
+/// Who sent the message a turn answers, as the adapter that received it authenticated them.
+/// Never taken from model arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Requester {
+    /// A person, by the principal the adapter verified (`slack:T1:U123`, `desktop:owner`).
+    Person(String),
+    /// Text a webhook delivered, by its source: it orders nothing.
+    Webhook(String),
+}
+
+impl Requester {
+    pub fn principal(&self) -> &str {
+        match self {
+            Self::Person(principal) | Self::Webhook(principal) => principal,
+        }
+    }
+
+    /// How the hub database names the kind.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Person(_) => "person",
+            Self::Webhook(_) => "webhook",
+        }
+    }
+
+    /// Whether this is the person `principal`.
+    pub fn is(&self, principal: &str) -> bool {
+        matches!(self, Self::Person(person) if person == principal)
+    }
+}
+
 /// A turn in flight: its channel, the message, the sessions it addressed and what its submits
 /// did.
 pub struct AppTurn {
@@ -169,6 +200,9 @@ pub struct AppTurn {
     /// What the turn's work tools did so far.
     pub record: TurnRecord,
     pub origin: TurnOrigin,
+    /// The message's sender, when the router named one (a pane session's turn). `None` for the
+    /// turns whose channel decides who speaks: the owner's own conversations and hub events.
+    pub requester: Option<Requester>,
 }
 
 #[derive(Default)]
@@ -283,6 +317,16 @@ impl TurnRegistry {
     pub fn origin(&self, turn: Option<u64>) -> TurnOrigin {
         turn.and_then(|token| self.lock().live.get(&token).map(|live| live.origin.clone()))
             .unwrap_or_default()
+    }
+
+    /// The sender of the live turn `turn`'s message, when its router named one.
+    pub fn requester(&self, turn: Option<u64>) -> Option<Requester> {
+        self.lock().live.get(&turn?)?.requester.clone()
+    }
+
+    /// The message text of the live turn `turn`.
+    pub fn text(&self, turn: Option<u64>) -> Option<String> {
+        self.lock().live.get(&turn?).map(|live| live.text.clone())
     }
 
     /// Changes the record of the live turn `turn`.

@@ -57,6 +57,32 @@ impl AppTurnGuard {
                 mentions: Vec::new(),
                 record: TurnRecord::default(),
                 origin: TurnOrigin::default(),
+                requester: None,
+            },
+        )
+    }
+
+    /// Registers one message of a pane session ([`crate::supervisor::pane_tools`]): its tools act
+    /// with the rights `requester` has at the time of each call.
+    pub fn begin_requested(
+        turns: &Arc<TurnRegistry>,
+        channel: OwnerChannel,
+        request_id: &str,
+        text: &str,
+        requester: Requester,
+    ) -> Self {
+        Self::register(
+            turns,
+            AppTurn {
+                channel,
+                binding_id: None,
+                request_id: request_id.to_owned(),
+                text: text.to_owned(),
+                reference: None,
+                mentions: Vec::new(),
+                record: TurnRecord::default(),
+                origin: TurnOrigin::default(),
+                requester: Some(requester),
             },
         )
     }
@@ -90,6 +116,7 @@ impl AppTurnGuard {
                 mentions,
                 record: TurnRecord::default(),
                 origin: TurnOrigin::default(),
+                requester: None,
             },
         )
     }
@@ -140,6 +167,7 @@ impl AppTurnGuard {
                 mentions: Vec::new(),
                 record: TurnRecord::default(),
                 origin,
+                requester: None,
             },
         )
     }

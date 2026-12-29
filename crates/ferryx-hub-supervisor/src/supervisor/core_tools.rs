@@ -2,14 +2,18 @@
 //! conversation thread that acts only while the conversation has a live turn, and the call into
 //! the same [`WorkToolHandler`] every other conversation engine uses. A harness
 //! with MCP gets the table as an MCP server ([`crate::mcp::dispatch_core`]); one without gets
-//! the same calls as `core-tools` subcommands. Both send [`envelope`] to the running hub.
+//! the same calls as `core-tools` subcommands. Both send [`envelope`] to the running hub. A
+//! long-lived pane session's credential is kept by [`super::pane_tools`], which decides the
+//! grants of its turns at each call.
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::fap_host::McpServer;
+use super::pane_tools::PaneTools;
 use super::request::RequestFailure;
 use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::work_call::{
@@ -18,6 +22,9 @@ use crate::supervisor::work_call::{
 
 /// The environment variable a thread's credential travels in.
 pub const CREDENTIAL_ENV: &str = "FERRYX_CORE_CREDENTIAL";
+/// The `core-tools` option naming the private file a pane session's credential is read from, at
+/// each call.
+pub const CREDENTIAL_FILE_FLAG: &str = "--credential-file";
 /// The member of a supervisor request envelope that carries a tool call.
 pub const ENVELOPE_KEY: &str = "workTool";
 /// The subcommand, offered by both Ferryx executables, that serves these tools.
@@ -202,6 +209,9 @@ pub enum Grants {
     All,
     /// Tool names of [`TOOLS`].
     Only(Vec<&'static str>),
+    /// Those of the person whose message the turn answers, decided again at each call
+    /// ([`PaneTools::grants`]).
+    Requester,
 }
 
 impl Grants {
@@ -209,6 +219,7 @@ impl Grants {
         match self {
             Self::All => true,
             Self::Only(names) => names.contains(&name),
+            Self::Requester => false,
         }
     }
 }
@@ -251,6 +262,8 @@ struct State {
     bound: HashMap<[u8; 32], Binding>,
     /// The running turn of each conversation, by [`ConversationScope::key`].
     live: HashMap<String, Live>,
+    /// The pane session tools of the running hub generation.
+    panes: Option<Arc<PaneTools>>,
 }
 
 /// The bound credentials and live turns of one hub, and the handler their calls go to.
@@ -296,24 +309,42 @@ pub fn end_turn(turn: u64) {
 /// Tells the work handler that the core ran the turn `turn` of `scope` to its end
 /// ([`WorkToolHandler::finish_turn`]).
 pub async fn finish_turn(scope: &ConversationScope, turn: u64) {
-    let handler = HUB.state().handler.clone();
-    if let Some(handler) = handler {
-        handler.finish_turn(scope, turn).await;
-    }
+    HUB.finish_turn(scope, turn).await;
 }
 
 /// How `credential` is handed to a harness.
 pub fn tools(credential: &str) -> IssuedTools {
     let env = vec![(CREDENTIAL_ENV.to_owned(), credential.to_owned())];
+    issued(Vec::new(), env)
+}
+
+/// How a pane session's credential, kept in the private file `file`, is handed to its agent:
+/// the MCP entry and the CLI form name the file, so the value reaches no argument list,
+/// environment or transcript, and each call reads it again, so a rotation needs no restart.
+pub fn file_tools(file: &Path) -> IssuedTools {
+    let selector = vec![
+        CREDENTIAL_FILE_FLAG.to_owned(),
+        file.to_string_lossy().into_owned(),
+    ];
+    issued(selector, Vec::new())
+}
+
+/// `selector` names the credential to the `core-tools` subcommand; `env` is the process
+/// environment that carries it, if any.
+fn issued(selector: Vec<String>, env: Vec<(String, String)>) -> IssuedTools {
+    let quoted: String = selector.iter().map(|arg| format!(" \"{arg}\"")).collect();
     match std::env::current_exe() {
         Ok(path) => {
             let executable = path.to_string_lossy().into_owned();
+            let mut args = vec![SUBCOMMAND.to_owned()];
+            args.extend(selector);
+            args.push("mcp".to_owned());
             IssuedTools {
-                cli_instructions: instructions(&executable),
+                cli_instructions: instructions(&executable, &quoted),
                 mcp: vec![McpServer {
                     name: "ferryx-supervisor".to_owned(),
                     command: executable,
-                    args: vec![SUBCOMMAND.to_owned(), "mcp".to_owned()],
+                    args,
                     env: env.clone(),
                 }],
                 env,
@@ -324,18 +355,18 @@ pub fn tools(credential: &str) -> IssuedTools {
             IssuedTools {
                 mcp: Vec::new(),
                 env,
-                cli_instructions: instructions("ferryx-cli"),
+                cli_instructions: instructions("ferryx-cli", &quoted),
             }
         }
     }
 }
 
-fn instructions(executable: &str) -> String {
+fn instructions(executable: &str, selector: &str) -> String {
     let names: Vec<&str> = TOOLS.iter().map(|tool| tool.name).collect();
     format!(
-        "Orchestration tools are shell commands. `\"{executable}\" {SUBCOMMAND} list` prints each \
-         tool and its JSON arguments; `\"{executable}\" {SUBCOMMAND} call <tool> '<json>'` calls \
-         one (`-` in place of the JSON reads it from stdin). Tools: {}.",
+        "Orchestration tools are shell commands. `\"{executable}\" {SUBCOMMAND}{selector} list` \
+         prints each tool and its JSON arguments; `\"{executable}\" {SUBCOMMAND}{selector} call \
+         <tool> '<json>'` calls one (`-` in place of the JSON reads it from stdin). Tools: {}.",
         names.join(", ")
     )
 }
@@ -345,7 +376,7 @@ pub fn envelope(credential: &str, tool: Option<&str>, arguments: &Value) -> Valu
     json!({ ENVELOPE_KEY: {"credential": credential, "tool": tool, "arguments": arguments} })
 }
 
-fn digest(credential: &str) -> [u8; 32] {
+pub(crate) fn digest(credential: &str) -> [u8; 32] {
     Sha256::digest(credential.as_bytes()).into()
 }
 
@@ -363,15 +394,52 @@ impl Registry {
     }
 
     pub fn bind(&self, credential: &str, scope: &ConversationScope, actor: &str) {
+        self.bind_digest(digest(credential), scope, actor);
+    }
+
+    /// [`Self::bind`] for a credential known only by its SHA-256, as the hub database keeps a
+    /// pane session's.
+    pub(crate) fn bind_digest(&self, digest: [u8; 32], scope: &ConversationScope, actor: &str) {
         let mut state = self.state();
         state.bound.retain(|_, binding| binding.scope != *scope);
         state.bound.insert(
-            digest(credential),
+            digest,
             Binding {
                 scope: scope.clone(),
                 actor: actor.to_owned(),
             },
         );
+    }
+
+    /// Ends every credential whose scope is `ended`.
+    pub(crate) fn unbind(&self, ended: impl Fn(&ConversationScope) -> bool) {
+        self.state().bound.retain(|_, binding| !ended(&binding.scope));
+    }
+
+    /// Whether some credential of `scope` is bound.
+    pub(crate) fn is_bound(&self, scope: &ConversationScope) -> bool {
+        self.state()
+            .bound
+            .values()
+            .any(|binding| binding.scope == *scope)
+    }
+
+    /// Makes `panes` (or none) the pane session tools calls are checked with.
+    pub(crate) fn install_panes(&self, panes: Option<Arc<PaneTools>>) {
+        self.state().panes = panes;
+    }
+
+    /// The pane session tools of the running hub generation.
+    pub fn panes(&self) -> Option<Arc<PaneTools>> {
+        self.state().panes.clone()
+    }
+
+    /// [`finish_turn`] on this registry's handler.
+    pub async fn finish_turn(&self, scope: &ConversationScope, turn: u64) {
+        let handler = self.state().handler.clone();
+        if let Some(handler) = handler {
+            handler.finish_turn(scope, turn).await;
+        }
     }
 
     pub fn begin_turn(&self, scope: &ConversationScope, turn: u64, grants: Grants) {
@@ -385,7 +453,7 @@ impl Registry {
     /// Serves the value under [`ENVELOPE_KEY`].
     pub async fn dispatch(&self, call: &Value) -> Result<Answer, RequestFailure> {
         let credential = call["credential"].as_str().unwrap_or_default();
-        let (binding, live, handler) = {
+        let (binding, live, handler, panes) = {
             let state = self.state();
             let held = state.bound.get(&digest(credential)).and_then(|binding| {
                 let live = state.live.get(&binding.scope.key())?;
@@ -397,12 +465,24 @@ impl Registry {
                     "the credential is unknown or its conversation has no running turn",
                 )
             })?;
-            (binding, live, state.handler.clone())
+            (binding, live, state.handler.clone(), state.panes.clone())
+        };
+        let grants = match live.grants {
+            Grants::Requester => {
+                let panes = panes.ok_or_else(|| {
+                    RequestFailure::new(
+                        "SUPERVISOR_UNAVAILABLE",
+                        "the pane session tools are not installed",
+                    )
+                })?;
+                panes.grants(&binding.scope, live.turn).await?
+            }
+            grants => grants,
         };
         let Some(name) = call["tool"].as_str() else {
             let tools: Vec<Value> = TOOLS
                 .iter()
-                .filter(|tool| live.grants.allows(tool.name))
+                .filter(|tool| grants.allows(tool.name))
                 .map(CoreTool::declaration)
                 .collect();
             return Ok(Answer {
@@ -412,7 +492,7 @@ impl Registry {
         };
         let tool = TOOLS
             .iter()
-            .find(|tool| tool.name == name && live.grants.allows(name))
+            .find(|tool| tool.name == name && grants.allows(name))
             .ok_or_else(|| {
                 RequestFailure::new("FORBIDDEN", "this turn was not granted that tool")
             })?;

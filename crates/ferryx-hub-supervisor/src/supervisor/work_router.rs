@@ -20,6 +20,8 @@ pub enum WorkScopeKind {
     /// A messenger's owner conversation ([`crate::chat::adapter::ChannelAdapter::scope_owner`]).
     Chat,
     SupervisorChat,
+    /// A long-lived pane session ([`crate::supervisor::pane_tools`]).
+    PaneSession,
 }
 
 impl WorkScopeKind {
@@ -38,6 +40,8 @@ impl WorkScopeKind {
             Some(Self::Chat)
         } else if scope.channel_key.starts_with("chat:") {
             Some(Self::SupervisorChat)
+        } else if crate::supervisor::pane_tools::session_of(scope).is_some() {
+            Some(Self::PaneSession)
         } else {
             None
         }
