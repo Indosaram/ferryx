@@ -314,7 +314,9 @@ describe("ferryx-agent-state extension", () => {
 
     h.emit("agent_start", h.tuiCtx);
     await waitFor(() => captured.at(-1)?.state === "working");
-  }); share one extensions directory when SENPI_CODING_AGENT_DIR=~/.omo/agent,
+  });
+
+  // omo and pi (senpi) share one extensions directory when SENPI_CODING_AGENT_DIR=~/.omo/agent,
   // so whichever identity the file declares, the report must name the process that loaded it.
   // Measured argv: omo runs `bun …/senpi/dist/bundle/cli.js --extension …/omo-ai/plugin`, pi runs
   // `bun …/senpi/dist/bundle/cli.js` (.omo-parity/facts/local-1.md:295,370).
