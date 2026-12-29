@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
 
+import { ReferenceFileError } from "../remote/chat/referenceFiles";
 import type { TargetRef } from "./scopedContracts";
 import { createSupervisorChatClient } from "./supervisorChat";
 import type { ChatOp, SupervisorChatTransport } from "./supervisorChatTypes";
-import { supervisorPaneFileStaging } from "./supervisorPaneChat";
+import { stagedFileIds, supervisorPaneFileStaging, supervisorPaneTransport } from "./supervisorPaneChat";
 
 const LIMITS = { maxFiles: 8, maxFileBytes: 10 * 1024 * 1024, maxMessageBytes: 80 * 1024 * 1024 };
 const target = { hostId: "supervisor:default", ownerId: "supervisor", epoch: "1", backendSessionId: "supervisor:default" } as unknown as TargetRef;
@@ -90,5 +91,83 @@ describe("supervisor pane files", () => {
       supervisorPaneFileStaging(sent.client, "default", LIMITS, "en").transport.remove(target, "a1"),
     ).rejects.toMatchObject({ code: "REQUEST_CONFLICT" });
     expect(sent.ops[0]).toMatchObject({ op: "supervisorPane", request: { kind: "fileRemove", params: { attachmentId: "a1" } } });
+  });
+
+  it("tells a holder's refusal from an unreachable one", async () => {
+    const refused = clientAnswering(() => ({ ok: false, error: { code: "PAYLOAD_TOO_LARGE", message: "x", status: 413 } }));
+    await expect(
+      supervisorPaneFileStaging(refused.client, "default", LIMITS, "en").transport.stage(target, payload, new AbortController().signal),
+    ).rejects.toMatchObject({ code: "PAYLOAD_TOO_LARGE" });
+  });
+
+  it("takes the holder's types, and names a type it refuses", async () => {
+    const heic = { ...payload, name: "IMG_1.HEIC", mediaType: "image/heic" } as const;
+    const converting = supervisorPaneFileStaging(clientAnswering(() => null).client, "default", { ...LIMITS, mediaTypes: ["image/png", "image/heic"] }, "en");
+    expect(converting.mediaTypes).toContain("image/heic");
+    const plain = supervisorPaneFileStaging(clientAnswering(() => null).client, "default", LIMITS, "en");
+    expect(plain.mediaTypes).not.toContain("image/heic");
+    expect(plain.mediaTypes).toContain("image/gif");
+
+    const { client } = clientAnswering(() => ({
+      ok: true,
+      value: { status: 415, body: { error: { code: "UNSUPPORTED_MEDIA_TYPE", message: "holder text" } } },
+    }));
+    for (const language of ["en", "ko"] as const) {
+      const error = await supervisorPaneFileStaging(client, "default", LIMITS, language)
+        .transport.stage(target, heic, new AbortController().signal)
+        .then(() => null, (failed: { message: string }) => failed);
+      expect(error?.message).toContain("HEIC");
+    }
+    const composer = new ReferenceFileError("INVALID_REQUEST", "x", false, { mediaType: "image/heic" });
+    expect(plain.describe?.(composer).message).toContain("HEIC");
+  });
+
+  it("gets back the files a reloaded draft still names, once the holder answers", async () => {
+    const id = "0b5f3c1e-2a4d-4c6b-8e9f-1a2b3c4d5e6f";
+    const { client, ops } = clientAnswering(() => ({
+      ok: true,
+      value: {
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            files: [
+              {
+                receipt: { hostId: "holder-host", attachmentId: id, sha256: "x", sizeBytes: 3, mediaType: "image/png" },
+                displayName: "shot.png",
+                mentionText: `@.ferryx-reference-chat-files/${id}/shot.png `,
+              },
+            ],
+          },
+        },
+      },
+    }));
+    expect(await supervisorPaneFileStaging(client, "default", "away", "en").restore?.(target, "x")).toBeNull();
+    const draft = `look @.ferryx-reference-chat-files/${id}/shot.png and text`;
+    const back = await supervisorPaneFileStaging(client, "default", LIMITS, "en").restore?.(target, draft);
+    expect(ops).toHaveLength(1);
+    expect(ops[0]).toMatchObject({ request: { kind: "fileKeep", params: { keep: [id] } } });
+    expect(back?.map((entry) => [entry.receipt.attachmentId, entry.receipt.hostId])).toEqual([[id, "supervisor:default"]]);
+    expect(stagedFileIds(`${draft} @.ferryx-reference-chat-files/${id}/shot.png`)).toEqual([id]);
+  });
+
+  it("words a sent message's file refusal in the person's language", async () => {
+    const { client } = clientAnswering(() => ({
+      ok: true,
+      value: { status: 404, body: { error: { code: "NOT_FOUND", message: "a file in this message is gone" } } },
+    }));
+    const send = (language: "en" | "ko", text: string) =>
+      supervisorPaneTransport(client, "default", language)(
+        { kind: "submit", requestId: "r1", target: {} as never, registryId: null, params: { text } as never },
+        new AbortController().signal,
+      );
+    const withFile = "see @.ferryx-reference-chat-files/0b5f3c1e-2a4d-4c6b-8e9f-1a2b3c4d5e6f/a.png";
+    const [en, ko, plain] = [await send("en", withFile), await send("ko", withFile), await send("ko", "no files")];
+    expect(en.ok || ko.ok || plain.ok).toBe(false);
+    if (en.ok || ko.ok || plain.ok) return;
+    expect(en.code).toBe("NOT_FOUND");
+    expect(en.message).not.toBe("a file in this message is gone");
+    expect(ko.message).not.toBe(en.message);
+    expect(plain.message).toBe("a file in this message is gone");
   });
 });

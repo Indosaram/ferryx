@@ -83,7 +83,18 @@ export const ATTACHMENT_MAX_FILE_BYTES = 10 * 1024 * 1024;
 export const ATTACHMENT_MAX_FILES_PER_TURN = 4;
 export const ATTACHMENT_MAX_TURN_BYTES = 20 * 1024 * 1024;
 export const ATTACHMENT_UNREFERENCED_TTL_MS = 24 * 60 * 60 * 1000;
-export type AttachmentMediaType = "image/png" | "image/jpeg" | "image/webp" | "text/plain" | "application/pdf";
+export type AttachmentMediaType =
+  | "image/png"
+  | "image/jpeg"
+  | "image/webp"
+  | "image/gif"
+  | "image/heic"
+  | "image/heif"
+  | "image/avif"
+  | "image/tiff"
+  | "image/bmp"
+  | "text/plain"
+  | "application/pdf";
 export interface AttachmentReceipt {
   readonly hostId: string;
   readonly attachmentId: string;
