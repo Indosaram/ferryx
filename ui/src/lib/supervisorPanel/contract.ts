@@ -38,6 +38,8 @@ export interface PendingPrompt {
   command: string | null;
   options: string[];
   screenRevision: string | null;
+  /** The option a typed answer goes to, when the prompt takes one. */
+  customOptionIndex?: number;
   origin?: PromptOrigin;
   replaceKey?: string;
   blocking?: boolean;

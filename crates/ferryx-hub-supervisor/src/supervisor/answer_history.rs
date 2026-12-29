@@ -486,6 +486,7 @@ mod tests {
 
     fn prompt(question: &str, command: Option<&str>, options: &[&str]) -> PendingPrompt {
         PendingPrompt {
+            custom_option_index: None,
             origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
             replace_key: None,
             blocking: false,
@@ -765,6 +766,7 @@ mod tests {
 
     fn approval(command: Option<&str>) -> PendingPrompt {
         PendingPrompt {
+            custom_option_index: None,
             kind: "approval".into(),
             ..prompt("Do you want to proceed?", command, &["Yes", "No"])
         }
@@ -797,6 +799,7 @@ mod tests {
         for kind in ["approval", "permission"] {
             for command in [None, Some("   ")] {
                 let p = PendingPrompt {
+                    custom_option_index: None,
                     kind: kind.into(),
                     ..prompt("Do you want to proceed?", command, &["Yes", "No"])
                 };
@@ -929,6 +932,7 @@ mod tests {
         let test = approval(Some("cargo test"));
         for at_ms in 0..3 {
             let p = PendingPrompt {
+                custom_option_index: None,
                 screen_revision: Some(format!("r{at_ms}")),
                 ..test.clone()
             };
@@ -994,6 +998,7 @@ mod tests {
     async fn one_answer_seen_by_card_route_and_observer_is_recorded_once() {
         let store = AnswerHistory::new(crate::storage::memory().await.unwrap());
         let p = PendingPrompt {
+            custom_option_index: None,
             screen_revision: Some("rev-7".into()),
             ..layout()
         };
@@ -1003,6 +1008,7 @@ mod tests {
         assert_eq!(row_count(&store).await, 1);
         // The same question on a new screen revision is a new answer.
         let next = PendingPrompt {
+            custom_option_index: None,
             screen_revision: Some("rev-8".into()),
             ..layout()
         };
@@ -1014,10 +1020,12 @@ mod tests {
     async fn answers_without_a_revision_dedupe_by_shape_label_and_time() {
         let store = AnswerHistory::new(crate::storage::memory().await.unwrap());
         let bare = PendingPrompt {
+            custom_option_index: None,
             screen_revision: None,
             ..layout()
         };
         let revised = PendingPrompt {
+            custom_option_index: None,
             screen_revision: Some("rev-1".into()),
             ..layout()
         };
@@ -1044,6 +1052,7 @@ mod tests {
         let store = AnswerHistory::new(crate::storage::memory().await.unwrap());
         // No screen revision: nothing but shape, label and time tells two answers apart.
         let p = PendingPrompt {
+            custom_option_index: None,
             screen_revision: None,
             ..layout()
         };
@@ -1064,6 +1073,7 @@ mod tests {
         let store = AnswerHistory::new(crate::storage::memory().await.unwrap());
         for n in 0..6_i64 {
             let q = PendingPrompt {
+                custom_option_index: None,
                 screen_revision: None,
                 ..prompt(
                     &format!("Question number {}?", "x".repeat(n as usize + 1)),
@@ -1091,6 +1101,7 @@ mod tests {
         for at_ms in 0..3 {
             // Three separate prompts (own screen revision), not one answer seen three times.
             let answered = PendingPrompt {
+                custom_option_index: None,
                 screen_revision: Some(format!("r{at_ms}")),
                 ..p.clone()
             };

@@ -338,6 +338,17 @@ pub struct DeliveryReceipt {
     pub stage: DeliveryStage,
 }
 
+/// Refuses an agent's answer to the prompt of the pane it runs in: a question or an approval is
+/// asked of someone else. `own_session` is the caller's `FERRYX_SESSION_ID`.
+pub fn refuse_own_prompt(target: &str, own_session: Option<&str>) -> Result<(), String> {
+    match own_session.filter(|own| !own.is_empty()) {
+        Some(own) if target == own => {
+            Err("a pane cannot answer its own prompt; ask the person".to_string())
+        }
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 #[path = "scoped_contracts_tests.rs"]
 mod tests;

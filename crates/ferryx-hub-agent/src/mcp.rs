@@ -750,6 +750,7 @@ async fn call_standard_tool(
             let prompt_id = required(args, "promptId")?;
             let screen_revision = required(args, "screenRevision")?;
             let request_id = required(args, "requestId")?;
+            ferryx_foundation::scoped_contracts::refuse_own_prompt(&session_id, std::env::var("FERRYX_SESSION_ID").ok().as_deref())?;
             let answer = args
                 .get("answer")
                 .filter(|answer| answer.is_object())

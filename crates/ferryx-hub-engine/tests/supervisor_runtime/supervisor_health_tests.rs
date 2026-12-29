@@ -221,6 +221,7 @@ fn every_session_the_supervisor_cannot_act_on_has_a_reason() {
         known.state_source = "screen".to_owned();
         assert_eq!(unsupervised(&known), Some(Unsupervised::NoAgentEvents));
         known.pending_prompt = Some(PendingPrompt {
+            custom_option_index: None,
             prompt_id: "p1".into(),
             kind: "approval".into(),
             question: "Run it?".into(),

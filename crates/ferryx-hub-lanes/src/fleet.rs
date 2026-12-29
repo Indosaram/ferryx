@@ -803,6 +803,7 @@ mod tests {
         let escalation = Escalation {
             session_ref: SessionRef::new("mac", "s1"),
             prompt: PendingPrompt {
+                custom_option_index: None,
                 origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
                 replace_key: None,
                 blocking: false,
@@ -1052,6 +1053,7 @@ mod tests {
         let escalation = Escalation {
             session_ref: SessionRef::new("mac", "s1"),
             prompt: PendingPrompt {
+                custom_option_index: None,
                 origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
                 replace_key: None,
                 blocking: false,
@@ -1244,6 +1246,7 @@ mod tests {
         let escalations = vec![Escalation {
             session_ref: SessionRef::new("mac", "s2"),
             prompt: PendingPrompt {
+                custom_option_index: None,
                 prompt_id: "p2".into(),
                 kind: "question".into(),
                 question: "Continue?".into(),

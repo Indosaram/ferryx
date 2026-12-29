@@ -30,26 +30,29 @@ export function LiveDecision({
 }) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const grace = useGraceAction<number>(graceMs);
+  const grace = useGraceAction<{ index: number; text?: string }>(graceMs);
+  const custom = decision.customOptionIndex;
   const options = useMemo(() => {
     const byIndex = [...decision.options].sort((a, b) => a.index - b.index);
-    return byIndex.map((option) => option.label);
-  }, [decision.options]);
-  const send = async (optionIndex: number) => {
+    // The row a typed answer goes to is the reply field, not a button. It is always the last row.
+    return byIndex.filter((option) => option.index !== custom).map((option) => option.label);
+  }, [decision.options, custom]);
+  const send = async ({ index, text }: { index: number; text?: string }) => {
     setPending(true);
     setError(null);
-    const result = await actions.answer(
-      { sessionRef: decision.sessionRef, promptId: decision.promptId, screenRevision: decision.screenRevision },
-      optionIndex,
-    );
+    const target = { sessionRef: decision.sessionRef, promptId: decision.promptId, screenRevision: decision.screenRevision };
+    const result = text === undefined ? await actions.answer(target, index) : await actions.reply!(target, text);
     setPending(false);
     if (!result.ok) setError(result.stale ? STALE_DECISION_MESSAGE : result.message);
   };
-  const answer = (optionIndex: number) => {
+  const answer = (index: number, text?: string) => {
     if (pending) return;
     setError(null);
-    grace.queue(optionIndex, (index) => void send(index));
+    grace.queue({ index, text }, (queued) => void send(queued));
   };
+  const takesText = custom !== undefined && actions.reply !== undefined;
+  // An approval names its own reply row ("Deny with feedback"); a question's is just an answer.
+  const replyLabel = decision.options.find((option) => option.index === custom)?.label;
   const recommended = decision.options.find((option) => option.recommended);
   return (
     <DecisionCard
@@ -60,14 +63,19 @@ export function LiveDecision({
       command={decision.command}
       options={options}
       recommendation={recommended ? { index: recommended.index, reason: decision.reason } : null}
-      onAnswer={answer}
+      onAnswer={(index) => answer(index)}
+      {...(takesText ? { allowFreeText: true, replyLabel, onReply: (text: string) => answer(custom, text) } : {})}
       onOpenTerminal={() => actions.openSession(decision.sessionRef)}
       pending={pending}
       error={error}
       showShortcuts={showShortcuts}
       queued={
         grace.queued !== null
-          ? { index: grace.queued, label: options[grace.queued] ?? '', secondsLeft: grace.secondsLeft }
+          ? {
+              index: grace.queued.index,
+              label: grace.queued.text ?? options[grace.queued.index] ?? '',
+              secondsLeft: grace.secondsLeft,
+            }
           : null
       }
       onCancelQueued={grace.cancel}

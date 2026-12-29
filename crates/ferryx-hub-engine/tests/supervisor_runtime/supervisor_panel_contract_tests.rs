@@ -53,6 +53,7 @@ fn fleet_session() -> FleetSession {
         state_since_ms: Some(1_000),
         screen_changed_at_ms: None,
         pending_prompt: Some(PendingPrompt {
+            custom_option_index: None,
             prompt_id: "p1".into(),
             kind: "approval".into(),
             question: "Run the migration?".into(),

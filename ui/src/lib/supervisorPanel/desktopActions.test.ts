@@ -43,6 +43,18 @@ describe("desktop supervisor panel IPC", () => {
     );
   });
 
+  it("sends a typed answer with the same prompt and screen fence", async () => {
+    mocks.answer.mockResolvedValue({ status: "sent" });
+    const decision: PanelDecisionTarget = { sessionRef: "omarchy:s-1", promptId: "p-1", screenRevision: "r-7" };
+    await expect(actions().reply!(decision, "use postgres")).resolves.toEqual({ ok: true });
+    expect(mocks.answer).toHaveBeenCalledWith(
+      { sessionRef: "omarchy:s-1", promptId: "p-1", screenRevision: "r-7", customText: "use postgres" },
+      undefined,
+    );
+    await expect(actions().reply!({ ...decision, screenRevision: null }, "x")).resolves.toMatchObject({ ok: false, stale: true });
+    expect(mocks.answer).toHaveBeenCalledTimes(1);
+  });
+
   it("enables only the owner before starting the hub", async () => {
     mocks.enable.mockResolvedValue({ enabled: true, excludedDeviceIds: [], audit: [] });
     mocks.start.mockResolvedValue(true);

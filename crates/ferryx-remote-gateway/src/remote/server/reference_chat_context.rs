@@ -1060,12 +1060,13 @@ pub async fn reference_chat_blocked_prompt(
     let identity = reference_chat_identity(state, target, Some(agent)).await;
     let session =
         reference_chat_prompt_session_for_screen(state, &identity, agent, &snapshot.text).await;
-    match reference_prompts::detect_reference_prompt_in_session(
-        agent,
-        &snapshot.text,
-        &session.borrow(),
-    ) {
-        Some(prompt) => ReferencePromptProbe::Blocked(prompt.id),
+    match reference_prompts::reference_open_prompt(agent, &snapshot.text, &session.borrow()) {
+        Some(reference_prompts::ReferenceOpenPrompt::Card(prompt)) => {
+            ReferencePromptProbe::Blocked(prompt.id)
+        }
+        Some(reference_prompts::ReferenceOpenPrompt::Unreadable) => ReferencePromptProbe::Unknown(
+            "a dialog is open that only the terminal can answer".to_string(),
+        ),
         None => ReferencePromptProbe::Clear,
     }
 }

@@ -120,6 +120,9 @@ pub struct PendingPrompt {
     pub command: Option<String>,
     pub options: Vec<String>,
     pub screen_revision: Option<String>,
+    /// The option a typed answer goes to, when the prompt takes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_option_index: Option<u32>,
     #[serde(default)]
     pub origin: PromptOrigin,
     #[serde(default, skip_serializing_if = "Option::is_none")]

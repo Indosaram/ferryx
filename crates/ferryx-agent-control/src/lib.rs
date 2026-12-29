@@ -489,8 +489,14 @@ pub fn parse_agents_command(args: &[String]) -> Result<ParsedAgentsCommand, Usag
                     ))
                 }
             };
+            let session_id = session_arg(&rest)?;
+            ferryx_foundation::scoped_contracts::refuse_own_prompt(
+                &session_id,
+                std::env::var("FERRYX_SESSION_ID").ok().as_deref(),
+            )
+            .map_err(UsageError)?;
             AgentControlOp::Answer {
-                session_id: session_arg(&rest)?,
+                session_id,
                 prompt_id,
                 screen_revision,
                 answer,

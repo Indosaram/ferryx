@@ -484,6 +484,7 @@ fn escalation() -> ferryx_hub_proto::supervisor::panel_contract::Escalation {
     Escalation {
         session_ref: SessionRef::new("mac", "s1"),
         prompt: PendingPrompt {
+            custom_option_index: None,
             origin: ferryx_hub_proto::supervisor::panel_contract::PromptOrigin::Screen,
             replace_key: None,
             blocking: false,

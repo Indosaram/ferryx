@@ -1176,7 +1176,7 @@ fn answer_request(
     local_host_id: &str,
     prompt_id: String,
     screen_revision: String,
-    option_index: u32,
+    answer: ReferencePromptAnswer,
     request_id: String,
 ) -> Result<DaemonRequest, IpcError> {
     let (host_id, session_id) = agent_target(session_ref, local_host_id)?;
@@ -1185,10 +1185,7 @@ fn answer_request(
             session_id,
             prompt_id,
             screen_revision,
-            answer: ReferencePromptAnswer {
-                option_index: Some(option_index),
-                ..Default::default()
-            },
+            answer,
             request_id: Some(request_id),
         },
         host_id,
@@ -1253,21 +1250,34 @@ pub async fn session_acknowledge<L: DaemonLifecycle>(
     }
 }
 
-/// The owner taps an option on a decision card. No answer gate: it is the owner's own tap.
+/// The owner answers a decision card: an option, or typed text where the prompt takes it. No
+/// answer gate: it is the owner's own answer.
 pub async fn supervisor_answer<L: DaemonLifecycle>(
     daemon_client: &DaemonClient<L>,
     session_ref: String,
     prompt_id: String,
     screen_revision: String,
-    option_index: u32,
+    option_index: Option<u32>,
+    custom_text: Option<String>,
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
+    let answer = ReferencePromptAnswer {
+        option_index,
+        custom_text,
+        ..Default::default()
+    };
+    if !answer.is_single_choice() {
+        return Err(IpcError::new(
+            IpcErrorCode::InvalidArgument,
+            "an answer is one option or one typed text",
+        ));
+    }
     let mut request = answer_request(
         &session_ref,
         &local_host_id(),
         prompt_id,
         screen_revision,
-        option_index,
+        answer,
         uuid::Uuid::new_v4().to_string(),
     )?;
     name_bot(&mut request, supervisor_id);
@@ -1742,7 +1752,10 @@ mod tests {
             "local",
             "p1".into(),
             "rev-9".into(),
-            2,
+            ReferencePromptAnswer {
+                option_index: Some(2),
+                ..Default::default()
+            },
             "r".into(),
         )
         .unwrap();
