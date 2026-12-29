@@ -358,8 +358,9 @@ async fn an_approval_kind_dialog_in_front_of_queued_work_is_a_start_dialog() {
     );
     tokio::time::pause();
     let began = tokio::time::Instant::now();
-    let Ended::StartDialog(why) = pane.follow(Some(START_DIALOG_BOUND * 3)).await.unwrap() else {
-        panic!("the follow did not end on the dialog");
+    let ended = pane.follow(Some(START_DIALOG_BOUND * 3)).await.unwrap();
+    let Ended::StartDialog(why) = ended else {
+        panic!("the follow did not end on the dialog: {ended:?}");
     };
     assert!(began.elapsed() < START_DIALOG_BOUND + WAIT_SLICE * 2);
     assert!(why.contains("Trust project folder?"), "{why}");

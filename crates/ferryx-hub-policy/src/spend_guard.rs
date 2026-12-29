@@ -1602,7 +1602,12 @@ pub async fn tell_job_cut_short(
 
 /// Tells the owner, once per run, that run `run_id` of scheduled job `job_id` waits on its agent's
 /// own dialog `why` in its pane: nothing of the job ran, and it starts once he answers there.
-pub async fn tell_job_dialog(pool: &SqlitePool, job_id: &str, run_id: &str, why: &str) -> Result<()> {
+pub async fn tell_job_dialog(
+    pool: &SqlitePool,
+    job_id: &str,
+    run_id: &str,
+    why: &str,
+) -> Result<()> {
     tell_owner(
         pool,
         &format!("dialog-job:{job_id}:{run_id}"),
