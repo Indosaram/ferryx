@@ -928,7 +928,7 @@ async fn a_mid_turn_failure_has_an_error_outcome_and_return_timestamp() {
 }
 
 #[tokio::test]
-async fn an_agent_that_left_is_listed_as_released_and_its_pane_takes_every_send() {
+async fn an_agent_that_left_is_listed_as_released_and_its_shell_takes_no_send() {
     use crate::daemon::protocol::AgentStateOrigin;
     use crate::remote::state::PaneAgent;
 
@@ -989,11 +989,17 @@ async fn an_agent_that_left_is_listed_as_released_and_its_pane_takes_every_send(
         );
     }
 
-    handle(&state, send_op(id, "sup-tool-released"))
+    // Decision 1: nothing is typed into the shell an agent left.
+    let refused = handle(&state, send_op(id, "sup-tool-released"))
         .await
-        .expect("a send to a pane its agent left is typed");
-    let typed = backend.writes.lock().expect("writes").concat();
-    assert!(String::from_utf8_lossy(&typed).contains("echo hi"));
+        .expect_err("a send to a pane its agent left is refused");
+    assert_eq!(
+        ferryx_agent_control::delivery::GateRefusal::of_error(&refused),
+        Some(ferryx_agent_control::delivery::GateRefusal::Shell.code()),
+        "{}",
+        refused.message
+    );
+    assert!(backend.writes.lock().expect("writes").is_empty());
     ferryx_foundation::blocking::run_blocking(move || {
         drop(root);
         Ok(())
