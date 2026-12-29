@@ -1125,7 +1125,8 @@ mod platform {
                 .map(|row| &processes[*row])
         };
         let stand_in = row(child).is_some_and(|process| {
-            command_tokens(process.command()).get(1).copied() == Some(crate::pane_reaper::SUBCOMMAND)
+            command_tokens(process.command()).get(1).copied()
+                == Some(crate::pane_reaper::SUBCOMMAND)
         });
         let program = stand_in
             .then(|| {
@@ -1308,7 +1309,10 @@ mod platform {
         #[test]
         fn a_shell_below_pane_reapers_is_the_panes_shell() {
             let pane = Some(PTS3);
-            let stand_in = format!("/proc/self/exe {} -- /bin/bash -bash", crate::pane_reaper::SUBCOMMAND);
+            let stand_in = format!(
+                "/proc/self/exe {} -- /bin/bash -bash",
+                crate::pane_reaper::SUBCOMMAND
+            );
             let mut listing = vec![
                 row(1, 0, 1, None, "init"),
                 row(100, 1, 100, pane, &stand_in),

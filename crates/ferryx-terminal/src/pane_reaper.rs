@@ -416,7 +416,10 @@ mod guard {
             (libc::SYS_tkill, vec![(0, &pids[..])]),
             (libc::SYS_tgkill, vec![(0, &pids[..]), (1, &pids[..])]),
             (libc::SYS_rt_sigqueueinfo, vec![(0, &groups[..])]),
-            (libc::SYS_rt_tgsigqueueinfo, vec![(0, &pids[..]), (1, &pids[..])]),
+            (
+                libc::SYS_rt_tgsigqueueinfo,
+                vec![(0, &pids[..]), (1, &pids[..])],
+            ),
             (libc::SYS_pidfd_open, vec![(0, &pids[..])]),
             (libc::SYS_prlimit64, vec![(0, &pids[..])]),
         ];
@@ -914,7 +917,11 @@ mod tests {
             .trim()
             .parse()
             .expect("a pid");
-        assert_eq!(parent(leaver), Some(reapers[1].0), "the leaver left its reaper");
+        assert_eq!(
+            parent(leaver),
+            Some(reapers[1].0),
+            "the leaver left its reaper"
+        );
 
         // From outside the pane a reaper can still be killed, and the leaver dies with it.
         // SAFETY: a plain signal to a pid this test started.

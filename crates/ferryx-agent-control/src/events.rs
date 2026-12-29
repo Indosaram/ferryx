@@ -3400,7 +3400,10 @@ mod tests {
         bus.note_turn_over(&turn_b);
         assert!(bus.turn_over_covers(&turn_b));
         bus.end_turn_over("s");
-        assert!(!bus.turn_over_covers(&turn_b), "a new report of its own ends it");
+        assert!(
+            !bus.turn_over_covers(&turn_b),
+            "a new report of its own ends it"
+        );
     }
 
     #[test]

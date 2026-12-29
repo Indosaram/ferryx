@@ -438,7 +438,11 @@ pub mod sys {
             for pid in job_processes(&entry.job) {
                 // SAFETY: OpenProcess takes plain values and returns a new handle or null.
                 let handle: HANDLE = unsafe {
-                    OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+                    OpenProcess(
+                        PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION,
+                        0,
+                        pid,
+                    )
                 };
                 if handle.is_null() {
                     continue;
@@ -470,10 +474,7 @@ pub mod sys {
                 }
             }
             entry.kept.retain(|(pid, created)| {
-                open(*pid)
-                    .ok()
-                    .and_then(|process| creation_time(&process))
-                    == Some(*created)
+                open(*pid).ok().and_then(|process| creation_time(&process)) == Some(*created)
             });
         }
     }
@@ -682,7 +683,8 @@ pub mod sys {
     fn in_any_job(process: &OwnedHandle) -> Result<bool, String> {
         let mut inside = 0;
         // SAFETY: a valid process handle, a null job (any job) and a valid out pointer.
-        let ok = unsafe { IsProcessInJob(process.as_raw_handle(), std::ptr::null_mut(), &mut inside) };
+        let ok =
+            unsafe { IsProcessInJob(process.as_raw_handle(), std::ptr::null_mut(), &mut inside) };
         if ok == 0 {
             return Err("its job membership could not be read".into());
         }
