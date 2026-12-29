@@ -323,6 +323,10 @@ const publishArgs = (runDir, gh, ledgerPath) => ({
   ghCommand: gh,
   env: { FERRYX_APPROVE_PUBLISH: "1" },
   lsRemoteFn: () => `${COMMIT}\trefs/tags/${TAG}\n`,
+  gitFn: (_cmd, args) => ({
+    exit: 0,
+    out: args[0] === "show" ? JSON.stringify({ version: JSON.parse(readFileSync(join(runDir, "plan.json"), "utf8")).appVersion }) : "",
+  }),
   keeperLedgerPath: ledgerPath,
 });
 
