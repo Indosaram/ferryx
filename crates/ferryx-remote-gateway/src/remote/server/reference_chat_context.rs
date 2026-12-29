@@ -112,6 +112,9 @@ pub struct ReferenceChatReadQuery {
     /// Opaque payload or image ref. Only the payload and image routes read it.
     #[serde(default, rename = "ref")]
     pub payload_ref: Option<String>,
+    /// Asks the image route for a small preview instead of the original picture.
+    #[serde(default)]
+    pub thumbnail: Option<bool>,
     /// Case-insensitive substring query for workspace-files search.
     #[serde(default)]
     pub q: Option<String>,

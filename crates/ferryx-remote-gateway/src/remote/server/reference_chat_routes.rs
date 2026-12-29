@@ -538,10 +538,36 @@ fn read_and_resolve_reference_image(
     Ok(image)
 }
 
-/// GET /api/v1/reference-chat/{sessionId}/image?ref=
+/// Longer edge, in pixels, of the preview a transcript shows before its image is opened.
+const REFERENCE_THUMBNAIL_EDGE: u32 = 400;
+
+const REFERENCE_THUMBNAIL_DECODE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+
+/// A PNG preview of `bytes`. `None` when the original is as cheap to send, or cannot be decoded.
+pub fn reference_image_thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(REFERENCE_THUMBNAIL_DECODE_MAX_BYTES);
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?;
+    if decoded.width().max(decoded.height()) <= REFERENCE_THUMBNAIL_EDGE {
+        return None;
+    }
+    let mut preview = std::io::Cursor::new(Vec::new());
+    decoded
+        .thumbnail(REFERENCE_THUMBNAIL_EDGE, REFERENCE_THUMBNAIL_EDGE)
+        .write_to(&mut preview, image::ImageFormat::Png)
+        .ok()?;
+    Some(preview.into_inner()).filter(|preview| preview.len() < bytes.len())
+}
+
+/// GET /api/v1/reference-chat/{sessionId}/image?ref=&thumbnail=
 ///
 /// Resolves an opaque transcript image reference on the owning host through `run_blocking`,
-/// capping decoded bytes at 10 MiB.
+/// capping decoded bytes at 10 MiB. With `thumbnail=true` a large picture is answered as a
+/// preview marked `"thumbnail": true`; an unmarked answer is always the original.
 pub async fn reference_chat_image(
     State(state): State<Arc<RemoteGatewayState>>,
     AxumPath(session_id): AxumPath<String>,
@@ -612,14 +638,24 @@ pub async fn reference_chat_image(
         );
     }
     let identity = read.identity.clone();
+    let wants_thumbnail = query.thumbnail == Some(true);
     let resolved = ferryx_foundation::blocking::run_blocking(move || {
-        Ok::<_, ferryx_foundation::ipc_error::IpcError>(read_and_resolve_reference_image(
-            &stream, &identity, &raw_ref,
-        ))
+        let image = read_and_resolve_reference_image(&stream, &identity, &raw_ref);
+        Ok::<_, ferryx_foundation::ipc_error::IpcError>(image.map(|mut image| {
+            let preview = wants_thumbnail
+                .then(|| reference_image_thumbnail(&image.bytes))
+                .flatten();
+            let is_preview = preview.is_some();
+            if let Some(preview) = preview {
+                image.bytes = preview;
+                image.media_type = "image/png".into();
+            }
+            (image, is_preview)
+        }))
     })
     .await;
     match resolved {
-        Ok(Ok(image)) => {
+        Ok(Ok((image, is_preview))) => {
             use base64::Engine as _;
             let byte_length = image.bytes.len();
             let content_base64 = base64::engine::general_purpose::STANDARD.encode(&image.bytes);
@@ -629,6 +665,7 @@ pub async fn reference_chat_image(
                     "mediaType": image.media_type,
                     "contentBase64": content_base64,
                     "byteLength": byte_length,
+                    "thumbnail": is_preview,
                 })),
             )
                 .into_response()
