@@ -23,7 +23,7 @@ fn temp() -> PathBuf {
     dir
 }
 
-fn no_png(_: &[u8]) -> Option<Vec<u8>> {
+fn no_png(_: &[u8], _: u64) -> Option<Converted> {
     None
 }
 
@@ -110,7 +110,12 @@ fn an_image_no_agent_reads_is_converted_or_refused_by_its_type() {
     );
     assert_eq!(unsent(&base_of(&root, "default")), (0, 0));
 
-    let png = |_: &[u8]| Some(b"\x89PNG converted".to_vec());
+    let png = |_: &[u8], _: u64| {
+        Some(Converted {
+            bytes: b"\x89PNG converted".to_vec(),
+            extension: "png",
+        })
+    };
     let receipt = stage_in(
         &root,
         "default",
@@ -125,7 +130,11 @@ fn an_image_no_agent_reads_is_converted_or_refused_by_its_type() {
     let base = base_of(&root, "default");
     let text = format!("look {}", receipt.mention_text.trim_end());
     let local = agent_text_in(&base, &text);
-    let converted = converted_path(&base.join(&receipt.receipt.attachment_id), "IMG_0001.HEIC");
+    let converted = converted_path(
+        &base.join(&receipt.receipt.attachment_id),
+        "IMG_0001.HEIC",
+        "png",
+    );
     assert_eq!(local, format!("look {}", mention_of(&converted)));
     assert_eq!(std::fs::read(&converted).unwrap(), b"\x89PNG converted");
     // The converted copy is not counted against the upload bound, and is found back as the file.
@@ -139,6 +148,66 @@ fn an_image_no_agent_reads_is_converted_or_refused_by_its_type() {
             receipt.receipt.attachment_id.clone(),
             "IMG_0001.HEIC".to_owned()
         )]
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_converted_picture_fits_the_per_file_limit_or_is_refused_as_too_large() {
+    let root = temp();
+    let jpeg = |_: &[u8], max: u64| {
+        assert_eq!(max, MAX_PANE_FILE_BYTES);
+        Some(Converted {
+            bytes: b"\xff\xd8 jpeg".to_vec(),
+            extension: "jpg",
+        })
+    };
+    let receipt = stage_in(
+        &root,
+        "default",
+        "phone-1",
+        &heic(b"ftypheic"),
+        None,
+        jpeg,
+        true,
+    )
+    .unwrap();
+    let base = base_of(&root, "default");
+    let dir = base.join(&receipt.receipt.attachment_id);
+    let local = agent_text_in(&base, receipt.mention_text.trim_end());
+    let converted = converted_path(&dir, "IMG_0001.HEIC", "jpg");
+    assert_eq!(local, mention_of(&converted));
+    assert_eq!(
+        mentions(&base, &local)
+            .into_iter()
+            .map(|mention| mention.name)
+            .collect::<Vec<_>>(),
+        vec!["IMG_0001.HEIC".to_owned()]
+    );
+
+    let oversized = |_: &[u8], max: u64| {
+        Some(Converted {
+            bytes: vec![0; usize::try_from(max).unwrap() + 1],
+            extension: "jpg",
+        })
+    };
+    assert_eq!(
+        stage_in(
+            &root,
+            "owner-2",
+            "phone-1",
+            &heic(b"ftypheic"),
+            None,
+            oversized,
+            true
+        )
+        .unwrap_err(),
+        Refused::Scope(ScopeErrorCode::PayloadTooLarge)
+    );
+    assert_eq!(
+        unsent(&base_of(&root, "owner-2")),
+        (0, 0),
+        "nothing is kept"
     );
     std::fs::remove_dir_all(root).unwrap();
 }

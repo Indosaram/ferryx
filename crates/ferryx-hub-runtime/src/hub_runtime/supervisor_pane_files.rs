@@ -62,16 +62,31 @@ const MEDIA_TYPES: [AttachmentMediaType; 11] = [
 static LOCKS: LazyLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(Default::default);
 
-/// Converts an image no agent reads to PNG, where this computer has a decoder for it.
+/// A picture converted for the agent: its bytes and the extension that names their type.
+#[derive(Debug)]
+struct Converted {
+    bytes: Vec<u8>,
+    extension: &'static str,
+}
+
+/// The extensions a converted copy can carry.
+const CONVERTED_EXTENSIONS: [&str; 2] = ["png", "jpg"];
+
+/// Converts an image no agent reads to PNG, or to JPEG when the PNG is above the per-file limit,
+/// where this computer has a decoder for it.
 #[cfg(target_os = "macos")]
 mod convert {
+    use super::Converted;
+
     pub const AVAILABLE: bool = true;
 
     /// ImageIO decodes every still format the system knows (HEIC, HEIF, AVIF, TIFF, BMP, ...),
     /// as the clipboard paste path does (`ferryx-native-terminal-host` `clipboard_image.rs`).
-    pub fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
-        use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
-        use objc2_foundation::{NSData, NSDictionary};
+    /// The smallest attempt comes back when none fits `max`; the caller refuses it as too large.
+    pub fn to_readable(bytes: &[u8], max: u64) -> Option<Converted> {
+        use objc2::runtime::AnyObject;
+        use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImageCompressionFactor};
+        use objc2_foundation::{NSData, NSDictionary, NSNumber};
         objc2::rc::autoreleasepool(|_| {
             let rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(bytes))?;
             // SAFETY: UB category: FFI boundary UB.
@@ -83,7 +98,28 @@ mod convert {
                     &NSDictionary::new(),
                 )
             }?;
-            Some(png.to_vec())
+            if png.length() as u64 <= max {
+                return Some(Converted { bytes: png.to_vec(), extension: "png" });
+            }
+            let mut smallest = None;
+            for quality in [0.85, 0.7, 0.5, 0.35] {
+                let factor = NSNumber::new_f64(quality);
+                let value: &AnyObject = &factor;
+                // SAFETY: UB category: FFI boundary UB.
+                // Runtime invariant: `NSImageCompressionFactor` is an AppKit constant that lives
+                // for the process; the dictionary maps it to an NSNumber, the type JPEG encoding
+                // reads for it, and `rep` is the live representation decoded above.
+                let jpeg = unsafe {
+                    let properties = NSDictionary::from_slices(&[NSImageCompressionFactor], &[value]);
+                    rep.representationUsingType_properties(NSBitmapImageFileType::JPEG, &properties)
+                }?;
+                let converted = Converted { bytes: jpeg.to_vec(), extension: "jpg" };
+                if converted.bytes.len() as u64 <= max {
+                    return Some(converted);
+                }
+                smallest = Some(converted);
+            }
+            smallest
         })
     }
 }
@@ -91,9 +127,11 @@ mod convert {
 /// No decoder ships for these types outside macOS: they are refused by name instead.
 #[cfg(not(target_os = "macos"))]
 mod convert {
+    use super::Converted;
+
     pub const AVAILABLE: bool = false;
 
-    pub fn to_png(_bytes: &[u8]) -> Option<Vec<u8>> {
+    pub fn to_readable(_bytes: &[u8], _max: u64) -> Option<Converted> {
         None
     }
 }
@@ -268,8 +306,16 @@ fn unsent(base: &Path) -> (usize, u64) {
         .fold((0, 0), |(count, bytes), dir| (count + 1, bytes + dir_bytes(dir)))
 }
 
-fn converted_path(dir: &Path, name: &str) -> PathBuf {
-    dir.join(CONVERTED_DIR).join(format!("{name}.png"))
+fn converted_path(dir: &Path, name: &str, extension: &str) -> PathBuf {
+    dir.join(CONVERTED_DIR).join(format!("{name}.{extension}"))
+}
+
+/// The converted copy of a staged file, when it has one.
+fn converted_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    CONVERTED_EXTENSIONS
+        .into_iter()
+        .map(|extension| converted_path(dir, name, extension))
+        .find(|path| path.is_file())
 }
 
 /// Why a file was not staged.
@@ -285,7 +331,7 @@ fn stage_in(
     client: &str,
     payload: &ReferenceFileStagePayload,
     ledger: Option<&Path>,
-    to_png: impl Fn(&[u8]) -> Option<Vec<u8>>,
+    convert: impl Fn(&[u8], u64) -> Option<Converted>,
     converts: bool,
 ) -> Result<ReferenceFileReceipt, Refused> {
     let readable = payload.media_type.agent_reads();
@@ -308,12 +354,30 @@ fn stage_in(
         staging::stage_reference_payload_in(&staging::reference_host_id(), &dir, payload)
             .map_err(Refused::Scope)?;
     let staged = base.join(&receipt.receipt.attachment_id);
+    // What the agent is given must fit the same per-file limit as an upload.
+    let converted = if readable {
+        None
+    } else {
+        let converted = std::fs::read(staged.join(&receipt.display_name))
+            .ok()
+            .and_then(|original| convert(&original, MAX_PANE_FILE_BYTES));
+        match converted {
+            Some(converted) if converted.bytes.len() as u64 > MAX_PANE_FILE_BYTES => {
+                staging::reference_cancel_staged_file(&staged);
+                return Err(Refused::Scope(ScopeErrorCode::PayloadTooLarge));
+            }
+            Some(converted) => Some(converted),
+            None => {
+                staging::reference_cancel_staged_file(&staged);
+                return Err(Refused::Unreadable(payload.media_type));
+            }
+        }
+    };
     let kept = (|| {
-        if !readable {
-            let original = std::fs::read(staged.join(&receipt.display_name)).ok()?;
-            let png = to_png(&original)?;
+        if let Some(converted) = &converted {
             create_private(&staged.join(CONVERTED_DIR)).ok()?;
-            write_private(&converted_path(&staged, &receipt.display_name), &png).ok()?;
+            let path = converted_path(&staged, &receipt.display_name, converted.extension);
+            write_private(&path, &converted.bytes).ok()?;
         }
         let saved = serde_json::to_vec(&receipt).ok()?;
         write_private(&staged.join(RECEIPT_FILE), &saved).ok()?;
@@ -321,11 +385,7 @@ fn stage_in(
     })();
     if kept.is_none() {
         staging::reference_cancel_staged_file(&staged);
-        return Err(if readable {
-            Refused::Scope(staging::reference_staging_failure_code())
-        } else {
-            Refused::Unreadable(payload.media_type)
-        });
+        return Err(Refused::Scope(staging::reference_staging_failure_code()));
     }
     // The daemon's start sweeps every recorded base, so a file is removed after its age even when
     // this session never stages again.
@@ -377,7 +437,7 @@ pub async fn stage(
             &client,
             &payload,
             ledger.as_deref(),
-            convert::to_png,
+            convert::to_readable,
             convert::AVAILABLE,
         )
     })
@@ -481,7 +541,7 @@ fn is_separator(c: char) -> bool {
     c == '/' || c == '\\'
 }
 
-/// The id and staged name of `id<sep>name` (or `id<sep>.ferryx-converted<sep>name.png`).
+/// The id and staged name of `id<sep>name` (or `id<sep>.ferryx-converted<sep>name.png|jpg`).
 fn id_and_name(word: &str) -> Option<(String, String)> {
     let (id, rest) = word.split_once(is_separator)?;
     uuid::Uuid::parse_str(id).ok()?;
@@ -489,7 +549,9 @@ fn id_and_name(word: &str) -> Option<(String, String)> {
         .strip_prefix(CONVERTED_DIR)
         .and_then(|rest| rest.strip_prefix(is_separator))
     {
-        Some(converted) => converted.strip_suffix(".png")?,
+        Some(converted) => CONVERTED_EXTENSIONS
+            .into_iter()
+            .find_map(|extension| converted.strip_suffix(&format!(".{extension}")))?,
         None => rest,
     };
     (staging::validate_reference_file_name(name).ok()? == name)
@@ -550,8 +612,7 @@ fn agent_text_in(base: &Path, text: &str) -> String {
     let mut last = 0;
     for mention in mentions(base, text).into_iter().filter(|mention| mention.relative) {
         let dir = base.join(&mention.id);
-        let converted = converted_path(&dir, &mention.name);
-        let path = if converted.is_file() { converted } else { dir.join(&mention.name) };
+        let path = converted_file(&dir, &mention.name).unwrap_or_else(|| dir.join(&mention.name));
         out.push_str(&text[last..mention.start]);
         out.push_str(&mention_of(&path));
         last = mention.end;

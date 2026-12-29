@@ -66,6 +66,7 @@ import {
   type ReferenceSubmitPayload,
   type ReferenceTargetRef,
 } from "./referenceTypes";
+import { referenceReadableImage, type ReferenceImageDecoder } from "./referenceImageConvert";
 
 /** Route suffix for the file routes, under the frozen reference-chat prefix. */
 export const REFERENCE_FILE_ROUTE_SUFFIX = "files";
@@ -642,6 +643,8 @@ export interface ReferenceFileStagingDeps {
   readonly resolvedPath?: string;
   /** SHA-256 of the staged bytes; the WebCrypto implementation unless a caller supplies one. */
   readonly digest?: (bytes: Uint8Array) => Promise<string>;
+  /** Decodes a picture no agent reads, to send it as JPEG or PNG; the web view's unless supplied. */
+  readonly decodeImage?: ReferenceImageDecoder;
 }
 
 /** How much the turn already carries, for the frozen turn bounds. */
@@ -661,11 +664,13 @@ const REFERENCE_EMPTY_TURN_USAGE: ReferenceFileTurnUsage = { fileCount: 0, turnB
 export async function stageReferenceChatFile(
   deps: ReferenceFileStagingDeps,
   target: ReferenceTargetRef,
-  file: ReferenceFileSource,
+  picked: ReferenceFileSource,
   signal: AbortSignal,
   usage: ReferenceFileTurnUsage = REFERENCE_EMPTY_TURN_USAGE,
 ): Promise<ReferenceFileReceipt> {
   const limits = deps.limits ?? REFERENCE_FILE_LIMITS;
+  const file = await referenceReadableImage(picked, limits.maxFileBytes, deps.decodeImage);
+  signal.throwIfAborted();
   const name = referenceStagedFileName(file.name);
   const mediaType = referenceMediaTypeFor(file.type, name, deps.mediaTypes);
   validateReferenceFileSize(file.size, limits);
