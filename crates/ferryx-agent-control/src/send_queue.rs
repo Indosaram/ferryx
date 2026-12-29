@@ -1338,6 +1338,10 @@ pub struct SendQueueWorker {
 }
 
 /// When a row should be looked at again, if a timer is what makes it due.
+/// How long after the quiet time a booting row is judged again, so the screen's quiet time has
+/// passed by the bus's own clock too.
+const BOOT_QUIET_MARGIN: Duration = Duration::from_millis(250);
+
 fn timer_of(row: &QueuedSend, now_ms: u64) -> Option<u64> {
     match (row.mode, &row.status) {
         (SendMode::AtMs(at), SendStatus::Queued { .. }) if at > now_ms => Some(at),
@@ -1899,12 +1903,34 @@ impl SendQueueWorker {
         }
     }
 
-    /// The earliest scheduled row, as a timer deadline.
+    /// The earliest scheduled row, as a timer deadline; or, sooner, the moment a row held while its
+    /// pane's agent starts may be due. An agent that does not report its own state is up once its
+    /// idle screen stayed quiet for [`delivery::UNVERIFIED_BOOT_QUIET`], and a quiet screen
+    /// publishes no further reading, so no edge would ever judge that row again (row 6 of the
+    /// sps-iv2 live run: a worker's task stayed queued for the agent's start until the run ended).
     async fn next_timer(&self) -> Option<tokio::time::Instant> {
         let rows = self.blocking(|queue| queue.rows()).await.ok()?;
         let now = self.now();
-        let at = rows.iter().filter_map(|row| timer_of(row, now)).min()?;
-        Some(tokio::time::Instant::now() + Duration::from_millis(at.saturating_sub(now)))
+        let scheduled = rows
+            .iter()
+            .filter_map(|row| timer_of(row, now))
+            .min()
+            .map(|at| Duration::from_millis(at.saturating_sub(now)));
+        let booting = rows
+            .iter()
+            .any(|row| {
+                row.status
+                    == SendStatus::Queued {
+                        reason: QueueReason::AgentBooting,
+                    }
+                    && self
+                        .bus
+                        .unreported_agent_noted_ms(&row.session_id)
+                        .is_some()
+            })
+            .then_some(delivery::UNVERIFIED_BOOT_QUIET + BOOT_QUIET_MARGIN);
+        let after = scheduled.into_iter().chain(booting).min()?;
+        Some(tokio::time::Instant::now() + after)
     }
 
     /// The worker loop. It subscribes to the observer before it reads anything, then drains on
@@ -2994,6 +3020,41 @@ mod tests {
             .drain_sessions([SESSION.to_string()].into_iter().collect())
             .await;
         assert_eq!(fx.deliveries(), ["c-1"]);
+    }
+
+    /// Row 6 of the sps-iv2 live run: the worker's task was queued while its agent started; the
+    /// agent (no hook of its own) went idle and its quiet screen published no further reading, so
+    /// the row stayed queued for good. The worker's own loop now judges it again once the screen
+    /// stayed quiet. On b4dce5be4 nothing woke the loop and this times out.
+    #[tokio::test]
+    async fn a_prompt_held_for_a_quiet_booted_agent_is_delivered_without_another_reading() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        *fx.fake.occupant.lock() = delivery::PaneOccupant::Agent {
+            registry: "maho".into(),
+            reported: false,
+        };
+        fx.read(AgentControlState::Idle);
+        queue
+            .enqueue_chat(chat("task", "the worker's task"), None, 10)
+            .unwrap();
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert_eq!(
+            fx.row("task").status,
+            SendStatus::Queued {
+                reason: QueueReason::AgentBooting
+            }
+        );
+        let running = tokio::spawn(Arc::clone(&fx.worker).run());
+        let delivered =
+            tokio::time::timeout(delivery::UNVERIFIED_BOOT_QUIET * 5, fx.delivered.recv()).await;
+        running.abort();
+        assert_eq!(
+            delivered.expect("the task is typed once the screen stayed quiet"),
+            Some("task".to_string())
+        );
     }
 
     #[tokio::test]
