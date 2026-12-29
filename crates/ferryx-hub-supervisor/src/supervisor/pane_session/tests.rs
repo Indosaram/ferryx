@@ -96,6 +96,38 @@ async fn two_concurrent_ensures_start_one_pane() {
     assert_eq!(rig.host.state().launches.len(), 1);
 }
 
+/// One settled exchange of `session`: something a new conversation carries over.
+async fn settled_exchange(pool: &SqlitePool, session: &str) {
+    sqlx::query(
+        "INSERT INTO supervisor_messages
+            (request_id, session, sender_kind, sender, origin_json, origin_address, text, state,
+             result_json, post_state, seq)
+         VALUES ('earlier', ?, 'owner', 'desktop:owner', '{}', 'desktop', 'look at the build',
+                 'finished', '{\"text\":\"it is green\"}', 'posted',
+                 (SELECT COALESCE(MAX(seq), 0) + 1 FROM supervisor_messages))",
+    )
+    .bind(session)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// A new install has nothing to carry: its first conversation starts with the owner's message,
+/// not with a turn about a session that "ran before".
+#[tokio::test]
+async fn a_first_conversation_with_nothing_to_carry_is_not_seeded() {
+    let rig = rig(true).await;
+    rig.sessions
+        .open(new_session("default", SessionKind::Owner))
+        .await
+        .unwrap();
+    rig.sessions.ensure("default", wanted()).await.unwrap();
+
+    let launches = rig.host.state().launches.clone();
+    assert_eq!(launches.len(), 1);
+    assert!(launches[0].prompt.is_none(), "{:?}", launches[0].prompt);
+}
+
 #[tokio::test]
 async fn a_failed_resume_starts_a_seeded_conversation() {
     let rig = rig(true).await;
@@ -103,6 +135,7 @@ async fn a_failed_resume_starts_a_seeded_conversation() {
         .open(new_session("default", SessionKind::Owner))
         .await
         .unwrap();
+    settled_exchange(&rig.pool, "default").await;
     rig.sessions.ensure("default", wanted()).await.unwrap();
     // A new conversation is known once its pane was read.
     let first = rig.sessions.ensure("default", wanted()).await.unwrap();
@@ -119,7 +152,8 @@ async fn a_failed_resume_starts_a_seeded_conversation() {
         last.resume.is_none(),
         "the fallback starts a new conversation"
     );
-    assert!(last.prompt.is_some(), "and seeds it");
+    let seed = last.prompt.as_deref().expect("and seeds it");
+    assert!(seed.contains("look at the build"), "{seed}");
 }
 
 #[tokio::test]

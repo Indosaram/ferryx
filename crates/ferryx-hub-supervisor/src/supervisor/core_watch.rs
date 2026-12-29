@@ -7,14 +7,13 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
-use super::core_agent::SupervisorCore;
 use crate::error::Result;
 
 const KEY: &str = "core_watch";
 /// The core must stay down this long before the owner hears of it, so a start or a quick
 /// restart says nothing.
 const DOWN_GRACE_SECS: i64 = 60;
-/// A look asks the harness host, which probes every harness in a new process.
+/// How often the watchdog looks.
 const INTERVAL: Duration = Duration::from_secs(60);
 
 async fn state(pool: &SqlitePool) -> Result<Option<String>> {
@@ -96,21 +95,31 @@ pub async fn tick(
     Ok(true)
 }
 
-/// Whether the core is up, and why not when it is down.
-async fn core_state() -> (bool, Option<String>) {
-    let Some(core) = super::core_agent::installed() else {
-        return (false, Some("the core is not started".to_owned()));
-    };
-    match core.readiness().await {
-        Ok(status) => (status.available, status.reason),
-        Err(error) => {
-            tracing::warn!(%error, "the core's state was not read");
-            (
-                false,
-                Some(format!("its state could not be read ({error})")),
-            )
+/// Whether the supervisor is up, and why not when it is down. The supervisor the owner talks to
+/// is his own pane session: it is down only while its pane cannot run (a start that keeps failing
+/// or an agent that cannot run in a pane), never while it starts, runs or waits for a message, and
+/// not when the owner stopped it himself. No session yet is not down either: the owner's first
+/// message creates it.
+async fn core_state(pool: &SqlitePool) -> Result<(bool, Option<String>)> {
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT state, last_error FROM supervisor_pane_sessions WHERE session = ?",
+    )
+    .bind(super::pane_session::DEFAULT_SESSION)
+    .fetch_optional(pool)
+    .await?;
+    Ok(match row {
+        Some((state, last_error)) if matches!(state.as_str(), "failing" | "refused") => {
+            (false, last_error)
         }
-    }
+        _ => (true, None),
+    })
+}
+
+/// One watchdog look at the owner's supervisor session at `now`. Returns whether the owner was
+/// told something.
+pub async fn pass(pool: &SqlitePool, owner_session: &str, now: DateTime<Utc>) -> Result<bool> {
+    let (up, why) = core_state(pool).await?;
+    tick(pool, owner_session, up, why.as_deref(), now).await
 }
 
 const GUARD_KEY: &str = "guard_watch";
@@ -153,9 +162,7 @@ pub async fn serve(pool: SqlitePool, owner_session: String) {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        let (core_up, why) = core_state().await;
-        let now = Utc::now();
-        if let Err(error) = tick(&pool, &owner_session, core_up, why.as_deref(), now).await {
+        if let Err(error) = pass(&pool, &owner_session, Utc::now()).await {
             tracing::warn!(%error, "the core watchdog pass failed");
         }
         if let Err(error) = guard_tick(&pool, &owner_session).await {
@@ -187,6 +194,43 @@ mod tests {
         assert!(!tick(&pool, owner, false, None, at(600)).await.unwrap());
         assert!(tick(&pool, owner, true, None, at(700)).await.unwrap());
         assert!(!tick(&pool, owner, true, None, at(800)).await.unwrap());
+    }
+
+    async fn owner_session_in(pool: &SqlitePool, state: &str, last_error: Option<&str>) {
+        sqlx::query(
+            "INSERT INTO supervisor_pane_sessions(session, kind, title, agent, wanted_agent, cwd,
+                 state, last_error, created_at, updated_at)
+             VALUES('default', 'owner', 'Supervisor', 'maho', 'maho', '/tmp', ?, ?, 'now', 'now')
+             ON CONFLICT(session) DO UPDATE SET state = excluded.state,
+                 last_error = excluded.last_error",
+        )
+        .bind(state)
+        .bind(last_error)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// A pane session that is starting, working or waiting is not a core that is down, whatever
+    /// the old harness host lists; one that cannot run is, with its own reason.
+    #[tokio::test]
+    async fn the_core_is_the_owners_pane_session() {
+        let pool = crate::storage::memory().await.unwrap();
+        let owner = "slack:C:U";
+        let start = Utc::now();
+        let at = |secs| start + chrono::Duration::seconds(secs);
+        assert!(!pass(&pool, owner, at(0)).await.unwrap(), "no session yet");
+        for (state, secs) in [("starting", 60), ("live", 120), ("idle", 180), ("stopped", 240)] {
+            owner_session_in(&pool, state, None).await;
+            assert!(!pass(&pool, owner, at(secs)).await.unwrap(), "{state}");
+        }
+        assert_eq!(state(&pool).await.unwrap(), None, "never counted as down");
+
+        owner_session_in(&pool, "failing", Some("PANE_LAUNCH_FAILED: no such program")).await;
+        assert!(!pass(&pool, owner, at(300)).await.unwrap(), "a start that failed once");
+        assert!(pass(&pool, owner, at(360)).await.unwrap(), "one that keeps failing is told");
+        owner_session_in(&pool, "live", None).await;
+        assert!(pass(&pool, owner, at(420)).await.unwrap(), "and its return");
     }
 
     #[tokio::test]
