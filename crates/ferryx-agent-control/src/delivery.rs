@@ -362,12 +362,41 @@ fn settled_since_presence(bus: &AgentEventBus, session_id: &str) -> bool {
     bus.lease_deadline(0).saturating_sub(changed) >= quiet
 }
 
+/// How long an agent's screen may read as nothing its manifest recognises (`AgentControlState::
+/// Unknown` from the screen, no prompt) before a waiting message tells the owner so: the queue
+/// row then names [`SCREEN_UNRECOGNIZED`] instead of a plain wait, and nothing is typed.
+pub const UNRECOGNIZED_SCREEN_BOUND: Duration = Duration::from_secs(30);
+
+/// When, by the bus clock, the newest reading of `session_id` became an unrecognised screen: Unknown,
+/// read from the screen, with no prompt. `None` for any other reading.
+fn unrecognized_since(bus: &AgentEventBus, session_id: &str) -> Option<i64> {
+    let reading = bus.latest(session_id)?;
+    (reading.state == AgentControlState::Unknown
+        && reading.state_source != crate::AgentStateSource::Provider
+        && reading.prompt_id.is_none())
+    .then_some(reading.state_since_ms?)
+}
+
+/// How long until the unrecognised screen of `session_id` reaches [`UNRECOGNIZED_SCREEN_BOUND`],
+/// zero once it has; `None` when its screen is not unrecognised.
+pub fn unrecognized_due_in(bus: &AgentEventBus, session_id: &str) -> Option<Duration> {
+    let since = unrecognized_since(bus, session_id)?;
+    let bound = i64::try_from(UNRECOGNIZED_SCREEN_BOUND.as_millis()).unwrap_or(i64::MAX);
+    let left = since.saturating_add(bound).saturating_sub(bus.lease_deadline(0));
+    Some(Duration::from_millis(u64::try_from(left).unwrap_or(0)))
+}
+
 /// The one judgement of a pane that every path typing into it asks, under the pane's input step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaneVerdict {
     Exited,
     Suspended,
     Shell,
+    /// The agent's screen has shown nothing its manifest recognises for
+    /// [`UNRECOGNIZED_SCREEN_BOUND`]: no queued text is typed into it blind, and the owner is told.
+    Unrecognized {
+        registry: Option<String>,
+    },
     /// An agent took the pane and has not yet been seen idle: it accepts no input yet.
     Booting {
         registry: Option<String>,
@@ -402,6 +431,7 @@ pub enum GateRefusal {
     Booting,
     PromptOpen(String),
     Busy,
+    Unrecognized,
 }
 
 /// The `refusalCode` of a pane that was gone.
@@ -416,6 +446,9 @@ pub const AGENT_BOOTING: &str = "AGENT_BOOTING";
 pub const PROMPT_OPEN: &str = "PROMPT_OPEN";
 /// The `refusalCode` of a pane that is not idle.
 pub const AGENT_BUSY: &str = "AGENT_BUSY";
+/// The `refusalCode` of a pane whose screen Ferryx has not recognised for
+/// [`UNRECOGNIZED_SCREEN_BOUND`].
+pub const SCREEN_UNRECOGNIZED: &str = "SCREEN_UNRECOGNIZED";
 
 impl GateRefusal {
     /// The machine-readable code a refusal carries in `details.refusalCode`.
@@ -427,6 +460,7 @@ impl GateRefusal {
             Self::Booting => AGENT_BOOTING,
             Self::PromptOpen(_) => PROMPT_OPEN,
             Self::Busy => AGENT_BUSY,
+            Self::Unrecognized => SCREEN_UNRECOGNIZED,
         }
     }
 
@@ -434,7 +468,11 @@ impl GateRefusal {
     pub fn waits(&self) -> bool {
         matches!(
             self,
-            Self::Suspended | Self::Booting | Self::PromptOpen(_) | Self::Busy
+            Self::Suspended
+                | Self::Booting
+                | Self::PromptOpen(_)
+                | Self::Busy
+                | Self::Unrecognized
         )
     }
 
@@ -455,6 +493,10 @@ impl GateRefusal {
                 )
             }
             Self::Busy => "the agent is working; nothing was typed".into(),
+            Self::Unrecognized => format!(
+                "the agent's screen has shown nothing Ferryx recognises as ready for input for {} s (an unknown dialog?); look at the pane. Nothing was typed",
+                UNRECOGNIZED_SCREEN_BOUND.as_secs()
+            ),
         }
     }
 
@@ -463,9 +505,11 @@ impl GateRefusal {
         let code = match self {
             Self::Exited => ScopeErrorCode::NotFound,
             Self::Shell => ScopeErrorCode::Unsupported,
-            Self::Suspended | Self::Booting | Self::PromptOpen(_) | Self::Busy => {
-                ScopeErrorCode::ControlConflict
-            }
+            Self::Suspended
+            | Self::Booting
+            | Self::PromptOpen(_)
+            | Self::Busy
+            | Self::Unrecognized => ScopeErrorCode::ControlConflict,
         };
         ScopeError {
             code,
@@ -485,6 +529,7 @@ impl GateRefusal {
             AGENT_BOOTING,
             PROMPT_OPEN,
             AGENT_BUSY,
+            SCREEN_UNRECOGNIZED,
         ]
         .into_iter()
         .find(|known| *known == code)
@@ -499,6 +544,11 @@ impl PaneVerdict {
             Self::Suspended => Some(GateRefusal::Suspended),
             Self::Shell => Some(GateRefusal::Shell),
             Self::Booting { .. } => Some(GateRefusal::Booting),
+            // A person's own send is typed as typing it would be; only waiting text is held.
+            Self::Unrecognized { .. } if mode == TypingMode::WhenIdle => {
+                Some(GateRefusal::Unrecognized)
+            }
+            Self::Unrecognized { .. } => None,
             Self::Agent {
                 prompt: Some(prompt),
                 ..
@@ -513,6 +563,7 @@ impl PaneVerdict {
 
 /// The pane verdict of `session_id`: the daemon's `occupant` facts, then the observer's readings.
 pub fn pane_verdict(bus: &AgentEventBus, session_id: &str, occupant: &PaneOccupant) -> PaneVerdict {
+    let overdue = || unrecognized_due_in(bus, session_id).is_some_and(|left| left.is_zero());
     let registry = match occupant {
         PaneOccupant::Exited => return PaneVerdict::Exited,
         PaneOccupant::Suspended => return PaneVerdict::Suspended,
@@ -526,8 +577,11 @@ pub fn pane_verdict(bus: &AgentEventBus, session_id: &str, occupant: &PaneOccupa
                 && !bus.agent_booted(session_id)
                 && !settled_since_presence(bus, session_id)
             {
-                return PaneVerdict::Booting {
-                    registry: Some(registry.clone()),
+                let registry = Some(registry.clone());
+                return if overdue() {
+                    PaneVerdict::Unrecognized { registry }
+                } else {
+                    PaneVerdict::Booting { registry }
                 };
             }
             Some(registry.clone())
@@ -549,6 +603,9 @@ pub fn pane_verdict(bus: &AgentEventBus, session_id: &str, occupant: &PaneOccupa
             None
         }
     };
+    if overdue() {
+        return PaneVerdict::Unrecognized { registry };
+    }
     PaneVerdict::Agent {
         registry,
         conversation: bus.provider_session_id(session_id),
@@ -1082,6 +1139,68 @@ mod tests {
         assert!(!unverified_may_be_booting(Some(&reported), now));
         assert!(!unverified_may_be_booting(Some(&working), now));
         assert!(!unverified_may_be_booting(None, now));
+    }
+
+    /// MINOR 9: an agent whose screen reads as nothing its manifest knows is never typed into by a
+    /// waiting message; after [`UNRECOGNIZED_SCREEN_BOUND`] the refusal tells the owner
+    /// (`SCREEN_UNRECOGNIZED`), while a person's own send still goes through. An agent that starts
+    /// slowly, its screen unknown until it draws its recognised idle screen, still takes its first
+    /// message. On a397207f2 the quiet unknown screen was read Idle after 2 s and typed into, and
+    /// no refusal named it.
+    #[test]
+    fn an_unrecognised_screen_is_reported_after_the_bound_and_a_slow_agent_still_starts() {
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(10_000));
+        let reader = std::sync::Arc::clone(&clock);
+        let bus = AgentEventBus::with_clock(
+            16,
+            Box::new(move || reader.load(std::sync::atomic::Ordering::SeqCst)),
+        );
+        let draft = |state, revision: &str| crate::events::ObservationDraft {
+            session_id: "s".into(),
+            state,
+            state_source: AgentStateSource::Screen,
+            tier: AgentTier::Screen,
+            prompt_id: None,
+            kind: None,
+            screen_revision: Some(revision.into()),
+            workspace_id: None,
+            outcome: None,
+            interrupted: false,
+            lease_expires_at_ms: None,
+        };
+        let hookless = PaneOccupant::Agent {
+            registry: "claude".into(),
+            reported: false,
+        };
+        let at = |ms: i64| clock.store(ms, std::sync::atomic::Ordering::SeqCst);
+        let bound = i64::try_from(UNRECOGNIZED_SCREEN_BOUND.as_millis()).expect("bound");
+        let quiet = i64::try_from(UNVERIFIED_BOOT_QUIET.as_millis()).expect("quiet");
+
+        bus.publish(draft(AgentControlState::Unknown, "starting"));
+        at(10_000 + bound - 1);
+        let waiting = pane_verdict(&bus, "s", &hookless);
+        assert!(matches!(waiting, PaneVerdict::Booting { .. }), "{waiting:?}");
+        assert_eq!(
+            unrecognized_due_in(&bus, "s"),
+            Some(Duration::from_millis(1))
+        );
+        at(10_000 + bound);
+        let told = pane_verdict(&bus, "s", &hookless);
+        assert!(matches!(told, PaneVerdict::Unrecognized { .. }), "{told:?}");
+        let refusal = told.refusal(TypingMode::WhenIdle).expect("held");
+        assert_eq!(refusal.code(), SCREEN_UNRECOGNIZED);
+        assert!(refusal.waits());
+        assert_eq!(told.refusal(TypingMode::Explicit), None);
+
+        // The agent finally draws its recognised idle screen: it takes its first message.
+        let drawn = 10_000 + bound + 5_000;
+        at(drawn);
+        bus.publish(draft(AgentControlState::Idle, "ready"));
+        at(drawn + quiet);
+        let ready = pane_verdict(&bus, "s", &hookless);
+        assert!(matches!(ready, PaneVerdict::Agent { .. }), "{ready:?}");
+        assert_eq!(ready.refusal(TypingMode::Explicit), None);
+        assert_eq!(unrecognized_due_in(&bus, "s"), None);
     }
 
     #[test]

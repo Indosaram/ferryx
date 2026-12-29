@@ -78,6 +78,9 @@ pub enum QueueReason {
     AgentBooting,
     /// The pane's process is stopped and reads nothing.
     Suspended,
+    /// The agent's screen has shown nothing Ferryx recognises as ready for input for
+    /// [`delivery::UNRECOGNIZED_SCREEN_BOUND`]: the owner is told, and nothing is typed blind.
+    ScreenUnrecognized,
 }
 
 impl QueueReason {
@@ -95,6 +98,7 @@ impl QueueReason {
             Self::NoAgent => "NO_AGENT",
             Self::AgentBooting => "AGENT_BOOTING",
             Self::Suspended => "PANE_SUSPENDED",
+            Self::ScreenUnrecognized => delivery::SCREEN_UNRECOGNIZED,
         }
     }
 
@@ -106,6 +110,7 @@ impl QueueReason {
             delivery::AGENT_BOOTING => Some(Self::AgentBooting),
             delivery::PANE_SUSPENDED => Some(Self::Suspended),
             delivery::NO_AGENT => Some(Self::NoAgent),
+            delivery::SCREEN_UNRECOGNIZED => Some(Self::ScreenUnrecognized),
             _ => None,
         }
     }
@@ -117,6 +122,7 @@ impl QueueReason {
             delivery::GateRefusal::PromptOpen(_) => Self::PromptOpen,
             delivery::GateRefusal::Booting => Self::AgentBooting,
             delivery::GateRefusal::Suspended => Self::Suspended,
+            delivery::GateRefusal::Unrecognized => Self::ScreenUnrecognized,
             // A gone pane is failed by the next drain, which asks `alive` first.
             delivery::GateRefusal::Shell | delivery::GateRefusal::Exited => Self::NoAgent,
         }
@@ -1905,6 +1911,8 @@ impl SendQueueWorker {
     }
 
     /// The earliest scheduled row, as a timer deadline; or, sooner, the moment a row held while its
+    /// pane's screen reads as nothing known reaches [`delivery::UNRECOGNIZED_SCREEN_BOUND`]; or the
+    /// moment a row held while its
     /// pane's agent starts may be due. An agent that does not report its own state is up once its
     /// idle screen stayed quiet for [`delivery::UNVERIFIED_BOOT_QUIET`], and a quiet screen
     /// publishes no further reading, so no edge would ever judge that row again (row 6 of the
@@ -1930,7 +1938,27 @@ impl SendQueueWorker {
                         .is_some()
             })
             .then_some(delivery::UNVERIFIED_BOOT_QUIET + BOOT_QUIET_MARGIN);
-        let after = scheduled.into_iter().chain(booting).min()?;
+        // A screen that reads as nothing known publishes no further reading either: the row is
+        // judged again when it reaches the bound, so the owner is told.
+        let unrecognized = rows
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.status,
+                    SendStatus::Queued {
+                        reason: QueueReason::AgentBusy | QueueReason::AgentBooting
+                    }
+                )
+            })
+            .filter_map(|row| delivery::unrecognized_due_in(&self.bus, &row.session_id))
+            .filter(|left| !left.is_zero())
+            .map(|left| left + BOOT_QUIET_MARGIN)
+            .min();
+        let after = scheduled
+            .into_iter()
+            .chain(booting)
+            .chain(unrecognized)
+            .min()?;
         Some(tokio::time::Instant::now() + after)
     }
 
