@@ -141,12 +141,12 @@ pub fn fence_until_stopped(unstopped: Vec<(String, String)>) {
     }));
 }
 
-/// A generation task started right after its pane sessions (`start_pane_sessions`, which took
-/// over the guards): each session whose pane is gone is resumed from its stored conversation
+/// Run by `start_pane_sessions` after the reconcile and before the route is installed (it took
+/// over the guards already): each session whose pane is gone is resumed from its stored conversation
 /// (into the pane's own session id, see the daemon's `role_panes`) or, failing that, started
 /// seeded from its records, so what waited for it is delivered. A live pane is left as it is. A
 /// session not resumed now is retried by its next message under the session's backoff.
-pub async fn resume_role_panes_task(
+pub async fn resume_role_panes(
     sessions: Arc<ferryx_hub::supervisor::pane_session::PaneSessions>,
 ) {
     use ferryx_hub::supervisor::pane_session::{Demand, SessionState};

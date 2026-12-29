@@ -200,6 +200,8 @@ async fn start_pane_sessions(
     if let Err(error) = route.reconcile().await {
         tracing::error!(%error, "the supervisor messages a previous hub left open were not reconciled; the route retries them as it runs");
     }
+    // Decision L: the panes the previous hub left are resumed before the route takes messages.
+    supervisor_move::resume_role_panes(Arc::clone(route.sessions())).await;
     messages::install(Some(Arc::clone(&route)));
     (launcher, route)
 }
@@ -829,9 +831,6 @@ pub async fn spawn_generation(
                 start_pane_sessions(launch, &supervisor, tools, &data_dir).await;
             tasks.push(ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(
                 Arc::clone(&messages).run(),
-            )));
-            tasks.push(ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(
-                supervisor_move::resume_role_panes_task(Arc::clone(messages.sessions())),
             )));
             installed.launcher = Some(launcher);
             installed.messages = Some(messages);
