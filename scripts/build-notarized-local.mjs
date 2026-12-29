@@ -452,18 +452,16 @@ async function buildMain({ cli, signingIdentity, repoDir, spawn, env, log, print
   }
 
   // 1c. The pinned, ed25519-signed Chromium engine payload (browser-engine-automation T1), staged
-  // for every packaged platform into src-tauri/resources/browser-engine/payload/, which
+  // for this app's platform into src-tauri/resources/browser-engine/payload/, which
   // tauri.conf.json's bundle resources copy into the app. A stale or tampered payload fails here,
   // not on a user's first run.
-  for (const platform of ["macos-aarch64", "linux-x86_64", "linux-aarch64", "windows-x86_64"]) {
-    const stageEngine = run("bun", [
-      path.join(worktree, "scripts/browser-engine/stage-engine.mjs"),
-      "--target",
-      platform,
-    ]);
-    if (stageEngine.exit !== 0) {
-      throw new Error(`stage-engine failed for ${platform}: ${stageEngine.out.slice(-2000)}`);
-    }
+  const stageEngine = run("bun", [
+    path.join(worktree, "scripts/browser-engine/stage-engine.mjs"),
+    "--target",
+    "macos-aarch64",
+  ]);
+  if (stageEngine.exit !== 0) {
+    throw new Error(`stage-engine failed: ${stageEngine.out.slice(-2000)}`);
   }
 
   // 1d. macOS ships arm64 only: assert the staged macOS engine payload holds no x86_64 slice.

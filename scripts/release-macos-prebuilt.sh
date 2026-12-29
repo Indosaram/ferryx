@@ -63,6 +63,9 @@ if [[ -z ${CARGO_BUILD_JOBS:-} ]]; then
 fi
 export CARGO_BUILD_JOBS
 echo "release-macos-prebuilt: CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" >&2
+# webrtc-audio-processing links whatever abseil pkg-config finds. Hide Homebrew's, whose dylibs no
+# user's Mac has, so it builds its bundled static copy.
+export PKG_CONFIG_LIBDIR=/usr/lib/pkgconfig
 triple=aarch64-apple-darwin
 rel="$CARGO_TARGET_DIR/$triple/release"
 
@@ -103,9 +106,7 @@ writeFileSync(process.argv[2], JSON.stringify(c));
 # so the frontend that hook would have built is built here.
 bun run --cwd ui build
 export FERRYX_ENGINE_STAGED=1
-for engine_platform in macos-aarch64 linux-x86_64 linux-aarch64 windows-x86_64; do
-  bun scripts/browser-engine/stage-engine.mjs --target "$engine_platform"
-done
+bun scripts/browser-engine/stage-engine.mjs --target macos-aarch64
 # The FerryxMic driver ships only from the verified, notarized package; without one the payload is
 # emptied and the app carries no driver (scripts/drivers/stage-mic-drivers.mjs).
 bun scripts/drivers/stage-mic-drivers.mjs --target "$triple"
@@ -138,6 +139,12 @@ dsymutil "$rd_rel/ferryx-rd-client" -o "$out/dsyms/ferryx-rd-client.dSYM"
 cp "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/ferryx-cli" "$out/release/ferryx-cli-x86_64"
 dsymutil "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/ferryx-cli" -o "$out/dsyms/ferryx-cli-x86_64.dSYM"
 cp -R "$rel/bundle/macos/Ferryx.app" "$out/bundle/macos/Ferryx.app"
+for bin in "$out"/release/* "$out/bundle/macos/Ferryx.app/Contents/MacOS/ferryx"; do
+  if otool -L "$bin" | tail -n +2 | grep -vE '^[[:space:]]+(/System/|/usr/lib/|@rpath/|@executable_path/|@loader_path/)'; then
+    echo "release-macos-prebuilt: $bin links libraries that only exist on this build host" >&2
+    exit 1
+  fi
+done
 grep -q "<string>$version</string>" "$out/bundle/macos/Ferryx.app/Contents/Info.plist"
 cp -R "src-tauri/resources/ffmpeg/payload/$triple" "$out/ffmpeg-payload/$triple"
 rm -f "$out/ffmpeg-payload/$triple/tauri.bundle.conf.json"

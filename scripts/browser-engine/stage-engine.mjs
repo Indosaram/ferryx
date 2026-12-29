@@ -11,10 +11,9 @@
  * never reaches the bundle. The bootstrap in engine_install.rs re-verifies the staged zip at
  * unpack time, so a tampered bundle resource is refused at first run as well.
  *
- * Linux ships x86_64 and aarch64 packages from one x86_64 build host, so --target accepts the
- * manifest platform keys directly and repeats (one call stages exactly one platform; the release
- * scripts stage every platform the run packages). The tauri beforeBuild hook passes the key
- * derived from TAURI_ENV_TARGET_TRIPLE (--from-env).
+ * The app only reads the payload of the platform it runs on, so each release build stages just
+ * the one it packages. --target takes manifest platform keys or cargo triples and repeats. The
+ * tauri beforeBuild hook passes the key derived from TAURI_ENV_TARGET_TRIPLE (--from-env).
  *
  *   bun scripts/browser-engine/stage-engine.mjs --target <platform> [--target ...]  e.g. macos-aarch64
  *   bun scripts/browser-engine/stage-engine.mjs --from-env               from TAURI_ENV_TARGET_TRIPLE, else host
