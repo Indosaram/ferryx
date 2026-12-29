@@ -167,6 +167,8 @@ vi.mock("./components/TerminalSplitView", () => ({ TerminalSplitView: ({ onAddTa
   onRefreshSessionIdentity: (sessionId: string, onResult: (result: import("./state/workspaceStore").LocalRecoveryAdmissionResult) => void) => () => void;
 }) => { native.reconnect = onReconnectSshSession; native.openNewShell = onOpenNewShell; native.sessions = sessions; native.refresh = onRefreshSessionIdentity; return <div>
   <output data-testid="active-tab">{layout.activeTabId}</output>
+  <div data-testid="active-pane" data-tab-id={layout.activeTabId ?? undefined}
+    data-leaf-id={(layout.activeTabId && layout.layoutsByTabId?.[layout.activeTabId]?.activeLeafId) || undefined} />
   <button onClick={() => onAddTab()}>New remote tab</button>
   <button onClick={() => { if (layout.activeTabId) onCloseTab(layout.activeTabId); }}>Close remote tab</button>
   <button onClick={() => {
@@ -500,6 +502,49 @@ describe("App SSH project lifecycle", () => {
     expect(notice.getByRole("heading")).toHaveTextContent(heading);
     expect(notice.queryByRole("button", { name: "Use here" })).toBeNull();
     expect(native.retryPairedSession).toHaveBeenCalledTimes(1);
+  });
+  it.each([
+    ["is carried to the session its machine restored the pane as", 0, false, true],
+    ["leaves the restored session to a user who took it in between", 5, false, false],
+    ["ends when the user types in the pane", 0, true, false],
+  ])("a Use here press on an SSH pane %s", async (_what, takenGeneration, types, carried) => {
+    const heldByStudio = (taken: number): import("./lib/types").PairedSessionStatus => ({ state: "disconnected", generation: 0,
+      failure: { kind: "disconnected", message: "CONTROL_CONFLICT", holder: "Studio", takeover: true, takenGeneration: taken } });
+    const statuses: Record<string, import("./lib/types").PairedSessionStatus> = {
+      "daemon-session:old": heldByStudio(0), "daemon-session:restored": heldByStudio(takenGeneration),
+    };
+    native.getTerminalRemoteStatus.mockImplementation(async (id) => ({ type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false, paired: statuses[id]! }));
+    native.retryTerminalRemoteSession.mockResolvedValue({ type: "retryRemoteSessionOk" });
+    // The machine restarted: the press names the session it replaced.
+    native.retryPairedSession.mockImplementation(async ({ backendSessionId }) => {
+      statuses[backendSessionId] = backendSessionId === "daemon-session:old"
+        ? { state: "expired", generation: 0, failure: { kind: "expired", message: "SESSION_NOT_FOUND" },
+            replacement: { sessionId: "daemon-session:restored", daemonEpoch: "8", incarnation: "life-2" } }
+        : { state: "connected", generation: 1, failure: null };
+      return { admitted: true, ownerUnavailable: false, staleTuple: false, blocked: false, affirmativeExit: false, actorIdentity: null };
+    });
+    native.spawnTerminalDetailed.mockResolvedValueOnce({ sessionId: "daemon-session:old", daemonEpoch: "7",
+      session: { sessionId: "daemon-session:old", incarnation: "life", cwd: remote.repoRoot, cols: 80, rows: 24, running: true } });
+    seed([remote]);
+    await mount();
+    native.isTauriRuntime.mockReturnValue(true);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /New Terminal/ })); });
+    const pane = () => Object.values(native.sessions)[0]!;
+    await waitFor(() => expect(pane().remoteFailure).toMatchObject({ holder: "Studio", takeover: true }));
+    const results: string[] = [];
+    const press = native.refresh as unknown as import("react").ComponentProps<typeof TerminalPane>["onRefreshSessionIdentity"];
+    await act(async () => { press!(pane().id, (result) => results.push(result.kind), undefined, true); });
+    await waitFor(() => expect(results).toEqual(["pending", "cancelled"]));
+    if (types) await act(async () => { fireEvent.keyDown(screen.getByTestId("active-pane"), { key: "a" }); });
+
+    await act(async () => { native.remoteStatusHandler!({ sessionId: "daemon-session:old", state: "expired", generation: 0,
+      failure: { kind: "expired", message: "SESSION_NOT_FOUND" }, replayGap: null }); });
+    await waitFor(() => expect(pane().backendSessionId).toBe("daemon-session:restored"));
+    if (carried) await waitFor(() => expect(pane()).toMatchObject({ remoteConnectionState: "connected", remoteFailure: null }));
+    else await waitFor(() => expect(pane().remoteFailure).toMatchObject({ takenGeneration }));
+    await waitFor(() => expect(native.retryPairedSession.mock.calls.map(([request]) => [request.backendSessionId, request.takeover])).toEqual([
+      ["daemon-session:old", true], ...(carried ? [["daemon-session:restored", true]] : []),
+    ]));
   });
   it("suppresses a cancelled SSH Retry callback and cancels when its owner tuple changes", async () => {
     seed([remote]);
