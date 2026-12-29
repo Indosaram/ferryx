@@ -51,7 +51,7 @@ describe("supervisor pane chat", () => {
     expect(sent).toHaveLength(1);
   });
 
-  it("a resend of a held message while away is not a second request", async () => {
+  it("a retry of a held message is the same request; the same text sent again is a new one", async () => {
     window.localStorage.clear();
     let away = true;
     const sent: { readonly request: { readonly requestId: string } }[] = [];
@@ -67,11 +67,13 @@ describe("supervisor pane chat", () => {
       ({ kind: "submit", requestId, target: {} as never, registryId: null, params: { text: "ship it" } as never }) as const;
     const transport = supervisorPaneTransport(client, "default");
     await transport(submit("r1"), new AbortController().signal);
-    await transport(submit("r2"), new AbortController().signal);
+    await transport(submit("r1"), new AbortController().signal);
     expect(heldMessageCount("default")).toBe(1);
+    await transport(submit("r2"), new AbortController().signal);
+    expect(heldMessageCount("default")).toBe(2);
     away = false;
     await flushHeldMessages(client);
-    expect(sent.map((op) => op.request.requestId)).toEqual(["r1"]);
+    expect(sent.map((op) => op.request.requestId).sort()).toEqual(["r1", "r2"]);
   });
 
   it("carries an old thread draft once, filed by bot so a move keeps it", () => {

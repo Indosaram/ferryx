@@ -131,9 +131,18 @@ export function useHeldRequestIds(botId: string | undefined, session: string): R
   return useMemo(() => new Set(joined === "" ? [] : joined.split("\n")), [joined]);
 }
 
+/** Drops a message held on this device before the holder has seen it. */
+export function cancelHeldMessage(client: SupervisorChatClient, requestId: string): void {
+  hold(client, heldRows(client).filter((row) => row.request.requestId !== requestId));
+}
+
 /** What a message held on this device says in place of "Sending…". */
 export function supervisorHeldBubbleText(language: Language): string {
   return FILE_COPY[language].heldBubble;
+}
+
+export function supervisorHeldCancelText(language: Language): string {
+  return FILE_COPY[language].heldCancel;
 }
 
 /** No answer from the holder: the message may be sent again under the same request id. */
@@ -164,6 +173,7 @@ const FILE_COPY = {
       "The supervisor's computer is unreachable, so new sessions can't open. Messages you send are kept here and delivered when it returns.",
     chatWaiting: "Waiting for the supervisor's computer.",
     heldBubble: "Kept on this device until the supervisor's computer answers",
+    heldCancel: "Cancel",
   },
   ko: {
     away: "수퍼바이저 컴퓨터에 연결할 수 없어 지금은 파일을 첨부할 수 없습니다. 입력한 글은 남아 있으니, 연결되면 파일을 다시 첨부하세요.",
@@ -186,6 +196,7 @@ const FILE_COPY = {
       "수퍼바이저 컴퓨터에 연결할 수 없어 새 세션을 열 수 없습니다. 보내는 메시지는 이 기기에 보관했다가 연결되면 전달합니다.",
     chatWaiting: "수퍼바이저 컴퓨터를 기다리는 중입니다.",
     heldBubble: "수퍼바이저 컴퓨터가 응답할 때까지 이 기기에 보관 중",
+    heldCancel: "취소",
   },
 } as const;
 
@@ -518,11 +529,9 @@ export function supervisorPaneTransport(client: SupervisorChatClient, session: s
       const sends = input.kind === "submit" || (input.kind === "queue" && params.action === "enqueue");
       if (unanswered(answer.error.status)) {
         if (sends) {
-          // A resend of a message already held here (same text, still waiting) keeps the held one and
-          // its request id: the holder gets it once.
-          const text = params.text ?? "";
-          const again = mine().some((row) => row.reason === undefined && row.text === text && row.request.requestId !== input.requestId);
-          if (!again) hold(client, [...heldRows(client).filter((row) => row.request.requestId !== input.requestId), { session, text, request: input }]);
+          // A retry of a held message carries its request id and replaces it; the same text sent
+          // again on purpose is a new message.
+          hold(client, [...heldRows(client).filter((row) => row.request.requestId !== input.requestId), { session, text: params.text ?? "", request: input }]);
           return data(input.kind === "queue" ? { rows: rows() } : null);
         }
         if (input.kind === "queue") return data({ rows: rows() });

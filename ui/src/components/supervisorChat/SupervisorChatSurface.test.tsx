@@ -168,6 +168,9 @@ it("a message held on this device says so in its bubble, not Sending", async () 
   await waitFor(() => expect(holder.of("submit")).toHaveLength(1));
   expect(await screen.findByTestId("user-message-sending")).toHaveTextContent("Kept on this device until the supervisor's computer answers");
   expect(screen.getByTestId("user-message-sending")).not.toHaveTextContent("Sending…");
+  fireEvent.click(screen.getByTestId("chat-held-cancel"));
+  await waitFor(() => expect(screen.queryByTestId("user-message-sending")).toBeNull());
+  expect(window.localStorage.getItem("ferryx.supervisorPane.outbox.default") ?? "[]").toBe("[]");
 });
 
 it("tells the person to update a holder that has no pane sessions instead of retrying", async () => {
