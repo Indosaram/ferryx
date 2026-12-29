@@ -527,7 +527,7 @@ export const MobileChatComposer = React.forwardRef<
             onCompositionStart={handleCompositionStart}
             onCompositionEnd={handleCompositionEnd}
             className={cn(
-              "w-full resize-none bg-transparent font-sans text-chat-foreground placeholder:text-chat-foreground-tertiary focus:outline-none focus-visible:outline-none max-h-[220px] overflow-y-auto leading-relaxed scrollbar-sleek",
+              "w-full resize-none bg-transparent font-sans text-chat-foreground placeholder:text-chat-foreground-tertiary focus:outline-none focus-visible:outline-none max-h-[min(220px,28dvh)] overflow-y-auto leading-relaxed scrollbar-sleek",
               dc.input,
             )}
           />

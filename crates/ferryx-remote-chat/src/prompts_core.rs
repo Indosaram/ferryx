@@ -80,8 +80,8 @@
 //! name-to-byte mapping lives in herdr's binary, not in the pinned JavaScript. Ferryx's writer
 //! takes bytes, so [reference_key_bytes] carries the conventional terminal encodings for the
 //! names the five families plan, and refuses a name it does not carry rather than guessing.
-//! `alt+up`/`alt+down` are the ESC-prefixed forms and `ctrl+k`/`ctrl+u` the control
-//! bytes: an integrator verifying against a live herdr should confirm those four.
+//! `alt+up`/`alt+down` are xterm's modified arrows, which OmO reads as one key, and
+//! `ctrl+k`/`ctrl+u` the control bytes.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
@@ -1352,8 +1352,10 @@ pub fn reference_key_bytes(name: &str) -> Option<&'static [u8]> {
         "tab" => b"\t",
         "shift+tab" => b"\x1b[Z",
         "backspace" => b"\x7f",
-        "alt+up" => b"\x1b\x1b[A",
-        "alt+down" => b"\x1b\x1b[B",
+        // One sequence, not ESC and an arrow: OmO reads that pair as two keys, and the arrow then
+        // recalls the last message into its input box instead of opening the form.
+        "alt+up" => b"\x1b[1;3A",
+        "alt+down" => b"\x1b[1;3B",
         "ctrl+k" => b"\x0b",
         "ctrl+u" => b"\x15",
         _ => return None,

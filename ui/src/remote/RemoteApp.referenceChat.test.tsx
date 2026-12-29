@@ -5971,7 +5971,14 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
     fireEvent.click(within(sheet).getByRole("button", { name: "Codex default" }));
 
     expect(localStorage.getItem("ferryx.mobile.preferredHarness.v1")).toBe("codex");
-    expect(harness.calls.filter((c) => c.url.includes("/api/v1/sessions") && c.method === "POST")).toHaveLength(0);
+    const starts = () => harness.calls.filter((c) => c.url.includes("/api/v1/sessions") && c.method === "POST");
+    expect(starts()).toHaveLength(0);
+
+    // The open chat keeps its agent, so the choice is confirmed and can be started from there.
+    const notice = (await screen.findByText("Your next chat uses Codex")).closest<HTMLElement>("[data-sonner-toast]")!;
+    fireEvent.click(within(notice).getByRole("button", { name: "New chat" }));
+    await waitFor(() => expect(starts()).toHaveLength(1));
+    expect(JSON.stringify(starts()[0].body)).toContain("codex");
   });
 
   it("preserves and delivers the queued first message when POST /api/v1/sessions returns a fresher epoch than cached capabilities", async () => {

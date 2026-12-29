@@ -501,7 +501,7 @@ describe("DesktopChatPane", () => {
     const bytes = new TextEncoder().encode("log");
     const file = new File([bytes], "fail.log", { type: "text/plain" });
     Object.defineProperty(file, "arrayBuffer", { value: async () => bytes.slice().buffer });
-    await act(async () => { attachFiles([file]); });
+    await act(async () => { attachFiles([file], 0); });
 
     const banner = await screen.findByTestId("chat-host-refusal");
     expect(stage).toHaveBeenCalledTimes(1);

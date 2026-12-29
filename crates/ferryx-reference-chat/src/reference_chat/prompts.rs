@@ -1966,10 +1966,10 @@ mod tests {
             reference_key_step_bytes(&ReferenceKeyStep::typed("feat/x")).unwrap(),
             b"feat/x".to_vec()
         );
-        // the key that opens a folded form is carried, and it is not the bare Up
+        // the key that opens a folded form is carried as one sequence, and it is not the bare Up
         assert_eq!(
             reference_key_bytes(REFERENCE_OMO_OPEN_FORM_KEY),
-            Some(b"\x1b\x1b[A".as_slice())
+            Some(b"\x1b[1;3A".as_slice())
         );
         assert_ne!(
             reference_key_bytes(REFERENCE_OMO_OPEN_FORM_KEY),

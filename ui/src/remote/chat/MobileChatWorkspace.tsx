@@ -1309,7 +1309,9 @@ const MobileChatWorkspaceBody: React.FC<
         onNavigate={navigateToMessage}
       />
 
-      <footer className="relative z-20 flex max-h-[50%] shrink-0 flex-col">
+      {/* With the keyboard up a phone leaves about 340px here: 60% holds the message box at its full
+          height there, buttons included. */}
+      <footer className="relative z-20 flex max-h-[60%] shrink-0 flex-col">
         <div className="relative flex min-h-0 flex-col">
           {showScrollPill && (
             <div className="absolute -top-14 right-3 z-20">

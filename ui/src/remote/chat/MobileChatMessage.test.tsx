@@ -38,6 +38,7 @@ describe("MobileChatComponents & MobileChatMessage", () => {
   it("shows a sent file by its name, never by the path the agent was given", () => {
     render(
       <MobileChatMessage
+        id="sent"
         role="user"
         content="@.ferryx-reference-chat-files/4a3f294b-a99a/icon.png What is this?"
       />,
@@ -52,6 +53,7 @@ describe("MobileChatComponents & MobileChatMessage", () => {
     const resolveImageUrl = vi.fn(() => "blob:sent-picture");
     render(
       <MobileChatMessage
+        id="sent"
         role="user"
         content="@.ferryx-reference-chat-files/4a3f294b-a99a/icon.png What is this?"
         referenceContext={{ resolveImageUrl }}
@@ -62,7 +64,7 @@ describe("MobileChatComponents & MobileChatMessage", () => {
   });
 
   it("shows a message that is only a file", () => {
-    render(<MobileChatMessage role="user" content="@.ferryx-reference-chat-files/4a3f294b-a99a/notes.txt " />);
+    render(<MobileChatMessage id="sent" role="user" content="@.ferryx-reference-chat-files/4a3f294b-a99a/notes.txt " />);
     expect(screen.getByTestId("user-message-bubble").textContent).toBe("notes.txt");
   });
 

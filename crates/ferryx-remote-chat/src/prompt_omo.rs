@@ -339,7 +339,7 @@ fn form_marker_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"\b1-9 select\b|enter save and next|\btab next question\b|\bor just type your reply\b",
+            r"\b1-9 select\b|enter save and next|\btab next question\b|\bor just type your reply\b|(?m:^\s*Ask user(?:\s+·|\s*$))",
         )
         .expect("the pinned form marker is valid")
     })
@@ -1062,6 +1062,14 @@ fn omo_form(lines: &[String], hint_index: usize) -> Option<OmoForm> {
     })
 }
 
+/// Does the form run to the end of the screen? A rule or an input box under its tab bar says the
+/// form ended there, so its missing hint was not cut off by the pane.
+fn form_fills_the_screen(lines: &[String], form: &OmoForm) -> bool {
+    lines[form.bar_end + 1..]
+        .iter()
+        .all(|line| !is_divider(line) && !empty_box_re().is_match(&clean_line(line)))
+}
+
 /// The question, its numbered options with descriptions indented under them, and the row for a
 /// typed answer, between `start` and `end`. Upstream `omoQuestionView`.
 fn omo_question_view(lines: &[String], start: usize, end: usize, cut: bool) -> OmoQuestionView {
@@ -1199,8 +1207,15 @@ fn cut_steps(
 fn parse_omo_question(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> Option<OmoCard> {
     let hint_index = find_last_index(lines, |_, index| {
         options_hint_re().is_match(&wrapped_lines(lines, index, OMO_HINT_LINES))
-    })?;
-    let form = omo_form(lines, hint_index);
+    });
+    // A pane shorter than the form shows its head only, with no hint. The session's own call then
+    // says the rest: which options follow and whether several may be chosen.
+    let cut_below = hint_index.is_none();
+    let end = hint_index.unwrap_or(lines.len());
+    let form = omo_form(lines, end);
+    if cut_below && (ask.is_none() || !form.as_ref().is_some_and(|form| form_fills_the_screen(lines, form))) {
+        return None;
+    }
     if form.as_ref().map(|form| form.reviewing).unwrap_or(false)
         || (form.is_none() && ask.is_none())
     {
@@ -1216,18 +1231,26 @@ fn parse_omo_question(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> 
     let view = omo_question_view(
         lines,
         form.as_ref().map(|form| form.bar_end + 1).unwrap_or(0),
-        hint_index,
+        end,
         form.is_none(),
     );
-    let (own_selected, own_index) = view.own?;
-    if view.rows.is_empty() && known.is_none() {
+    if view.own.is_none() && !cut_below {
         return None;
     }
-    let multi_select = options_hint_re()
-        .captures(&wrapped_lines(lines, hint_index, OMO_HINT_LINES))?
-        .get(1)?
-        .as_str()
-        == "toggle";
+    let own_selected = view.own.is_some_and(|(selected, _)| selected);
+    if view.rows.is_empty() && (known.is_none() || cut_below) {
+        return None;
+    }
+    let multi_select = match hint_index {
+        Some(hint_index) => Some(
+            options_hint_re()
+                .captures(&wrapped_lines(lines, hint_index, OMO_HINT_LINES))?
+                .get(1)?
+                .as_str()
+                == "toggle",
+        ),
+        None => None,
+    };
     let width = screen_width(lines);
     let shown_labels: Vec<String> = view
         .rows
@@ -1236,9 +1259,10 @@ fn parse_omo_question(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> 
         // as the reference's joinWrapped lead does: the card names the option, not its row.
         .map(|row| join_wrapped(&row.label, width, Some(row_prefix_re())))
         .collect();
-    let own_line = clean_line(&lines[own_index]);
     let current_answered = shown_labels.iter().any(|label| ends_with_answered(label))
-        || own_answer_typed_re().is_match(&own_line);
+        || view
+            .own
+            .is_some_and(|(_, own_index)| own_answer_typed_re().is_match(&clean_line(&lines[own_index])));
     let (index, tabs, question, options): (usize, Vec<OmoTab>, String, Vec<ReferencePromptOption>) =
         if let Some(ask) = known {
             let index = match form.as_ref() {
@@ -1246,9 +1270,12 @@ fn parse_omo_question(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> 
                 None => asked_question(&view, ask),
             }?;
             let asked = ask.questions.get(index)?;
-            // The screen must show this question's rows, numbered to its last option.
-            if asked.multi_select != multi_select
-                || view.rows.last().map(|row| row.number).unwrap_or(0) != asked.options.len()
+            // The screen must show this question's rows, numbered to its last option unless the
+            // pane ends before it.
+            let last_row = view.rows.last().map(|row| row.number).unwrap_or(0);
+            if multi_select.is_some_and(|multi_select| asked.multi_select != multi_select)
+                || last_row > asked.options.len()
+                || (last_row < asked.options.len() && !cut_below)
             {
                 return None;
             }
@@ -1275,7 +1302,7 @@ fn parse_omo_question(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> 
                     ask,
                     index,
                     current_answered,
-                    omo_answered_count(lines, own_index, hint_index),
+                    omo_answered_count(lines, view.own.map_or(end, |(_, at)| at), end),
                 ),
             };
             let options = asked
@@ -1312,6 +1339,11 @@ fn parse_omo_question(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> 
                 options,
             )
         };
+    let multi_select = multi_select.unwrap_or_else(|| {
+        known
+            .and_then(|ask| ask.questions.get(index))
+            .is_some_and(|asked| asked.multi_select)
+    });
     let highlighted = view.rows.iter().find(|row| row.selected);
     let selected_index = if own_selected {
         Some(options.len())
@@ -2060,7 +2092,7 @@ pub fn omo_card_for_screen(
     }
     candidates
         .into_iter()
-        .find(|card| prompt_tail_is_active(card.responder, screen))
+        .find(|card| prompt_tail_is_active(card.responder, !open.is_empty(), screen))
 }
 
 /// The public prompt a screen makes, for a caller that only wants the card.
@@ -2116,7 +2148,10 @@ fn omo_answer_error_message(code: ScopeErrorCode) -> String {
 /// (printed in a shell, quoted in a transcript over an input box), where an answer's keys would
 /// be typed into that program. The widget is live over the input box the same way. Upstream
 /// `promptTailIsActive`'s omo arms.
-fn prompt_tail_is_active(responder: OmoResponder, screen: &str) -> bool {
+///
+/// A short pane ends at the form's hint, with the rule and the footer below its last row. That
+/// form is live too when it was read as one of the session's own open calls (`answers_open_call`).
+fn prompt_tail_is_active(responder: OmoResponder, answers_open_call: bool, screen: &str) -> bool {
     let clean_lines: Vec<String> = screen_lines(screen)
         .iter()
         .map(String::as_str)
@@ -2133,7 +2168,8 @@ fn prompt_tail_is_active(responder: OmoResponder, screen: &str) -> bool {
         let Some(at) = find_last_index(&clean_lines, |line, index| {
             !line.is_empty() && hint.is_match(&wrapped_lines(&clean_lines, index, OMO_HINT_LINES))
         }) else {
-            return false;
+            // The one form read without its hint is the session's own question, cut by the pane.
+            return answers_open_call && responder == OmoResponder::Question;
         };
         let mut end = at;
         while end < at + OMO_HINT_LINES
@@ -2146,7 +2182,11 @@ fn prompt_tail_is_active(responder: OmoResponder, screen: &str) -> bool {
         if end >= at + OMO_HINT_LINES || end >= clean_lines.len() {
             return false;
         }
-        return footer_is_omo(&clean_lines[end + 1..]);
+        let below = &clean_lines[end + 1..];
+        let ends_the_screen = answers_open_call
+            && responder != OmoResponder::Permission
+            && below.iter().all(String::is_empty);
+        return ends_the_screen || footer_is_omo(below);
     }
     let Some(at) = find_last_index(&clean_lines, |line, index| {
         !line.is_empty() && pending_hint_re().is_match(&wrapped_lines(&clean_lines, index, 3))
@@ -2318,6 +2358,10 @@ mod tests {
     const FORM_NO_RULE: &str = include_str!("fixtures/prompt-omo/form-no-rule.screen");
     const FORM_TWO_RULES: &str = include_str!("fixtures/prompt-omo/form-two-rules.screen");
     const FORM_BOX_UNDER: &str = include_str!("fixtures/prompt-omo/form-box-under.screen");
+    const FORM_SHORT_PANE: &str = include_str!("fixtures/prompt-omo/form-short-pane.screen");
+    const ASKS_SHORT_PANE: &str = include_str!("fixtures/prompt-omo/asks-short-pane.jsonl");
+    const FORM_CUT_BELOW: &str = include_str!("fixtures/prompt-omo/form-cut-below.screen");
+    const ASKS_CUT_BELOW: &str = include_str!("fixtures/prompt-omo/asks-cut-below.jsonl");
     const FORM_LONG_FOOTER: &str = include_str!("fixtures/prompt-omo/form-long-footer.screen");
     const WIDGET_NO_BOX: &str = include_str!("fixtures/prompt-omo/widget-no-box.screen");
     const WIDGET_FAR_BOX: &str = include_str!("fixtures/prompt-omo/widget-far-box.screen");
@@ -2834,6 +2878,37 @@ mod tests {
     }
 
     #[test]
+    fn a_form_that_fills_a_short_pane_is_a_card_only_for_the_sessions_own_call() {
+        let card = card_for("omo", FORM_SHORT_PANE, ASKS_SHORT_PANE).expect("the form is a card");
+        assert_eq!(card.prompt.question, "Red or Blue?");
+        assert_eq!(card.option_plans.len(), 2);
+        assert!(
+            card_for("omo", FORM_SHORT_PANE, ASKS_NONE).is_none(),
+            "without the session's call nothing says the form is not quoted text"
+        );
+    }
+
+    #[test]
+    fn a_question_cut_off_by_a_short_pane_is_a_card_for_the_sessions_own_call() {
+        let card = card_for("omo", FORM_CUT_BELOW, ASKS_CUT_BELOW).expect("the form is a card");
+        let labels: Vec<&str> = card
+            .prompt
+            .options
+            .iter()
+            .map(|option| option.label.as_str())
+            .collect();
+        assert_eq!(labels, ["Alpha", "Beta", "Gamma"]);
+        assert_eq!(card.option_plans[2], key_steps(&["down", "down", "enter"]));
+        // The pane may end before the last option: the session's call names it.
+        let shorter = FORM_CUT_BELOW.split("   3. Gamma").next().expect("a head");
+        let card = card_for("omo", shorter, ASKS_CUT_BELOW).expect("the head is a card");
+        assert_eq!(card.prompt.options.len(), 3);
+        assert!(card_for("omo", FORM_CUT_BELOW, ASKS_NONE).is_none());
+        let answered = format!("{FORM_CUT_BELOW}{}\n❯\n", "─".repeat(80));
+        assert!(card_for("omo", &answered, ASKS_CUT_BELOW).is_none());
+    }
+
+    #[test]
     fn a_widget_without_its_input_box_is_not_a_card() {
         assert!(
             card_for("omo", WIDGET_NO_BOX, ASKS_FOLDED).is_none(),
@@ -2904,8 +2979,12 @@ mod tests {
         );
         assert!(omo_form_on_screen(WIDGET_PENDING));
         assert!(!omo_form_on_screen("hello world"));
+        assert!(
+            omo_form_on_screen(FORM_CUT_BELOW),
+            "a form cut above its hint is read by its title"
+        );
         assert!(!omo_form_on_screen(
-            &FORM_STALE.lines().take(2).collect::<Vec<_>>().join("\n")
+            &FORM_STALE.lines().skip(1).take(2).collect::<Vec<_>>().join("\n")
         ));
     }
 

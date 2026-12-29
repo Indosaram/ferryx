@@ -73,6 +73,7 @@ import {
 } from "./chat/ModelReasoningSheet";
 import {
   buildSessionAgentLaunchStartup,
+  getChatAgentLaunchCapabilities,
   isChatPermissionMode,
   LAUNCHABLE_CHAT_AGENTS,
   normalizeLaunchAgentId,
@@ -232,6 +233,7 @@ import {
 } from "./chat/MobileChatComponents";
 import {
   buildRemoteSessionCreateRequest,
+  CHAT_SESSION_ROWS,
   hostTransportUrl,
   noteTokenRotation,
   onDeviceTokenRotated,
@@ -5493,6 +5495,7 @@ export const RemoteHostConnection: React.FC<{
   /** The worktree a phone tap is opening while its tunnel is acquired; shown at once on the Session screen. */
   const [phoneOpening, setPhoneOpening] = useState<string | null>(null);
   const openPhoneSessionRef = useRef<(option: AccountWorktreeOption) => void>(() => {});
+  const mobileNewChatRef = useRef<() => void>(() => undefined);
   const openPanelSessionRef = useRef<(sessionRef: string) => void>(() => {});
   const phoneSessionLost = phoneHome && phoneNav.screen.kind === "session" && !token && !initialAccountTarget && phoneOpening === null;
   // A selection backed out of on the Session screen ("Back to Worktrees") leaves no session to
@@ -7875,7 +7878,7 @@ export const RemoteHostConnection: React.FC<{
       worktree: worktreeSlug ? { wsId: workspaceId, slug: worktreeSlug } : null,
       ...(worktreePath ? { worktreePath } : {}),
       cols: 80,
-      rows: 24,
+      rows: CHAT_SESSION_ROWS,
       inheritFromSessionId: null,
       cwdRelative: null,
       startup,
@@ -9446,6 +9449,9 @@ export const RemoteHostConnection: React.FC<{
     setViewMode("chat");
     void launchAgentChat(preferredNewChatProvider);
   };
+  // The notice after a model choice outlives the render that showed it, so its button starts the
+  // chat with the choice as it is when pressed.
+  mobileNewChatRef.current = handleMobileNewChat;
   const mobileAttention = firstWaiting
     ? {
         label: firstWaiting.label,
@@ -10777,6 +10783,16 @@ export const RemoteHostConnection: React.FC<{
                   valueId: nextModelId,
                   label: nextModelId,
                   apply: chatPage.composer.models.apply,
+                });
+              } else if (runningChatHarnessId && runningChatHarnessId !== nextHarness) {
+                // The open chat keeps its agent, so without a word the choice would look ignored.
+                const agentLabel = getChatAgentLaunchCapabilities(nextHarness)?.label ?? nextHarness;
+                toast(`Your next chat uses ${agentLabel}`, {
+                  id: "next-chat-agent",
+                  description: "This chat keeps its agent.",
+                  ...(hostSupportsAgentLaunch
+                    ? { action: { label: "New chat", onClick: () => mobileNewChatRef.current() } }
+                    : {}),
                 });
               }
             }}
