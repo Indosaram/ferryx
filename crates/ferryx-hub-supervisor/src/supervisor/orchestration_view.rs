@@ -787,6 +787,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pane_turns_count_in_a_goal_s_tokens() {
+        let pool = fixture().await;
+        let parent = "00000000-0000-0000-0000-000000000001";
+        let child = "00000000-0000-0000-0000-000000000002";
+        goal(&pool, parent, "sv-parent", "waiting_children").await;
+        goal(&pool, child, "sv-child", "ready").await;
+        sqlx::query(
+            "INSERT INTO supervisor_goal_parts(child_goal_id, parent_goal_id, part_key, position, write_scope)
+             VALUES(?, ?, 'api', 0, '[]')",
+        )
+        .bind(child)
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+        usage_limits::record_turn(&pool, "m1", Some(child), Some(40))
+            .await
+            .unwrap();
+        let listed = parents(&pool).await.unwrap();
+        assert_eq!(listed[0]["parts"][0]["tokens"], 40);
+    }
+
+    #[tokio::test]
     async fn lists_parts_under_their_parent_with_the_latest_run() {
         let pool = fixture().await;
         let parent = "00000000-0000-0000-0000-000000000001";
