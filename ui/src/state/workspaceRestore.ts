@@ -11,6 +11,7 @@ import {
 } from "../lib/sessionLifecycle";
 import { describeTerminal, getHostBootTimeMs, isTauriRuntime, listTerminalSessions, loadSession } from "../lib/tauri";
 import { resolveReplacedSessions } from "../lib/localPaneRebind";
+import { withTimeout } from "../lib/withTimeout";
 import { defaultTauriTransport } from "../lib/terminalTransport/tauriTransport";
 import { isTerminalTab, type PersistedWorkspaceSession } from "../lib/types";
 import { switchDebug } from "../lib/switchDebug";
@@ -196,10 +197,13 @@ export function prepareDiskRestoredState(
   };
 }
 
+/** How long a closed window's panes wait for one owner's answer. */
+export const OWNER_ANSWER_TIMEOUT_MS = 10_000;
+
 /** One workspace of a saved session, read against what the daemon runs now. */
 export async function readSavedWorkspace(workspaceId: string, saved: PersistedWorkspaceSession): Promise<WorkspaceState | null> {
   const [live, hostBootMs] = await Promise.all([
-    Promise.resolve().then(() => defaultListLiveBackendSessionIds()).catch((error: unknown) => {
+    withTimeout(defaultListLiveBackendSessionIds(), OWNER_ANSWER_TIMEOUT_MS, "daemon session list").catch((error: unknown) => {
       console.warn("Read a saved workspace without the daemon's sessions:", error);
       return null;
     }),

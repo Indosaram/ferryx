@@ -2313,8 +2313,10 @@ export async function clearSession(): Promise<void> {
 /** A secondary window that left a session file and will not be reopened as a window. */
 export type ClosedWindowSession = {
   label: string;
-  /** The person closed it while this app ran; an older file may name sessions long gone. */
+  /** The person closed it while this app ran. */
   closedNow: boolean;
+  /** Not the first look since the close: its panes may have been closed elsewhere meanwhile. */
+  askOwners: boolean;
 };
 
 /** The closed windows' files this window is to take over; no other window is given them meanwhile. */
@@ -2330,12 +2332,13 @@ export async function loadClosedWindowSession(label: string): Promise<PersistedW
 }
 
 /**
- * Deletes a closed secondary window's session file once its panes moved elsewhere.
+ * Deletes a closed secondary window's session file once its panes moved elsewhere, except for the
+ * workspaces in `keep`, which still wait.
  * Session save/load/clear above are already window-scoped: Tauri injects the calling window.
  */
-export async function discardWindowSession(label: string): Promise<void> {
+export async function discardWindowSession(label: string, keep: string[] = []): Promise<void> {
   if (!isTauri()) return;
-  return invokeCommand<void>('cmd_session_discard_window', { label });
+  return invokeCommand<void>('cmd_session_discard_window', { label, keep });
 }
 
 /**

@@ -121,6 +121,28 @@ describe("moving the panes of a closed window", () => {
     expect(getWorkspaceSnapshot("removed")).toBeNull();
   });
 
+  it("asks again on a retry: a pane closed since stays closed, one shown here is still saved, one asleep is kept", async () => {
+    tauriMocks.listTerminalSessions.mockResolvedValue([]);
+    const main = await openMain([{ id: "shown", backend: "b-shown" }]);
+    const closed = saved({
+      open: [{ id: "shown", backend: "b-shown" }, { id: "closed", backend: "b-closed" }],
+      other: [{ id: "closed", backend: "b-closed" }, { id: "asleep", backend: null }],
+    });
+    const options = {
+      openWorkspaceId: () => "open", projects: ["open", "other"].map((workspaceId) => ({ workspaceId, repoRoot: "/repo" })),
+      listTerminalSessions: async () => [],
+    };
+    const dispatch = (workspaceId: string, action: WorkspaceAction) => createOwnedWorkspaceAccess(workspaceId, {
+      isMounted: () => workspaceId === "open", getState: main.state, dispatch: main.dispatch,
+    }).dispatch(action);
+
+    expect((await act(() => moveClosedWindowPanes(closed, async () => null, dispatch, options))).changed).toEqual(["open"]);
+    expect(getWorkspaceSnapshot("other")).toBeNull();
+    expect((await act(() => moveClosedWindowPanes(closed, async () => null, dispatch, { ...options, keepAsleep: true }))).changed).toEqual(["open", "other"]);
+    expect(shown(main.state())).toEqual(["shown@/repo"]);
+    expect(shown(getWorkspaceSnapshot("other"))).toEqual(["asleep@/repo"]);
+  });
+
   it("still asks for a save when a retry finds the panes already shown", async () => {
     tauriMocks.listTerminalSessions.mockResolvedValue([]);
     const main = await openMain([{ id: "main", backend: "b-main" }]);

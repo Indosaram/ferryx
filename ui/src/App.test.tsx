@@ -66,7 +66,7 @@ afterAll(() => {
 import type { LayoutState, PersistedWorkspaceSession, RegisteredProject, TabPaneLayout, Worktree } from "./lib/types";
 import type { TerminalActivity } from "./lib/activity";
 import { createLayoutState } from "./state/layout";
-import { clearWorkspaceSnapshot, setWorkspaceSnapshot } from "./state/workspaceSnapshotCache";
+import { clearWorkspaceSnapshot, getWorkspaceSnapshot, setWorkspaceSnapshot } from "./state/workspaceSnapshotCache";
 
 const { saveBrowserSettings } = await import("./lib/browserSettings");
 const { saveAgentSettings } = await import("./lib/agentsSettings");
@@ -654,7 +654,7 @@ function seedSidebarBrowserTab(workspaceId: string) {
 }
 
 const { App, ensureLocalProjectsRegistered, createDesktopLocalProjectSync } = await import("./App");
-const { resetWorkspaceRestore } = await import("./state/workspaceRestore");
+const { OWNER_ANSWER_TIMEOUT_MS, resetWorkspaceRestore } = await import("./state/workspaceRestore");
 const { markStartupSettled, resetStartupSettledForTests } = await import("./state/startupSettled");
 const { clearStoredAccountSessionToken, getStoredAccount, storeAccountSessionToken } = await import("./remote/accountSession");
 const { createAccountSidebarSync, SIDEBAR_RECONNECT_MAX_MS } = await import("./lib/accountSidebarSync");
@@ -4387,12 +4387,16 @@ describe("App project workspace flow", () => {
     try {
       native.listTerminalSessions.mockResolvedValue([{ sessionId: "kept", worktreePath: "/repo/main", running: true }]);
       const file = closedWindowFile({ default: "kept", removed: "kept-elsewhere" });
-      claim.mockResolvedValueOnce([{ label: "ws-left", closedNow: false }]).mockResolvedValueOnce([{ label: "ws-left", closedNow: false }]);
+      const left = [{ label: "ws-left", closedNow: false, askOwners: true }];
+      claim.mockResolvedValueOnce(left).mockResolvedValueOnce(left);
       load.mockResolvedValueOnce(file).mockResolvedValueOnce(file);
       native.saveSession.mockRejectedValue(new Error("disk full"));
       render(<App />);
       await waitFor(() => expect(warn).toHaveBeenCalledWith("window-takeover-waiting", "ws-left", expect.anything()));
-      expect(discard).not.toHaveBeenCalled();
+      // Only the removed project leaves the file; the unsaved one stays in it.
+      await waitFor(() => expect(discard).toHaveBeenCalled());
+      expect(discard.mock.calls).toEqual([["ws-left", ["default"]]]);
+      discard.mockClear();
 
       native.saveSession.mockReset();
       native.saveSession.mockResolvedValue(undefined);
@@ -4445,7 +4449,9 @@ describe("App project workspace flow", () => {
     let register!: (project: RegisteredProject) => void;
     native.registerProject.mockReturnValue(new Promise<RegisteredProject>((resolve) => { register = resolve; }));
     native.loadSession.mockRejectedValue(new Error("disk is not ready"));
-    claim.mockResolvedValue([{ label: "ws-gone", closedNow: true }]);
+    native.listTerminalSessions.mockResolvedValue([{ sessionId: "still-running", worktreePath: "/repo/main", running: true }]);
+    claim.mockResolvedValue([{ label: "ws-gone", closedNow: true, askOwners: true }]);
+    claim.mockResolvedValueOnce([{ label: "ws-gone", closedNow: true, askOwners: false }]);
     load.mockResolvedValue(closedWindowFile({ default: "still-running" }));
     try {
       render(<App />);
@@ -4482,7 +4488,8 @@ describe("App project workspace flow", () => {
     // The start cannot read the saved tabs, so "other" is not loaded.
     native.loadSession.mockRejectedValue(new Error("disk is not ready"));
     let answer!: (sessions: never[]) => void;
-    claim.mockResolvedValue([{ label: "ws-gone", closedNow: true }]);
+    claim.mockResolvedValue([{ label: "ws-gone", closedNow: true, askOwners: true }]);
+    claim.mockResolvedValueOnce([{ label: "ws-gone", closedNow: true, askOwners: false }]);
     load.mockImplementation(async () => closedWindowFile({ other: "still-running" }));
     load.mockImplementationOnce(async () => {
       native.listTerminalSessions.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
@@ -4495,7 +4502,7 @@ describe("App project workspace flow", () => {
       await waitFor(() => expect(screen.getByText("Active project other")).toBeInTheDocument());
 
       native.loadSession.mockResolvedValue(closedWindowFile({ other: "own-pane" }));
-      native.listTerminalSessions.mockResolvedValue([]);
+      native.listTerminalSessions.mockResolvedValue([{ sessionId: "still-running", worktreePath: "/repo/main", running: true }]);
       await act(async () => { answer([]); });
       await waitFor(() => expect(warn).toHaveBeenCalledWith("window-takeover-waiting", "ws-gone", ""));
       expect(workspace.dispatchWorkspaceAction).not.toHaveBeenCalledWith(movedPane("still-running"));
@@ -4508,6 +4515,119 @@ describe("App project workspace flow", () => {
       cleanup();
       claim.mockResolvedValue([]);
       load.mockResolvedValue(null);
+      clearWorkspaceSnapshot();
+      warn.mockRestore();
+    }
+  });
+
+  /** A closed window's file as the backend keeps it; while `trimFails`, it stays whole after the save. */
+  const waitingFile = async (panes: Record<string, string>, trimFails: boolean) => {
+    const mocks = await closedWindowMocks();
+    const project = (workspaceId: string) => ({ workspaceId, repoRoot: "/repo/main" });
+    const list = (...projects: object[]) => localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([project("default"), project("other"), ...projects]));
+    const stored = { file: closedWindowFile(panes) as ReturnType<typeof closedWindowFile> | null, closedNow: true, looks: 0, trimFails };
+    list();
+    native.registerProject.mockImplementation(async ({ workspaceId, repoPath }: { workspaceId: string; repoPath: string }) => ({ workspaceId, repoRoot: repoPath }));
+    mocks.claim.mockImplementation(async () => stored.file
+      ? [{ label: "ws-gone", closedNow: stored.closedNow, askOwners: stored.looks++ > 0 }] : []);
+    mocks.load.mockImplementation(async () => {
+      // The account names the machine's project before this desktop can open it.
+      if (stored.looks === 1) list({ workspaceId: "account:machine/there", repoRoot: "" });
+      return stored.file;
+    });
+    mocks.discard.mockImplementation(async (_label: string, keep: string[] = []) => {
+      if (stored.trimFails) throw new Error("the file could not be written");
+      const kept = Object.entries(stored.file!.workspaces).filter(([workspaceId]) => keep.includes(workspaceId));
+      stored.file = kept.length > 0 ? { ...stored.file!, workspaces: Object.fromEntries(kept) } : null;
+    });
+    native.saveSession.mockClear();
+    return { ...mocks, stored, listMachineProject: () => list(project("there")) };
+  };
+  const savedBackends = (workspaceId: string) =>
+    Object.values<{ backendSessionId: string }>(native.saveSession.mock.lastCall![0].workspaces[workspaceId]?.terminalSessions ?? {})
+      .map((session) => session.backendSessionId);
+
+  it.each([["moved", false], ["moved but the file could not be shortened", true]])(
+    "keeps a pane closed that was %s while another project of its file waited", async (_, trimFails) => {
+      const { discard, stored, listMachineProject } = await waitingFile({ other: "closed-later", there: "on-machine" }, trimFails);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        render(<App />);
+        await waitFor(() => expect(discard).toHaveBeenCalledWith("ws-gone", ["there"]));
+        expect(savedBackends("other")).toEqual(["closed-later"]);
+        expect(native.saveSession.mock.invocationCallOrder[0]).toBeLessThan(discard.mock.invocationCallOrder[0]!);
+
+        // The person closes the pane; then the machine comes back.
+        stored.trimFails = false;
+        clearWorkspaceSnapshot("other");
+        native.listTerminalSessions.mockResolvedValue([{ sessionId: "on-machine", worktreePath: "/repo/main", running: true }]);
+        listMachineProject();
+        act(() => { window.dispatchEvent(new Event("focus")); });
+        await waitFor(() => expect(discard).toHaveBeenCalledWith("ws-gone"));
+        expect(getWorkspaceSnapshot("other")).toBeNull();
+        expect(savedBackends("there")).toEqual(["on-machine"]);
+        expect(stored.file).toBeNull();
+      } finally {
+        cleanup();
+        clearWorkspaceSnapshot();
+        warn.mockRestore();
+      }
+    });
+
+  it("neither loses nor doubles a pane when the app quit after saving it but before shortening the file", async () => {
+    const { discard, stored, listMachineProject } = await waitingFile({ other: "kept", there: "on-machine" }, true);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const view = render(<App />);
+      await waitFor(() => expect(discard).toHaveBeenCalledWith("ws-gone", ["there"]));
+      expect(Object.keys(stored.file!.workspaces)).toEqual(["other", "there"]);
+
+      view.unmount();
+      clearWorkspaceSnapshot();
+      resetWorkspaceRestore();
+      stored.closedNow = false;
+      stored.trimFails = false;
+      native.loadSession.mockResolvedValue(native.saveSession.mock.lastCall![0]);
+      native.listTerminalSessions.mockResolvedValue(["kept", "on-machine"].map((sessionId) => ({ sessionId, worktreePath: "/repo/main", running: true })));
+      listMachineProject();
+      render(<App />);
+      await waitFor(() => expect(discard).toHaveBeenCalledWith("ws-gone"));
+      expect(savedBackends("other")).toEqual(["kept"]);
+      expect(savedBackends("there")).toEqual(["on-machine"]);
+    } finally {
+      cleanup();
+      clearWorkspaceSnapshot();
+      warn.mockRestore();
+    }
+  });
+
+  it("moves and saves the other projects while one owner never answers", async () => {
+    const { claim, load, discard } = await closedWindowMocks();
+    const owners = await import("./state/ownerHeldSessions");
+    const ask = owners.ownerHeldSessions;
+    const silent = vi.spyOn(owners, "ownerHeldSessions").mockImplementation((workspaceId, ...rest) =>
+      workspaceId === "silent" ? new Promise(() => undefined) : ask(workspaceId, ...rest));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify(
+      ["default", "silent", "other"].map((workspaceId) => ({ workspaceId, repoRoot: "/repo/main" }))));
+    native.listTerminalSessions.mockResolvedValue([{ sessionId: "kept", worktreePath: "/repo/main", running: true }]);
+    claim.mockResolvedValueOnce([{ label: "ws-gone", closedNow: false, askOwners: true }]);
+    load.mockResolvedValueOnce(closedWindowFile({ silent: "unanswered", other: "kept" }));
+    native.saveSession.mockClear();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      render(<App />);
+      await waitFor(() => expect(native.saveSession.mock.lastCall?.[0].workspaces.other).toBeDefined());
+      expect(savedBackends("other")).toEqual(["kept"]);
+      expect(discard).not.toHaveBeenCalled();
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(OWNER_ANSWER_TIMEOUT_MS); });
+      expect(discard.mock.calls).toEqual([["ws-gone", ["silent"]]]);
+      expect(getWorkspaceSnapshot("silent")).toBeNull();
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+      silent.mockRestore();
       clearWorkspaceSnapshot();
       warn.mockRestore();
     }

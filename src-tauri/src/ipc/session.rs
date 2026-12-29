@@ -209,6 +209,18 @@ fn user_closed() -> &'static Mutex<HashSet<String>> {
     CLOSED.get_or_init(Default::default)
 }
 
+/// Closed windows' files that a window was given while this app ran.
+fn looked_at() -> &'static Mutex<HashSet<String>> {
+    static LOOKED_AT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    LOOKED_AT.get_or_init(Default::default)
+}
+
+/// Whether `label`'s file may name panes closed since it was written: always, except at the first
+/// look after its window closed.
+fn must_ask_owners(looked_at: &mut HashSet<String>, label: &str, closed_now: bool) -> bool {
+    !looked_at.insert(label.to_string()) || !closed_now
+}
+
 /// Which window takes over each closed window's file (file label, then window label).
 fn claims() -> &'static Mutex<HashMap<String, String>> {
     static CLAIMS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
@@ -257,6 +269,8 @@ pub struct ClosedWindowSession {
     label: String,
     /// Closed by the person while this app ran, not found left over from an earlier run.
     closed_now: bool,
+    /// The file alone does not tell which of its panes are still open.
+    ask_owners: bool,
 }
 
 /// Claims for the calling window the session files of closed secondary windows: those that are not
@@ -296,9 +310,13 @@ pub async fn cmd_session_claim_closed_windows<R: Runtime>(
         let waiting = closed_window_labels(&primary, &kept)?;
         Ok(claim_waiting(&mut claims().lock(), waiting, &caller, &open)
             .into_iter()
-            .map(|label| ClosedWindowSession {
-                closed_now: closed.contains(&label),
-                label,
+            .map(|label| {
+                let closed_now = closed.contains(&label);
+                ClosedWindowSession {
+                    closed_now,
+                    ask_owners: must_ask_owners(&mut looked_at().lock(), &label, closed_now),
+                    label,
+                }
             })
             .collect())
     })
@@ -322,12 +340,27 @@ pub async fn cmd_session_load_closed_window<R: Runtime>(
     run_blocking(move || load_session_from_path(&path)).await
 }
 
+/// Removes from a closed window's file every workspace not in `keep`, and the file with the last.
+fn discard_moved_workspaces(path: &Path, keep: &[String]) -> Result<(), IpcError> {
+    if !keep.is_empty() {
+        if let Some(mut session) = load_session_from_path(path)? {
+            session.workspaces.retain(|id, _| keep.contains(id));
+            if !session.workspaces.is_empty() {
+                return save_session_to_path(path, &session);
+            }
+        }
+    }
+    clear_session_from_path(path)
+}
+
 /// Deletes a closed secondary window's session file after its panes moved to another
-/// window. The primary window's file is never discarded through this path.
+/// window; the workspaces in `keep` still wait and stay in it. The primary window's file is never
+/// discarded through this path.
 #[tauri::command]
 pub async fn cmd_session_discard_window<R: Runtime>(
     app: AppHandle<R>,
     label: String,
+    keep: Vec<String>,
 ) -> Result<(), IpcError> {
     if should_skip_session_write(
         app.try_state::<crate::DemoModeState>()
@@ -343,7 +376,7 @@ pub async fn cmd_session_discard_window<R: Runtime>(
         ));
     }
     let path = get_window_session_file_path(&app, &label)?;
-    run_blocking(move || clear_session_from_path(&path)).await
+    run_blocking(move || discard_moved_workspaces(&path, &keep)).await
 }
 
 #[cfg(test)]
@@ -394,6 +427,43 @@ mod tests {
             claim_waiting(&mut claims, waiting(), "main", &open),
             waiting()
         );
+    }
+
+    #[test]
+    fn a_closed_windows_file_is_trusted_only_at_the_first_look() {
+        let mut looked_at = HashSet::new();
+        assert!(!must_ask_owners(&mut looked_at, "ws-gone", true));
+        assert!(must_ask_owners(&mut looked_at, "ws-gone", true));
+        assert!(must_ask_owners(&mut looked_at, "ws-old", false));
+    }
+
+    #[test]
+    fn discarding_moved_workspaces_keeps_the_waiting_ones_on_disk() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("session-ws-gone.json");
+        let workspace = |id: &str| {
+            let workspace = PersistedWorkspace {
+                workspace_id: id.into(),
+                repo_root: PathBuf::from("/repo"),
+                ..Default::default()
+            };
+            (id.to_string(), workspace)
+        };
+        let mut session = PersistedWorkspaceSession {
+            version: 3,
+            timestamp: 42,
+            active_workspace_id: "moved".into(),
+            workspaces: HashMap::from([workspace("moved"), workspace("waiting")]),
+            extra: HashMap::new(),
+        };
+        save_session_to_path(&path, &session).unwrap();
+
+        discard_moved_workspaces(&path, &["waiting".to_string()]).unwrap();
+        session.workspaces.remove("moved");
+        assert_eq!(load_session_from_path(&path).unwrap(), Some(session));
+
+        discard_moved_workspaces(&path, &[]).unwrap();
+        assert!(!path.exists());
     }
 
     /// An app data dir that must not be consulted.
