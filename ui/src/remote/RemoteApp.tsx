@@ -96,7 +96,9 @@ import {
   type FileReadSendOptions,
   type FileViewerTarget,
 } from "./RemoteFileViewerSheet";
-import { listedWorktreeSessions, type RemoteSidebarTarget } from "./RemoteSidebar";
+import { listedWorktreeSessions, type RemoteRolePanes, type RemoteSidebarTarget } from "./RemoteSidebar";
+import { confirmStopSupervisor, phoneSupervisorSession } from "../lib/supervisorSession";
+import { rolePaneLabel } from "../lib/rolePanes";
 import { PhoneAlertsSettings } from "../components/settings/NotificationsSection";
 import { useNotificationSettings } from "../lib/notificationSettings";
 import { useApplyAppearanceSettings } from "../lib/appearanceSettings";
@@ -5023,6 +5025,25 @@ export const RemoteHostConnection: React.FC<{
     referenceHostId: string | null;
     decisionReply: boolean;
   } | null>(null);
+  // The supervisor pane of the computer that runs the hub is pinned on the home list; the owner's
+  // Stop supervisor goes to that computer, for the bot it hosts.
+  const phoneSupervisorMachineId = phoneBots.chatHolderId ?? phoneSupervisor.host?.machineId ?? null;
+  const phoneRolePanes = useMemo<RemoteRolePanes>(() => {
+    const botId = phoneBots.bot?.id ?? null;
+    const fetchLike = phoneSupervisorMachineId ? phoneBots.fetchFor(phoneSupervisorMachineId) : null;
+    return {
+      supervisorMachineId: phoneSupervisorMachineId,
+      ...(fetchLike && botId ? {
+        onStopSupervisor: () => {
+          void (async () => {
+            if (!(await confirmStopSupervisor())) return;
+            const outcome = await phoneSupervisorSession(fetchLike, botId, "stop");
+            if (!outcome.ok) toast.error(outcome.error.message);
+          })();
+        },
+      } : {}),
+    };
+  }, [phoneBots, phoneSupervisorMachineId]);
   useEffect(() => {
     if (!supervisorFeedEnabled || !panelHostId || !panelFetch) {
       setPanelReferenceHost(null);
@@ -9007,7 +9028,7 @@ export const RemoteHostConnection: React.FC<{
     ...(tab.activity && tab.activity !== "failed" ? { activityState: tab.activity } : {}),
   }), ...sheetOnlySessions.map((session) => ({
     id: `session:${session.sessionId}`,
-    label: sessionLabel(session, model.context.worktreeLabel),
+    label: session.rolePane ? rolePaneLabel(session.rolePane) : sessionLabel(session, model.context.worktreeLabel),
     sessionId: session.sessionId,
     ...(session.agentType ? { agentType: session.agentType } : {}),
     ...(session.activityState ? { activityState: session.activityState } : {}),
@@ -9543,6 +9564,7 @@ export const RemoteHostConnection: React.FC<{
         onSelectedMachineChange={setWorktreeFilterMachineId}
       />
       <RemoteWorkspaceMirror
+        rolePanes={phoneRolePanes}
         inline
         model={effectiveModel}
         pending={pending}
@@ -10054,6 +10076,7 @@ export const RemoteHostConnection: React.FC<{
         onCancel={(id) => handleBrowserHandoffResolve(id, "cancel")}
       />
       <RemoteWorkspaceMirror
+        rolePanes={phoneRolePanes}
         model={effectiveModel}
         pending={pending}
         selectorOpen={selectorOpen}

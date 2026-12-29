@@ -1889,6 +1889,7 @@ function WorkspaceApp({
     reorderTab,
     renameTab,
     setTabPinned,
+    rolePaneMenu,
     focusPane,
     setPaneView,
     togglePaneExpanded,
@@ -8251,6 +8252,7 @@ function WorkspaceApp({
             onDetachPaneToTab={detachPaneToTab}
             onRenameTab={renameTab}
             onToggleTabPin={setTabPinned}
+            rolePanes={rolePaneMenu}
             onResetAgentState={handleResetTabAgentState}
             onMoveTabToWindow={isNativeRuntime ? handleMoveTabToWindow : undefined}
             listOtherWindows={isNativeRuntime ? handleListOtherWindows : undefined}

@@ -332,13 +332,13 @@ describe("InboxPopover", () => {
         id: "s1",
         shelf: "stage",
         title: "Approve bash",
-        promptAction: { type: "toolApproval", toolName: "bash", summary: "bun test" },
+        promptAction: { type: "askOverlay", question: "Run it?", options: ["Approve", "Deny"] },
       }),
       makeItem({
         id: "s2",
         shelf: "stage",
         title: "Approve write",
-        promptAction: { type: "toolApproval", toolName: "write", summary: "edit config" },
+        promptAction: { type: "askOverlay", question: "Run it?", options: ["Approve", "Deny"] },
       }),
       makeItem({
         id: "s3",
@@ -383,7 +383,7 @@ describe("InboxPopover", () => {
     fireEvent.click(within(stage).getAllByRole("button", { name: "Approve" })[0]!);
     await waitFor(() =>
       expect(onRespondPromptAction).toHaveBeenCalledWith(
-        { episodeId: "ep-s1", actionChoice: "approve" },
+        { episodeId: "ep-s1", actionChoice: "Approve" },
         expect.objectContaining({ sessionRef: "local:s1" }),
       ),
     );
@@ -473,7 +473,7 @@ describe("InboxPopover", () => {
         id: "s-ipc-fail",
         shelf: "stage",
         title: "Approve deploy",
-        promptAction: { type: "toolApproval", toolName: "bash", summary: "deploy" },
+        promptAction: { type: "askOverlay", question: "Run it?", options: ["Approve", "Deny"] },
       });
       setAttentionSnapshotForTests(makeSnapshot([item]));
       tauriMocks.dispatchAttentionAction.mockRejectedValueOnce(new Error("daemon disconnected"));

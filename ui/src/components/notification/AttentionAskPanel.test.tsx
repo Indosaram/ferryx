@@ -235,27 +235,16 @@ describe("AttentionAskPanel", () => {
 });
 
 describe("PromptActionControls", () => {
-  it("dispatches approve and deny for ToolApproval and PermissionOverlay", async () => {
-    const onRespond = vi.fn(async () => ({ ok: true as const }));
-    render(
-      <PromptActionControls
-        action={{ type: "toolApproval", toolName: "bash", summary: "run suite" }}
-        episodeId="ep-1"
-        sessionId="s-1"
-        onRespond={onRespond}
-      />,
-    );
-
-    expect(screen.getByText("bash")).toBeTruthy();
-    expect(screen.getByText("run suite")).toBeTruthy();
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
-    });
-    expect(onRespond).toHaveBeenCalledWith(
-      { episodeId: "ep-1", actionChoice: "approve" },
-      { sessionId: "s-1" },
-    );
-    expect(screen.getByTestId("prompt-action-resolved").textContent).toContain("approve");
+  it("offers no decision-word buttons for ToolApproval or PermissionOverlay", () => {
+    for (const action of [
+      { type: "toolApproval" as const, toolName: "bash", summary: "run suite" },
+      { type: "permissionOverlay" as const, scope: "fs:write" },
+    ]) {
+      const view = render(<PromptActionControls action={action} episodeId="ep-1" sessionId="s-1" />);
+      expect(screen.queryAllByRole("button")).toHaveLength(0);
+      expect(screen.getByTestId(`prompt-action-${action.type}`).textContent).toContain("Look at the terminal");
+      view.unmount();
+    }
   });
 
   it("renders inline choice chips for AskOverlay", async () => {
@@ -309,7 +298,7 @@ describe("PromptActionControls", () => {
     const onSettled = vi.fn();
     render(
       <PromptActionControls
-        action={{ type: "permissionOverlay", scope: "fs:write" }}
+        action={{ type: "askOverlay", question: "Write?", options: ["Deny"] }}
         episodeId="ep-settled"
         sessionId="s-4"
         onRespond={onRespond}
