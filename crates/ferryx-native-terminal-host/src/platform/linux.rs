@@ -752,9 +752,10 @@ impl LinuxCompositorTarget {
         };
         let redraw = redraw();
         // The previous handler is dropped only after the lock is released.
-        let _previous = EXPOSURES.lock().ok().and_then(|mut exposures| {
-            exposures.get_mut(&child.window)?.redraw.replace(redraw)
-        });
+        let _previous = EXPOSURES
+            .lock()
+            .ok()
+            .and_then(|mut exposures| exposures.get_mut(&child.window)?.redraw.replace(redraw));
     }
 
     /// Returns true when this call put an X11 child on screen: X11 keeps no pixels for an unmapped
@@ -991,7 +992,9 @@ mod tests {
         assert_eq!(redrawn(), 0);
         for shown in 1..=2 {
             window.show().unwrap();
-            run_until("a redraw after the window was shown", &|| redrawn() >= shown);
+            run_until("a redraw after the window was shown", &|| {
+                redrawn() >= shown
+            });
             run_pending();
             assert_eq!(redrawn(), shown, "one redraw each time the window is shown");
             if shown == 1 {
