@@ -8,7 +8,7 @@ import {
   type DesktopChatResult,
   type DesktopChatTransport,
 } from "./desktopChat";
-import { DRAFT_KEY_PREFIX } from "../remote/chat/composer/draftStorage";
+import { DRAFT_KEY_PREFIX, SUPERVISOR_HELD } from "../remote/chat/composer/draftStorage";
 import { referenceDrafts } from "../remote/chat/referenceDraft";
 import { desktopChatReply } from "./desktopChatIpc";
 import type { SupervisorChatClient } from "./supervisorChat";
@@ -55,7 +55,7 @@ export function supervisorPaneSession(session: string, agent: string | null): Te
 
 type Held = { readonly session: string; readonly text: string; readonly request: DesktopChatRequest; readonly reason?: string };
 
-const heldKey = (client: SupervisorChatClient) => `ferryx.supervisorPane.outbox.${client.botId ?? "default"}`;
+const heldKey = (client: SupervisorChatClient) => `${SUPERVISOR_HELD}${client.botId ?? "default"}`;
 const heldRows = (client: SupervisorChatClient): readonly Held[] =>
   JSON.parse(window.localStorage.getItem(heldKey(client)) ?? "[]") as Held[];
 const hold = (client: SupervisorChatClient, rows: readonly Held[]) =>

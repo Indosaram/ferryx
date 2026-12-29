@@ -23,6 +23,7 @@ import {
 } from "../../lib/supervisorPaneChat";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { setSupervisorChatLink, useSupervisorChatLink } from "../../lib/supervisorChatLink";
+import { SUPERVISOR_SERVED_BY } from "../../remote/chat/composer/draftStorage";
 import { resolveMailLanguage } from "../../mail/app/i18n/language";
 import { ChatDensityProvider } from "../../remote/chat/ChatDensityContext";
 import type { DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
@@ -66,6 +67,8 @@ export type SupervisorChatSurfaceProps = {
   /** Names the open session for chrome outside the surface. */
   readonly onTitleChange?: (title: string) => void;
   readonly voicePort?: VoiceCallPort | null;
+  /** The paired computer serving the bot; unpairing it removes the drafts and held messages. */
+  readonly hostId?: string;
   /** Set while the supervisor holder is unreachable. */
   readonly holderUnavailableReason?: string | null;
   readonly readOnly?: boolean;
@@ -104,6 +107,7 @@ export function SupervisorChatSurface({
   onThreadChange,
   onTitleChange,
   voicePort = null,
+  hostId,
   holderUnavailableReason = null,
   readOnly = false,
   feed = EMPTY_FEED,
@@ -185,6 +189,9 @@ export function SupervisorChatSurface({
 
   const current = sessions.find((session) => session.session === selected) ?? null;
   const identity = useMemo(() => supervisorPaneIdentity(client.botId), [client.botId]);
+  useEffect(() => {
+    if (hostId) window.localStorage.setItem(`${SUPERVISOR_SERVED_BY}${client.botId ?? "default"}`, hostId);
+  }, [client.botId, hostId]);
   useEffect(() => carryOldDrafts(window.localStorage, client.botId), [client.botId]);
   const transport = useMemo(() => supervisorPaneTransport(client, selected), [client, selected]);
   const agent = current?.current.agent ?? null;

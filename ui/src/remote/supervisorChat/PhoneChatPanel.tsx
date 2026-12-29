@@ -277,6 +277,7 @@ function PhoneChatView({
           ) : undefined}
           banner={banner}
           voicePort={voicePort}
+          hostId={routing.holder?.machineId ?? client.computer}
           decisionItems={decisionItems}
           readOnly={false}
           active={active}
