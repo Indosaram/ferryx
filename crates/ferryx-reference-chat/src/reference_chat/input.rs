@@ -1470,9 +1470,9 @@ mod tests {
         let clock = ManualClock::at(0);
         let target = target("sess-a");
         let payload = submit_payload("injected");
-        let calls = AtomicU64::new(0);
+        // A person types into the pane while the paste is out, before Enter is asked for.
         let authorize = || {
-            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+            if !writer.writes().is_empty() {
                 queue.observe_human_input("sess-a", b"human");
             }
             Ok(())
@@ -2579,9 +2579,10 @@ mod tests {
         let clock = ManualClock::at(0);
         let target = target("sess-a");
         let payload = submit_payload("hello");
-        let calls = AtomicU64::new(0);
+        // Authorized until the paste is out: the caller is checked before the pane is judged and
+        // before the paste, and refused at the check before Enter.
         let authorize = || {
-            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            if writer.writes().is_empty() {
                 Ok(())
             } else {
                 Err(refusal())
@@ -2708,14 +2709,18 @@ mod tests {
         let payload = submit_payload("hello");
         let calls = Arc::new(AtomicU64::new(0));
         let calls_ref = Arc::clone(&calls);
+        let pane = Arc::clone(&writer);
+        // Authorized until the paste is out, then refused at the check before Enter.
         let authorize = AsyncReferenceAuthorizer(move || {
             let calls_ref = Arc::clone(&calls_ref);
+            let pasted = !pane.writes().is_empty();
             async move {
                 tokio::task::yield_now().await;
-                if calls_ref.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Ok(())
-                } else {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                if pasted {
                     Err(refusal())
+                } else {
+                    Ok(())
                 }
             }
         });
@@ -2733,7 +2738,11 @@ mod tests {
         let outcome = queue.submit(&request, writer.as_ref(), &clock).await;
 
         assert!(outcome.is_outcome_unknown());
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "before the pane is judged, before the paste and before Enter"
+        );
         assert_eq!(
             writer.writes(),
             vec![format!("{REFERENCE_PASTE_START}hello{REFERENCE_PASTE_END}").into_bytes()]

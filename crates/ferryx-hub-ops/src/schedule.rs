@@ -1756,7 +1756,8 @@ async fn stop_recovered_panes(pool: &SqlitePool, run_ids: &[String]) -> Result<(
         crate::supervisor::pane_host::job_launcher().as_deref(),
         run_ids,
     )
-    .await? {
+    .await?
+    {
         tracing::warn!(%run_id, "the pane of a recovered cron run was not interrupted; the job's next run waits for it");
     }
     Ok(())
@@ -6858,6 +6859,7 @@ mod tests {
             use crate::supervisor::pane_host::tests::{launcher, FakeHost, TempDir};
             let serial = PANES.lock().await;
             let dir = TempDir::new("cron-panes");
+            crate::supervisor::run_queue::pane::agent_panes::serve_control(&dir.0);
             let host = std::sync::Arc::new(FakeHost::default());
             let installed = launcher(pool, &dir, std::sync::Arc::clone(&host));
             crate::supervisor::pane_host::install_jobs(Some(std::sync::Arc::new(installed)));
@@ -6942,11 +6944,12 @@ mod tests {
                 panes.answer(&run_id, finished("all good"));
                 execute_claimed_now(&pool, job).await.unwrap();
                 assert_eq!(run_row(&pool, &run_id).await.0, "succeeded");
-                let output: String = sqlx::query_scalar("SELECT output FROM cron_runs WHERE id = ?")
-                    .bind(&run_id)
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
+                let output: String =
+                    sqlx::query_scalar("SELECT output FROM cron_runs WHERE id = ?")
+                        .bind(&run_id)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
                 assert!(output.starts_with("all good"), "{output}");
                 assert_eq!(panes.host.state().launches.len(), 1);
                 assert_eq!(pane_state(&pool, &run_id).await.as_deref(), Some("closed"));
@@ -7102,11 +7105,10 @@ mod tests {
                 .execute(&pool)
                 .await
                 .unwrap();
-                panes
-                    .host
-                    .state()
-                    .panes
-                    .insert("pane-x".to_owned(), crate::supervisor::pane_host::tests::FakeHost::live_reading(None));
+                panes.host.state().panes.insert(
+                    "pane-x".to_owned(),
+                    crate::supervisor::pane_host::tests::FakeHost::live_reading(None),
+                );
                 let here = crate::cron_pin::current();
                 let recovered = recover_dead_owner_runs(&pool, Utc::now(), &here, |_| false)
                     .await
@@ -7114,7 +7116,10 @@ mod tests {
                 assert_eq!(recovered, 1);
                 assert_eq!(run_row(&pool, &run_id).await.0, "failed");
                 let interrupts = panes.host.state().interrupts.clone();
-                assert_eq!(interrupts, [("pane-x".to_owned(), format!("{run_id}:stop"))]);
+                assert_eq!(
+                    interrupts,
+                    [("pane-x".to_owned(), format!("{run_id}:stop"))]
+                );
                 assert_eq!(pane_state(&pool, &run_id).await.as_deref(), Some("kept"));
             })
             .await;
