@@ -53,7 +53,11 @@ function holderRoutes() {
         case "queue":
           return pane({ rows: QUEUED });
         case "history":
-          return pane({ source: "claude-transcript", availability: "native", generation: "g", turns: [], hasMore: false });
+          // The hub's pane page offers the follow-up queue (supervisor_pane_chat.rs), which shows the tray.
+          return pane({
+            source: "claude-transcript", availability: "native", generation: "g", turns: [], hasMore: false,
+            composer: { models: null, options: [], slashCommands: [], followUp: { queue: true, steer: true } },
+          });
         default:
           return pane(null);
       }
