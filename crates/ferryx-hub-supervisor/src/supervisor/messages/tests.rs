@@ -1623,9 +1623,14 @@ async fn channel_and_person_sessions_are_titled_by_the_names_their_messenger_sho
         )
     };
     assert_eq!(title_of(route.submit(person).await.unwrap()).await, "Alice");
-    let unnamed = route.submit(member_in("C2", "c3", MEMBER)).await.unwrap();
-    let title = title_of(unnamed).await;
-    assert!(!title.contains(':') && title.contains("C2"), "{title}");
+    // Without a name it is titled from its address, which intake writes as a session storage
+    // key (`channel_address`), never shown raw.
+    let mut unnamed = member_in("C2", "c3", MEMBER);
+    unnamed.origin.place = Place::Channel {
+        address: SessionKey::new("slack", Some("T1"), "C2", None::<String>, "").storage_key(),
+    };
+    let title = title_of(route.submit(unnamed).await.unwrap()).await;
+    assert_eq!(title, "Slack #C2");
 }
 
 #[test]

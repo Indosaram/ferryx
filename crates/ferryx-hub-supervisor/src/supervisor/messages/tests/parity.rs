@@ -458,7 +458,7 @@ async fn a_queued_message_sent_now_teaches_and_is_owed_an_answer_once() {
     assert_eq!(
         taught
             .iter()
-            .filter(|source| source.as_str() == "o2")
+            .filter(|source| source.ends_with(":o2"))
             .count(),
         1,
         "{taught:?}"
