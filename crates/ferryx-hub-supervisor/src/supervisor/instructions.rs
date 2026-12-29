@@ -126,33 +126,6 @@ pub async fn write_persona_instructions(
     .map_err(|error| HubError::message(format!("the launch instructions: {error}")))??)
 }
 
-/// The instructions of a new conversation that carries what its session knew: the file `base`
-/// ([`write_launch_instructions`] or [`write_persona_instructions`]) followed by `seed`, in a
-/// file of `session`'s own. What the session knew is read as instructions, never sent to the agent
-/// as a message, so an earlier request in it is not taken for new work.
-pub async fn write_seeded_instructions(
-    data_dir: &Path,
-    base: &Path,
-    session: &str,
-    seed: &str,
-) -> Result<PathBuf> {
-    let stem = format!(
-        "seeded-{}",
-        &crate::archive::sha256_hex(session.as_bytes())[..12]
-    );
-    let folder = data_dir.join("instructions");
-    let base = base.to_path_buf();
-    let seed = seed.to_owned();
-    Ok(crate::running_bot::spawn_blocking(move || {
-        let mut content = std::fs::read(&base)?;
-        content.extend_from_slice(b"\n\n");
-        content.extend_from_slice(seed.as_bytes());
-        write_named_by_content(&folder, &stem, &content)
-    })
-    .await
-    .map_err(|error| HubError::message(format!("the launch instructions: {error}")))??)
-}
-
 /// `<folder>/<stem>-<hash of content>.md` holding `content`. A file that holds it is left alone:
 /// an agent may have it open, and Windows refuses to replace an open file.
 fn write_named_by_content(folder: &Path, stem: &str, content: &[u8]) -> std::io::Result<PathBuf> {
