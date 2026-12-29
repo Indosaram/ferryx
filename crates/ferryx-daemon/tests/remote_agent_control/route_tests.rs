@@ -664,12 +664,17 @@ impl ReferenceRouteFixture {
     ///
     /// The command carries no trailing newline: the submit route's own separately written Enter
     /// is its only terminator, so no second Enter is left to be echoed after the marker.
+    ///
+    /// PowerShell gets .NET calls: its first cmdlet loads a module, silently, which a loaded host
+    /// takes long for.
     async fn park_pane_after_marker(&self, marker: &str) {
         let (prefix, suffix) = marker
             .split_once('_')
             .expect("the marker names a prefix and a suffix the shell joins");
         let command = if cfg!(windows) {
-            format!("Write-Output ('{prefix}_' + '{suffix}'); Start-Sleep -Seconds 100000")
+            format!(
+                "[Console]::WriteLine('{prefix}_' + '{suffix}'); [Threading.Thread]::Sleep(-1)"
+            )
         } else {
             format!("printf '{prefix}_%s\\n' '{suffix}'; sleep 100000")
         };
@@ -735,9 +740,15 @@ impl ReferenceRouteFixture {
             )
             .await;
         assert_eq!(status, 200, "submit: {body}");
-        let observed = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        // The bound is on the pane's silence, not on the whole start: a shell on a loaded host is
+        // slow to draw its prompt and the typed line, but each piece it prints shows it runs.
+        let observed = async {
             loop {
-                match watch.recv().await {
+                let next = tokio::time::timeout(std::time::Duration::from_secs(20), watch.recv());
+                let Ok(next) = next.await else {
+                    return false;
+                };
+                match next {
                     Ok(chunk) => {
                         seen.extend_from_slice(&chunk.bytes);
                         query_window.extend_from_slice(&chunk.bytes);
@@ -763,9 +774,9 @@ impl ReferenceRouteFixture {
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
                 }
             }
-        })
+        }
         .await;
-        if observed.ok() != Some(true) {
+        if !observed {
             let pane = self.pane_diagnosis().await;
             // The bytes are the one datum a count cannot carry: a query, a fragment of one, a
             // prompt and an echo of the typed line are all "some bytes and no marker".
