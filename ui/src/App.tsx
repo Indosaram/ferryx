@@ -343,7 +343,7 @@ import { clearDeletedSessions } from "./state/deletedWorktrees";
 import { moveClosedWindowPanes } from "./state/closedWindow";
 import { ensureBrowserSessionOnShow, useBrowserSessionHydration } from "./state/browserSessionHydration";
 import { markBrowserSessionFailure } from "./state/browserSessionFailures";
-import { getWorkspaceRestoreStatus, preloadWorkspaceSnapshots, useWorkspaceRestore } from "./state/workspaceRestore";
+import { getWorkspaceRestoreStatus, isWorkspaceUnread, preloadWorkspaceSnapshots, useWorkspaceRestore } from "./state/workspaceRestore";
 import { clearHmrWorkspaceState, getHmrWorkspaceState } from "./state/hmrWorkspaceState";
 import { clearWorkspaceSnapshot, getWorkspaceSnapshot, listWorkspaceSnapshots, setSavedSessionUnread, subscribeWorkspaceSnapshots } from "./state/workspaceSnapshotCache";
 import { createOwnedWorkspaceAccess } from "./state/workspaceOwnerAccess";
@@ -5825,11 +5825,13 @@ function WorkspaceApp({
   // them. The primary window looks at start, and every close tells one window to look again
   // (`window_sessions_orphaned`). The event's ids cover what no file holds: the primary window's
   // sessions and a pane opened just before the close.
+  const startupSettled = useStartupSettled().settled;
   const [takeoverRequest, setTakeoverRequest] = useState(() => (isPrimary ? 1 : 0));
   const [takeoverDone, setTakeoverDone] = useState(0);
   const takenRequestRef = useRef(0);
   const takingOverRef = useRef(false);
   const takeoverWaitingRef = useRef(false);
+  const waitsForRestoreRef = useRef(false);
   const orphanedSessionIdsRef = useRef<string[]>([]);
   const retryTakeover = useCallback(() => {
     if (takeoverWaitingRef.current) setTakeoverRequest((request) => request + 1);
@@ -5843,7 +5845,10 @@ function WorkspaceApp({
       orphanedSessionIdsRef.current.push(...sessionIds);
       setTakeoverRequest((request) => request + 1);
     }).then((stop) => {
-      if (disposed) stop(); else unlisten = stop;
+      if (disposed) return stop();
+      unlisten = stop;
+      // A window closed before this one listened may have left it a file; the primary looks anyway.
+      setTakeoverRequest((request) => Math.max(request, 1));
     });
     // An owner that could not answer may answer by now.
     window.addEventListener("focus", retryTakeover);
@@ -5859,9 +5864,15 @@ function WorkspaceApp({
   }, [isNativeRuntime, retryTakeover]);
   useEffect(retryTakeover, [accountProjects.ownProjects, accountProjects.projects, retryTakeover]);
   useEffect(() => {
+    if (!waitsForRestoreRef.current || isWorkspaceUnread(activeProject.workspaceId)) return;
+    waitsForRestoreRef.current = false;
+    retryTakeover();
+  }, [activeProject.workspaceId, retryTakeover, workspaceRestoreStatus]);
+  useEffect(() => {
     if (!isNativeRuntime || takingOverRef.current || takenRequestRef.current === takeoverRequest) return;
-    // Panes added before the open project's own tabs are restored would take their place.
-    if (projects.length > 0 && (workspaceRestoreStatus === "idle" || workspaceRestoreStatus === "loading")) return;
+    // The open project restores first. One that cannot open now (its machine is offline, or its
+    // registration failed) stays idle, and must not hold back the panes of the other projects.
+    if (projects.length > 0 && (workspaceRestoreStatus === "loading" || (workspaceRestoreStatus === "idle" && !startupSettled))) return;
     takingOverRef.current = true;
     takenRequestRef.current = takeoverRequest;
     takeoverWaitingRef.current = false;
@@ -5877,6 +5888,12 @@ function WorkspaceApp({
       if (!saved) return void toast.warning("The terminals of a closed window could not be read.");
       const account = accountProjectsRef.current;
       if (accountDocumentIsSource() && account.ownProjects === null) return wait(label);
+      // Panes added before the open project's own tabs are read would take their place.
+      const open = activeProjectRef.current.workspaceId;
+      if (saved.workspaces[open] && isWorkspaceUnread(open)) {
+        waitsForRestoreRef.current = true;
+        return wait(label);
+      }
       // The stored list, not this window's copy: another window may have removed a project.
       const registered = account.active && account.projects ? account.projects : loadProjects();
       const project = (workspaceId: string) => registered.find((candidate) => candidate.workspaceId === workspaceId);
@@ -5917,7 +5934,7 @@ function WorkspaceApp({
         takingOverRef.current = false;
         setTakeoverDone((done) => done + 1);
       });
-  }, [addLocalProject, dispatchToWorkspace, isNativeRuntime, persistSessionStrict, projects.length, takeoverDone, takeoverRequest, workspaceRestoreStatus]);
+  }, [addLocalProject, dispatchToWorkspace, isNativeRuntime, persistSessionStrict, projects.length, startupSettled, takeoverDone, takeoverRequest, workspaceRestoreStatus]);
 
   // "Move to Window": the backend flips ownership and tells the target to adopt; only after it
   // answers does this window drop the tab. The daemon session is never closed here.
@@ -7711,7 +7728,6 @@ function WorkspaceApp({
     } else if (!activeWorktree && (runtimeError || (pairedTerminalsUnavailable && pairedInventoryFailed))) markStartupSettled("boot-error");
   }, [activeRemoteHost, activeWorktree, pairedInventoryFailed, pairedTerminalsUnavailable, projects.length, runtimeError, workspaceRestoreStatus]);
 
-  const startupSettled = useStartupSettled().settled;
   const summonBinding = useMemo(
     () => summonAccelerator(resolvedShortcuts(shortcutOverrides, shortcutPreset).find((s) => s.id === "global.summonFerryx")?.binding),
     [shortcutOverrides, shortcutPreset],

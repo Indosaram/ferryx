@@ -5,7 +5,7 @@ import type { PersistedWorkspaceSession, RegisteredProject, TerminalSession, Ter
 import { createLayoutState } from "./layout";
 import { isRecordedEnded, ownerHeldSessions } from "./ownerHeldSessions";
 import { canonicalPath, shownPanes, type ShownPane } from "./shownPanes";
-import { prepareDiskRestoredState, readSavedWorkspace } from "./workspaceRestore";
+import { isWorkspaceUnread, prepareDiskRestoredState, readSavedWorkspace } from "./workspaceRestore";
 import { getWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
 import { wakeLocalSessionRecovery, type WorkspaceAction, type WorkspaceState } from "./workspaceStore";
 
@@ -103,10 +103,11 @@ export async function moveClosedWindowPanes(
     if (open.length > 0) found.push({ workspaceId, saved, open });
   }
   for (const { workspaceId, saved, open } of found) {
-    if (!getWorkspaceSnapshot(workspaceId)) {
+    if (!getWorkspaceSnapshot(workspaceId) || isWorkspaceUnread(workspaceId)) {
       const own = await loadOwn();
       const ownState = own ? await readSavedWorkspace(workspaceId, own) : null;
-      if (!getWorkspaceSnapshot(workspaceId)) {
+      const here = getWorkspaceSnapshot(workspaceId);
+      if (!here || (ownState && isWorkspaceUnread(workspaceId))) {
         setWorkspaceSnapshot(workspaceId, ownState ? prepareDiskRestoredState(workspaceId, ownState)
           : { ...saved, workspaceId, sessions: {}, layout: createLayoutState(), worktreeLayouts: {}, activityBySessionId: {} });
       }

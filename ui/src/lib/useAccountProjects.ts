@@ -231,8 +231,16 @@ export function useAccountProjects(
   useEffect(() => {
     if (!accountId || self) return;
     let cancelled = false;
-    selfMachineId().then((machineId) => { if (!cancelled) setSelf(machineId); }, () => undefined);
-    return () => { cancelled = true; };
+    const read = () => {
+      selfMachineId().then((machineId) => { if (!cancelled) setSelf(machineId); }, () => undefined);
+    };
+    read();
+    // A daemon that could not say at start may say it now.
+    window.addEventListener("focus", read);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", read);
+    };
   }, [accountId, self]);
   useEffect(() => forgetSelfMachineId, []);
   // Asked again whenever the account or machine changes: the daemon may have been replaced since.
@@ -418,6 +426,8 @@ export function useAccountProjects(
     // Every self entry missing from the local list reads the same catalog: one daemon call a pass.
     const catalog = identity.catalogOnce();
     let ownResolved = true;
+    // This machine's own list could not be read: ask again when the window is next used.
+    const readAgain = () => bumpIdentity();
     void Promise.all(entries.map((entry) =>
       identity.projectFromAccountEntry(entry, self, remoteState, snapshot.revision, catalog).catch((): AccountProjectResolution => {
         if (entry.machineId === self) ownResolved = false;
@@ -426,11 +436,15 @@ export function useAccountProjects(
     )).then((rows) => {
       if (cancelled) return;
       if (rows.some((row) => isAccountProjectPlaceholder(row) && (row.unavailable === "notRead" || row.unavailable === "serviceTooOld"))) ownResolved = false;
+      if (!ownResolved) window.addEventListener("focus", readAgain);
       const next = new Map(entries.map((entry, index) => [entry.key, rows[index]] as const));
       setResolved((previous) => previous?.accountId === accountId && previous.ownResolved === ownResolved &&
         JSON.stringify([...previous.rows]) === JSON.stringify([...next]) ? previous : { accountId, rows: next, ownResolved });
     });
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", readAgain);
+    };
   }, [accountId, document, identity, identityVersion, imported, localProjects, remoteState, self, snapshot.revision]);
 
   const stableProjects = useRef<{ json: string; value: RegisteredProject[] } | null>(null);

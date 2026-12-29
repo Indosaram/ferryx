@@ -52,6 +52,17 @@ export function getWorkspaceRestoreStatus(workspaceId: string): WorkspaceRestore
   return restoreStatusByWorkspace.get(workspaceId) ?? "idle";
 }
 
+/**
+ * Whether this window holds none of a workspace's tabs because its saved ones were not read yet: the
+ * start could not read them, or the project was opened while its registration fails or its machine is
+ * offline. The restore keeps a layout that has tabs, so tabs added now would replace the saved ones.
+ */
+export function isWorkspaceUnread(workspaceId: string): boolean {
+  if (getWorkspaceRestoreStatus(workspaceId) === "restored" || preloadedRestoreStateByWorkspace.has(workspaceId)) return false;
+  const here = getWorkspaceSnapshot(workspaceId);
+  return !here || !hasAnyTabs(here);
+}
+
 export function setWorkspaceRestoreStatus(workspaceId: string, status: WorkspaceRestoreStatus): void {
   if (getWorkspaceRestoreStatus(workspaceId) === status) return;
   restoreStatusByWorkspace.set(workspaceId, status);

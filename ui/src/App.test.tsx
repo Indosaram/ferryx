@@ -655,6 +655,7 @@ function seedSidebarBrowserTab(workspaceId: string) {
 
 const { App, ensureLocalProjectsRegistered, createDesktopLocalProjectSync } = await import("./App");
 const { resetWorkspaceRestore } = await import("./state/workspaceRestore");
+const { markStartupSettled, resetStartupSettledForTests } = await import("./state/startupSettled");
 const { clearStoredAccountSessionToken, getStoredAccount, storeAccountSessionToken } = await import("./remote/accountSession");
 const { createAccountSidebarSync, SIDEBAR_RECONNECT_MAX_MS } = await import("./lib/accountSidebarSync");
 const { desktopAccountProjectIdentityDependencies } = await import("./lib/accountProjectIdentity");
@@ -4406,6 +4407,78 @@ describe("App project workspace flow", () => {
       native.saveSession.mockResolvedValue(undefined);
       warn.mockRestore();
       error.mockRestore();
+    }
+  });
+
+  it("takes over another project's panes while the open project cannot be registered", async () => {
+    const { claim, load, discard } = await closedWindowMocks();
+    resetStartupSettledForTests({ reveal: async () => undefined, scheduleFrame: () => undefined });
+    localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([
+      { workspaceId: "default", repoRoot: "/repo/main" }, { workspaceId: "other", repoRoot: "/repo/main" },
+    ]));
+    native.registerProject.mockImplementation(async ({ workspaceId }: { workspaceId: string }) => {
+      if (workspaceId === "default") throw new Error("missing volume");
+      return { workspaceId, repoRoot: "/repo/main" };
+    });
+    claim.mockResolvedValueOnce([{ label: "ws-gone", closedNow: true }]);
+    load.mockResolvedValueOnce(closedWindowFile({ other: "still-running" }));
+    native.saveSession.mockClear();
+    try {
+      render(<App />);
+      await waitFor(() => expect(native.registerProject).toHaveBeenCalledWith({ workspaceId: "default", repoPath: "/repo/main" }));
+      expect(claim).not.toHaveBeenCalled();
+      act(() => { markStartupSettled("deadline"); });
+
+      await waitFor(() => expect(discard).toHaveBeenCalledWith("ws-gone"));
+      expect(JSON.stringify(native.saveSession.mock.lastCall?.[0].workspaces.other)).toContain("still-running");
+    } finally {
+      cleanup();
+      clearWorkspaceSnapshot("other");
+      resetStartupSettledForTests();
+    }
+  });
+
+  it("leaves a closed window's file alone until the open project's own tabs were read", async () => {
+    const { claim, load, discard } = await closedWindowMocks();
+    resetStartupSettledForTests({ reveal: async () => undefined, scheduleFrame: () => undefined });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    let register!: (project: RegisteredProject) => void;
+    native.registerProject.mockReturnValue(new Promise<RegisteredProject>((resolve) => { register = resolve; }));
+    native.loadSession.mockRejectedValue(new Error("disk is not ready"));
+    claim.mockResolvedValue([{ label: "ws-gone", closedNow: true }]);
+    load.mockResolvedValue(closedWindowFile({ default: "still-running" }));
+    try {
+      render(<App />);
+      await waitFor(() => expect(native.registerProject).toHaveBeenCalled());
+      act(() => { markStartupSettled("deadline"); });
+      await waitFor(() => expect(warn).toHaveBeenCalledWith("window-takeover-waiting", "ws-gone", ""));
+      expect(workspace.dispatchWorkspaceAction).not.toHaveBeenCalledWith(movedPane("still-running"));
+      expect(discard).not.toHaveBeenCalled();
+
+      native.loadSession.mockResolvedValue(null);
+      await act(async () => { register({ workspaceId: "default", repoRoot: "/repo/main" }); });
+      await waitFor(() => expect(discard).toHaveBeenCalledWith("ws-gone"));
+      expect(workspace.dispatchWorkspaceAction).toHaveBeenCalledWith(movedPane("still-running"));
+    } finally {
+      cleanup();
+      claim.mockResolvedValue([]);
+      load.mockResolvedValue(null);
+      clearWorkspaceSnapshot();
+      resetStartupSettledForTests();
+      warn.mockRestore();
+    }
+  });
+
+  it("looks for closed windows' files from a secondary window once it listens for closes", async () => {
+    const { claim } = await closedWindowMocks();
+    const url = window.location.href;
+    window.history.replaceState(null, "", "?window=ws-late");
+    try {
+      render(<App />);
+      await waitFor(() => expect(claim).toHaveBeenCalled());
+    } finally {
+      cleanup();
+      window.history.replaceState(null, "", url);
     }
   });
 
