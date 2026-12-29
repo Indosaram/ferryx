@@ -806,6 +806,30 @@ async fn guard_waits_in_a_row_back_off_and_the_owner_is_told_once() {
     assert!(tell().await.unwrap(), "the owner hears of it");
     assert!(!tell().await.unwrap(), "once");
 
+    // m6: a goal cancelled after its waits no longer keeps the stall: it is forgotten, so a later
+    // outage is told again. Reopened for the rest of this test.
+    let set_state = |state: &'static str| {
+        let (pool, goal) = (f.pool.clone(), goal.clone());
+        async move {
+            sqlx::query("UPDATE supervisor_goals SET run_state = ? WHERE goal_id = ?")
+                .bind(state)
+                .bind(&goal)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    set_state("cancelled").await;
+    assert_eq!(
+        ferryx_hub_engine::supervisor::run_queue::guard_stalled(&f.pool)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(!tell().await.unwrap(), "nothing to tell; the told mark is cleared");
+    set_state("ready").await;
+    assert!(tell().await.unwrap(), "the stall is told again");
+
     // Past the longer pause the goal is tried again.
     sqlx::query("UPDATE supervisor_goal_runs SET ended_at = ? WHERE run_id = 'waited-3'")
         .bind(ended(60))

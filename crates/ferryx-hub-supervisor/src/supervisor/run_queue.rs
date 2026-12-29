@@ -261,8 +261,12 @@ pub(super) fn guard_paused(failure: Option<&str>, ended_at: Option<&str>, streak
 /// The goals whose newest runs are at least [`GUARD_TELL_AFTER`] guard waits in a row: work that
 /// cannot start because no command guard can be armed, the guard's last refusal with it.
 pub async fn guard_stalled(pool: &SqlitePool) -> Result<Option<String>, SupervisorError> {
+    // Only goals still open: a goal that ended or was cancelled after its waits no longer keeps
+    // the stall true, so a later real outage is told again (m6).
     let waiting: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT goal_id FROM supervisor_goal_runs WHERE instr(failure, ?) = 1",
+        "SELECT DISTINCT r.goal_id FROM supervisor_goal_runs r
+           JOIN supervisor_goals g ON g.goal_id = r.goal_id
+          WHERE instr(r.failure, ?) = 1 AND g.run_state NOT IN ('completed', 'cancelled')",
     )
     .bind(GUARD_WAIT)
     .fetch_all(pool)

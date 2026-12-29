@@ -700,14 +700,22 @@ pub async fn pane_status(
             fallback: None,
         });
     };
-    let session: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT state, last_error FROM supervisor_pane_sessions WHERE session = ?")
-            .bind(super::pane_session::DEFAULT_SESSION)
-            .fetch_optional(pool)
-            .await?;
+    let session: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT state, last_error, updated_at FROM supervisor_pane_sessions WHERE session = ?",
+    )
+    .bind(super::pane_session::DEFAULT_SESSION)
+    .fetch_optional(pool)
+    .await?;
     let (available, reason) = match session {
-        Some((state, last_error)) => match state.as_str() {
+        Some((state, last_error, updated_at)) => match state.as_str() {
             "failing" | "refused" => (false, last_error),
+            "starting" if start_overdue(updated_at.as_deref(), chrono::Utc::now()) => (
+                false,
+                Some(format!(
+                    "the supervisor's pane has not started within {} seconds",
+                    START_BOUND.num_seconds()
+                )),
+            ),
             _ => (true, None),
         },
         None => {
@@ -736,6 +744,18 @@ pub async fn pane_status(
         reason,
         fallback: settings.fallback.map(|choice| choice.harness),
     })
+}
+
+/// How long the owner's pane may stay `starting` before the core reads as not ready (MINOR 14):
+/// a launch that hangs must not read ready for ever.
+const START_BOUND: chrono::Duration = chrono::Duration::seconds(120);
+
+/// Whether a session `starting` since `since` is past [`START_BOUND`] at `now`. A time that
+/// cannot be read counts as overdue: nothing proves the start is still under way.
+fn start_overdue(since: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> bool {
+    since
+        .and_then(|since| chrono::DateTime::parse_from_rfc3339(since).ok())
+        .is_none_or(|since| now.signed_duration_since(since) > START_BOUND)
 }
 
 static CORE: BotSlot<Arc<AgentCore>> = BotSlot::new();
@@ -1135,6 +1155,39 @@ mod tests {
 
         let status = pane_status(&pool, None).await.unwrap();
         assert!(!status.available, "no pane host in this hub");
+    }
+
+    /// MINOR 14: a launch that hangs in `starting` reads not ready with the reason once past the
+    /// bound; a fresh start still reads ready.
+    #[tokio::test]
+    async fn a_pane_stuck_starting_reads_not_ready_after_the_bound() {
+        let pool = crate::storage::memory().await.unwrap();
+        save_settings(&pool, &only("omo-compatible")).await.unwrap();
+        owner_session_in(&pool, "starting", None).await;
+        let at = |age: i64| {
+            (chrono::Utc::now() - chrono::Duration::seconds(age))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        };
+        let set = |since: String| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query("UPDATE supervisor_pane_sessions SET updated_at = ? WHERE session = ?")
+                    .bind(since)
+                    .bind(crate::supervisor::pane_session::DEFAULT_SESSION)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        };
+        set(at(5)).await;
+        assert!(pane_status(&pool, None).await.unwrap().available);
+        set(at(600)).await;
+        let status = pane_status(&pool, None).await.unwrap();
+        assert!(!status.available);
+        assert!(
+            status.reason.as_deref().is_some_and(|reason| reason.contains("not started")),
+            "{status:?}"
+        );
     }
 
     #[tokio::test]

@@ -1147,6 +1147,45 @@ fn hub_folder_root(
 }
 
 /// The private agent folder of `launch` (B2-2), when it runs maho for someone else.
+/// The panes this hub process launched with a private agent folder, by daemon session id: only
+/// their close syncs the logins. A pane launched by an earlier hub process is not here; its
+/// login changes still reach the owner through the folder watcher and the next launch's sync.
+mod private_panes {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock, PoisonError};
+
+    fn panes() -> &'static Mutex<HashSet<String>> {
+        static PANES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+        PANES.get_or_init(Mutex::default)
+    }
+
+    pub(super) fn launched(session_id: &str) {
+        panes()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(session_id.to_owned());
+    }
+
+    /// Whether `session_id` was such a pane; it is one no longer.
+    pub(super) fn closed(session_id: &str) -> bool {
+        panes()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(session_id)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn only_a_pane_launched_with_a_private_folder_syncs_at_its_close_once() {
+            super::launched("pane-private");
+            assert!(!super::closed("pane-owner"), "an owner pane never syncs");
+            assert!(super::closed("pane-private"));
+            assert!(!super::closed("pane-private"), "a second close syncs nothing");
+        }
+    }
+}
+
 fn private_agent(
     launch: &ferryx_hub::supervisor::pane_host::PaneLaunch,
 ) -> Option<super::agent_home::PrivateAgent> {
@@ -1472,9 +1511,9 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
                 format!("{} is not installed on this computer", spec.display_name),
             ));
         }
-        if launch.memory.runs_for_others()
-            && launch.agent == ferryx_hub::supervisor::pane_host::MEMORY_AGENT
-        {
+        let private_pane = launch.memory.runs_for_others()
+            && launch.agent == ferryx_hub::supervisor::pane_host::MEMORY_AGENT;
+        if private_pane {
             // Never started on the owner's own agent folder: without its private one it does
             // not start at all.
             let private = private_agent(launch).ok_or_else(|| {
@@ -1555,6 +1594,9 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
                 )
             })?
             .to_owned();
+        if private_pane {
+            private_panes::launched(&session_id);
+        }
         Ok(LaunchedPane {
             session_id,
             agent: launch.agent.clone(),
@@ -1805,7 +1847,11 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
             .close_terminal_for(session_id, purpose)
             .await
             .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?;
-        // A login a pane for others refreshed in its last moments reaches the owner.
+        // A login a pane for others refreshed in its last moments reaches the owner. Only such a
+        // pane: any other close never waits on the owner's auth.json lock.
+        if !private_panes::closed(session_id) {
+            return Ok(());
+        }
         if let Some(owner) = ferryx_hub::meta::supervisor::agent_dir() {
             let _ = ferryx_foundation::blocking::run_blocking(move || {
                 super::agent_login::sync_all(&owner);
