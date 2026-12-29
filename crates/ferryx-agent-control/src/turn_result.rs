@@ -2087,6 +2087,12 @@ mod tests {
             mhc_verdict("g1-bg", 0, &interim, 36),
             finished("The command is running in the background as bash_1.\n\nG1-BG-DONE")
         );
+        let TurnVerdict::Settle(TurnResult::Finished { text, .. }) =
+            mhc_verdict("g1-bg", 0, &interim, 36)
+        else {
+            panic!("g1-bg settles");
+        };
+        assert!(text.ends_with("\n\nG1-BG-DONE"), "the answer stays the reply to its notice");
     }
 
     #[test]
