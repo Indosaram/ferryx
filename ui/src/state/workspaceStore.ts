@@ -873,11 +873,11 @@ export type PendingLaneLifecycle = {
   action: LaneLifecycleAction;
   until?: string | null;
   /**
-   * The row's state before this change, recorded for diagnosis only: a cancel keeps the newer
-   * server frame instead of restoring this.
+   * The row's state before this change. While the row still has it, the write carries the row's
+   * newest revision. A cancel keeps the newer server frame instead of restoring this.
    */
   previous: LaneLifecycleState | null;
-  /** The revision the write will carry, so a raced window is refused by the server. */
+  /** The revision the write carries once the row's state changed, so the server refuses it. */
   previousRevision: number;
   /** Epoch ms when the window closes and the server write happens. */
   expiresAt: number;
@@ -3857,6 +3857,11 @@ function useWorkspaceStoreCore({
       laneUndoTimersRef.current.delete(worktreeKey);
       const pending = stateRef.current.lanePending?.[worktreeKey];
       if (!pending) return;
+      // A drag inside the undo window moves the row's revision without changing its state.
+      const { laneLifecycle, laneRevisions } = stateRef.current;
+      const expectedRevision = (laneLifecycle?.[worktreeKey] ?? "active") === (pending.previous ?? "active")
+        ? laneRevisions?.[worktreeKey] ?? pending.previousRevision
+        : pending.previousRevision;
       const transport = declaredLaneLifecycleTransport();
       if (!transport) {
         dispatch({ type: "CANCEL_LANE_LIFECYCLE", worktreeKey });
@@ -3870,7 +3875,7 @@ function useWorkspaceStoreCore({
           action: pending.action,
           ...(pending.action === "pin" ? { pinned: true } : {}),
           until: pending.until ?? null,
-          expectedRevision: pending.previousRevision,
+          expectedRevision,
         });
         dispatch({
           type: "COMMIT_LANE_LIFECYCLE",
