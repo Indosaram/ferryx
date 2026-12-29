@@ -7257,7 +7257,7 @@ export const RemoteHostConnection: React.FC<{
     if (!target) return;
     referenceDrafts.end(target);
     setChatComposerNotice(null);
-    setChatWarnings((prev) => prev.filter((warning) => warning !== CHAT_OUTCOME_UNKNOWN_WARNING && warning !== CHAT_QUEUE_BUSY_WARNING));
+    setChatWarnings((prev) => prev.filter((warning) => warning !== CHAT_OUTCOME_UNKNOWN_WARNING));
   }, []);
 
   /** Hold a message the prompt's menu cannot take, for the user to send later. */
@@ -8434,7 +8434,7 @@ export const RemoteHostConnection: React.FC<{
   );
   // A chat push opens its thread in the chat panel of whichever surface is in use.
   const chatThreadId = decisionFocus.focus?.panel === "chat" ? (decisionFocus.focus.threadId ?? null) : null;
-  const supervisorSettings = panelFetch ? <PhoneSupervisorSettings key={servingKey} fetchLike={panelFetch} /> : null;
+  const supervisorSettings = panelFetch ? <PhoneSupervisorSettings key={JSON.stringify([phoneBots.scope, panelHostId])} fetchLike={panelFetch} /> : null;
   const panelBody = (
     <WidePanel
       // Keyed by the shown bot: nothing typed or read for another one survives a switch.
