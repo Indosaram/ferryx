@@ -650,12 +650,64 @@ async fn loopback_relay_round_trips_agent_control_list_send_and_read() {
         };
         assert_eq!(read["session"]["sessionId"], session.target.session_id);
 
+        // The success half: once an agent runs in the pane (its own report says so and it reads
+        // idle), the same send crosses the relay, is accepted, and is audited under the device.
+        fixture
+            .host
+            .session_service()
+            .publish_agent_state_for_test(AgentState {
+                session_id: session.target.session_id.clone(),
+                state: "idle".into(),
+                agent: Some("claude".into()),
+                provider_session: None,
+                detail: None,
+                origin: AgentStateOrigin::Agent,
+                outcome: None,
+                kind: None,
+            });
+        crate::test_support::read_as_idle_agent(
+            &fixture.host_state.agent_events,
+            &session.target.session_id,
+        );
+        let sent = machine_client
+            .execute(
+                &fixture.paired_service,
+                OperationRequest {
+                    host_id: host_view.host_id.clone(),
+                    generation: host_view.generation,
+                    operation: Operation::AgentControl {
+                        op: ferryx_agent_control_proto::AgentControlOp::Send {
+                            expected_conversation_id: None,
+                            session_id: session.target.session_id.clone(),
+                            text: "echo ferryx-agent-control".into(),
+                            request_id: Some("relay-agent-send-2".into()),
+                        },
+                        fence: None,
+                    },
+                },
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("agent send to a running agent: {error:?}"))?;
+        match sent.result {
+            OperationResult::AgentControl(value) => {
+                assert_eq!(value["receipt"]["stage"], "accepted", "{value}");
+            }
+            other => anyhow::bail!("expected agent send, got {other:?}"),
+        }
+
         let audit = fixture.host_state.agent_control_audit.recent();
         assert!(
             audit.iter().any(|record| record.op == "send"
                 && record.device_id != "owner"
                 && record.code == "UNSUPPORTED"),
             "the refused remote send is audited with the paired device id: {audit:?}"
+        );
+        assert!(
+            audit.iter().any(|record| record.op == "send"
+                && record.device_id != "owner"
+                && record.code == "OK"
+                && record.request_id.as_deref() == Some("relay-agent-send-2")),
+            "the accepted remote send is audited with the paired device id: {audit:?}"
         );
         Ok::<_, anyhow::Error>(())
     }
