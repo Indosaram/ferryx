@@ -1297,6 +1297,10 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         self.0.session_is_live(session_id)
     }
 
+    fn session_is_held(&self, session_id: &str) -> bool {
+        self.0.session_is_held(session_id)
+    }
+
     fn subscribe_lineage(&self) -> tokio::sync::watch::Receiver<u64> {
         self.0.subscribe_lineage()
     }
@@ -6515,6 +6519,14 @@ impl DaemonSessionService {
         session_id: &str,
     ) -> Result<(), crate::terminal::PtyError> {
         self.terminal_service.resume_session(session_id).await
+    }
+
+    /// Whether this daemon holds `session_id` at all, live or ended: a PTY, a keeper session or
+    /// a remote connection.
+    pub fn session_is_held(&self, session_id: &str) -> bool {
+        self.terminal_service.remote().details(session_id).is_some()
+            || self.terminal_service.get_session(session_id).is_some()
+            || self.terminal_service.keeper_serves(session_id)
     }
 
     pub fn session_is_live(&self, session_id: &str) -> bool {

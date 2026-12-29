@@ -358,6 +358,10 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
 
     fn session_is_live(&self, session_id: &str) -> bool;
 
+    /// Whether this daemon holds the pane at all (live or not): a PTY, a keeper session or a
+    /// remote connection of its own. A pane it does not hold is one it cannot judge.
+    fn session_is_held(&self, session_id: &str) -> bool;
+
     fn subscribe_lineage(&self) -> tokio::sync::watch::Receiver<u64>;
 
     fn has_lineage_children(&self) -> bool;
