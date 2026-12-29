@@ -1283,12 +1283,14 @@ impl Messages {
             "SELECT s.session FROM supervisor_pane_sessions s
               WHERE s.kind IN ('channel', 'person', 'webhook') AND s.state = 'live'
                 AND s.pane IS NOT NULL
-                AND julianday(COALESCE(
-                      (SELECT MAX(COALESCE(m.settled_at, m.accepted_at))
+                AND COALESCE(
+                      (SELECT MAX(CAST(strftime('%s', COALESCE(m.settled_at, m.accepted_at))
+                                       AS INTEGER))
                          FROM supervisor_messages m WHERE m.session = s.session),
-                      s.updated_at)) < julianday(?)",
+                      CAST(strftime('%s', s.updated_at) AS INTEGER)) < ?",
         )
-        .bind(cutoff.to_rfc3339())
+        // Every stored time is compared as whole Unix seconds, whatever text form it has.
+        .bind(cutoff.timestamp())
         .fetch_all(&self.pool)
         .await?;
         let mut parked = Vec::new();
