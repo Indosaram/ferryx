@@ -2,12 +2,16 @@
 //! What a person sent is refused with the reason, as a core turn is. Work the hub made itself is
 //! held in `supervisor_held_work`, survives a restart, and is listed by [`ready`] once it may
 //! start; the owner is told once when a usage limit is what holds it.
+//!
+//! A start is a claim: [`admit`] gives one consumer `Start`, [`confirm`] records that the request
+//! reached its queue, and a claim left by a hub process that died is ready again. The request id
+//! decides what already started.
 
-use sqlx::SqlitePool;
+use sqlx::{SqliteExecutor, SqlitePool};
 
 use super::usage_limits;
 use crate::error::Result;
-use crate::storage::now_rfc3339;
+use crate::storage::{now_rfc3339, WriteTx};
 
 /// Who the work comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,36 +28,66 @@ pub struct Work<'a> {
     pub goal_id: Option<&'a str>,
     pub harness: &'a str,
     pub origin: Origin,
+    /// Names the hub process asking, the same for all it asks and new after a restart.
+    pub claimant: &'a str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Admission {
+    /// The caller, and nobody else, starts it now.
     Start,
     /// Kept until it may start.
     Held(String),
     Refused(String),
+    /// Another consumer is starting it, or it already reached its queue.
+    Taken,
 }
 
 /// Whether `work` may start now: no stop, usage limit or fence holds it. An error means it may
 /// not be started either.
 pub async fn admit(pool: &SqlitePool, owner_session: &str, work: Work<'_>) -> Result<Admission> {
-    let Some(why) = crate::spend_guard::hold(pool, work.harness, work.goal_id).await? else {
-        forget(pool, work.request_id).await?;
-        return Ok(Admission::Start);
-    };
-    if work.origin == Origin::Person {
-        return Ok(Admission::Refused(why));
+    let why = crate::spend_guard::hold(pool, work.harness, work.goal_id).await?;
+    let mut tx = pool.begin_write().await?;
+    let known: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT state, claimed_by FROM supervisor_held_work WHERE request_id = ?")
+            .bind(work.request_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if known.is_some_and(|(state, claimed_by)| {
+        state == "handed" || claimed_by.as_deref() == Some(work.claimant)
+    }) {
+        return Ok(Admission::Taken);
     }
+    if let (Some(why), Origin::Person) = (&why, work.origin) {
+        sqlx::query("DELETE FROM supervisor_held_work WHERE request_id = ?")
+            .bind(work.request_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(Admission::Refused(why.clone()));
+    }
+    let (state, claimed_by) = match why {
+        None => ("starting", Some(work.claimant)),
+        Some(_) => ("held", None),
+    };
     sqlx::query(
-        "INSERT OR IGNORE INTO supervisor_held_work(request_id, goal_id, harness, held_at)
-         VALUES(?, ?, ?, ?)",
+        "INSERT INTO supervisor_held_work(request_id, goal_id, harness, state, claimed_by, held_at)
+         VALUES(?, ?, ?, ?, ?, ?)
+         ON CONFLICT(request_id) DO UPDATE SET
+             state = excluded.state, claimed_by = excluded.claimed_by",
     )
     .bind(work.request_id)
     .bind(work.goal_id)
     .bind(work.harness)
+    .bind(state)
+    .bind(claimed_by)
     .bind(now_rfc3339())
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
+    let Some(why) = why else {
+        return Ok(Admission::Start);
+    };
     // A stop is the owner's own, and a fence has told him already.
     if !crate::control_state::supervisor_stopped(pool).await? {
         usage_limits::tell_held_once(pool, owner_session, work.goal_id.unwrap_or_default()).await?;
@@ -61,17 +95,19 @@ pub async fn admit(pool: &SqlitePool, owner_session: &str, work: Work<'_>) -> Re
     Ok(Admission::Held(why))
 }
 
-/// The held requests that may start now, the longest held first. Each stays held until [`admit`]
-/// starts it or [`forget`] drops it.
-pub async fn ready(pool: &SqlitePool) -> Result<Vec<String>> {
-    let held: Vec<(String, Option<String>, String)> = sqlx::query_as(
+/// The requests `claimant` may [`admit`] now, the longest kept first: the held ones nothing holds
+/// any more, and those a dead hub process was starting.
+pub async fn ready(pool: &SqlitePool, claimant: &str) -> Result<Vec<String>> {
+    let kept: Vec<(String, Option<String>, String)> = sqlx::query_as(
         "SELECT request_id, goal_id, harness FROM supervisor_held_work
+          WHERE state = 'held' OR (state = 'starting' AND claimed_by IS NOT ?)
           ORDER BY held_at, request_id",
     )
+    .bind(claimant)
     .fetch_all(pool)
     .await?;
     let mut ready = Vec::new();
-    for (request_id, goal_id, harness) in held {
+    for (request_id, goal_id, harness) in kept {
         if crate::spend_guard::hold(pool, &harness, goal_id.as_deref())
             .await?
             .is_none()
@@ -82,9 +118,36 @@ pub async fn ready(pool: &SqlitePool) -> Result<Vec<String>> {
     Ok(ready)
 }
 
-/// Drops a held request that started or is not wanted any more.
+/// Records that the claimed request reached its queue: it never starts again. Run it in the
+/// transaction that writes the queue row, keyed by the same request id.
+pub async fn confirm<'e>(executor: impl SqliteExecutor<'e>, request_id: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE supervisor_held_work SET state = 'handed', claimed_by = NULL, held_at = ?
+          WHERE request_id = ?",
+    )
+    .bind(now_rfc3339())
+    .bind(request_id)
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+/// Gives a claim back after a start that failed, so the request is tried again.
+pub async fn release(pool: &SqlitePool, request_id: &str, claimant: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE supervisor_held_work SET state = 'held', claimed_by = NULL
+          WHERE request_id = ? AND state = 'starting' AND claimed_by = ?",
+    )
+    .bind(request_id)
+    .bind(claimant)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Drops a request that is not wanted any more; one that reached its queue stays recorded.
 pub async fn forget(pool: &SqlitePool, request_id: &str) -> Result<()> {
-    sqlx::query("DELETE FROM supervisor_held_work WHERE request_id = ?")
+    sqlx::query("DELETE FROM supervisor_held_work WHERE request_id = ? AND state != 'handed'")
         .bind(request_id)
         .execute(pool)
         .await?;
@@ -104,6 +167,7 @@ mod tests {
             goal_id: None,
             harness: "h",
             origin,
+            claimant: "hub-a",
         }
     }
 
@@ -167,6 +231,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_claim_survives_a_crash_and_is_started_once() {
+        let pool = crate::storage::memory().await.unwrap();
+        let by = |claimant| Work {
+            claimant,
+            ..work("m", Origin::Person)
+        };
+        assert_eq!(admit(&pool, OWNER, by("a")).await.unwrap(), Admission::Start);
+        assert!(ready(&pool, "a").await.unwrap().is_empty());
+        // Hub a dies before the hand-over.
+        assert_eq!(ready(&pool, "b").await.unwrap(), ["m"]);
+        assert_eq!(admit(&pool, OWNER, by("b")).await.unwrap(), Admission::Start);
+        // A start that failed is tried again.
+        release(&pool, "m", "b").await.unwrap();
+        assert_eq!(admit(&pool, OWNER, by("b")).await.unwrap(), Admission::Start);
+        confirm(&pool, "m").await.unwrap();
+        // Hub b dies after it: the request id decides.
+        assert!(ready(&pool, "c").await.unwrap().is_empty());
+        assert_eq!(admit(&pool, OWNER, by("c")).await.unwrap(), Admission::Taken);
+    }
+
+    #[tokio::test]
     async fn internal_work_is_held_over_a_restart_and_runs_after_reset() {
         let folder = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir_all(&folder).unwrap();
@@ -192,23 +277,24 @@ mod tests {
         pool.close().await;
 
         let pool = crate::storage::connect(&database).await.unwrap();
-        assert!(ready(&pool).await.unwrap().is_empty());
+        assert!(ready(&pool, "hub-b").await.unwrap().is_empty());
         // The day the usage counts for is over.
         sqlx::query("UPDATE supervisor_run_usage SET updated_at = '2000-01-01T00:00:00Z'")
             .execute(&pool)
             .await
             .unwrap();
-        assert_eq!(ready(&pool).await.unwrap(), ["m1", "m2"]);
+        assert_eq!(ready(&pool, "hub-a").await.unwrap(), ["m1", "m2"]);
         let started = admit(&pool, OWNER, work("m1", Origin::Internal))
             .await
             .unwrap();
         assert_eq!(started, Admission::Start);
         forget(&pool, "m2").await.unwrap();
-        assert!(ready(&pool).await.unwrap().is_empty());
+        confirm(&pool, "m1").await.unwrap();
+        assert!(ready(&pool, "hub-b").await.unwrap().is_empty());
         assert_eq!(told(&pool).await, 1);
         // A new limit is told again.
         set_limit(&pool, Scope::Day, Some(1)).await.unwrap();
-        usage_limits::record_turn(&pool, "again", None, Some(2))
+        usage_limits::record_turn(&pool, "again", None, "h", Some(2))
             .await
             .unwrap();
         admit(&pool, OWNER, work("m4", Origin::Internal))

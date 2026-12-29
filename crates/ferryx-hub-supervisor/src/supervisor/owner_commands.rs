@@ -526,14 +526,7 @@ async fn status(pool: &SqlitePool) -> Result<String> {
     .fetch_one(pool)
     .await?;
     let now = Utc::now();
-    let used = usage_limits::used_today(pool, now).await?;
-    let (unknown_ko, unknown_en) = match usage_limits::unknown_runs_today(pool, now).await? {
-        0 => (String::new(), String::new()),
-        runs => (
-            format!(" 사용량을 알 수 없는 실행 {runs}건."),
-            format!(" Runs of unknown usage: {runs}."),
-        ),
-    };
+    let (used_ko, used_en) = usage_limits::today(pool, now).await?.words();
     let limit = usage_limits::limit(pool, Scope::Day)
         .await?
         .map_or_else(String::new, |max| format!(" / {max}"));
@@ -542,11 +535,11 @@ async fn status(pool: &SqlitePool) -> Result<String> {
     let core = pick(core_up, ["정상", "up"], ["멈춤", "down"]);
     Ok(crate::locale::text(
         &format!(
-            "상태: {}, 두뇌 {}. 실행 {live}, 대기 {queued}, 열린 작업 {open}. 오늘 사용량 {used}{limit} 토큰.{unknown_ko}",
+            "상태: {}, 두뇌 {}. 실행 {live}, 대기 {queued}, 열린 작업 {open}. 오늘 사용량 {used_ko}{limit} 토큰.",
             work[0], core[0]
         ),
         &format!(
-            "Status: {}, core {}. Running {live}, queued {queued}, open tasks {open}. Used today: {used}{limit} tokens.{unknown_en}",
+            "Status: {}, core {}. Running {live}, queued {queued}, open tasks {open}. Used today: {used_en}{limit} tokens.",
             work[1], core[1]
         ),
     ))

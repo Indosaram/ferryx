@@ -2,18 +2,22 @@
 //! `supervisor_run_usage`. A command's usage is its goal and every part of it. At a limit no new
 //! run starts; near it the owner is told once ([`warn_near_limits`]). The day is the owner's local
 //! day, and a run's whole usage counts for the day it last reported. A run whose agent reported
-//! no usage has unknown (NULL) tokens: it is counted and named as such, never as zero.
+//! no usage is stored as unknown (NULL), never as zero; a limit counts it as an estimate, the
+//! mean of its harness's known runs of the last [`ESTIMATE_DAYS`].
 
-use chrono::{DateTime, NaiveTime, Utc};
+use chrono::{DateTime, Duration, NaiveTime, Utc};
 use sqlx::SqlitePool;
 
 use crate::error::Result;
-use crate::storage::now_rfc3339;
+use crate::storage::{now_rfc3339, WriteTx};
 
 /// Share of a limit, in percent, at which the owner is warned.
 const WARN_PERCENT: i64 = 80;
 /// `hub_meta` key prefix of a warning already sent.
 const WARNED_PREFIX: &str = "usage_warned:";
+/// What a run of unknown usage counts as when no run of its harness reported any lately.
+pub const UNKNOWN_RUN_ESTIMATE: i64 = 50_000;
+const ESTIMATE_DAYS: i64 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -30,16 +34,18 @@ impl Scope {
     }
 }
 
-/// Sets or, with `None`, lifts the owner's limit.
+/// Sets or, with `None`, lifts the owner's limit. Each setting is told of anew.
 pub async fn set_limit(pool: &SqlitePool, scope: Scope, max_tokens: Option<i64>) -> Result<()> {
     match max_tokens {
         Some(max) => {
             sqlx::query(
-                "INSERT INTO supervisor_usage_limits(scope, max_tokens) VALUES(?, ?)
-                 ON CONFLICT(scope) DO UPDATE SET max_tokens = excluded.max_tokens",
+                "INSERT INTO supervisor_usage_limits(scope, max_tokens, set_at) VALUES(?, ?, ?)
+                 ON CONFLICT(scope) DO UPDATE SET
+                     max_tokens = excluded.max_tokens, set_at = excluded.set_at",
             )
             .bind(scope.as_str())
             .bind(max)
+            .bind(Utc::now().to_rfc3339())
             .execute(pool)
             .await?;
         }
@@ -50,17 +56,17 @@ pub async fn set_limit(pool: &SqlitePool, scope: Scope, max_tokens: Option<i64>)
                 .await?;
         }
     }
-    // A new limit is warned about again.
-    sqlx::query("DELETE FROM hub_meta WHERE key LIKE ?")
-        .bind(format!("{WARNED_PREFIX}{}:%", scope.as_str()))
-        .execute(pool)
-        .await?;
     Ok(())
 }
 
 pub async fn limit(pool: &SqlitePool, scope: Scope) -> Result<Option<i64>> {
+    Ok(setting(pool, scope).await?.map(|(max, _)| max))
+}
+
+/// The limit of `scope` and when it was set.
+async fn setting(pool: &SqlitePool, scope: Scope) -> Result<Option<(i64, String)>> {
     Ok(
-        sqlx::query_scalar("SELECT max_tokens FROM supervisor_usage_limits WHERE scope = ?")
+        sqlx::query_as("SELECT max_tokens, set_at FROM supervisor_usage_limits WHERE scope = ?")
             .bind(scope.as_str())
             .fetch_optional(pool)
             .await?,
@@ -89,16 +95,19 @@ pub async fn record_turn(
     pool: &SqlitePool,
     request_id: &str,
     goal_id: Option<&str>,
+    harness: &str,
     tokens: Option<u64>,
 ) -> Result<()> {
     sqlx::query(
-        "INSERT INTO supervisor_run_usage(run_id, tokens, goal_id, updated_at) VALUES(?, ?, ?, ?)
+        "INSERT INTO supervisor_run_usage(run_id, tokens, goal_id, harness, updated_at)
+         VALUES(?, ?, ?, ?, ?)
          ON CONFLICT(run_id) DO UPDATE SET tokens = excluded.tokens
           WHERE supervisor_run_usage.tokens IS NULL AND excluded.tokens IS NOT NULL",
     )
     .bind(request_id)
     .bind(tokens.map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX)))
     .bind(goal_id)
+    .bind(harness)
     .bind(now_rfc3339())
     .execute(pool)
     .await?;
@@ -115,25 +124,86 @@ fn day_start(now: DateTime<Utc>) -> DateTime<Utc> {
         .map_or(now, |start| start.with_timezone(&Utc))
 }
 
-pub async fn used_today(pool: &SqlitePool, now: DateTime<Utc>) -> Result<i64> {
-    Ok(sqlx::query_scalar(
-        "SELECT COALESCE(SUM(tokens), 0) FROM supervisor_run_usage
-          WHERE julianday(updated_at) >= julianday(?)",
-    )
-    .bind(day_start(now).to_rfc3339())
+/// What a set of runs used.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, sqlx::FromRow)]
+pub struct Usage {
+    /// Tokens the agents reported.
+    pub known: i64,
+    /// Runs whose agent reported none.
+    pub unknown_runs: i64,
+    /// What those runs are counted as at a limit.
+    pub estimated: i64,
+}
+
+impl Usage {
+    /// What a limit is judged on.
+    pub fn total(self) -> i64 {
+        self.known.saturating_add(self.estimated)
+    }
+
+    /// `(Korean, English)` words for the amount, naming an estimate as one.
+    pub fn words(self) -> (String, String) {
+        let Self {
+            known,
+            unknown_runs,
+            estimated,
+        } = self;
+        if unknown_runs == 0 {
+            return (known.to_string(), known.to_string());
+        }
+        (
+            format!("{known}(사용량 미상 {unknown_runs}건의 추정치 {estimated} 별도)"),
+            format!("{known} (plus {unknown_runs} runs of unknown usage, estimated at {estimated})"),
+        )
+    }
+}
+
+/// The one reading of usage: the runs `filter` picks, with `?1` bound to `value`.
+async fn usage(pool: &SqlitePool, filter: &str, value: &str) -> Result<Usage> {
+    let since = (Utc::now() - Duration::days(ESTIMATE_DAYS)).to_rfc3339();
+    Ok(sqlx::query_as(&format!(
+        "WITH turn AS (
+             SELECT u.tokens, u.updated_at, COALESCE(u.harness, r.harness_id) AS harness,
+                    COALESCE(u.goal_id, r.goal_id) AS goal_id
+               FROM supervisor_run_usage u
+               LEFT JOIN supervisor_goal_runs r ON r.run_id = u.run_id),
+         mean AS (
+             SELECT harness, CAST(AVG(tokens) AS INTEGER) AS tokens FROM turn
+              WHERE tokens IS NOT NULL AND julianday(updated_at) >= julianday(?2)
+              GROUP BY harness)
+         SELECT COALESCE(SUM(turn.tokens), 0) AS known,
+                COUNT(*) - COUNT(turn.tokens) AS unknown_runs,
+                COALESCE(SUM(CASE WHEN turn.tokens IS NULL THEN COALESCE(mean.tokens, ?3) END), 0)
+                    AS estimated
+           FROM turn LEFT JOIN mean ON mean.harness = turn.harness
+          WHERE {filter}"
+    ))
+    .bind(value)
+    .bind(since)
+    .bind(UNKNOWN_RUN_ESTIMATE)
     .fetch_one(pool)
     .await?)
 }
 
-/// How many of today's runs reported no usage.
-pub async fn unknown_runs_today(pool: &SqlitePool, now: DateTime<Utc>) -> Result<i64> {
-    Ok(sqlx::query_scalar(
-        "SELECT COUNT(*) FROM supervisor_run_usage
-          WHERE tokens IS NULL AND julianday(updated_at) >= julianday(?)",
+pub async fn today(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Usage> {
+    let start = day_start(now).to_rfc3339();
+    usage(pool, "julianday(turn.updated_at) >= julianday(?1)", &start).await
+}
+
+/// What `goal_id` itself used, without its parts.
+pub async fn of_goal(pool: &SqlitePool, goal_id: &str) -> Result<Usage> {
+    usage(pool, "turn.goal_id = ?1", goal_id).await
+}
+
+/// What the command `root` used: the goal and every part of it.
+async fn of_command(pool: &SqlitePool, root: &str) -> Result<Usage> {
+    usage(
+        pool,
+        "turn.goal_id = ?1 OR turn.goal_id IN
+             (SELECT child_goal_id FROM supervisor_goal_parts WHERE parent_goal_id = ?1)",
+        root,
     )
-    .bind(day_start(now).to_rfc3339())
-    .fetch_one(pool)
-    .await?)
+    .await
 }
 
 /// The owner command `goal_id` belongs to: its parent when it is a part, else itself.
@@ -145,18 +215,6 @@ async fn command_of(pool: &SqlitePool, goal_id: &str) -> Result<String> {
     .fetch_optional(pool)
     .await?;
     Ok(parent.unwrap_or_else(|| goal_id.to_owned()))
-}
-
-async fn used_by_command(pool: &SqlitePool, root: &str) -> Result<i64> {
-    Ok(sqlx::query_scalar(
-        "SELECT COALESCE(SUM(u.tokens), 0)
-           FROM supervisor_run_usage u LEFT JOIN supervisor_goal_runs r ON r.run_id = u.run_id
-          WHERE COALESCE(u.goal_id, r.goal_id) = ?1 OR COALESCE(u.goal_id, r.goal_id) IN
-                (SELECT child_goal_id FROM supervisor_goal_parts WHERE parent_goal_id = ?1)",
-    )
-    .bind(root)
-    .fetch_one(pool)
-    .await?)
 }
 
 /// Why nothing may start while the owner's "stop everything" stands.
@@ -172,8 +230,8 @@ pub async fn may_start(pool: &SqlitePool, goal_id: &str) -> Result<Option<String
 
 /// A limit that is used up.
 struct Reached {
-    /// The `hub_meta` key under which the owner is told of it once; a new limit is told again.
-    told_key: String,
+    /// This setting of the limit on this day: the owner is told of it once.
+    episode: String,
     why: String,
     /// What the owner is told when internal work is held at it, in his language only: a line
     /// with another language's prose in it is not posted.
@@ -181,35 +239,33 @@ struct Reached {
 }
 
 async fn reached(pool: &SqlitePool, goal_id: &str) -> Result<Option<Reached>> {
-    if let Some(max) = limit(pool, Scope::Day).await? {
-        let now = Utc::now();
-        let used = used_today(pool, now).await?;
-        if used >= max {
-            let unknown = unknown_runs_today(pool, now).await?;
-            let unknown = match unknown {
-                0 => String::new(),
-                runs => format!(", plus {runs} runs of unknown usage"),
-            };
+    let now = Utc::now();
+    let day = day_start(now).to_rfc3339();
+    if let Some((max, set_at)) = setting(pool, Scope::Day).await? {
+        let used = today(pool, now).await?;
+        if used.total() >= max {
+            let (ko, en) = used.words();
             return Ok(Some(Reached {
-                told_key: format!("{WARNED_PREFIX}day:held:{}", day_start(now).to_rfc3339()),
-                why: format!("the daily usage limit is reached ({used} of {max} tokens{unknown})"),
+                episode: format!("held:day:{day}:{max}:{set_at}"),
+                why: format!("the daily usage limit of {max} tokens is reached: {en}"),
                 held_line: crate::locale::text(
-                    &format!("오늘 사용량이 {used}/{max} 토큰으로 한도에 닿아 새 작업을 잠시 멈췄습니다. 한도가 풀리면 이어서 실행됩니다."),
-                    &format!("Today's usage is {used} of {max} tokens, at the limit, so background work waits. It runs when the limit resets."),
+                    &format!("오늘 사용량이 {ko} 토큰으로 한도 {max}에 닿아 새 작업을 잠시 멈췄습니다. 한도가 풀리면 이어서 실행됩니다."),
+                    &format!("Today's usage is {en} of {max} tokens, at the limit, so background work waits. It runs when the limit resets."),
                 ),
             }));
         }
     }
-    if let Some(max) = limit(pool, Scope::Goal).await? {
+    if let Some((max, set_at)) = setting(pool, Scope::Goal).await? {
         let root = command_of(pool, goal_id).await?;
-        let used = used_by_command(pool, &root).await?;
-        if used >= max {
+        let used = of_command(pool, &root).await?;
+        if used.total() >= max {
+            let (ko, en) = used.words();
             return Ok(Some(Reached {
-                told_key: format!("{WARNED_PREFIX}goal:held:{root}"),
-                why: format!("this task's usage limit is reached ({used} of {max} tokens)"),
+                episode: format!("held:goal:{day}:{root}:{max}:{set_at}"),
+                why: format!("this task's usage limit of {max} tokens is reached: {en}"),
                 held_line: crate::locale::text(
-                    &format!("작업 {root}의 사용량이 {used}/{max} 토큰으로 한도에 닿아 이 작업을 잠시 멈췄습니다. 한도를 올리면 이어서 실행됩니다."),
-                    &format!("Task {root} has used {used} of {max} tokens, at its limit, so it waits. It runs when the limit is raised."),
+                    &format!("작업 {root}의 사용량이 {ko} 토큰으로 한도 {max}에 닿아 이 작업을 잠시 멈췄습니다. 한도를 올리면 이어서 실행됩니다."),
+                    &format!("Task {root} has used {en} of {max} tokens, at its limit, so it waits. It runs when the limit is raised."),
                 ),
             }));
         }
@@ -217,51 +273,81 @@ async fn reached(pool: &SqlitePool, goal_id: &str) -> Result<Option<Reached>> {
     Ok(None)
 }
 
+/// Queues `line` to the owner unless `episode` was told. It is marked in the same write, and only
+/// when the report gate took it: a withheld notice is offered again. Returns whether it was queued.
+async fn tell_once(
+    pool: &SqlitePool,
+    owner_session: &str,
+    episode: &str,
+    line: &str,
+) -> Result<bool> {
+    let key = format!("{WARNED_PREFIX}{episode}");
+    // The episode is the topic, so an earlier notice of the same words does not stand for this.
+    let report = crate::report_gate::Report::new(
+        uuid::Uuid::new_v4().to_string(),
+        "hub",
+        format!("hub:{key}"),
+        crate::report_gate::Salience::Action,
+        line,
+    );
+    let mut tx = pool.begin_write().await?;
+    let told: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM hub_meta WHERE key = ?)")
+        .bind(&key)
+        .fetch_one(&mut *tx)
+        .await?;
+    if told {
+        return Ok(false);
+    }
+    let (_, queued) =
+        crate::report_gate::queue_in(&mut tx, owner_session, &report, false).await?;
+    if queued.is_some() {
+        sqlx::query("INSERT INTO hub_meta(key, value) VALUES(?, ?)")
+            .bind(&key)
+            .bind(now_rfc3339())
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    let Some(outbox_id) = queued else {
+        return Ok(false);
+    };
+    // Kept in the outbox and retried there when no transport takes it now.
+    crate::owner_alert::post_queued(pool, outbox_id, owner_session, line).await?;
+    Ok(true)
+}
+
 /// Tells the owner, once for each limit reached, that internal work is held at it. Says nothing
 /// when no limit is reached.
 pub async fn tell_held_once(pool: &SqlitePool, owner_session: &str, goal_id: &str) -> Result<()> {
-    let Some(reached) = reached(pool, goal_id).await? else {
-        return Ok(());
-    };
-    let told: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM hub_meta WHERE key = ?)")
-        .bind(&reached.told_key)
-        .fetch_one(pool)
-        .await?;
-    if told {
-        return Ok(());
+    if let Some(reached) = reached(pool, goal_id).await? {
+        tell_once(pool, owner_session, &reached.episode, &reached.held_line).await?;
     }
-    // Kept in the outbox and retried there; marked only once it is queued.
-    crate::owner_alert::notify_owner(pool, owner_session, &reached.held_line).await?;
-    sqlx::query("INSERT OR IGNORE INTO hub_meta(key, value) VALUES(?, ?)")
-        .bind(&reached.told_key)
-        .bind(now_rfc3339())
-        .execute(pool)
-        .await?;
     Ok(())
 }
 
 /// Tells the owner, once per day and once per command, that a limit is near. Returns how many
-/// warnings were sent.
+/// warnings were queued.
 pub async fn warn_near_limits(
     pool: &SqlitePool,
     owner_session: &str,
     now: DateTime<Utc>,
 ) -> Result<usize> {
-    let mut near = Vec::new();
-    if let Some(max) = limit(pool, Scope::Day).await? {
-        let used = used_today(pool, now).await?;
-        if used.saturating_mul(100) >= max.saturating_mul(WARN_PERCENT) {
-            let day = day_start(now).to_rfc3339();
+    let day = day_start(now).to_rfc3339();
+    let mut near: Vec<(String, String)> = Vec::new();
+    if let Some((max, set_at)) = setting(pool, Scope::Day).await? {
+        let used = today(pool, now).await?;
+        if used.total().saturating_mul(100) >= max.saturating_mul(WARN_PERCENT) {
+            let (ko, en) = used.words();
             near.push((
-                format!("{WARNED_PREFIX}day:{day}"),
+                format!("near:day:{day}:{max}:{set_at}"),
                 crate::locale::text(
-                    &format!("오늘 사용량이 {used}/{max} 토큰입니다. 한도에 닿으면 새 작업을 시작하지 않습니다."),
-                    &format!("Today's usage is {used} of {max} tokens. At the limit no new work starts."),
+                    &format!("오늘 사용량이 {ko} 토큰이고 한도는 {max}입니다. 한도에 닿으면 새 작업을 시작하지 않습니다."),
+                    &format!("Today's usage is {en} of {max} tokens. At the limit no new work starts."),
                 ),
             ));
         }
     }
-    if let Some(max) = limit(pool, Scope::Goal).await? {
+    if let Some((max, set_at)) = setting(pool, Scope::Goal).await? {
         let live: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT goal_id FROM supervisor_goal_runs WHERE state IN ('queued','running')",
         )
@@ -269,34 +355,25 @@ pub async fn warn_near_limits(
         .await?;
         for goal_id in live {
             let root = command_of(pool, &goal_id).await?;
-            let used = used_by_command(pool, &root).await?;
-            let key = format!("{WARNED_PREFIX}goal:{root}");
-            if used.saturating_mul(100) >= max.saturating_mul(WARN_PERCENT)
-                && !near.iter().any(|(known, _)| *known == key)
+            let used = of_command(pool, &root).await?;
+            let episode = format!("near:goal:{day}:{root}:{max}:{set_at}");
+            if used.total().saturating_mul(100) >= max.saturating_mul(WARN_PERCENT)
+                && !near.iter().any(|(known, _)| *known == episode)
             {
+                let (ko, en) = used.words();
                 near.push((
-                    key,
+                    episode,
                     crate::locale::text(
-                        &format!("작업 {root}의 사용량이 {used}/{max} 토큰입니다. 한도에 닿으면 이 작업의 새 실행을 시작하지 않습니다."),
-                        &format!("Task {root} has used {used} of {max} tokens. At the limit it starts no new run."),
+                        &format!("작업 {root}의 사용량이 {ko} 토큰이고 한도는 {max}입니다. 한도에 닿으면 이 작업의 새 실행을 시작하지 않습니다."),
+                        &format!("Task {root} has used {en} of {max} tokens. At the limit it starts no new run."),
                     ),
                 ));
             }
         }
     }
     let mut sent = 0;
-    for (key, text) in near {
-        let new = sqlx::query("INSERT OR IGNORE INTO hub_meta(key, value) VALUES(?, ?)")
-            .bind(&key)
-            .bind(now.to_rfc3339())
-            .execute(pool)
-            .await?
-            .rows_affected();
-        if new == 1 {
-            // Kept in the outbox and retried there when no transport takes it now.
-            crate::owner_alert::notify_owner(pool, owner_session, &text).await?;
-            sent += 1;
-        }
+    for (episode, line) in near {
+        sent += usize::from(tell_once(pool, owner_session, &episode, &line).await?);
     }
     Ok(sent)
 }
@@ -336,31 +413,31 @@ mod tests {
     #[tokio::test]
     async fn a_turn_is_recorded_once_and_unknown_usage_is_never_zero() {
         let pool = pool().await;
-        record_turn(&pool, "m1", Some("child"), Some(40))
+        record_turn(&pool, "m1", Some("child"), "h", Some(40))
             .await
             .unwrap();
-        record_turn(&pool, "m1", Some("child"), Some(40))
+        record_turn(&pool, "m1", Some("child"), "h", Some(40))
             .await
             .unwrap();
-        record_turn(&pool, "m1", Some("child"), None).await.unwrap();
-        record_turn(&pool, "m2", None, None).await.unwrap();
-        record_turn(&pool, "m2", None, None).await.unwrap();
+        record_turn(&pool, "m1", Some("child"), "h", None).await.unwrap();
+        record_turn(&pool, "m2", None, "h", None).await.unwrap();
+        record_turn(&pool, "m2", None, "h", None).await.unwrap();
         assert_eq!(
             rows(&pool).await,
             [("m1".to_owned(), Some(40)), ("m2".to_owned(), None)]
         );
-        assert_eq!(used_today(&pool, Utc::now()).await.unwrap(), 40);
-        assert_eq!(unknown_runs_today(&pool, Utc::now()).await.unwrap(), 1);
+        assert_eq!(today(&pool, Utc::now()).await.unwrap().known, 40);
+        assert_eq!(today(&pool, Utc::now()).await.unwrap().unknown_runs, 1);
         // A pane turn counts against its command without a goal run of its own.
-        assert_eq!(used_by_command(&pool, "parent").await.unwrap(), 40);
+        assert_eq!(of_command(&pool, "parent").await.unwrap().known, 40);
         set_limit(&pool, Scope::Day, Some(40)).await.unwrap();
         let why = may_start(&pool, "").await.unwrap().unwrap();
         assert!(why.contains("1 runs of unknown usage"), "{why}");
         // A later report that knows the usage fills it in, once.
-        record_turn(&pool, "m2", None, Some(5)).await.unwrap();
-        record_turn(&pool, "m2", None, Some(9)).await.unwrap();
-        assert_eq!(used_today(&pool, Utc::now()).await.unwrap(), 45);
-        assert_eq!(unknown_runs_today(&pool, Utc::now()).await.unwrap(), 0);
+        record_turn(&pool, "m2", None, "h", Some(5)).await.unwrap();
+        record_turn(&pool, "m2", None, "h", Some(9)).await.unwrap();
+        assert_eq!(today(&pool, Utc::now()).await.unwrap().known, 45);
+        assert_eq!(today(&pool, Utc::now()).await.unwrap().unknown_runs, 0);
     }
 
     /// The report gate keeps a line that reads as working narration to itself, and the owner
@@ -376,7 +453,11 @@ mod tests {
                 let by_goal = reached(&pool, "parent").await.unwrap().unwrap();
                 set_limit(&pool, Scope::Day, Some(1)).await.unwrap();
                 let by_day = reached(&pool, "parent").await.unwrap().unwrap();
-                for line in [by_goal.held_line, by_day.held_line] {
+                record_turn(&pool, "u", Some("parent"), "h", None)
+                    .await
+                    .unwrap();
+                let estimated = reached(&pool, "parent").await.unwrap().unwrap();
+                for line in [by_goal.held_line, by_day.held_line, estimated.held_line] {
                     assert!(!crate::report_gate::is_leak(&line), "{line}");
                 }
             })
@@ -389,11 +470,28 @@ mod tests {
         let pool = pool().await;
         set_limit(&pool, Scope::Goal, Some(10)).await.unwrap();
         for number in 0..5 {
-            record_turn(&pool, &format!("u{number}"), Some("parent"), None)
+            record_turn(&pool, &format!("u{number}"), Some("parent"), "h", None)
                 .await
                 .unwrap();
         }
-        assert!(may_start(&pool, "parent").await.unwrap().is_some());
+        let why = may_start(&pool, "parent").await.unwrap().unwrap();
+        assert!(why.contains("estimated at 250000"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_run_counts_as_its_harness_s_mean_until_it_reports() {
+        let pool = pool().await;
+        record_turn(&pool, "a", None, "h", Some(10)).await.unwrap();
+        record_turn(&pool, "b", None, "h", Some(30)).await.unwrap();
+        record_turn(&pool, "c", None, "other", Some(1_000))
+            .await
+            .unwrap();
+        record_turn(&pool, "d", None, "h", None).await.unwrap();
+        let used = today(&pool, Utc::now()).await.unwrap();
+        assert_eq!((used.known, used.unknown_runs, used.estimated), (1_040, 1, 20));
+        record_turn(&pool, "d", None, "h", Some(5)).await.unwrap();
+        let used = today(&pool, Utc::now()).await.unwrap();
+        assert_eq!((used.total(), used.unknown_runs), (1_045, 0));
     }
 
     #[tokio::test]
@@ -443,7 +541,7 @@ mod tests {
         assert!(may_start(&pool, "parent").await.unwrap().is_some());
         assert_eq!(may_start(&pool, "other").await.unwrap(), None);
         record_usage(&pool, "r2", 1).await.unwrap();
-        assert_eq!(used_by_command(&pool, "parent").await.unwrap(), 100);
+        assert_eq!(of_command(&pool, "parent").await.unwrap().known, 100);
         set_limit(&pool, Scope::Goal, None).await.unwrap();
         set_limit(&pool, Scope::Day, Some(100)).await.unwrap();
         assert!(may_start(&pool, "other").await.unwrap().is_some());
