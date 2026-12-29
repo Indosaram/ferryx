@@ -340,7 +340,7 @@ impl WorkerPane {
 
     /// Reads the current request's result once: `None` while it runs.
     async fn read_once(&mut self) -> Result<Option<Ended>, PaneError> {
-        let host = self.launcher.host();
+        let host = Arc::clone(self.launcher.host());
         let outcome = host
             .wait_result(&self.session_id, &self.request, WAIT_SLICE)
             .await?;
