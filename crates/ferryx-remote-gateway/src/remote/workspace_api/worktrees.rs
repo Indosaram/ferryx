@@ -428,7 +428,7 @@ where
     let answers = futures_util::future::join_all(closes).await;
     for (id, answer) in panes.iter().zip(answers) {
         if let Err(error) = answer {
-            tracing::warn!(session_id = %id, %error, "a pane of a deleted worktree could not be closed");
+            tracing::warn!(session_id = %id, %error, "a pane could not be closed for a worktree deletion");
             failures.push(error);
         }
     }

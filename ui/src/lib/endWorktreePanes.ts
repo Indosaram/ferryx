@@ -49,6 +49,10 @@ export function countWorktreePanes(states: readonly PaneState[], worktree: Workt
  * and answers false when `lockHolder` is certainly none of them, since the lock would stay. Each
  * pane gets its close even when another one refuses; a pane whose process already ended refuses
  * nothing.
+ *
+ * The phone's counterpart is `remove_released` in ssh_worktrees.rs. A pane whose owner session is
+ * unknown counts as a possible holder here and is closed; there it releases nothing, and a pane of
+ * unknown place refuses the whole delete.
  */
 export async function endWorktreePanes(
   states: readonly PaneState[],

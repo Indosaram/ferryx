@@ -603,6 +603,16 @@ function worktree(path: string, identity?: { wsId: string; slug: string } | null
 }
 
 describe("wireWorktreeKey", () => {
+  // The same paths and values as `an_external_layout_key_is_the_one_the_desktop_saves_under` in ssh_worktrees.rs.
+  it.each([
+    ["/repo/wt/feat", "ext:a02f472d64efd099"],
+    ["C:\\Repo\\wt\\Feat", "ext:7b5d2652bc11432e"],
+    ["\\\\?\\c:\\repo\\wt\\feat\\", "ext:7b5d2652bc11432e"],
+    ["\\\\?\\UNC\\Host\\share\\Feat", "ext:6502db4a08d97a26"],
+  ])("digests an external worktree path %s", (path, key) => {
+    expect(wireWorktreeKey(worktree(path))).toBe(key);
+  });
+
   it("derives the same bucket for the desktop and a paired client of one managed worktree", () => {
     // The paired client sees the host's worktree through its identity, never through a path.
     const desktop = worktree("/Users/alice/repo/.ferryx-worktrees/ws/feat-1", { wsId: "ws", slug: "feat-1" });

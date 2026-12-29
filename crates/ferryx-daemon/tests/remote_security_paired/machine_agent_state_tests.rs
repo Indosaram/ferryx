@@ -4996,6 +4996,54 @@ async fn the_phones_ssh_delete_places_panes_the_host_opened_in_its_own_worktree(
     outcome.unwrap();
 }
 
+/// The host is gone when the delete ends the pane that holds the checkout: the close stays saved,
+/// and the answer says that it is not confirmed instead of blaming another computer.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_phones_ssh_delete_says_when_the_host_has_not_confirmed_a_close() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let checkout = SshCheckout::new(&fixture, root.path()).await?;
+        let (pane, remote) = checkout.terminal_in_folder(&fixture).await?;
+        let sessions = checkout.desktop.session_service();
+        // The saved layout places the pane once its host lists nothing.
+        sessions
+            .put_layout_for(&checkout.ssh_id, Some("wt:feat"), 0, one_leaf(&pane))
+            .await
+            .map_err(|error| anyhow::anyhow!("layout: {error:?}"))?;
+        let listed = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&checkout.path)
+            .args(["worktree", "list", "--porcelain"])
+            .output()?;
+        let listed = String::from_utf8(listed.stdout)?;
+        anyhow::ensure!(
+            listed.contains(&format!("locked ferryx:{remote}")),
+            "{listed}"
+        );
+        set_host_online(&fixture, false).await?;
+
+        let (status, body) =
+            tokio::time::timeout(Duration::from_secs(60), checkout.delete(&[&pane])).await??;
+
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["error"]["code"], "WORKTREE_PANES_CLOSING", "{body}");
+        assert!(checkout.path.is_dir());
+        assert_eq!(sessions.close_intents().await.len(), 1);
+        assert!(fixture
+            .host
+            .terminal_service()
+            .list_sessions()
+            .contains(&remote));
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
 /// A pane whose host answers nothing refuses the delete before anything is closed, until the
 /// saved layout tells which worktree it was in.
 #[cfg(unix)]

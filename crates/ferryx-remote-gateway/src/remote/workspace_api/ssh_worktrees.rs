@@ -221,6 +221,10 @@ const LOCK_RELEASE_DELAY: Duration = Duration::from_millis(500);
 
 /// Removes the checkout. When a session holds it, `release` gets the holder git named and either
 /// ends this computer's panes in it or refuses.
+///
+/// The desktop's counterpart is `endWorktreePanes` in `ui/src/lib/endWorktreePanes.ts`. That one
+/// takes a pane whose owner session is unknown for a possible holder and closes it; here such a
+/// pane releases nothing, and one of unknown place refuses the delete before any pane is closed.
 async fn remove_released<A, R>(
     mut attempt: impl FnMut() -> A,
     release: impl FnOnce(Option<String>) -> R,
@@ -557,13 +561,17 @@ mod tests {
         );
     }
 
-    /// The values the UI's `worktreePathDigest` gives for the same paths.
+    /// The same paths and values as "digests an external worktree path" in the UI's `layoutSync.test.ts`.
     #[test]
     fn an_external_layout_key_is_the_one_the_desktop_saves_under() {
         assert_eq!(external_layout_key("/repo/wt/feat"), "ext:a02f472d64efd099");
         for spelled in [r"C:\Repo\wt\Feat", r"\\?\c:\repo\wt\feat\"] {
             assert_eq!(external_layout_key(spelled), "ext:7b5d2652bc11432e");
         }
+        assert_eq!(
+            external_layout_key(r"\\?\UNC\Host\share\Feat"),
+            "ext:6502db4a08d97a26"
+        );
     }
 
     #[tokio::test]
