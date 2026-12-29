@@ -1337,6 +1337,9 @@ struct WorkerState {
     conversations: HashMap<String, String>,
     /// When each session's busy hold was last re-derived from its evidence: once per bound.
     rederived: HashMap<String, tokio::time::Instant>,
+    /// When a row first found its agent ready (booted, idle) while it had not yet named the
+    /// conversation the row expects (worker clock, ms): the identity wait counts from there.
+    identity_since: HashMap<String, u64>,
     /// Per-session drain step, so one pane never has two rows in flight.
     steps: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
@@ -1357,11 +1360,6 @@ pub struct SendQueueWorker {
 /// passed by the bus's own clock too.
 const BOOT_QUIET_MARGIN: Duration = Duration::from_millis(250);
 
-/// How long `row` may still wait for its agent to name the conversation it expects.
-fn identity_due_in(row: &QueuedSend, now: u64) -> Duration {
-    let age = Duration::from_millis(now.saturating_sub(row.created_at_ms));
-    delivery::REDERIVE_BOUND.saturating_sub(age)
-}
 
 fn timer_of(row: &QueuedSend, now_ms: u64) -> Option<u64> {
     match (row.mode, &row.status) {
@@ -1395,6 +1393,23 @@ impl SendQueueWorker {
 
     fn now(&self) -> u64 {
         (self.clock)()
+    }
+
+    /// How long `row` may still wait for its ready agent to name the conversation it expects.
+    /// `start` begins the wait when the row first finds the agent ready.
+    fn identity_due_in(&self, row: &QueuedSend, now: u64, start: bool) -> Duration {
+        let mut state = self.state.lock();
+        let since = if start {
+            Some(*state.identity_since.entry(row.request_id.clone()).or_insert(now))
+        } else {
+            state.identity_since.get(&row.request_id).copied()
+        };
+        // Not yet ready: the start's own hold and timers wake the row.
+        let Some(since) = since else {
+            return delivery::REDERIVE_BOUND;
+        };
+        delivery::REDERIVE_BOUND
+            .saturating_sub(Duration::from_millis(now.saturating_sub(since)))
     }
 
     /// How long until `session_id`'s busy hold is re-derived: the bound, and at most once per
@@ -1831,10 +1846,11 @@ impl SendQueueWorker {
                 self.bus
                     .check_expected_conversation_id(session_id, expected, fallback.as_deref())
             {
-                // A starting agent names its conversation a little later (25 s on nirvana): the
-                // row waits for it up to the bound, then the sender is told it stays unknown.
+                // A starting agent names its conversation a little after it is ready (LiveA2:
+                // 25 s to start). A booting agent is held above for its whole start; from the
+                // moment it reads ready the row waits up to the bound, then the sender is told.
                 if matches!(guard_err, crate::events::ConversationGuardError::IdentityUnknown { .. })
-                    && identity_due_in(row, now) > Duration::ZERO
+                    && self.identity_due_in(row, now, true) > Duration::ZERO
                 {
                     let id = row.request_id.clone();
                     self.blocking(move |queue| queue.hold(&id, QueueReason::AgentBooting, now))
@@ -2019,7 +2035,13 @@ impl SendQueueWorker {
                 } => self.rederive_due_in(&row.session_id),
                 SendStatus::Queued {
                     reason: QueueReason::AgentBooting,
-                } if row.expected_conversation_id.is_some() => Some(identity_due_in(row, now)),
+                } if row.expected_conversation_id.is_some() => {
+                    Some(self.identity_due_in(row, now, false))
+                }
+                // A draft cleared or a pane resumed may publish no edge: judged again each bound.
+                SendStatus::Queued {
+                    reason: QueueReason::HumanDraftPresent | QueueReason::Suspended,
+                } => Some(delivery::REDERIVE_BOUND),
                 _ => None,
             })
             .map(|left| left + BOOT_QUIET_MARGIN)
@@ -2848,6 +2870,61 @@ mod tests {
             matches!(&int_row.status, SendStatus::Failed { code, .. } if code == crate::CONVERSATION_MISMATCH_CODE),
             "expected CONVERSATION_MISMATCH failure on interrupt, got {:?}",
             int_row.status
+        );
+    }
+
+    /// LiveA2: an agent that takes 25 s (or 90 s) to start names its conversation only once it
+    /// runs. The message waits through the whole start, then up to the bound for the name, and
+    /// is typed once; a ready agent that never names it gets CONVERSATION_IDENTITY_UNKNOWN.
+    #[tokio::test]
+    async fn a_slow_start_holds_a_message_for_its_conversation_name_then_types_it_once() {
+        for start_ms in [25_000_u64, 90_000] {
+            let now = clock();
+            let mut fx = Fixture::at(&now);
+            *fx.fake.occupant.lock() = delivery::PaneOccupant::Agent {
+                registry: "omo".into(),
+                reported: false,
+            };
+            fx.read(AgentControlState::Idle);
+            let mut payload = send("slow", SendMode::AfterTurn);
+            payload.expected_conversation_id = Some("conv-A".into());
+            fx.worker.submit(payload, None).await.unwrap();
+            fx.worker.drain().await;
+            assert_eq!(
+                fx.row("slow").status,
+                SendStatus::Queued { reason: QueueReason::AgentBooting },
+                "held while the agent starts"
+            );
+            now.fetch_add(start_ms, SeqCst);
+            fx.read(AgentControlState::Idle);
+            fx.worker.drain().await;
+            assert!(fx.deliveries().is_empty(), "ready, but its conversation is not named yet");
+            assert!(matches!(fx.row("slow").status, SendStatus::Queued { .. }));
+            now.fetch_add(5_000, SeqCst);
+            fx.bus.set_provider_session_id(SESSION, Some("conv-A"));
+            fx.worker.drain().await;
+            assert_eq!(fx.deliveries(), ["slow"], "start {start_ms} ms");
+            fx.worker.drain().await;
+            assert_eq!(fx.deliveries(), ["slow"], "typed once");
+        }
+
+        let now = clock();
+        let mut fx = Fixture::at(&now);
+        fx.read(AgentControlState::Idle);
+        let mut payload = send("never", SendMode::AfterTurn);
+        payload.expected_conversation_id = Some("conv-A".into());
+        fx.worker.submit(payload, None).await.unwrap();
+        fx.worker.drain().await;
+        fx.read(AgentControlState::Idle);
+        fx.worker.drain().await;
+        assert!(matches!(fx.row("never").status, SendStatus::Queued { .. }));
+        now.fetch_add(delivery::REDERIVE_BOUND.as_millis() as u64, SeqCst);
+        fx.worker.drain().await;
+        assert!(fx.deliveries().is_empty());
+        assert!(
+            matches!(&fx.row("never").status, SendStatus::Failed { code, .. } if code == crate::CONVERSATION_IDENTITY_UNKNOWN_CODE),
+            "the sender is told: {:?}",
+            fx.row("never").status
         );
     }
 
