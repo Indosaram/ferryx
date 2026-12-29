@@ -1091,9 +1091,9 @@ impl DaemonSessionService {
                 .await;
             match written {
                 Ok(OperationResult::View(view)) => Ok(self.remember_view(workspace_id, view)),
-                Ok(OperationResult::ViewConflict(view)) => {
-                    Err(ViewPutError::Conflict(self.remember_view(workspace_id, view)))
-                }
+                Ok(OperationResult::ViewConflict(view)) => Err(ViewPutError::Conflict(
+                    self.remember_view(workspace_id, view),
+                )),
                 Ok(_) => Err(ViewPutError::Unavailable),
                 Err(error) => match target.failed::<()>(error) {
                     Forwarded::Local => local(worktree_order, read).await,
