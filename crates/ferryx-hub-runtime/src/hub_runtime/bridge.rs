@@ -1231,7 +1231,7 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
         Vec<ferryx_hub::supervisor::orchestration::HarnessInfo>,
         ferryx_hub::supervisor::pane_host::PaneError,
     > {
-        use ferryx_hub::supervisor::pane_host::{PaneError, PaneHost as _, PANE_HOST_FAILED};
+        use ferryx_hub::supervisor::pane_host::{PaneError, PANE_HOST_FAILED};
         let installed = tokio::task::spawn_blocking(installed_agents)
             .await
             .map_err(|error| {
