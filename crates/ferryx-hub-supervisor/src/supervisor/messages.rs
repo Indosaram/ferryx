@@ -3527,12 +3527,17 @@ impl Messages {
             Some(_) => resume::Rung::None,
             None => resume::record(&mut tx, leader, &outcome, chrono::Utc::now()).await?,
         };
-        let shown = checked.apply(match (&outcome, resume::rung_words(rung)) {
+        // A fallback that failed too says both failures, not only its own.
+        let told = match self.both_failed(leader, &outcome).await {
+            Some(both) => both,
+            None => outcome.clone(),
+        };
+        let shown = checked.apply(match (&told, resume::rung_words(rung)) {
             (TurnOutcome::Failed { code, message }, Some(words)) => TurnOutcome::Failed {
                 code: code.clone(),
                 message: format!("{message} {words}"),
             },
-            _ => outcome.clone(),
+            _ => told.clone(),
         });
         for row in &rows {
             // A steered message the pane never took is not part of the turn's outcome.

@@ -1104,6 +1104,18 @@ impl Dispatcher {
                 Ok(Some(reason)) => {
                     let code = reason.split(':').next().unwrap_or(RUN_QUEUED).to_owned();
                     self.note_wait(&goal, &code, &reason, queue).await?;
+                    // The owner reads why goals wait and how much room they need, once a day per
+                    // goal, not only in a log.
+                    if code == super::lane_admission::LANE_RESOURCES_LOW {
+                        let told = crate::spend_guard::tell_lane_resources(
+                            &self.pool,
+                            &goal.goal_id,
+                            &reason,
+                        );
+                        if let Err(error) = told.await {
+                            tracing::warn!(%error, goal_id = %goal.goal_id, "a goal held for resources was not told to the owner");
+                        }
+                    }
                     return done(skipped(request_id, &code));
                 }
                 Err(refusal) => unreported = Some(refusal),

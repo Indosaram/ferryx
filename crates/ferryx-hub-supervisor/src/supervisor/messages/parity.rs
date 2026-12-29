@@ -56,13 +56,19 @@ pub(super) struct Fallback {
 }
 
 impl Fallback {
+    /// Stored when the message is handed over: it says only what is known then. The app shows
+    /// it above the other agent's answer once there is one ([`Messages::passed_on_view`]), and
+    /// with both failures when the other agent failed too ([`Messages::both_failed`]).
     fn note(&self) -> String {
         crate::locale::text(
             &format!(
-                "{}이(가) 답하지 못해 {}이(가) 대신 답했습니다.",
+                "{}이(가) 답하지 못해 메시지를 {}에게 넘겼습니다.",
                 self.from, self.to
             ),
-            &format!("{} did not answer; {} answered.", self.from, self.to),
+            &format!(
+                "{} did not answer; the message went to {}.",
+                self.from, self.to
+            ),
         )
     }
 }
@@ -588,6 +594,9 @@ impl Messages {
                 {
                     format!("{note}\n\n{reply}")
                 }
+                (MessageState::Failed | MessageState::Uncertain, Some(_)) => {
+                    both_failed_text(row, &reply)
+                }
                 _ => reply,
             }
         });
@@ -606,6 +615,43 @@ impl Messages {
             accepted_at: row.accepted_at.clone(),
         }))
     }
+}
+
+impl Messages {
+    /// The failure a fallback's own turn settles with when the message's first agent failed as
+    /// well: both failures, so the sender reads that neither answered and why. `None` for any
+    /// other turn.
+    pub(super) async fn both_failed(&self, leader: &Row, outcome: &TurnOutcome) -> Option<TurnOutcome> {
+        let TurnOutcome::Failed { code, message } = outcome else {
+            return None;
+        };
+        let first = leader.request_id.strip_suffix(FALLBACK_SUFFIX)?;
+        let first = match self.row(first).await {
+            Ok(first) => first?,
+            Err(error) => {
+                tracing::warn!(%error, "the first failure of a failed fallback was not read");
+                return None;
+            }
+        };
+        Some(TurnOutcome::Failed {
+            code: code.clone(),
+            message: both_failed_text(&first, &format!("{code}: {message}")),
+        })
+    }
+}
+
+/// Says that the first agent of `first` and its fallback both failed, with why: `then` is the
+/// fallback's failure.
+fn both_failed_text(first: &Row, then: &str) -> String {
+    let note = first.detail.as_deref().unwrap_or_default();
+    let why = match first.outcome() {
+        Some(TurnOutcome::Failed { code, message }) => format!("{code}: {message}"),
+        _ => crate::locale::text("알 수 없음", "not known"),
+    };
+    crate::locale::text(
+        &format!("{note} 그 에이전트도 실패해 아무도 답하지 못했습니다.\n처음: {why}\n다음: {then}"),
+        &format!("{note} It failed too, so neither answered.\nFirst: {why}\nThen: {then}"),
+    )
 }
 
 /// Whether `request_id` is a fallback's: its row is shown inside its failed message's.

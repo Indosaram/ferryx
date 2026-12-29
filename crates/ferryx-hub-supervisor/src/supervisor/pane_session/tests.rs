@@ -531,3 +531,16 @@ async fn every_channel_session_works_in_a_private_folder_of_its_own() {
     );
     assert_eq!(rig.sessions.load("default").await.unwrap().cwd, owner_cwd);
 }
+
+/// M-4: an agent that is not installed answers the message at once (the message fails with what
+/// is missing and is to be sent again) instead of waiting for the agent; the session itself is not
+/// refused, so the next message starts it once the agent is back. On the old code the error was
+/// transient and the message waited with no answer.
+#[test]
+fn an_agent_that_is_not_installed_fails_the_message_at_once() {
+    let missing = SessionError::new(
+        crate::supervisor::pane_host::AGENT_NOT_INSTALLED,
+        "mhc is not installed on this computer",
+    );
+    assert!(!missing.is_transient(), "{missing}");
+}

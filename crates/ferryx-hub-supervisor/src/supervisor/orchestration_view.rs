@@ -240,12 +240,19 @@ pub async fn apply(
                     core_agent::judge_confinement(&id, &info.permissions)
                         .map_err(HubError::config)?;
                 }
-                Ok(CoreChoice {
-                    harness: id,
-                    model: model
-                        .map(|model| model.trim().to_owned())
-                        .filter(|model| !model.is_empty()),
-                })
+                let model = model
+                    .map(|model| model.trim().to_owned())
+                    .filter(|model| !model.is_empty());
+                // M-3: a model the agent cannot be started on is refused when it is chosen, not
+                // when the core or its fallback first has to run.
+                if let Some(model) = &model {
+                    if super::lane_launch::model_args(&pane_agent(&id), model).is_none() {
+                        return Err(HubError::config(format!(
+                            "{id} cannot be started on the model {model}: Ferryx knows no model flag for it, so leave its model empty"
+                        )));
+                    }
+                }
+                Ok(CoreChoice { harness: id, model })
             };
             let settings = CoreSettings {
                 core: choose(core, core_model, was_core)?,
@@ -1056,9 +1063,9 @@ mod tests {
     #[tokio::test]
     async fn saves_the_models_and_drops_a_blank_one() {
         let pool = fixture().await;
-        let harnesses = [harness("a", true), harness("b", true)];
+        let harnesses = [harness("claude", true), harness("b", true)];
         let change = serde_json::from_value::<OwnerChange>(json!({
-            "op": "setCore", "core": "a", "coreModel": " m1 ", "fallback": "b", "fallbackModel": " ",
+            "op": "setCore", "core": "claude", "coreModel": " m1 ", "fallback": "b", "fallbackModel": " ",
         }))
         .unwrap();
         apply(&pool, &SupervisorRuntime::new(), change, &harnesses)
@@ -1068,6 +1075,25 @@ mod tests {
         let saved = core_agent::load_settings(&pool).await.unwrap().unwrap();
         assert_eq!(saved.core.model.as_deref(), Some("m1"));
         assert_eq!(saved.fallback.unwrap().model, None);
+    }
+
+    /// M-3: a model on an agent Ferryx cannot start on a model is refused when it is chosen, with
+    /// the reason, and nothing is saved. On the old code it was saved and the fallback failed at
+    /// launch with PANE_LAUNCH_CHOICE_UNSUPPORTED.
+    #[tokio::test]
+    async fn a_model_the_agent_cannot_be_started_on_is_refused_when_chosen() {
+        let pool = fixture().await;
+        let harnesses = [harness("claude", true), harness("b", true)];
+        let change = serde_json::from_value::<OwnerChange>(json!({
+            "op": "setCore", "core": "claude", "fallback": "b", "fallbackModel": "m2",
+        }))
+        .unwrap();
+        let refused = apply(&pool, &SupervisorRuntime::new(), change, &harnesses)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("cannot be started on the model m2"), "{refused}");
+        assert_eq!(core_agent::load_settings(&pool).await.unwrap(), None);
     }
 
     /// An owner with one project checked out on this computer, and that project's id.

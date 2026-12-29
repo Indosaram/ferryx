@@ -277,8 +277,13 @@ pub async fn run_job(
                 "{JOB_CUT}the job's turn reported no end"
             )))
         }
+        // 3b: the pane died under the turn (the daemon stopped): it may have done part of its
+        // work, so it is cut short, which tells the owner once and never runs it again.
         Ok(Ended::Gone(why)) => {
-            return Err(HubError::message(format!("{}: {why}", worker::PANE_GONE)))
+            return Err(HubError::message(format!(
+                "{JOB_CUT}{}: {why}",
+                worker::PANE_GONE
+            )))
         }
         Ok(Ended::TimedOut) => {
             // Interrupted at the ceiling by follow(): the job's own pane is closed as a stop, so

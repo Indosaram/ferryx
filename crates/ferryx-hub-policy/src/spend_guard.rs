@@ -1639,6 +1639,21 @@ pub async fn tell_run_unconfirmed(
     .await
 }
 
+/// Tells the owner, once a day per goal, that goal `goal_id` waits because this computer is short
+/// of disk or memory; `why` names what is low and the free space it needs.
+pub async fn tell_lane_resources(pool: &SqlitePool, goal_id: &str, why: &str) -> Result<()> {
+    let day = chrono::Utc::now().date_naive();
+    tell_owner(
+        pool,
+        &format!("lane-resources:{goal_id}:{day}"),
+        &crate::locale::text(
+            &format!("목표 {goal_id}이 자원이 부족해 시작을 기다립니다: {why}\n공간을 비우면 저절로 시작합니다. 기준은 FERRYX_HUB_LANE_MIN_FREE_DISK_GB와 FERRYX_HUB_LANE_MIN_FREE_MEMORY_PERCENT로 바꿀 수 있습니다."),
+            &format!("Goal {goal_id} waits to start because this computer is short of room: {why}\nIt starts by itself once there is room. The bounds are set with FERRYX_HUB_LANE_MIN_FREE_DISK_GB and FERRYX_HUB_LANE_MIN_FREE_MEMORY_PERCENT."),
+        ),
+    )
+    .await
+}
+
 /// Takes the lines for the owner along from this machine's replaced database, attached as `other`,
 /// at a take-over; those already delivered too, so that none is sent again, not even one that still
 /// waits in the outbox here. A line that is still in the outbox there is sent from here.

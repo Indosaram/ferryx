@@ -29,7 +29,8 @@ use std::time::Duration;
 use super::super::command_guard::LiveRequest;
 use super::super::pane_host::{
     AgentMemory, Handover, PaneClose, PaneError, PaneLaunch, PaneLauncher, PanePermission,
-    PaneRole, TurnOutcome, AGENT_UNSUPPORTED, GUARD_UNAVAILABLE, LAUNCH_CHOICE_UNSUPPORTED,
+    PaneRole, TurnOutcome, AGENT_NOT_INSTALLED, AGENT_UNSUPPORTED, GUARD_UNAVAILABLE,
+    LAUNCH_CHOICE_UNSUPPORTED,
 };
 
 /// The longest one wait for a turn result lasts before the pane itself is read again.
@@ -54,7 +55,7 @@ pub const START_DIALOG_BOUND: Duration = Duration::from_secs(60);
 /// A command guard that is not armed yet (`GUARD_UNAVAILABLE`, a hub still starting) says nothing
 /// about the agent: the work waits and runs on the same agent ([`super::GUARD_WAIT`]).
 pub fn refused_agent(failure: &str) -> bool {
-    [AGENT_UNSUPPORTED, LAUNCH_CHOICE_UNSUPPORTED]
+    [AGENT_UNSUPPORTED, AGENT_NOT_INSTALLED, LAUNCH_CHOICE_UNSUPPORTED]
         .iter()
         .any(|code| failure.contains(code))
 }
