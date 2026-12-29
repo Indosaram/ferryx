@@ -133,6 +133,7 @@ impl TestDaemonClient {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let resp = self
             .send_request(&DaemonRequest::Write {
+                expected_conversation_id: None,
                 session_id: session_id.to_string(),
                 data: data.to_vec(),
             })
