@@ -90,10 +90,86 @@ impl Generation {
             slot_set(&SUPERVISOR_RUNTIME, None);
         }
         ferryx_hub::supervisor::SupervisorRuntime::clear_current(self.supervisor.id());
+        // The route and launcher go before the credentials: nothing hands a message over to a
+        // pane whose tools already ended.
+        if let Some(mine) = &self.installed.messages {
+            if ferryx_hub::supervisor::messages::installed()
+                .is_some_and(|current| Arc::ptr_eq(&current, mine))
+            {
+                ferryx_hub::supervisor::messages::install(None);
+            }
+        }
+        if let Some(mine) = &self.installed.launcher {
+            if ferryx_hub::supervisor::pane_host::installed()
+                .is_some_and(|current| Arc::ptr_eq(&current, mine))
+            {
+                ferryx_hub::supervisor::pane_host::install(None);
+            }
+        }
         // No pane session credential or turn outlives the generation that issued it.
         ferryx_hub::supervisor::pane_tools::end_generation(self.supervisor.id()).await;
         ferryx_hub::supervisor::core_agent::stop(self.supervisor.id()).await;
     }
+}
+
+/// The supervisor's pane sessions of this generation: the daemon bridge as the pane host, the
+/// one launcher every role launches through, the sessions and the message route. Installs the
+/// launcher and the route for the process, takes over the guards of the panes a previous hub
+/// started and settles what it left open; the caller runs the route as a generation task.
+async fn start_pane_sessions(
+    launch: &HubLaunch,
+    supervisor: &Arc<ferryx_hub::supervisor::SupervisorRuntime>,
+    tools: Arc<ferryx_hub::supervisor::pane_tools::PaneTools>,
+    data_dir: &std::path::Path,
+) -> (
+    Arc<ferryx_hub::supervisor::pane_host::PaneLauncher>,
+    Arc<ferryx_hub::supervisor::messages::Messages>,
+) {
+    use ferryx_hub::supervisor::{messages, pane_host, pane_session};
+    let pool = launch.hub.pool.clone();
+    let host: Arc<dyn pane_host::PaneHost> = launch.bridge.clone();
+    let launcher = Arc::new(pane_host::PaneLauncher::new(
+        host,
+        pane_host::GuardContext {
+            pool: pool.clone(),
+            state_dir: data_dir.join("command-guard"),
+            search_path: std::env::var_os("PATH").unwrap_or_default(),
+        },
+    ));
+    pane_host::install(Some(Arc::clone(&launcher)));
+    let sessions = Arc::new(pane_session::PaneSessions::new(
+        pool.clone(),
+        Arc::clone(supervisor),
+        Arc::clone(&launcher),
+        tools,
+        data_dir.to_path_buf(),
+        launch.hub.owner_session().storage_key(),
+    ));
+    match sessions.adopt_guards().await {
+        Ok(unguarded) if !unguarded.is_empty() => {
+            tracing::warn!(?unguarded, "these supervisor panes run without a renewed command guard until their next restart");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "the supervisor panes' guards were not taken over"),
+    }
+    let fleet: Arc<dyn ferryx_hub::supervisor::session_tools::FleetSource> =
+        Arc::new(panel_autonomy::FullFleet {
+            state: Arc::clone(launch.server.remote_state()),
+        });
+    let route = Arc::new(messages::Messages::new(
+        pool,
+        sessions,
+        Some(fleet),
+        messages::SessionDefaults {
+            cwd: home_dir().to_string_lossy().into_owned(),
+            choice: pane_session::SessionChoice::agent(pane_session::DEFAULT_AGENT),
+        },
+    ));
+    if let Err(error) = route.reconcile().await {
+        tracing::error!(%error, "the supervisor messages a previous hub left open were not reconciled; the route retries them as it runs");
+    }
+    messages::install(Some(Arc::clone(&route)));
+    (launcher, route)
 }
 
 /// The supervisor's dispatcher for this hub generation. It drains committed ready intents at
@@ -716,8 +792,19 @@ pub async fn spawn_generation(
         data_dir.join("secrets").join("core-tools").join("sessions"),
     )
     .with_admission(Arc::new(ferryx_hub::chat::intake::admits_principal));
-    if let Err(failure) = ferryx_hub::supervisor::pane_tools::install(pane_tools).await {
-        tracing::error!(code = %failure.code, message = %failure.message, "the pane session tools did not start; pane sessions can call no supervisor tool");
+    match ferryx_hub::supervisor::pane_tools::install(pane_tools).await {
+        Ok((tools, _reconciled)) => {
+            let (launcher, messages) =
+                start_pane_sessions(launch, &supervisor, tools, &data_dir).await;
+            tasks.push(ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(
+                Arc::clone(&messages).run(),
+            )));
+            installed.launcher = Some(launcher);
+            installed.messages = Some(messages);
+        }
+        Err(failure) => {
+            tracing::error!(code = %failure.code, message = %failure.message, "the pane session tools did not start; the supervisor's pane sessions do not run");
+        }
     }
     // Owner memory seeding runs as this generation's task: only on
     // the lease holder, and a stand-down ends it with the generation.

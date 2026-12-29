@@ -67,10 +67,41 @@ pub const SESSION_UNKNOWN: &str = "SUPERVISOR_SESSION_UNKNOWN";
 pub const SESSION_RETIRED: &str = "SUPERVISOR_SESSION_RETIRED";
 /// A session name taken by a session of another kind or address.
 pub const SESSION_CONFLICT: &str = "SUPERVISOR_SESSION_CONFLICT";
+/// The owner stopped the session.
+pub const SESSION_STOPPED: &str = "SUPERVISOR_SESSION_STOPPED";
 /// A restart is not due yet.
 pub const SESSION_BACKOFF: &str = "SUPERVISOR_SESSION_BACKOFF";
 /// The hub store failed.
 pub const SESSION_STORE: &str = "SUPERVISOR_SESSION_STORE";
+
+/// The panes the supervisor's own sessions run in, as session refs. Their prompts are the owner's
+/// alone: no rule, judge or recovery acts on them.
+pub async fn supervisor_panes(
+    pool: &SqlitePool,
+) -> Result<std::collections::HashSet<String>, sqlx::Error> {
+    let recorded: Vec<String> =
+        sqlx::query_scalar("SELECT pane FROM supervisor_pane_credentials WHERE pane IS NOT NULL")
+            .fetch_all(pool)
+            .await?;
+    // A webhook session has no credential: its pane is known from the session row alone.
+    let running: Vec<String> =
+        sqlx::query_scalar("SELECT pane FROM supervisor_pane_sessions WHERE pane IS NOT NULL")
+            .fetch_all(pool)
+            .await?;
+    Ok(recorded
+        .into_iter()
+        .chain(
+            running
+                .iter()
+                .map(|pane| SessionRef::new(LOCAL_HOST_ID, pane).as_str().to_owned()),
+        )
+        .collect())
+}
+
+/// Whether `pane` is one the supervisor's own sessions run in.
+pub async fn is_supervisor_pane(pool: &SqlitePool, pane: &SessionRef) -> Result<bool, sqlx::Error> {
+    Ok(supervisor_panes(pool).await?.contains(pane.as_str()))
+}
 
 /// Who a session serves. Stored at creation, never changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -80,8 +111,10 @@ pub enum SessionKind {
     Owner,
     /// One shared channel, for all its members, the owner included.
     Channel,
-    /// The direct messages of an admitted person who is not the owner (or a webhook's source).
+    /// The direct messages of an admitted person who is not the owner.
     Person,
+    /// One webhook source: read-only, no tools, never resumed.
+    Webhook,
 }
 
 impl SessionKind {
@@ -90,6 +123,7 @@ impl SessionKind {
             Self::Owner => "owner",
             Self::Channel => "channel",
             Self::Person => "person",
+            Self::Webhook => "webhook",
         }
     }
 
@@ -98,6 +132,7 @@ impl SessionKind {
             "owner" => Some(Self::Owner),
             "channel" => Some(Self::Channel),
             "person" => Some(Self::Person),
+            "webhook" => Some(Self::Webhook),
             _ => None,
         }
     }
@@ -107,14 +142,14 @@ impl SessionKind {
         match self {
             Self::Owner => InstructionsKind::Owner,
             Self::Channel => InstructionsKind::Channel,
-            Self::Person => InstructionsKind::OtherPerson,
+            Self::Person | Self::Webhook => InstructionsKind::OtherPerson,
         }
     }
 
     pub fn role(self) -> PaneRole {
         match self {
             Self::Owner => PaneRole::Supervisor,
-            Self::Channel | Self::Person => PaneRole::Channel,
+            Self::Channel | Self::Person | Self::Webhook => PaneRole::Channel,
         }
     }
 
@@ -170,6 +205,9 @@ pub enum SessionState {
     Failing,
     /// Its agent cannot run in a pane; nothing is retried until the choice changes.
     Refused,
+    /// The owner stopped it: no pane runs and nothing restarts it until he starts it or sends it
+    /// a message.
+    Stopped,
     Retired,
 }
 
@@ -180,6 +218,7 @@ impl SessionState {
             "live" => Self::Live,
             "failing" => Self::Failing,
             "refused" => Self::Refused,
+            "stopped" => Self::Stopped,
             "retired" => Self::Retired,
             _ => Self::Idle,
         }
@@ -192,6 +231,7 @@ impl SessionState {
             Self::Live => "live",
             Self::Failing => "failing",
             Self::Refused => "refused",
+            Self::Stopped => "stopped",
             Self::Retired => "retired",
         }
     }
@@ -284,6 +324,21 @@ const COLUMNS: &str = "session, kind, address, title, agent, model, effort, want
     wanted_model, wanted_effort, cwd, pane, conversation, launch_request, guard, state, failures, \
     retry_at, last_error, told_at";
 
+/// A session as the sidebar and chat show it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStatus {
+    #[serde(flatten)]
+    pub row: SessionRow,
+    /// What the pane's agent does now; `None` without a live pane.
+    pub activity: Option<super::pane_host::PaneActivity>,
+    /// A question or approval in the pane waits for the owner: the supervisor never answers its
+    /// own pane.
+    pub waiting_on_owner: bool,
+    /// The daemon terminal session the pane chat opens.
+    pub terminal_session: Option<String>,
+}
+
 /// A session's agent, running in its pane now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LivePane {
@@ -354,6 +409,8 @@ pub struct Demand {
     /// more rights than the one whose turn ran last in this shared session, so nothing an earlier
     /// turn left running in the pane may keep running. Only honoured while idle.
     pub fresh_process: bool,
+    /// The owner asks for the pane (his message): a session he stopped starts again.
+    pub start: bool,
 }
 
 /// The time source, replaceable in tests.
@@ -509,6 +566,31 @@ impl PaneSessions {
         stored.into_iter().map(Stored::row).collect()
     }
 
+    /// What the sidebar and chat show of `session`: the stored row, and from a live pane what its
+    /// agent does now and whether it waits on the owner.
+    pub async fn status(&self, session: &str) -> Result<SessionStatus, SessionError> {
+        let row = self.load(session).await?;
+        let reading = match &row.pane {
+            Some(pane) => self.launcher.host().read(pane).await?,
+            None => None,
+        };
+        Ok(SessionStatus {
+            activity: reading.as_ref().map(|reading| reading.activity),
+            waiting_on_owner: reading.as_ref().is_some_and(|reading| reading.prompt_open),
+            terminal_session: row.pane.clone(),
+            row,
+        })
+    }
+
+    /// [`Self::status`] of every session that is not retired, in [`Self::list`] order.
+    pub async fn statuses(&self) -> Result<Vec<SessionStatus>, SessionError> {
+        let mut statuses = Vec::new();
+        for row in self.list().await? {
+            statuses.push(self.status(&row.session).await?);
+        }
+        Ok(statuses)
+    }
+
     /// Stores what the owner picked; it is applied when the session is next idle. A session
     /// refused for its old choice may be tried again with the new one.
     pub async fn choose(&self, session: &str, choice: &SessionChoice) -> Result<(), SessionError> {
@@ -565,6 +647,12 @@ impl PaneSessions {
                 return Err(SessionError::new(
                     SESSION_RETIRED,
                     format!("session {session} was retired"),
+                ))
+            }
+            SessionState::Stopped if !demand.start => {
+                return Err(SessionError::new(
+                    SESSION_STOPPED,
+                    format!("the owner stopped session {session}"),
                 ))
             }
             SessionState::Refused => {
@@ -637,11 +725,17 @@ impl PaneSessions {
             self.refuse(&row, &refusal).await?;
             return Err(refusal.into());
         }
+        if row.kind == SessionKind::Webhook {
+            if let Err(refusal) = self.launcher.host().check_read_only(&wanted.agent) {
+                self.refuse(&row, &refusal).await?;
+                return Err(refusal.into());
+            }
+        }
         // A conversation belongs to the agent that holds it.
         if wanted.agent != row.current.agent {
             resume = None;
         }
-        match self.start(&row, &wanted, resume).await {
+        match self.launch_pane(&row, &wanted, resume).await {
             Ok((launched, conversation)) => Ok(LivePane {
                 session: session.to_owned(),
                 kind: row.kind,
@@ -675,12 +769,57 @@ impl PaneSessions {
             let _held = lock.lock().await;
             let row = self.load(session).await?;
             tracing::warn!(session, reason, "restarting a stuck supervisor pane");
-            if let Some(pane) = row.pane {
-                self.end_pane(session, &pane).await?;
+            if let Some(pane) = &row.pane {
+                self.end_pane(session, pane).await?;
             }
             self.note_failure(&row, reason, false).await?;
         }
         self.ensure(session, demand).await
+    }
+
+    /// Stops `session` for the owner: its running turn ends as stopped and its pane closes, and it
+    /// stays stopped (its conversation kept) until [`Self::start`] or an owner message.
+    pub async fn stop(&self, session: &str) -> Result<(), SessionError> {
+        let lock = self.lock_of(session);
+        let _held = lock.lock().await;
+        let row = self.load(session).await?;
+        if row.state == SessionState::Retired {
+            return Err(SessionError::new(
+                SESSION_RETIRED,
+                format!("session {session} was retired"),
+            ));
+        }
+        if let Some(pane) = &row.pane {
+            self.tools
+                .close_session(session, TurnEnd::Stopped)
+                .await
+                .map_err(|failure| SessionError::new(&failure.code, failure.message))?;
+            self.launcher.close(pane).await?;
+        }
+        sqlx::query(
+            "UPDATE supervisor_pane_sessions
+                SET state = 'stopped', pane = NULL, guard = NULL, launch_request = NULL,
+                    updated_at = ?
+              WHERE session = ?",
+        )
+        .bind(now_text((self.clock)()))
+        .bind(session)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Starts a session the owner stopped, or makes sure any other runs.
+    pub async fn start(&self, session: &str) -> Result<LivePane, SessionError> {
+        self.ensure(
+            session,
+            Demand {
+                idle: true,
+                fresh_process: false,
+                start: true,
+            },
+        )
+        .await
     }
 
     /// Ends `session` for good: its turn ends as stopped, its credential and its pane go. A
@@ -788,7 +927,7 @@ impl PaneSessions {
 
     /// Launches the pane: resuming `resume` when given, else (or when that fails) a new
     /// conversation seeded from the records.
-    async fn start(
+    async fn launch_pane(
         &self,
         row: &SessionRow,
         choice: &SessionChoice,
@@ -798,11 +937,22 @@ impl PaneSessions {
             instructions::write_launch_instructions(&self.data_dir, row.kind.instructions())
                 .await
                 .map_err(|error| SessionError::new(SESSION_STORE, error.to_string()))?;
-        let issued = self
-            .tools
-            .issue(&row.session)
-            .await
-            .map_err(|failure| SessionError::new(&failure.code, failure.message))?;
+        let webhook = row.kind == SessionKind::Webhook;
+        let (mcp_servers, env) = if webhook {
+            // Webhook text orders nothing: no tools entry, and the agent runs read-only.
+            self.launcher.host().check_read_only(&choice.agent)?;
+            (Vec::new(), BTreeMap::new())
+        } else {
+            let issued = self
+                .tools
+                .issue(&row.session)
+                .await
+                .map_err(|failure| SessionError::new(&failure.code, failure.message))?;
+            (issued.mcp, issued.env.into_iter().collect::<BTreeMap<_, _>>())
+        };
+        // A read-only resume was never observed to stay read-only: a webhook session always
+        // starts a new conversation.
+        let resume = if webhook { None } else { resume };
         let base = PaneLaunch {
             launch_request: String::new(),
             agent: choice.agent.clone(),
@@ -810,9 +960,13 @@ impl PaneSessions {
             role: row.kind.role(),
             title: row.title.clone(),
             instructions_file: Some(instructions),
-            mcp_servers: issued.mcp,
-            permission: Some(PanePermission::Auto),
-            env: issued.env.into_iter().collect::<BTreeMap<_, _>>(),
+            mcp_servers,
+            permission: Some(if webhook {
+                PanePermission::ReadOnly
+            } else {
+                PanePermission::Auto
+            }),
+            env,
             vault: row.kind.vault(),
             model: choice.model.clone(),
             effort: choice.effort.clone(),
@@ -878,7 +1032,12 @@ impl PaneSessions {
             .launch(launch.clone(), None, self.live_request(&row.session))
             .await?;
         let pane = SessionRef::new(LOCAL_HOST_ID, &launched.pane.session_id);
-        if let Err(failure) = self.tools.set_pane(&row.session, &pane).await {
+        let recorded = if row.kind == SessionKind::Webhook {
+            Ok(())
+        } else {
+            self.tools.set_pane(&row.session, &pane).await
+        };
+        if let Err(failure) = recorded {
             // A pane whose supervisor could answer its own prompts never stays.
             if let Err(error) = self.launcher.close(&launched.pane.session_id).await {
                 tracing::warn!(session = %row.session, %error, "a supervisor pane whose own-pane record failed was not closed");

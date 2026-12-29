@@ -6,9 +6,11 @@
 -- agent runs in now and `conversation` the provider conversation it continues. `launch_request` is
 -- the daemon spawn request id of a launch under way: a hub that dies in the middle of it repeats the
 -- spawn with the same id, and the daemon answers with the pane it already made.
+-- A session the owner stopped stays 'stopped', its pane closed, until he starts it again or sends
+-- it a message; nothing restarts it by itself.
 CREATE TABLE supervisor_pane_sessions (
     session TEXT PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('owner', 'channel', 'person')),
+    kind TEXT NOT NULL CHECK (kind IN ('owner', 'channel', 'person', 'webhook')),
     -- The shared channel or person a channel or person session serves; NULL for an owner session.
     address TEXT,
     title TEXT NOT NULL,
@@ -26,7 +28,8 @@ CREATE TABLE supervisor_pane_sessions (
     -- The id of the pane's command guard, renewed by the next hub start.
     guard TEXT,
     state TEXT NOT NULL DEFAULT 'idle'
-        CHECK (state IN ('idle', 'starting', 'live', 'failing', 'refused', 'retired')),
+        CHECK (state IN ('idle', 'starting', 'live', 'failing', 'refused', 'stopped',
+            'retired')),
     failures INTEGER NOT NULL DEFAULT 0,
     retry_at TEXT,
     last_error TEXT,

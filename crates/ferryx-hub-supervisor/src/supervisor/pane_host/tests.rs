@@ -1,15 +1,21 @@
-use std::collections::{HashSet, VecDeque};
+//! Test support for anything that drives panes through [`PaneHost`]: a daemon stand-in, a
+//! temporary folder and a launcher over both.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Mutex, PoisonError};
+
+use async_trait::async_trait;
 
 use super::*;
 
 /// A daemon stand-in: panes, hand-overs and turn results kept in memory.
 #[derive(Default)]
-pub(crate) struct FakeHost {
+pub struct FakeHost {
     pub inner: Mutex<FakeState>,
 }
 
 #[derive(Default)]
-pub(crate) struct FakeState {
+pub struct FakeState {
     pub launches: Vec<PaneLaunch>,
     pub by_request: HashMap<String, String>,
     pub panes: HashMap<String, PaneReading>,
@@ -20,6 +26,7 @@ pub(crate) struct FakeState {
     pub interrupts: Vec<(String, String)>,
     pub closed: Vec<String>,
     pub refused_agents: HashSet<String>,
+    pub no_read_only: HashSet<String>,
     pub failing_launches: usize,
     pub failing_resumes: bool,
 }
@@ -27,6 +34,20 @@ pub(crate) struct FakeState {
 impl FakeHost {
     pub fn state(&self) -> std::sync::MutexGuard<'_, FakeState> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Replaces what reading `pane` answers; `None` makes it gone.
+    pub fn set_reading(&self, pane: &str, reading: Option<PaneReading>) {
+        let mut state = self.state();
+        match reading {
+            Some(reading) => state.panes.insert(pane.to_owned(), reading),
+            None => state.panes.remove(pane),
+        };
+    }
+
+    /// Settles (or sets) the result of the message `request_id`.
+    pub fn set_result(&self, request_id: &str, outcome: TurnOutcome) {
+        self.state().results.insert(request_id.to_owned(), outcome);
     }
 
     pub fn live_reading(conversation: Option<&str>) -> PaneReading {
@@ -37,6 +58,7 @@ impl FakeHost {
             activity: PaneActivity::Idle,
             conversation: conversation.map(str::to_owned),
             prompt_open: false,
+            prompt_id: None,
             compaction: None,
         }
     }
@@ -69,6 +91,13 @@ impl PaneHost for FakeHost {
     ) -> Result<(), PaneError> {
         if self.state().refused_agents.contains(agent) {
             return Err(PaneError::new(AGENT_UNSUPPORTED, format!("{agent} gives no turn-end signal")));
+        }
+        Ok(())
+    }
+
+    fn check_read_only(&self, agent: &str) -> Result<(), PaneError> {
+        if self.state().no_read_only.contains(agent) {
+            return Err(PaneError::new(AGENT_UNSUPPORTED, format!("{agent} has no proven read-only launch")));
         }
         Ok(())
     }
@@ -137,6 +166,22 @@ impl PaneHost for FakeHost {
             .unwrap_or(TurnOutcome::Running))
     }
 
+    async fn wait_result(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        _timeout: std::time::Duration,
+    ) -> Result<TurnOutcome, PaneError> {
+        let state = self.state();
+        if let Some(outcome) = state.results.get(request_id) {
+            return Ok(outcome.clone());
+        }
+        if !state.panes.contains_key(session_id) {
+            return Ok(TurnOutcome::PaneGone);
+        }
+        Ok(TurnOutcome::Running)
+    }
+
     async fn interrupt(&self, session_id: &str, request_id: &str) -> Result<(), PaneError> {
         let mut state = self.state();
         state
@@ -156,7 +201,7 @@ impl PaneHost for FakeHost {
     }
 }
 
-pub(crate) struct TempDir(pub PathBuf);
+pub struct TempDir(pub PathBuf);
 
 impl TempDir {
     pub fn new(name: &str) -> Self {
@@ -176,7 +221,7 @@ impl Drop for TempDir {
     }
 }
 
-pub(crate) fn launcher(pool: &SqlitePool, dir: &TempDir, host: Arc<FakeHost>) -> PaneLauncher {
+pub fn launcher(pool: &SqlitePool, dir: &TempDir, host: Arc<FakeHost>) -> PaneLauncher {
     PaneLauncher::new(
         host,
         GuardContext {
@@ -187,7 +232,7 @@ pub(crate) fn launcher(pool: &SqlitePool, dir: &TempDir, host: Arc<FakeHost>) ->
     )
 }
 
-pub(crate) fn plain_launch(request: &str) -> PaneLaunch {
+pub fn plain_launch(request: &str) -> PaneLaunch {
     PaneLaunch {
         launch_request: request.to_owned(),
         agent: "maho".to_owned(),
@@ -206,110 +251,115 @@ pub(crate) fn plain_launch(request: &str) -> PaneLaunch {
     }
 }
 
-fn no_turn() -> LiveRequest {
-    Arc::new(|| None)
-}
+#[cfg(test)]
+mod cases {
+    use super::*;
 
-#[tokio::test]
-async fn a_launch_puts_the_guard_first_on_path_and_keeps_the_agent_env() {
-    let pool = crate::storage::memory().await.unwrap();
-    let dir = TempDir::new("pane-host");
-    let host = Arc::new(FakeHost::default());
-    let launcher = launcher(&pool, &dir, Arc::clone(&host));
+    fn no_turn() -> LiveRequest {
+        Arc::new(|| None)
+    }
 
-    let launched = launcher
-        .launch(plain_launch("spawn-1"), None, no_turn())
-        .await
-        .unwrap();
+    #[tokio::test]
+    async fn a_launch_puts_the_guard_first_on_path_and_keeps_the_agent_env() {
+        let pool = crate::storage::memory().await.unwrap();
+        let dir = TempDir::new("pane-host");
+        let host = Arc::new(FakeHost::default());
+        let launcher = launcher(&pool, &dir, Arc::clone(&host));
 
-    let sent = host.state().launches[0].clone();
-    let path = sent.env.get("PATH").expect("PATH is set");
-    let first = std::env::split_paths(path).next().expect("one entry");
-    assert_ne!(first, dir.0.join("bin"), "the guard's shims come before the agent's PATH");
-    assert!(std::env::split_paths(path).any(|entry| entry == dir.0.join("bin")));
-    assert_eq!(sent.env.get("WORKER").map(String::as_str), Some("1"));
-    assert!(launched.guard_id.starts_with("pane-"), "a pane without a goal gets a free guard id");
-}
-
-#[tokio::test]
-async fn an_agent_without_a_turn_end_signal_is_refused_before_any_guard_or_pane() {
-    let pool = crate::storage::memory().await.unwrap();
-    let dir = TempDir::new("pane-host");
-    let host = Arc::new(FakeHost::default());
-    host.state().refused_agents.insert("maho".to_owned());
-    let launcher = launcher(&pool, &dir, Arc::clone(&host));
-
-    let refused = launcher
-        .launch(plain_launch("spawn-1"), None, no_turn())
-        .await
-        .unwrap_err();
-
-    assert_eq!(refused.code, AGENT_UNSUPPORTED);
-    assert!(host.state().launches.is_empty());
-}
-
-#[tokio::test]
-async fn a_failed_launch_drops_its_guard() {
-    let pool = crate::storage::memory().await.unwrap();
-    let dir = TempDir::new("pane-host");
-    let host = Arc::new(FakeHost::default());
-    host.state().failing_launches = 1;
-    let launcher = launcher(&pool, &dir, Arc::clone(&host));
-
-    let failed = launcher
-        .launch(plain_launch("spawn-1"), None, no_turn())
-        .await
-        .unwrap_err();
-
-    assert_eq!(failed.code, PANE_HOST_FAILED);
-    assert!(launcher.lock().is_empty(), "nothing is guarded for a pane that never started");
-    assert!(launcher.renew_all().await.is_empty());
-}
-
-#[tokio::test]
-async fn a_repeated_spawn_request_returns_the_same_pane() {
-    let pool = crate::storage::memory().await.unwrap();
-    let dir = TempDir::new("pane-host");
-    let host = Arc::new(FakeHost::default());
-    let launcher = launcher(&pool, &dir, Arc::clone(&host));
-
-    let first = launcher
-        .launch(plain_launch("spawn-1"), None, no_turn())
-        .await
-        .unwrap();
-    let again = launcher
-        .launch(plain_launch("spawn-1"), None, no_turn())
-        .await
-        .unwrap();
-
-    assert_eq!(first.pane.session_id, again.pane.session_id);
-    assert_eq!(host.state().panes.len(), 1);
-}
-
-#[tokio::test]
-async fn closing_a_pane_ends_its_guard_and_renewal_keeps_live_ones() {
-    let pool = crate::storage::memory().await.unwrap();
-    let dir = TempDir::new("pane-host");
-    let host = Arc::new(FakeHost::default());
-    let launcher = launcher(&pool, &dir, Arc::clone(&host));
-    let kept = launcher
-        .launch(plain_launch("spawn-1"), None, no_turn())
-        .await
-        .unwrap();
-    let closed = launcher
-        .launch(plain_launch("spawn-2"), None, no_turn())
-        .await
-        .unwrap();
-
-    launcher.close(&closed.pane.session_id).await.unwrap();
-
-    assert!(launcher.renew_all().await.is_empty());
-    let held: Vec<String> = launcher.lock().keys().cloned().collect();
-    assert_eq!(held, vec![kept.pane.session_id.clone()]);
-    assert!(
-        guard::renew(&closed.guard_id, launcher.spec("/", None, no_turn()))
+        let launched = launcher
+            .launch(plain_launch("spawn-1"), None, no_turn())
             .await
-            .is_none(),
-        "the closed pane's guard is gone for good"
-    );
+            .unwrap();
+
+        let sent = host.state().launches[0].clone();
+        let path = sent.env.get("PATH").expect("PATH is set");
+        let first = std::env::split_paths(path).next().expect("one entry");
+        assert_ne!(first, dir.0.join("bin"), "the guard's shims come before the agent's PATH");
+        assert!(std::env::split_paths(path).any(|entry| entry == dir.0.join("bin")));
+        assert_eq!(sent.env.get("WORKER").map(String::as_str), Some("1"));
+        assert!(launched.guard_id.starts_with("pane-"), "a pane without a goal gets a free guard id");
+    }
+
+    #[tokio::test]
+    async fn an_agent_without_a_turn_end_signal_is_refused_before_any_guard_or_pane() {
+        let pool = crate::storage::memory().await.unwrap();
+        let dir = TempDir::new("pane-host");
+        let host = Arc::new(FakeHost::default());
+        host.state().refused_agents.insert("maho".to_owned());
+        let launcher = launcher(&pool, &dir, Arc::clone(&host));
+
+        let refused = launcher
+            .launch(plain_launch("spawn-1"), None, no_turn())
+            .await
+            .unwrap_err();
+
+        assert_eq!(refused.code, AGENT_UNSUPPORTED);
+        assert!(host.state().launches.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_launch_drops_its_guard() {
+        let pool = crate::storage::memory().await.unwrap();
+        let dir = TempDir::new("pane-host");
+        let host = Arc::new(FakeHost::default());
+        host.state().failing_launches = 1;
+        let launcher = launcher(&pool, &dir, Arc::clone(&host));
+
+        let failed = launcher
+            .launch(plain_launch("spawn-1"), None, no_turn())
+            .await
+            .unwrap_err();
+
+        assert_eq!(failed.code, PANE_HOST_FAILED);
+        assert!(launcher.lock().is_empty(), "nothing is guarded for a pane that never started");
+        assert!(launcher.renew_all().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_repeated_spawn_request_returns_the_same_pane() {
+        let pool = crate::storage::memory().await.unwrap();
+        let dir = TempDir::new("pane-host");
+        let host = Arc::new(FakeHost::default());
+        let launcher = launcher(&pool, &dir, Arc::clone(&host));
+
+        let first = launcher
+            .launch(plain_launch("spawn-1"), None, no_turn())
+            .await
+            .unwrap();
+        let again = launcher
+            .launch(plain_launch("spawn-1"), None, no_turn())
+            .await
+            .unwrap();
+
+        assert_eq!(first.pane.session_id, again.pane.session_id);
+        assert_eq!(host.state().panes.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn closing_a_pane_ends_its_guard_and_renewal_keeps_live_ones() {
+        let pool = crate::storage::memory().await.unwrap();
+        let dir = TempDir::new("pane-host");
+        let host = Arc::new(FakeHost::default());
+        let launcher = launcher(&pool, &dir, Arc::clone(&host));
+        let kept = launcher
+            .launch(plain_launch("spawn-1"), None, no_turn())
+            .await
+            .unwrap();
+        let closed = launcher
+            .launch(plain_launch("spawn-2"), None, no_turn())
+            .await
+            .unwrap();
+
+        launcher.close(&closed.pane.session_id).await.unwrap();
+
+        assert!(launcher.renew_all().await.is_empty());
+        let held: Vec<String> = launcher.lock().keys().cloned().collect();
+        assert_eq!(held, vec![kept.pane.session_id.clone()]);
+        assert!(
+            guard::renew(&closed.guard_id, launcher.spec("/", None, no_turn()))
+                .await
+                .is_none(),
+            "the closed pane's guard is gone for good"
+        );
+    }
 }
