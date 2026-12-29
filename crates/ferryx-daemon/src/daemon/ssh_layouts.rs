@@ -11,6 +11,11 @@
 //! poll and write is answered so, never with the copy kept here. A document carries no identity
 //! beside its revision, so on first contact the copy kept here is compared with the target's own
 //! (`adopt_layout`): two different documents never share a revision once clients can write.
+//!
+//! A target that said it has no Ferryx is no owner, so its documents are kept here. That answer is
+//! stored in `plain_ssh_targets.json`, with the documents kept under it: `host:<ssh host id>` holds
+//! the connection that gave it, `layout:<document>` and `view:<workspace>` name a document that must
+//! still be brought to a Ferryx installed there later. A link always outranks the answer.
 
 use super::session_service::{DaemonSessionService, LayoutPutError, ViewPutError};
 use crate::daemon::protocol::{PaneContinuity, PaneContinuityState};
@@ -36,6 +41,15 @@ const PENDING_PREFIX: &str = "ssh-pending:";
 /// listed yet. The target's layout revision does not move when the process starts, and it sends
 /// this daemon no session events. A failed or interrupted leaf waits for the long poll instead.
 const PENDING_RECHECK: Duration = Duration::from_secs(1);
+
+/// How long a machine that could not be asked for its Ferryx is left alone, and how old the answer
+/// "none" may be when a worktree is opened.
+const PROBE_RETRY: Duration = Duration::from_secs(120);
+/// How long a view kept here may still be what a client holds after its target answered: longer than
+/// a poll stays parked.
+const VIEW_CONTACT_GRACE: Duration = Duration::from_secs(30);
+/// How often reads alone ask a machine without Ferryx again.
+const PLAIN_RECHECK: Duration = Duration::from_secs(10 * 60);
 
 /// One layout document: the `ssh:` workspace and the worktree bucket.
 type DocumentKey = (String, Option<String>);
@@ -92,6 +106,12 @@ pub(super) struct SshDocuments {
     /// One re-check at a time per document; holds when the last one finished.
     checks: HashMap<DocumentKey, Arc<tokio::sync::Mutex<Option<Instant>>>>,
     recheck: Option<Duration>,
+    /// `ssh:` workspace id -> when its unlinked machine was last asked for its Ferryx, and whether
+    /// it answered that it has none.
+    probes: HashMap<String, (Instant, bool)>,
+    /// `ssh:` workspace id -> when a target first answered whose view shares its revision with the
+    /// different one kept here.
+    view_contacts: HashMap<String, Instant>,
 }
 
 impl SshDocuments {
@@ -119,6 +139,33 @@ struct Target {
     service: PairedHostService,
     view: crate::paired_host::inventory::HostView,
     repo_root: String,
+}
+
+/// What asking an unlinked machine for its Ferryx came to.
+#[derive(PartialEq, Eq)]
+enum LinkAnswer {
+    Linked,
+    /// It has none, or one too old to be linked.
+    Plain,
+    /// Its Ferryx says nothing usable, so it may own documents. A new pane repairs it.
+    Unclear,
+}
+
+fn plain_host_key(host_id: &str) -> String {
+    format!("host:{host_id}")
+}
+
+fn plain_layout_key(workspace_id: &str, worktree_key: Option<&str>) -> String {
+    format!("layout:{}", serde_json::json!([workspace_id, worktree_key]))
+}
+
+fn plain_view_key(workspace_id: &str) -> String {
+    format!("view:{workspace_id}")
+}
+
+/// Another machine under the same host id has not answered.
+fn plain_connection(host: &crate::ssh::SshHost) -> String {
+    serde_json::json!([host.target(), host.port, host.identity_file, host.jump_host]).to_string()
 }
 
 enum Forwarded<T> {
@@ -336,8 +383,141 @@ impl DaemonSessionService {
         });
     }
 
+    fn plain_targets_path(&self) -> PathBuf {
+        self.paired_ssh_panes_path()
+            .with_file_name("plain_ssh_targets.json")
+    }
+
+    /// Whether `key` is recorded; `Err` when the record cannot be read.
+    async fn plain_recorded(&self, key: String) -> Result<bool, IpcError> {
+        let path = self.plain_targets_path();
+        ferryx_foundation::blocking::run_blocking(move || {
+            super::paired_ssh_panes::load(&path)
+                .map(|recorded| recorded.contains_key(&key))
+                .map_err(IpcError::internal)
+        })
+        .await
+    }
+
+    /// Notes that the document `key` names is kept here as the only copy.
+    async fn keep_plain(&self, key: String) -> Result<(), IpcError> {
+        if self.plain_recorded(key.clone()).await? {
+            return Ok(());
+        }
+        let path = self.plain_targets_path();
+        ferryx_foundation::blocking::run_blocking(move || {
+            super::paired_ssh_panes::insert(&path, &key, "").map_err(IpcError::internal)
+        })
+        .await
+    }
+
+    async fn drop_plain(&self, key: String) {
+        let path = self.plain_targets_path();
+        let dropped = ferryx_foundation::blocking::run_blocking(move || {
+            super::paired_ssh_panes::remove(&path, &key).map_err(IpcError::internal)
+        })
+        .await;
+        if let Err(error) = dropped {
+            tracing::warn!(error = %error.message, "Could not update the SSH targets without Ferryx");
+        }
+    }
+
+    /// The layout kept here for a target that cannot hold it.
+    async fn local_layout(
+        &self,
+        workspace_id: &str,
+        worktree_key: Option<&str>,
+    ) -> m::SharedLayout {
+        let layout = self.layout_for(workspace_id, worktree_key);
+        if layout.revision > 0 && crate::ssh::projects::is_remote(workspace_id) {
+            if let Err(error) = self
+                .keep_plain(plain_layout_key(workspace_id, worktree_key))
+                .await
+            {
+                tracing::warn!(error = %error.message, "Could not note a layout kept for an SSH target");
+            }
+        }
+        layout
+    }
+
+    async fn put_local_layout(
+        &self,
+        workspace_id: &str,
+        worktree_key: Option<&str>,
+        base_revision: u64,
+        tabs: Vec<m::SharedTab>,
+    ) -> Result<m::SharedLayout, LayoutPutError> {
+        if crate::ssh::projects::is_remote(workspace_id)
+            && self
+                .keep_plain(plain_layout_key(workspace_id, worktree_key))
+                .await
+                .is_err()
+        {
+            return Err(LayoutPutError::Unavailable);
+        }
+        self.put_layout_for(workspace_id, worktree_key, base_revision, tabs)
+            .await
+    }
+
+    async fn put_local_view(
+        &self,
+        workspace_id: &str,
+        base_revision: u64,
+        worktree_order: Option<Vec<String>>,
+        read: Vec<m::PaneMarkRead>,
+    ) -> Result<m::WorkspaceView, ViewPutError> {
+        if crate::ssh::projects::is_remote(workspace_id)
+            && self.keep_plain(plain_view_key(workspace_id)).await.is_err()
+        {
+            return Err(ViewPutError::Unavailable);
+        }
+        self.workspace_views
+            .put(workspace_id, base_revision, worktree_order, read)
+            .await
+    }
+
+    /// Whether the unlinked machine of `workspace_id` was not asked for its Ferryx lately.
+    fn probe_due(&self, workspace_id: &str, plain_age: Duration) -> bool {
+        match self.ssh_documents.lock().probes.get(workspace_id) {
+            Some((at, plain)) => at.elapsed() >= if *plain { plain_age } else { PROBE_RETRY },
+            None => true,
+        }
+    }
+
+    /// Asks the unlinked machine of `workspace_id` for its Ferryx when that is due, without holding
+    /// up the read that needs it: a phone may be the only one to ask.
+    fn probe_later(&self, workspace_id: &str) {
+        if !crate::ssh::projects::is_remote(workspace_id)
+            || self.paired_hosts.lock().is_none()
+            || !self.probe_due(workspace_id, PLAIN_RECHECK)
+        {
+            return;
+        }
+        let Some(service) = self.this.upgrade() else {
+            return;
+        };
+        self.ssh_documents
+            .lock()
+            .probes
+            .insert(workspace_id.to_owned(), (Instant::now(), false));
+        let workspace = workspace_id.to_owned();
+        ferryx_foundation::task::spawn(async move {
+            // A linked target that only lacks the capability is kept here too.
+            if matches!(
+                service.ssh_target(&workspace).await,
+                Forwarded::Answer(_) | Forwarded::Unreachable
+            ) {
+                return;
+            }
+            if let Err(error) = service.link_ssh_machine(&workspace).await {
+                tracing::debug!(error = %error.message, "Could not ask an SSH machine for its Ferryx");
+            }
+        });
+    }
+
     /// The daemon that owns the documents of `workspace_id`. An SSH workspace is never kept here for
-    /// want of a link or a lookup: that would open a second writable copy.
+    /// want of a link or a lookup: that would open a second writable copy. It is once its machine
+    /// answered that it has no Ferryx.
     async fn ssh_target(&self, workspace_id: &str) -> Forwarded<Target> {
         if !crate::ssh::projects::is_remote(workspace_id) {
             return Forwarded::Local;
@@ -352,30 +532,48 @@ impl DaemonSessionService {
                 return Forwarded::Unreachable;
             }
         };
-        if hosts.iter().all(|host| host.ssh_host_id.is_none()) {
-            return Forwarded::Unlinked;
-        }
+        let unlinked = hosts.iter().all(|host| host.ssh_host_id.is_none());
         let (store, workspace) = (self.ssh_store_path.clone(), workspace_id.to_owned());
-        let project = match ferryx_foundation::blocking::run_blocking(move || {
-            crate::ssh::projects::resolve(&store, &workspace)
+        let path = self.plain_targets_path();
+        let looked_up = ferryx_foundation::blocking::run_blocking(move || {
+            let (project, host) = crate::ssh::projects::resolve(&store, &workspace)?;
+            let answer = super::paired_ssh_panes::load(&path)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "Could not read the SSH targets without Ferryx");
+                    Default::default()
+                })
+                .remove(&plain_host_key(&project.host_id));
+            let is_current = answer.as_deref() == Some(plain_connection(&host).as_str());
+            Ok((project, answer.is_some(), is_current))
         })
-        .await
-        {
-            Ok((project, _)) => project,
+        .await;
+        let (project, was_plain, is_plain) = match looked_up {
+            Ok(found) => found,
             Err(error) => {
                 tracing::debug!(error = %error.message, "Could not look up an SSH project");
-                return Forwarded::Unreachable;
+                return if unlinked {
+                    Forwarded::Unlinked
+                } else {
+                    Forwarded::Unreachable
+                };
             }
         };
-        match hosts
+        let linked = hosts
             .into_iter()
-            .find(|host| host.ssh_host_id.as_deref() == Some(project.host_id.as_str()))
-        {
-            Some(view) => Forwarded::Answer(Target {
-                service,
-                view,
-                repo_root: project.repo_root,
-            }),
+            .find(|host| host.ssh_host_id.as_deref() == Some(project.host_id.as_str()));
+        match linked {
+            Some(view) => {
+                // It must not count again should the link go away.
+                if was_plain {
+                    self.drop_plain(plain_host_key(&project.host_id)).await;
+                }
+                Forwarded::Answer(Target {
+                    service,
+                    view,
+                    repo_root: project.repo_root,
+                })
+            }
+            None if is_plain => Forwarded::Local,
             None => Forwarded::Unlinked,
         }
     }
@@ -792,6 +990,9 @@ impl DaemonSessionService {
     /// On first contact the copy kept here may be another document with the target's revision. Its
     /// readers would then hear of no change and their edits would be taken for edits of the target's,
     /// so the target's document is saved again unchanged, which raises its revision.
+    ///
+    /// Tabs of a layout kept here while the target had no Ferryx are added to the target's document:
+    /// their readers would take its lack of them for a close.
     async fn adopt_layout(
         &self,
         target: &Target,
@@ -809,6 +1010,10 @@ impl DaemonSessionService {
         let first_contact = !self.ssh_documents.lock().compared.contains(&compared);
         let local = self.layout_for(workspace_id, worktree_key.as_deref());
         let mut seeded_here = false;
+        let plain_key = plain_layout_key(workspace_id, worktree_key.as_deref());
+        let Ok(kept_plain) = self.plain_recorded(plain_key.clone()).await else {
+            return local;
+        };
         if layout.revision == 0 && local.revision > 0 && !local.tabs.is_empty() {
             let mut tabs = local.tabs.clone();
             self.to_target_ids(target, &mut tabs).await;
@@ -828,6 +1033,36 @@ impl DaemonSessionService {
                 Ok(OperationResult::LayoutConflict(stored)) => layout = stored,
                 // The local document stays until the target takes it.
                 _ => return local,
+            }
+        }
+        if kept_plain && !seeded_here {
+            let mut missing: Vec<_> = local
+                .tabs
+                .iter()
+                .filter(|tab| layout.tabs.iter().all(|theirs| theirs.id != tab.id))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                self.to_target_ids(target, &mut missing).await;
+                let mut tabs = layout.tabs.clone();
+                tabs.append(&mut missing);
+                if super::session_service::validate_layout_tabs(&tabs) {
+                    let added = target
+                        .execute(Operation::LayoutPut {
+                            workspace_id: remote_workspace.to_owned(),
+                            worktree_key: worktree_key.clone(),
+                            base_revision: layout.revision,
+                            tabs,
+                        })
+                        .await;
+                    match added {
+                        Ok(OperationResult::Layout(stored)) => layout = stored,
+                        // The next answer is merged instead.
+                        _ => return local,
+                    }
+                } else {
+                    tracing::warn!(workspace_id, "The tabs kept for an SSH target do not fit its layout");
+                }
             }
         }
         if first_contact && !seeded_here && layout.revision > 0 && layout.revision == local.revision
@@ -864,6 +1099,9 @@ impl DaemonSessionService {
         .await;
         self.cache_layout(layout.clone()).await;
         self.ssh_documents.lock().compared.insert(compared);
+        if kept_plain {
+            self.drop_plain(plain_key).await;
+        }
         layout
     }
 
@@ -922,23 +1160,45 @@ impl DaemonSessionService {
         }
     }
 
-    /// Links the machine of `workspace_id`, as starting a pane there does. `false` for one without a
-    /// usable Ferryx: nothing runs there for another desktop to share, and only a new pane installs
-    /// it.
-    async fn link_ssh_machine(&self, workspace_id: &str) -> Result<bool, IpcError> {
+    /// Links the machine of `workspace_id`, as starting a pane there does. One without a usable
+    /// Ferryx is left as it is: nothing runs there for another desktop to share, and only a new pane
+    /// installs it. Its answer that it has none is recorded; a failure to ask is no answer.
+    async fn link_ssh_machine(&self, workspace_id: &str) -> Result<LinkAnswer, IpcError> {
+        let asked = self.ask_ssh_machine(workspace_id).await;
+        let plain = matches!(asked, Ok(LinkAnswer::Plain));
+        self.ssh_documents
+            .lock()
+            .probes
+            .insert(workspace_id.to_owned(), (Instant::now(), plain));
+        asked
+    }
+
+    async fn ask_ssh_machine(&self, workspace_id: &str) -> Result<LinkAnswer, IpcError> {
         let Some(service) = self.paired_hosts.lock().clone() else {
-            return Ok(false);
+            return Ok(LinkAnswer::Unclear);
         };
         let (store, workspace) = (self.ssh_store_path.clone(), workspace_id.to_owned());
         let (_, host) = ferryx_foundation::blocking::run_blocking(move || {
             crate::ssh::projects::resolve(&store, &workspace)
         })
         .await?;
-        if let DaemonProbe::Daemon { .. } = ferryx_ssh::daemon_probe::probe(&host).await? {
-            Box::pin(crate::ssh::daemon_route::route(&service, &host)).await?;
-            return Ok(true);
+        match ferryx_ssh::daemon_probe::probe(&host).await? {
+            DaemonProbe::Daemon { .. } => {
+                Box::pin(crate::ssh::daemon_route::route(&service, &host)).await?;
+                Ok(LinkAnswer::Linked)
+            }
+            DaemonProbe::Incompatible { version: None } => Ok(LinkAnswer::Unclear),
+            DaemonProbe::NotInstalled | DaemonProbe::Incompatible { .. } => {
+                let path = self.plain_targets_path();
+                ferryx_foundation::blocking::run_blocking(move || {
+                    let (key, connection) = (plain_host_key(&host.id), plain_connection(&host));
+                    super::paired_ssh_panes::insert(&path, &key, &connection)
+                        .map_err(IpcError::internal)
+                })
+                .await?;
+                Ok(LinkAnswer::Plain)
+            }
         }
-        Ok(false)
     }
 
     /// The layout document a client reads now: the owner's, or the last one kept here while the
@@ -950,10 +1210,15 @@ impl DaemonSessionService {
     ) -> Option<m::SharedLayout> {
         let mut layout = match self.forward_layout(workspace_id, worktree_key).await {
             Forwarded::Answer(layout) => layout,
-            Forwarded::Local | Forwarded::Unreachable => {
-                self.layout_for(workspace_id, worktree_key)
+            Forwarded::Local => {
+                self.probe_later(workspace_id);
+                self.local_layout(workspace_id, worktree_key).await
             }
-            Forwarded::Unlinked => return None,
+            Forwarded::Unreachable => self.layout_for(workspace_id, worktree_key),
+            Forwarded::Unlinked => {
+                self.probe_later(workspace_id);
+                return None;
+            }
         };
         self.hide_closing(&mut layout.tabs).await;
         Some(layout)
@@ -967,19 +1232,32 @@ impl DaemonSessionService {
         worktree_key: Option<&str>,
     ) -> Option<m::SharedLayout> {
         let mut read = self.forward_layout(workspace_id, worktree_key).await;
-        if matches!(read, Forwarded::Unlinked) {
+        let ask = match read {
+            Forwarded::Unlinked => true,
+            Forwarded::Local => {
+                crate::ssh::projects::is_remote(workspace_id)
+                    && self.probe_due(workspace_id, PROBE_RETRY)
+                    && matches!(self.ssh_target(workspace_id).await, Forwarded::Local)
+            }
+            Forwarded::Unreachable | Forwarded::Answer(_) => false,
+        };
+        if ask {
             match self.link_ssh_machine(workspace_id).await {
-                Ok(true) => read = self.forward_layout(workspace_id, worktree_key).await,
-                Ok(false) => return Some(m::SharedLayout::empty_for(workspace_id, worktree_key)),
+                Ok(LinkAnswer::Linked | LinkAnswer::Plain) => {
+                    read = self.forward_layout(workspace_id, worktree_key).await;
+                }
+                Ok(LinkAnswer::Unclear) if matches!(read, Forwarded::Unlinked) => {
+                    return Some(m::SharedLayout::empty_for(workspace_id, worktree_key));
+                }
+                Ok(LinkAnswer::Unclear) => {}
                 Err(error) => {
                     tracing::debug!(error = %error.message, "Could not link an SSH machine to read its layout");
-                    return None;
                 }
             }
         }
         let mut layout = match read {
             Forwarded::Answer(layout) => layout,
-            Forwarded::Local => self.layout_for(workspace_id, worktree_key),
+            Forwarded::Local => self.local_layout(workspace_id, worktree_key).await,
             Forwarded::Unlinked | Forwarded::Unreachable => return None,
         };
         self.hide_closing(&mut layout.tabs).await;
@@ -1019,8 +1297,13 @@ impl DaemonSessionService {
         pending_leaves: &[String],
         timeout: Duration,
     ) -> Option<m::SharedLayout> {
-        if matches!(self.ssh_target(workspace_id).await, Forwarded::Unlinked) {
-            return None;
+        match self.ssh_target(workspace_id).await {
+            Forwarded::Unlinked => {
+                self.probe_later(workspace_id);
+                return None;
+            }
+            Forwarded::Local => self.probe_later(workspace_id),
+            Forwarded::Unreachable | Forwarded::Answer(_) => {}
         }
         let deadline = Instant::now() + timeout;
         let mut changes = self.layout_generation.subscribe();
@@ -1173,7 +1456,7 @@ impl DaemonSessionService {
             Forwarded::Answer(target) => target,
             Forwarded::Local => {
                 return self
-                    .put_layout_for(workspace_id, worktree_key, base_revision, tabs)
+                    .put_local_layout(workspace_id, worktree_key, base_revision, tabs)
                     .await
             }
             Forwarded::Unlinked | Forwarded::Unreachable => {
@@ -1184,7 +1467,7 @@ impl DaemonSessionService {
             Forwarded::Answer(remote) => remote,
             Forwarded::Local => {
                 return self
-                    .put_layout_for(workspace_id, worktree_key, base_revision, tabs)
+                    .put_local_layout(workspace_id, worktree_key, base_revision, tabs)
                     .await
             }
             Forwarded::Unlinked | Forwarded::Unreachable => {
@@ -1238,7 +1521,7 @@ impl DaemonSessionService {
             Err(error) => {
                 return match target.failed::<()>(error) {
                     Forwarded::Local => {
-                        self.put_layout_for(workspace_id, worktree_key, base_revision, tabs)
+                        self.put_local_layout(workspace_id, worktree_key, base_revision, tabs)
                             .await
                     }
                     Forwarded::Unlinked | Forwarded::Unreachable | Forwarded::Answer(()) => {
@@ -1275,6 +1558,73 @@ impl DaemonSessionService {
         view
     }
 
+    /// Brings the view kept here while the target had no Ferryx to the target: its order seeds one
+    /// that stores none. `held` is the revision a client bases its request on. Where that is the
+    /// target's revision of a different view the answer is `Unlinked`, so the client reads afresh;
+    /// this lasts until no poll parked on the view kept here can be left.
+    async fn settle_plain_view(
+        &self,
+        target: &Target,
+        remote_workspace: &str,
+        workspace_id: &str,
+        held: Option<u64>,
+    ) -> Forwarded<()> {
+        let key = plain_view_key(workspace_id);
+        match self.plain_recorded(key.clone()).await {
+            Ok(false) => return Forwarded::Answer(()),
+            Ok(true) => {}
+            Err(_) => return Forwarded::Unreachable,
+        }
+        let mut view = match target
+            .execute(Operation::ViewGet {
+                workspace_id: remote_workspace.to_owned(),
+                after_revision: None,
+            })
+            .await
+        {
+            Ok(OperationResult::View(view)) => view,
+            Ok(_) => return Forwarded::Unreachable,
+            Err(error) => return target.failed(error),
+        };
+        let local = self.workspace_views.view(workspace_id).await;
+        if view.worktree_order.is_empty() && !local.worktree_order.is_empty() {
+            let seeded = target
+                .execute(Operation::ViewPut {
+                    workspace_id: remote_workspace.to_owned(),
+                    base_revision: view.revision,
+                    worktree_order: Some(local.worktree_order.clone()),
+                    read: Vec::new(),
+                })
+                .await;
+            match seeded {
+                Ok(OperationResult::View(stored) | OperationResult::ViewConflict(stored)) => {
+                    view = stored;
+                }
+                Ok(_) => return Forwarded::Unreachable,
+                Err(error) => return target.failed(error),
+            }
+        }
+        let is_same = view.worktree_order == local.worktree_order && view.marks == local.marks;
+        if view.revision == local.revision && !is_same {
+            let since = *self
+                .ssh_documents
+                .lock()
+                .view_contacts
+                .entry(workspace_id.to_owned())
+                .or_insert_with(Instant::now);
+            if since.elapsed() < VIEW_CONTACT_GRACE {
+                return if held == Some(view.revision) {
+                    Forwarded::Unlinked
+                } else {
+                    Forwarded::Answer(())
+                };
+            }
+        }
+        self.ssh_documents.lock().view_contacts.remove(workspace_id);
+        self.drop_plain(key).await;
+        Forwarded::Answer(())
+    }
+
     async fn forward_view(
         &self,
         workspace_id: &str,
@@ -1292,6 +1642,15 @@ impl DaemonSessionService {
             Forwarded::Unlinked => return Forwarded::Unlinked,
             Forwarded::Unreachable => return Forwarded::Unreachable,
         };
+        match self
+            .settle_plain_view(&target, &remote, workspace_id, after_revision)
+            .await
+        {
+            Forwarded::Answer(()) => {}
+            Forwarded::Local => return Forwarded::Local,
+            Forwarded::Unlinked => return Forwarded::Unlinked,
+            Forwarded::Unreachable => return Forwarded::Unreachable,
+        }
         match target
             .execute(Operation::ViewGet {
                 workspace_id: remote,
@@ -1320,9 +1679,21 @@ impl DaemonSessionService {
         Box::pin(async move {
             match self.forward_view(workspace_id, None).await {
                 Forwarded::Answer(view) => Some(view),
-                Forwarded::Local => Some(self.workspace_views.view(workspace_id).await),
+                Forwarded::Local => {
+                    self.probe_later(workspace_id);
+                    let view = self.workspace_views.view(workspace_id).await;
+                    if view.revision > 0 && crate::ssh::projects::is_remote(workspace_id) {
+                        if let Err(error) = self.keep_plain(plain_view_key(workspace_id)).await {
+                            tracing::warn!(error = %error.message, "Could not note a view kept for an SSH target");
+                        }
+                    }
+                    Some(view)
+                }
                 Forwarded::Unreachable => self.last_view(workspace_id),
-                Forwarded::Unlinked => None,
+                Forwarded::Unlinked => {
+                    self.probe_later(workspace_id);
+                    None
+                }
             }
         })
     }
@@ -1336,11 +1707,14 @@ impl DaemonSessionService {
         Box::pin(async move {
             match self.forward_view(workspace_id, Some(after_revision)).await {
                 Forwarded::Answer(view) => Some(view),
-                Forwarded::Local => Some(
-                    self.workspace_views
-                        .wait_view(workspace_id, after_revision, timeout)
-                        .await,
-                ),
+                Forwarded::Local => {
+                    self.probe_later(workspace_id);
+                    Some(
+                        self.workspace_views
+                            .wait_view(workspace_id, after_revision, timeout)
+                            .await,
+                    )
+                }
                 Forwarded::Unreachable => {
                     let last = self.last_view(workspace_id)?;
                     if last.revision != after_revision {
@@ -1354,7 +1728,10 @@ impl DaemonSessionService {
                         .await;
                     Some(last)
                 }
-                Forwarded::Unlinked => None,
+                Forwarded::Unlinked => {
+                    self.probe_later(workspace_id);
+                    None
+                }
             }
         })
     }
@@ -1367,10 +1744,8 @@ impl DaemonSessionService {
         read: Vec<m::PaneMarkRead>,
     ) -> BoxFuture<'a, Result<m::WorkspaceView, ViewPutError>> {
         Box::pin(async move {
-            let local = |order, read| {
-                self.workspace_views
-                    .put(workspace_id, base_revision, order, read)
-            };
+            let local =
+                |order, read| self.put_local_view(workspace_id, base_revision, order, read);
             let target = match self.ssh_target(workspace_id).await {
                 Forwarded::Answer(target) => target,
                 Forwarded::Local => return local(worktree_order, read).await,
@@ -1388,6 +1763,16 @@ impl DaemonSessionService {
                     return Err(ViewPutError::Unavailable)
                 }
             };
+            match self
+                .settle_plain_view(&target, &remote, workspace_id, Some(base_revision))
+                .await
+            {
+                Forwarded::Answer(()) => {}
+                Forwarded::Local => return local(worktree_order, read).await,
+                Forwarded::Unlinked | Forwarded::Unreachable => {
+                    return Err(ViewPutError::Unavailable)
+                }
+            }
             let written = target
                 .execute(Operation::ViewPut {
                     workspace_id: remote,

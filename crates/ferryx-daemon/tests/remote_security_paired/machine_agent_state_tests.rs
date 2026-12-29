@@ -4212,6 +4212,113 @@ async fn ssh_documents_of_an_unlinked_machine_are_unknown_and_never_overwrite_it
     outcome.unwrap();
 }
 
+/// A plain SSH server: once it answered that it has no Ferryx, this desktop's documents are the only
+/// ones, also after a restart. A Ferryx installed later owns them: its own tabs and order stay, and
+/// what was kept here is added.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ssh_documents_of_a_target_without_ferryx_are_kept_here_until_it_gets_one() {
+    use crate::daemon::session_service::{LayoutPutError, ViewPutError};
+    run_ssh_commands_here();
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let host = fixture.pair().await?;
+        let remote_id = register_workspace(&fixture.host_state, &workspace).await?;
+        let open = || -> anyhow::Result<(DaemonServer, String)> {
+            let (desktop, ssh_id) = ssh_desktop(&fixture, &root.path().join("viewer"), &workspace);
+            let store = desktop.session_service().ssh_store_path_for_test();
+            let hosts = std::fs::read_to_string(&store)?;
+            std::fs::write(&store, hosts.replace("target.invalid", LOCAL_SSH_HOSTNAME))?;
+            Ok((desktop, ssh_id))
+        };
+        let (desktop, ssh_id) = open()?;
+        let sessions = desktop.session_service();
+        let mut ours = one_leaf("ours");
+        ours[0].id = "our-tab".into();
+        let order = |keys: [&str; 2]| Some(keys.map(str::to_owned).to_vec());
+
+        // Not asked yet: nothing is known of the machine.
+        assert!(matches!(
+            sessions.write_layout(&ssh_id, None, 0, ours.clone()).await,
+            Err(LayoutPutError::Unavailable)
+        ));
+        let asked = sessions.read_current_layout(&ssh_id, None).await;
+        assert_eq!(asked.expect("the machine answers").revision, 0);
+
+        let saved = sessions
+            .write_layout(&ssh_id, None, 0, ours.clone())
+            .await
+            .map_err(|error| anyhow::anyhow!("plain put: {error:?}"))?;
+        assert_eq!(saved.revision, 1);
+        let ordered = sessions
+            .write_view(&ssh_id, 0, order(["wt:a", "main"]), Vec::new())
+            .await
+            .map_err(|error| anyhow::anyhow!("plain view: {error:?}"))?;
+        assert_eq!(sessions.read_view(&ssh_id).await, Some(ordered.clone()));
+        drop(desktop);
+
+        let (desktop, _) = open()?;
+        let sessions = desktop.session_service();
+        assert_eq!(sessions.read_layout(&ssh_id, None).await, Some(saved));
+        assert_eq!(sessions.read_view(&ssh_id).await, Some(ordered.clone()));
+
+        // Its Ferryx has documents of another desktop by now, at the same revisions.
+        let target = fixture.host.session_service();
+        target
+            .put_layout_for(&remote_id, None, 0, one_leaf("theirs"))
+            .await
+            .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
+        let theirs = target
+            .write_view(&remote_id, 0, order(["main", "wt:a"]), Vec::new())
+            .await
+            .map_err(|error| anyhow::anyhow!("target view: {error:?}"))?;
+        assert_eq!(theirs.revision, ordered.revision);
+        fixture
+            .paired_service
+            .adopt_verified_ssh_link(host.host_id.clone(), host.generation, SSH_HOST.into())
+            .await
+            .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
+
+        // An edit based on what was kept here is refused, and nothing of either side is lost.
+        assert!(matches!(
+            sessions.write_layout(&ssh_id, None, 1, Vec::new()).await,
+            Err(LayoutPutError::Conflict(_))
+        ));
+        let held = target.layout_for(&remote_id, None);
+        assert_eq!(leaf_session(&held), "theirs");
+        let ids: Vec<_> = held.tabs.iter().map(|tab| tab.id.as_str()).collect();
+        assert_eq!(ids, ["tab", "our-tab"]);
+
+        assert!(matches!(
+            sessions
+                .write_view(&ssh_id, 1, order(["wt:a", "main"]), Vec::new())
+                .await,
+            Err(ViewPutError::Unavailable)
+        ));
+        let poll = Duration::from_secs(20);
+        assert_eq!(sessions.await_view(&ssh_id, 1, poll).await, None);
+        let fresh = sessions.read_view(&ssh_id).await.expect("a linked machine");
+        assert_eq!(fresh.worktree_order, theirs.worktree_order);
+        assert_eq!(target.read_view(&remote_id).await, Some(theirs));
+
+        // A tab closed on the machine since then does not come back.
+        target
+            .put_layout_for(&remote_id, None, held.revision, one_leaf("theirs"))
+            .await
+            .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
+        let shown = sessions.read_layout(&ssh_id, None).await;
+        assert_eq!(shown.expect("a linked machine").tabs.len(), 1);
+        assert_eq!(target.layout_for(&remote_id, None).tabs.len(), 1);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
 /// Two desktops of one SSH target: the target holds the document under its own session ids, each
 /// desktop reads its proxy ids, the local document seeds the target once, and a target that
 /// stops answering leaves the last document readable and refuses writes.
@@ -4827,7 +4934,8 @@ case "$1" in
 esac
 while [ $# -gt 2 ]; do shift; done
 [ "$1" = "HOST" ] || exit 255
-exec sh -c "$2"
+# A Ferryx installed on the machine that runs the test is none of the test host's.
+exec sh -c "$(printf '%s' "$2" | sed 's/ferryx-cli/ferryx-cli-of-no-test/g')"
 "#;
         std::fs::write(&script, text.replace("HOST", LOCAL_SSH_HOSTNAME)).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
