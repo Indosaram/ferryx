@@ -1,0 +1,346 @@
+use super::*;
+use crate::supervisor::pane_host::tests::FakeHost;
+use crate::supervisor::pane_host::{Handover, AGENT_UNSUPPORTED};
+use crate::supervisor::pane_session::tests::{rig, Rig, MEMBER, OWNER};
+use crate::supervisor::ChannelProvider;
+
+fn route_of(rig: &Rig) -> Messages {
+    Messages::new(
+        rig.pool.clone(),
+        Arc::clone(&rig.sessions),
+        None,
+        SessionDefaults {
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            choice: SessionChoice::agent(super::super::pane_session::DEFAULT_AGENT),
+        },
+    )
+}
+
+fn app(place: Place) -> Origin {
+    Origin {
+        surface: ChannelProvider::DESKTOP,
+        place,
+        reply: Reply::App {
+            client: "client-1".to_owned(),
+        },
+    }
+}
+
+fn from(sender: SenderIn, request_id: &str, text: &str, origin: Origin) -> Submission {
+    Submission {
+        request_id: request_id.to_owned(),
+        sender,
+        origin,
+        text: text.to_owned(),
+        session: None,
+        cwd: None,
+    }
+}
+
+fn owner_says(request_id: &str, text: &str) -> Submission {
+    from(
+        SenderIn::Person(OWNER.to_owned()),
+        request_id,
+        text,
+        app(Place::Private),
+    )
+}
+
+fn event(request_id: &str, goal: Option<&str>, text: &str) -> Submission {
+    from(
+        SenderIn::Internal {
+            source: "lane".to_owned(),
+            goal: goal.map(str::to_owned),
+        },
+        request_id,
+        text,
+        Origin {
+            surface: ChannelProvider::SYSTEM,
+            place: Place::Private,
+            reply: Reply::Silent,
+        },
+    )
+}
+
+async fn state_of(route: &Messages, request_id: &str) -> MessageState {
+    route.message(request_id).await.unwrap().unwrap().state
+}
+
+fn handed_ids(host: &FakeHost) -> Vec<String> {
+    host.state()
+        .handed
+        .iter()
+        .map(|(_, request_id, _)| request_id.clone())
+        .collect()
+}
+
+/// Settles `request_id` in the fake daemon and lets the route take it in: the result task
+/// wakes the route once it read the result, and the next step settles the message.
+async fn settle(route: &Messages, host: &FakeHost, request_id: &str, outcome: TurnOutcome) {
+    host.set_result(request_id, outcome);
+    tokio::time::timeout(Duration::from_secs(10), route.wake.notified())
+        .await
+        .expect("the result task wakes the route");
+    route.tick().await.unwrap();
+}
+
+fn finished(text: &str) -> TurnOutcome {
+    TurnOutcome::Finished {
+        text: text.to_owned(),
+        truncated: false,
+        usage: None,
+    }
+}
+
+#[tokio::test]
+async fn the_same_request_id_answers_the_stored_message_and_other_text_is_refused() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+
+    let first = route.submit(owner_says("r1", "hello")).await.unwrap();
+    let again = route.submit(owner_says("r1", "hello")).await.unwrap();
+    let other = route.submit(owner_says("r1", "something else")).await;
+
+    assert!(!first.repeated);
+    assert!(again.repeated);
+    assert_eq!(first.session, again.session);
+    assert_eq!(other.unwrap_err().code, MESSAGE_CONFLICT);
+}
+
+#[tokio::test]
+async fn an_owner_message_is_handed_over_before_an_earlier_internal_one() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route
+        .submit(event("e1", None, "worker finished"))
+        .await
+        .unwrap();
+    route.submit(owner_says("o1", "status?")).await.unwrap();
+
+    route.tick().await.unwrap();
+
+    assert_eq!(handed_ids(&rig.host), vec!["o1".to_owned()]);
+    assert_eq!(state_of(&route, "e1").await, MessageState::Accepted);
+}
+
+#[tokio::test]
+async fn internal_messages_of_one_goal_are_handed_over_together() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route
+        .submit(event("e1", Some("goal-1"), "worker A finished"))
+        .await
+        .unwrap();
+    route
+        .submit(event("e2", Some("goal-1"), "worker B finished"))
+        .await
+        .unwrap();
+
+    route.tick().await.unwrap();
+
+    let handed = rig.host.state().handed.clone();
+    assert_eq!(handed.len(), 1, "one hand-over for the goal");
+    assert!(handed[0].2.contains("worker A finished"));
+    assert!(handed[0].2.contains("worker B finished"));
+    let second = route.message("e2").await.unwrap().unwrap();
+    assert_eq!(second.joined.as_deref(), Some("e1"));
+}
+
+#[tokio::test]
+async fn an_internal_message_never_interrupts_a_running_turn() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(owner_says("o1", "do the work")).await.unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "o1").await, MessageState::Typed);
+
+    route
+        .submit(event("e1", None, "worker finished"))
+        .await
+        .unwrap();
+    route.tick().await.unwrap();
+
+    assert_eq!(handed_ids(&rig.host), vec!["o1".to_owned()]);
+    assert!(rig.host.state().steered.is_empty());
+    assert_eq!(state_of(&route, "e1").await, MessageState::Accepted);
+
+    settle(&route, &rig.host, "o1", finished("done")).await;
+    assert_eq!(state_of(&route, "o1").await, MessageState::Finished);
+    assert_eq!(handed_ids(&rig.host), vec!["o1".to_owned(), "e1".to_owned()]);
+}
+
+#[tokio::test]
+async fn a_settled_app_message_is_delivered_once_with_its_reply() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    let mut events = route.subscribe();
+    route.submit(owner_says("o1", "hello")).await.unwrap();
+    route.tick().await.unwrap();
+
+    settle(&route, &rig.host, "o1", finished("hi there")).await;
+    route.tick().await.unwrap();
+
+    let mut delivered = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let MessageEvent::Delivered(delivery) = event {
+            delivered.push(delivery);
+        }
+    }
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].request_id, "o1");
+    assert_eq!(delivered[0].reply, "hi there");
+}
+
+#[tokio::test]
+async fn an_internal_message_is_never_posted() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    let mut events = route.subscribe();
+    route
+        .submit(event("e1", None, "worker finished"))
+        .await
+        .unwrap();
+    route.tick().await.unwrap();
+
+    settle(&route, &rig.host, "e1", finished("nothing for the owner")).await;
+
+    assert_eq!(state_of(&route, "e1").await, MessageState::Finished);
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(event, MessageEvent::Delivered(_)),
+            "silence without an owner decision"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_typed_message_that_the_daemon_cannot_account_for_becomes_uncertain() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(owner_says("o1", "hello")).await.unwrap();
+    rig.host.state().answers.push_back(Handover::Unknown {
+        code: "DAEMON_RESTARTED".to_owned(),
+        message: "the daemon restarted".to_owned(),
+    });
+
+    route.tick().await.unwrap();
+
+    assert_eq!(state_of(&route, "o1").await, MessageState::Uncertain);
+    route.tick().await.unwrap();
+    assert_eq!(handed_ids(&rig.host), vec!["o1".to_owned()], "never rerun");
+}
+
+#[tokio::test]
+async fn after_a_restart_a_running_turn_is_followed_and_settled() {
+    let rig = rig(true).await;
+    let before = route_of(&rig);
+    before.submit(owner_says("o1", "hello")).await.unwrap();
+    before.tick().await.unwrap();
+    assert_eq!(state_of(&before, "o1").await, MessageState::Typed);
+    drop(before);
+
+    let after = route_of(&rig);
+    after.reconcile().await.unwrap();
+    settle(&after, &rig.host, "o1", finished("hi")).await;
+
+    assert_eq!(state_of(&after, "o1").await, MessageState::Finished);
+    assert_eq!(handed_ids(&rig.host), vec!["o1".to_owned()]);
+}
+
+#[tokio::test]
+async fn only_the_sender_or_the_owner_cancels_a_waiting_message() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    let channel = || {
+        app(Place::Channel {
+            address: "slack:T1:C1".to_owned(),
+        })
+    };
+    route
+        .submit(from(
+            SenderIn::Person(MEMBER.to_owned()),
+            "m1",
+            "please look",
+            channel(),
+        ))
+        .await
+        .unwrap();
+    route
+        .submit(from(
+            SenderIn::Person(MEMBER.to_owned()),
+            "m2",
+            "and this",
+            channel(),
+        ))
+        .await
+        .unwrap();
+
+    let stranger = route
+        .cancel("m1", &SenderIn::Person("slack:T1:USTRANGER".to_owned()))
+        .await;
+    route
+        .cancel("m1", &SenderIn::Person(MEMBER.to_owned()))
+        .await
+        .unwrap();
+    route
+        .cancel("m2", &SenderIn::Person(OWNER.to_owned()))
+        .await
+        .unwrap();
+
+    assert_eq!(stranger.unwrap_err().code, STOP_NOT_ALLOWED);
+    assert_eq!(state_of(&route, "m1").await, MessageState::Cancelled);
+    assert_eq!(state_of(&route, "m2").await, MessageState::Cancelled);
+}
+
+#[tokio::test]
+async fn without_an_owner_a_persons_message_progresses_and_owner_work_waits() {
+    let rig = rig(false).await;
+    let route = route_of(&rig);
+    route
+        .submit(from(
+            SenderIn::Person(MEMBER.to_owned()),
+            "m1",
+            "please look",
+            app(Place::Private),
+        ))
+        .await
+        .unwrap();
+    route
+        .submit(event("e1", None, "the owner's schedule fired"))
+        .await
+        .unwrap();
+
+    route.tick().await.unwrap();
+
+    assert_eq!(handed_ids(&rig.host), vec!["m1".to_owned()]);
+    assert_eq!(state_of(&route, "e1").await, MessageState::Accepted);
+}
+
+#[tokio::test]
+async fn a_webhook_message_fails_with_the_reason_when_no_read_only_launch_is_proven() {
+    let rig = rig(true).await;
+    rig.host
+        .state()
+        .no_read_only
+        .insert(super::super::pane_session::DEFAULT_AGENT.to_owned());
+    let route = route_of(&rig);
+    route
+        .submit(from(
+            SenderIn::Webhook("ci".to_owned()),
+            "w1",
+            "build failed",
+            app(Place::Private),
+        ))
+        .await
+        .unwrap();
+
+    route.tick().await.unwrap();
+
+    let message = route.message("w1").await.unwrap().unwrap();
+    assert_eq!(message.state, MessageState::Failed);
+    assert!(matches!(
+        message.result,
+        Some(TurnOutcome::Failed { ref code, .. }) if code == AGENT_UNSUPPORTED
+    ));
+    assert!(rig.host.state().launches.is_empty());
+}

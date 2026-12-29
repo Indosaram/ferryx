@@ -61,6 +61,8 @@ pub const MESSAGE_UNKNOWN: &str = "SUPERVISOR_MESSAGE_UNKNOWN";
 pub const STOP_NOT_ALLOWED: &str = "SUPERVISOR_STOP_NOT_ALLOWED";
 /// The hub store or a pane failed.
 pub const MESSAGE_STORE: &str = "SUPERVISOR_MESSAGE_STORE";
+/// [`Messages::ask`] gave up waiting; the message goes on and its result stays readable.
+pub const MESSAGE_TIMEOUT: &str = "SUPERVISOR_MESSAGE_TIMEOUT";
 
 /// How often the hand-over loop looks at the open messages when nothing wakes it.
 const TICK: Duration = Duration::from_secs(5);
@@ -504,6 +506,8 @@ pub struct Messages {
     /// Messages whose result a task waits for.
     waiting: Arc<Mutex<HashSet<String>>>,
     steps: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Counts committed settlements, so [`Self::ask`] wakes on one instead of polling.
+    settled: tokio::sync::watch::Sender<u64>,
 }
 
 impl Messages {
@@ -523,6 +527,7 @@ impl Messages {
             outcomes: Arc::default(),
             waiting: Arc::default(),
             steps: Mutex::default(),
+            settled: tokio::sync::watch::channel(0).0,
         }
     }
 
@@ -538,6 +543,37 @@ impl Messages {
     /// them with [`Self::message`].
     pub fn subscribe(&self) -> broadcast::Receiver<MessageEvent> {
         self.results.subscribe()
+    }
+
+    /// Submits `submission` and waits until it settles, for hub work that needs the reply (a
+    /// project brief). Woken by each committed settlement, never by polling; past `timeout` it
+    /// answers [`MESSAGE_TIMEOUT`] while the message goes on.
+    pub async fn ask(
+        &self,
+        submission: Submission,
+        timeout: Duration,
+    ) -> Result<Message, MessageError> {
+        let mut settled = self.settled.subscribe();
+        let deadline = tokio::time::Instant::now() + timeout;
+        let request_id = self.submit(submission).await?.request_id;
+        loop {
+            let message = self.message(&request_id).await?.ok_or_else(|| {
+                MessageError::new(MESSAGE_STORE, "a stored message could not be read back")
+            })?;
+            if message.state.is_final() {
+                return Ok(message);
+            }
+            match tokio::time::timeout_at(deadline, settled.changed()).await {
+                Ok(Ok(())) => {}
+                // The route ended with its generation: the message stays stored.
+                Ok(Err(_)) | Err(_) => {
+                    return Err(MessageError::new(
+                        MESSAGE_TIMEOUT,
+                        format!("message {request_id} has not settled yet"),
+                    ))
+                }
+            }
+        }
     }
 
     /// The message `request_id`.
@@ -1888,6 +1924,7 @@ impl Messages {
             crate::chat::reply::post_queued(&self.pool, outbox_id, &key).await;
         }
         self.deliver_pending(session).await?;
+        self.settled.send_modify(|count| *count = count.wrapping_add(1));
         self.wake.notify_one();
         Ok(())
     }
@@ -1981,3 +2018,5 @@ async fn post(
     Ok(Some((outbox_id, session)))
 }
 
+#[cfg(test)]
+pub(crate) mod tests;

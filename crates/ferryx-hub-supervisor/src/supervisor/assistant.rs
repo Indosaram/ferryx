@@ -1003,24 +1003,32 @@ impl AssistantBrief {
         if item_ids.is_empty() && briefed.as_deref() == Some(standing.as_str()) {
             return Ok(None);
         }
-        let turn = AppTurnGuard::begin_on(
-            self.supervisor.runtime().turns(),
-            ASSISTANT_TURNS,
-            &format!("brief-{}", stamp(now)),
-            &message,
-        );
-        let reply = crate::usage::with_cause(
-            crate::usage::CallCause::new(BRIEF_CAUSE),
-            self.supervisor
-                .converse(&assistant_scope(), turn.token(), &message),
-        )
-        .await;
-        drop(turn);
-        let reply = match reply {
-            Ok(reply) => reply,
-            Err(fault) => {
-                tracing::warn!(%fault, "the project brief turn failed; no Projects section");
-                return Ok(None);
+        let reply = match crate::supervisor::messages::installed() {
+            Some(route) => match brief_in_session(&route, kind, now, message).await {
+                Some(reply) => reply,
+                None => return Ok(None),
+            },
+            None => {
+                let turn = AppTurnGuard::begin_on(
+                    self.supervisor.runtime().turns(),
+                    ASSISTANT_TURNS,
+                    &format!("brief-{}", stamp(now)),
+                    &message,
+                );
+                let reply = crate::usage::with_cause(
+                    crate::usage::CallCause::new(BRIEF_CAUSE),
+                    self.supervisor
+                        .converse(&assistant_scope(), turn.token(), &message),
+                )
+                .await;
+                drop(turn);
+                match reply {
+                    Ok(reply) => reply,
+                    Err(fault) => {
+                        tracing::warn!(%fault, "the project brief turn failed; no Projects section");
+                        return Ok(None);
+                    }
+                }
             }
         };
         let reply = project_record::strip_record_blocks(&reply);
@@ -1037,6 +1045,50 @@ impl AssistantBrief {
             return Ok(None);
         }
         Ok(Some(section))
+    }
+}
+
+/// How long a project brief waits for the supervisor's session; a busy session yields no
+/// Projects section for this brief rather than holding it back.
+const BRIEF_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// The project brief asked of the supervisor's pane session as an internal message (after every
+/// owner message, never interrupting a turn); `None` when it gave no finished reply in time.
+async fn brief_in_session(
+    route: &crate::supervisor::messages::Messages,
+    kind: ProjectBriefKind,
+    now: DateTime<Utc>,
+    message: String,
+) -> Option<String> {
+    use crate::supervisor::messages::{Origin, Place, Reply, SenderIn, Submission};
+    use crate::supervisor::pane_host::TurnOutcome;
+    let submission = Submission {
+        request_id: format!("brief:{}:{}", briefed_key(kind), stamp(now)),
+        sender: SenderIn::Internal {
+            source: BRIEF_CAUSE.to_owned(),
+            goal: None,
+        },
+        origin: Origin {
+            surface: ChannelProvider::SYSTEM,
+            place: Place::Private,
+            reply: Reply::Silent,
+        },
+        text: message,
+        session: None,
+        cwd: None,
+    };
+    match route.ask(submission, BRIEF_WAIT).await {
+        Ok(answered) => match answered.result {
+            Some(TurnOutcome::Finished { text, .. }) => Some(text),
+            other => {
+                tracing::warn!(state = ?answered.state, result = ?other, "the project brief turn did not finish; no Projects section");
+                None
+            }
+        },
+        Err(error) => {
+            tracing::warn!(%error, "the project brief was not answered; no Projects section");
+            None
+        }
     }
 }
 

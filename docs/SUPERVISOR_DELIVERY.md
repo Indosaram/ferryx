@@ -1,6 +1,7 @@
 # Supervisor delivery and backlog
 
-For owners who hand coding work to the Ferryx supervisor.
+For owners who hand coding work to the Ferryx supervisor. How to talk to it is in
+[supervisor/supervisor-chat.md](supervisor/supervisor-chat.md).
 
 ## After the work is finished
 
