@@ -32,10 +32,6 @@ export const DAEMON_CONNECTION_COPY: Readonly<Record<string, { readonly title: s
     title: "The background service is not answering",
     body: "It is still running, so nothing was started or replaced. Retry in a moment; your terminals are kept.",
   },
-  DAEMON_ACCESS_DENIED: {
-    title: "Ferryx isn't allowed to use its background service",
-    body: "It may belong to another user account. Open Ferryx from the account that started it, or fix the permissions of its socket file, then retry.",
-  },
   DAEMON_RETIRING: {
     title: "The background service is shutting down",
     body: "It is finishing its last terminals and accepts no new ones. Retry to start a fresh one.",
@@ -43,6 +39,10 @@ export const DAEMON_CONNECTION_COPY: Readonly<Record<string, { readonly title: s
   DAEMON_DETACH_UNAVAILABLE: {
     title: "Ferryx can't start its background service here",
     body: "Ferryx was launched in a way that would close terminals with the window. Start Ferryx from the Start menu or Explorer, then retry.",
+  },
+  DAEMON_ACCESS_DENIED: {
+    title: "Ferryx isn't allowed to use its background service",
+    body: "The service is running, but its socket belongs to another user or has the wrong permissions. Nothing was started or replaced; your terminals are kept.",
   },
   DAEMON_PROTOCOL_MISMATCH: {
     title: "The background service is from a different Ferryx version",

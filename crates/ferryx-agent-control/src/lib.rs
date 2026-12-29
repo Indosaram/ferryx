@@ -44,6 +44,7 @@ pub mod outcome;
 pub mod parent_watch;
 pub mod pending_input;
 pub mod policy;
+pub mod resume_hold;
 pub mod secret_seal;
 pub mod send_queue;
 pub mod turn_result;

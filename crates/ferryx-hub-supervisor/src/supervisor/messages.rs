@@ -828,8 +828,9 @@ impl Messages {
                 run_as: None,
             });
         };
-        if matches!(&work.requester, Requester::Person(principal) if Some(principal.as_str()) == owner)
-        {
+        let channel = self.sessions.load(&work.session).await?.kind == SessionKind::Channel;
+        let by_owner = matches!(&work.requester, Requester::Person(principal) if Some(principal.as_str()) == owner);
+        if by_owner && !channel {
             return Ok(Routed {
                 session: work.session,
                 origin: submitted.clone(),
@@ -838,6 +839,7 @@ impl Messages {
         }
         let origin = match self.row(&work.request_id).await? {
             Some(ordering) => ordering.origin()?,
+            None if channel => self.channel_origin(&work.session, &work.request_id, submitted).await?,
             None => submitted.clone(),
         };
         Ok(Routed {
@@ -845,6 +847,34 @@ impl Messages {
             origin,
             run_as: Some(work.requester),
         })
+    }
+
+    /// Where the work of a channel session reports when its ordering message is gone: the
+    /// channel itself, from the session's latest messenger message, outside any thread.
+    async fn channel_origin(
+        &self,
+        session: &str,
+        ordering: &str,
+        submitted: &Origin,
+    ) -> Result<Origin, MessageError> {
+        let latest: Option<Row> = sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM supervisor_messages
+              WHERE session = ? AND origin_address LIKE 'messenger:%'
+              ORDER BY seq DESC LIMIT 1"
+        ))
+        .bind(session)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(latest) = latest else {
+            tracing::warn!(%session, %ordering, "the message that ordered this work is gone and the channel has no messenger message; the result is not posted");
+            return Ok(submitted.clone());
+        };
+        let mut origin = latest.origin()?;
+        if let Reply::Messenger { session: key } = &mut origin.reply {
+            key.thread_id = None;
+        }
+        tracing::warn!(%session, %ordering, "the message that ordered this work is gone; its result goes to the channel itself");
+        Ok(origin)
     }
 
     /// The session a new message goes to, created when it does not exist yet.
@@ -1449,7 +1479,8 @@ impl Messages {
             .await
     }
 
-    /// The accepted internal messages batched with `next`: those of the same goal.
+    /// The accepted internal messages batched with `next`: those of the same goal reporting to
+    /// the same place, so two orders from different threads each answer their own thread.
     async fn batch(&self, next: &Row) -> Result<Vec<Row>, MessageError> {
         let (Some(goal), "internal") = (&next.batch_key, next.sender_kind.as_str()) else {
             return Ok(Vec::new());
@@ -1457,11 +1488,13 @@ impl Messages {
         Ok(sqlx::query_as(&format!(
             "SELECT {COLUMNS} FROM supervisor_messages
               WHERE session = ? AND state = 'accepted' AND joined IS NULL
-                AND sender_kind = 'internal' AND batch_key = ? AND request_id != ?
+                AND sender_kind = 'internal' AND batch_key = ? AND origin_address = ?
+                AND request_id != ?
               ORDER BY seq"
         ))
         .bind(&next.session)
         .bind(goal)
+        .bind(&next.origin_address)
         .bind(&next.request_id)
         .fetch_all(&self.pool)
         .await?)
@@ -1540,35 +1573,45 @@ impl Messages {
         resumes: bool,
     ) -> Result<(), MessageError> {
         let origin = leader.origin()?;
-        if self.sessions.load(&leader.session).await?.kind == SessionKind::Webhook {
+        let kind = self.sessions.load(&leader.session).await?.kind;
+        if kind == SessionKind::Webhook {
             // A webhook session has no tools, so its message opens no turn.
             return self.mark_typed(leader, None).await;
         }
-        let mut opened = self
-            .tools()
-            .open_turn(OpenTurn {
+        // An internal event in a shared channel never carries the owner's rights: other people
+        // write that session's history.
+        let member_only =
+            kind == SessionKind::Channel && matches!(leader.sender(), Sender::Internal(_));
+        let tools = self.tools();
+        let mut opened = open_turn(
+            &tools,
+            member_only,
+            OpenTurn {
                 session: &leader.session,
                 request_id: &leader.request_id,
                 requester: requester.clone(),
                 adapter: origin.surface,
                 text: &leader.text,
                 resumes,
-            })
-            .await;
+            },
+        )
+        .await;
         if !resumes
             && matches!(&opened, Err(rejection) if rejection.code == PANE_TURN_SEEN)
         {
-            opened = self
-                .tools()
-                .open_turn(OpenTurn {
+            opened = open_turn(
+                &tools,
+                member_only,
+                OpenTurn {
                     session: &leader.session,
                     request_id: &leader.request_id,
                     requester,
                     adapter: origin.surface,
                     text: &leader.text,
                     resumes: true,
-                })
-                .await;
+                },
+            )
+            .await;
         }
         let detail = match opened {
             Ok(_) => None,
@@ -2065,3 +2108,16 @@ async fn post(
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// Opens the turn of a message, as a member's turn when `member_only`.
+async fn open_turn(
+    tools: &PaneTools,
+    member_only: bool,
+    turn: OpenTurn<'_>,
+) -> Result<u64, crate::supervisor::work_call::WorkToolRejection> {
+    if member_only {
+        tools.open_member_turn(turn).await
+    } else {
+        tools.open_turn(turn).await
+    }
+}

@@ -19,9 +19,12 @@ use std::time::Duration;
 use serde::Deserialize;
 use sqlx::SqlitePool;
 
-use super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
+use super::orchestration::HarnessInfo;
+use super::pane_host::{PaneRole, TurnOutcome};
+use super::run_queue::pane::{self as worker, Ended, WorkerSpec};
+use super::run_queue::Workers;
 use super::plan_parts::{parts_of, PartStatus};
-use super::run_queue::{cannot_work, RUN_HELD};
+use super::run_queue::{cannot_work, vault_for, worker_memory, RUN_HELD};
 use super::{RunState, SupervisorError, SupervisorGoal, SupervisorRuntime};
 pub use crate::lanes::worktree::{git, git_raw, is_agent_cache};
 use crate::storage::now_rfc3339;
@@ -523,7 +526,7 @@ fn verdict_of(response: &str) -> Option<Verdict> {
 pub struct Finisher {
     pool: SqlitePool,
     runtime: Arc<SupervisorRuntime>,
-    host: Arc<dyn AgentHost>,
+    workers: Workers,
     /// Review runs this process is running; a `running` row outside it was interrupted.
     live: Arc<Mutex<HashSet<String>>>,
 }
@@ -532,12 +535,12 @@ impl Finisher {
     pub fn new(
         pool: SqlitePool,
         runtime: Arc<SupervisorRuntime>,
-        host: Arc<dyn AgentHost>,
+        workers: Workers,
     ) -> Self {
         Self {
             pool,
             runtime,
-            host,
+            workers,
             live: Arc::default(),
         }
     }
@@ -607,8 +610,8 @@ impl Finisher {
                 "succeeded" => return Ok(Review::Passed),
                 "running" if self.is_live(run_id) => return Ok(Review::Pending),
                 "running" => {
-                    self.end(run_id, "stopped", Some("interrupted by a restart"))
-                        .await?;
+                    let why = self.stop_left(run_id).await?;
+                    self.end(run_id, "stopped", Some(&why)).await?;
                 }
                 "failed" => match failure.strip_prefix(DEFECTS) {
                     Some(json) => {
@@ -646,6 +649,7 @@ impl Finisher {
             }
         };
         let listed = self
+            .workers
             .host
             .harnesses()
             .await
@@ -675,6 +679,8 @@ impl Finisher {
             (None, None) => head.clone(),
         };
         let prompt = self.prompt(goal, &range, delivery).await?;
+        // A reviewer keeps the memory its goal's workers have.
+        let memory = worker_memory(vault_for(&self.pool, &goal.goal_id).await?);
         let run_id = format!("{prefix}{}", rows.len() + 1);
         {
             let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
@@ -702,27 +708,28 @@ impl Finisher {
                 .remove(&run_id);
             return Err(error.into());
         }
-        let request = RunRequest {
-            run_id: run_id.clone(),
-            harness_id: harness,
-            model,
+        // A reviewer reads; it never uses the vault.
+        let spec = WorkerSpec {
+            request_id: run_id.clone(),
+            agent: harness,
             cwd: tree.to_string_lossy().into_owned(),
-            prompt,
-            thread: None,
-            image_paths: Vec::new(),
-            env: Vec::new(),
-            permission: None,
+            role: PaneRole::Worker,
+            title: format!("review of {}", goal.goal_id),
+            env: std::collections::BTreeMap::new(),
+            vault: false,
+            memory,
+            args: Vec::new(),
+            model,
             effort: None,
-            vault_access: false,
+            permission: None,
+            resume: None,
+            reuse: None,
+            goal_id: Some(goal.goal_id.clone()),
         };
         let finisher = self.clone();
         let goal_id = goal.goal_id.clone();
         crate::running_bot::spawn(async move {
-            let run_id = request.run_id.clone();
-            let outcome = match tokio::time::timeout(REVIEW_DEADLINE, finisher.run(request)).await {
-                Ok(outcome) => outcome,
-                Err(_) => Err("the reviewer did not answer in time".to_owned()),
-            };
+            let outcome = finisher.run(spec, prompt).await;
             let (state, failure) = match outcome {
                 Ok(verdict) if verdict.pass => ("succeeded", None),
                 Ok(verdict) => (
@@ -778,78 +785,165 @@ impl Finisher {
         }
     }
 
-    /// The failure to store for a review that asked `prompt`. An offer to spend is recorded as for
-    /// any other run and uses up an attempt, so a harness that keeps offering is not asked forever.
-    async fn asked(&self, harness: &str, request_id: &str, prompt: &serde_json::Value) -> String {
-        let offered = crate::spend_guard::observe_question(&self.pool, harness, request_id, prompt);
-        match offered.await {
-            Ok(Some(refusal)) => refusal.message().to_owned(),
-            Ok(None) => "the reviewer asked a question instead of answering".to_owned(),
-            Err(error) => format!("a question was not checked for a spend offer: {error}"),
-        }
+    /// Stops the pane of a review an earlier process left running; what the run's row keeps.
+    async fn stop_left(&self, run_id: &str) -> Result<String, SupervisorError> {
+        let session: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT fap_thread FROM supervisor_goal_runs WHERE run_id = ? AND pane_state = 'open'",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(session) = session.flatten() else {
+            return Ok("interrupted by a restart".to_owned());
+        };
+        let Some(launcher) = self.workers.launcher() else {
+            self.note_state(run_id, "kept").await?;
+            return Ok(format!(
+                "interrupted by a restart; its pane {session} was left open: {}",
+                super::run_queue::NO_PANES
+            ));
+        };
+        let stopped = match launcher
+            .host()
+            .interrupt(&session, &format!("{run_id}:stop"))
+            .await
+        {
+            Ok(()) => launcher.close(&session).await,
+            Err(error) => Err(error),
+        };
+        Ok(match stopped {
+            Ok(()) => {
+                self.note_state(run_id, "closed").await?;
+                "interrupted by a restart".to_owned()
+            }
+            Err(error) => {
+                self.note_state(run_id, "kept").await?;
+                format!("interrupted by a restart; its pane {session} was not stopped: {error}")
+            }
+        })
     }
 
-    /// One review turn: `Err` says why there is no verdict.
-    async fn run(&self, request: RunRequest) -> Result<Verdict, String> {
-        let run_id = request.run_id.clone();
-        let harness = request.harness_id.clone();
-        let mut events = match self.host.run(request).await {
-            Ok(events) => events,
-            Err(error) => {
+    async fn note_state(&self, run_id: &str, state: &str) -> Result<(), SupervisorError> {
+        sqlx::query("UPDATE supervisor_goal_runs SET pane_state = ? WHERE run_id = ?")
+            .bind(state)
+            .bind(run_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Records the review's pane on its run.
+    async fn note_pane(
+        &self,
+        run_id: &str,
+        pane: &worker::WorkerPane,
+        state: &str,
+    ) -> Result<(), SupervisorError> {
+        sqlx::query(
+            "UPDATE supervisor_goal_runs SET fap_thread = ?, pane_guard = ?, pane_launch = ?,
+                    pane_request = ?, pane_state = ?
+              WHERE run_id = ?",
+        )
+        .bind(pane.session_id())
+        .bind(pane.guard_id())
+        .bind(worker::launch_request(run_id))
+        .bind(run_id)
+        .bind(state)
+        .bind(run_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// One review turn in a worker pane, within [`REVIEW_DEADLINE`]: `Err` says why there is no
+    /// verdict. The pane closes once a verdict or a stop is read; otherwise it is kept for the owner.
+    async fn run(&self, spec: WorkerSpec, prompt: String) -> Result<Verdict, String> {
+        let run_id = spec.request_id.clone();
+        let harness = spec.agent.clone();
+        let goal_id = spec.goal_id.clone();
+        let Some(launcher) = self.workers.launcher() else {
+            return Err(super::run_queue::NO_PANES.to_owned());
+        };
+        let mut pane = match worker::start(&launcher, spec, &prompt).await {
+            worker::Start::Started(pane) => pane,
+            worker::Start::Refused(error) => {
                 let why = error.to_string();
-                return Err(self.failed(&harness, &why, why.clone()).await);
+                return Err(self.failed(&harness, &error.message, why).await);
+            }
+            worker::Start::Uncertain { pane, why } => {
+                if let Some(pane) = pane {
+                    pane.keep();
+                    if let Err(error) = self.note_pane(&run_id, &pane, "kept").await {
+                        tracing::warn!(%error, %run_id, "the pane of an uncertain review was not recorded");
+                    }
+                }
+                return Err(why);
             }
         };
-        let mut thread = None;
-        let end = loop {
-            match events.recv().await {
-                Some(RunEvent::Started { thread: started }) => {
-                    sqlx::query("UPDATE supervisor_goal_runs SET fap_thread = ? WHERE run_id = ?")
-                        .bind(&started)
-                        .bind(&run_id)
-                        .execute(&self.pool)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    thread = Some(started);
-                }
-                Some(RunEvent::Usage { tokens }) => {
-                    sqlx::query(
-                        "INSERT INTO supervisor_run_usage(run_id, tokens, updated_at)
-                         VALUES(?,?,?)
-                         ON CONFLICT(run_id) DO UPDATE SET tokens = excluded.tokens,
-                             updated_at = excluded.updated_at",
-                    )
-                    .bind(&run_id)
-                    .bind(i64::try_from(tokens).unwrap_or(i64::MAX))
-                    .bind(now_rfc3339())
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                }
-                Some(RunEvent::NeedsAnswer { request_id, prompt }) => {
-                    break Err(self.asked(&harness, &request_id, &prompt).await);
-                }
-                Some(RunEvent::Ended(RunEnd::Succeeded { response })) => {
-                    break verdict_of(&response)
-                        .ok_or_else(|| "the reviewer's answer held no verdict".to_owned());
-                }
-                Some(RunEvent::Ended(RunEnd::Failed { code, message })) => {
-                    let why = format!("{code}: {message}");
-                    break Err(self.failed(&harness, &message, why).await);
-                }
-                Some(RunEvent::Ended(RunEnd::Stopped)) => {
-                    break Err("the review was stopped".to_owned());
-                }
-                Some(RunEvent::Text(_) | RunEvent::Tool { .. }) => {}
-                None => break Err("the reviewer ended without a result".to_owned()),
+        if let Err(error) = self.note_pane(&run_id, &pane, "open").await {
+            if let Err(stop) = pane.stop().await {
+                tracing::warn!(error = %stop, %run_id, "a review whose start was not recorded was not stopped");
             }
-        };
-        if let Some(thread) = thread {
-            if let Err(error) = self.host.close(&thread).await {
-                tracing::warn!(%error, %run_id, "the review thread was not closed");
-            }
+            return Err(format!("the review's start was not recorded: {error}"));
         }
-        end
+        let ended = pane.follow(Some(REVIEW_DEADLINE)).await;
+        let usage = match &ended {
+            Ok(Ended::Settled(TurnOutcome::Finished { usage, .. })) => *usage,
+            _ => None,
+        };
+        if let Err(error) = super::usage_limits::record_turn(
+            &self.pool,
+            &run_id,
+            goal_id.as_deref(),
+            &harness,
+            usage,
+        )
+        .await
+        {
+            tracing::warn!(%error, %run_id, "the usage of a review was not recorded");
+        }
+        let (verdict, close) = match ended {
+            Ok(Ended::Settled(TurnOutcome::Finished { text, .. })) => (
+                verdict_of(&text).ok_or_else(|| "the reviewer's answer held no verdict".to_owned()),
+                true,
+            ),
+            Ok(Ended::Settled(TurnOutcome::Failed { code, message })) => {
+                let why = format!("{code}: {message}");
+                (Err(self.failed(&harness, &message, why).await), false)
+            }
+            Ok(Ended::Settled(TurnOutcome::Stopped)) => {
+                (Err("the review was stopped".to_owned()), true)
+            }
+            Ok(Ended::Settled(TurnOutcome::Unknown { reason })) => (
+                Err(format!(
+                    "the reviewer's result is not known: {}",
+                    reason.as_deref().unwrap_or("no reason given")
+                )),
+                false,
+            ),
+            Ok(Ended::Settled(TurnOutcome::Running | TurnOutcome::PaneGone)) => {
+                (Err("the reviewer reported no end".to_owned()), false)
+            }
+            Ok(Ended::Gone(why)) => (Err(format!("{}: {why}", worker::PANE_GONE)), false),
+            Ok(Ended::TimedOut) => (Err("the reviewer did not answer in time".to_owned()), false),
+            Err(why) => (Err(why), false),
+        };
+        let state = if close {
+            match pane.close().await {
+                Ok(()) => "closed",
+                Err(error) => {
+                    tracing::warn!(%error, %run_id, "a finished review pane was not closed; it is left for the owner");
+                    "kept"
+                }
+            }
+        } else {
+            pane.keep();
+            "kept"
+        };
+        if let Err(error) = self.note_state(&run_id, state).await {
+            tracing::warn!(%error, %run_id, state, "the state of a review pane was not recorded");
+        }
+        verdict
     }
 
     async fn first_defects(&self, goal_id: &str) -> Result<bool, SupervisorError> {
@@ -889,7 +983,7 @@ impl Finisher {
             runs.iter()
                 .any(|(harness, _, why)| harness == id && why.as_deref().is_some_and(unusable))
         };
-        let available: Vec<HarnessInfo> = match self.host.harnesses().await {
+        let available: Vec<HarnessInfo> = match self.workers.host.harnesses().await {
             Ok(harnesses) => harnesses
                 .into_iter()
                 .filter(|info| info.available && !broken(&info.id))

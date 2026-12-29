@@ -723,6 +723,10 @@ struct AgentPresence {
     /// The agent's own hook or extension reports its state, so only its own idle proves it booted.
     reports: bool,
     booted: bool,
+    /// The agent ran before this daemon started (a handover or an adopted pane): an idle screen
+    /// proves it is up, even one read before this bus first saw it, as its own report of that
+    /// idle may have gone to the earlier daemon.
+    adopted: bool,
     /// Which arrival on this bus this is: a later agent in the same pane has a higher one.
     arrival: u64,
 }
@@ -739,6 +743,8 @@ pub struct AgentEventBus {
     permissions: Mutex<HashMap<String, Vec<ferryx_remote_chat::types::PendingPermission>>>,
     /// The agent each pane holds now, as the daemon last said, with whether it finished starting.
     agents: Mutex<HashMap<String, AgentPresence>>,
+    /// Panes whose agent started before this daemon did ([`AgentEventBus::note_adopted`]).
+    adopted: Mutex<std::collections::HashSet<String>>,
     /// Counts agent arrivals, so each one is told apart from the next in the same pane.
     arrivals: std::sync::atomic::AtomicU64,
     /// Latest structured child result report per session (including 3-way exit classifications).
@@ -1000,6 +1006,7 @@ impl AgentEventBus {
             provider_sessions: Mutex::new(HashMap::new()),
             permissions: Mutex::new(HashMap::new()),
             agents: Mutex::new(HashMap::new()),
+            adopted: Mutex::new(std::collections::HashSet::new()),
             arrivals: std::sync::atomic::AtomicU64::new(0),
             child_results: Mutex::new(HashMap::new()),
             child_result_tx,
@@ -1075,22 +1082,46 @@ impl AgentEventBus {
                 self.provider_sessions.lock().remove(session_id);
                 self.permissions.lock().remove(session_id);
             }
+            self.adopted.lock().remove(session_id);
             return;
         }
         let since = self.head();
+        let adopted = self.adopted.lock().contains(session_id);
+        let idle = adopted && self.latest(session_id).is_some_and(|reading| {
+            reading.state == AgentControlState::Idle && reading.prompt_id.is_none()
+        });
         let mut agents = self.agents.lock();
         let presence = agents
             .entry(session_id.to_string())
             .or_insert_with(|| AgentPresence {
-                since,
+                // An agent an earlier daemon started is settled by any reading of this run, and
+                // already by an idle one read before.
+                since: if adopted { 0 } else { since },
                 reports: false,
-                booted: false,
+                booted: idle,
+                adopted,
                 arrival: self
                     .arrivals
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     .saturating_add(1),
             });
         presence.reports |= reports;
+    }
+
+    /// `session_id`'s pane ran before this daemon started (a handover passed it on, or it was
+    /// adopted): an agent in it may have been idle for long, and its own report of that idle went
+    /// to the earlier daemon. An idle screen reading, even one read before the agent is noted,
+    /// proves it is up.
+    pub fn note_adopted(&self, session_id: &str) {
+        self.adopted.lock().insert(session_id.to_string());
+        let idle = self.latest(session_id).is_some_and(|reading| {
+            reading.state == AgentControlState::Idle && reading.prompt_id.is_none()
+        });
+        if let Some(presence) = self.agents.lock().get_mut(session_id) {
+            presence.adopted = true;
+            presence.since = 0;
+            presence.booted |= idle;
+        }
     }
 
     /// Names the agent holding `session_id` now, as this bus run saw it arrive. A send queued
@@ -1105,6 +1136,7 @@ impl AgentEventBus {
     /// conversation.
     pub fn agent_left(&self, session_id: &str) {
         self.agents.lock().remove(session_id);
+        self.adopted.lock().remove(session_id);
         self.provider_sessions.lock().remove(session_id);
         self.permissions.lock().remove(session_id);
     }
@@ -1128,7 +1160,9 @@ impl AgentEventBus {
             && observation.sequence > presence.since
             && observation.state == AgentControlState::Idle
             && observation.prompt_id.is_none()
-            && (observation.state_source == AgentStateSource::Provider || !presence.reports)
+            && (observation.state_source == AgentStateSource::Provider
+                || !presence.reports
+                || presence.adopted)
         {
             presence.booted = true;
         }
@@ -1477,6 +1511,7 @@ impl AgentEventBus {
         self.provider_sessions.lock().remove(session_id);
         self.permissions.lock().remove(session_id);
         self.agents.lock().remove(session_id);
+        self.adopted.lock().remove(session_id);
         self.lines.lock().newest.remove(session_id);
         let input = self.inputs.lock().sessions.remove(session_id).is_some();
         let sink = self.removal_sink.lock().clone();
@@ -2914,6 +2949,33 @@ mod tests {
             lease_expires_at_ms: None,
             interrupted: false,
         }
+    }
+
+    #[test]
+    fn an_agent_an_earlier_daemon_started_counts_as_up_once_read_idle() {
+        let bus = AgentEventBus::new(16);
+        bus.publish(draft("idle", AgentControlState::Idle));
+        bus.note_adopted("idle");
+        assert!(!bus.agent_booted("idle"), "no agent is known in it yet");
+        bus.note_agent("idle", true, true);
+        assert!(bus.agent_booted("idle"), "its last reading was idle");
+
+        bus.note_adopted("shell");
+        assert_eq!(bus.agent_mark("shell"), None, "adoption alone names no agent");
+
+        bus.note_agent("reporting", true, true);
+        bus.note_adopted("reporting");
+        assert!(!bus.agent_booted("reporting"), "nothing read yet");
+        bus.publish(draft("reporting", AgentControlState::Idle));
+        assert!(
+            bus.agent_booted("reporting"),
+            "its own idle report went to the earlier daemon; an idle screen settles it"
+        );
+
+        bus.note_adopted("busy");
+        bus.note_agent("busy", true, false);
+        bus.publish(draft("busy", AgentControlState::Working));
+        assert!(!bus.agent_booted("busy"));
     }
 
     #[test]

@@ -1,0 +1,198 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::*;
+use crate::supervisor::pane_host::tests::{launcher, FakeHost, TempDir};
+
+fn spec(request: &str) -> WorkerSpec {
+    WorkerSpec {
+        request_id: request.to_owned(),
+        agent: "maho".to_owned(),
+        cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+        role: PaneRole::Worker,
+        title: "worker".to_owned(),
+        env: BTreeMap::new(),
+        vault: false,
+        memory: AgentMemory::Off,
+        args: Vec::new(),
+        model: None,
+        effort: None,
+        permission: Some(PanePermission::Auto),
+        resume: None,
+        reuse: None,
+        goal_id: None,
+    }
+}
+
+async fn setup() -> (Arc<PaneLauncher>, Arc<FakeHost>, TempDir) {
+    let pool = crate::storage::memory().await.unwrap();
+    let dir = TempDir::new("worker-pane");
+    let host = Arc::new(FakeHost::default());
+    let launcher = Arc::new(launcher(&pool, &dir, Arc::clone(&host)));
+    (launcher, host, dir)
+}
+
+fn started(start: Start) -> WorkerPane {
+    match start {
+        Start::Started(pane) => pane,
+        Start::Refused(error) => panic!("refused: {error}"),
+        Start::Uncertain { why, .. } => panic!("uncertain: {why}"),
+    }
+}
+
+#[tokio::test]
+async fn the_work_is_handed_to_a_new_pane_under_the_run_id() {
+    let (launcher, host, _dir) = setup().await;
+    let pane = started(start(&launcher, spec("run-1"), "do it").await);
+    let state = host.state();
+    assert_eq!(state.launches[0].launch_request, launch_request("run-1"));
+    assert_eq!(state.launches[0].role, PaneRole::Worker);
+    assert_eq!(
+        state.handed,
+        [(pane.session_id().to_owned(), "run-1".to_owned(), "do it".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn an_agent_the_host_refuses_is_never_started() {
+    let (launcher, host, _dir) = setup().await;
+    host.state().refused_agents.insert("maho".to_owned());
+    let Start::Refused(error) = start(&launcher, spec("run-1"), "do it").await else {
+        panic!("not refused");
+    };
+    assert!(refused_agent(&error.code), "{error}");
+    assert!(host.state().handed.is_empty());
+}
+
+#[tokio::test]
+async fn a_launch_that_keeps_failing_is_uncertain_and_asked_with_one_request_id() {
+    let (launcher, host, _dir) = setup().await;
+    host.state().failing_launches = LAUNCH_TRIES as usize;
+    let Start::Uncertain { pane, why } = start(&launcher, spec("run-1"), "do it").await else {
+        panic!("not uncertain");
+    };
+    assert!(pane.is_none());
+    assert!(why.starts_with(PANE_START_UNCERTAIN), "{why}");
+    let state = host.state();
+    assert!(state
+        .launches
+        .iter()
+        .all(|launch| launch.launch_request == launch_request("run-1")));
+    assert!(state.handed.is_empty());
+}
+
+#[tokio::test]
+async fn a_handover_that_may_have_been_typed_is_uncertain_and_keeps_the_pane() {
+    let (launcher, host, _dir) = setup().await;
+    host.state().answers.push_back(Handover::Unknown {
+        code: "LOST".to_owned(),
+        message: "no answer".to_owned(),
+    });
+    let Start::Uncertain { pane, .. } = start(&launcher, spec("run-1"), "do it").await else {
+        panic!("not uncertain");
+    };
+    assert!(pane.is_some());
+    assert!(host.state().closed.is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_handover_closes_the_fresh_pane() {
+    let (launcher, host, _dir) = setup().await;
+    host.state().answers.push_back(Handover::Refused {
+        code: "BUSY".to_owned(),
+        message: "a draft".to_owned(),
+    });
+    assert!(matches!(
+        start(&launcher, spec("run-1"), "do it").await,
+        Start::Refused(_)
+    ));
+    assert_eq!(host.state().closed.len(), 1);
+}
+
+#[tokio::test]
+async fn following_ends_with_the_turn_result() {
+    let (launcher, host, _dir) = setup().await;
+    let mut pane = started(start(&launcher, spec("run-1"), "do it").await);
+    let finished = TurnOutcome::Finished {
+        text: "done".to_owned(),
+        truncated: false,
+        usage: Some(7),
+    };
+    host.state().results.insert("run-1".to_owned(), finished.clone());
+    assert_eq!(pane.follow(None).await.unwrap(), Ended::Settled(finished));
+}
+
+#[tokio::test]
+async fn a_pane_that_closes_mid_turn_is_gone() {
+    let (launcher, host, _dir) = setup().await;
+    let mut pane = started(start(&launcher, spec("run-1"), "do it").await);
+    host.state().panes.remove(pane.session_id());
+    assert!(matches!(pane.follow(None).await.unwrap(), Ended::Gone(_)));
+}
+
+#[tokio::test]
+async fn an_agent_that_left_its_pane_is_gone() {
+    let (launcher, host, _dir) = setup().await;
+    let mut pane = started(start(&launcher, spec("run-1"), "do it").await);
+    host.state()
+        .panes
+        .get_mut(pane.session_id())
+        .unwrap()
+        .agent_present = Some(false);
+    assert!(matches!(pane.follow(None).await.unwrap(), Ended::Gone(_)));
+}
+
+#[tokio::test]
+async fn a_turn_past_its_deadline_is_interrupted_and_the_pane_stays() {
+    let (launcher, host, _dir) = setup().await;
+    let mut pane = started(start(&launcher, spec("run-1"), "do it").await);
+    let ended = pane.follow(Some(Duration::from_millis(50))).await.unwrap();
+    assert_eq!(ended, Ended::TimedOut);
+    let state = host.state();
+    assert_eq!(
+        state.interrupts,
+        [(pane.session_id().to_owned(), "run-1:stop".to_owned())]
+    );
+    assert!(state.closed.is_empty());
+}
+
+#[tokio::test]
+async fn a_steer_makes_its_request_the_one_that_counts() {
+    let (launcher, host, _dir) = setup().await;
+    let mut pane = started(start(&launcher, spec("run-1"), "do it").await);
+    let (handed, earlier) = pane.steer("run-1:fix-1", "also this").await;
+    assert_eq!(handed, Handover::Typed);
+    assert_eq!(earlier, None);
+    assert_eq!(pane.request(), "run-1:fix-1");
+
+    host.state().answers.push_back(Handover::Queued {
+        reason: "busy".to_owned(),
+    });
+    let (_, earlier) = pane.steer("run-1:fix-2", "and this").await;
+    assert_eq!(earlier.as_deref(), Some("run-1:fix-1"));
+    assert_eq!(pane.request(), "run-1:fix-2");
+}
+
+#[tokio::test]
+async fn closing_twice_closes_once() {
+    let (launcher, host, _dir) = setup().await;
+    let pane = started(start(&launcher, spec("run-1"), "do it").await);
+    pane.close().await.unwrap();
+    pane.close().await.unwrap();
+    pane.stop().await.unwrap();
+    assert_eq!(host.state().closed.len(), 1);
+    assert!(host.state().interrupts.is_empty());
+}
+
+#[tokio::test]
+async fn the_pane_of_a_previous_attempt_takes_the_next_one() {
+    let (launcher, host, _dir) = setup().await;
+    let first = started(start(&launcher, spec("run-1"), "do it").await);
+    first.keep();
+    let mut again = spec("run-2");
+    again.reuse = Some((first.session_id().to_owned(), first.guard_id().to_owned()));
+    let second = started(start(&launcher, again, "fix it").await);
+    assert_eq!(second.session_id(), first.session_id());
+    assert_eq!(host.state().launches.len(), 1);
+}

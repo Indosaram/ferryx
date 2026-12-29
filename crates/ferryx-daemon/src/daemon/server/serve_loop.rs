@@ -1521,6 +1521,15 @@ impl DaemonServer {
         if handover_from.is_some() {
             self.import_input_ack_snapshots().await;
         }
+        // Every pane running now is one an earlier daemon started (handed over or adopted): its
+        // agent may have been idle for long, and no new report of that idle comes.
+        for session_id in self.terminal_service.list_sessions() {
+            self.remote_state.agent_events.note_adopted(&session_id);
+        }
+        // Until the role panes an earlier run left are known, every pane counts as one the hub
+        // may resume: no queued send fails as if its pane were gone.
+        ferryx_agent_control::resume_hold::holds().begin_loading();
+        self.session_service.hold_role_panes_for_resume().await;
 
         // Both platform listeners share this call site: unix binds the socket path, every other
         // platform binds a loopback TCP port. This runs before the readiness signal below: a

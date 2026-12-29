@@ -3570,6 +3570,7 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::AgentControl { request, host_id, supervisor_fence, supervisor_account, supervisor_id }) => {
+                    let role_launch = crate::daemon::role_panes::is_role_launch(&request);
                     let serve = async {
                         // A card answer mutates the hosted bot's hub; the fence below keeps
                         // its own per-pane meaning of `supervisorId`.
@@ -3626,6 +3627,14 @@ impl DaemonServer {
                                     }
                                 }
                             }
+                        }
+                    };
+                    // The supervisor's own launch of its pane may resume that pane's conversation.
+                    let serve = async {
+                        if role_launch {
+                            crate::daemon::role_panes::hub_launch(serve).await
+                        } else {
+                            serve.await
                         }
                     };
                     // A pane spawned on a vault-off pane's behalf is vault-off too.
