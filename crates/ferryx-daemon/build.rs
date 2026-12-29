@@ -1,7 +1,13 @@
 //! Daemon handshakes, control Hello replies, upgrade checks, and staged runtime keys report
 //! the app's version, not this crate's.
 
+#[path = "../ferryx-remote-rd-gateway/build_ffmpeg.rs"]
+mod build_ffmpeg;
+
 fn main() {
+    if std::env::var_os("CARGO_FEATURE_REMOTE_DESKTOP").is_some() {
+        build_ffmpeg::dev_rpath();
+    }
     let manifest = "../../src-tauri/Cargo.toml";
     println!("cargo:rerun-if-changed={manifest}");
     let text = std::fs::read_to_string(manifest).expect("read the app manifest");
