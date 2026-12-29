@@ -60,7 +60,7 @@ async fn transport() -> (
 }
 
 #[tokio::test]
-async fn blocked_tcp_write_is_cancelled_when_output_overflows() {
+async fn blocked_tcp_write_outlives_an_overflow_and_is_cancelled_when_output_closes() {
     // Given a real TCP WebSocket writer with a peer that never reads.
     let (mut sender, held) = transport().await;
     let (status, mut termination) = watch::channel(None);
@@ -76,24 +76,26 @@ async fn blocked_tcp_write_is_cancelled_when_output_overflows() {
         "expected write to be pending on saturated TCP stream, got: {:?}",
         poll_res
     );
-    // When the independently subscribed hub status reports overflow.
+    // An overflow leaves the frame being written alone: the caller resynchronizes after it.
     status.send_replace(Some(MachineOutputError::Overflow));
+    assert!(futures_util::poll!(&mut write).is_pending());
+    // When the independently subscribed hub status reports the close.
+    status.send_replace(Some(MachineOutputError::Closed));
     // Then cancellation completes without peer progress or a clock advance.
     assert!(write.now_or_never().unwrap().is_err());
     drop(held);
 }
 
 #[tokio::test]
-async fn blocked_tcp_write_expires_when_ten_seconds_elapse() {
+async fn blocked_tcp_write_expires_after_the_time_its_size_allows() {
     // Given an actual stalled TCP writer, observed pending before time changes.
     let (mut sender, held) = transport().await;
     let (_status, mut termination) = watch::channel(None);
     tokio::time::pause();
-    let write = machine_send(
-        &mut sender,
-        Message::Binary(vec![0; 16 * 1024 * 1024].into()),
-        &mut termination,
-    );
+    let message = Message::Binary(vec![0; 16 * 1024 * 1024].into());
+    let limit = send_limit(&message);
+    assert_eq!(limit, Duration::from_secs(10 + 1024));
+    let write = machine_send(&mut sender, message, &mut termination);
     tokio::pin!(write);
     let poll_res = futures_util::poll!(&mut write);
     assert!(
@@ -101,8 +103,11 @@ async fn blocked_tcp_write_expires_when_ten_seconds_elapse() {
         "expected write to be pending on saturated TCP stream, got: {:?}",
         poll_res
     );
+    // A large frame is not cut off after the fixed grace alone.
+    tokio::time::advance(Duration::from_secs(11)).await;
+    assert!(futures_util::poll!(&mut write).is_pending());
     // When the exact progress deadline elapses under controlled time.
-    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::time::advance(limit).await;
     // Then the bounded writer fails while the peer is still held.
     assert!(write.await.is_err());
     drop(held);

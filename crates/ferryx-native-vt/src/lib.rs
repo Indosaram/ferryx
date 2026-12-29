@@ -20,7 +20,7 @@ pub mod mouse;
 mod mouse_encoder;
 pub mod paste;
 mod placeholders;
-mod png_decoder;
+pub mod png_decoder;
 mod program_status;
 mod queries;
 mod render_pass;

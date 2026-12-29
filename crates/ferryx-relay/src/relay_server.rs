@@ -5062,9 +5062,13 @@ where
     // A burst is capped so a peer that never pauses still gets flushed and the suspension and
     // lifetime signals are still observed.
     const MAX_UNFLUSHED_FRAMES: usize = 32;
+    // Bounded in bytes too: a flush has [`TRANSFER_TIMEOUT`], and 32 full frames of image data
+    // would need a link of about 70 KB/s to make it.
+    const MAX_UNFLUSHED_BYTES: usize = 4 * MAX_MESSAGE_SIZE;
     let mut unflushed = 0usize;
+    let mut unflushed_bytes = 0usize;
     loop {
-        let ready = if unflushed < MAX_UNFLUSHED_FRAMES {
+        let ready = if unflushed < MAX_UNFLUSHED_FRAMES && unflushed_bytes < MAX_UNFLUSHED_BYTES {
             rx.next().now_or_never()
         } else {
             None
@@ -5075,6 +5079,7 @@ where
                 if unflushed > 0 {
                     timeout(TRANSFER_TIMEOUT, tx.flush()).await??;
                     unflushed = 0;
+                    unflushed_bytes = 0;
                 }
                 tokio::select! {
                     incoming = rx.next() => incoming,
@@ -5123,6 +5128,11 @@ where
                 _ => {}
             }
         }
+        unflushed_bytes += match &msg {
+            Message::Binary(bytes) => bytes.len(),
+            Message::Text(text) => text.len(),
+            _ => 0,
+        };
         timeout(TRANSFER_TIMEOUT, tx.feed(msg)).await??;
         unflushed += 1;
         if is_close {
@@ -14340,5 +14350,57 @@ pub(crate) mod tests {
         ));
 
         server.abort();
+    }
+
+    /// Counts the bytes a relay direction queues between two flushes.
+    #[derive(Default)]
+    struct FlushMeter {
+        unflushed: usize,
+        most: usize,
+        total: usize,
+    }
+
+    impl futures_util::Sink<Message> for FlushMeter {
+        type Error = std::io::Error;
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn start_send(
+            mut self: std::pin::Pin<&mut Self>,
+            message: Message,
+        ) -> Result<(), Self::Error> {
+            if let Message::Binary(bytes) = message {
+                self.unflushed += bytes.len();
+                self.total += bytes.len();
+                self.most = self.most.max(self.unflushed);
+            }
+            Ok(())
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            self.unflushed = 0;
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            self.poll_flush(context)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_full_frames_is_flushed_every_256_kib() {
+        let frame = || Ok::<_, std::io::Error>(Message::Binary(vec![0; MAX_MESSAGE_SIZE].into()));
+        let mut rx = futures_util::stream::iter((0..20).map(|_| frame()));
+        let mut tx = FlushMeter::default();
+        let _ = pump_relay_direction(&mut rx, &mut tx, &mut None, None, None).await;
+        assert_eq!(tx.total, 20 * MAX_MESSAGE_SIZE);
+        assert_eq!(tx.most, 256 * 1024);
     }
 }

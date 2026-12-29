@@ -346,6 +346,7 @@ fn publish_if_changed(
     {
         return previous;
     }
+    let permissions = bus.permissions(session_id);
     let mut draft = classify_screen(
         provider,
         screen.cols,
@@ -353,6 +354,7 @@ fn publish_if_changed(
         &screen.text,
         &screen.title,
         flags.quiet_elapsed,
+        &permissions,
     );
     // Lowest-priority fallback: OSC 0/2 title heuristics (absorbed from JS `agentTitle.ts`).
     // Never overrides provider reports or manifest-based screen detection.
@@ -778,6 +780,7 @@ mod tests {
                 &screen.text,
                 &screen.title,
                 quiet,
+                &[],
             );
             assert_eq!(reading.state, AgentControlState::Working);
         }
@@ -1385,9 +1388,10 @@ mod tests {
                         mirror.rows,
                         &mirror.text,
                         &mirror.title,
-                        quiet
+                        quiet,
+                        &[]
                     ),
-                    classify_screen(report, old.cols, old.rows, &old.text, &old.title, quiet),
+                    classify_screen(report, old.cols, old.rows, &old.text, &old.title, quiet, &[]),
                 );
             }
         }
@@ -1661,6 +1665,7 @@ mod tests {
                         &screen.text,
                         &screen.title,
                         false,
+                        &[],
                     );
                     eprintln!(
                         "L26_PARITY fixture={name} geometry={geometry}({cols}x{rows}) title={title:?} state={:?} source={:?} prompt={} identical=true",

@@ -27,6 +27,32 @@ pub fn machine_frame(frame: Vec<u8>, payload: usize) -> Result<Message, ()> {
     Ok(Message::Binary(frame.into()))
 }
 
+/// How long one message may take: a fixed grace plus its size at the slowest link still served, so
+/// a large frame that keeps moving is not cut off while a peer that takes nothing still is.
+pub fn send_limit(message: &Message) -> Duration {
+    const GRACE: Duration = Duration::from_secs(10);
+    const MIN_BYTES_PER_SEC: u64 = 16 * 1024;
+    let bytes = match message {
+        Message::Text(text) => text.len(),
+        Message::Binary(bytes) => bytes.len(),
+        _ => 0,
+    };
+    GRACE + Duration::from_secs(bytes as u64 / MIN_BYTES_PER_SEC)
+}
+
+/// Completes once the session's output closed. An overflow does not complete it: the frame being
+/// written is still valid, and the caller resynchronizes after it.
+async fn output_closed(termination: &mut watch::Receiver<Option<MachineOutputError>>) {
+    let closed = termination
+        .wait_for(|state| *state == Some(MachineOutputError::Closed))
+        .await
+        .is_ok();
+    // The hub drops an overflowed sender without marking it closed.
+    if !closed && *termination.borrow() == Some(MachineOutputError::Overflow) {
+        std::future::pending::<()>().await;
+    }
+}
+
 pub async fn machine_send<S>(
     sender: &mut S,
     message: Message,
@@ -35,10 +61,11 @@ pub async fn machine_send<S>(
 where
     S: Sink<Message> + Unpin,
 {
+    let limit = send_limit(&message);
     tokio::select! {
         biased;
-        _ = termination.wait_for(|state| state.is_some()) => Err(()),
-        result = tokio::time::timeout(Duration::from_secs(10), async {
+        () = output_closed(termination) => Err(()),
+        result = tokio::time::timeout(limit, async {
             sender.send(message).await.map_err(|_| ())?;
             sender.flush().await.map_err(|_| ())
         }) => result.map_err(|_| ())?,

@@ -1076,7 +1076,7 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                         }
                         DaemonResponse::Error { code, message, .. } => {
                             Err(crate::mcp::tools_ask_user::map_ask_user_error(
-                                code.as_deref().unwrap_or_default(),
+                                code.as_deref().unwrap_or("DAEMON_ERROR"),
                                 message,
                             ))
                         }
