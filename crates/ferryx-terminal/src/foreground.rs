@@ -766,6 +766,17 @@ impl Process {
                 .unwrap_or_else(|| self.name.clone())
         })
     }
+
+    /// Whether [`Self::command`] is only the name standing in for arguments that may name an
+    /// agent: an interpreter read in the middle of its exec, or one that changed while it was
+    /// read. An interpreter that really runs without arguments still reads as its name.
+    fn may_hide_an_agent(&self) -> bool {
+        self.command() == self.name
+            && match self.pid.and_then(listing::command_line) {
+                Some(now) => now != self.name,
+                None => is_interpreter(&self.name),
+            }
+    }
 }
 
 /// One row of the Windows process table.
@@ -1278,6 +1289,8 @@ mod platform {
         tty: Option<u64>,
     ) -> Option<Observation> {
         let mut shell_foreground = false;
+        // A process of the pane that may be an agent this listing could not recognise.
+        let mut unrecognised = false;
         // The foreground group always has a member; a shared listing taken before the group
         // formed has none, and that mixed snapshot is unknown rather than an Other edge.
         let mut group_listed = false;
@@ -1303,6 +1316,8 @@ mod platform {
             if pgid == Some(group) || parent == Some(shell) {
                 if let Some(name) = agent_identity(process.command()) {
                     agents.push((pid, parent, pgid == Some(group), name));
+                } else if pid != Some(shell) {
+                    unrecognised |= process.may_hide_an_agent();
                 }
             }
             if pid == Some(shell) && pgid == Some(group) && is_shell(process.command()) {
@@ -1323,7 +1338,9 @@ mod platform {
                 shell_alone: false,
             });
         }
-        if !group_listed {
+        // The shell in front ends an agent at once, and an agent started by a wrapper shares the
+        // shell's group: one that could not be read is unknown, not gone.
+        if !group_listed || (shell_foreground && unrecognised) {
             return None;
         }
         Some(if shell_foreground {
@@ -1358,6 +1375,41 @@ mod platform {
                 started: None,
                 command: std::sync::OnceLock::from(command.to_string()),
             }
+        }
+
+        /// The return-shell wrapper and its agent share one group, so the wrapper reads as the
+        /// shell in front whenever the agent is not recognised.
+        #[test]
+        fn an_agent_whose_arguments_cannot_be_read_is_not_gone() {
+            let pane = Some(PTS3);
+            // No system hands out this pid, so its command line cannot be read.
+            let unread = |name: &str| {
+                let mut process = row(999_999_999, 100, 100, pane, "");
+                process.name = name.to_string();
+                process.command = std::sync::OnceLock::new();
+                [row(100, 1, 100, pane, "/bin/sh -c wrapper"), process]
+            };
+            let running = [
+                row(100, 1, 100, pane, "/bin/sh -c wrapper"),
+                row(200, 100, 100, pane, "node /opt/bin/codex"),
+            ];
+            let mut transition = ProcessTransition::default();
+            let foreground = |rows: &[Process]| {
+                classify(rows, 100, 100, pane).map(|observed| observed.foreground)
+            };
+            assert_eq!(
+                transition.observe(foreground(&running)),
+                Some(AgentProcessEdge::Observed)
+            );
+            assert_eq!(foreground(&unread("node")), None);
+            assert_eq!(transition.observe(foreground(&unread("node"))), None);
+            assert!(transition.holds_agent());
+            // A program that runs no scripts hides no agent, and the prompt still ends one.
+            assert_eq!(foreground(&unread("sleep")), Some(Foreground::Shell));
+            assert_eq!(
+                transition.observe(foreground(&running[..1])),
+                Some(AgentProcessEdge::Released)
+            );
         }
 
         #[test]
