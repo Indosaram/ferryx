@@ -110,11 +110,7 @@ pub async fn compose(
     });
     let last = last.unwrap_or_default();
     let mut sent = Sent {
-        entries: if full {
-            BTreeMap::new()
-        } else {
-            last.entries
-        },
+        entries: if full { BTreeMap::new() } else { last.entries },
         compaction: match turn.compaction {
             Compaction::Marked(Some(mark)) => Some(mark),
             Compaction::Marked(None) | Compaction::Unobservable => last.compaction,
@@ -329,7 +325,10 @@ mod tests {
         };
         let first = compose(&pool, None, ask(None)).await.unwrap();
         // Not typed yet: the same block is built again.
-        assert_eq!(compose(&pool, None, ask(None)).await.unwrap().text, first.text);
+        assert_eq!(
+            compose(&pool, None, ask(None)).await.unwrap().text,
+            first.text
+        );
         commit(&pool, &first).await.unwrap();
         assert!(first.text.starts_with(CONTEXT_OPEN), "{}", first.text);
         assert!(first.text.ends_with(&format!("{CONTEXT_CLOSE}\n\n{ASK}")));
