@@ -882,6 +882,60 @@ async fn the_restore_drain_spawns_a_pane_the_plan_held_back() {
     daemon.service.handle_close(&planned).await.unwrap();
 }
 
+/// The limit agents and shells share, on every platform; `resume.rs` proves it with agents.
+#[tokio::test]
+async fn a_fourth_restore_waits_until_one_of_three_ends() {
+    const BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+    let host = Host::new();
+    let daemon = host.start();
+    daemon
+        .seed(["a", "b", "c", "d", "e"].map(|id| host.pane(id)).to_vec())
+        .await;
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    *daemon.service.local_spawn_hook.lock() = Some(Arc::new(move |_: &str| {
+        // One message ends one restore; dropping the sender ends all.
+        let _ = held.lock().unwrap().recv();
+        Err("no pty".to_string())
+    }));
+    daemon
+        .service
+        .plan_pane_recovery(false, Some(PaneRecordsHeader::default()))
+        .await;
+    let recovery = &daemon.service.recovery;
+    assert_eq!(recovery.queue_len(), 5);
+    let count = |wanted: &dyn Fn(&PaneRecord) -> bool| {
+        let records = daemon.service.pane_continuity.records();
+        records
+            .records
+            .values()
+            .filter(|record| record.replacement_id.is_none() && wanted(record))
+            .count()
+    };
+
+    let mut changed = daemon.service.pane_records.subscribe();
+    let restoring = tokio::spawn(Arc::clone(&daemon.service).run_pane_restores());
+    tokio::time::timeout(BOUND, async {
+        while count(&|record| record.attempts == 1) < 3 {
+            changed.changed().await.unwrap();
+        }
+        assert_eq!(recovery.queue_len(), 2);
+        release.send(()).unwrap();
+        while recovery.queue_len() == 2 {
+            changed.changed().await.unwrap();
+        }
+        assert_eq!(recovery.queue_len(), 1);
+        assert_eq!(count(&|record| record.state == PaneState::NotRunning), 1);
+        drop(release);
+        restoring.await.unwrap();
+    })
+    .await
+    .expect("every restore had its turn");
+
+    assert_eq!(recovery.queue_len(), 0);
+    assert_eq!(count(&|record| record.state == PaneState::NotRunning), 5);
+}
+
 /// A crash after the catalog dropped the project and before its panes were closed.
 #[tokio::test]
 async fn a_removed_project_added_again_does_not_get_its_panes_back() {

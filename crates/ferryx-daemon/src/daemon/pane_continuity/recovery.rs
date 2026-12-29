@@ -142,6 +142,12 @@ impl RecoveryPlan {
         self.queue.lock().pop_front()
     }
 
+    /// How many panes no restore has taken yet.
+    #[cfg(feature = "test-support")]
+    pub fn queue_len(&self) -> usize {
+        self.queue.lock().len()
+    }
+
     fn enqueue(&self, restores: Vec<QueuedRestore>) {
         self.queue.lock().extend(restores);
         self.queued.notify_one();

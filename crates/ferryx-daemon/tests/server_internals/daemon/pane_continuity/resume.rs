@@ -275,8 +275,8 @@ fn lost_agent_panes_resume_once_each_three_at_a_time() {
             let (release, held) = std::sync::mpsc::channel::<()>();
             let held = std::sync::Mutex::new(held);
             *daemon.service.local_spawn_hook.lock() = Some(Arc::new(move |_: &str| {
-                // Released by dropping the sender.
-                let _ = held.lock().unwrap().recv_timeout(BOUND);
+                // One message lets one spawn through; dropping the sender lets all through.
+                let _ = held.lock().unwrap().recv();
                 Ok(())
             }));
 
@@ -296,6 +296,20 @@ fn lost_agent_panes_resume_once_each_three_at_a_time() {
                 changed.changed().await.unwrap();
             }
             assert_eq!(counted(), 3);
+            // All that the limit admits leave the queue before the first is counted, and none can
+            // finish yet, so a higher limit would have left fewer here.
+            assert_eq!(daemon.service.recovery.queue_len(), 2);
+            release.send(()).unwrap();
+            while daemon.service.recovery.queue_len() == 2 {
+                changed.changed().await.unwrap();
+            }
+            // The place of the one that finished went to one more.
+            assert_eq!(daemon.service.recovery.queue_len(), 1);
+            let running = panes
+                .iter()
+                .filter(|(pane, _)| daemon.current(pane).state == PaneState::Running)
+                .count();
+            assert_eq!(running, 1);
             drop(release);
             restoring.await.unwrap();
 
