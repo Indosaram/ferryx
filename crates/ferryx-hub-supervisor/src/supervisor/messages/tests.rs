@@ -350,8 +350,15 @@ async fn a_stopped_turn_whose_agent_works_on_stays_open_and_its_answer_is_delive
     assert_eq!(stopped.as_deref(), Some("o1"));
     assert_eq!(rig.host.state().interrupts.len(), 1);
     let message = route.message("o1").await.unwrap().unwrap();
-    assert_eq!(message.state, MessageState::Typed, "the pane still works on it");
-    assert!(message.detail.is_some(), "its sender is told the agent works on");
+    assert_eq!(
+        message.state,
+        MessageState::Typed,
+        "the pane still works on it"
+    );
+    assert!(
+        message.detail.is_some(),
+        "its sender is told the agent works on"
+    );
 
     settle(&route, &rig.host, "o1", finished("DONE")).await;
     let message = route.message("o1").await.unwrap().unwrap();

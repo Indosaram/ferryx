@@ -2828,9 +2828,11 @@ async fn a_stale_triage_undo_is_a_request_conflict_and_the_mark_persists() {
 async fn a_supervisor_steer_types_into_the_working_turn_without_the_interrupt_key() {
     let session_id = "team-steer";
     let (backend, state, _dir) = team_pane(session_id);
-    state
-        .agent_events
-        .publish(reading(session_id, AgentControlState::Working, AgentStateSource::Provider));
+    state.agent_events.publish(reading(
+        session_id,
+        AgentControlState::Working,
+        AgentStateSource::Provider,
+    ));
     let steered = handle(
         &state,
         ferryx_hub_runtime::hub_runtime::bridge::steer_request(
@@ -2865,7 +2867,11 @@ async fn a_supervisor_steer_into_an_open_prompt_is_handed_back_with_the_reason()
     let (backend, state, _dir) = team_pane(session_id);
     state.agent_events.publish(events::ObservationDraft {
         prompt_id: Some("permission".into()),
-        ..reading(session_id, AgentControlState::Blocked, AgentStateSource::Provider)
+        ..reading(
+            session_id,
+            AgentControlState::Blocked,
+            AgentStateSource::Provider,
+        )
     });
     let steered = handle(
         &state,
