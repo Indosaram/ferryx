@@ -30,6 +30,11 @@ pub const PLATFORM: &str = "slack";
 
 #[derive(Debug, Clone)]
 pub struct SlackTurnConfig {
+    /// The owner: the configured one, else the first `SLACK_ALLOWED_USERS` entry. `None` when
+    /// neither is set: people still talk and order work, but nobody approves or changes owner
+    /// settings.
+    pub owner: Option<String>,
+    /// `SLACK_ALLOWED_USERS` and the owner.
     pub allowed_users: Vec<String>,
     pub free_channels: Vec<String>,
     /// omo's channel scoping: a non-empty allowlist restricts channels (not DMs); ignored
@@ -42,7 +47,8 @@ pub struct SlackTurnConfig {
     pub auto_thread: bool,
     /// `SLACK_ALLOW_BOTS`: none (default), mentions, all.
     pub allow_bots: AllowBots,
-    /// `SLACK_ALLOW_ALL_USERS`.
+    /// `SLACK_ALLOW_ALL_USERS`: on by default, off with the flag unset and a
+    /// `SLACK_ALLOWED_USERS` list ([`crate::config::SlackAdmission`]).
     pub allow_all_users: bool,
 }
 
@@ -65,11 +71,7 @@ impl AllowBots {
 }
 
 fn parse_flag(raw: Option<String>, default: bool) -> bool {
-    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "true" | "yes" | "on") => true,
-        Some("0" | "false" | "no" | "off") => false,
-        _ => default,
-    }
+    crate::config::parse_flag(raw.as_deref()).unwrap_or(default)
 }
 
 fn split_list(raw: Option<String>) -> Vec<String> {
@@ -86,12 +88,7 @@ impl SlackTurnConfig {
     /// root: blocking file IO, so async callers run it on the blocking pool.
     pub fn from_env(owner: Option<&str>) -> Self {
         let var = |name: &str| crate::hub_env::var(name).ok();
-        let mut allowed_users = split_list(var("SLACK_ALLOWED_USERS"));
-        if let Some(owner) = owner.map(str::trim).filter(|owner| !owner.is_empty()) {
-            if !allowed_users.iter().any(|id| id == owner) {
-                allowed_users.push(owner.to_owned());
-            }
-        }
+        let admission = crate::config::slack_admission(owner);
         let mut free_channels = split_list(var("SLACK_HOME_CHANNEL"));
         for channel in split_list(var("SLACK_FREE_RESPONSE_CHANNELS")) {
             if !free_channels.contains(&channel) {
@@ -99,15 +96,30 @@ impl SlackTurnConfig {
             }
         }
         Self {
-            allowed_users,
+            allowed_users: admission.named(),
+            allow_all_users: admission.everyone,
+            owner: admission.owner,
             free_channels,
             allowed_channels: split_list(var("SLACK_ALLOWED_CHANNELS")),
             ignored_channels: split_list(var("SLACK_IGNORED_CHANNELS")),
             thread_require_mention: parse_flag(var("SLACK_THREAD_REQUIRE_MENTION"), false),
             auto_thread: parse_flag(var("SLACK_AUTO_THREAD"), true),
             allow_bots: AllowBots::parse(var("SLACK_ALLOW_BOTS").as_deref()),
-            allow_all_users: parse_flag(var("SLACK_ALLOW_ALL_USERS"), false),
         }
+    }
+
+    /// The admission these settings came from.
+    pub fn admission(&self) -> crate::config::SlackAdmission {
+        crate::config::SlackAdmission {
+            owner: self.owner.clone(),
+            listed: self.allowed_users.clone(),
+            everyone: self.allow_all_users,
+        }
+    }
+
+    /// Whether `user` may talk to the bot and order work.
+    pub fn admits(&self, user: &str) -> bool {
+        self.admission().admits(user)
     }
 }
 
@@ -204,9 +216,7 @@ pub fn admit(
         }
     }
     let user = str_field(event, "user").or(bot_id)?;
-    if user == bot_user
-        || !(config.allow_all_users || config.allowed_users.iter().any(|id| id == user))
-    {
+    if user == bot_user || !config.admits(user) {
         return None;
     }
     let channel = str_field(event, "channel")?;
@@ -987,10 +997,7 @@ impl TurnStatus {
     ) -> Option<Self> {
         let channel = channel?;
         if !super::turn_status::enabled()
-            || !config
-                .allowed_users
-                .first()
-                .is_some_and(|owner| super::turn_status::is_owner_lead(key, owner))
+            || !owner_id(config).is_some_and(|owner| super::turn_status::is_owner_lead(key, owner))
         {
             return None;
         }
@@ -2030,7 +2037,7 @@ async fn track_commitments(
     text: &str,
 ) -> Commitments {
     let judge = crate::judge::Judge::from_config(crate::judge::typesafe_from_env());
-    let Some(owner) = config.allowed_users.first() else {
+    let Some(owner) = owner_id(config) else {
         return Commitments::default();
     };
     match track_reply_commitments(pool, &judge, owner, turn, text, chrono::Utc::now()).await {
@@ -2325,9 +2332,9 @@ pub async fn run_admitted_turn(config: &SlackTurnConfig, pool: &SqlitePool, admi
     .await;
 }
 
-/// The hub owner: the first allowed user.
+/// The hub owner: the configured one, never just whoever is listed first beside it.
 fn owner_id(config: &SlackTurnConfig) -> Option<&str> {
-    config.allowed_users.first().map(String::as_str)
+    config.owner.as_deref()
 }
 
 /// Whether `user` is the owner, whose turns only the supervisor answers: the hub's Slack owner
@@ -3162,6 +3169,7 @@ mod tests {
 
     fn config() -> SlackTurnConfig {
         SlackTurnConfig {
+            owner: Some("UOWNER".into()),
             allowed_users: vec!["UOWNER".into()],
             free_channels: vec!["CHOME".into()],
             allowed_channels: Vec::new(),
@@ -3516,13 +3524,29 @@ mod tests {
     }
 
     #[test]
-    fn without_a_configured_owner_nobody_is_admitted() {
+    fn with_admission_off_and_no_owner_nobody_is_admitted() {
         let mut c = config();
         c.allowed_users.clear();
+        c.owner = None;
         let dm = payload(
             json!({"type":"message","channel_type":"im","user":"UOWNER","channel":"D1","ts":"1.6","text":"yo"}),
         );
         assert!(admit(&c, &dm, "UBOT", false).is_none());
+    }
+
+    #[test]
+    fn a_listed_person_ahead_of_the_owner_has_no_owner_rights() {
+        let mut c = config();
+        c.allowed_users = vec!["UFIRST".into(), "UOWNER".into()];
+        assert_eq!(owner_id(&c), Some("UOWNER"));
+        // Without a configured owner nobody has owner rights, and people still talk.
+        c.owner = None;
+        c.allow_all_users = true;
+        assert_eq!(owner_id(&c), None);
+        let dm = payload(
+            json!({"type":"message","channel_type":"im","user":"USTRANGER","channel":"D9","ts":"1.7","text":"hi"}),
+        );
+        assert!(admit(&c, &dm, "UBOT", false).is_some());
     }
 
     fn ack_turn(ts: &str) -> SessionTurn {

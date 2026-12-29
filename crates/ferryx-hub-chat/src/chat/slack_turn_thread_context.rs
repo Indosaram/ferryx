@@ -346,6 +346,7 @@ mod tests {
 
     fn engine_config() -> super::super::SlackTurnConfig {
         super::super::SlackTurnConfig {
+            owner: Some("UOWNER".into()),
             allowed_users: vec!["UOWNER".into()],
             free_channels: vec!["CT22F".into()],
             allowed_channels: Vec::new(),

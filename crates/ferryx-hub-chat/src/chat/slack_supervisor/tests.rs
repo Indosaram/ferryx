@@ -262,6 +262,7 @@ impl Conversation for FakeConversation {
 
 fn slack_config(allow_all_users: bool) -> SlackTurnConfig {
     SlackTurnConfig {
+        owner: Some("UOWNER".into()),
         allowed_users: vec!["UOWNER".into()],
         free_channels: Vec::new(),
         allowed_channels: Vec::new(),

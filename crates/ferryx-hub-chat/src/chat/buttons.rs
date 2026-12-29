@@ -157,10 +157,12 @@ pub async fn run_button_action(
     })
 }
 
-/// Runs every `omon:btn:` action. A click from anyone other than `owner_id` runs nothing.
+/// Runs every `omon:btn:` action. A click from someone `admission` does not admit runs nothing.
+/// Approvals held for the owner are not these buttons: `approval::slack_approval_op` takes them,
+/// from the owner alone.
 pub async fn run_button_clicks(
     payload: &Value,
-    owner_id: &str,
+    admission: &crate::config::SlackAdmission,
     actions_path: &Path,
 ) -> Result<Vec<String>> {
     if payload.get("type").and_then(Value::as_str) != Some("block_actions") {
@@ -170,12 +172,8 @@ pub async fn run_button_clicks(
         .pointer("/user/id")
         .and_then(Value::as_str)
         .unwrap_or("");
-    // omo-gateway: anyone in SLACK_ALLOWED_USERS (default: the owner) may press a button.
-    if user.is_empty()
-        || !crate::config::slack_allowed_users(owner_id)
-            .iter()
-            .any(|id| id == user)
-    {
+    // Whoever may talk to the bot may press its buttons.
+    if !admission.admits(user) {
         return Err(HubError::message(crate::locale::text(
             NOT_AUTHORIZED.0,
             NOT_AUTHORIZED.1,
@@ -310,15 +308,28 @@ mod tests {
                 "value": "omon:btn:content-intel:publish:86"
             }]
         });
-        let lines = run_button_clicks(&payload, "UOWNER", &path).await.unwrap();
+        let admission = |owner: Option<&str>, list: Option<&str>, all: Option<&str>| {
+            crate::config::SlackAdmission::from_settings(owner, list, all)
+        };
+        let limited = admission(Some("UOWNER"), Some("UMEMBER"), None);
+        let lines = run_button_clicks(&payload, &limited, &path).await.unwrap();
         assert_eq!(lines, vec!["okpublish\n86".to_owned()]);
-        let refused = run_button_clicks(&payload, "UOTHER", &path)
+        // A listed member may press it as well.
+        let mut member = payload.clone();
+        member["user"]["id"] = serde_json::json!("UMEMBER");
+        assert!(run_button_clicks(&member, &limited, &path).await.is_ok());
+        // Someone the list leaves out may not.
+        let refused = run_button_clicks(&payload, &admission(Some("UOTHER"), None, Some("off")), &path)
             .await
             .unwrap_err()
             .to_string();
         assert!(refused.contains("권한이 없습니다"));
-        // With no owner configured nobody may click: there is no built-in owner.
-        let unconfigured = run_button_clicks(&payload, "", &path)
+        // Nothing set admits everyone, also with no owner.
+        assert!(run_button_clicks(&payload, &admission(None, None, None), &path)
+            .await
+            .is_ok());
+        // With no owner and an explicit off nobody may click.
+        let unconfigured = run_button_clicks(&payload, &admission(None, None, Some("0")), &path)
             .await
             .unwrap_err()
             .to_string();

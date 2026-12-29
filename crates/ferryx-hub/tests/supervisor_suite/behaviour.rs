@@ -722,6 +722,7 @@ mod slack {
 
     pub(super) fn config() -> SlackTurnConfig {
         SlackTurnConfig {
+            owner: Some("UOWNER".into()),
             allowed_users: vec!["UOWNER".into()],
             free_channels: Vec::new(),
             allowed_channels: Vec::new(),
