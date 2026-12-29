@@ -475,6 +475,13 @@ export type SupervisorSessionChoice = {
   readonly effort: string | null;
 };
 
+/** The holder's bounds on the files of one pane session message. */
+export type SupervisorPaneFileLimits = {
+  readonly maxFiles: number;
+  readonly maxFileBytes: number;
+  readonly maxMessageBytes: number;
+};
+
 /** One pane session of the supervisor, as the holder reads it now. */
 export type SupervisorSession = {
   readonly session: string;
@@ -502,7 +509,11 @@ export type SupervisorMessageRecord = {
 
 /** The answer each op resolves to (see the table in ops.rs). */
 export type ChatAnswers = {
-  readonly supervisorSessions: { readonly sessions: readonly SupervisorSession[] };
+  readonly supervisorSessions: {
+    readonly sessions: readonly SupervisorSession[];
+    /** What the holder takes as files; absent from a holder too old to take any. */
+    readonly files?: SupervisorPaneFileLimits;
+  };
   readonly supervisorMessages: { readonly messages: readonly SupervisorMessageRecord[] };
   readonly supervisorOpenSession: { readonly session: string };
   readonly supervisorChoose: Record<string, never>;

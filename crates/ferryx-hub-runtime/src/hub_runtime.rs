@@ -23,6 +23,7 @@ pub mod agent_memory_project;
 pub mod awake;
 pub mod chat_dispatch;
 pub mod supervisor_pane_chat;
+pub mod supervisor_pane_files;
 pub mod chat_events;
 pub mod chat_outbox;
 pub mod chat_push;

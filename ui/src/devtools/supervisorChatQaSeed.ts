@@ -21,6 +21,7 @@ function withPaneSessions(fake: SupervisorChatTransport, nowMs: number): Supervi
         { ...row, session: "release", kind: "owner", title: "Release notes", activity: "idle", waitingOnOwner: true },
         { ...row, session: "slack-eng", kind: "channel", title: "#eng", activity: "idle", waitingOnOwner: false },
       ],
+      files: { maxFiles: 8, maxFileBytes: 10 * 1024 * 1024, maxMessageBytes: 80 * 1024 * 1024 },
     }),
     supervisorMessages: () => ({
       messages: [

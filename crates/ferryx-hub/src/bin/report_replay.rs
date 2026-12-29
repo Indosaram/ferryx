@@ -500,81 +500,12 @@ async fn admit(
             );
             (session.storage_key(), report)
         }
-        // slack_turn::emit_result
-        Producer::SlackTurn {
-            session,
-            trigger,
-            status_ts,
-            final_answer,
-            inbox_item,
-        } => {
-            #[cfg(feature = "hub-slack")]
-            {
-                if let Some(item) = inbox_item {
-                    ferryx_hub::inbox::ingest(
-                        pool,
-                        &item.item_id,
-                        &item.source,
-                        &item.item_id,
-                        "",
-                        &at.to_rfc3339(),
-                    )
-                    .await?;
-                    sqlx::query("UPDATE inbox_items SET author=? WHERE id=?")
-                        .bind(&item.author)
-                        .bind(&item.item_id)
-                        .execute(pool)
-                        .await?;
-                }
-                let gate_session = SessionKey::new(
-                    "slack",
-                    None::<String>,
-                    session.channel_id.clone(),
-                    session.thread_id.clone(),
-                    "owner",
-                )
-                .storage_key();
-                let turn = ferryx_hub::chat::slack_turn::SessionTurn {
-                    reply_channel: Some(session.channel_id.clone()),
-                    reply_thread: session.thread_id.clone(),
-                    key: session,
-                    text: trigger,
-                    status_ts,
-                };
-                let owner = turn.key.user_id.clone();
-                // Production tracks commitments only on final replies, before the gate.
-                let commitments = if final_answer {
-                    ferryx_hub::chat::slack_turn::track_reply_commitments(
-                        pool, judge, &owner, &turn, text, at,
-                    )
-                    .await?
-                } else {
-                    ferryx_hub::chat::slack_turn::Commitments::default()
-                };
-                let mut report =
-                    ferryx_hub::chat::slack_turn::delivery_report(pool, &turn, text, final_answer)
-                        .await?;
-                ferryx_hub::chat::slack_turn::apply_commitments(&mut report, commitments);
-                if let Err(error) =
-                    report_gate::consolidate_turn_report(pool, &gate_session, &mut report).await
-                {
-                    eprintln!("turn report comparison unavailable; preserving new report: {error}");
-                }
-                (gate_session, report)
-            }
-            #[cfg(not(feature = "hub-slack"))]
-            {
-                let _ = (session, trigger, status_ts, final_answer);
-                if let Some(InboxSource {
-                    item_id,
-                    source,
-                    author,
-                }) = inbox_item
-                {
-                    let _ = (item_id, source, author);
-                }
-                return Err("Slack turn replay requires --features hub-slack".into());
-            }
+        // Supervisor replies to a person's message are no longer judged by the report gate: they
+        // answer that message on the message route, filtered by `chat::reply::outgoing_text`.
+        Producer::SlackTurn { .. } => {
+            return Err(
+                "a Slack turn reply is no longer gated; the message route answers it directly".into(),
+            );
         }
         // turn_status::may_post identity; production final edits bypass the gate.
         Producer::TurnStatus { session } => {

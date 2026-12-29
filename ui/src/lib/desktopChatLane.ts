@@ -71,6 +71,7 @@ import {
   stageReferenceChatFile,
   referenceMentionInsertion,
   referenceMentionPathOf,
+  type ReferenceFileLimits,
   type ReferenceFileStagingTransport,
 } from "../remote/chat/referenceFiles";
 import type { ReferenceFileReceipt } from "../remote/chat/referenceTypes";
@@ -79,6 +80,10 @@ import type { ReferenceFileReceipt } from "../remote/chat/referenceTypes";
 export interface DesktopChatFileStaging {
   readonly capabilities: readonly string[];
   readonly transport: ReferenceFileStagingTransport;
+  /** The owning host's own bounds, when they differ from the scoped ones. */
+  readonly limits?: ReferenceFileLimits;
+  /** The refusal as this surface words it for the person. */
+  readonly describe?: (error: ReferenceFileError) => ReferenceFileError;
 }
 export const DESKTOP_CHAT_FILE_CAPABILITY = "pairedPasteUploadV1";
 
@@ -610,7 +615,7 @@ export function useDesktopChat({
     let at = caret;
     try {
       for (const file of files) {
-        const receipt = await stageReferenceChatFile({ transport: staging.transport }, t, file, signal, {
+        const receipt = await stageReferenceChatFile({ transport: staging.transport, limits: staging.limits }, t, file, signal, {
           fileCount: staged.length,
           turnBytes: staged.reduce((sum, entry) => sum + entry.receipt.sizeBytes, 0),
         });
@@ -628,8 +633,9 @@ export function useDesktopChat({
         patch(key, (prev) => ({ ...prev, stagedFiles: [...prev.stagedFiles, receipt] }));
       }
     } catch (error) {
-      patch(key, (prev) => ({ ...prev, attachError: error instanceof ReferenceFileError
-        ? error : new ReferenceFileError("UNSUPPORTED", error instanceof Error ? error.message : "File staging failed.") }));
+      const refusal = error instanceof ReferenceFileError
+        ? error : new ReferenceFileError("UNSUPPORTED", error instanceof Error ? error.message : "File staging failed.");
+      patch(key, (prev) => ({ ...prev, attachError: staging.describe?.(refusal) ?? refusal }));
     } finally {
       attachingKeys.current.delete(key);
       patch(key, (prev) => ({ ...prev, attaching: false }));
@@ -651,8 +657,9 @@ export function useDesktopChat({
       revokePreviewRef.current(attachmentId);
       patch(key, (prev) => ({ ...prev, stagedFiles: prev.stagedFiles.filter((entry) => entry !== receipt), attachError: null }));
     } catch (error) {
-      patch(key, (prev) => ({ ...prev, attachError: error instanceof ReferenceFileError
-        ? error : new ReferenceFileError("UNSUPPORTED", error instanceof Error ? error.message : "File removal failed.") }));
+      const refusal = error instanceof ReferenceFileError
+        ? error : new ReferenceFileError("UNSUPPORTED", error instanceof Error ? error.message : "File removal failed.");
+      patch(key, (prev) => ({ ...prev, attachError: staging.describe?.(refusal) ?? refusal }));
     }
   }, [patch]);
 
@@ -678,7 +685,7 @@ export function useDesktopChat({
     const receipts: ReferenceFileReceipt[] = [];
     for (const file of files) {
       signal.throwIfAborted();
-      receipts.push(await stageReferenceChatFile({ transport: staging.transport }, t, file, signal, {
+      receipts.push(await stageReferenceChatFile({ transport: staging.transport, limits: staging.limits }, t, file, signal, {
         fileCount: receipts.length,
         turnBytes: receipts.reduce((sum, entry) => sum + entry.receipt.sizeBytes, 0),
       }));

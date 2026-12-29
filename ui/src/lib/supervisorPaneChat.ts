@@ -10,9 +10,12 @@ import {
 } from "./desktopChat";
 import { DRAFT_KEY_PREFIX } from "../remote/chat/composer/draftStorage";
 import { referenceDrafts } from "../remote/chat/referenceDraft";
+import { ReferenceFileError } from "../remote/chat/referenceFiles";
 import { desktopChatReply } from "./desktopChatIpc";
-import type { SupervisorChatClient } from "./supervisorChat";
-import type { SupervisorMessageRecord, SupervisorSession } from "./supervisorChatTypes";
+import { DESKTOP_CHAT_FILE_CAPABILITY, type DesktopChatFileStaging } from "./desktopChatLane";
+import { ATTACHMENT_UNREFERENCED_TTL_MS, type ScopeErrorCode } from "./scopedContracts";
+import { newRequestId, type SupervisorChatClient } from "./supervisorChat";
+import type { ChatError, SupervisorMessageRecord, SupervisorPaneFileLimits, SupervisorSession } from "./supervisorChatTypes";
 import type { TerminalSession } from "./types";
 
 export const DEFAULT_PANE_SESSION = "default";
@@ -62,6 +65,119 @@ const hold = (client: SupervisorChatClient, rows: readonly Held[]) =>
   window.localStorage.setItem(heldKey(client), JSON.stringify(rows));
 /** No answer from the holder: the message may be sent again under the same request id. */
 const unanswered = (status: number | null) => status === null || status >= 500;
+
+/** Codes that say the holder could not be reached, not that it refused. */
+const HOLDER_AWAY = new Set(["SUPERVISOR_UNAVAILABLE", "CHAT_OFFLINE", "INVENTORY_INCOMPLETE", "SUPERVISOR_STANDBY"]);
+
+const FILE_COPY = {
+  en: {
+    away: "The supervisor's computer can't be reached, so files can't be attached now. Your text stays; attach the files again once it is back.",
+    older: "The supervisor's computer runs an older Ferryx that can't take files from here. Update Ferryx on that computer to attach files.",
+    tooLarge: (files: number, mb: number) => `A message takes up to ${files} files of ${mb} MB each. Send fewer or smaller files.`,
+    type: "This file can't be attached. PNG, JPEG and WebP images, text files and PDFs can.",
+    gone: "A file of this message is no longer on the supervisor's computer. Attach it again.",
+    sent: "This file belongs to a message that was already sent.",
+    forbidden: "Files can be attached only in your own sessions, from a device allowed to control the computer.",
+    failed: "The file couldn't be saved on the supervisor's computer. Try again.",
+  },
+  ko: {
+    away: "수퍼바이저 컴퓨터에 연결할 수 없어 지금은 파일을 첨부할 수 없습니다. 입력한 글은 남아 있으니, 연결되면 파일을 다시 첨부하세요.",
+    older: "수퍼바이저 컴퓨터의 Ferryx가 오래된 버전이라 여기서 보낸 파일을 받을 수 없습니다. 그 컴퓨터의 Ferryx를 업데이트하세요.",
+    tooLarge: (files: number, mb: number) => `메시지 하나에는 파일을 ${files}개까지, 각각 ${mb}MB까지 첨부할 수 있습니다. 개수나 크기를 줄여 주세요.`,
+    type: "이 파일은 첨부할 수 없습니다. PNG, JPEG, WebP 이미지와 텍스트 파일, PDF만 첨부할 수 있습니다.",
+    gone: "이 메시지의 파일이 수퍼바이저 컴퓨터에 더 이상 없습니다. 다시 첨부하세요.",
+    sent: "이미 보낸 메시지에 포함된 파일입니다.",
+    forbidden: "파일은 내 세션에서만, 컴퓨터를 제어할 수 있는 기기에서만 첨부할 수 있습니다.",
+    failed: "수퍼바이저 컴퓨터에 파일을 저장하지 못했습니다. 다시 시도하세요.",
+  },
+} as const;
+
+/**
+ * What the holder takes as files: its bounds, `"older"` when its sessions answer names none, or
+ * `"away"` while it cannot be reached (or has not answered yet).
+ */
+export type SupervisorPaneFiles = SupervisorPaneFileLimits | "older" | "away";
+
+/**
+ * The pane chat's file staging for a supervisor session, the same for every client: each file
+ * goes to the holder as a `fileStage` request of the session and comes back as the ordinary
+ * receipt, whose mention the holder turns into the file's local path when the message is sent.
+ */
+export function supervisorPaneFileStaging(
+  client: SupervisorChatClient,
+  session: string,
+  files: SupervisorPaneFiles,
+  language: "en" | "ko",
+): DesktopChatFileStaging {
+  const copy = FILE_COPY[language];
+  const limits = typeof files === "object" ? files : null;
+  const tooLarge = () =>
+    copy.tooLarge(limits?.maxFiles ?? 8, Math.floor((limits?.maxFileBytes ?? 10 * 1024 * 1024) / (1024 * 1024)));
+  const refusal = (code: string): ReferenceFileError => {
+    const said = (scope: ScopeErrorCode, message: string) => new ReferenceFileError(scope, message);
+    if (HOLDER_AWAY.has(code)) return said("UNSUPPORTED", copy.away);
+    switch (code) {
+      case "SUPERVISOR_HOLDER_OUTDATED":
+        return said("UNSUPPORTED", copy.older);
+      case "PAYLOAD_TOO_LARGE":
+        return said("PAYLOAD_TOO_LARGE", tooLarge());
+      case "INVALID_REQUEST":
+        return said("INVALID_REQUEST", copy.type);
+      case "NOT_FOUND":
+        return said("NOT_FOUND", copy.gone);
+      case "REQUEST_CONFLICT":
+        return said("REQUEST_CONFLICT", copy.sent);
+      case "FORBIDDEN":
+        return said("FORBIDDEN", copy.forbidden);
+      default:
+        return said("UNSUPPORTED", copy.failed);
+    }
+  };
+  const failedCall = (error: ChatError) => refusal(unanswered(error.status) && !error.code.startsWith("SUPERVISOR_HOLDER") ? "SUPERVISOR_UNAVAILABLE" : error.code);
+  const call = async (kind: "fileStage" | "fileRemove", params: unknown): Promise<unknown> => {
+    if (files === "away") throw refusal("SUPERVISOR_UNAVAILABLE");
+    if (files === "older") throw refusal("SUPERVISOR_HOLDER_OUTDATED");
+    const answer = await client.supervisorPane(session, { kind, requestId: newRequestId(), params });
+    if (!answer.ok) throw failedCall(answer.error);
+    const body = answer.value.body as { readonly error?: { readonly code?: unknown }; readonly data?: unknown } | null;
+    if (body?.error) throw refusal(typeof body.error.code === "string" ? body.error.code : "INTERNAL");
+    if (answer.value.status < 200 || answer.value.status >= 300) throw refusal("INTERNAL");
+    return body?.data;
+  };
+  return {
+    capabilities: [DESKTOP_CHAT_FILE_CAPABILITY],
+    ...(limits
+      ? {
+          limits: {
+            maxFileBytes: limits.maxFileBytes,
+            maxFilesPerTurn: limits.maxFiles,
+            maxTurnBytes: limits.maxMessageBytes,
+            unreferencedTtlMs: ATTACHMENT_UNREFERENCED_TTL_MS,
+          },
+        }
+      : {}),
+    // The composer's own checks (type, size, count) word their refusals for this person too.
+    describe: (error) => (error.code === "PAYLOAD_TOO_LARGE" || error.code === "INVALID_REQUEST" ? refusal(error.code) : error),
+    transport: {
+      stage: async (target, payload, signal) => {
+        signal.throwIfAborted();
+        const data = await call("fileStage", payload);
+        signal.throwIfAborted();
+        // The holder is this session's owning host; the composer names it by the bot.
+        const staged = (data ?? {}) as { readonly receipt?: Record<string, unknown> };
+        return { ...staged, receipt: { ...staged.receipt, hostId: target.hostId } };
+      },
+      cancel: async (_target, attachmentId) => {
+        await call("fileRemove", { attachmentId });
+        return true;
+      },
+      remove: async (_target, attachmentId) => {
+        await call("fileRemove", { attachmentId });
+        return true;
+      },
+    },
+  };
+}
 
 /** Sends what waited for the holder. It dedupes by request id, so a repeat after a reload is safe. */
 export async function flushHeldMessages(client: SupervisorChatClient): Promise<void> {

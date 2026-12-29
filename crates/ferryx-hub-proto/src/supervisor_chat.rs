@@ -14,6 +14,14 @@ pub const MAX_TURN_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 /// Room a send-turn body needs: every image at its base64 size, plus the prompt and context.
 pub const SEND_TURN_BODY_MAX: usize =
     MAX_TURN_IMAGES * MAX_TURN_IMAGE_BYTES.div_ceil(3) * 4 + 4 * 1024 * 1024;
+/// Most files one message of a supervisor pane session names: as many as a turn's images.
+pub const MAX_PANE_FILES: usize = MAX_TURN_IMAGES;
+/// Largest one file of a pane session message may be, decoded.
+pub const MAX_PANE_FILE_BYTES: u64 = MAX_TURN_IMAGE_BYTES as u64;
+/// Most bytes the files of one pane session message take together.
+pub const MAX_PANE_MESSAGE_BYTES: u64 = MAX_PANE_FILES as u64 * MAX_PANE_FILE_BYTES;
+/// Room a `supervisorPane` body needs: one file at its base64 size, plus the envelope.
+pub const SUPERVISOR_PANE_BODY_MAX: usize = MAX_TURN_IMAGE_BYTES.div_ceil(3) * 4 + 1024 * 1024;
 
 pub const SUPERVISOR_STANDBY: &str = HOLDER_SUPERVISOR_STANDBY;
 pub const TURN_IN_PROGRESS: &str = "TURN_IN_PROGRESS";

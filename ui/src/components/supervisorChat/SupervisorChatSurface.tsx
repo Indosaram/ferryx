@@ -5,8 +5,6 @@ import { Brain, History, Plus } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
-import { desktopChatFileStagingTransport } from "../../lib/desktopChatIpc";
-import { DESKTOP_CHAT_FILE_CAPABILITY, type DesktopChatFileStaging } from "../../lib/desktopChatLane";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
 import type { HarnessView, SupervisorMessageRecord, SupervisorSession } from "../../lib/supervisorChatTypes";
 import { readModelFavorites, writeModelFavorites } from "../../lib/supervisorModelFavorites";
@@ -17,9 +15,11 @@ import {
   originLabel,
   recordsByRow,
   sessionStatusText,
+  supervisorPaneFileStaging,
   supervisorPaneIdentity,
   supervisorPaneSession,
   supervisorPaneTransport,
+  type SupervisorPaneFiles,
 } from "../../lib/supervisorPaneChat";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { resolveMailLanguage } from "../../mail/app/i18n/language";
@@ -125,6 +125,7 @@ export function SupervisorChatSurface({
   const [selected, setSelected] = useState(linked?.[0] ?? DEFAULT_PANE_SESSION);
   const focusRequest = linked?.[1] ?? null;
   const [records, setRecords] = useState<readonly SupervisorMessageRecord[]>([]);
+  const [files, setFiles] = useState<SupervisorPaneFiles>("away");
   const [error, setError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
   const [historyOpen, setHistoryOpen] = useState(Boolean(threadId) && linked === null);
@@ -147,7 +148,11 @@ export function SupervisorChatSurface({
       if (!live) return;
       if (list.ok) {
         setSessions(list.value.sessions);
+        const next = list.value.files ?? "older";
+        setFiles((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
         await flushHeldMessages(client);
+      } else {
+        setFiles("away");
       }
       if (sent.ok) setRecords(sent.value.messages);
       setError(!list.ok ? list.error.message : !sent.ok ? sent.error.message : null);
@@ -180,21 +185,13 @@ export function SupervisorChatSurface({
   const transport = useMemo(() => supervisorPaneTransport(client, selected), [client, selected]);
   const agent = current?.current.agent ?? null;
   const paneSession = useMemo(() => supervisorPaneSession(selected, agent), [agent, selected]);
-  // Files are staged by the machine that runs the pane, which is this one only for the desktop's own bot.
-  const terminal = client.transport.kind === "desktop" && !client.computer ? (current?.terminalSession ?? null) : null;
-  const fileStaging = useMemo<DesktopChatFileStaging | undefined>(() => {
-    if (terminal === null) return undefined;
-    const base = desktopChatFileStagingTransport(terminal);
-    const at = <T extends { readonly backendSessionId: string }>(target: T): T => ({ ...target, backendSessionId: terminal });
-    return {
-      capabilities: [DESKTOP_CHAT_FILE_CAPABILITY],
-      transport: {
-        stage: (target, payload, signal) => base.stage(at(target), payload, signal),
-        cancel: (target, id) => base.cancel(at(target), id),
-        remove: (target, id) => base.remove(at(target), id),
-      },
-    };
-  }, [terminal]);
+  // Every client stages its files on the holder, through the session's own pane requests.
+  const ownSession = current ? current.kind === "owner" : selected === DEFAULT_PANE_SESSION;
+  const filesNow: SupervisorPaneFiles = holderUnavailableReason !== null ? "away" : files;
+  const fileStaging = useMemo(
+    () => (readOnly || !ownSession ? undefined : supervisorPaneFileStaging(client, selected, filesNow, language)),
+    [client, filesNow, language, ownSession, readOnly, selected],
+  );
 
   const decorate = useCallback(
     <Row extends { readonly id: string; readonly role: string; readonly content: string; readonly requestId?: string; readonly timestamp?: number | string }>(
