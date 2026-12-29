@@ -45,6 +45,8 @@ FERRYX_HUB_OWNER_TIMEZONE=America/New_York
 | `OMON_SLACK_PERSONA_FROM` | - | none | The omo Slack persona that the owner-DM lead runs as. Its memory repo is `bot-<persona>`. Unset, owner directives are read from the only `bot-*` memory repo, if there is exactly one. There is no built-in persona. |
 | `OMON_OWNER_MEMORY_ROOT` | - | the lead bot's omo memory repo | Owner directives (standing preferences) are read from here. Without it the hub looks for `bot-<OMON_SLACK_PERSONA_FROM>` and then for the only `bot-*` repo under `~/.omo/memory/agents`. If neither is found, prompts carry no owner directives and a warning is logged. |
 
+**Before you open the bot to others** (`SLACK_ALLOWED_USERS`, shared channels, webhooks): Known limit: a channel, another person's direct message or a webhook gets its own session, and your private data is kept out of its prompt. It is **not a sandbox**: that session's agent runs as your operating-system user, so if it has a shell it can still open your files. Open a channel only to people you would let do that.
+
 ## Language and time zone
 
 | Setting | Config file key | Default | When unset |
