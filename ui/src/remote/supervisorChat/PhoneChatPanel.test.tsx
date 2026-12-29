@@ -90,6 +90,18 @@ describe("PhoneChatPanel", () => {
     expect(screen.getByTestId("phone-chat-route")).toHaveTextContent("Studio");
   });
 
+  it("tells in the chat that the holder is out of reach, and hands the surface the shown bot's client", async () => {
+    const holder = fakeMachine("mach-holder", "Studio", { "GET /api/v1/supervisor/chat/outbox": () => "throw" });
+    render(<PhoneChatPanel chat={{ ...chatInputs([holder], "mach-holder"), botId: "work" }} variant="phone" fill active={false} />);
+    expect(lastSurface().client.botId).toBe("work");
+    expect(lastSurface().active).toBe(false);
+    await act(async () => {
+      await lastSurface().client.outboxList();
+    });
+    await waitFor(() => expect(lastSurface().feed?.map((entry) => entry.key)).toContain("route"));
+    expect(lastSurface().holderUnavailableReason).not.toBeNull();
+  });
+
   it("draws the desktop chat, compact, on a wide screen", () => {
     render(<PhoneChatPanel chat={chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder")} variant="wide" />);
     expect(lastSurface()).toMatchObject({ variant: "desktop", compact: true });

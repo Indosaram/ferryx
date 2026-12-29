@@ -490,6 +490,37 @@ describe("DesktopSupervisorWorkspace chat", () => {
     expect(actions.converse).not.toHaveBeenCalled();
   });
 
+  it("sends what Live voice hears to the pane session, not to the call's converse", async () => {
+    const holder = paneHolder();
+    const actions = actionsMock();
+    const voicePort = {
+      status: vi.fn(async () => ({
+        available: true, reason: null, sttModel: "whisper-1", ttsModel: "tts-1", sttSource: "key" as const,
+        speakAvailable: false, speakReason: null, ttsVoice: "alloy", sampleRate: 24_000, channels: 1,
+        maxUtteranceMs: 30_000, minSpeechMs: 400, silenceMs: 700,
+      })),
+      record: vi.fn(async () => "UklGRg=="),
+      stopRecording: vi.fn(),
+      transcribe: vi.fn(async () => "check build status"),
+      speak: vi.fn(async () => ({ audioBase64: "", mimeType: "audio/wav", characters: 0, durationMs: 0 })),
+      play: vi.fn(async () => undefined),
+      stopPlayback: vi.fn(),
+    };
+    render(
+      <DesktopSupervisorWorkspace
+        snapshot={panelSnapshotFixture}
+        actions={actions}
+        nowMs={NOW}
+        chat={{ client: createSupervisorChatClient(holder.transport) }}
+        voicePort={voicePort}
+        visible
+      />,
+    );
+    fireEvent.click(await within(screen.getByTestId("supervisor-chat-surface")).findByTestId("voice-conversation-button"));
+    await waitFor(() => expect(holder.of("submit")[0]).toMatchObject({ session: "default", request: { params: { text: "check build status" } } }));
+    expect(actions.converse).not.toHaveBeenCalled();
+  });
+
   it("keeps the decisions in a read-only view but answers none of them", async () => {
     const { chat } = await chatFixture();
     const allow = () => within(screen.getByTestId("decision-shelf")).getAllByRole("button", { name: /^Allow/ });
