@@ -227,7 +227,7 @@ async fn live_tcp_curl_end_to_end_goat_supervisor() {
         &format!("{base}/api/supervisor/chat/threads/{tid}/turns"),
     ]);
     record("POST /api/supervisor/chat/threads/{id}/turns", &r6);
-    assert!(r6.starts_with("HTTP/1.1 200"));
+    assert!(r6.starts_with("HTTP/1.1 200"), "{r6}");
     let turn_json = json_body(&r6);
     let reply = turn_json["assistantTurn"]["content"]
         .as_str()

@@ -1223,7 +1223,6 @@ impl RunQueue {
             Ok(stopped) => stopped,
             Err(error) => {
                 // The correction stays queued and is taken on the next change or after the run.
-                eprintln!("DIAG error {error}");
                 tracing::warn!(%error, goal_id = %run.goal.goal_id, "a correction did not reach the live run");
                 false
             }
@@ -1247,7 +1246,6 @@ impl RunQueue {
         .bind(&run.goal.goal_id)
         .fetch_optional(&self.pool)
         .await?;
-        eprintln!("DIAG correct_live waiting={:?} steer={}", waiting.as_ref().map(|w| &w.0), run.harness.steer);
         let Some((request_id, instruction)) = waiting else {
             return Ok(false);
         };
@@ -1256,9 +1254,7 @@ impl RunQueue {
             let instruction =
                 super::admission::for_send(&self.pool, &run.goal.lane_key, &instruction).await?;
             let text = super::admission::for_hub_run(&instruction);
-            eprintln!("DIAG steering");
             let (handed, earlier) = pane.steer(&request_id, &text).await;
-            eprintln!("DIAG handed={handed:?}");
             match handed {
                 Handover::Typed | Handover::Queued { .. } | Handover::Unknown { .. } => {
                     if let Handover::Unknown { code, message } = &handed {

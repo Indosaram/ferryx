@@ -20,6 +20,8 @@ struct State {
     by_request: HashMap<String, String>,
     panes: HashMap<String, Pane>,
     results: HashMap<String, TurnOutcome>,
+    /// A request steered into a pane's running turn, with that pane: its result is the turn's.
+    steered: HashMap<String, String>,
     interrupts: Vec<(String, String)>,
     closed: Vec<String>,
     lose_handovers: usize,
@@ -115,12 +117,12 @@ impl AgentPanes {
                     RunEvent::Text(_) | RunEvent::Tool { .. } => {}
                 }
             };
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
             state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
                 .results
-                .entry(request_id)
-                .or_insert(outcome);
+                .insert(format!("turn:{session_id}"), outcome.clone());
+            state.results.entry(request_id).or_insert(outcome);
+            drop(state);
             settled.notify_waiters();
         });
     }
@@ -260,7 +262,7 @@ impl PaneHost for AgentPanes {
     async fn steer(
         &self,
         session_id: &str,
-        _request_id: &str,
+        request_id: &str,
         text: &str,
         _conversation: Option<&str>,
     ) -> Handover {
@@ -276,7 +278,12 @@ impl PaneHost for AgentPanes {
             };
         };
         match self.host.steer(&thread, text).await {
-            Ok(()) => Handover::Typed,
+            Ok(()) => {
+                self.state()
+                    .steered
+                    .insert(request_id.to_owned(), session_id.to_owned());
+                Handover::Typed
+            }
             Err(error) => Handover::Refused {
                 code: "STEER_REFUSED".to_owned(),
                 message: error.to_string(),
@@ -285,10 +292,14 @@ impl PaneHost for AgentPanes {
     }
 
     async fn turn_result(&self, request_id: &str) -> Result<TurnOutcome, PaneError> {
-        Ok(self
-            .state()
+        let state = self.state();
+        let key = match state.steered.get(request_id) {
+            Some(session_id) => format!("turn:{session_id}"),
+            None => request_id.to_owned(),
+        };
+        Ok(state
             .results
-            .get(request_id)
+            .get(&key)
             .cloned()
             .unwrap_or(TurnOutcome::Running))
     }
