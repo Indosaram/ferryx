@@ -368,7 +368,7 @@ it("shows the restored pane of a held pick the desktop never focused", async () 
 });
 
 /** A direct phone after the computer rebooted: no desktop window has published a worktree or a tab. */
-async function openWithoutDesktop(restoreRefused = true) {
+async function openWithoutDesktop(restoreRefused = true, takesText = false) {
   localStorage.setItem(`ferryx_remote_token_local:${window.location.origin}`, "paired");
   vi.stubGlobal("WebSocket", EventSocket);
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
@@ -384,8 +384,10 @@ async function openWithoutDesktop(restoreRefused = true) {
   let rows = [live, row("s-failed", { running: false, continuity: { state: "failed", owned: true } }),
     row("s-away", { ...elsewhere, running: false, continuity: { state: "failed", owned: true } }),
     // A worktree whose ended pane is listed before its running one.
-    row("s-mix-ended", { ...mixed, running: false, continuity: { state: "failed", owned: true } }),
+    row("s-mix-ended", { ...mixed, running: false, agentType: "claude", continuity: { state: "failed", owned: true } }),
     row("s-mix-running", { ...mixed, running: true, agentType: "claude", providerSession: { key: "session_id", id: "prov-mix" } }),
+    // A plain shell, where typed text starts a chat.
+    row("s-mix-shell", { ...mixed, running: true }),
     // A pane of a worktree Ferryx does not manage; its published tab leaves the folder out.
     row("s-external", { running: true, cwd: "/elsewhere/outside" })];
   const project = (workspaceId: string, repoRoot: string) => ({ workspaceId, repoRoot, gitRoot: repoRoot,
@@ -393,9 +395,14 @@ async function openWithoutDesktop(restoreRefused = true) {
   const worktree = (workspaceId: string, path: string, slug: string | null) => ({ workspaceId,
     identity: slug ? { wsId: workspaceId, slug } : null, path, head: "111", branch: slug ?? "main", bare: false,
     detached: false, locked: null, prunable: null, managed: slug !== null, root: slug === null });
+  // No desktop window is open until `openDesktop`.
+  let desktop: Record<string, unknown> | null = null;
   vi.stubGlobal("fetch", ticketed(vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input instanceof Request ? input.url : input), window.location.origin);
     const path = url.pathname;
+    if (path.endsWith("/submit")) {
+      return json({ ok: true, data: { receipt: { requestId: "r-1", target: {}, stage: "accepted" } }, requestId: "r-1" });
+    }
     if (path.endsWith("/restore") && restoreRefused) return json({ error: { code: "PANE_NOT_RESTORABLE",
       message: "This pane cannot be restored.", retryable: false, requestId: "req-1",
       details: { survivorPid: 4242, survivorCommand: "codex" } } }, 409);
@@ -405,6 +412,7 @@ async function openWithoutDesktop(restoreRefused = true) {
     if (init?.method === "POST") return json({});
     if (path === "/api/v1/capabilities") return json({ apiVersion: 1, schemaMajor: 1, daemonEpoch: "7", platform: "linux",
       accessScope: "machine", permission: "control", machineId: "direct-host",
+      ...(takesText ? { referenceOwnerId: "owner-1" } : {}),
       capabilities: ["paneContinuityV1", "terminalContinueV1", "externalWorktreeSpawnV1", "sessionAgentLaunchV1"] });
     if (path === "/api/v1/sessions") return json({
       revision: "1", completeness: "complete", sessions: rows, unavailableWorkspaceIds: [],
@@ -424,7 +432,7 @@ async function openWithoutDesktop(restoreRefused = true) {
     });
     if (path === "/api/v1/workspace/state") return json({
       projects: [{ workspaceId: "ws-direct", worktrees: [{ worktreeSlug: null, worktreeLabel: "main" }] }],
-      activeContext: { workspaceId: "ws-direct", sessionId: "s-live", attentionInventory: [],
+      activeContext: desktop ?? { workspaceId: "ws-direct", sessionId: "s-live", attentionInventory: [],
         terminalTabs: [{ id: "s-live", sessionId: "s-live", label: "Terminal" },
           { id: "s-external", sessionId: "s-external", label: "Outside" }] },
       activeWorkspaceId: "ws-direct", worktrees: [], sessions: [],
@@ -450,7 +458,14 @@ async function openWithoutDesktop(restoreRefused = true) {
       events.onmessage?.({ data: JSON.stringify({ type: "inventoryInvalidated", sequence: "2", payload: {} }) } as MessageEvent);
     });
   };
-  return { row, live, elsewhere, pickFromSheet, report };
+  /** A desktop window opens on the running agent pane of worktree "mix". */
+  const openDesktop = async () => {
+    desktop = { workspaceId: "ws-other", worktreeSlug: "mix", worktreeLabel: "mix", sessionId: "s-mix-running",
+      tabId: "tab-mix", attentionInventory: [],
+      terminalTabs: [{ id: "tab-mix", sessionId: "s-mix-running", label: "Claude", agentType: "claude" }] };
+    await report(rows);
+  };
+  return { row, live, elsewhere, pickFromSheet, report, openDesktop };
 }
 
 it("lists a failed pane with no desktop window and keeps a refused Retry in plain words", async () => {
@@ -586,20 +601,105 @@ it("continues a picked conversation in its own project and shows the new pane", 
 
 it("starts a chat from a picked pane in its own project and shows the new pane", async () => {
   const { pickFromSheet } = await openWithoutDesktop();
-  await pickFromSheet("s-away");
-  await screen.findByRole("button", { name: "Retry" });
-  act(() => { openRemoteChatView(); });
-
-  fireEvent.change(await screen.findByTestId("chat-composer-textarea"), { target: { value: "explain this repo" } });
-  await act(async () => { fireEvent.click(screen.getByTestId("send-button")); });
-  await waitFor(() => { expect(screen.getByTestId("chat-composer-textarea")).toHaveValue(""); });
-  await waitFor(() => { expect(screen.queryByTestId("remote-chat-launch-status")).toBeNull(); });
+  await pickFromSheet("s-mix-shell");
+  await screen.findByText("s-mix-shell", { selector: "[data-testid=session]" });
+  await startChatWithText();
   act(() => { openRemoteTerminalView(); });
 
   await screen.findByText("s-started", { selector: "[data-testid=session]" });
   expect(agentsStarted()).toEqual([
-    expect.objectContaining({ workspaceId: "ws-other", worktree: { wsId: "ws-other", slug: "fix" } }),
+    expect.objectContaining({ workspaceId: "ws-other", worktree: { wsId: "ws-other", slug: "mix" } }),
   ]);
+});
+
+async function sendText(text: string) {
+  fireEvent.change(await screen.findByTestId("chat-composer-textarea"), { target: { value: text } });
+  await act(async () => { fireEvent.click(screen.getByTestId("send-button")); });
+}
+
+/** Types into a plain shell's chat, and waits until the agent it starts has a pane. */
+async function startChatWithText() {
+  act(() => { openRemoteChatView(); });
+  await sendText("explain this repo");
+  await waitFor(() => { expect(screen.getByTestId("chat-composer-textarea")).toHaveValue(""); });
+  await waitFor(() => { expect(screen.queryByTestId("remote-chat-launch-status")).toBeNull(); });
+}
+
+/** The sessions typed text was delivered to. */
+function textDeliveredTo() {
+  return vi.mocked(fetch).mock.calls.flatMap(([input]) => {
+    const path = String(input instanceof Request ? input.url : input);
+    return path.includes("/submit") ? [/sessions\/([^/]+)\//.exec(path)?.[1]] : [];
+  });
+}
+
+it("sends text typed on a picked running agent to that agent", async () => {
+  const { pickFromSheet } = await openWithoutDesktop(true, true);
+  await pickFromSheet("s-mix-running");
+  await screen.findByText("s-mix-running", { selector: "[data-testid=session]" });
+  act(() => { openRemoteChatView(); });
+  await sendText("carry on");
+
+  await waitFor(() => { expect(screen.getByTestId("chat-composer-textarea")).toHaveValue(""); });
+  expect(textDeliveredTo()).toEqual(["s-mix-running"]);
+  expect(agentsStarted()).toEqual([]);
+});
+
+it.each(["s-away", "s-mix-ended"])("keeps text typed on the ended pane %s and offers Retry", async (sessionId) => {
+  const { pickFromSheet } = await openWithoutDesktop();
+  await pickFromSheet(sessionId);
+  await screen.findByRole("button", { name: "Retry" });
+  act(() => { openRemoteChatView(); });
+  await sendText("carry on");
+
+  expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("carry on");
+  await screen.findByText(/This terminal has ended, so nothing was sent\. Press Retry/);
+  expect(screen.getByRole("button", { name: "Retry" })).toBeDefined();
+  expect(textDeliveredTo()).toEqual([]);
+  expect(agentsStarted()).toEqual([]);
+});
+
+it("keeps text typed on a retried agent pane that came back as a plain shell", async () => {
+  const { row, live, pickFromSheet, report } = await openWithoutDesktop(false, true);
+  await pickFromSheet("s-mix-ended");
+  const retry = await screen.findByRole("button", { name: "Retry" });
+  await act(async () => { retry.click(); });
+  await report([live, row("s-back", { workspaceId: "ws-other", worktree: { wsId: "ws-other", slug: "mix" }, running: true,
+    continuity: { state: "restored", owned: true, recoveredFrom: "s-mix-ended" } })]);
+  await screen.findByText("s-back", { selector: "[data-testid=session]" });
+  act(() => { openRemoteChatView(); });
+  await sendText("carry on");
+
+  expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("carry on");
+  await screen.findByText(/No agent is running in this terminal, so nothing was sent\./);
+  expect(textDeliveredTo()).toEqual([]);
+  expect(agentsStarted()).toEqual([]);
+});
+
+it("keeps a second message typed before the started agent is listed", async () => {
+  const { pickFromSheet } = await openWithoutDesktop();
+  await pickFromSheet("s-mix-shell");
+  await screen.findByText("s-mix-shell", { selector: "[data-testid=session]" });
+  await startChatWithText();
+  await sendText("and the tests");
+
+  expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("and the tests");
+  await screen.findByText(/This terminal is still starting, so nothing was sent\./);
+  expect(agentsStarted()).toHaveLength(1);
+});
+
+it("sends text to the pane of a desktop window that opens after an ended pick", async () => {
+  const { pickFromSheet, openDesktop } = await openWithoutDesktop(true, true);
+  await pickFromSheet("s-away");
+  await screen.findByRole("button", { name: "Retry" });
+  act(() => { openRemoteChatView(); });
+  await openDesktop();
+  await waitFor(() => { expectPhoneTitle("mix"); });
+  await sendText("carry on");
+
+  await waitFor(() => { expect(screen.getByTestId("chat-composer-textarea")).toHaveValue(""); });
+  expect(textDeliveredTo()).toEqual(["s-mix-running"]);
+  expect(agentsStarted()).toEqual([]);
 });
 
 async function findDrawerRow(workspaceId: string, slug: string) {
