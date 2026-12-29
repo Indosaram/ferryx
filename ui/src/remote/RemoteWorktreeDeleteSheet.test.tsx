@@ -121,4 +121,28 @@ describe("RemoteWorktreeDeleteSheet for an SSH worktree", () => {
     expect(removal?.path).toBe("/api/v1/workspace/ssh-worktrees");
     expect(JSON.parse(removal?.body ?? "null")).toEqual({ workspaceId: "ssh:abc", wsId: "ssh-abc", slug: "feat-x", destructive: true });
   });
+
+  it("names the role panes working in the worktree and never sends the delete", async () => {
+    const send = vi.fn(async (_machineId: string | null, _path: string, init: { method: "GET" | "DELETE"; body?: string }) => (
+      init.method === "GET"
+        ? { status: 200, body: JSON.stringify({ revision: 1, dirtyCount: 0, liveSessionIds: ["w"], branchDeletion: { merged: true } }) }
+        : { status: 200, body: "{}" }
+    ));
+    render(
+      <RemoteWorktreeDeleteSheet
+        target={{ ...TARGET, rolePanes: ["Worker: fix login"] }}
+        send={send}
+        retireCapable={true}
+        onClose={vi.fn()}
+        onDeleted={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByTestId("delete-worktree-role-panes")).toHaveTextContent("Worker: fix login");
+    const confirm = screen.getByTestId("delete-worktree-confirm") as HTMLButtonElement;
+    await waitFor(() => expect(send).toHaveBeenCalled());
+    expect(confirm.disabled).toBe(true);
+    fireEvent.click(confirm);
+    expect(send.mock.calls.some(([, , init]) => init.method === "DELETE")).toBe(false);
+  });
 });

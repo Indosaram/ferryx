@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { RolePane } from "../lib/rolePanes";
+import { phoneRolePaneKey } from "./phoneRolePanes";
 import { pinnedSupervisor, RemoteSidebar } from "./RemoteSidebar";
 import { sidebarModelFixture } from "./remoteSidebarTestUtils";
 import type { RemoteSessionInventoryEntry } from "./remoteSessionInventory";
@@ -82,7 +83,7 @@ describe("phone home role panes", () => {
     expect(screen.queryByTestId("remote-sidebar-stop-supervisor")).toBeNull();
   });
 
-  it("keeps the worktree and project actions beside the pinned supervisor, and a worktree reset leaves the supervisor alone", () => {
+  it("keeps the worktree and project actions beside the pinned supervisor, and a worktree reset leaves every role pane alone", () => {
     const onResetAgentState = vi.fn();
     const actions: RemoteWorktreeRowActions = {
       capabilitiesOf: () => ["agentStateResetV1", "machineWorkspaceV1"],
@@ -93,6 +94,7 @@ describe("phone home role panes", () => {
     const hub = machine("hub-mac", [
       session("hub-mac", "sup", { role: "supervisor" }),
       session("hub-mac", "chan", { role: "channel", name: "slack:#ops" }),
+      session("hub-mac", "plain"),
     ]);
     render(<RemoteSidebar sections={[hub]} density="touch" groupedTouch pending={null} onSelect={() => undefined}
       onSelectSession={() => undefined} view="worktrees" worktreeActions={actions}
@@ -105,6 +107,104 @@ describe("phone home role panes", () => {
     fireEvent.contextMenu(row);
     const sheet = screen.getByTestId("remote-worktree-actions-sheet");
     fireEvent.click(within(sheet).getByTestId("remote-worktree-action-reset-agent-state"));
-    expect(onResetAgentState).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ machineId: "hub-mac" }), ["chan"]);
+    expect(onResetAgentState).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ machineId: "hub-mac" }), ["plain"]);
+  });
+});
+
+describe("a stopped supervisor on the phone", () => {
+  it("stays where its pinned row was, with why it stopped and the owner's Start", () => {
+    const onStartSupervisor = vi.fn();
+    const hub = machine("hub-mac", [session("hub-mac", "sup", { role: "supervisor" }, false)]);
+    render(<RemoteSidebar sections={[hub]} density="touch" groupedTouch pending={null} onSelect={() => undefined}
+      onSelectSession={() => undefined} view="worktrees"
+      rolePanes={{ supervisorMachineId: "hub-mac", stoppedSupervisor: { reason: "Stopped" }, onStartSupervisor }} />);
+
+    expect(screen.queryByTestId("remote-sidebar-pinned-supervisor")).toBeNull();
+    const row = screen.getByTestId("remote-sidebar-stopped-supervisor");
+    expect(row).toHaveTextContent("Supervisor");
+    expect(row).toHaveTextContent("Stopped");
+    fireEvent.click(within(row).getByTestId("remote-sidebar-start-supervisor"));
+    expect(onStartSupervisor).toHaveBeenCalledOnce();
+  });
+
+  it("offers no Start without the owner's action, and shows nothing once its pane runs again", () => {
+    const stopped = machine("hub-mac", []);
+    const { rerender } = render(<RemoteSidebar sections={[stopped]} density="touch" groupedTouch pending={null} onSelect={() => undefined}
+      onSelectSession={() => undefined} view="worktrees" rolePanes={{ supervisorMachineId: "hub-mac", stoppedSupervisor: { reason: "Stopped" } }} />);
+    expect(screen.getByTestId("remote-sidebar-stopped-supervisor")).toBeInTheDocument();
+    expect(screen.queryByTestId("remote-sidebar-start-supervisor")).toBeNull();
+
+    // The read lags the inventory: a running pane wins over a stale stopped answer.
+    rerender(<RemoteSidebar sections={[machine("hub-mac", [session("hub-mac", "sup", { role: "supervisor" })])]} density="touch" groupedTouch
+      pending={null} onSelect={() => undefined} onSelectSession={() => undefined} view="worktrees"
+      rolePanes={{ supervisorMachineId: "hub-mac", stoppedSupervisor: { reason: "Stopped" } }} />);
+    expect(screen.queryByTestId("remote-sidebar-stopped-supervisor")).toBeNull();
+    expect(screen.getByTestId("remote-sidebar-pinned-supervisor")).toBeInTheDocument();
+  });
+});
+
+describe("hiding a role pane on the phone", () => {
+  const chanKey = phoneRolePaneKey("hub-mac", { role: "channel", name: "slack:#ops" });
+
+  it("hides from the row's sheet, like closing its desktop tab, and never stops it", () => {
+    const onHide = vi.fn();
+    const onStopSupervisor = vi.fn();
+    const hub = machine("hub-mac", [session("hub-mac", "chan", { role: "channel", name: "slack:#ops" })]);
+    render(<RemoteSidebar sections={[hub]} density="touch" groupedTouch pending={null} onSelect={() => undefined}
+      onSelectSession={() => undefined} view="worktrees" rolePanes={{ supervisorMachineId: "hub-mac", onHide, onStopSupervisor }} />);
+
+    fireEvent.contextMenu(screen.getAllByTestId("remote-sidebar-row")[0]!);
+    const sheet = screen.getByTestId("remote-worktree-actions-sheet");
+    fireEvent.click(within(sheet).getByTestId("remote-role-pane-hide"));
+    expect(onHide).toHaveBeenCalledExactlyOnceWith(chanKey);
+    expect(onStopSupervisor).not.toHaveBeenCalled();
+  });
+
+  it("drops a hidden pane from the list and shows it again from the Hidden row", () => {
+    const onShow = vi.fn();
+    const hub = machine("hub-mac", [
+      session("hub-mac", "chan", { role: "channel", name: "slack:#ops" }),
+      session("hub-mac", "plain"),
+    ]);
+    render(<RemoteSidebar sections={[hub]} density="touch" groupedTouch pending={null} onSelect={() => undefined}
+      onSelectSession={() => undefined} view="worktrees"
+      rolePanes={{ supervisorMachineId: "hub-mac", hidden: new Set([chanKey]), onShow }} />);
+
+    expect(screen.queryByText("slack:#ops")).toBeNull();
+    const hidden = screen.getByTestId("remote-sidebar-hidden-role-panes");
+    fireEvent.click(within(hidden).getByRole("button", { expanded: false }));
+    expect(hidden).toHaveTextContent("slack:#ops");
+    fireEvent.click(within(hidden).getByTestId("remote-role-pane-show"));
+    expect(onShow).toHaveBeenCalledExactlyOnceWith(chanKey);
+  });
+
+  it("keeps a hidden stopped supervisor reachable from the Hidden row", () => {
+    const supKey = phoneRolePaneKey("hub-mac", { role: "supervisor" });
+    render(<RemoteSidebar sections={[machine("hub-mac", [])]} density="touch" groupedTouch pending={null} onSelect={() => undefined}
+      onSelectSession={() => undefined} view="worktrees"
+      rolePanes={{ supervisorMachineId: "hub-mac", stoppedSupervisor: { reason: "Stopped" }, hidden: new Set([supKey]), onShow: vi.fn() }} />);
+    expect(screen.queryByTestId("remote-sidebar-stopped-supervisor")).toBeNull();
+    expect(screen.getByTestId("remote-sidebar-hidden-role-panes")).toHaveTextContent("1 pane");
+  });
+});
+
+describe("role panes in the wide phone sidebar", () => {
+  it("lists each running role pane under its worktree with the home rows' names", () => {
+    const onSelectSession = vi.fn();
+    const hub = machine("hub-mac", [
+      session("hub-mac", "chan", { role: "channel", name: "slack:#ops" }),
+      session("hub-mac", "done-job", { role: "job", name: "old" }, false),
+    ]);
+    const other = machine("other-pc", [session("other-pc", "job", { role: "job", name: "nightly digest" })]);
+    render(<RemoteSidebar sections={[hub, other]} density="compact" pending={null} onSelect={() => undefined}
+      onSelectSession={onSelectSession} view="worktrees" rolePanes={{ supervisorMachineId: "hub-mac" }} />);
+
+    const rows = screen.getAllByTestId("remote-sidebar-role-pane-row");
+    expect(rows.map((row) => row.textContent)).toEqual([
+      expect.stringContaining("slack:#ops"),
+      expect.stringContaining("nightly digest · other-pc"),
+    ]);
+    fireEvent.click(rows[0]!);
+    expect(onSelectSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ machineId: "hub-mac", session: expect.objectContaining({ sessionId: "chan" }) }));
   });
 });

@@ -431,6 +431,23 @@ describe("TabBar", () => {
     expect(onResetAgentState).toHaveBeenCalledWith("tab-a");
   });
 
+  it("never offers Reset Agent State on a role pane's tab, whose agent state is the hub's", () => {
+    render(
+      <TabBar
+        tabs={[terminalTab("tab-a", "main")]}
+        activeTabId="tab-a"
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onResetAgentState={vi.fn()}
+        rolePaneOfTab={() => ({ pane: { role: "worker", name: "fix login" }, running: true })}
+        onAdd={vi.fn()}
+      />,
+    );
+
+    fireEvent.contextMenu(getTab("main"));
+    expect(findEntryRecursively(menuItems(), "reset-agent-state")).toBeUndefined();
+  });
+
   it("no longer offers copy-debug-info in the terminal tab menu", () => {
     render(
       <TabBar

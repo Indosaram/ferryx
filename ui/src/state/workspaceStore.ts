@@ -4254,8 +4254,10 @@ function useWorkspaceStoreCore({
     restoreWorkspace,
     resetAgentState,
     resetWorktreeAgentState: async (worktreePath: string) => {
+      // A role pane's agent state is the hub's; its daemon would leave it alone, so it is not
+      // cleared here either.
       const sessions = Object.values(stateRef.current.sessions).filter(
-        (s) => sessionWorktreePath(s) === worktreePath,
+        (s) => sessionWorktreePath(s) === worktreePath && !s.rolePane,
       );
       const results = await Promise.allSettled(sessions.map(async (session) => {
         const backendId = session.backendSessionId || session.id;

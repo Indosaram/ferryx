@@ -748,11 +748,13 @@ export function TabBar({
       items.push({ kind: "item", id: "rename", label: "Rename Tab" });
       actions["rename"] = () => handleStartRename(tab);
     }
-    if (canSplitTerminal && onResetAgentState) {
+    // A role pane's agent state is the hub's: a reset is never offered for it (the daemon leaves it
+    // alone anyway).
+    const rolePane = rolePaneOfTab?.(tab) ?? null;
+    if (canSplitTerminal && onResetAgentState && !rolePane) {
       items.push({ kind: "item", id: "reset-agent-state", label: "Reset Agent State", icon: "refresh" });
       actions["reset-agent-state"] = () => onResetAgentState(tab.id);
     }
-    const rolePane = rolePaneOfTab?.(tab) ?? null;
     if (rolePane?.pane.role === "supervisor" && rolePanes) {
       items.push({ kind: "separator" });
       if (rolePane.running) {

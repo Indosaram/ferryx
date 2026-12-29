@@ -2,6 +2,7 @@
 // sends DELETE /api/v1/workspace/worktrees through the same gateway that created it.
 import { useEffect, useRef, useState } from "react";
 
+import { rolePanesBlockDelete } from "../lib/rolePanes";
 import { MobileSheet } from "./chat/MobileSheet";
 import { userFacingError } from "./userFacingError";
 
@@ -16,6 +17,8 @@ export type WorktreeDeleteTarget = {
   readonly wsId: string;
   readonly slug: string;
   readonly label: string;
+  /** The role panes running in it, by name: the supervisor's work there blocks the delete. */
+  readonly rolePanes?: readonly string[];
 };
 
 export type WorktreeResponse = { readonly status: number; readonly body: string };
@@ -170,7 +173,8 @@ export function RemoteWorktreeDeleteSheet({
   const ssh = target?.workspaceId.startsWith("ssh:") ?? false;
   const needsArchive = ssh ? dirty > 0 : retireCapable && (dirty > 0 || (deleteBranch && branchUnmerged));
   // Like the desktop, an SSH delete waits for the host's report of what would be lost.
-  const blocked = ssh ? preview.kind !== "ready" : live > 0 || (!retireCapable && dirty > 0);
+  const blocked = (target?.rolePanes?.length ?? 0) > 0
+    || (ssh ? preview.kind !== "ready" : live > 0 || (!retireCapable && dirty > 0));
 
   const submit = async () => {
     if (!target || busy || blocked) return;
@@ -219,7 +223,8 @@ export function RemoteWorktreeDeleteSheet({
       }
       console.warn("Worktree delete refused", response.status, code);
       if (code === "WORKTREE_NOT_FOUND" || code === "STALE_REVISION") onListStale?.(target);
-      setError((code && REFUSAL_COPY[code]) ?? userFacingError({ status: response.status, ...(code ? { code } : {}) }, { action: "delete the worktree" }));
+      setError((code === "WORKTREE_BUSY" ? rolePanesBlockDelete(target.rolePanes ?? []) : null)
+        ?? (code && REFUSAL_COPY[code]) ?? userFacingError({ status: response.status, ...(code ? { code } : {}) }, { action: "delete the worktree" }));
     } catch (reason) {
       console.warn("Worktree delete failed", reason);
       setError(userFacingError(reason, { action: "delete the worktree" }));
@@ -260,7 +265,11 @@ export function RemoteWorktreeDeleteSheet({
             Confirm archive: this will move the worktree and its uncommitted or unmerged changes to Archive.
           </p>
         ) : null}
-        {live > 0 ? (
+        {(target?.rolePanes?.length ?? 0) > 0 ? (
+          <p data-testid="delete-worktree-role-panes" className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground">
+            {rolePanesBlockDelete(target?.rolePanes ?? [])}
+          </p>
+        ) : live > 0 ? (
           <p data-testid="delete-worktree-live" className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground">
             {plural(live, "terminal is", "terminals are")} still open in this worktree. Close them before deleting it.
           </p>
