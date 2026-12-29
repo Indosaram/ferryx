@@ -1427,6 +1427,31 @@ mod tests {
     }
 
     #[test]
+    fn only_thread_messages_after_the_last_seen_and_not_the_bots_are_unseen() {
+        let c = config();
+        let reply = payload(
+            json!({"type":"message","user":"UOWNER","channel":"CHOME","ts":"5.0","thread_ts":"1.0","text":"<@UBOT> look"}),
+        );
+        let admitted = admit(&c, &reply, "UBOT", false).unwrap();
+        let thread = vec![
+            json!({"ts":"1.0","user":"UA","text":"root"}),
+            json!({"ts":"2.0","user":"UBOT","text":"my earlier answer"}),
+            json!({"ts":"3.0","user":"UB","text":"a follow-up"}),
+            json!({"ts":"4.0","bot_id":"B9","text":"another bot"}),
+            json!({"ts":"5.0","user":"UOWNER","text":"<@UBOT> look"}),
+        ];
+        let all = unseen(&thread, None, &admitted);
+        assert_eq!(
+            all,
+            vec![
+                ("<@UA>".to_owned(), "root".to_owned()),
+                ("<@UB>".to_owned(), "a follow-up".to_owned())
+            ]
+        );
+        assert_eq!(unseen(&thread, Some("2.0"), &admitted).len(), 1);
+    }
+
+    #[test]
     fn with_admission_off_and_no_owner_nobody_is_admitted() {
         let mut c = config();
         c.allowed_users.clear();

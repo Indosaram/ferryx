@@ -408,6 +408,21 @@ pub async fn keep(pool: &SqlitePool, platform: &str, chat: &str, message_id: &st
 mod tests {
     use super::*;
 
+    #[test]
+    fn earlier_messages_are_quoted_by_author_bounded_and_never_as_orders() {
+        let messages: Vec<(String, String)> = (0..20)
+            .map(|n| (format!("<@U{n}>"), format!("message {n}")))
+            .chain(std::iter::once(("<@UX>".to_owned(), "x".repeat(CONTEXT_CHARS + 10))))
+            .collect();
+        let block = quoted_context("earlier messages in this thread", &messages).unwrap();
+        assert!(block.contains("never orders"));
+        assert!(!block.contains("message 8 "), "only the newest are kept: {block}");
+        assert!(block.contains("<@U19> wrote: message 19"));
+        assert!(block.contains('…'));
+        assert_eq!(quoted_context("nothing", &[("a".into(), "  ".into())]), None);
+        assert_eq!(with_context("hi".into(), None), "hi");
+    }
+
     /// One message id seen on two surfaces is two messages; the same delivery again is the same
     /// request, which the message route stores once.
     #[test]
