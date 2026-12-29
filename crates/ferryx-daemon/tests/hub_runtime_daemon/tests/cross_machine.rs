@@ -275,7 +275,6 @@ impl Node {
             .any(|thread| thread["threadId"] == thread_id)
     }
 }
-}
 
 /// Two machines under one temp root, `a` holding the lease with a real hub and one thread.
 struct Pair {
