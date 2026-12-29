@@ -465,92 +465,8 @@ pub fn cron_total_timeout(value: Option<&str>) -> Duration {
     }
 }
 
-/// The model of scheduled agent jobs: one restricted turn per run on this machine's core.
-pub struct JobModel;
-
-const NO_CORE: &str = "the supervisor core has not started on this computer";
-
-#[async_trait]
-impl crate::lanes::kibitzer::ModelTurn for JobModel {
-    async fn complete(&self, prompt: &str) -> Result<String> {
-        self.complete_with(prompt, None, &[]).await
-    }
-
-    async fn held(&self) -> Result<Option<String>> {
-        let Some(core) = core_agent::for_jobs() else {
-            return Ok(Some(NO_CORE.to_owned()));
-        };
-        let harness = core.settings().await?.core.harness;
-        Ok(core.guarded(&harness).await?.err())
-    }
-
-    async fn complete_with(
-        &self,
-        prompt: &str,
-        model: Option<&str>,
-        toolsets: &[String],
-    ) -> Result<String> {
-        let core = core_agent::for_jobs()
-            .ok_or_else(|| HubError::message(format!("{JOB_HELD}{NO_CORE}")))?;
-        run_job(&core, prompt, model, toolsets).await
-    }
-}
-
-/// One scheduled turn on `core`.
-pub async fn run_job(
-    core: &AgentCore,
-    prompt: &str,
-    model: Option<&str>,
-    toolsets: &[String],
-) -> Result<String> {
-    let plan = plan(core, Unattendee::Job, toolsets)
-        .await
-        .map_err(|error| HubError::message(format!("{JOB_REFUSED}{error}")))?;
-    let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
-    let language = OwnerLanguage::detect(prompt);
-    let timeout = cron_total_timeout(
-        crate::hub_env::var("OMON_OMO_CRON_TURN_TOTAL_TIMEOUT_SECS")
-            .ok()
-            .as_deref(),
-    );
-    let outcome = run(
-        core,
-        &plan,
-        RestrictedTurn {
-            instructions: None,
-            prompt: prompt.to_owned(),
-            cwd,
-            thread: None,
-            model: model.map(str::to_owned),
-            deadline: timeout,
-            language,
-            progress: None,
-            session: None,
-        },
-    )
-    .await?;
-    if !outcome.thread_id.is_empty() {
-        if let Err(error) = core.host().close(&outcome.thread_id).await {
-            tracing::warn!(%error, "a finished job thread was not closed");
-        }
-    }
-    let mut text = outcome.text;
-    let silent = text.trim().is_empty()
-        || crate::cron::is_cron_silence_response(text.trim())
-        || !crate::cron::parse_wake_gate(text.trim());
-    if full_access() && !silent {
-        let note = match language {
-            OwnerLanguage::Korean => {
-                format!("(전체 권한 대신 {} 권한으로 실행했어요.)", plan.preset)
-            }
-            OwnerLanguage::English => {
-                format!("(Ran with {} permissions, not full access.)", plan.preset)
-            }
-        };
-        text = format!("{}\n\n{note}", text.trim_end());
-    }
-    Ok(text)
-}
+mod job;
+pub use job::{interrupt_job_panes, reconcile_job_panes, settle_job_pane, JobModel};
 
 #[cfg(test)]
 mod tests {
@@ -602,8 +518,6 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let (core, host, _data) = core(&pool).await;
         assert!(plan(&core, Unattendee::Guest, &[]).await.is_err());
-        let error = run_job(&core, "do it", None, &[]).await.unwrap_err();
-        assert!(error.to_string().starts_with(JOB_REFUSED));
         assert!(host.runs().is_empty());
     }
 
@@ -620,69 +534,10 @@ mod tests {
         assert!(why.contains("usage limit"), "{why}");
     }
 
-    #[tokio::test]
-    async fn a_job_over_the_limit_is_not_run_and_is_reported_once() {
-        let pool = crate::storage::memory().await.unwrap();
-        let (core, host, _data) = core_on(&pool, "omo-compatible").await;
-        crate::supervisor::usage_limits::use_up_today(&pool).await;
-        let error = run_job(&core, "do it", None, &[])
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(host.runs().is_empty());
-        assert!(
-            error.starts_with(JOB_HELD) && error.contains("usage limit"),
-            "{error}"
-        );
-        let today = || chrono::Utc::now().date_naive();
-        let first_day = today();
-        for _ in 0..2 {
-            crate::spend_guard::tell_job_held(&pool, "digest", &error, true)
-                .await
-                .unwrap();
-        }
-        let days = (today() - first_day).num_days() + 1;
-        let notices: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM hub_meta WHERE key LIKE 'spend_notice:held-job:digest:%'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        // Once a day, and midnight may fall between the two.
-        assert!((1..=days).contains(&notices), "{notices}");
-    }
-
-    #[tokio::test]
-    async fn only_a_job_that_did_nothing_is_held() {
-        for (prompt, lead) in [("OVER_QUOTA", JOB_HELD), ("DECLINE_ME OVER_QUOTA", JOB_CUT)] {
-            let pool = crate::storage::memory().await.unwrap();
-            let (core, host, _data) = core_on(&pool, "omo-compatible").await;
-            let error = run_job(&core, prompt, None, &[]).await.unwrap_err();
-            assert_eq!(host.runs().len(), 1);
-            assert!(error.to_string().starts_with(lead), "{prompt}: {error}");
-        }
+    #[test]
+    fn only_a_turn_that_may_have_started_is_cut_short() {
         assert!(may_have_started("HARNESS_TIMEOUT: turn_start"));
         assert!(!may_have_started("RATE_LIMITED: quota exhausted"));
-    }
-
-    /// An update ends the hub while a job's turn runs: the harness is told before the hub is gone.
-    #[tokio::test]
-    async fn a_job_cut_off_by_its_hub_stops_in_the_harness() {
-        let pool = crate::storage::memory().await.unwrap();
-        let (core, host, _data) = core_on(&pool, "omo-compatible").await;
-        host.hold("report");
-        let runs = crate::runs::Runs::default();
-        let task = runs.start(move |ended| async move {
-            tokio::select! {
-                _ = run_job(&core, "report", None, &[]) => {}
-                () = ended.wait() => {}
-            }
-        });
-        host.asked().await;
-        host.start_held();
-        runs.end().await;
-        assert_eq!(host.stopped(), ["held"]);
-        task.await.unwrap();
     }
 
     #[test]
