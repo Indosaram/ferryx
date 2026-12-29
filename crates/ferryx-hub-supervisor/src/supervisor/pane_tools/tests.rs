@@ -1,7 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
-use crate::supervisor::request::RequestFailure;
 use crate::supervisor::work_router::{WorkScopeKind, WorkToolRouter};
 use crate::supervisor::{bind_project_host, create_project, ensure_identity};
 
@@ -113,11 +112,12 @@ async fn call(
     credential: &str,
     tool: Option<&str>,
     arguments: Value,
-) -> Result<Value, RequestFailure> {
+) -> Result<Value, WorkToolRejection> {
     hub.registry
         .dispatch(&json!({"credential": credential, "tool": tool, "arguments": arguments}))
         .await
         .map(|answer| answer.value)
+        .map_err(|failure| WorkToolRejection::new(&failure.code, &failure.message))
 }
 
 fn submit() -> Value {

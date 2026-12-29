@@ -694,9 +694,7 @@ impl PaneWorkTools {
     }
 
     async fn of_this_session(&self, session: &str, goal_id: &str) -> Result<(), WorkToolRejection> {
-        let origin = work_origin(&self.pool, goal_id)
-            .await
-            .map_err(store)?;
+        let origin = work_origin(&self.pool, goal_id).await.map_err(store)?;
         match origin {
             Some(origin) if origin.session == session => Ok(()),
             _ => Err(WorkToolRejection::new(
@@ -778,9 +776,7 @@ impl PaneWorkTools {
 #[async_trait]
 impl WorkToolHandler for PaneWorkTools {
     async fn handle(&self, request: WorkToolRequest) -> Result<Value, WorkToolRejection> {
-        let session = session_of(&request.scope)
-            .ok_or_else(no_turn)?
-            .to_owned();
+        let session = session_of(&request.scope).ok_or_else(no_turn)?.to_owned();
         let session = session.as_str();
         let channel = live_turn_channel(self.runtime.turns(), request.turn)
             .filter(|channel| channel.channel_key == request.scope.channel_key)
