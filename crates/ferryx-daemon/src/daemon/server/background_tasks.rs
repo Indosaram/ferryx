@@ -99,6 +99,60 @@ impl DaemonServer {
         })
     }
 
+    /// Installs this build's agent integrations once no pane runs an agent
+    /// ([`crate::daemon::agent_extension::install_once_no_agent_runs`]), woken by every pane
+    /// removal and agent reading.
+    pub(super) fn spawn_install_once_no_agent_runs(&self) {
+        use tokio::sync::broadcast::error::RecvError;
+        let setting = Arc::clone(&self.agent_integration);
+        let state = Arc::clone(&self.remote_state);
+        let (changes, changed) = tokio::sync::mpsc::channel(1);
+        let mut removals = state.agent_events.subscribe_removals();
+        let mut readings = state.agent_events.subscribe();
+        drop(ferryx_foundation::task::spawn(async move {
+            loop {
+                let open = tokio::select! {
+                    removal = removals.recv() => !matches!(removal, Err(RecvError::Closed)),
+                    reading = readings.recv() => !matches!(reading, Err(RecvError::Closed)),
+                };
+                // A full channel already holds a wake; a closed one has installed.
+                if !open
+                    || matches!(
+                        changes.try_send(()),
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(()))
+                    )
+                {
+                    return;
+                }
+            }
+        }));
+        let runs_state = Arc::clone(&self.remote_state);
+        let agent_runs = move || {
+            let Some(services) = runs_state.machine_services.as_ref() else {
+                return false;
+            };
+            runs_state
+                .terminal_service
+                .list_sessions()
+                .iter()
+                .any(|session_id| services.sessions.session_agent_type(session_id).is_some())
+        };
+        tracing::info!("Handover successor: the agent integrations are installed once no agent runs");
+        drop(ferryx_foundation::task::spawn(
+            crate::daemon::agent_extension::install_once_no_agent_runs(
+                agent_runs,
+                changed,
+                move || {
+                    drop(ferryx_foundation::task::spawn_blocking(move || {
+                        crate::daemon::agent_extension::install_agent_state_extension_if_enabled(
+                            &setting,
+                        );
+                    }));
+                },
+            ),
+        ));
+    }
+
     /// Stages the git hook wrappers, the `git` shim and the initial guard snapshot in the
     /// background, so readiness never waits on disk or the login-shell self-check.
     pub(super) fn spawn_git_guard_staging(&self) {

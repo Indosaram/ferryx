@@ -650,13 +650,8 @@ enum OwnReply {
 /// agent wrote a text of its own and answered the notice of every piece of work it moved to
 /// the background; a reply to another message's notice never closes it.
 fn own_reply(entries: &[WorkEntry], at_ms: u64, now_ms: u64) -> OwnReply {
-    let stamped = |at: &Option<String>| {
-        let at = OffsetDateTime::parse(at.as_deref()?, &Rfc3339).ok()?;
-        u64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok()
-    };
-    let Some(typed) = entries.iter().position(|entry| {
-        matches!(entry, WorkEntry::Typed { started_at, .. } if stamped(started_at) == Some(at_ms))
-    }) else {
+    let stamped = |at: &Option<String>| stamp_ms(at.as_deref());
+    let Some(typed) = typed_entry(entries, at_ms) else {
         return OwnReply::Today;
     };
     let me = TextOwner::Typed(typed);
@@ -696,6 +691,97 @@ fn own_reply(entries: &[WorkEntry], at_ms: u64, now_ms: u64) -> OwnReply {
         }
         _ => OwnReply::Lapsed(last),
     }
+}
+
+/// The epoch milliseconds of a transcript stamp.
+fn stamp_ms(at: Option<&str>) -> Option<u64> {
+    let at = OffsetDateTime::parse(at?, &Rfc3339).ok()?;
+    u64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok()
+}
+
+/// The index of the typed entry whose user row is stamped `at_ms`, as [`locate_turn`] stamps a
+/// message's own row.
+pub fn typed_entry(entries: &[WorkEntry], at_ms: u64) -> Option<usize> {
+    entries.iter().position(|entry| {
+        matches!(entry, WorkEntry::Typed { started_at, .. }
+            if stamp_ms(started_at.as_deref()) == Some(at_ms))
+    })
+}
+
+/// A final text the agent wrote that the result of no message carries: a turn the agent started
+/// itself, woken by the notice of work it had moved to the background, or a reply that came
+/// after its message's result was settled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaterAnswer {
+    pub text: String,
+    /// The text's own transcript stamp (epoch ms).
+    pub at_ms: u64,
+    /// The stamp of the record before it: input that reached the pane between the two may be a
+    /// person's, who then owns the turn.
+    pub after_ms: Option<u64>,
+    /// The message it belongs to; `None` for a reply to a notice no message's work explains,
+    /// which goes to the conversation of the last message.
+    pub request_id: Option<String>,
+}
+
+/// The later answers among `entries`. `typed` names the settled message each typed entry is
+/// (by its index); a typed entry it does not name was typed by someone else, and its texts are
+/// never delivered as anyone's answer. A message still running has none: its own result carries
+/// its reply. A finished message's answers are the texts it wrote after the one it finished
+/// with; one whose wait for its background work lapsed ([`BACKGROUND_REPLY_LAPSED`]) has all of
+/// its texts; a stopped one has none, and nothing comes after Stop.
+pub fn later_answers(entries: &[WorkEntry], typed: &[(usize, &TurnRecord)]) -> Vec<LaterAnswer> {
+    let texts = text_owners(entries);
+    let stamp_before = |entry: usize| {
+        entries[..entry].iter().rev().find_map(|earlier| match earlier {
+            WorkEntry::Typed { started_at, .. } => stamp_ms(started_at.as_deref()),
+            WorkEntry::Text { at, .. } => stamp_ms(at.as_deref()),
+            WorkEntry::Started { .. } | WorkEntry::Notice { .. } => None,
+        })
+    };
+    let mut later = Vec::new();
+    for text in &texts {
+        let Some(at_ms) = stamp_ms(text.at.as_deref()) else {
+            continue;
+        };
+        let request_id = match text.owner {
+            TextOwner::Unmatched if text.notice_reply => None,
+            TextOwner::Unmatched => continue,
+            TextOwner::Typed(index) => {
+                let Some((_, record)) = typed.iter().find(|(entry, _)| *entry == index) else {
+                    continue;
+                };
+                let delivered = match &record.settled {
+                    Some(TurnResult::Finished { text: settled, .. }) => texts
+                        .iter()
+                        .rev()
+                        .find(|own| {
+                            own.owner == text.owner
+                                && truncate_chars(&own.text, MAX_TURN_RESULT_TEXT_CHARS)
+                                    == *settled
+                        })
+                        .is_some_and(|answer| text.entry > answer.entry),
+                    Some(TurnResult::Unknown { reason })
+                        if reason.as_deref() == Some(BACKGROUND_REPLY_LAPSED) =>
+                    {
+                        true
+                    }
+                    _ => false,
+                };
+                if !delivered {
+                    continue;
+                }
+                Some(record.request_id.clone())
+            }
+        };
+        later.push(LaterAnswer {
+            text: text.text.clone(),
+            at_ms,
+            after_ms: stamp_before(text.entry),
+            request_id,
+        });
+    }
+    later
 }
 
 /// The records of an mhc, omo, omp or pi transcript that background work shows in:
@@ -869,6 +955,21 @@ impl TurnResultStore {
                 .values()
                 .find(|record| record.alias.as_deref() == Some(request_id))
         })
+    }
+
+    /// The settled records of messages typed into `conversation`.
+    pub fn settled_in(&self, conversation: &str) -> Vec<TurnRecord> {
+        self.records
+            .values()
+            .filter(|record| record.settled.is_some())
+            .filter(|record| {
+                record
+                    .typed
+                    .as_ref()
+                    .is_some_and(|typed| typed.conversation_id.as_deref() == Some(conversation))
+            })
+            .cloned()
+            .collect()
     }
 
     /// Settled records subscribers were not told of yet.
@@ -1940,5 +2041,74 @@ mod tests {
         let rows = [(0, User("ping")), (2, Tool), (3, Text("pong"))];
         assert_eq!(mhc_verdict("ping", 0, &rows, 4), finished("pong"));
         assert_eq!(work_entries(Kind::Claude, b"{}"), None);
+    }
+
+    fn finished_result(text: &str) -> TurnResult {
+        TurnResult::Finished {
+            text: text.into(),
+            truncated: false,
+            usage: None,
+        }
+    }
+
+    fn settled(id: &str, result: TurnResult) -> TurnRecord {
+        let mut held = record(id, "s", id);
+        held.settled = Some(result);
+        held
+    }
+
+    #[test]
+    fn a_reply_that_comes_after_its_message_settled_is_a_later_answer_of_that_message() {
+        use Mhc::*;
+        // "run sleep 40 then tell me DONE": the wait for bash_1's notice lapsed and the message
+        // finished with NO_REPLY; the agent's own turn on the notice says DONE afterwards.
+        let bound = u32::try_from(BACKGROUND_REPLY_BOUND_MS / 1000).unwrap();
+        let rows = [
+            (0, User("run sleep then DONE")),
+            (3, Tool),
+            (9, Custody("open", "bash_1")),
+            (11, Text("NO_REPLY")),
+            (11 + bound + 30, Custody("passive", "bash_1")),
+            (11 + bound + 30, Notice("bash_1")),
+            (11 + bound + 32, Text("DONE")),
+        ];
+        let work = work_entries(Kind::Omo, mhc(&rows).as_bytes()).unwrap();
+        let lapsed = settled("r1", finished_result("NO_REPLY"));
+        let later = later_answers(&work, &[(0, &lapsed)]);
+        assert_eq!(
+            later,
+            [LaterAnswer {
+                text: "DONE".into(),
+                at_ms: 1_798_582_500_000 + u64::from(11 + bound + 32) * 1000,
+                after_ms: Some(1_798_582_500_000 + 11_000),
+                request_id: Some("r1".into()),
+            }]
+        );
+        // Answered within the bound, the message finished with DONE: nothing comes later.
+        let answered = settled("r1", finished_result("DONE"));
+        assert!(later_answers(&work, &[(0, &answered)]).is_empty());
+        // A stopped message has none, and one still running carries its own reply.
+        assert!(later_answers(&work, &[(0, &settled("r1", TurnResult::Stopped))]).is_empty());
+        assert!(later_answers(&work, &[(0, &record("r1", "s", "r1"))]).is_empty());
+        // Typed by someone else, the turn is not any message's answer.
+        assert!(later_answers(&work, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_reply_to_a_notice_no_message_explains_goes_to_the_last_message() {
+        use Mhc::*;
+        let rows = [
+            (0, User("ping")),
+            (2, Text("pong")),
+            (40, Notice("bash_9")),
+            (42, Text("STRAY")),
+        ];
+        let work = work_entries(Kind::Omo, mhc(&rows).as_bytes()).unwrap();
+        let ping = settled("ping", finished_result("pong"));
+        let later = later_answers(&work, &[(0, &ping)]);
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].text, "STRAY");
+        assert_eq!(later[0].request_id, None);
+        assert_eq!(later[0].after_ms, Some(1_798_582_500_000 + 2_000));
     }
 }

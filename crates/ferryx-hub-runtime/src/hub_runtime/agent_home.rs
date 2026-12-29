@@ -15,9 +15,17 @@
 //! - Ferryx's own agent-state extension, so the pane still reports its turns.
 //!
 //! Nothing else of the owner's (MCP servers, extensions, skills, prompts, memory, sessions) is
-//! there. The pane's `HOME` (and `USERPROFILE`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`,
-//! `LOCALAPPDATA`) is a private
-//! folder too: measured on maho 2026.12.25, a moved agent folder alone still loads the owner's
+//! there.
+//!
+//! The folder is versioned by the content of what this build writes there,
+//! `agent-home/<agent>-<content hash>`: a running agent reloads files that change under it, and
+//! input typed during that reload is lost (measured with the reporter on sps-fix3-queue). So a
+//! build with other content starts its panes in a new folder, panes already running keep the one
+//! they loaded, and a folder is removed once no pane that used it lives
+//! ([`PrivateAgent::claim`], [`PrivateAgent::unused_versions`]).
+//!
+//! The pane's `HOME` (and `USERPROFILE`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`,
+//! `LOCALAPPDATA`) is a private folder too: measured on maho 2026.12.25, a moved agent folder alone still loads the owner's
 //! `~/.agents/skills`, `~/.claude/skills` and `~/.claude/CLAUDE.md`, and `--no-skills
 //! --no-extensions` still loads the latter two. The hub's own tool servers get the owner's home
 //! back. All of these are hub variables, set as they are: a launch profile variable reaches the
@@ -35,6 +43,9 @@ use ferryx_hub::supervisor::pane_host::{PaneLaunch, MEMORY_AGENT};
 pub const AGENT_HOME_DIR: &str = "agent-home";
 /// The private `HOME` of those panes, beside their agent folders.
 pub const PRIVATE_HOME_DIR: &str = "home";
+
+/// The folder of a version that names the panes using it, one empty file per pane session id.
+const PANES_DIR: &str = "panes";
 
 /// Files of the owner's agent folder copied as they are: his own providers.
 const COPIED: [&str; 1] = ["models.json"];
@@ -71,9 +82,67 @@ impl PrivateAgent {
             return None;
         }
         Some(Self {
-            home: role_root.join(AGENT_HOME_DIR).join(&launch.agent),
+            home: role_root
+                .join(AGENT_HOME_DIR)
+                .join(format!("{}-{}", launch.agent, content_version()?)),
             owner: ferryx_hub::meta::supervisor::agent_dir()?,
         })
+    }
+
+    /// Records that the pane `session_id` runs on this folder. Blocking.
+    pub fn claim(&self, session_id: &str) -> std::io::Result<()> {
+        let panes = self.home.join(PANES_DIR);
+        std::fs::create_dir_all(&panes)?;
+        write_private(&panes.join(session_id), b"")
+    }
+
+    /// The pane `session_id` no longer runs on the folder `home`. Blocking.
+    pub fn release(home: &Path, session_id: &str) {
+        let _ = std::fs::remove_file(home.join(PANES_DIR).join(session_id));
+    }
+
+    /// The other versions of this agent's folder (an older build's, or the unversioned folder of
+    /// a build before versions), each with the pane sessions recorded on it; `None` for a folder
+    /// that records none (made before folders recorded their panes), whose users are unknown.
+    /// Blocking.
+    pub fn unused_versions(&self) -> Vec<(PathBuf, Option<Vec<String>>)> {
+        let (Some(parent), Some(name)) = (self.home.parent(), self.home.file_name()) else {
+            return Vec::new();
+        };
+        let Some(agent) = name
+            .to_str()
+            .and_then(|name| name.rsplit_once('-'))
+            .map(|(agent, _)| agent.to_owned())
+        else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(parent) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| *path != self.home && path.is_dir())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name == agent
+                            || name.strip_prefix(&format!("{agent}-")).is_some_and(|hash| {
+                                !hash.is_empty() && hash.chars().all(|c| c.is_ascii_hexdigit())
+                            })
+                    })
+            })
+            .map(|path| {
+                let panes = std::fs::read_dir(path.join(PANES_DIR)).ok().map(|panes| {
+                    panes
+                        .flatten()
+                        .filter_map(|entry| entry.file_name().into_string().ok())
+                        .collect()
+                });
+                (path, panes)
+            })
+            .collect()
     }
 
     /// The hub variables (set as they are, never as files) that point the pane's agent at its
@@ -138,6 +207,7 @@ impl PrivateAgent {
         let parent = self.home.parent().unwrap_or(&self.home);
         let private_home = self.private_home();
         std::fs::create_dir_all(self.home.join("extensions"))?;
+        std::fs::create_dir_all(self.home.join(PANES_DIR))?;
         // Every folder its variables name exists, so a program that writes there at once starts.
         for part in [
             &[".config"][..],
@@ -214,8 +284,37 @@ fn modified(path: &Path) -> Option<std::time::SystemTime> {
         .ok()
 }
 
-/// Copies `from` over `to` when `to` is missing or older; removes `to` when `from` is gone. The
-/// copy is written beside `to` and renamed over it, owner-only.
+/// The version of what this build writes into a private folder: a hash of the bundled reporter
+/// and the settings keys it keeps. `None` when the bundle has no reporter.
+fn content_version() -> Option<String> {
+    use sha2::{Digest as _, Sha256};
+    let reporter = ferryx_scope::agent_extension::extension_source_for("omo")?;
+    let mut hash = Sha256::new();
+    hash.update(reporter.as_bytes());
+    for key in SETTINGS_KEPT {
+        hash.update([0]);
+        hash.update(key.as_bytes());
+    }
+    Some(
+        hash.finalize()
+            .iter()
+            .take(8)
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
+/// Writes `bytes` to `to` (staged beside it and renamed over it, owner-only) unless it already
+/// holds them: a running agent never sees an unchanged file rewritten.
+fn write_if_changed(to: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if std::fs::read(to).is_ok_and(|existing| existing == bytes) {
+        return Ok(());
+    }
+    let staged = to.with_extension("ferryx-tmp");
+    write_private(&staged, bytes)?;
+    std::fs::rename(&staged, to)
+}
+
 /// Writes the bundled agent-state reporter into `dir` unless it already holds this build's copy.
 fn write_reporter(dir: &Path) -> std::io::Result<()> {
     let source = ferryx_scope::agent_extension::extension_source_for("omo").ok_or_else(|| {
@@ -224,15 +323,14 @@ fn write_reporter(dir: &Path) -> std::io::Result<()> {
             "the bundled extension no longer declares its agent identity",
         )
     })?;
-    let target = dir.join(ferryx_scope::agent_extension::EXTENSION_FILE_NAME);
-    if std::fs::read(&target).is_ok_and(|existing| existing == source.as_bytes()) {
-        return Ok(());
-    }
-    let staged = target.with_extension("ferryx-tmp");
-    write_private(&staged, source.as_bytes())?;
-    std::fs::rename(&staged, &target)
+    write_if_changed(
+        &dir.join(ferryx_scope::agent_extension::EXTENSION_FILE_NAME),
+        source.as_bytes(),
+    )
 }
 
+/// Copies `from` over `to` when `to` is missing or older; removes `to` when `from` is gone. The
+/// copy is written beside `to` and renamed over it, owner-only.
 fn copy_if_newer(from: &Path, to: &Path) -> std::io::Result<()> {
     let Some(source) = modified(from) else {
         return match std::fs::remove_file(to) {
@@ -262,12 +360,7 @@ fn write_settings(from: &Path, to: &Path) -> std::io::Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
         Err(error) => return Err(error),
     };
-    let staged = to.with_extension("ferryx-tmp");
-    write_private(
-        &staged,
-        serde_json::Value::Object(kept).to_string().as_bytes(),
-    )?;
-    std::fs::rename(&staged, to)
+    write_if_changed(to, serde_json::Value::Object(kept).to_string().as_bytes())
 }
 
 /// Whether `name` is the transcript of `conversation` (`<started at>_<conversation>.jsonl`).
@@ -376,7 +469,7 @@ mod tests {
         names.sort();
         assert_eq!(
             names,
-            ["auth.json", "extensions", "models.json", "settings.json"]
+            ["auth.json", "extensions", "models.json", "panes", "settings.json"]
         );
         let extensions: Vec<String> = std::fs::read_dir(agent.home.join("extensions"))
             .unwrap()
@@ -413,6 +506,87 @@ mod tests {
             assert_eq!(mode(agent.home.parent().unwrap()), 0o700);
             assert_eq!(mode(&agent.home.join("auth.json")), 0o600);
         }
+    }
+
+    /// sps-fix3-answers B: a build with other content starts its panes in a folder of its own, so
+    /// the reporter a running pane loaded is never rewritten under it; the older folders are
+    /// listed with the panes still on them, for removal once none lives.
+    #[test]
+    fn a_running_pane_keeps_the_folder_it_loaded_and_older_ones_are_listed_for_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let homes = root.path().join("role-panes").join(AGENT_HOME_DIR);
+        let owner = root.path().join("owner-agent");
+        owner_folder(&owner);
+        let reporter = |home: &Path| {
+            std::fs::read_to_string(
+                home.join("extensions")
+                    .join(ferryx_scope::agent_extension::EXTENSION_FILE_NAME),
+            )
+            .unwrap()
+        };
+        let old = PrivateAgent {
+            home: homes.join("maho-0123abcd"),
+            owner: owner.clone(),
+        };
+        old.prepare("/work/channel", None).unwrap();
+        old.claim("pane-old").unwrap();
+        std::fs::write(
+            old.home
+                .join("extensions")
+                .join(ferryx_scope::agent_extension::EXTENSION_FILE_NAME),
+            "the older build's reporter",
+        )
+        .unwrap();
+        let legacy = homes.join("maho");
+        std::fs::create_dir_all(&legacy).unwrap();
+
+        let new = PrivateAgent {
+            home: homes.join(format!("maho-{}", content_version().unwrap())),
+            owner,
+        };
+        new.prepare("/work/channel", None).unwrap();
+
+        assert_eq!(reporter(&old.home), "the older build's reporter");
+        assert_eq!(
+            reporter(&new.home),
+            ferryx_scope::agent_extension::extension_source_for("omo").unwrap()
+        );
+        let mut unused = new.unused_versions();
+        unused.sort();
+        assert_eq!(
+            unused,
+            [
+                (legacy.clone(), None),
+                (old.home.clone(), Some(vec!["pane-old".to_owned()]))
+            ],
+            "the private home beside them is no version, and the unversioned folder's users are unknown"
+        );
+        PrivateAgent::release(&old.home, "pane-old");
+        let mut unused = new.unused_versions();
+        unused.sort();
+        assert_eq!(unused, [(legacy, None), (old.home.clone(), Some(Vec::new()))]);
+    }
+
+    /// Preparing the folder again for the next pane writes nothing a running pane loaded.
+    #[cfg(unix)]
+    #[test]
+    fn preparing_again_rewrites_no_unchanged_file() {
+        use std::os::unix::fs::MetadataExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let agent = agent(root.path());
+        owner_folder(&agent.owner);
+        agent.prepare("/work/channel", None).unwrap();
+        let inode = |name: &str| std::fs::metadata(agent.home.join(name)).unwrap().ino();
+        let reporter = format!(
+            "extensions/{}",
+            ferryx_scope::agent_extension::EXTENSION_FILE_NAME
+        );
+        let before = (inode("settings.json"), inode(&reporter), inode("models.json"));
+        agent.prepare("/work/channel", None).unwrap();
+        assert_eq!(
+            (inode("settings.json"), inode(&reporter), inode("models.json")),
+            before
+        );
     }
 
     /// A conversation stored under the folder the session worked in before moves to the folder

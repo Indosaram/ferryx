@@ -622,14 +622,18 @@ struct InputLedger {
     /// Last mark issued; marks count up across every session.
     issued: u64,
     sessions: HashMap<String, SessionInputs>,
+    /// When this bus began recording inputs (bus clock, ms): nothing earlier is known.
+    since_ms: i64,
 }
 
 #[derive(Default)]
 struct SessionInputs {
-    /// (mark, request id of the input; `None` when it had none).
-    marks: VecDeque<(u64, Option<String>)>,
+    /// (mark, request id of the input, `None` when it had none; bus clock when it arrived).
+    marks: VecDeque<(u64, Option<String>, i64)>,
     /// Highest mark that fell out of `marks`.
     evicted_through: u64,
+    /// When the newest mark that fell out of `marks` arrived (bus clock, ms).
+    evicted_ms: i64,
     /// The newest mark of any request, raw keys included. Never evicted.
     last: Option<LastMark>,
 }
@@ -1003,7 +1007,10 @@ impl AgentEventBus {
             interrupts_tx,
             machine_events: Mutex::new(None),
             local_sequence: Mutex::new(0),
-            inputs: Mutex::new(InputLedger::default()),
+            inputs: Mutex::new(InputLedger {
+                since_ms: now_ms(),
+                ..InputLedger::default()
+            }),
             turn_over: Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "test-support"))]
             reader_locks: std::sync::atomic::AtomicU64::new(0),
@@ -1976,7 +1983,7 @@ impl AgentEventBus {
         let own = session
             .marks
             .iter()
-            .any(|(mark, id)| *mark == last.mark && id.as_deref() == Some(request_id));
+            .any(|(mark, id, _)| *mark == last.mark && id.as_deref() == Some(request_id));
         if own {
             session.last = None;
         }
@@ -1984,6 +1991,7 @@ impl AgentEventBus {
 
     pub fn note_input(&self, session_id: &str, request_id: Option<&str>) {
         let at = tokio::time::Instant::now();
+        let at_ms = (self.now_ms)();
         let mark = {
             let mut guard = self.inputs.lock();
             let ledger = &mut *guard;
@@ -1992,10 +2000,11 @@ impl AgentEventBus {
             let session = ledger.sessions.entry(session_id.to_string()).or_default();
             session
                 .marks
-                .push_back((mark, request_id.map(str::to_string)));
+                .push_back((mark, request_id.map(str::to_string), at_ms));
             while session.marks.len() > INPUT_MARKS_PER_SESSION {
-                if let Some((evicted, _)) = session.marks.pop_front() {
+                if let Some((evicted, _, evicted_ms)) = session.marks.pop_front() {
                     session.evicted_through = session.evicted_through.max(evicted);
+                    session.evicted_ms = session.evicted_ms.max(evicted_ms);
                 }
             }
             session.last = Some(LastMark {
@@ -2067,7 +2076,29 @@ impl AgentEventBus {
             || session
                 .marks
                 .iter()
-                .any(|(mark, id)| *mark > after && id.as_deref() != Some(request_id))
+                .any(|(mark, id, _)| *mark > after && id.as_deref() != Some(request_id))
+    }
+
+    /// Whether any input (a request's, raw keys) reached `session_id` after `from_ms` and up to
+    /// `to_ms` (bus clock), or `None` when this bus cannot say: it began recording later, or a
+    /// mark of that span fell out of the bounded ledger.
+    pub fn input_between(&self, session_id: &str, from_ms: i64, to_ms: i64) -> Option<bool> {
+        let ledger = self.inputs.lock();
+        if ledger.since_ms > from_ms {
+            return None;
+        }
+        let Some(session) = ledger.sessions.get(session_id) else {
+            return Some(false);
+        };
+        if session.evicted_through > 0 && session.evicted_ms > from_ms {
+            return None;
+        }
+        Some(
+            session
+                .marks
+                .iter()
+                .any(|(_, _, at_ms)| *at_ms > from_ms && *at_ms <= to_ms),
+        )
     }
 
     /// Newest sequence issued in the shared domain or logged, whichever is higher.
@@ -3612,6 +3643,32 @@ mod tests {
         assert!(
             bus.foreign_input_since("busy", cursor, "mine"),
             "a mark evicted after the cursor can no longer be attributed"
+        );
+    }
+
+    #[test]
+    fn input_between_two_stamps_is_told_only_while_the_ledger_covers_them() {
+        let now = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
+        let clock = Arc::clone(&now);
+        let bus = AgentEventBus::with_clock(
+            8,
+            Box::new(move || clock.load(std::sync::atomic::Ordering::SeqCst)),
+        );
+        assert_eq!(bus.input_between("pane", 500, 2_000), None, "before the bus ran");
+        assert_eq!(bus.input_between("pane", 1_000, 2_000), Some(false));
+        now.store(1_500, std::sync::atomic::Ordering::SeqCst);
+        bus.note_input("pane", None);
+        assert_eq!(bus.input_between("pane", 1_000, 2_000), Some(true));
+        assert_eq!(bus.input_between("pane", 1_500, 2_000), Some(false));
+        assert_eq!(bus.input_between("other", 1_000, 2_000), Some(false));
+        now.store(3_000, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..=INPUT_MARKS_PER_SESSION {
+            bus.note_input("pane", Some("hub"));
+        }
+        assert_eq!(
+            bus.input_between("pane", 1_000, 2_000),
+            None,
+            "a mark that fell out of the ledger after the span's start may have been in it"
         );
     }
 

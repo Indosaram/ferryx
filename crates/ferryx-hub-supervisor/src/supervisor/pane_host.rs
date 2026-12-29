@@ -277,6 +277,26 @@ impl TurnOutcome {
     }
 }
 
+/// What the agent said in a turn it started itself (woken by the notice of work it had moved to
+/// the background), or after its message's result was settled: no message's result carries it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaterAnswer {
+    /// Names the text in its conversation: the same text read again has the same id.
+    pub answer_id: String,
+    pub text: String,
+    /// The text's transcript stamp (epoch ms).
+    pub at_ms: u64,
+    /// The message it belongs to; `None` when no message's work explains it.
+    #[serde(default)]
+    pub request_id: Option<String>,
+    /// The daemon saw no input reach the pane before the turn: nobody typed into the pane
+    /// himself, so it may be posted where its message came from. Otherwise it is the owner's at
+    /// most, shown only in his app.
+    #[serde(default)]
+    pub outside: bool,
+}
+
 /// A refusal or failure of the pane host, with its code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneError {
@@ -363,6 +383,12 @@ pub trait PaneHost: Send + Sync {
 
     /// The result of the message `request_id`.
     async fn turn_result(&self, request_id: &str) -> Result<TurnOutcome, PaneError>;
+
+    /// The later answers in the conversation of the settled message `request_id`, oldest first.
+    /// A host whose agents' transcripts show no turn the agent started itself has none.
+    async fn later_answers(&self, _request_id: &str) -> Result<Vec<LaterAnswer>, PaneError> {
+        Ok(Vec::new())
+    }
 
     /// Waits for the message `request_id` in the pane `session_id` to settle, woken by the
     /// daemon's agent events (no polling): its outcome, [`TurnOutcome::PaneGone`] once the pane

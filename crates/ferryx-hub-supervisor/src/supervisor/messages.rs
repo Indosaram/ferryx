@@ -724,6 +724,9 @@ pub struct Messages {
     progress: Mutex<HashMap<String, (String, std::time::Instant)>>,
     /// [`TURN_DEADLINE`], in milliseconds; shorter in tests.
     turn_deadline_ms: std::sync::atomic::AtomicU64,
+    /// When each session's conversation was last asked for the answers of turns its agent
+    /// started itself ([`later`]).
+    later_asked: Mutex<HashMap<String, std::time::Instant>>,
 }
 
 impl Messages {
@@ -749,6 +752,7 @@ impl Messages {
             turn_deadline_ms: std::sync::atomic::AtomicU64::new(
                 u64::try_from(TURN_DEADLINE.as_millis()).unwrap_or(u64::MAX),
             ),
+            later_asked: Mutex::default(),
         }
     }
 
@@ -2405,7 +2409,7 @@ impl Messages {
                 tracing::warn!(session, %error, "a supervisor session's messages did not move; tried again");
             }
         }
-        Ok(())
+        self.deliver_later_answers().await
     }
 
     /// Closes the pane of `session` when it has nothing to do: no message of it is accepted,
@@ -3933,6 +3937,7 @@ async fn report_events(
     Ok(())
 }
 
+mod later;
 mod parity;
 mod resume;
 pub use resume::claim_retry;
