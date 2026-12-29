@@ -319,7 +319,7 @@ fn solid_rule_re() -> &'static Regex {
 fn approval_hint_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^↑↓ navigate\s+enter select\s+esc(?:/ctrl\+c)? cancel$")
+        Regex::new(r"^↑↓ navigate\s+enter select\s+esc(?:/ctrl\+c)? cancel\b")
             .expect("the approval hint is a valid pattern")
     })
 }
@@ -328,7 +328,7 @@ fn approval_hint_re() -> &'static Regex {
 fn input_hint_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^enter submit\s+esc(?:/ctrl\+c)? cancel$")
+        Regex::new(r"^enter submit\s+esc(?:/ctrl\+c)? cancel\b")
             .expect("the input hint is a valid pattern")
     })
 }
@@ -2429,6 +2429,15 @@ mod tests {
         assert_eq!(labels, ["Allow once", "Allow always", "Deny", "Deny with feedback"]);
         assert_eq!(card.prompt.custom_option_index, Some(3));
         assert!(omo_dialog_on_screen(MAHO_APPROVAL));
+    }
+
+    #[test]
+    fn a_turning_spinner_above_an_open_dialog_does_not_change_the_screen_revision() {
+        let revision = |screen: &str| crate::screen::reference_screen_revision(120, 32, screen);
+        let turned = MAHO_APPROVAL.replace('⠹', "⠼").replace('⠏', "⠼");
+        assert_ne!(turned, MAHO_APPROVAL, "the recording carries a spinner frame");
+        assert_eq!(revision(&turned), revision(MAHO_APPROVAL));
+        assert_ne!(revision("⠹ Working"), revision("⠼ Working"));
     }
 
     #[test]
