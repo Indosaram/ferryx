@@ -1245,7 +1245,8 @@ mod tests {
         assert!(!successor.publish_launch_argv(argv, Some(&provider("new"))));
         let held = |session: &str| successor.current(session).unwrap();
         assert_eq!(held("switched").provider_session, Some(provider("new")));
-        assert_eq!(held("switched").origin, AgentStateOrigin::ProcessObserved);
+        // Its own last report (idle) crossed the handover with the conversation.
+        assert_eq!(held("switched").origin, AgentStateOrigin::Agent);
         assert_eq!(held("left").provider_session, Some(provider("new")));
         assert_eq!(held("left").origin, AgentStateOrigin::ProcessReleased);
         assert_eq!(held("reported").provider_session, Some(provider("newest")));
