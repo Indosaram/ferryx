@@ -302,6 +302,7 @@ impl GitGuardStaging {
             real_git_path: self.real_git_path.clone(),
             git_hooks_dir: self.git_hooks_dir.clone(),
             attribution_bin: self.attribution_bin.clone(),
+            path_prefix: None,
         }
     }
 }

@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
@@ -349,6 +349,17 @@ pub fn launcher() -> Option<Arc<PaneLauncher>> {
 
 static JOBS: Mutex<Option<Arc<PaneLauncher>>> = Mutex::new(None);
 
+/// [`PaneLauncher::role_root`] of a launcher whose guard state lives in `state_dir`.
+pub fn role_root(state_dir: &Path) -> PathBuf {
+    state_dir.join("role-panes")
+}
+
+/// The private working folder of channel and person sessions, under [`role_root`]: never the
+/// home folder, so a turn deletes only inside it without a rule (decision 7).
+pub fn channel_folder(state_dir: &Path) -> PathBuf {
+    role_root(state_dir).join("channels")
+}
+
 /// Makes `launcher` the one scheduled agent jobs run through (`None` when the scheduler stops).
 /// The scheduler installs it on every lease role, over a host that sends as a scheduled job.
 pub fn install_jobs(launcher: Option<Arc<PaneLauncher>>) {
@@ -417,6 +428,32 @@ impl PaneLauncher {
 
     pub fn host(&self) -> &Arc<dyn PaneHost> {
         &self.host
+    }
+
+    /// The daemon session of the pane whose session holds `credential` (decision 3): the daemon
+    /// admits a pane process's tool call only when the caller runs in that pane. `None` for a
+    /// credential no pane session holds, or one whose pane is not known yet.
+    pub async fn pane_of_credential(&self, credential: &str) -> Option<String> {
+        let digest = super::core_tools::digest(credential);
+        let pane: Option<String> = sqlx::query_scalar(
+            "SELECT pane FROM supervisor_pane_credentials WHERE credential_sha256 = ?",
+        )
+        .bind(&digest[..])
+        .fetch_optional(&self.guard.pool)
+        .await
+        .map_err(|error| tracing::warn!(%error, "a pane credential was not looked up"))
+        .ok()??;
+        let pane = crate::supervisor::panel_contract::SessionRef::parse(&pane).ok()?;
+        (pane.host_id() == crate::agent_control::LOCAL_HOST_ID)
+            .then(|| pane.backend_session_id().to_owned())
+    }
+
+    /// The hub's own folder for the panes of the supervisor's sessions: the owner session's
+    /// memory folder and the private working folder of channel and person sessions live in it,
+    /// and the daemon shows those panes in one workspace rooted here instead of a project of
+    /// their own (E2E-5).
+    pub fn role_root(&self) -> PathBuf {
+        role_root(&self.guard.state_dir)
     }
 
     fn spec(&self, cwd: &str, goal_id: Option<String>, live_request: LiveRequest) -> PaneSpec {
@@ -502,7 +539,7 @@ impl PaneLauncher {
                 ))
             }
             AgentMemory::Owner => {
-                let home = memory_root.join("owner");
+                let home = self.role_root().join("owner");
                 let config = home.join(".omo");
                 let failed = |error: std::io::Error| {
                     PaneError::new(

@@ -42,6 +42,69 @@
 //! gated request with `FORBIDDEN`, like an `Unknown` peer. Reads stay served.
 use std::collections::HashSet;
 
+/// Whether a process that is no longer in any pane was started by this daemon's process tree,
+/// by a record the kernel keeps across `setsid`, a dropped terminal and reparenting (decision
+/// 7, C1-11): such a process is a pane's descendant that left its pane, never the owner's app or
+/// shell. Linux: its cgroup is the daemon's own service unit's (a process keeps its cgroup).
+/// macOS: its responsible process is this daemon, which launchd started as its own. Where the
+/// daemon has no unit or responsibility of its own (started from a shell) nothing is known and
+/// this is false. Windows keeps such a process in its pane's job instead. Blocking.
+pub fn spawned_by_this_daemon(pid: u32) -> bool {
+    spawned::by_this_daemon(pid)
+}
+
+#[cfg(target_os = "linux")]
+mod spawned {
+    fn cgroup(process: &str) -> Option<String> {
+        std::fs::read_to_string(format!("/proc/{process}/cgroup"))
+            .ok()?
+            .lines()
+            .find_map(|line| line.strip_prefix("0::").map(str::to_owned))
+    }
+
+    /// The daemon's own systemd unit (`ferryx-daemon*.service`, see `supervisor_linux`).
+    fn own_unit(cgroup: &str) -> bool {
+        cgroup
+            .rsplit('/')
+            .next()
+            .is_some_and(|unit| unit.starts_with("ferryx") && unit.ends_with(".service"))
+    }
+
+    pub(super) fn by_this_daemon(pid: u32) -> bool {
+        let Some(own) = cgroup("self").filter(|own| own_unit(own)) else {
+            return false;
+        };
+        pid != std::process::id() && cgroup(&pid.to_string()).as_deref() == Some(own.as_str())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod spawned {
+    extern "C" {
+        // libSystem; the process launchd or the kernel holds responsible for `pid`.
+        fn responsibility_get_pid_responsible_for_pid(pid: libc::pid_t) -> libc::pid_t;
+    }
+
+    fn responsible(pid: u32) -> Option<u32> {
+        let pid = libc::pid_t::try_from(pid).ok()?;
+        // SAFETY: a plain query by pid; it reads no caller memory.
+        let responsible = unsafe { responsibility_get_pid_responsible_for_pid(pid) };
+        u32::try_from(responsible).ok().filter(|pid| *pid > 0)
+    }
+
+    pub(super) fn by_this_daemon(pid: u32) -> bool {
+        let own = std::process::id();
+        responsible(own) == Some(own) && pid != own && responsible(pid) == Some(own)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod spawned {
+    pub(super) fn by_this_daemon(_pid: u32) -> bool {
+        false
+    }
+}
+
 /// How deep a parent chain is followed before the walk gives up (and refuses).
 const MAX_ANCESTRY: usize = 128;
 

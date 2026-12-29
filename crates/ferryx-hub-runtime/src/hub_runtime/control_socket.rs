@@ -118,18 +118,30 @@ async fn accept_connections(path: PathBuf) {
 
 fn listening(path: &Path) {
     tracing::info!(path = %path.display(), "hub control socket listening");
-    #[cfg(any(test, feature = "test-support"))]
     CONTROL_LISTENING.send_replace(true);
 }
 
-#[cfg(any(test, feature = "test-support"))]
 static CONTROL_LISTENING: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
     std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(false));
 
-/// Turns true once [`serve_control`] takes connections.
-#[cfg(any(test, feature = "test-support"))]
+/// Turns true once [`serve_control`] takes connections. A pane's guard can be armed or renewed
+/// only after that: its shims ask this socket.
 pub fn control_listening() -> tokio::sync::watch::Receiver<bool> {
     CONTROL_LISTENING.subscribe()
+}
+
+/// How long a hub start waits for its control socket before it arms or renews any pane guard.
+pub const CONTROL_BIND_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Serves the control socket and waits, at most `bound`, until it takes connections. False when
+/// it was not bound in time; guards armed before then are refused.
+pub async fn control_ready(bound: std::time::Duration) -> bool {
+    let mut listening = control_listening();
+    serve_control();
+    matches!(
+        tokio::time::timeout(bound, listening.wait_for(|listening| *listening)).await,
+        Ok(Ok(_))
+    )
 }
 
 /// Answers the one control line of `stream`.

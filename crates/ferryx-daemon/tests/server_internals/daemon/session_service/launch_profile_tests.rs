@@ -1,6 +1,8 @@
 use std::os::unix::fs::PermissionsExt as _;
 
-use ferryx_agent_control_proto::{LaunchMcpServer, LaunchProfile, LaunchRole};
+use ferryx_agent_control_proto::{
+    HubPaneEnv, LaunchMcpServer, LaunchProfile, LaunchRole, PaneAccountHome,
+};
 use ferryx_daemon::daemon::launch_profiles::LaunchProfileStore;
 use ferryx_daemon::daemon::server::DaemonServer;
 use ferryx_daemon::terminal::launch_startup::{AgentCapabilityEntry, AgentLaunchCapabilityRecord};
@@ -38,6 +40,7 @@ fn profile(out: &Path, vault: bool) -> LaunchProfile {
             "STANDIN_OUT".into(),
             out.to_string_lossy().into_owned(),
         )]),
+        hub_env: Default::default(),
         vault,
     }
 }
@@ -166,8 +169,11 @@ async fn a_resumed_pane_gets_the_same_launch_and_still_no_vault() {
     let path = format!("{}:/usr/bin:/bin", bin.display());
     executable(
         &bin.join("claude"),
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$STANDIN_OUT.argv\"\nenv > \"$STANDIN_OUT.env\"\n\
-         printf 'STANDIN-READY\\n'\nexec sleep 60\n",
+        // A profile's value reaches the pane only as the path of its private file.
+        // It also runs `git`, as an agent would, to show which `git` its PATH finds first.
+        "#!/bin/sh\nout=$(cat \"$STANDIN_OUT_FILE\")\nprintf '%s\\n' \"$@\" > \"$out.argv\"\n\
+         git --version > \"$out.git\" 2>&1; echo \"exit=$?\" >> \"$out.git\"\n\
+         env > \"$out.env\"\nprintf 'STANDIN-READY\\n'\nexec sleep 60\n",
     );
     let shell = bin.join("sh");
     executable(
@@ -255,10 +261,9 @@ async fn resume_child() {
     );
     assert_eq!(resumed.mcp, launched.mcp);
     for pane in [&launched, &resumed] {
-        assert_eq!(
-            pane.env.get("STANDIN_OUT").map(String::as_str),
-            out.to_str()
-        );
+        // The value itself is never in the environment, only its file (which the stand-in read).
+        assert_eq!(pane.env.get("STANDIN_OUT"), None);
+        assert!(pane.env.contains_key("STANDIN_OUT_FILE"), "{:?}", pane.env);
         let vault_keys: Vec<&String> = pane
             .env
             .keys()
@@ -300,7 +305,56 @@ async fn resume_child() {
         [principal.as_str().to_string()]
     );
 
-    for session in [second, allowed] {
+    // The hub's own variables reach the pane as they are, and only when this daemon's hub asks:
+    // the guard's folder is first on the final PATH, so the agent's `git` is the guard's.
+    let guards = root.join("guards");
+    let memory = root.join("memory");
+    let account = root.join("claude-account");
+    for folder in [&guards, &memory, &account] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    executable(
+        &guards.join("git"),
+        "#!/bin/sh\necho 'git was not run: the guard refused it' >&2\nexit 3\n",
+    );
+    let hub_out = root.join("hub");
+    let mut hubbed = profile(&hub_out, false);
+    hubbed.hub_env = HubPaneEnv {
+        path_prefix: Some(guards.to_string_lossy().into_owned()),
+        guard_run: Some("pane-launch-test".into()),
+        memory_home: Some(memory.to_string_lossy().into_owned()),
+        account_home: Some(PaneAccountHome::Claude(account.to_string_lossy().into_owned())),
+        ..Default::default()
+    };
+    let foreign = spawn(
+        &server,
+        "hub-foreign",
+        resume("conversation-3", Some(hubbed.clone())),
+    )
+    .await;
+    assert!(foreign.is_err(), "only this daemon's hub sets the hub's variables");
+    let hub = ferryx_daemon::daemon::role_panes::from_this_daemon(spawn(
+        &server,
+        "hub",
+        resume("conversation-3", Some(hubbed)),
+    ))
+    .await
+    .map_err(|error| error.to_string())
+    .unwrap();
+    started(&server, &hub).await;
+    let git = fs::read_to_string(hub_out.with_extension("git")).unwrap();
+    let pane = received(&hub_out);
+    let first = pane.env["PATH"].split(':').next().map(PathBuf::from);
+    assert_eq!(first.as_deref(), Some(guards.as_path()), "{:?}", pane.env["PATH"]);
+    assert!(
+        git.contains("git was not run") && git.contains("exit=3"),
+        "the agent's git is the guard's: {git}"
+    );
+    assert_eq!(pane.env["FERRYX_GUARD_RUN"], "pane-launch-test");
+    assert_eq!(pane.env["MAHO_MEMORY_HOME"], memory.to_string_lossy());
+    assert_eq!(pane.env["CLAUDE_CONFIG_DIR"], account.to_string_lossy());
+
+    for session in [second, allowed, hub] {
         server
             .handle_close(&session)
             .await

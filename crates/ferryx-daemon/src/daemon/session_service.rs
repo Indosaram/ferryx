@@ -2514,7 +2514,16 @@ impl DaemonSessionService {
         startup: Option<&TerminalStartup>,
         inherits_vault_off: bool,
     ) -> Result<Option<crate::daemon::launch_profiles::PreparedLaunch>, SpawnError> {
-        use crate::daemon::launch_profiles::{refused, startup_agent_id};
+        use crate::daemon::launch_profiles::{refused, requested_profile, startup_agent_id};
+        // The hub's own variables (its guard, its agent's memory and account) come only from the
+        // hub this daemon runs: no other caller may point a pane at them.
+        if requested_profile(startup).is_some_and(|profile| !profile.hub_env.is_empty())
+            && !crate::daemon::role_panes::is_this_daemon_caller()
+        {
+            return Err(SpawnError::Structured(refused(
+                "the hub's pane variables come only from this computer's hub".into(),
+            )));
+        }
         let store = self.launch_profile_store();
         let agent = startup_agent_id(startup);
         #[cfg(feature = "test-support")]
@@ -6201,7 +6210,12 @@ impl DaemonSessionService {
                         workspace_id_for_capability,
                         vault_env,
                         crate::terminal::spawn_env::PaneEnvInputs {
-                            resolved_account_home: pane_options.resolved_account_home,
+                            resolved_account_home: pane_options.resolved_account_home.or_else(|| {
+                                prepared_profile.as_ref().and_then(|prepared| prepared.account_home())
+                            }),
+                            path_prefix: prepared_profile
+                                .as_ref()
+                                .and_then(crate::daemon::launch_profiles::PreparedLaunch::path_prefix),
                             guard_snapshot_path: pane_options.guard_snapshot_path,
                             git_shim_dir: pane_options.git_shim_dir,
                             real_git_path: pane_options.real_git_path,

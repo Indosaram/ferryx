@@ -678,6 +678,15 @@ pub async fn reply(token: &str, program: &str, argv: &[String], cwd: Option<&str
     format!("{reply}\n")
 }
 
+/// Whether `folder` is the user's home folder or one of its parents.
+fn folder_holds_home(folder: &str) -> bool {
+    ["HOME", "USERPROFILE"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .filter(|home| !home.is_empty())
+        .any(|home| Path::new(&home).starts_with(Path::new(folder)))
+}
+
 /// Whether the run already has what the command does, where the owner set no rule for it. A run
 /// without a goal has no `grant` and works in the folder it was started in.
 async fn within_grant(
@@ -990,6 +999,9 @@ async fn refusal(
         let grant = match (&goal, request) {
             (_, None) => Some(Vec::new()),
             (Some((goal_id, _)), Some(_)) => Some(goal_grant(pool, goal_id).await?),
+            // A pane started in the home folder (or above it) has no folder of its own to work
+            // in: in its turn it deletes nothing without a rule (C1-12).
+            (None, Some(_)) if folder_holds_home(folder) => Some(Vec::new()),
             (None, Some(_)) => None,
         };
         let grant = grant.as_deref();
@@ -1669,6 +1681,24 @@ mod tests {
             verdict(&pane.token, "git push origin feat/x").await,
             "allow"
         );
+    }
+
+    #[tokio::test]
+    async fn a_pane_started_in_the_home_folder_deletes_nothing_there_without_a_rule() {
+        let pool = crate::storage::memory().await.unwrap();
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .expect("a home folder");
+        let turn = Arc::new(Mutex::new(Some("message-1".to_owned())));
+        let pane = enrolled(pane_spec(&pool, &home, None, &turn));
+        let documents = format!("rm -rf {}", Path::new(&home).join("Documents").display());
+        for command in ["rm -rf build", documents.as_str()] {
+            assert_eq!(verdict(&pane.token, command).await, "deny", "{command}");
+        }
+        set_rule(&pool, "", Action::Delete, Decision::Allow)
+            .await
+            .unwrap();
+        assert_eq!(verdict(&pane.token, "rm -rf build").await, "allow");
     }
 
     #[tokio::test]

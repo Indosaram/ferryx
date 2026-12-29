@@ -172,19 +172,18 @@ async fn start_pane_sessions(
         data_dir.to_path_buf(),
         launch.hub.owner_session().storage_key(),
     ));
-    match sessions.adopt_guards().await {
-        Ok(unguarded) if !unguarded.is_empty() => {
-            tracing::warn!(?unguarded, "these supervisor panes run without a renewed command guard until their next restart");
-        }
-        Ok(_) => {}
-        Err(error) => tracing::warn!(%error, "the supervisor panes' guards were not taken over"),
-    }
+    guard_role_panes(&sessions).await;
     let fleet: Arc<dyn ferryx_hub::supervisor::session_tools::FleetSource> =
         Arc::new(panel_autonomy::FullFleet {
             state: Arc::clone(launch.server.remote_state()),
         });
+    // Channel and person sessions work in a private folder, never the home folder (decision 7).
+    let channel_folder = pane_host::channel_folder(&data_dir.join("command-guard"));
+    if let Err(error) = tokio::fs::create_dir_all(&channel_folder).await {
+        tracing::warn!(%error, "the channel sessions' private folder was not made; their panes fail to start until it is");
+    }
     let defaults = messages::SessionDefaults {
-        cwd: home_dir().to_string_lossy().into_owned(),
+        cwd: channel_folder.to_string_lossy().into_owned(),
         choice: pane_session::SessionChoice::agent(pane_session::DEFAULT_AGENT),
     };
     // What the earlier supervisor left over is carried before the route takes any message; until
@@ -213,6 +212,63 @@ async fn start_pane_sessions(
     supervisor_pane_files::fail_left_behind(&route).await;
     messages::install(Some(Arc::clone(&route)));
     (launcher, route)
+}
+
+/// Takes over the guards of the role panes a previous hub left running (E2E-9). The control
+/// socket is served and listening first: a guard is renewed, and a restarted pane armed, only
+/// through it. A pane whose guard is still not renewed is never left running: it is restarted
+/// under a new guard, and closed when that fails.
+pub async fn guard_role_panes(sessions: &Arc<ferryx_hub::supervisor::pane_session::PaneSessions>) {
+    use ferryx_hub::supervisor::pane_session::Demand;
+    if !control_ready(CONTROL_BIND_BOUND).await {
+        tracing::warn!("the hub control socket is not listening yet; the panes whose guard cannot be renewed are restarted or closed");
+    }
+    let unguarded = match sessions.adopt_guards().await {
+        Ok(unguarded) => unguarded,
+        Err(error) => {
+            tracing::warn!(%error, "the supervisor panes' guards were not taken over; every pane is restarted");
+            match sessions.list().await {
+                Ok(rows) => rows.into_iter().filter(|row| row.pane.is_some()).map(|row| row.session).collect(),
+                Err(error) => {
+                    tracing::error!(%error, "the supervisor pane sessions were not read; their panes are not checked");
+                    return;
+                }
+            }
+        }
+    };
+    if unguarded.is_empty() {
+        return;
+    }
+    let panes: std::collections::HashMap<String, String> = match sessions.list().await {
+        Ok(rows) => rows
+            .into_iter()
+            .filter_map(|row| row.pane.map(|pane| (row.session, pane)))
+            .collect(),
+        Err(_) => std::collections::HashMap::new(),
+    };
+    for session in unguarded {
+        let restarted = sessions
+            .ensure(
+                &session,
+                Demand {
+                    idle: true,
+                    fresh_process: true,
+                    start: false,
+                },
+            )
+            .await;
+        match restarted {
+            Ok(live) => tracing::info!(%session, pane = %live.pane, "a supervisor pane whose guard was not renewed runs again under a new guard"),
+            Err(error) => {
+                tracing::warn!(%session, %error, "a supervisor pane whose guard was not renewed did not restart; it is closed");
+                if let Some(pane) = panes.get(&session) {
+                    if let Err(error) = sessions.launcher().close(pane).await {
+                        tracing::error!(%session, %error, "a supervisor pane without a renewed guard was not closed");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The supervisor's dispatcher for this hub generation. It drains committed ready intents at

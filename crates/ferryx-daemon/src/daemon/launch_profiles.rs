@@ -68,6 +68,7 @@ pub fn vault_off() -> LaunchProfile {
         mcp_servers: Vec::new(),
         permission: None,
         env: Default::default(),
+        hub_env: Default::default(),
         vault: false,
     }
 }
@@ -160,11 +161,30 @@ pub struct PreparedLaunch {
     pub profile: LaunchProfile,
     /// What the pane's process gets for the profile's variables: `<NAME>_FILE`, the path of a
     /// file only this user can read that holds the value. Values never enter the process
-    /// environment, which other processes of the same user can read.
+    /// environment, which other processes of the same user can read. The hub's own variables
+    /// ([`HubPaneEnv::variables`]) are here as they are; its `PATH` folder and account home
+    /// are [`Self::path_prefix`] and [`Self::account_home`].
+    ///
+    /// [`HubPaneEnv::variables`]: ferryx_agent_control_proto::HubPaneEnv::variables
     pub env: std::collections::BTreeMap<String, String>,
 }
 
 impl PreparedLaunch {
+    /// The folder put first on the pane's `PATH`, after every other change to it.
+    pub fn path_prefix(&self) -> Option<PathBuf> {
+        self.profile.hub_env.path_prefix.as_ref().map(PathBuf::from)
+    }
+
+    /// The account home the hub chose for the pane's agent.
+    pub fn account_home(&self) -> Option<crate::terminal::spawn_env::AccountHomeEnv> {
+        use crate::terminal::spawn_env::AccountHomeEnv;
+        use ferryx_agent_control_proto::PaneAccountHome;
+        Some(match self.profile.hub_env.account_home.as_ref()? {
+            PaneAccountHome::Claude(path) => AccountHomeEnv::Claude(PathBuf::from(path)),
+            PaneAccountHome::Codex(path) => AccountHomeEnv::Codex(PathBuf::from(path)),
+        })
+    }
+
     /// Whether the daemon may mint a vault capability for this pane. Channel and job panes act
     /// for people other than the owner and never get one.
     pub fn vault_allowed(&self) -> bool {
@@ -349,11 +369,20 @@ impl LaunchProfileStore {
             Some(record) => record.profile,
             None => return Ok(requested.cloned()),
         };
-        if requested.is_some_and(|requested| *requested != stored) {
+        // The hub's own variables are its pane's of the moment (a new guard, its account's home),
+        // never stored with the conversation: the hub's resume brings them anew.
+        let hub_env = requested.map(|requested| requested.hub_env.clone()).unwrap_or_default();
+        if requested.is_some_and(|requested| {
+            LaunchProfile {
+                hub_env: Default::default(),
+                ..requested.clone()
+            } != stored
+        }) {
             return Err(refused(
                 "this conversation resumes only with the launch profile it was started with".into(),
             ));
         }
+        let stored = LaunchProfile { hub_env, ..stored };
         if stored.permission == Some(LaunchPermission::ReadOnly) {
             return Err(refused(
                 "a conversation started read-only cannot be resumed; start a new one".into(),
@@ -386,6 +415,10 @@ impl LaunchProfileStore {
             translate_launch_profile(agent_id, &profile, capability, Some(&mcp))
                 .map_err(|_| refused(format!("{agent_id} cannot start with this launch profile")))?
         };
+        crate::terminal::launch_startup::validate_hub_env(&profile.hub_env)
+            .map_err(|_| refused("the hub's pane variables are not in the form they must have".into()))?;
+        // Values that may be secrets reach the pane only as the paths of their private files; the
+        // hub's own variables (no secret) are set as they are.
         let env = profile
             .env
             .keys()
@@ -394,6 +427,7 @@ impl LaunchProfileStore {
                 let path = dir.join("env").join(format!("value-{index}"));
                 (format!("{key}_FILE"), path.to_string_lossy().into_owned())
             })
+            .chain(profile.hub_env.variables())
             .collect();
         let prepared = PreparedLaunch {
             store: self.clone(),
@@ -441,9 +475,11 @@ impl LaunchProfileStore {
     /// keeps that conversation's record alive for as long as the session's files exist.
     pub fn bind(&self, record: &str, agent: &str, id: &str) -> Result<(), String> {
         let dir = self.session_dir(record);
-        let Some(profile) = read_json::<LaunchProfile>(&dir.join("profile.json"))? else {
+        let Some(mut profile) = read_json::<LaunchProfile>(&dir.join("profile.json"))? else {
             return Ok(());
         };
+        // A later pane of the conversation gets the hub's variables of its own launch.
+        profile.hub_env = Default::default();
         let file = conversation_file(agent, id);
         self.write(&dir.join("bound").join(&file), &())?;
         self.write(

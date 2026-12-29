@@ -21,6 +21,7 @@ fn profile() -> LaunchProfile {
         }],
         permission: None,
         env: BTreeMap::from([("MODE".into(), "env-secret".into())]),
+        hub_env: Default::default(),
         vault: true,
     }
 }

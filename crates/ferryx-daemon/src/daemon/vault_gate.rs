@@ -193,10 +193,20 @@ impl DaemonVaultGate {
         };
         #[cfg(not(windows))]
         let detached = table.info(peer.pid).map_or(true, |info| info.tty.is_none());
-        if detached {
-            PeerStanding::Detached
+        if !detached {
+            return PeerStanding::Open;
+        }
+        // A pane's descendant that left its pane (C1-11): on Windows it is still in a pane's
+        // job; elsewhere the kernel still ties it to this daemon. It is held to what a vault-off
+        // pane may do. The owner's app and other processes stay Detached and are asked for.
+        #[cfg(windows)]
+        let left_a_pane = true;
+        #[cfg(not(windows))]
+        let left_a_pane = supervisor_peer::spawned_by_this_daemon(peer.pid);
+        if left_a_pane {
+            PeerStanding::Barred
         } else {
-            PeerStanding::Open
+            PeerStanding::Detached
         }
     }
 }

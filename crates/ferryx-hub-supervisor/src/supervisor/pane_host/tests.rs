@@ -275,7 +275,60 @@ impl Drop for TempDir {
     }
 }
 
+/// Serves a hub control socket for this test process, once: a pane's guard is armed only while
+/// one takes connections. It accepts and drops every connection; no command is decided here.
+pub fn serve_test_control() {
+    static SERVED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    SERVED.get_or_init(|| {
+        // Short, so that the path fits a unix socket address.
+        let root = if cfg!(unix) {
+            std::path::PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let socket = root.join(format!("fxg-{}.sock", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+        accept_test_control(&socket);
+        crate::supervisor::command_guard::set_control(socket, std::env::current_exe());
+    });
+}
+
+#[cfg(unix)]
+fn accept_test_control(socket: &std::path::Path) {
+    let listener = std::os::unix::net::UnixListener::bind(socket).expect("test control socket");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            drop(stream);
+        }
+    });
+}
+
+#[cfg(windows)]
+fn accept_test_control(socket: &std::path::Path) {
+    use crate::supervisor::command_guard::windows::ControlPipe;
+    let pipe = ControlPipe::new(socket).expect("test control pipe");
+    let (ready, bound) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test control runtime");
+        runtime.block_on(async move {
+            let mut server = pipe.instance(true).expect("test control pipe instance");
+            ready.send(()).expect("test control ready");
+            loop {
+                if server.connect().await.is_err() {
+                    continue;
+                }
+                let next = pipe.instance(false).expect("test control pipe instance");
+                drop(std::mem::replace(&mut server, next));
+            }
+        });
+    });
+    bound.recv().expect("test control pipe bound");
+}
+
 pub fn launcher(pool: &SqlitePool, dir: &TempDir, host: Arc<FakeHost>) -> PaneLauncher {
+    serve_test_control();
     PaneLauncher::new(
         host,
         GuardContext {

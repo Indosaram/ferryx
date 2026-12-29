@@ -180,7 +180,8 @@ pub fn is_this_daemon(origin: crate::daemon::supervisor_peer::PeerOrigin) -> boo
     )
 }
 
-fn is_this_daemon_caller() -> bool {
+/// Whether the running request came from this daemon's own process ([`from_this_daemon`]).
+pub(crate) fn is_this_daemon_caller() -> bool {
     THIS_DAEMON.try_with(|()| ()).is_ok()
 }
 

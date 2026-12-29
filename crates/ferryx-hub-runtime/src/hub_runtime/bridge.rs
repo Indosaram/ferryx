@@ -1087,12 +1087,42 @@ pub fn pane_handover(
     }
 }
 
+/// The daemon session of the pane whose own credential a core tool call carries (decision 3),
+/// or `None` for any other request, an unknown credential or a hub without pane sessions. The
+/// daemon admits such a call from a pane process only when the caller runs in that pane.
+pub async fn work_credential_pane(envelope: &Value) -> Option<String> {
+    let credential = envelope
+        .get(ferryx_hub::supervisor::core_tools::ENVELOPE_KEY)?
+        .get("credential")?
+        .as_str()?;
+    ferryx_hub::supervisor::pane_host::installed()?
+        .pane_of_credential(credential)
+        .await
+}
+
+/// The folder whose workspace a pane opens in: the hub's role-pane folder for the panes of the
+/// supervisor's sessions that work in it (the owner's memory folder, a channel's private folder),
+/// so no hub-internal folder becomes a project of its own (E2E-5); else the pane's own folder.
+fn pane_workspace_root(launch: &ferryx_hub::supervisor::pane_host::PaneLaunch) -> String {
+    use ferryx_hub::supervisor::pane_host::{self, PaneRole};
+    if matches!(launch.role, PaneRole::Supervisor | PaneRole::Channel) {
+        if let Some(root) = pane_host::installed()
+            .map(|launcher| launcher.role_root())
+            .filter(|root| std::path::Path::new(&launch.cwd).starts_with(root))
+        {
+            return root.to_string_lossy().into_owned();
+        }
+    }
+    launch.cwd.clone()
+}
+
 /// The launch profile the daemon applies to a pane, from the hub's launch.
 pub fn pane_profile(
     launch: &ferryx_hub::supervisor::pane_host::PaneLaunch,
 ) -> Option<ferryx_agent_control_proto::LaunchProfile> {
     use ferryx_agent_control_proto::{LaunchMcpServer, LaunchPermission, LaunchProfile, LaunchRole};
     use ferryx_hub::supervisor::pane_host::{PanePermission, PaneRole};
+    let (env, hub_env) = split_hub_env(&launch.env);
     Some(LaunchProfile {
         role: match launch.role {
             PaneRole::Supervisor => LaunchRole::Supervisor,
@@ -1115,16 +1145,69 @@ pub fn pane_profile(
                 env: server.env.iter().cloned().collect(),
             })
             .collect(),
-        permission: launch.permission.map(|permission| match permission {
-            PanePermission::Supervised => LaunchPermission::Supervised,
-            PanePermission::AutoAcceptEdits => LaunchPermission::AutoAcceptEdits,
-            PanePermission::Auto => LaunchPermission::Auto,
-            PanePermission::FullAccess => LaunchPermission::FullAccess,
-            PanePermission::ReadOnly => LaunchPermission::ReadOnly,
-        }),
-        env: launch.env.clone(),
+        permission: launch
+            .permission
+            .map(|permission| match permission {
+                PanePermission::Supervised => LaunchPermission::Supervised,
+                PanePermission::AutoAcceptEdits => LaunchPermission::AutoAcceptEdits,
+                PanePermission::Auto => LaunchPermission::Auto,
+                PanePermission::FullAccess => LaunchPermission::FullAccess,
+                PanePermission::ReadOnly => LaunchPermission::ReadOnly,
+            })
+            .filter(|permission| asks_permission(&launch.agent, *permission)),
+        env,
+        hub_env,
         vault: launch.vault,
     })
+}
+
+/// Decision 2: an agent is asked only for a permission mode it has; without one it runs in its
+/// normal mode, still under the command guard. Read-only is always asked: a pane that needs it
+/// (a webhook pane) is refused when the agent lacks it, never started without it.
+fn asks_permission(agent: &str, permission: ferryx_agent_control_proto::LaunchPermission) -> bool {
+    permission == ferryx_agent_control_proto::LaunchPermission::ReadOnly
+        || ferryx_terminal_runtime::launch_startup::takes_permission(agent, permission)
+}
+
+/// The variables of a hub launch the daemon applies as they are (decision 1), split from the
+/// rest of its environment: the command guard's (`PATH` prefix, run id, bash functions), the
+/// agent's memory folder and its account home. `FERRYX_SESSION_ID` is dropped: the daemon sets
+/// the pane's own. What remains goes as a launch profile variable, delivered in a file.
+fn split_hub_env(
+    env: &std::collections::BTreeMap<String, String>,
+) -> (
+    std::collections::BTreeMap<String, String>,
+    ferryx_agent_control_proto::HubPaneEnv,
+) {
+    use ferryx_agent_control_proto::{PaneAccountHome, GUARD_RUN_VARIABLE, MEMORY_HOME_VARIABLE};
+    let mut hub = ferryx_agent_control_proto::HubPaneEnv::default();
+    let mut rest = std::collections::BTreeMap::new();
+    for (name, value) in env {
+        let function = name
+            .strip_prefix("BASH_FUNC_")
+            .and_then(|rest| rest.strip_suffix("%%"));
+        match name.as_str() {
+            // The launcher puts the guard's folder first on the search path it was given.
+            "PATH" => {
+                hub.path_prefix = std::env::split_paths(value)
+                    .next()
+                    .map(|dir| dir.to_string_lossy().into_owned());
+            }
+            GUARD_RUN_VARIABLE => hub.guard_run = Some(value.clone()),
+            MEMORY_HOME_VARIABLE => hub.memory_home = Some(value.clone()),
+            "FERRYX_SESSION_ID" => {}
+            _ => match (function, PaneAccountHome::from_variable(name, value)) {
+                (Some(function), _) => {
+                    hub.bash_functions.insert(function.to_owned(), value.clone());
+                }
+                (None, Some(home)) => hub.account_home = Some(home),
+                (None, None) => {
+                    rest.insert(name.clone(), value.clone());
+                }
+            },
+        }
+    }
+    (rest, hub)
 }
 
 /// The agents installed on this computer, found the way the app's agent list finds them
@@ -1300,7 +1383,7 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
             ));
         }
         let workspace = self
-            .lane_workspace(&launch.cwd)
+            .lane_workspace(&pane_workspace_root(launch))
             .await
             .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?;
         let mut args = Vec::new();
