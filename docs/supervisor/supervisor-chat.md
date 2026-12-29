@@ -18,8 +18,9 @@ Nothing of your own conversation, memory or vault reaches a channel or another p
 can approve an irreversible action; a channel waiting for that approval is told so once.
 
 Known limit: a channel, another person's direct message or a webhook gets its own session, and your private data is kept out of its prompt. It is **not a sandbox**: that session's agent runs as your operating-system user, so if it has a shell it can still open your files. Open a channel only to people you would let do that. The same applies to worker panes started by someone else's request. Your global agent
-instruction files (such as `~/.claude/CLAUDE.md` or `~/.codex/AGENTS.md`) are left out of these
-sessions only where the agent has a launch switch for that.
+instruction files (such as `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md` or your own `mhc` rules)
+**are still read by these sessions**, because no agent can be told at launch to skip them. Do not
+put anything private in those files.
 
 ## While the agent is working
 
