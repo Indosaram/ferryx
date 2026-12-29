@@ -1,0 +1,1573 @@
+//! One route in and one route out for every message the supervisor's pane sessions are given
+//! (plan todos 13 and 14).
+//!
+//! - **In.** Every surface (app, phone, CLI, messengers, webhooks, and the hub itself for lane
+//!   events, assistant work and notices) calls [`Messages::submit`]. The message is stored under its
+//!   request id first (`supervisor_messages`); the same id again answers with the stored message,
+//!   and the same id with other text, sender or origin is refused. The router picks the session
+//!   from the origin: private surfaces of the owner go to the default session (or an extra owner
+//!   session he named), a shared channel to its own channel session, another person or a webhook
+//!   source to its own person session.
+//! - **Hand-over.** One message at a time per session, and only while no turn runs in it: the
+//!   message is marked handed (with the exact text handed) before the daemon queue gets it, and
+//!   typed once the daemon reports it typed, which opens its turn ([`PaneTools::open_turn`]).
+//!   Internal messages wait while any owner message waits, never interrupt a turn, and those of
+//!   one goal are handed over together. In a shared channel messages keep their arrival order.
+//! - **Out.** The turn result is stored first, then posted to each origin once: a messenger origin
+//!   through the chat outbox in the same transaction, an app origin through [`Messages::subscribe`]
+//!   and [`Messages::message`]. Internal messages are never posted: the supervisor asks the owner
+//!   through its question tools when a decision is his.
+//! - **Steer and stop.** [`Messages::steer`] types a message into the running turn, which it then
+//!   shares; each origin of that turn gets its reply once. [`Messages::stop`] interrupts the turn,
+//!   ends it as stopped, replaces the session's credential and reopens its question.
+//! - **Restart.** [`Messages::reconcile`] reopens the turns the daemon still runs and settles the
+//!   ones that ended; a handed message is asked about again by its request id and exact text, and
+//!   one whose outcome cannot be known becomes `uncertain`: shown to its person, never rerun.
+//! - **Rights.** A turn runs with its requester's rights. Before a turn of someone with more rights
+//!   than the requester of the session's previous turn starts, the pane is restarted (continuing
+//!   its conversation), so nothing an earlier, less privileged turn left running in the pane can
+//!   act with the new turn's rights. A steered message joins a running turn only when its sender
+//!   has at least the rights of that turn's requester.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use sqlx::{SqliteConnection, SqlitePool};
+use tokio::sync::{broadcast, Notify};
+
+use super::admission::{self, AdmissionError};
+use super::pane_context::{self, Compaction, PaneMessage};
+use super::pane_host::{Handover, TurnOutcome};
+use super::pane_session::{
+    Demand, LivePane, NewSession, PaneSessions, SessionChoice, SessionError, SessionKind,
+    SessionRow, DEFAULT_SESSION, SESSION_RETIRED,
+};
+use super::pane_tools::{OpenTurn, PaneTools, TurnEnd, PANE_TURN_OPEN, PANE_TURN_SEEN};
+use super::questions::{self, TurnEnded};
+use super::session_tools::FleetSource;
+use super::turns::Requester;
+use super::ChannelProvider;
+use crate::chat::session::SessionKey;
+
+/// A request id used again for another message.
+pub const MESSAGE_CONFLICT: &str = "SUPERVISOR_MESSAGE_CONFLICT";
+/// A message without a request id or text.
+pub const MESSAGE_INVALID: &str = "SUPERVISOR_MESSAGE_INVALID";
+/// A message, or a running turn, that does not exist.
+pub const MESSAGE_UNKNOWN: &str = "SUPERVISOR_MESSAGE_UNKNOWN";
+/// Stop asked by someone who is neither the owner nor the turn's requester.
+pub const STOP_NOT_ALLOWED: &str = "SUPERVISOR_STOP_NOT_ALLOWED";
+/// The hub store or a pane failed.
+pub const MESSAGE_STORE: &str = "SUPERVISOR_MESSAGE_STORE";
+
+/// How often the hand-over loop looks at the open messages when nothing wakes it.
+const TICK: Duration = Duration::from_secs(1);
+/// Results kept for a subscriber that falls behind.
+const RESULT_BACKLOG: usize = 256;
+
+/// Where a message came from, and so where its reply goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Origin {
+    pub surface: ChannelProvider,
+    pub place: Place,
+    pub reply: Reply,
+}
+
+/// Whether a message came from a private conversation or a shared channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Place {
+    Private,
+    /// A shared channel, by an address stable across its messages (a messenger channel's session
+    /// storage key without the user).
+    Channel { address: String },
+}
+
+/// Where the reply goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Reply {
+    /// Posted to this messenger conversation through the chat outbox.
+    Messenger { session: SessionKey },
+    /// Read by the surface (app, phone, CLI) from [`Messages::subscribe`] or [`Messages::message`];
+    /// `client` tells its posts apart (a device or chat thread id).
+    App { client: String },
+    /// Not posted anywhere: internal messages.
+    Silent,
+}
+
+impl Origin {
+    /// The place a reply lands, comparable across messages.
+    pub fn address(&self) -> String {
+        match &self.reply {
+            Reply::Messenger { session } => format!("messenger:{}", session.storage_key()),
+            Reply::App { client } => format!("app:{}:{client}", self.surface),
+            Reply::Silent => "silent".to_owned(),
+        }
+    }
+}
+
+/// Who sent a message, as the surface knows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SenderIn {
+    /// A person, by the principal admission knows them by.
+    Person(String),
+    /// A webhook, by its source.
+    Webhook(String),
+    /// The hub itself: `source` names what (a lane event, the assistant, a notice); `goal`
+    /// batches the messages of one goal.
+    Internal {
+        source: String,
+        goal: Option<String>,
+    },
+}
+
+/// Who sent a message, as stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "id", rename_all = "camelCase")]
+pub enum Sender {
+    Owner(String),
+    Person(String),
+    Webhook(String),
+    Internal(String),
+}
+
+impl Sender {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Owner(_) => "owner",
+            Self::Person(_) => "person",
+            Self::Webhook(_) => "webhook",
+            Self::Internal(_) => "internal",
+        }
+    }
+
+    fn id(&self) -> &str {
+        match self {
+            Self::Owner(id) | Self::Person(id) | Self::Webhook(id) | Self::Internal(id) => id,
+        }
+    }
+
+    fn parse(kind: &str, id: String) -> Self {
+        match kind {
+            "owner" => Self::Owner(id),
+            "webhook" => Self::Webhook(id),
+            "internal" => Self::Internal(id),
+            _ => Self::Person(id),
+        }
+    }
+}
+
+/// Where a message stands. Finished, failed, uncertain and cancelled are final.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MessageState {
+    Accepted,
+    Handed,
+    Typed,
+    Finished,
+    Failed,
+    /// It may have run; it is shown to its person and never handed over again.
+    Uncertain,
+    Cancelled,
+}
+
+impl MessageState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Handed => "handed",
+            Self::Typed => "typed",
+            Self::Finished => "finished",
+            Self::Failed => "failed",
+            Self::Uncertain => "uncertain",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "handed" => Self::Handed,
+            "typed" => Self::Typed,
+            "finished" => Self::Finished,
+            "failed" => Self::Failed,
+            "uncertain" => Self::Uncertain,
+            "cancelled" => Self::Cancelled,
+            _ => Self::Accepted,
+        }
+    }
+
+    pub fn is_final(self) -> bool {
+        matches!(
+            self,
+            Self::Finished | Self::Failed | Self::Uncertain | Self::Cancelled
+        )
+    }
+}
+
+/// One message a surface submits.
+#[derive(Debug, Clone)]
+pub struct Submission {
+    /// The surface's id of the message; the same id again is the same message.
+    pub request_id: String,
+    pub sender: SenderIn,
+    pub origin: Origin,
+    pub text: String,
+    /// An extra owner session the owner addressed; `None` is the default session. Ignored for
+    /// anyone else and for shared channels.
+    pub session: Option<String>,
+}
+
+/// A stored message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Accepted {
+    pub request_id: String,
+    pub session: String,
+    pub state: MessageState,
+    /// The request id was stored before: nothing new happened.
+    pub repeated: bool,
+    /// It was typed into the running turn of `joined`.
+    pub joined: Option<String>,
+}
+
+/// A message as a surface reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Message {
+    pub request_id: String,
+    pub session: String,
+    pub sender: Sender,
+    pub origin: Origin,
+    pub text: String,
+    pub state: MessageState,
+    pub joined: Option<String>,
+    pub detail: Option<String>,
+    pub result: Option<TurnOutcome>,
+    /// The reply as its origin shows it, once the message settled.
+    pub reply: Option<String>,
+}
+
+/// A settled message whose reply an app surface shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Delivery {
+    pub request_id: String,
+    pub session: String,
+    pub origin: Origin,
+    pub state: MessageState,
+    pub reply: String,
+}
+
+/// Why a message was not taken or a turn not stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageError {
+    pub code: String,
+    pub message: String,
+}
+
+impl MessageError {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_owned(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for MessageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for MessageError {}
+
+impl From<sqlx::Error> for MessageError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::new(MESSAGE_STORE, error.to_string())
+    }
+}
+
+impl From<SessionError> for MessageError {
+    fn from(error: SessionError) -> Self {
+        Self::new(&error.code, error.message)
+    }
+}
+
+impl From<super::pane_host::PaneError> for MessageError {
+    fn from(error: super::pane_host::PaneError) -> Self {
+        Self::new(&error.code, error.message)
+    }
+}
+
+impl From<crate::supervisor::work_call::WorkToolRejection> for MessageError {
+    fn from(rejection: crate::supervisor::work_call::WorkToolRejection) -> Self {
+        Self::new(&rejection.code, rejection.message)
+    }
+}
+
+/// What a new session is created with.
+#[derive(Debug, Clone)]
+pub struct SessionDefaults {
+    pub cwd: String,
+    pub choice: SessionChoice,
+}
+
+/// What a restart found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reconciled {
+    /// Turns the daemon still runs, reopened.
+    pub resumed: Vec<String>,
+    /// Turns that ended while the hub was down, settled now.
+    pub settled: Vec<String>,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct Row {
+    request_id: String,
+    session: String,
+    sender_kind: String,
+    sender: String,
+    origin_json: String,
+    origin_address: String,
+    text: String,
+    handed_text: Option<String>,
+    batch_key: Option<String>,
+    state: String,
+    joined: Option<String>,
+    detail: Option<String>,
+    result_json: Option<String>,
+    post_state: String,
+    outbox_id: Option<i64>,
+}
+
+const COLUMNS: &str = "request_id, session, sender_kind, sender, origin_json, origin_address, \
+    text, handed_text, batch_key, state, joined, detail, result_json, post_state, outbox_id";
+
+const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+
+impl Row {
+    fn sender(&self) -> Sender {
+        Sender::parse(&self.sender_kind, self.sender.clone())
+    }
+
+    fn origin(&self) -> Result<Origin, MessageError> {
+        serde_json::from_str(&self.origin_json).map_err(|error| {
+            MessageError::new(
+                MESSAGE_STORE,
+                format!("message {} has an unreadable origin: {error}", self.request_id),
+            )
+        })
+    }
+
+    fn state(&self) -> MessageState {
+        MessageState::parse(&self.state)
+    }
+
+    fn outcome(&self) -> Option<TurnOutcome> {
+        self.result_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok())
+    }
+}
+
+/// How many rights a requester has: a turn of more rights never starts in a pane that last ran a
+/// turn of fewer without a restart.
+fn rank(requester: &Requester, owner: Option<&str>) -> u8 {
+    match requester {
+        Requester::Person(principal) if Some(principal.as_str()) == owner => 3,
+        Requester::Person(_) => 2,
+        Requester::Webhook(_) => 1,
+    }
+}
+
+/// The reply an origin shows for `state` and `outcome`.
+fn reply_text(state: MessageState, outcome: Option<&TurnOutcome>, detail: Option<&str>) -> String {
+    match (state, outcome) {
+        (MessageState::Finished, Some(TurnOutcome::Finished { text, truncated, .. })) => {
+            if *truncated {
+                format!(
+                    "{text}\n{}",
+                    crate::locale::text("(답이 잘렸습니다)", "(the reply was cut short)")
+                )
+            } else {
+                text.clone()
+            }
+        }
+        (MessageState::Cancelled, _) => crate::locale::text("중지했습니다.", "Stopped."),
+        (MessageState::Uncertain, _) => crate::locale::text(
+            &format!(
+                "이 메시지가 처리됐는지 알 수 없습니다. 다시 실행하지 않습니다.{}",
+                detail.map(|detail| format!(" ({detail})")).unwrap_or_default()
+            ),
+            &format!(
+                "Whether this message ran cannot be known. It is not run again.{}",
+                detail.map(|detail| format!(" ({detail})")).unwrap_or_default()
+            ),
+        ),
+        (_, Some(TurnOutcome::Failed { message, .. })) => crate::locale::text(
+            &format!("실패했습니다: {message}"),
+            &format!("It failed: {message}"),
+        ),
+        _ => crate::locale::text(
+            &format!("실패했습니다: {}", detail.unwrap_or("이유를 알 수 없습니다")),
+            &format!("It failed: {}", detail.unwrap_or("no reason given")),
+        ),
+    }
+}
+
+/// The message route of one hub generation.
+pub struct Messages {
+    pool: SqlitePool,
+    sessions: Arc<PaneSessions>,
+    fleet: Option<Arc<dyn FleetSource>>,
+    defaults: SessionDefaults,
+    wake: Notify,
+    results: broadcast::Sender<Delivery>,
+    steps: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl Messages {
+    pub fn new(
+        pool: SqlitePool,
+        sessions: Arc<PaneSessions>,
+        fleet: Option<Arc<dyn FleetSource>>,
+        defaults: SessionDefaults,
+    ) -> Self {
+        Self {
+            pool,
+            sessions,
+            fleet,
+            defaults,
+            wake: Notify::new(),
+            results: broadcast::channel(RESULT_BACKLOG).0,
+            steps: Mutex::default(),
+        }
+    }
+
+    pub fn sessions(&self) -> &Arc<PaneSessions> {
+        &self.sessions
+    }
+
+    fn tools(&self) -> &Arc<PaneTools> {
+        self.sessions.tools()
+    }
+
+    /// Replies for app surfaces as their messages settle. A subscriber that missed some reads
+    /// them with [`Self::message`].
+    pub fn subscribe(&self) -> broadcast::Receiver<Delivery> {
+        self.results.subscribe()
+    }
+
+    /// The message `request_id`.
+    pub async fn message(&self, request_id: &str) -> Result<Option<Message>, MessageError> {
+        let Some(row) = self.row(request_id).await? else {
+            return Ok(None);
+        };
+        self.view(&row).await.map(Some)
+    }
+
+    async fn view(&self, row: &Row) -> Result<Message, MessageError> {
+        let state = row.state();
+        let leader = match &row.joined {
+            Some(leader) => self.row(leader).await?,
+            None => None,
+        };
+        let result = row
+            .outcome()
+            .or_else(|| leader.as_ref().and_then(Row::outcome));
+        let reply = state
+            .is_final()
+            .then(|| reply_text(state, result.as_ref(), row.detail.as_deref()));
+        Ok(Message {
+            request_id: row.request_id.clone(),
+            session: row.session.clone(),
+            sender: row.sender(),
+            origin: row.origin()?,
+            text: row.text.clone(),
+            state,
+            joined: row.joined.clone(),
+            detail: row.detail.clone(),
+            result,
+            reply,
+        })
+    }
+
+    async fn row(&self, request_id: &str) -> Result<Option<Row>, MessageError> {
+        Ok(sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM supervisor_messages WHERE request_id = ?"
+        ))
+        .bind(request_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// The installation owner, `None` when none (or several) is set.
+    async fn owner(&self) -> Result<Option<String>, MessageError> {
+        match admission::installation_owner(&self.pool).await {
+            Ok(owner) => Ok(Some(owner)),
+            Err(AdmissionError::Unauthorized(_)) => Ok(None),
+            Err(error) => Err(MessageError::new(error.code(), error.to_string())),
+        }
+    }
+
+    /// Stores `submission` and wakes the hand-over. See the module notes.
+    pub async fn submit(&self, submission: Submission) -> Result<Accepted, MessageError> {
+        let (row, repeated) = self.store(&submission).await?;
+        self.wake.notify_one();
+        Ok(Accepted {
+            request_id: row.request_id.clone(),
+            session: row.session.clone(),
+            state: row.state(),
+            repeated,
+            joined: row.joined.clone(),
+        })
+    }
+
+    async fn store(&self, submission: &Submission) -> Result<(Row, bool), MessageError> {
+        if submission.request_id.trim().is_empty() || submission.text.trim().is_empty() {
+            return Err(MessageError::new(
+                MESSAGE_INVALID,
+                "a message needs a request id and text",
+            ));
+        }
+        let owner = self.owner().await?;
+        let (sender, batch_key) = match &submission.sender {
+            SenderIn::Person(principal) if owner.as_deref() == Some(principal.as_str()) => {
+                (Sender::Owner(principal.clone()), None)
+            }
+            SenderIn::Person(principal) => (Sender::Person(principal.clone()), None),
+            SenderIn::Webhook(source) => (Sender::Webhook(source.clone()), None),
+            SenderIn::Internal { source, goal } => (Sender::Internal(source.clone()), goal.clone()),
+        };
+        let address = submission.origin.address();
+        if let Some(row) = self.row(&submission.request_id).await? {
+            return self.repeated(row, &sender, submission, &address);
+        }
+        let session = self.route(submission, &sender).await?;
+        let origin_json = serde_json::to_string(&submission.origin)
+            .map_err(|error| MessageError::new(MESSAGE_INVALID, error.to_string()))?;
+        let post_state = if matches!(submission.origin.reply, Reply::Silent) {
+            "none"
+        } else {
+            "pending"
+        };
+        let inserted = sqlx::query(
+            "INSERT INTO supervisor_messages
+                (request_id, session, sender_kind, sender, origin_json, origin_address, text,
+                 batch_key, post_state, seq)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,
+                     (SELECT COALESCE(MAX(seq), 0) + 1 FROM supervisor_messages))
+             ON CONFLICT(request_id) DO NOTHING",
+        )
+        .bind(&submission.request_id)
+        .bind(&session)
+        .bind(sender.kind())
+        .bind(sender.id())
+        .bind(&origin_json)
+        .bind(&address)
+        .bind(&submission.text)
+        .bind(&batch_key)
+        .bind(post_state)
+        .execute(&self.pool)
+        .await?;
+        let row = self.row(&submission.request_id).await?.ok_or_else(|| {
+            MessageError::new(MESSAGE_STORE, "a stored message could not be read back")
+        })?;
+        if inserted.rows_affected() == 0 {
+            return self.repeated(row, &sender, submission, &address);
+        }
+        Ok((row, false))
+    }
+
+    /// The stored message of a request id submitted again: the same message, or a conflict.
+    fn repeated(
+        &self,
+        row: Row,
+        sender: &Sender,
+        submission: &Submission,
+        address: &str,
+    ) -> Result<(Row, bool), MessageError> {
+        if row.text != submission.text || row.sender() != *sender || row.origin_address != address
+        {
+            return Err(MessageError::new(
+                MESSAGE_CONFLICT,
+                format!(
+                    "request id {} was used for another message",
+                    submission.request_id
+                ),
+            ));
+        }
+        Ok((row, true))
+    }
+
+    /// The session a new message goes to, created when it does not exist yet.
+    async fn route(&self, submission: &Submission, sender: &Sender) -> Result<String, MessageError> {
+        if let (Place::Channel { address }, Sender::Owner(_) | Sender::Person(_)) =
+            (&submission.origin.place, sender)
+        {
+            return self.channel_session(address).await;
+        }
+        match sender {
+            Sender::Owner(_) => {
+                let session = submission
+                    .session
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_SESSION.to_owned());
+                if session == DEFAULT_SESSION {
+                    self.default_session().await?;
+                    return Ok(session);
+                }
+                let row = self.sessions.load(&session).await?;
+                if row.kind != SessionKind::Owner {
+                    return Err(MessageError::new(
+                        super::pane_session::SESSION_CONFLICT,
+                        format!("session {session} is not one of the owner's sessions"),
+                    ));
+                }
+                Ok(session)
+            }
+            Sender::Internal(_) => {
+                self.default_session().await?;
+                Ok(DEFAULT_SESSION.to_owned())
+            }
+            Sender::Person(principal) => {
+                self.person_session(&format!("person:{principal}"), principal)
+                    .await
+            }
+            Sender::Webhook(source) => {
+                self.person_session(&format!("webhook:{source}"), source)
+                    .await
+            }
+        }
+    }
+
+    async fn default_session(&self) -> Result<SessionRow, MessageError> {
+        Ok(self
+            .sessions
+            .open(NewSession {
+                session: DEFAULT_SESSION.to_owned(),
+                kind: SessionKind::Owner,
+                address: None,
+                title: crate::locale::text("수퍼바이저", "Supervisor"),
+                cwd: self.defaults.cwd.clone(),
+                choice: self.defaults.choice.clone(),
+            })
+            .await?)
+    }
+
+    async fn channel_session(&self, address: &str) -> Result<String, MessageError> {
+        self.addressed_session(address, SessionKind::Channel, format!("channel:{address}"), address)
+            .await
+    }
+
+    async fn person_session(&self, address: &str, title: &str) -> Result<String, MessageError> {
+        self.addressed_session(address, SessionKind::Person, address.to_owned(), title)
+            .await
+    }
+
+    /// The live session serving `address`, or a new one. A retired session's name is not taken
+    /// again: the new session gets a fresh one.
+    async fn addressed_session(
+        &self,
+        address: &str,
+        kind: SessionKind,
+        name: String,
+        title: &str,
+    ) -> Result<String, MessageError> {
+        if let Some(row) = self.sessions.by_address(address).await? {
+            return Ok(row.session);
+        }
+        let new = |session: String| NewSession {
+            session,
+            kind,
+            address: Some(address.to_owned()),
+            title: title.to_owned(),
+            cwd: self.defaults.cwd.clone(),
+            choice: self.defaults.choice.clone(),
+        };
+        match self.sessions.open(new(name.clone())).await {
+            Ok(row) => Ok(row.session),
+            Err(error) if error.code == SESSION_RETIRED => Ok(self
+                .sessions
+                .open(new(format!("{name}:{}", uuid::Uuid::new_v4().simple())))
+                .await?
+                .session),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Stores `submission` and types it into the running turn of its session, which it then
+    /// shares. With no running turn, or a sender with fewer rights than that turn's requester, it
+    /// waits as an ordinary message.
+    pub async fn steer(&self, submission: Submission) -> Result<Accepted, MessageError> {
+        let (row, repeated) = self.store(&submission).await?;
+        if repeated || row.state() != MessageState::Accepted || row.sender_kind == "internal" {
+            self.wake.notify_one();
+            return Ok(Accepted {
+                request_id: row.request_id.clone(),
+                session: row.session.clone(),
+                state: row.state(),
+                repeated,
+                joined: row.joined.clone(),
+            });
+        }
+        let lock = self.step_lock(&row.session);
+        let _held = lock.lock().await;
+        let joined = self.join_running(&row).await?;
+        self.wake.notify_one();
+        let row = self.row(&row.request_id).await?.unwrap_or(row);
+        Ok(Accepted {
+            request_id: row.request_id.clone(),
+            session: row.session.clone(),
+            state: row.state(),
+            repeated,
+            joined: joined.then(|| row.joined.clone()).flatten(),
+        })
+    }
+
+    /// Joins `row` to its session's running turn when allowed and types it. Returns whether it
+    /// joined.
+    async fn join_running(&self, row: &Row) -> Result<bool, MessageError> {
+        let Some(leader) = self.leader(&row.session).await? else {
+            return Ok(false);
+        };
+        if leader.state() != MessageState::Typed {
+            return Ok(false);
+        }
+        let owner = self.owner().await?;
+        let (Some(steerer), Some(running)) = (
+            requester(&row.sender(), owner.as_deref()),
+            requester(&leader.sender(), owner.as_deref()),
+        ) else {
+            return Ok(false);
+        };
+        if rank(&steerer, owner.as_deref()) < rank(&running, owner.as_deref()) {
+            return Ok(false);
+        }
+        let session = self.sessions.load(&row.session).await?;
+        let Some(pane) = session.pane else {
+            return Ok(false);
+        };
+        let joined = sqlx::query(
+            "UPDATE supervisor_messages SET joined = ?, state = 'handed', handed_text = text
+              WHERE request_id = ? AND state = 'accepted'",
+        )
+        .bind(&leader.request_id)
+        .bind(&row.request_id)
+        .execute(&self.pool)
+        .await?;
+        if joined.rows_affected() == 0 {
+            return Ok(false);
+        }
+        let handover = self
+            .sessions
+            .launcher()
+            .host()
+            .steer(&pane, &row.request_id, &row.text, session.conversation.as_deref())
+            .await;
+        self.after_steer(&row.request_id, handover).await?;
+        Ok(true)
+    }
+
+    async fn after_steer(&self, request_id: &str, handover: Handover) -> Result<(), MessageError> {
+        match handover {
+            Handover::Typed => {
+                sqlx::query(&format!(
+                    "UPDATE supervisor_messages SET state = 'typed', typed_at = {NOW}
+                      WHERE request_id = ? AND state = 'handed'"
+                ))
+                .bind(request_id)
+                .execute(&self.pool)
+                .await?;
+            }
+            Handover::Queued { reason } => {
+                sqlx::query("UPDATE supervisor_messages SET detail = ? WHERE request_id = ?")
+                    .bind(reason)
+                    .bind(request_id)
+                    .execute(&self.pool)
+                    .await?;
+            }
+            Handover::Refused { code, message } => {
+                // Nothing was typed: it waits as a message of its own.
+                sqlx::query(
+                    "UPDATE supervisor_messages
+                        SET joined = NULL, state = 'accepted', handed_text = NULL, detail = ?
+                      WHERE request_id = ? AND state = 'handed'",
+                )
+                .bind(format!("{code}: {message}"))
+                .bind(request_id)
+                .execute(&self.pool)
+                .await?;
+            }
+            Handover::Unknown { code, message } => {
+                self.settle_alone(request_id, &format!("{code}: {message}"))
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops the running turn of `session`. Only the owner and the turn's requester may. Returns
+    /// the request id of the turn it stopped, `None` when none runs.
+    pub async fn stop(
+        &self,
+        session: &str,
+        by: &SenderIn,
+    ) -> Result<Option<String>, MessageError> {
+        let lock = self.step_lock(session);
+        let _held = lock.lock().await;
+        let Some(leader) = self.leader(session).await? else {
+            return Ok(None);
+        };
+        let owner = self.owner().await?;
+        let allowed = match by {
+            SenderIn::Person(principal) => {
+                owner.as_deref() == Some(principal.as_str())
+                    || (leader.sender_kind != "internal" && leader.sender == *principal)
+            }
+            SenderIn::Webhook(_) | SenderIn::Internal { .. } => false,
+        };
+        if !allowed {
+            return Err(MessageError::new(
+                STOP_NOT_ALLOWED,
+                "only the owner and the person whose turn runs may stop it",
+            ));
+        }
+        let row = self.sessions.load(session).await?;
+        if let Some(pane) = &row.pane {
+            self.sessions
+                .launcher()
+                .host()
+                .interrupt(pane, &leader.request_id)
+                .await?;
+        }
+        self.tools().stop(session).await?;
+        self.settle(&leader, TurnOutcome::Stopped, TurnEnd::Stopped, None)
+            .await?;
+        Ok(Some(leader.request_id))
+    }
+
+    /// Settles what a previous hub left open: a turn the daemon still runs is reopened, one that
+    /// ended is settled. Run once after [`super::pane_tools::install`] closed the turns as unknown.
+    pub async fn reconcile(&self) -> Result<Reconciled, MessageError> {
+        let typed: Vec<Row> = sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM supervisor_messages
+              WHERE state = 'typed' AND joined IS NULL ORDER BY seq"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut reconciled = Reconciled::default();
+        let owner = self.owner().await?;
+        for row in typed {
+            let host = self.sessions.launcher().host();
+            match host.turn_result(&row.request_id).await? {
+                TurnOutcome::Running => {
+                    let Some(requester) = requester(&row.sender(), owner.as_deref()) else {
+                        self.settle(
+                            &row,
+                            TurnOutcome::Unknown {
+                                reason: Some("no owner is set to run it for".to_owned()),
+                            },
+                            TurnEnd::Unknown,
+                            None,
+                        )
+                        .await?;
+                        reconciled.settled.push(row.request_id);
+                        continue;
+                    };
+                    self.open(&row, requester, true).await?;
+                    reconciled.resumed.push(row.request_id);
+                }
+                outcome => {
+                    let end = end_of(&outcome);
+                    self.settle(&row, outcome, end, None).await?;
+                    reconciled.settled.push(row.request_id);
+                }
+            }
+        }
+        self.wake.notify_one();
+        Ok(reconciled)
+    }
+
+    /// Runs the hand-over until the task is aborted (the end of the hub generation). Every step
+    /// is stored before the next, so an abort is a crash [`Self::reconcile`] recovers from.
+    pub async fn run(self: Arc<Self>) {
+        loop {
+            if let Err(error) = self.tick().await {
+                tracing::warn!(%error, "the supervisor messages were not read; tried again");
+            }
+            tokio::select! {
+                () = self.wake.notified() => {}
+                () = tokio::time::sleep(TICK) => {}
+            }
+        }
+    }
+
+    /// One pass over every session with an open message or an unposted reply.
+    pub async fn tick(&self) -> Result<(), MessageError> {
+        let sessions: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT session FROM supervisor_messages
+              WHERE state IN ('accepted', 'handed', 'typed') OR post_state = 'pending'",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for session in sessions {
+            if let Err(error) = self.step(&session).await {
+                tracing::warn!(session, %error, "a supervisor session's messages did not move; tried again");
+            }
+        }
+        Ok(())
+    }
+
+    fn step_lock(&self, session: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut steps = self.steps.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(steps.entry(session.to_owned()).or_default())
+    }
+
+    async fn step(&self, session: &str) -> Result<(), MessageError> {
+        let lock = self.step_lock(session);
+        let _held = lock.lock().await;
+        self.deliver_pending(session).await?;
+        if let Some(leader) = self.leader(session).await? {
+            return self.follow(&leader).await;
+        }
+        let Some(next) = self.next(session).await? else {
+            return Ok(());
+        };
+        self.hand(&next).await
+    }
+
+    /// The message whose turn is open in `session`: handed or typed, not joined to another.
+    async fn leader(&self, session: &str) -> Result<Option<Row>, MessageError> {
+        Ok(sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM supervisor_messages
+              WHERE session = ? AND state IN ('handed', 'typed') AND joined IS NULL
+              ORDER BY seq LIMIT 1"
+        ))
+        .bind(session)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// The next message of `session` to hand over: arrival order, internal ones last and only
+    /// while no owner message waits anywhere.
+    async fn next(&self, session: &str) -> Result<Option<Row>, MessageError> {
+        Ok(sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM supervisor_messages
+              WHERE session = ? AND state = 'accepted' AND joined IS NULL
+                AND (sender_kind != 'internal' OR NOT EXISTS (
+                     SELECT 1 FROM supervisor_messages
+                      WHERE state = 'accepted' AND sender_kind = 'owner'))
+              ORDER BY sender_kind = 'internal', seq LIMIT 1"
+        ))
+        .bind(session)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// The requester of the session's previous turn, if any.
+    async fn last_requester(&self, session: &str) -> Result<Option<Requester>, MessageError> {
+        let last: Option<(String, String)> = sqlx::query_as(
+            "SELECT requester_kind, requester FROM supervisor_pane_turns
+              WHERE session = ? ORDER BY opened_at DESC, rowid DESC LIMIT 1",
+        )
+        .bind(session)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(last.map(|(kind, principal)| match kind.as_str() {
+            "webhook" => Requester::Webhook(principal),
+            _ => Requester::Person(principal),
+        }))
+    }
+
+    /// Hands `next` (and the internal messages of its goal) to its session's pane.
+    async fn hand(&self, next: &Row) -> Result<(), MessageError> {
+        let owner = self.owner().await?;
+        let Some(requester) = requester(&next.sender(), owner.as_deref()) else {
+            // An internal message runs for the owner: with none set it waits.
+            return Ok(());
+        };
+        let fresh_process = match self.last_requester(&next.session).await? {
+            Some(last) => rank(&requester, owner.as_deref()) > rank(&last, owner.as_deref()),
+            None => false,
+        };
+        let live = match self
+            .sessions
+            .ensure(
+                &next.session,
+                Demand {
+                    idle: true,
+                    fresh_process,
+                },
+            )
+            .await
+        {
+            Ok(live) => live,
+            Err(error) if error.is_transient() => {
+                self.note(&next.request_id, &error.to_string()).await?;
+                return Ok(());
+            }
+            Err(error) => {
+                self.settle(
+                    next,
+                    TurnOutcome::Failed {
+                        code: error.code.clone(),
+                        message: error.message.clone(),
+                    },
+                    TurnEnd::Failed,
+                    None,
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        let batch = self.batch(next).await?;
+        let text = if batch.is_empty() {
+            next.text.clone()
+        } else {
+            std::iter::once(next.text.as_str())
+                .chain(batch.iter().map(|row| row.text.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+        let reading = self.sessions.launcher().host().read(&live.pane).await?;
+        let compaction = match reading.and_then(|reading| reading.compaction) {
+            Some(mark) => Compaction::Marked(mark),
+            None => Compaction::Unobservable,
+        };
+        let conversation = live
+            .conversation
+            .clone()
+            .unwrap_or_else(|| format!("pane:{}", live.pane));
+        let composed = pane_context::compose(
+            &self.pool,
+            self.fleet.as_deref(),
+            PaneMessage {
+                conversation: &conversation,
+                kind: live.kind.instructions(),
+                message: &text,
+                compaction,
+            },
+        )
+        .await
+        .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE supervisor_messages SET state = 'handed', handed_text = ?, detail = NULL
+              WHERE request_id = ? AND state = 'accepted'",
+        )
+        .bind(&composed.text)
+        .bind(&next.request_id)
+        .execute(&mut *tx)
+        .await?;
+        for row in &batch {
+            sqlx::query(
+                "UPDATE supervisor_messages SET state = 'handed', joined = ?
+                  WHERE request_id = ? AND state = 'accepted'",
+            )
+            .bind(&next.request_id)
+            .bind(&row.request_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        let handover = self
+            .sessions
+            .launcher()
+            .host()
+            .hand_over(
+                &live.pane,
+                &next.request_id,
+                &composed.text,
+                live.conversation.as_deref(),
+            )
+            .await;
+        self.after_handover(next, &live, handover, requester, Some(&composed))
+            .await
+    }
+
+    /// The accepted internal messages batched with `next`: those of the same goal.
+    async fn batch(&self, next: &Row) -> Result<Vec<Row>, MessageError> {
+        let (Some(goal), "internal") = (&next.batch_key, next.sender_kind.as_str()) else {
+            return Ok(Vec::new());
+        };
+        Ok(sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM supervisor_messages
+              WHERE session = ? AND state = 'accepted' AND joined IS NULL
+                AND sender_kind = 'internal' AND batch_key = ? AND request_id != ?
+              ORDER BY seq"
+        ))
+        .bind(&next.session)
+        .bind(goal)
+        .bind(&next.request_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn note(&self, request_id: &str, detail: &str) -> Result<(), MessageError> {
+        sqlx::query("UPDATE supervisor_messages SET detail = ? WHERE request_id = ?")
+            .bind(detail)
+            .bind(request_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn after_handover(
+        &self,
+        leader: &Row,
+        live: &LivePane,
+        handover: Handover,
+        requester: Requester,
+        composed: Option<&pane_context::Composed>,
+    ) -> Result<(), MessageError> {
+        match handover {
+            Handover::Typed => {
+                self.open(leader, requester, false).await?;
+                if let Some(composed) = composed {
+                    pane_context::commit(&self.pool, composed)
+                        .await
+                        .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
+                }
+                Ok(())
+            }
+            Handover::Queued { reason } => self.note(&leader.request_id, &reason).await,
+            Handover::Refused { code, message } => {
+                let mut tx = self.pool.begin().await?;
+                sqlx::query(
+                    "UPDATE supervisor_messages
+                        SET state = 'accepted', handed_text = NULL, detail = ?
+                      WHERE request_id = ? AND state = 'handed'",
+                )
+                .bind(format!("{code}: {message}"))
+                .bind(&leader.request_id)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE supervisor_messages SET state = 'accepted', joined = NULL
+                      WHERE joined = ? AND state = 'handed'",
+                )
+                .bind(&leader.request_id)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(())
+            }
+            Handover::Unknown { code, message } => {
+                tracing::warn!(session = %live.session, request_id = %leader.request_id, code, message, "a supervisor message may have been typed; it is not handed over again");
+                self.settle(
+                    leader,
+                    TurnOutcome::Unknown {
+                        reason: Some(format!("{code}: {message}")),
+                    },
+                    TurnEnd::Unknown,
+                    None,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Marks `leader` typed and opens its turn. `resumes` reopens a turn a restart closed. A turn
+    /// that was opened before a crash cut off the rest is reopened the same way.
+    async fn open(
+        &self,
+        leader: &Row,
+        requester: Requester,
+        resumes: bool,
+    ) -> Result<(), MessageError> {
+        let origin = leader.origin()?;
+        let mut opened = self
+            .tools()
+            .open_turn(OpenTurn {
+                session: &leader.session,
+                request_id: &leader.request_id,
+                requester: requester.clone(),
+                adapter: origin.surface,
+                text: &leader.text,
+                resumes,
+            })
+            .await;
+        if !resumes
+            && matches!(&opened, Err(rejection) if rejection.code == PANE_TURN_SEEN)
+        {
+            opened = self
+                .tools()
+                .open_turn(OpenTurn {
+                    session: &leader.session,
+                    request_id: &leader.request_id,
+                    requester,
+                    adapter: origin.surface,
+                    text: &leader.text,
+                    resumes: true,
+                })
+                .await;
+        }
+        let detail = match opened {
+            Ok(_) => None,
+            Err(rejection) if rejection.code == PANE_TURN_OPEN => None,
+            // The message runs all the same; its tools refuse every call until a turn opens.
+            Err(rejection) => {
+                tracing::warn!(request_id = %leader.request_id, code = %rejection.code, message = %rejection.message, "a typed supervisor message has no turn");
+                Some(format!("{}: {}", rejection.code, rejection.message))
+            }
+        };
+        sqlx::query(&format!(
+            "UPDATE supervisor_messages
+                SET state = 'typed', typed_at = COALESCE(typed_at, {NOW}), detail = ?
+              WHERE (request_id = ? OR (joined = ? AND handed_text IS NULL))
+                AND state = 'handed'"
+        ))
+        .bind(detail)
+        .bind(&leader.request_id)
+        .bind(&leader.request_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Moves the open turn of `leader` on: asks again about a handed message, reads the result
+    /// of a typed one and watches its pane.
+    async fn follow(&self, leader: &Row) -> Result<(), MessageError> {
+        let session = self.sessions.load(&leader.session).await?;
+        let host = Arc::clone(self.sessions.launcher().host());
+        let Some(pane) = session.pane.clone() else {
+            return self
+                .settle(
+                    leader,
+                    TurnOutcome::Unknown {
+                        reason: Some("its pane is gone".to_owned()),
+                    },
+                    TurnEnd::PaneExited,
+                    None,
+                )
+                .await;
+        };
+        let live = LivePane {
+            session: session.session.clone(),
+            kind: session.kind,
+            pane: pane.clone(),
+            agent: session.current.agent.clone(),
+            conversation: session.conversation.clone(),
+            started: false,
+        };
+        if leader.state() == MessageState::Handed {
+            let owner = self.owner().await?;
+            let Some(requester) = requester(&leader.sender(), owner.as_deref()) else {
+                return Ok(());
+            };
+            let handed = leader.handed_text.clone().unwrap_or_else(|| leader.text.clone());
+            let handover = host
+                .hand_over(
+                    &pane,
+                    &leader.request_id,
+                    &handed,
+                    session.conversation.as_deref(),
+                )
+                .await;
+            return self
+                .after_handover(leader, &live, handover, requester, None)
+                .await;
+        }
+        let outcome = host.turn_result(&leader.request_id).await?;
+        if outcome.is_settled() {
+            let end = end_of(&outcome);
+            return self
+                .settle(leader, outcome, end, Some(&session.current.agent))
+                .await;
+        }
+        match host.read(&pane).await? {
+            None => {
+                self.sessions.launcher().pane_gone(&pane);
+                self.settle(
+                    leader,
+                    TurnOutcome::Unknown {
+                        reason: Some("its pane closed during the turn".to_owned()),
+                    },
+                    TurnEnd::PaneExited,
+                    None,
+                )
+                .await
+            }
+            Some(reading) if !reading.agent_alive() => {
+                self.settle(
+                    leader,
+                    TurnOutcome::Unknown {
+                        reason: Some("its agent left the pane during the turn".to_owned()),
+                    },
+                    TurnEnd::AgentExited,
+                    None,
+                )
+                .await
+            }
+            Some(_) => self.follow_steers(leader, &pane, &session).await,
+        }
+    }
+
+    /// Asks again about the steered messages of `leader` not typed yet.
+    async fn follow_steers(
+        &self,
+        leader: &Row,
+        pane: &str,
+        session: &SessionRow,
+    ) -> Result<(), MessageError> {
+        let waiting: Vec<Row> = sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM supervisor_messages
+              WHERE joined = ? AND state = 'handed' AND sender_kind != 'internal'
+              ORDER BY seq"
+        ))
+        .bind(&leader.request_id)
+        .fetch_all(&self.pool)
+        .await?;
+        for row in waiting {
+            let handover = self
+                .sessions
+                .launcher()
+                .host()
+                .steer(pane, &row.request_id, &row.text, session.conversation.as_deref())
+                .await;
+            self.after_steer(&row.request_id, handover).await?;
+        }
+        Ok(())
+    }
+
+    /// Settles a steered message alone, whose typing cannot be known.
+    async fn settle_alone(&self, request_id: &str, detail: &str) -> Result<(), MessageError> {
+        let Some(row) = self.row(request_id).await? else {
+            return Ok(());
+        };
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(&format!(
+            "UPDATE supervisor_messages SET state = 'uncertain', detail = ?, settled_at = {NOW}
+              WHERE request_id = ? AND state IN ('accepted', 'handed', 'typed')"
+        ))
+        .bind(detail)
+        .bind(request_id)
+        .execute(&mut *tx)
+        .await?;
+        let mut seen = HashSet::new();
+        let posted = post(&mut tx, &row, MessageState::Uncertain, None, Some(detail), &mut seen).await?;
+        tx.commit().await?;
+        self.after_commit(&row.session, posted).await
+    }
+
+    /// Ends the turn of `leader` with `outcome`: closes it, stores the result for it and every
+    /// message it shares the turn with, queues one reply per origin, settles their questions and
+    /// records the usage. Then the replies are posted.
+    async fn settle(
+        &self,
+        leader: &Row,
+        outcome: TurnOutcome,
+        end: TurnEnd,
+        harness: Option<&str>,
+    ) -> Result<(), MessageError> {
+        self.tools().close_turn(&leader.request_id, end).await?;
+        let state = match &outcome {
+            TurnOutcome::Finished { .. } => MessageState::Finished,
+            TurnOutcome::Failed { .. } => MessageState::Failed,
+            TurnOutcome::Stopped => MessageState::Cancelled,
+            TurnOutcome::Unknown { .. } | TurnOutcome::Running => MessageState::Uncertain,
+        };
+        let detail = match &outcome {
+            TurnOutcome::Unknown { reason } => reason.clone(),
+            TurnOutcome::Failed { code, message } => Some(format!("{code}: {message}")),
+            _ => None,
+        };
+        let result_json = serde_json::to_string(&outcome)
+            .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
+        let mut tx = self.pool.begin().await?;
+        let rows: Vec<Row> = sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM supervisor_messages
+              WHERE (request_id = ? OR joined = ?) AND state IN ('accepted', 'handed', 'typed')
+              ORDER BY seq"
+        ))
+        .bind(&leader.request_id)
+        .bind(&leader.request_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut seen = HashSet::new();
+        let mut posted = Vec::new();
+        for row in &rows {
+            // A steered message the pane never took is not part of the turn's outcome.
+            let row_state = if row.request_id != leader.request_id
+                && row.state() == MessageState::Handed
+                && row.sender_kind != "internal"
+            {
+                MessageState::Uncertain
+            } else {
+                state
+            };
+            let row_detail = if row_state == state {
+                detail.clone()
+            } else {
+                Some("it was not typed before the turn ended".to_owned())
+            };
+            sqlx::query(&format!(
+                "UPDATE supervisor_messages
+                    SET state = ?, result_json = ?, detail = COALESCE(?, detail),
+                        settled_at = {NOW}
+                  WHERE request_id = ?"
+            ))
+            .bind(row_state.as_str())
+            .bind(&result_json)
+            .bind(&row_detail)
+            .bind(&row.request_id)
+            .execute(&mut *tx)
+            .await?;
+            posted.extend(
+                post(
+                    &mut tx,
+                    row,
+                    row_state,
+                    Some(&outcome),
+                    row_detail.as_deref(),
+                    &mut seen,
+                )
+                .await?,
+            );
+            if row.sender_kind != "internal" {
+                let ended = match row_state {
+                    MessageState::Finished => TurnEnded::Completed,
+                    MessageState::Cancelled => TurnEnded::Stopped,
+                    _ => TurnEnded::Cut,
+                };
+                let origin = row.origin()?;
+                questions::settle_turn(&mut tx, origin.surface.as_str(), &row.request_id, ended)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        if let (TurnOutcome::Finished { usage, .. }, Some(harness)) = (&outcome, harness) {
+            crate::supervisor::usage_limits::record_turn(
+                &self.pool,
+                &leader.request_id,
+                leader.batch_key.as_deref(),
+                harness,
+                *usage,
+            )
+            .await
+            .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
+        }
+        self.after_commit(&leader.session, posted).await
+    }
+
+    /// Posts the messenger replies just queued, then the app replies of `session`.
+    async fn after_commit(
+        &self,
+        session: &str,
+        posted: Vec<(i64, SessionKey)>,
+    ) -> Result<(), MessageError> {
+        for (outbox_id, key) in posted {
+            // A post that fails stays in the outbox, whose retry sends it once.
+            crate::chat::reply::post_queued(&self.pool, outbox_id, &key).await;
+        }
+        self.deliver_pending(session).await?;
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// Hands the settled app replies of `session` to the subscribers and marks them posted.
+    async fn deliver_pending(&self, session: &str) -> Result<(), MessageError> {
+        let pending: Vec<Row> = sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM supervisor_messages
+              WHERE session = ? AND post_state = 'pending'
+                AND state IN ('finished', 'failed', 'uncertain', 'cancelled')
+              ORDER BY seq"
+        ))
+        .bind(session)
+        .fetch_all(&self.pool)
+        .await?;
+        for row in pending {
+            let message = self.view(&row).await?;
+            let delivery = Delivery {
+                request_id: message.request_id,
+                session: message.session,
+                origin: message.origin,
+                state: message.state,
+                reply: message.reply.unwrap_or_default(),
+            };
+            // No subscriber now is no loss: a surface reads the stored reply by its request id.
+            if self.results.send(delivery).is_err() {
+                tracing::debug!(request_id = %row.request_id, "no app surface listens; the reply stays readable by its request id");
+            }
+            sqlx::query(
+                "UPDATE supervisor_messages SET post_state = 'posted'
+                  WHERE request_id = ? AND post_state = 'pending'",
+            )
+            .bind(&row.request_id)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+/// The requester a message's turn runs for. Internal messages run for the owner; `None` when
+/// none is set.
+fn requester(sender: &Sender, owner: Option<&str>) -> Option<Requester> {
+    match sender {
+        Sender::Owner(principal) | Sender::Person(principal) => {
+            Some(Requester::Person(principal.clone()))
+        }
+        Sender::Webhook(source) => Some(Requester::Webhook(source.clone())),
+        Sender::Internal(_) => owner.map(|owner| Requester::Person(owner.to_owned())),
+    }
+}
+
+fn end_of(outcome: &TurnOutcome) -> TurnEnd {
+    match outcome {
+        TurnOutcome::Finished { .. } => TurnEnd::Completed,
+        TurnOutcome::Failed { .. } => TurnEnd::Failed,
+        TurnOutcome::Stopped => TurnEnd::Stopped,
+        TurnOutcome::Running | TurnOutcome::Unknown { .. } => TurnEnd::Unknown,
+    }
+}
+
+/// Queues the reply of `row` in the same transaction as its result: a messenger origin through
+/// the chat outbox (returned, to post after the commit), an app origin as pending. A place already
+/// in `seen` gets no second reply of the same turn.
+async fn post(
+    conn: &mut SqliteConnection,
+    row: &Row,
+    state: MessageState,
+    outcome: Option<&TurnOutcome>,
+    detail: Option<&str>,
+    seen: &mut HashSet<String>,
+) -> Result<Option<(i64, SessionKey)>, MessageError> {
+    let origin = row.origin()?;
+    if matches!(origin.reply, Reply::Silent) {
+        return Ok(None);
+    }
+    if !seen.insert(row.origin_address.clone()) {
+        sqlx::query("UPDATE supervisor_messages SET post_state = 'merged' WHERE request_id = ?")
+            .bind(&row.request_id)
+            .execute(&mut *conn)
+            .await?;
+        return Ok(None);
+    }
+    let Reply::Messenger { session } = origin.reply else {
+        sqlx::query("UPDATE supervisor_messages SET post_state = 'pending' WHERE request_id = ?")
+            .bind(&row.request_id)
+            .execute(&mut *conn)
+            .await?;
+        return Ok(None);
+    };
+    let text = reply_text(state, outcome, detail);
+    let outbox_id = crate::chat::reply::enqueue(&mut *conn, &session, &text, true)
+        .await
+        .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
+    sqlx::query(
+        "UPDATE supervisor_messages SET post_state = 'posted', outbox_id = ? WHERE request_id = ?",
+    )
+    .bind(outbox_id)
+    .bind(&row.request_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(Some((outbox_id, session)))
+}
+
