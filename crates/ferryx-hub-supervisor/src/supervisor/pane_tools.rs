@@ -13,7 +13,7 @@
 //!   record is the reply record. Between turns every call is refused. A turn a previous hub left
 //!   open is closed as unknown when the next one starts, and reopened only on evidence that the
 //!   message still runs ([`OpenTurn::resumes`]).
-//! - **Grants.** Decided at each call from the requester ([`PaneTools::grants`]): the owner gets
+//! - **Grants.** Decided at each call from the requester ([`PaneTools::authorize`]): the owner gets
 //!   every tool; another person admitted now gets [`MEMBER_TOOLS`] for the work of this session;
 //!   webhook text gets none; a person no longer admitted gets a refusal. The supervisor never
 //!   approves for itself ([`PaneWorkTools`]).
@@ -500,9 +500,37 @@ impl PaneTools {
         Ok((closed, tools))
     }
 
-    /// The tools the live turn `turn` of `scope` may call now, from its requester's rights at
-    /// this moment. On standby the turn ends as lease lost and nothing is granted.
-    pub(crate) async fn grants(
+    /// The end of `session` (its channel was removed, its owner closed it): its turn ends as
+    /// `end`, and its credential is unbound first, then deleted with its file, so it is in
+    /// effect nowhere, also not after a hub restart.
+    pub async fn retire(
+        &self,
+        session: &str,
+        end: TurnEnd,
+    ) -> Result<Option<ClosedTurn>, WorkToolRejection> {
+        let scope = session_scope(session);
+        self.registry.unbind(|bound| *bound == scope);
+        let closed = self.close_session(session, end).await?;
+        sqlx::query("DELETE FROM supervisor_pane_credentials WHERE session = ?")
+            .bind(session)
+            .execute(&self.pool)
+            .await
+            .map_err(store)?;
+        let file = self.credential_file(&scope);
+        crate::running_bot::spawn_blocking(move || match std::fs::remove_file(&file) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        })
+        .await
+        .map_err(|error| WorkToolRejection::new(PANE_CREDENTIAL_WRITE, &error.to_string()))?
+        .map_err(|error| WorkToolRejection::new(PANE_CREDENTIAL_WRITE, &error.to_string()))?;
+        Ok(closed)
+    }
+
+    /// Authorizes a call of the live turn `turn` of `scope`: the tools it may call now, from its
+    /// requester's rights at this moment. On standby it ends the turn as lease lost and grants
+    /// nothing.
+    pub(crate) async fn authorize(
         &self,
         scope: &ConversationScope,
         turn: u64,
@@ -653,7 +681,7 @@ pub async fn work_origin(
 /// The work tools of pane session scopes. It serves only the live turn of the scope's session,
 /// refuses work of another session and a supervisor approving for itself, and passes the rest
 /// to the owner conversation's tools ([`AppWorkTools`]) with the turn's channel. Who may call
-/// which tool is decided before ([`PaneTools::grants`]).
+/// which tool is decided before ([`PaneTools::authorize`]).
 pub struct PaneWorkTools {
     pool: SqlitePool,
     runtime: Arc<SupervisorRuntime>,

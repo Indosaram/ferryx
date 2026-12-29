@@ -210,7 +210,7 @@ pub enum Grants {
     /// Tool names of [`TOOLS`].
     Only(Vec<&'static str>),
     /// Those of the person whose message the turn answers, decided again at each call
-    /// ([`PaneTools::grants`]).
+    /// ([`PaneTools::authorize`]).
     Requester,
 }
 
@@ -478,7 +478,7 @@ impl Registry {
                     )
                 })?;
                 panes
-                    .grants(&binding.scope, live.turn)
+                    .authorize(&binding.scope, live.turn)
                     .await
                     .map_err(refused)?
             }

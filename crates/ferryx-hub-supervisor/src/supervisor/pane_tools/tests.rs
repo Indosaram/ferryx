@@ -543,3 +543,83 @@ async fn the_supervisor_never_approves_for_itself() {
     .unwrap_err();
     assert_eq!(unnamed.code, PANE_SELF_APPROVAL);
 }
+
+#[tokio::test]
+async fn a_turn_without_a_known_requester_is_granted_nothing() {
+    let root = root();
+    let hub = hub_on(&owned_pool().await, &root.0).await;
+    let secret = credential(&hub.tools.issue("default").await.unwrap());
+    let scope = session_scope("default");
+    let channel = OwnerChannel {
+        channel_key: std::borrow::Cow::Owned(scope.channel_key.clone()),
+        adapter: ChannelProvider::DESKTOP,
+        owner_authored: true,
+    };
+    let guard = AppTurnGuard::begin_on(hub.tools.runtime.turns(), channel, "req-1", "hello");
+    hub.registry.begin_turn(&scope, guard.token(), Grants::Requester);
+    let refused = call(&hub, &secret, None, Value::Null).await.unwrap_err();
+    assert_eq!(refused.code, PANE_NO_TURN);
+    drop(guard);
+}
+
+#[tokio::test]
+async fn a_retired_session_keeps_no_credential_also_after_a_restart() {
+    let root = root();
+    let pool = owned_pool().await;
+    let hub = hub_on(&pool, &root.0).await;
+    let issued = hub.tools.issue("slack:T1:C1").await.unwrap();
+    let secret = credential(&issued);
+    hub.tools
+        .open_turn(opened("slack:T1:C1", "req-1", member()))
+        .await
+        .unwrap();
+    let closed = hub
+        .tools
+        .retire("slack:T1:C1", TurnEnd::Stopped)
+        .await
+        .unwrap();
+    assert_eq!(closed.map(|closed| closed.end), Some(TurnEnd::Stopped));
+    let file = issued.mcp[0].args[2].clone();
+    assert!(!Path::new(&file).exists());
+    let refused = call(&hub, &secret, None, Value::Null).await.unwrap_err();
+    assert_eq!(refused.code, "UNAUTHORIZED");
+    let restarted = hub_on(&pool, &root.0).await;
+    let after_restart = call(&restarted, &secret, None, Value::Null)
+        .await
+        .unwrap_err();
+    assert_eq!(after_restart.code, "UNAUTHORIZED");
+    let reopened = restarted
+        .tools
+        .open_turn(opened("slack:T1:C1", "req-2", member()))
+        .await
+        .unwrap_err();
+    assert_eq!(reopened.code, PANE_SESSION_UNKNOWN);
+}
+
+#[tokio::test]
+async fn a_refused_submit_names_no_work() {
+    let root = root();
+    let hub = hub_on(&owned_pool().await, &root.0).await;
+    let secret = credential(&hub.tools.issue("default").await.unwrap());
+    hub.tools
+        .open_turn(opened("default", "req-1", owner()))
+        .await
+        .unwrap();
+    let refused = call(
+        &hub,
+        &secret,
+        Some("supervisor_submit"),
+        json!({"title": "Write result.txt",
+            "requirements": ["result.txt contains READY | check: command [\"cargo\",\"test\"]"],
+            "project": "no-such-project"}),
+    )
+    .await;
+    if let Ok(answer) = &refused {
+        assert!(answer.pointer("/receipt/goal_id").is_none(), "{answer}");
+    }
+    let recorded: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_pane_work")
+        .fetch_one(&hub.pool)
+        .await
+        .unwrap();
+    assert_eq!(recorded, 0);
+}
