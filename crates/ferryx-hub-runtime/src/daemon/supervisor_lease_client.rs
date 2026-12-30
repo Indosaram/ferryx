@@ -2213,6 +2213,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
             .await
         {
             Some(stored) if stored.id == recorded => {
+                tracing::debug!(checkpoint = %recorded, elapsed = ?now.elapsed(), "the recorded checkpoint was pulled");
                 *self.sync_retry.lock() = None;
                 self.checkpoints.set_local(Some(stored));
                 true
@@ -2221,6 +2222,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                 // The window opens when the pull gave up, not when it began: a pull that ran
                 // longer than the window must not be repeated at once.
                 let failed_at = tokio::time::Instant::now();
+                tracing::debug!(checkpoint = %recorded, elapsed = ?(failed_at - now), "the recorded checkpoint was not pulled");
                 *self.sync_retry.lock() = Some((recorded, failed_at + RECORDED_SYNC_RETRY));
                 false
             }

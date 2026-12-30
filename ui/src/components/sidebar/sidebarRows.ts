@@ -7,6 +7,7 @@ import type { RegisteredProject } from "../../lib/tauri";
 import type { HostPlatform } from "../../lib/platform";
 import type { RunTarget as ProjectTarget } from "../../lib/scopedContracts";
 import type { Worktree } from "../../lib/types";
+import { MACHINE_STATE_LABELS } from "../../lib/machineStatus";
 import { resolveWorktreeOwnerId } from "../../lib/worktreeOwnership";
 import { deduplicateSidebarProjects } from "./sidebarDedup";
 import type { SidebarLabelContext } from "./sidebarLabels";
@@ -20,6 +21,8 @@ export type SidebarRowsInput = SidebarLabelContext & {
   /** Read once per build; the caller rebuilds when reachability changes. */
   readonly reachability: (hostId: string) => PairedHostReachabilityView;
   readonly route?: (hostId: string) => PairedHostRouteView;
+  /** Whether an SSH host stopped answering. Read once per build, like `reachability`. */
+  readonly sshOffline?: (hostId: string) => boolean;
   readonly hostPlatformFor?: (target: ProjectTarget) => HostPlatform | null;
   readonly protectedWorkspaceIds?: ReadonlySet<string>;
 };
@@ -331,10 +334,12 @@ export function groupWorktreesByProject(input: SidebarRowsInput) {
               : state === "online" || host?.online === true ? "online" : "checking",
         };
       } else if (target?.kind === "ssh") {
+        const isOffline = input.sshOffline?.(target.hostId) === true;
         bucket[i] = {
           ...row,
+          ...(isOffline ? { stale: true, offline: true, opensWhileOffline: true, hostSummary: MACHINE_STATE_LABELS.offline } : {}),
           hostPlatform: input.hostPlatformFor?.(target) ?? row.hostPlatform ?? null,
-          hostConnectivity: isStale || row.offline ? "offline" : "ssh",
+          hostConnectivity: isOffline || isStale || row.offline ? "offline" : "ssh",
         };
       } else {
         if (row.hostPlatform !== undefined || row.hostConnectivity !== undefined) {

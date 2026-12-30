@@ -27,10 +27,26 @@ pub struct PairedRecoveryOutcome {
     pub generation: Option<u64>,
     pub state: String,
     pub blocked_reason: Option<String>,
+    /// Who controls the pane, when the host named them in its `CONTROL_CONFLICT` refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    /// The host announced that a user may take the pane over from its holder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takeover: bool,
+    /// When the holder's user took the pane; 0 for a holder that attached by itself, none from an
+    /// older owner that does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_generation: Option<u64>,
     pub exit_code: Option<i32>,
 }
 
 impl PairedRecoveryOutcome {
+    /// Whether another device controls the pane, so its host refused this one. The desktop's
+    /// `isOpenElsewhere` follows the same rule.
+    pub fn held_elsewhere(&self) -> bool {
+        self.blocked_reason.as_deref() == Some("CONTROL_CONFLICT")
+    }
+
     /// This outcome in the connection terms SSH panes report.
     pub fn connection(
         &self,
@@ -46,10 +62,7 @@ impl PairedRecoveryOutcome {
         {
             return (
                 RemoteConnectionState::Expired,
-                Some(RemoteFailure {
-                    kind: RemoteFailureKind::Expired,
-                    message: reason.into(),
-                }),
+                Some(RemoteFailure::new(RemoteFailureKind::Expired, reason)),
             );
         }
         let state = match self.state.as_str() {
@@ -65,6 +78,9 @@ impl PairedRecoveryOutcome {
         let failure = reason.map(|message| RemoteFailure {
             kind: RemoteFailureKind::Disconnected,
             message,
+            holder: self.holder.clone(),
+            takeover: self.takeover,
+            taken_generation: self.taken_generation,
         });
         (state, failure)
     }
@@ -77,6 +93,38 @@ pub struct PairedSessionStatus {
     pub state: super::remote::RemoteConnectionState,
     pub generation: u64,
     pub failure: Option<super::remote::RemoteFailure>,
+    /// Set when the target restored the pane under a new session: the client moves it there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<PairedReplacement>,
+    /// Set when the target owns this pane and runs nothing for it: the pane ended there, and no
+    /// client may resume it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_on_target: Option<TargetPaneEnd>,
+    /// Set when the target still lists the pane but could not restore it, with the reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuity: Option<crate::daemon::protocol::PaneContinuity>,
+}
+
+/// What a target that restores its panes recorded about one it no longer has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TargetPaneEnd {
+    /// The session's exit is on record.
+    Ended,
+    /// The target's records hold the pane as closed.
+    Closed,
+}
+
+/// The paired proxy that now serves a pane whose target session was replaced.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedReplacement {
+    pub session_id: String,
+    /// The target daemon's epoch, which a proxy pane is bound to.
+    pub daemon_epoch: String,
+    pub incarnation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuity: Option<crate::daemon::protocol::PaneContinuity>,
 }
 
 impl PairedSessionStatus {
@@ -85,10 +133,13 @@ impl PairedSessionStatus {
         Self {
             state: super::remote::RemoteConnectionState::Disconnected,
             generation: 0,
-            failure: Some(super::remote::RemoteFailure {
-                kind: super::remote::RemoteFailureKind::Disconnected,
-                message: "OWNER_UNAVAILABLE".into(),
-            }),
+            failure: Some(super::remote::RemoteFailure::new(
+                super::remote::RemoteFailureKind::Disconnected,
+                "OWNER_UNAVAILABLE",
+            )),
+            replacement: None,
+            ended_on_target: None,
+            continuity: None,
         }
     }
 }
@@ -114,6 +165,9 @@ impl From<&PairedRecoveryOutcome> for PairedSessionStatus {
             state,
             generation: outcome.generation.unwrap_or(0),
             failure,
+            replacement: None,
+            ended_on_target: None,
+            continuity: None,
         }
     }
 }

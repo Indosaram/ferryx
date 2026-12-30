@@ -4,6 +4,8 @@ import { safeRandomUUID } from "./uuid";
 import type { SpawnTerminalRequest, SpawnTerminalResult } from "./tauri";
 import type { StructuredIpcError, TerminalSession } from "./types";
 import { isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "./remoteProject";
+import { isOpenElsewhere } from "./recoveryReasonCopy";
+import { closeHeldTerminal, closeUnusedSession } from "./unusedSession";
 
 type RebindAction = {
   type: "REBIND_SESSION_BACKEND";
@@ -21,10 +23,31 @@ export type ShellReplacementDependencies = {
   spawn?: typeof spawnTerminalDetailed;
   close?: (backendSessionId: string) => Promise<void>;
   persist?: (result: SpawnTerminalResult, localSession: TerminalSession) => void | Promise<void>;
+  /** Closes the stopped terminal that a restarted SSH pane had last. */
+  closeHeld?: typeof closeHeldTerminal;
   createRequestId?: () => string;
+  /** Attaches to the terminal the pane should show instead of a new shell; null when there is none. */
+  adopt?: (pane: TerminalSession, claim: (backendSessionId: string) => boolean) => Promise<SpawnTerminalResult | null>;
 };
 
+/** Closes the shell of a replacement that did not take over, unless it was adopted meanwhile. */
+function closeUntakenShell(spawned: SpawnTerminalResult, place: TerminalSession, dependencies: ShellReplacementDependencies): Promise<void> {
+  return closeUnusedSession(spawned.sessionId, {
+    place,
+    getSessions: dependencies.getSessions,
+    close: dependencies.close ?? closeTerminal,
+  });
+}
+
 const inFlightReplacements = new Map<string, Promise<SpawnTerminalResult>>();
+/** Running terminals that a replacement is attaching to, so that two panes never take the same one. */
+const adopting = new Set<string>();
+
+/** Whether an SSH pane holds no terminal, so that one may run which it does not know. */
+function mayHaveUnknownTerminal(session: TerminalSession): boolean {
+  return isRemoteWorkspaceId(session.workspaceId) &&
+    (session.backendSessionId === null || isStandbyBackendSessionId(session.backendSessionId));
+}
 
 function invalidReplacement(message: string): StructuredIpcError {
   return { code: "AGENT_RESUME_INVALID", message };
@@ -76,7 +99,8 @@ function hasConfirmedGoneBackend(session: TerminalSession): boolean {
 
 function isEscapableSshSession(session: TerminalSession): boolean {
   if (hasConfirmedGoneBackend(session)) return true;
-  if (session.recoveryState?.phase === "blocked") return false;
+  // Replacing a pane closes its old session, which another device may be using.
+  if (session.recoveryState?.phase === "blocked" || isOpenElsewhere(session)) return false;
   if (session.backendSessionId === null) return true;
   if (session.remoteConnectionState === "connected") return false;
   return (
@@ -145,19 +169,19 @@ export function replaceExitedShellSession(
   const attempt = (async () => {
     const initial = dependencies.getSessions()[localSessionId];
     let spawned: SpawnTerminalResult | null = null;
+    const claimed = new Set<string>();
+    const claim = (id: string) => {
+      if (adopting.has(id)) return false;
+      adopting.add(id);
+      claimed.add(id);
+      return true;
+    };
     try {
       const shouldBlockAgent = Boolean(initial?.agentType && !options?.clearAgent);
       const pairedStartup = isPairedWorkspaceId(initial?.workspaceId) && initial ? resolvePairedStartup(initial.workspaceId) : null;
       if (shouldBlockAgent || !isReplaceableShellSession(initial, options)) {
         throw invalidReplacement("Terminal session cannot be replaced with a new shell");
       }
-      spawned = await (dependencies.spawn ?? spawnTerminalDetailed)({
-        workspaceId: initial.workspaceId,
-        worktree: initial.worktree,
-        cwd: initial.cwd,
-        clientRequestId: (dependencies.createRequestId ?? (() => `shell-replacement-${safeRandomUUID()}`))(),
-        startup: pairedStartup,
-      });
       const requireCurrent = (): TerminalSession => {
         const current = dependencies.getSessions()[localSessionId];
         const shouldBlockCurrentAgent = Boolean(current?.agentType && !options?.clearAgent);
@@ -166,22 +190,37 @@ export function replaceExitedShellSession(
         }
         return current;
       };
+      const adopted = dependencies.adopt && mayHaveUnknownTerminal(initial)
+        ? await dependencies.adopt(initial, claim)
+        : null;
+      // The pane may have changed while the machine was asked.
+      requireCurrent();
+      const result = adopted ?? (spawned = await (dependencies.spawn ?? spawnTerminalDetailed)({
+        workspaceId: initial.workspaceId,
+        worktree: initial.worktree,
+        cwd: initial.cwd,
+        clientRequestId: (dependencies.createRequestId ?? (() => `shell-replacement-${safeRandomUUID()}`))(),
+        startup: pairedStartup,
+      }));
       let current = requireCurrent();
-      await dependencies.persist?.(spawned, current);
+      await dependencies.persist?.(result, current);
       current = requireCurrent();
       dependencies.dispatch({
         type: "REBIND_SESSION_BACKEND",
         sessionId: localSessionId,
-        backendSessionId: spawned.sessionId,
-        cwd: spawned.session.cwd ?? current.cwd,
-        daemonEpoch: spawned.daemonEpoch,
-        ...(spawned.session.incarnation != null ? { incarnation: spawned.session.incarnation } : {}),
+        backendSessionId: result.sessionId,
+        cwd: result.session.cwd ?? current.cwd,
+        daemonEpoch: result.daemonEpoch,
+        ...(result.session.incarnation != null ? { incarnation: result.session.incarnation } : {}),
         clearAgent: options?.clearAgent,
       });
-      return spawned;
+      return result;
     } catch (error) {
-      if (spawned) await (dependencies.close ?? closeTerminal)(spawned.sessionId).catch(() => undefined);
+      // An adopted terminal was running before this attempt, so only a new shell is closed.
+      if (spawned) await closeUntakenShell(spawned, initial, dependencies);
       throw toIpcError(error);
+    } finally {
+      for (const id of claimed) adopting.delete(id);
     }
   })();
 
@@ -190,6 +229,12 @@ export function replaceExitedShellSession(
     if (inFlightReplacements.get(localSessionId) === attempt) inFlightReplacements.delete(localSessionId);
   }).catch(() => undefined);
   return attempt;
+}
+
+/** Settles once every new shell now being opened in one of these panes took its place or failed; null when none is. */
+export function shellReplacementsSettled(localSessionIds: readonly string[]): Promise<unknown> | null {
+  const attempts = localSessionIds.flatMap((id) => inFlightReplacements.get(id) ?? []);
+  return attempts.length > 0 ? Promise.allSettled(attempts) : null;
 }
 
 export function clearShellReplacementInflightForTests(): void {
@@ -229,6 +274,14 @@ export function restartPaneSession(
     }
 
     const previousBackendSessionId = initial.backendSessionId;
+    const close = dependencies.close ?? closeTerminal;
+    const closePrevious = async () => {
+      if (mayHaveUnknownTerminal(initial)) {
+        await (dependencies.closeHeld ?? closeHeldTerminal)(initial, dependencies.getSessions, close).catch(() => undefined);
+      } else if (previousBackendSessionId) {
+        await close(previousBackendSessionId).catch(() => undefined);
+      }
+    };
     let spawned: SpawnTerminalResult | null = null;
     try {
       const clearAgent = options?.clearAgent === true;
@@ -238,9 +291,7 @@ export function restartPaneSession(
       // A backend that is already gone fails here harmlessly - the daemon prunes dead ownership
       // when it admits the spawn.
       const continuesOwnConversation = options?.startup?.kind === "agentResume";
-      if (continuesOwnConversation && previousBackendSessionId) {
-        await (dependencies.close ?? closeTerminal)(previousBackendSessionId).catch(() => undefined);
-      }
+      if (continuesOwnConversation) await closePrevious();
       spawned = await (dependencies.spawn ?? spawnTerminalDetailed)({
         workspaceId: initial.workspaceId,
         worktree: initial.worktree,
@@ -272,15 +323,13 @@ export function restartPaneSession(
     } catch (error) {
       // Retire only a replacement that never took over. After a resume the original process is
       // already gone, so the pane stays on its inline restart error and Retry spawns a fresh one.
-      if (spawned) await (dependencies.close ?? closeTerminal)(spawned.sessionId).catch(() => undefined);
+      if (spawned) await closeUntakenShell(spawned, initial, dependencies);
       throw toIpcError(error);
     }
 
     // The replacement owns the pane now; retire the old process only after the rebind landed.
     // A resume restart already retired it, because the conversation could not have two owners.
-    if (previousBackendSessionId && options?.startup?.kind !== "agentResume") {
-      await (dependencies.close ?? closeTerminal)(previousBackendSessionId).catch(() => undefined);
-    }
+    if (options?.startup?.kind !== "agentResume") await closePrevious();
     return spawned;
   })();
 

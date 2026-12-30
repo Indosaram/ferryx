@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import {
   RemoteTerminal,
@@ -11,6 +11,7 @@ import {
   PATH_FAILURE_SKIP_MS,
   terminalOutcomeCopy,
 } from "./RemoteTerminal";
+import { TerminalLineDrafts } from "./terminalLineDrafts";
 import { TunnelError } from "./attachTunnel";
 import { registerRelayE2E } from "./relayE2E";
 import { REMOTE_TERMINAL_FRAME_PREFIX, REMOTE_TERMINAL_FRAME_TERMINATOR } from "./remoteTerminalFrames";
@@ -1055,6 +1056,22 @@ describe("remote terminal grid contract", () => {
     expect(paths.slice(1).every((path) => !path.includes("takeover=1"))).toBe(true);
   });
 
+  it("redials with the usual backoff while the machine cannot say what became of the session", async () => {
+    vi.useFakeTimers();
+    const dial = deferredDials();
+    render(<RemoteTerminal sessionId="stopping" token="token" daemonEpoch="7"
+      isAccountSession createWebSocket={dial.createWebSocket} />);
+    let expected = 1;
+    for (const delay of [1000, 2000]) {
+      await act(async () => { dial.fail(new TunnelError("MACHINE_SERVICE_UNAVAILABLE", "refused", 503)); });
+      expect(outcomeBannerText()).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(delay - 1); });
+      expect(dial.dialed).toBe(expected);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(dial.dialed).toBe(++expected);
+    }
+  });
+
   it("spends the takeover flag on the dial it arms and never repeats it", () => {
     vi.useFakeTimers();
     const onTakeoverConsumed = vi.fn();
@@ -1854,6 +1871,38 @@ describe("remote terminal grid contract", () => {
     // Then: the new session starts with an empty line and no latched modifier.
     expect((screen.getByTestId("remote-terminal-line-input") as HTMLTextAreaElement).value).toBe("");
     expect(screen.getByRole("button", { name: "Ctrl" })).toHaveAttribute("data-state", "off");
+  });
+
+  it.each([
+    ["an empty line", "", "git push --dry-run"],
+    ["a line already typed there", "ls", "ls"],
+  ])("moves a held line onto %s without joining or sending it", (_onto, typed, shown) => {
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    localStorage.setItem(REMOTE_TERMINAL_INPUT_MODE_STORAGE_KEY, "line");
+    onTestFinished(() => localStorage.removeItem(REMOTE_TERMINAL_INPUT_MODE_STORAGE_KEY));
+    const lineDrafts = new TerminalLineDrafts("host");
+    const terminal = (sessionId: string) =>
+      <RemoteTerminal key={sessionId} sessionId={sessionId} token="token-abc" lineDrafts={lineDrafts} />;
+    const line = () => screen.getByTestId("remote-terminal-line-input");
+    const view = render(terminal("lost"));
+    fireEvent.change(line(), { target: { value: "git push --dry-run" } });
+
+    view.rerender(terminal("other"));
+    expect(line()).toHaveValue("");
+
+    // The replacement can be on screen before the move.
+    view.rerender(terminal("replacement"));
+    establishReady();
+    fireEvent.change(line(), { target: { value: typed } });
+    act(() => lineDrafts.move("lost", "replacement"));
+    expect(line()).toHaveValue(shown);
+    expect(lineDrafts.read("lost")).toBe("");
+    expect(MockWebSocket.instances.flatMap((instance) => instance.send.mock.calls)
+      .filter(([data]) => typeof data !== "string")).toEqual([]);
+
+    // Only the user sends it, and only what the field shows.
+    fireEvent.submit(screen.getByTestId("remote-terminal-line-form"));
+    expect(socket().send.mock.calls).toContainEqual([new TextEncoder().encode(`${shown}\r`)]);
   });
 
   it("renders and clears a local preedit overlay while composing", () => {
@@ -4410,5 +4459,66 @@ describe("sequenced input, multi-route attach and redaction", () => {
     expect(logged).not.toContain("#frag");
     expect(logged).toContain("wss://relay.example.com/t");
     expect(document.body.textContent).not.toContain("SECRET123");
+  });
+});
+
+describe("remote terminal on a host that restores its panes", () => {
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  const gone = () => new TunnelError("SESSION_EXPIRED", "gone", 410);
+
+  function renderDial(restoring: boolean, ownerRestoresPanes = true) {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const dial = deferredDials();
+    const onOwnerLost = vi.fn();
+    render(
+      <RemoteTerminal sessionId="lost" token="token" daemonEpoch="7" isAccountSession createWebSocket={dial.createWebSocket}
+        ownerRestoresPanes={ownerRestoresPanes} restoring={restoring} onOwnerLost={onOwnerLost} />,
+    );
+    const refuse = () => act(async () => {
+      dial.fail(gone());
+      // Past every early backoff step, short of the handshake timeout of the next dial.
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    return { dial, onOwnerLost, refuse };
+  }
+
+  it("asks again after the first gone answer and reports the loss on the second", async () => {
+    const { dial, onOwnerLost, refuse } = renderDial(false);
+
+    await refuse();
+    expect(onOwnerLost).toHaveBeenCalledWith("lost");
+    expect(screen.queryByTestId("remote-terminal-outcome")).toBeNull();
+    expect(dial.dialed).toBe(2);
+
+    await refuse();
+    expect(screen.getByTestId("remote-terminal-outcome")).toBeInTheDocument();
+    expect(dial.dialed).toBe(2);
+  });
+
+  it("keeps redialling while the host is restoring the session", async () => {
+    const { dial, refuse } = renderDial(true);
+
+    await refuse();
+    await refuse();
+    await refuse();
+
+    expect(screen.queryByTestId("remote-terminal-outcome")).toBeNull();
+    expect(dial.dialed).toBe(4);
+  });
+
+  it("reports the loss at once on a host without the capability", async () => {
+    const { dial, onOwnerLost, refuse } = renderDial(false, false);
+
+    await refuse();
+
+    expect(screen.getByTestId("remote-terminal-outcome")).toBeInTheDocument();
+    expect(onOwnerLost).not.toHaveBeenCalled();
+    expect(dial.dialed).toBe(1);
   });
 });

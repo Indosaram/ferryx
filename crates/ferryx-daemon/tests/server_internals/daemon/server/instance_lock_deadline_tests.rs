@@ -473,9 +473,11 @@ async fn paired_retry_for_a_session_retained_on_the_predecessor_is_answered_by_i
                         DaemonRequest::RetryPairedSession {
                             daemon_epoch,
                             incarnation,
+                            takeover,
                             ..
                         } => {
                             assert_eq!((daemon_epoch.as_str(), incarnation.as_str()), ("7", "inc"));
+                            assert!(takeover, "the pane's owner gets the takeover");
                             DaemonResponse::RetryPairedSessionResult {
                                 admitted: true,
                                 owner_unavailable: false,
@@ -538,6 +540,7 @@ async fn paired_retry_for_a_session_retained_on_the_predecessor_is_answered_by_i
         backend_session_id: session_id.clone(),
         daemon_epoch: "7".into(),
         incarnation: "inc".into(),
+        takeover: true,
     })
     .unwrap();
     req.push('\n');
@@ -770,6 +773,7 @@ async fn regression_daemon_remote_spawn_8_retry_remote_session_preserves_structu
             created_at_unix_ms: None,
             lineage: None,
             spawned_agent: None,
+            continuity_not_saved: false,
             machine_session: None,
             client_request_id: "retry-local-validation".into(),
             workspace_id: missing_project.clone(),

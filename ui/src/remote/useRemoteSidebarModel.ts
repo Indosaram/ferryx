@@ -69,7 +69,7 @@ function unconnected(machine: RemoteSidebarMachine, previous: Settled | undefine
   return model ? { state: "disconnected", model, error: null } : { state: "loading", model: null, error: null };
 }
 
-function frameOf(frame: unknown): Record<string, unknown> | null {
+export function frameOf(frame: unknown): Record<string, unknown> | null {
   let value = frame;
   if (typeof frame === "string") {
     try {
@@ -87,11 +87,11 @@ function frameOf(frame: unknown): Record<string, unknown> | null {
  * have missed one, which the shared boundary decoder names. A model rebuilt from the inventory
  * also goes stale on any inventory change.
  */
-function wantsRefetch(frame: unknown, source: SidebarModel["source"] | null): boolean {
+function wantsRefetch(frame: unknown, model: SidebarModel | null): boolean {
   const event = frameOf(frame);
   if (event?.type === SIDEBAR_CHANGED_FRAME) return true;
   if (event?.type !== "inventoryInvalidated") return false;
-  return isResyncBoundaryFrame(event) || source === "inventory";
+  return isResyncBoundaryFrame(event) || model?.source === "inventory" || model?.live === false;
 }
 
 function settle(previous: Settled | undefined, result: RemoteSidebarResult): Settled {
@@ -307,7 +307,12 @@ export function useRemoteSidebarModel({ machines, accountMode = false, superviso
             if (!current.fetchLike) return;
             let result: RemoteSidebarResult;
             try {
-              result = await loadRemoteSidebar(current.fetchLike);
+              result = await loadRemoteSidebar(current.fetchLike, (saved) => {
+                // First load only: later reads keep the current model until the new one is whole.
+                if (alive) setSettled((prev) => prev[machineId]?.model
+                  ? prev
+                  : { ...prev, [machineId]: settle(prev[machineId], { kind: "ok", model: saved }) });
+              });
             } catch (err) {
               // A bug in the builder must not wedge this machine: the next change event retries.
               result = { kind: "error", code: "LOAD_FAILED", message: err instanceof Error ? err.message : String(err) };
@@ -341,7 +346,7 @@ export function useRemoteSidebarModel({ machines, accountMode = false, superviso
           });
           return;
         }
-        if (wantsRefetch(frame, settledRef.current[machineId]?.model?.source ?? null)) void refetch();
+        if (wantsRefetch(frame, settledRef.current[machineId]?.model ?? null)) void refetch();
       });
       void refetch();
       cleanups.push(() => {

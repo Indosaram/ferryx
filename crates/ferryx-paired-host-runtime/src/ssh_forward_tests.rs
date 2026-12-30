@@ -467,6 +467,97 @@ async fn verified_grant_pairs_and_links_one_record() {
     assert!(!command.contains(key), "the attach key never reaches argv");
 }
 
+/// A first link holds between its generation read and its save while a second one starts.
+async fn overlap_first_links(machine_id: &str, cancel_first: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let service = PairedHostService::open_test_loopback(root.path().join("data"));
+    let host = sample_host("ssh-first", "pro", "100.110.225.110", Some("indo"));
+    let identity = identity(machine_id, KEY_A);
+    let machine = FakeMachine::new(machine_id, KEY_A);
+    let (reached, release) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
+    let mut first = Box::pin(link_unpaired_ssh_host_with(
+        &service,
+        &host,
+        &identity,
+        RemoteExecutor::Sh,
+        |_command, _input, _deadline| async {
+            Ok(grant_line(machine_id, KEY_A, 43821).into_bytes())
+        },
+        |_port| async {
+            reached.notify_one();
+            release.notified().await;
+            Some("http://127.0.0.1:9".to_owned())
+        },
+        |_origin, _machine_id, _attach| FakeTunnel {
+            machine: machine.clone(),
+            proven: true,
+        },
+    ));
+    tokio::select! {
+        _ = &mut first => panic!("the first link must wait for its forward"),
+        () = reached.notified() => {}
+    }
+
+    // A machine nobody is linking is not held up.
+    let other_id = format!("{machine_id}-other");
+    let other = FakeMachine::new(&other_id, KEY_B);
+    link_through(
+        &service,
+        &sample_host("ssh-other", "other", "100.110.225.111", None),
+        &self::identity(&other_id, KEY_B),
+        &other,
+        grant_line(&other_id, KEY_B, 43821),
+        &SshSide::default(),
+    )
+    .await
+    .expect("another machine links meanwhile");
+
+    let side = SshSide::default();
+    let mut second = Box::pin(link_through(
+        &service,
+        &host,
+        &identity,
+        &machine,
+        grant_line(machine_id, KEY_A, 43821),
+        &side,
+    ));
+    // The paused clock moves only when nothing is left to run, so this ends once the second waits.
+    let early = tokio::time::timeout(Duration::from_secs(1), &mut second).await;
+    if cancel_first {
+        assert!(early.is_err(), "the second link waits for the first");
+        drop(first);
+        second.await.expect("a cancelled link frees the machine");
+        assert_eq!(side.grant_runs.lock().unwrap().len(), 1);
+        return;
+    }
+    release.notify_one();
+    let first = first.await.expect("the first link is not refused");
+    let second = match early {
+        Ok(view) => view,
+        Err(_) => second.await,
+    }
+    .expect("the second link finds the pairing");
+    assert_eq!(
+        (&second.host_id, second.generation),
+        (&first.host_id, first.generation)
+    );
+    assert!(side.grant_runs.lock().unwrap().is_empty());
+    assert_eq!(
+        machine.exchanges.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn overlapping_first_links_share_one_pairing() {
+    overlap_first_links("machine-ssh-overlap", false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_first_link_lets_the_next_one_pair() {
+    overlap_first_links("machine-ssh-cancelled", true).await;
+}
+
 #[tokio::test]
 async fn grant_or_forward_answering_as_another_machine_is_refused() {
     let root = tempfile::tempdir().unwrap();

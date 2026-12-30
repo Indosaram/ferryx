@@ -222,6 +222,9 @@ else
   fi
   ensure_bun
   ensure_all_linux_deps
+  # The engine's test binaries load libcef.so, which needs NSS and NSPR. Hosted runners have them
+  # preinstalled; a CI image built before libnss3 joined its Dockerfile does not.
+  case "$BF_CMD" in *crates/ferryx-browser-engine/*) apt_install libnss3 ;; esac
   ensure_fast_linux_linker
   ensure_nextest
   enable_linux_system_openssl_for_dev

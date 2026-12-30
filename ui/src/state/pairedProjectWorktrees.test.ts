@@ -5,7 +5,6 @@ import { remoteHostStore } from "./remoteHostStore";
 import type { RegisteredProject } from "../lib/types";
 
 const adapter = vi.hoisted(() => ({
-  capabilities: vi.fn(),
   projects: vi.fn(),
   worktrees: vi.fn(),
 }));
@@ -90,7 +89,6 @@ describe("listPairedProjectWorktrees", () => {
       },
     }));
 
-    adapter.capabilities.mockResolvedValue({});
     adapter.projects.mockResolvedValue({
       completeness: "complete",
       unavailableWorkspaceIds: [],
@@ -134,7 +132,6 @@ describe("listPairedProjectWorktrees", () => {
       },
     }));
 
-    adapter.capabilities.mockResolvedValue({});
     adapter.projects.mockResolvedValue({
       completeness: "complete",
       unavailableWorkspaceIds: [],
@@ -183,7 +180,6 @@ describe("listPairedProjectWorktrees transport retry", () => {
   it("retries PAIRED_HOST_INVALID_RESPONSE and lists rows once the tunnel recovers", async () => {
     readyHost();
     let projectsCalls = 0;
-    adapter.capabilities.mockResolvedValue({ apiVersion: 1, accessScope: "machine", permission: "control", capabilities: ["machineWorkspaceV1", "managedWorktreesV1"] });
     adapter.projects.mockImplementation(() => {
       projectsCalls += 1;
       if (projectsCalls <= 2) return Promise.reject(new PairedOperationError("PAIRED_HOST_INVALID_RESPONSE"));
@@ -198,22 +194,38 @@ describe("listPairedProjectWorktrees transport retry", () => {
 
   it("does not retry definitive host verdicts", async () => {
     readyHost();
-    adapter.capabilities.mockRejectedValue(new PairedOperationError("INVALID_REQUEST"));
+    adapter.projects.mockRejectedValue(new PairedOperationError("INVALID_REQUEST"));
     await expect(listPairedProjectWorktrees(project)).rejects.toThrow("INVALID_REQUEST");
-    expect(adapter.capabilities).toHaveBeenCalledTimes(1);
+    expect(adapter.projects).toHaveBeenCalledTimes(1);
   });
+
+  it("rejects a project missing from a complete inventory and says which machine lacks it", async () => {
+    readyHost();
+    adapter.projects.mockResolvedValue({ ...readyProjects(), projects: [] });
+    await expect(listPairedProjectWorktrees(project)).rejects.toMatchObject({
+      code: "PROJECT_NOT_FOUND", message: expect.stringContaining('Alpha has no project "repo"'),
+    });
+    expect(adapter.projects).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([{ completeness: "partial" }, { unavailableWorkspaceIds: [project.workspaceId] }])(
+    "keeps the rows when the inventory does not prove the project is gone: %o", async (answer) => {
+      readyHost();
+      adapter.projects.mockResolvedValue({ ...readyProjects(), projects: [], ...answer });
+      await expect(listPairedProjectWorktrees(project)).resolves.toBeNull();
+    });
 
   it("caps retry attempts at 2 resubmits", async () => {
     readyHost();
-    adapter.capabilities.mockRejectedValue(new PairedOperationError("PAIRED_HOST_INVALID_RESPONSE"));
+    adapter.projects.mockRejectedValue(new PairedOperationError("PAIRED_HOST_INVALID_RESPONSE"));
     await expect(listPairedProjectWorktrees(project)).rejects.toThrow("PAIRED_HOST_INVALID_RESPONSE");
-    expect(adapter.capabilities).toHaveBeenCalledTimes(3);
+    expect(adapter.projects).toHaveBeenCalledTimes(3);
   });
 
   it("does not retry TIMEOUT after the backend already exhausted its establishment budget", async () => {
     readyHost();
-    adapter.capabilities.mockRejectedValue(new PairedOperationError("TIMEOUT"));
+    adapter.projects.mockRejectedValue(new PairedOperationError("TIMEOUT"));
     await expect(listPairedProjectWorktrees(project)).rejects.toThrow("TIMEOUT");
-    expect(adapter.capabilities).toHaveBeenCalledTimes(1);
+    expect(adapter.projects).toHaveBeenCalledTimes(1);
   });
 });

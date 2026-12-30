@@ -436,7 +436,7 @@ fn test_derive_session_metadata_matches_workspace() {
 
     let registry = crate::worktree::WorkspaceRegistry::new();
     registry.register("ws1", &repo_root).expect("register");
-    let cache = crate::remote::server::WorkspaceSnapshotCache::build(&registry);
+    let cache = crate::remote::server::WorkspaceSnapshotCache::build(&registry, None);
 
     // Path inside a registered workspace but not a listed git worktree (e.g. an
     // ad-hoc subdirectory terminal): workspace matches, label falls back to the
@@ -3727,6 +3727,7 @@ async fn test_remote_gateway_legacy_peer_attach_write_output_exit_and_listing() 
                                     generation: None,
                                     stream_attachments: None,
                                     target_epoch: None,
+                                    continuity: None,
                                 },
                             })
                             .unwrap()
@@ -4068,6 +4069,7 @@ async fn test_headless_handover_workspace_state_selects_live_session_without_des
                                     generation: None,
                                     stream_attachments: None,
                                     target_epoch: None,
+                                    continuity: None,
                                 },
                             })
                             .unwrap()

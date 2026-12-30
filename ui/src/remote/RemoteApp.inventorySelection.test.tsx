@@ -18,6 +18,7 @@ import type {
   TunnelWebSocket,
 } from "./attachTunnel";
 import { remoteHostStore } from "../state/remoteHostStore";
+import { referenceDrafts } from "./chat/referenceDraft";
 
 const MACHINE_ID = "mach-parity-1";
 const OTHER_MACHINE_ID = "mach-other-9";
@@ -28,6 +29,8 @@ const SID_SECOND = "s-1b-beta";
 let desktopScopedProjects: Array<{ workspaceId: string; availability: string }> | null = null;
 /** Worktrees of ws-ferryx the desktop publishes besides main (a second row to open). */
 let extraSidebarSlugs: string[] = [];
+/** Extra tunnel answers by exact path, for what only a host that restores panes serves. */
+const hostAnswers = new Map<string, () => TunnelResponse>();
 
 type SessionRow = {
   workspaceId: string;
@@ -37,6 +40,7 @@ type SessionRow = {
   running: boolean;
   title: string;
   agentType?: string;
+  continuity?: { state: "none" | "restoring" | "restored" | "failed"; owned: boolean; reason?: string; recoveredFrom?: string };
 };
 
 type SessionsPayload = { revision: string; completeness: string; sessions: SessionRow[] };
@@ -218,6 +222,8 @@ async function mountAccountHarness(initial: SessionRow[], chat?: {
         displayName: "Parity Mac",
       });
     }
+    const hostAnswer = hostAnswers.get(path);
+    if (hostAnswer) return hostAnswer();
     if (path === SIDEBAR_PATH) {
       const workspaces = desktopScopedProjects?.map((project) => project.workspaceId) ?? ["ws-ferryx"];
       return respond(JSON.parse(sidebarBody([
@@ -473,6 +479,7 @@ describe("RemoteApp machine inventory selection", () => {
     cleanup();
     desktopScopedProjects = null;
     extraSidebarSlugs = [];
+    hostAnswers.clear();
     for (const dispose of r25Cleanups) dispose();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -931,6 +938,239 @@ describe("RemoteApp machine inventory selection", () => {
     expect(otherSession).not.toBeNull();
     expect(otherSession).not.toHaveAttribute("aria-current");
     expect(harness.terminalPaths()).toEqual(terminalsBeforeEventPaths);
+    expect(harness.sessionCreatePosts()).toEqual([]);
+  });
+
+  async function attachSecondSession(): Promise<Harness> {
+    hostAnswers.set("/api/v1/capabilities", () => respond({
+      daemonEpoch: EPOCH,
+      referenceHostId: "local",
+      referenceOwnerId: "owner-parity",
+      machineId: MACHINE_ID,
+      capabilities: ["paneContinuityV1"],
+    }));
+    const harness = await mountAccountHarness([session(SID_FIRST, "alpha-shell"), session(SID_SECOND, "beta-agent")]);
+    await openContextPicker();
+    const row = await waitFor(() => {
+      const found = sessionRow(SID_SECOND_ROW);
+      if (!found) throw new Error("second-session row not rendered");
+      return found;
+    });
+    act(() => { fireEvent.click(row); });
+    await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
+    openRemoteTerminalView();
+    await waitFor(() => {
+      expect(harness.terminalPaths().some((path) => path.includes(SID_SECOND))).toBe(true);
+      expect(harness.timeline()).toContain("GET /api/v1/capabilities");
+    });
+    return harness;
+  }
+
+  it("follows a pane restored several times, moving the draft, without starting anything", async () => {
+    const restored = "s-3c-gamma";
+    const target = (backendSessionId: string) => ({
+      target: { hostId: "local", ownerId: "owner-parity", epoch: EPOCH, backendSessionId },
+    });
+    const harness = await attachSecondSession();
+    referenceDrafts.set(target(SID_SECOND), "half-written");
+    // The row names no earlier id: only the host's answer for the held one does.
+    hostAnswers.set(`/api/v1/sessions/${SID_SECOND}`, () =>
+      respond({ error: { code: "SESSION_NOT_FOUND", details: { replacementSessionId: restored } } }, 404));
+    const rows = [session(SID_FIRST, "alpha-shell"), session(restored, "beta-agent")];
+    harness.setSessions(rows);
+    act(() => {
+      harness.publishInventoryEvent({ completeness: "complete", sessions: payload(rows) });
+    });
+
+    await waitFor(() => {
+      expect(harness.terminalPaths().some((path) => path.startsWith(`/api/v1/terminal/${restored}`))).toBe(true);
+    });
+    expect(referenceDrafts.read(target(restored)).text).toBe("half-written");
+    expect(referenceDrafts.read(target(SID_SECOND)).text).toBe("");
+    expect(harness.sessionCreatePosts()).toEqual([]);
+  });
+
+  it("moves an unsent terminal line to the session that replaced its pane", async () => {
+    const restored = "s-3c-gamma";
+    localStorage.setItem("ferryx.remote.terminalInputMode", "line");
+    const harness = await attachSecondSession();
+    fireEvent.change(await screen.findByTestId("remote-terminal-line-input"), { target: { value: "git push --dry-run" } });
+    const rows = [
+      session(SID_FIRST, "alpha-shell"),
+      session(restored, "beta-agent", { continuity: { state: "restored", owned: true, recoveredFrom: SID_SECOND } }),
+    ];
+    harness.setSessions(rows);
+    act(() => {
+      harness.publishInventoryEvent({ completeness: "complete", sessions: payload(rows) });
+    });
+
+    await waitFor(() => {
+      expect(harness.terminalPaths().some((path) => path.startsWith(`/api/v1/terminal/${restored}`))).toBe(true);
+    });
+    expect(screen.getByTestId("remote-terminal-line-input")).toHaveValue("git push --dry-run");
+    // It may be a password: nothing keeps it on the phone.
+    expect(JSON.stringify({ ...localStorage })).not.toContain("git push --dry-run");
+    expect(harness.sessionCreatePosts()).toEqual([]);
+  });
+
+  it.each([
+    ["is rejected", () => { throw new Error("tunnel closed"); }],
+    ["answers a 404 that is not JSON", () => ({ status: 404, headers: {}, body: new TextEncoder().encode("Not Found") })],
+  ])("keeps the held pane and the list updating when its lookup %s", async (_how, answer) => {
+    const added = "s-3c-gamma";
+    const harness = await attachSecondSession();
+    const lookup = vi.fn(answer);
+    hostAnswers.set(`/api/v1/sessions/${SID_SECOND}`, lookup);
+    const rows = [session(SID_FIRST, "alpha-shell"), session(added, "gamma-shell")];
+    harness.setSessions(rows);
+    act(() => {
+      harness.publishInventoryEvent({ completeness: "complete", sessions: payload(rows) });
+    });
+    await openContextPicker();
+
+    await waitFor(() => {
+      expect(lookup).toHaveBeenCalled();
+      expect(sessionRow(/gamma/)).not.toBeNull();
+    });
+    expect(harness.terminalPaths().some((path) => path.includes(SID_FIRST) || path.includes(added))).toBe(false);
+    expect(harness.sessionCreatePosts()).toEqual([]);
+  });
+
+  it("asks the owner to restore a pane that ended there when Retry is pressed", async () => {
+    const restorePath = `/api/v1/sessions/${SID_SECOND}/restore`;
+    const harness = await attachSecondSession();
+    hostAnswers.set(restorePath, () => respond({}));
+    const rows = [
+      session(SID_FIRST, "alpha-shell"),
+      session(SID_SECOND, "beta-agent", { running: false, continuity: { state: "failed", owned: true, reason: "spawnFailed" } }),
+    ];
+    harness.setSessions(rows);
+    act(() => {
+      harness.publishInventoryEvent({ completeness: "complete", sessions: payload(rows) });
+    });
+
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    act(() => { fireEvent.click(retry); });
+
+    await waitFor(() => expect(harness.postPaths()).toContain(restorePath));
+    expect(harness.sessionCreatePosts()).toEqual([]);
+  });
+
+  it("opens a failed pane picked over the relay with its notice and Retry", async () => {
+    hostAnswers.set("/api/v1/capabilities", () => respond({ daemonEpoch: EPOCH, machineId: MACHINE_ID,
+      capabilities: ["paneContinuityV1"] }));
+    const harness = await mountAccountHarness([
+      session(SID_FIRST, "alpha-shell"),
+      session(SID_SECOND, "beta-agent", { running: false, continuity: { state: "failed", owned: true, reason: "spawnFailed" } }),
+    ]);
+    await openContextPicker();
+    const row = await waitFor(() => {
+      const found = sessionRow(SID_SECOND_ROW);
+      if (!found) throw new Error("failed-session row not rendered");
+      return found;
+    });
+    act(() => { fireEvent.click(row); });
+
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeDefined();
+    expect(harness.sessionCreatePosts()).toEqual([]);
+  });
+
+  it("offers no Retry on a pane whose agent the machine can never resume", async () => {
+    hostAnswers.set("/api/v1/capabilities", () => respond({ daemonEpoch: EPOCH, machineId: MACHINE_ID,
+      capabilities: ["paneContinuityV1"] }));
+    await mountAccountHarness([
+      session(SID_FIRST, "alpha-shell"),
+      session(SID_SECOND, "beta-agent", { running: false, continuity: { state: "failed", owned: true, reason: "agentNotResumable" } }),
+    ]);
+    await openContextPicker();
+    const row = await waitFor(() => {
+      const found = sessionRow(SID_SECOND_ROW);
+      if (!found) throw new Error("failed-session row not rendered");
+      return found;
+    });
+    act(() => { fireEvent.click(row); });
+
+    expect(await screen.findByTestId("remote-pane-continuity")).toHaveTextContent("This agent cannot be resumed automatically.");
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("says that a running pane will not survive a crash until the machine saved it", async () => {
+    const unsaved = [
+      session(SID_FIRST, "alpha-shell"),
+      session(SID_SECOND, "beta-agent", { continuity: { state: "none", owned: false, reason: "notSaved" } }),
+    ];
+    const harness = await mountAccountHarness(unsaved);
+    await openContextPicker();
+    const row = await waitFor(() => {
+      const found = sessionRow(SID_SECOND_ROW);
+      if (!found) throw new Error("unsaved-session row not rendered");
+      return found;
+    });
+    await act(async () => { fireEvent.click(row); });
+    expect(await screen.findByTestId("remote-pane-continuity"))
+      .toHaveTextContent("This terminal will not be restored after a crash.");
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+
+    const saved = [
+      session(SID_FIRST, "alpha-shell"),
+      session(SID_SECOND, "beta-agent", { continuity: { state: "none", owned: true } }),
+    ];
+    harness.setSessions(saved);
+    act(() => { harness.publishInventoryEvent({ completeness: "complete", sessions: payload(saved) }); });
+    await waitFor(() => expect(screen.queryByTestId("remote-pane-continuity")).toBeNull());
+  });
+
+  it("opens a worktree whose only shell failed without starting another", async () => {
+    const harness = await mountAccountHarness([
+      session(SID_FIRST, "alpha-shell", { running: false, continuity: { state: "failed", owned: true } }),
+    ]);
+    await openWorkspacePicker();
+    const row = await findSidebarRow("ws-ferryx", "main");
+    await act(async () => { fireEvent.click(row); });
+
+    await screen.findByTestId("remote-pane-continuity");
+    expect(harness.sessionCreatePosts()).toEqual([]);
+  });
+
+  it("retries a failed pane after a reboot with no desktop and types into the restored one", async () => {
+    hostAnswers.set("/api/v1/capabilities", () => respond({ daemonEpoch: EPOCH, machineId: MACHINE_ID,
+      capabilities: ["paneContinuityV1"] }));
+    const restorePath = `/api/v1/sessions/${SID_SECOND}/restore`;
+    hostAnswers.set(restorePath, () => respond({}));
+    const restored = deferred<RecordingSocket>();
+    const harness = await mountAccountHarness([
+      session(SID_SECOND, "beta-agent", { running: false, continuity: { state: "failed", owned: true } }),
+    ], {
+      request: () => undefined,
+      terminalReady: (socket) => { if (socket.path.includes(SID_FIRST)) restored.resolve(socket); },
+    });
+    await openWorkspacePicker();
+    const row = await findSidebarRow("ws-ferryx", "main");
+    await act(async () => { fireEvent.click(row); });
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    // A shell opens in the terminal view already; with no process it draws the notice only.
+    await act(async () => { fireEvent.click(retry); });
+    await waitFor(() => expect(harness.postPaths()).toContain(restorePath));
+
+    const rows = [session(SID_FIRST, "beta-agent", {
+      continuity: { state: "restored", owned: true, recoveredFrom: SID_SECOND },
+    })];
+    harness.setSessions(rows);
+    act(() => { harness.publishInventoryEvent({ completeness: "complete", sessions: payload(rows) }); });
+
+    const socket = await restored.promise;
+    await act(async () => {
+      socket.onmessage?.({ data: JSON.stringify({
+        type: "attached", target: { machineId: MACHINE_ID, sessionId: SID_FIRST, daemonEpoch: EPOCH }, generation: "1",
+      }) });
+      socket.onmessage?.({ data: JSON.stringify({
+        type: "grid", cols: 80, rows: 20, cursor: { row: 0, col: 0, visible: false }, lines: [],
+      }) });
+    });
+    fireEvent.keyDown(screen.getByTestId("remote-terminal-grid"), { key: "Enter" });
+
+    expect(socket.sent.map((frame) => (typeof frame === "string" ? frame : new TextDecoder().decode(frame))))
+      .toContainEqual(expect.stringContaining("\r"));
     expect(harness.sessionCreatePosts()).toEqual([]);
   });
 

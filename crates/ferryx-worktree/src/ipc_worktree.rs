@@ -191,9 +191,6 @@ pub fn list_local_worktrees(
     workspace_id: &str,
 ) -> Result<Vec<Worktree>, IpcError> {
     let manager = registry.manager(workspace_id).map_err(IpcError::from)?;
-    if !manager.is_git_backed() {
-        return Ok(Vec::new());
-    }
     manager.list_worktrees().map_err(IpcError::from)
 }
 

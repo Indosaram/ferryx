@@ -2,8 +2,10 @@ import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { useInactiveProjectWorktrees } from "./inactiveProjectWorktrees";
 import type { RegisteredProject, WorktreeChangedPayload } from "../lib/types";
+import { isMachineOffline, noteMachineAnswered, resetMachineContactForTests, sshMachineKey } from "../lib/machineContact";
+import { worktreeListingFailureStore } from "./worktreeListingFailures";
 
-afterEach(cleanup);
+afterEach(() => { cleanup(); resetMachineContactForTests(); worktreeListingFailureStore.reset(); });
 
 it("uses the selected SSH folder when Git lists a parent worktree", async () => {
   const project: RegisteredProject = {
@@ -89,4 +91,24 @@ it("never registers an inactive SSH path with local project services and relists
   expect(hook.result.current[project.workspaceId]).toEqual([expect.objectContaining({ path: "/srv/canonical" })]);
   expect(services.registerProject).not.toHaveBeenCalled();
   expect(services.listWorktrees).toHaveBeenCalledWith(project.workspaceId);
+});
+
+it.each([
+  ["the machine answers again", { code: "IO_ERROR", message: "SSH operation timed out", details: { stage: "transport" } }, true, () => noteMachineAnswered(sshMachineKey("build"))],
+  ["the window is focused", { code: "IO_ERROR", message: "sh: 1: git: not found" }, false, () => window.dispatchEvent(new Event("focus"))],
+] as const)("asks for a failed SSH listing again when %s", async (_case, failure, isOffline, wake) => {
+  const project: RegisteredProject = { workspaceId: "ssh:build", repoRoot: "/srv/repo", gitRoot: "/srv/repo", target: { kind: "ssh", hostId: "build" } };
+  const row = { workspaceId: "ssh:build", path: "/srv/repo", head: "abc", branch: "main", bare: false, detached: false, locked: null, prunable: null };
+  const services = { registerProject: vi.fn(), listWorktrees: vi.fn(async () => [row]) };
+  services.listWorktrees.mockRejectedValueOnce(failure);
+  const hook = renderHook(() => useInactiveProjectWorktrees([project], "local", [], services));
+  await act(async () => {});
+  expect(isMachineOffline(sshMachineKey("build"))).toBe(isOffline);
+  expect(worktreeListingFailureStore.getState()["ssh:build"]).toBe(failure.message);
+
+  await act(async () => { wake(); });
+  expect(services.listWorktrees).toHaveBeenCalledTimes(2);
+  expect(hook.result.current["ssh:build"]).toEqual([expect.objectContaining({ path: "/srv/repo" })]);
+  expect(worktreeListingFailureStore.getState()).toEqual({});
+  expect(isMachineOffline(sshMachineKey("build"))).toBe(false);
 });

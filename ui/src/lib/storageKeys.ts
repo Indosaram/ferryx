@@ -10,6 +10,8 @@ export const SIDEBAR_WORKTREE_ORDER_STORAGE_KEY = "ferryx.sidebar.worktreeOrder"
 export const ROLE_PANES_HIDDEN_STORAGE_KEY = "ferryx.rolePanes.hidden";
 /** The phone's hidden role panes, per computer (`<machineId>\u0000<pane key>`). */
 export const REMOTE_ROLE_PANES_HIDDEN_STORAGE_KEY = "ferryx.remote.rolePanes.hidden";
+/** Worktrees deleted here whose sessions are not all closed yet, per project. */
+export const DELETED_WORKTREES_STORAGE_KEY = "ferryx.worktrees.deleted";
 export const TERMINAL_SETTINGS_STORAGE_KEY = "ferryx.terminal.settings";
 export const NOTIFICATION_SETTINGS_STORAGE_KEY = "ferryx.settings.notifications:v1";
 export const APPEARANCE_SETTINGS_STORAGE_KEY = "ferryx.settings.appearance";

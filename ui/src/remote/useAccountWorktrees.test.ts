@@ -363,6 +363,15 @@ describe("useAccountWorktrees machine discovery and plan limits", () => {
     }
   });
 
+  it("asks the computer itself on Retry even though its cached presence is offline", async () => {
+    vi.mocked(listMachines).mockResolvedValue([{ ...sampleMachine, online: false }]);
+    const { result } = renderHook(() => useAccountWorktrees("https://relay.test", "token-xyz", true));
+    await waitFor(() => expect(result.current.machineStatuses[sampleMachine.machineId]?.status).toBe("offline"));
+    vi.mocked(requestGrant).mockRejectedValueOnce(new AccountSessionError("NETWORK", "still down"));
+    await act(async () => { await result.current.retryMachine(sampleMachine.machineId); });
+    expect(requestGrant).toHaveBeenCalledTimes(1);
+  });
+
   it("returns MACHINE_OFFLINE without opening a tunnel when presence is offline", async () => {
     // Given an offline machine in the account inventory.
     const listed = createDeferred<AccountMachineView[]>();

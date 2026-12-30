@@ -576,6 +576,8 @@ describe("NativeTerminalPane IPC failure reporting and visible error state", () 
   });
 
   it("keeps the terminal uncovered when a bounds failure is shown", async () => {
+    vi.useFakeTimers();
+    try {
     const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     tauriCoreMocks.invoke.mockImplementation(async (command) => {
       if (command === "cmd_native_terminal_set_bounds") {
@@ -585,7 +587,8 @@ describe("NativeTerminalPane IPC failure reporting and visible error state", () 
     });
 
     const view = await renderNative(<NativeTerminalPane session={createSession("uncovered-bounds")} />);
-    await act(async () => {});
+    // The error is shown once the startup backoff (3.1 s) has run out.
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_100); });
 
     expect(view.getByRole("alert")).toBeInTheDocument();
     expect(view.getByTestId("native-terminal-pane")).toHaveAttribute(
@@ -597,6 +600,9 @@ describe("NativeTerminalPane IPC failure reporting and visible error state", () 
       ([command]) => command === "cmd_native_terminal_detach",
     )).toHaveLength(0);
     consoleSpy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("stays silent when a bounds update loses the race with its own detach", async () => {

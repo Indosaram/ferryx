@@ -152,6 +152,9 @@ pub enum FleetChange {
 
 type Rows = BTreeMap<String, BTreeMap<String, FleetSession>>;
 
+/// Desktop event naming a paired host whose panes may have changed; payload `{ hostId }`.
+pub const PAIRED_HOST_PANES_CHANGED_EVENT: &str = "paired_host_panes_changed";
+
 /// The watched rows of every paired host and the change feed over them.
 pub struct PairedFleetWatcher {
     rows: parking_lot::Mutex<Rows>,
@@ -160,12 +163,15 @@ pub struct PairedFleetWatcher {
     changes: broadcast::Sender<FleetChange>,
     dirty: tokio::sync::Notify,
     writes: watch::Sender<u64>,
+    contacts: watch::Sender<u64>,
     task: parking_lot::Mutex<Option<tokio::task::AbortHandle>>,
     /// A value in `0.0..=1.0` picking how much of [`BACKOFF_JITTER`] one wait gets.
     backoff_jitter: fn() -> f64,
     /// Optional sink invoked for `remoteApprovalOffered` and `remoteApprovalResolved` frames
     /// received over a paired host's `/api/v1/events` stream.
     remote_approval_sink: parking_lot::Mutex<Option<Arc<dyn Fn(&str, &str, Value) + Send + Sync>>>,
+    /// Called with the host id whenever a paired host announces that its inventory changed.
+    inventory_sink: parking_lot::Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
 }
 
 /// Starts a watcher over `service` for one daemon, which keeps it. It runs until `alive` turns
@@ -199,9 +205,11 @@ impl PairedFleetWatcher {
             changes: broadcast::channel(CHANGE_CAPACITY).0,
             dirty: tokio::sync::Notify::new(),
             writes: watch::channel(0).0,
+            contacts: watch::channel(0).0,
             task: parking_lot::Mutex::new(None),
             backoff_jitter,
             remote_approval_sink: parking_lot::Mutex::new(None),
+            inventory_sink: parking_lot::Mutex::new(None),
         })
     }
 
@@ -209,6 +217,18 @@ impl PairedFleetWatcher {
     /// `remoteApprovalResolved` on its machine events socket.
     pub fn set_remote_approval_sink(&self, sink: Arc<dyn Fn(&str, &str, Value) + Send + Sync>) {
         *self.remote_approval_sink.lock() = Some(sink);
+    }
+
+    /// Installs a sink notified of each inventory boundary of a paired host (after a pane was
+    /// restored or failed to, and after a reconnect) and of each session that exited there.
+    pub fn set_inventory_sink(&self, sink: Arc<dyn Fn(&str) + Send + Sync>) {
+        *self.inventory_sink.lock() = Some(sink);
+    }
+
+    fn dispatch_inventory_changed(&self, host_id: &str) {
+        if let Some(sink) = self.inventory_sink.lock().clone() {
+            sink(host_id);
+        }
     }
 
     fn dispatch_remote_approval_event(&self, host_id: &str, event_type: &str, payload: Value) {
@@ -430,6 +450,13 @@ impl PairedFleetWatcher {
         if let Some(stale) = self.followed.lock().get_mut(host_id) {
             *stale = false;
         }
+        self.contacts
+            .send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// Changes each time a host answers, by listing or on its event socket.
+    pub fn subscribe_contacts(&self) -> watch::Receiver<u64> {
+        self.contacts.subscribe()
     }
 
     /// The host was heard again on a socket that missed nothing meanwhile: its rows are current.
@@ -1078,6 +1105,8 @@ impl HostTask {
                     *established = true;
                     self.backoff = BACKOFF_MIN;
                 }
+                let host_id = self.host.borrow().host_id.clone();
+                self.watcher.dispatch_inventory_changed(&host_id);
                 if let Some(current) = boundary_sessions(&frame) {
                     if let Some(previous) = boundary.replace(current.clone()) {
                         for id in previous.difference(&current) {
@@ -1088,10 +1117,19 @@ impl HostTask {
                 true
             }
             Some("panel.resync") if *established => self.seed().await,
+            Some("sessionStarted") => {
+                // One opened by a phone or a tool needs a tab, which only a desktop gives it.
+                let host_id = self.host.borrow().host_id.clone();
+                self.watcher.dispatch_inventory_changed(&host_id);
+                true
+            }
             Some("sessionExited") => {
                 if let Some(id) = frame.get("sessionId").and_then(Value::as_str) {
                     self.forget(id);
                 }
+                // A desktop that is not attached to the pane learns of its end only from this.
+                let host_id = self.host.borrow().host_id.clone();
+                self.watcher.dispatch_inventory_changed(&host_id);
                 true
             }
             Some("panel.sessionRemoved") => {

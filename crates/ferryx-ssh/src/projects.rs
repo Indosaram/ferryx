@@ -213,7 +213,7 @@ fn parse_host_store(bytes: &[u8]) -> Result<SshHostStore, IpcError> {
         .map_err(|e| IpcError::new(IpcErrorCode::ParseError, e.to_string()))
 }
 
-fn read_projects(host_store: &Path) -> Result<BTreeMap<String, RemoteProject>, IpcError> {
+pub fn read_projects(host_store: &Path) -> Result<BTreeMap<String, RemoteProject>, IpcError> {
     memoized_read(
         &store_path(host_store),
         MemoKind::Projects,

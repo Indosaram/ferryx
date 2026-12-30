@@ -819,6 +819,16 @@ export function normalizeLayout(state: LayoutState): LayoutState {
   return normalizeLayoutInternal(state, false);
 }
 
+/** `state` with the tabs of every group in the relative order of `tabIds`; which group holds which tab stays. */
+export function withTabOrder(state: LayoutState, tabIds: readonly string[]): LayoutState {
+  const normalized = normalizeLayout(state);
+  const rank = new Map(tabIds.map((tabId, index) => [tabId, index]));
+  const place = (tabId: string) => rank.get(tabId) ?? tabIds.length;
+  const tabGroups = Object.fromEntries(Object.entries(normalized.tabGroups ?? {}).map(([groupId, group]) =>
+    [groupId, { ...group, tabIds: [...group.tabIds].sort((left, right) => place(left) - place(right)) }]));
+  return normalizeLayoutInternal({ ...normalized, tabGroups }, true);
+}
+
 /**
  * Repairs one tab against the sessions that actually exist.
  *

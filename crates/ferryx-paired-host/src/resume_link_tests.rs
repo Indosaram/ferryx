@@ -60,6 +60,7 @@ struct FakeHost {
 
 fn resume_host() -> Arc<ResumeHost> {
     Arc::new(ResumeHost {
+        gateways: Default::default(),
         streams: ResumeRegistry::default(),
         enabled: true,
     })

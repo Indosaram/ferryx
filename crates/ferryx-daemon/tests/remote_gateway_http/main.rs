@@ -15,6 +15,7 @@ mod remote {
     mod holder_label_http_tests;
     mod layout_route_tests;
     mod session_attention_privacy_tests;
+    mod workspace_view_route_tests;
     mod worktree_file_read_tests;
 
     #[path = "."]

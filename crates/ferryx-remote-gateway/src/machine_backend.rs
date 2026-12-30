@@ -5,7 +5,7 @@
 //! `DaemonSessionService` implements without creating a cycle back into `ferryx_lib`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,8 +19,9 @@ use ferryx_daemon_client::daemon::agent_state::{AgentStateHub, AgentStateSubscri
 use ferryx_daemon_client::daemon::protocol::{AgentProviderSession, TerminalStartup};
 use ferryx_daemon_client::remote::machine_protocol::{
     validate_shared_agent_type, validate_shared_file_rel_path, validate_shared_pane_kind,
-    validate_shared_provider_session, CreateSessionRequest, RemoteTerminalTarget, Session,
-    SessionDetail, Sessions, SharedLayout, SharedPane, SharedTab,
+    validate_shared_provider_session, validate_shared_tab_content, CreateSessionRequest,
+    PaneMarkRead, RemoteTerminalTarget, Session, SessionDetail, Sessions, SharedLayout, SharedPane,
+    SharedTab, WorkspaceView,
 };
 use ferryx_foundation::ipc_error::IpcError;
 use ferryx_foundation::scoped_contracts::{Epoch, ScopeErrorCode};
@@ -56,6 +57,26 @@ pub const MAX_SHARED_PANE_DEPTH: usize = 16;
 pub const MAX_SHARED_PANE_LEAVES: usize = 32;
 pub const MAX_LAYOUT_BUCKETS: usize = 256;
 
+/// Why a layout write was not accepted.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LayoutPutError {
+    /// The base revision is stale; carries the stored document.
+    Conflict(SharedLayout),
+    /// The write could not be saved, so the stored document is unchanged. Retryable.
+    Unavailable,
+}
+
+/// Why a workspace view write was not accepted.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ViewPutError {
+    /// A worktree key, mark id or workspace id is not usable.
+    Invalid,
+    /// The base revision is stale; carries the stored document.
+    Conflict(WorkspaceView),
+    /// The write could not be saved, so the stored document is unchanged. Retryable.
+    Unavailable,
+}
+
 pub fn validate_layout_workspace_id(id: &str) -> bool {
     !id.is_empty()
         && id == id.trim()
@@ -73,6 +94,13 @@ pub fn validate_layout_tabs(tabs: &[SharedTab]) -> bool {
     let mut tab_ids = HashSet::new();
     for tab in tabs {
         if tab.id.trim().is_empty() || !tab_ids.insert(tab.id.as_str()) {
+            return false;
+        }
+        if tab
+            .content
+            .as_ref()
+            .is_some_and(|content| !validate_shared_tab_content(content))
+        {
             return false;
         }
         let mut leaf_ids = HashSet::new();
@@ -159,6 +187,32 @@ pub struct SpawnPaneFailure {
     pub message: String,
 }
 
+/// A refused spawn or pane retry: the wire code, and for an `AGENT_SESSION_CONFLICT` the live
+/// session that already runs the conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineSpawnFailure {
+    pub code: String,
+    pub existing_session_id: Option<String>,
+    /// The pid and command of an agent that runs without a session, for the user to end.
+    pub survivor: Option<(u32, String)>,
+}
+
+impl From<String> for MachineSpawnFailure {
+    fn from(code: String) -> Self {
+        Self {
+            code,
+            existing_session_id: None,
+            survivor: None,
+        }
+    }
+}
+
+impl From<&str> for MachineSpawnFailure {
+    fn from(code: &str) -> Self {
+        code.to_string().into()
+    }
+}
+
 /// One agent-control pane spawn: the request that makes a retry idempotent, the agent and the
 /// workspace it belongs to, the pane's cwd/startup, and the lineage it inherits.
 pub struct AgentPaneRequest<'a> {
@@ -193,7 +247,28 @@ pub struct MachineClose<'a> {
     pub digest: &'a str,
     pub id: &'a str,
     pub expected_epoch: Epoch,
+    /// A user close: any machine device may end the session, and its layout leaves go with it.
+    pub remove_panes: bool,
     pub check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+}
+
+/// `end_pane`: the close is saved and will be sent again, but the pane's owner has not answered it.
+pub const CLOSE_UNCONFIRMED: &str = "PANE_CLOSE_UNCONFIRMED";
+
+/// A pane of one project, with or without a process.
+pub struct WorkspacePane {
+    pub id: String,
+    /// Where the pane was opened. Unknown for an SSH pane whose target did not answer.
+    pub cwd: Option<PathBuf>,
+    /// The managed worktree its SSH target opened it in. The target tells the folder of such a pane
+    /// relative to that worktree, so `cwd` is then set only when it was reported absolute.
+    pub worktree: Option<crate::remote::machine_protocol::WorktreeIdentity>,
+    /// The worktree key (`wt:` or `ext:`) of the saved layout it is in, when nothing else places it.
+    pub layout_key: Option<String>,
+    /// The session of an SSH target's own daemon behind the pane, when it is known.
+    pub owner_session_id: Option<String>,
+    /// Whether that daemon refused the pane here because another device controls it.
+    pub held_elsewhere: bool,
 }
 
 /// Entries share disconnect state only with their own socket generation.
@@ -210,6 +285,11 @@ pub struct MachineController {
     pub resized: Arc<std::sync::atomic::AtomicBool>,
     pub cancelled: tokio::sync::watch::Sender<bool>,
     pub disconnected: Arc<Mutex<Option<tokio::time::Instant>>>,
+    /// The generation at which this device's user took the session, kept over its reconnects;
+    /// `None` for a device that attached by itself. A refusal passes it on (as 0 for `None`, so
+    /// that only an owner too old to know leaves it out), so a client whose
+    /// own "Use here" was not answered does not displace someone who took the session since.
+    pub taken_generation: Option<u64>,
 }
 
 impl From<&str> for MachineController {
@@ -221,6 +301,7 @@ impl From<&str> for MachineController {
             resized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancelled: tokio::sync::watch::channel(false).0,
             disconnected: Arc::new(Mutex::new(None)),
+            taken_generation: None,
         }
     }
 }
@@ -326,6 +407,14 @@ pub fn acquire_machine_controller_with(
         resized: resized.clone(),
         cancelled,
         disconnected: disconnected.clone(),
+        taken_generation: if takeover {
+            Some(generation)
+        } else {
+            controllers
+                .get(id)
+                .filter(|previous| previous.device == device)
+                .and_then(|previous| previous.taken_generation)
+        },
     };
     if let Some(previous) = controllers.insert(id.into(), entry) {
         previous.cancelled.send_replace(true);
@@ -336,6 +425,23 @@ pub fn acquire_machine_controller_with(
         resized,
         disconnected,
     })
+}
+
+/// The end the pane records hold for a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndedPane {
+    /// `closed` or `exited`.
+    pub end: &'static str,
+    /// A later start of the daemon can offer the pane again.
+    pub may_return: bool,
+}
+
+impl EndedPane {
+    /// Adds the end to the details of a not-found answer.
+    pub fn describe(self, details: &mut serde_json::Map<String, serde_json::Value>) {
+        details.insert("paneEnded".into(), self.end.into());
+        details.insert("paneMayReturn".into(), self.may_return.into());
+    }
 }
 
 /// Headless daemon session authority trait implemented by `src-tauri`'s `DaemonSessionService`.
@@ -431,9 +537,35 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
         target: RemoteTerminalTarget,
         deadline: Instant,
         check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
-    ) -> BoxFuture<'a, Result<String, String>>;
+    ) -> BoxFuture<'a, Result<String, MachineSpawnFailure>>;
 
     fn close_machine<'a>(&'a self, close: MachineClose<'a>) -> BoxFuture<'a, Result<(), String>>;
+
+    fn retry_pane_restore<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), MachineSpawnFailure>>;
+
+    /// The workspace of a pane held for restore without a process: restoring, interrupted or
+    /// failed. `None` for closed, exited and unknown panes.
+    fn held_pane_workspace(&self, _session_id: &str) -> Option<String> {
+        None
+    }
+
+    /// Every pane this daemon holds for a project, those waiting for a restore included.
+    fn workspace_panes<'a>(
+        &'a self,
+        workspace_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<WorkspacePane>, String>>;
+
+    /// A user close: ends the pane and removes it from every layout.
+    fn end_pane<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), String>>;
+
+    /// The id that replaced a lost session.
+    fn replaced_session(&self, session_id: &str) -> Option<String>;
+
+    /// The end the pane records hold for `session_id`.
+    fn ended_pane(&self, session_id: &str) -> Option<EndedPane>;
 
     fn machine_detail_routed<'a>(
         &'a self,
@@ -508,15 +640,21 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
 
     fn remote_may_resume_size(&self, session_id: &str, device: &str) -> bool;
 
-    fn layout_for(&self, workspace_id: &str, worktree_key: Option<&str>) -> SharedLayout;
+    /// `None`, here and for the other document reads: what the owner holds is unknown for now, as
+    /// for an SSH machine without a link. Retryable.
+    fn layout_for<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        worktree_key: Option<&'a str>,
+    ) -> BoxFuture<'a, Option<SharedLayout>>;
 
-    fn put_layout_for(
-        &self,
-        workspace_id: &str,
-        worktree_key: Option<&str>,
+    fn put_layout_for<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        worktree_key: Option<&'a str>,
         base_revision: u64,
         tabs: Vec<SharedTab>,
-    ) -> Result<SharedLayout, SharedLayout>;
+    ) -> BoxFuture<'a, Result<SharedLayout, LayoutPutError>>;
 
     fn wait_layout_for<'a>(
         &'a self,
@@ -524,7 +662,24 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
         worktree_key: Option<&'a str>,
         after_revision: u64,
         timeout: Duration,
-    ) -> BoxFuture<'a, SharedLayout>;
+    ) -> BoxFuture<'a, Option<SharedLayout>>;
+
+    fn view_for<'a>(&'a self, workspace_id: &'a str) -> BoxFuture<'a, Option<WorkspaceView>>;
+
+    fn put_view<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        base_revision: u64,
+        worktree_order: Option<Vec<String>>,
+        read: Vec<PaneMarkRead>,
+    ) -> BoxFuture<'a, Result<WorkspaceView, ViewPutError>>;
+
+    fn wait_view_for<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        after_revision: u64,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Option<WorkspaceView>>;
 
     fn has_legacy_peer_for_session(&self, session_id: &str) -> bool;
 

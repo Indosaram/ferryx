@@ -341,6 +341,30 @@ impl RolePanes {
         }
     }
 
+    /// Whether pane `session_id` is a role pane this store keeps: the hub's resume owns it across
+    /// a crash, a restart and a handover, so the daemon's own pane recovery never records, plans,
+    /// restores or offers it. An unreadable directory reads as no record. Blocking.
+    pub fn holds(&self, session_id: &str) -> bool {
+        self.file(session_id).try_exists().unwrap_or_else(|error| {
+            tracing::warn!(%error, session_id, "a role pane record was not looked up");
+            false
+        })
+    }
+
+    /// The session ids of every readable record: [`Self::holds`] for all of them. Blocking.
+    pub fn session_ids(&self) -> HashSet<String> {
+        match self.read_all() {
+            Ok((records, _)) => records
+                .into_iter()
+                .map(|record| record.session_id)
+                .collect(),
+            Err(error) => {
+                tracing::warn!(%error, "the role pane records were not read");
+                HashSet::new()
+            }
+        }
+    }
+
     /// Writes `record` in place of any earlier one, whole or not at all. Blocking.
     pub fn write(&self, record: &RolePaneRecord) -> Result<(), String> {
         let failed = |error: std::io::Error| format!("{}: {error}", self.root.display());

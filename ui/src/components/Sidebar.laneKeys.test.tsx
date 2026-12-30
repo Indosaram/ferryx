@@ -1,18 +1,23 @@
-import type { ReactNode } from "react";
+import { useSyncExternalStore, type ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { laneOwnersOf } from "../lib/accountProjectIdentity";
+import { ACCOUNT_SIDEBAR_SIGNED_OUT, applySidebarIntent, emptyAccountSidebarDocument, type AccountSidebarIntent, type AccountSidebarSnapshot } from "../lib/accountSidebarSync";
+import { setAccountSidebarView } from "../lib/accountSidebarView";
 import type { PairedHostReachabilityView } from "../lib/pairedHostReachability";
 import { LANE_LIFECYCLE_IMPORT_STORAGE_KEY, setLaneLifecycleTransport } from "../lib/sidebarPersistence";
 import type { RegisteredProject, Worktree } from "../lib/types";
 import { remoteHostStore } from "../state/remoteHostStore";
 import { listShortcutWorktrees } from "../state/shortcutLadder";
+import { workspaceViewStore } from "../state/workspaceViewSync";
 import { createFakeLaneHub, sidebarLaneState } from "../test/fakeLaneHub";
+import { createFakeViewOwner, whenViews } from "../test/fakeViewOwner";
 import {
-  AIR_LANE, AIR_ROOT, airViewer, GROUP_SECTION, PRO_LANE, PRO_ROOT, proViewer, QUALIFIED_KEYS, type MachineViewer,
+  AIR_LANE, AIR_MACHINE, AIR_ROOT, airViewer, GROUP_SECTION, PRO_LANE, PRO_MACHINE, PRO_ROOT, proViewer, QUALIFIED_KEYS, type MachineViewer,
 } from "../test/twoMachineSidebar";
 import { buildSidebarModel, listVisibleSidebarNodes } from "./sidebar/sidebarModel";
+import type { AccountKeyOf } from "./sidebar/ownerOrder";
 import { SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, type SidebarShortcutViewState } from "./Sidebar";
 
 type DragData = { type: "sidebar-worktree"; workspaceId: string; worktreePath: string; rowWorkspaceId?: string };
@@ -56,12 +61,13 @@ import { Sidebar } from "./Sidebar";
 
 const unsupported: PairedHostReachabilityView = { supported: false, entry: null };
 
-function visibleRenderedKeys(viewer: MachineViewer, lane: ReturnType<typeof sidebarLaneState>): string[] {
+function visibleRenderedKeys(viewer: MachineViewer, lane: ReturnType<typeof sidebarLaneState>, accountKeyOf?: AccountKeyOf): string[] {
   const model = buildSidebarModel({
     source: "desktop", generatedAt: "", projects: viewer.projects, activeProjectId: viewer.activeProjectId,
     worktrees: viewer.worktrees, inactiveProjectWorktrees: viewer.inactiveProjectWorktrees, hosts: [],
     remoteState: viewer.remoteState, reachability: () => unsupported, worktreeOrder: {}, collapsedGroupIds: new Set(),
     advancedFeatures: true, showWorktrees: true, listingFailures: {}, ...lane,
+    ...(accountKeyOf ? { accountKeyOf } : {}),
     laneOwners: laneOwnersOf(viewer.projects, viewer.self, viewer.remoteState),
   });
   return listVisibleSidebarNodes(model).map((node) => node.lifecycleKey);
@@ -81,6 +87,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  setAccountSidebarView(null);
   setLaneLifecycleTransport(null);
   remoteHostStore.reset();
   dndHarness.props = null;
@@ -286,5 +293,155 @@ describe("Sidebar drag in a mixed-machine group", () => {
     fireEvent.change(screen.getByPlaceholderText("Filter worktrees"), { target: { value: "piratetalk" } });
     expect(ladderRows()).toEqual(domRows());
     expect(ladderRows()).toEqual(["daemon:piratetalk|/home/indo/piratetalk"]);
+  });
+});
+
+const AIR_KEY = `${AIR_MACHINE}/ferryx`;
+const PRO_KEY = `${PRO_MACHINE}/ferryx-pro`;
+const OTHER_KEY = `${AIR_MACHINE}/other`;
+const ACCOUNT_KEYS: Record<string, string> = {
+  ferryx: AIR_KEY, "daemon:air-ferryx": AIR_KEY, "ferryx-pro": PRO_KEY, "daemon:pro-ferryx": PRO_KEY,
+};
+const accountKeyOf: AccountKeyOf = (project) => ACCOUNT_KEYS[project.workspaceId] ?? null;
+
+/** The one document both desktops follow; another project sits between the group's two machines. */
+function createAccount() {
+  const listeners = new Set<() => void>();
+  let snapshot: AccountSidebarSnapshot = {
+    ...ACCOUNT_SIDEBAR_SIGNED_OUT, received: true, status: "synced",
+    document: {
+      ...emptyAccountSidebarDocument(),
+      projects: [AIR_KEY, OTHER_KEY, PRO_KEY].map((key) => {
+        const [machineId, workspaceId] = key.split("/");
+        return { key, machineId, workspaceId, label: workspaceId };
+      }),
+    },
+  };
+  const sync = {
+    getSnapshot: () => snapshot,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+  };
+  const keys = () => snapshot.document!.projects.map((project) => project.key);
+  return {
+    keys,
+    /** `viewer` with its projects as a signed-in desktop lists them, in document order. */
+    signedIn: (viewer: MachineViewer): MachineViewer => ({
+      ...viewer,
+      projects: [...viewer.projects].sort((a, b) => keys().indexOf(accountKeyOf(a)!) - keys().indexOf(accountKeyOf(b)!)),
+    }),
+    view: {
+      accountId: "acct", sync, keyOf: accountKeyOf,
+      apply: (intent: AccountSidebarIntent) => {
+        snapshot = { ...snapshot, document: applySidebarIntent(snapshot.document!, intent, AIR_MACHINE) };
+        for (const listener of [...listeners]) listener();
+        return true;
+      },
+    },
+  };
+}
+
+describe("machines of one group in a signed-in account", () => {
+  const AIR_FIRST = [QUALIFIED_KEYS.airRoot, QUALIFIED_KEYS.airLane, QUALIFIED_KEYS.proRoot, QUALIFIED_KEYS.proLane];
+  const PRO_FIRST = [QUALIFIED_KEYS.proRoot, QUALIFIED_KEYS.proLane, QUALIFIED_KEYS.airRoot, QUALIFIED_KEYS.airLane];
+  // Each desktop has its own hub, and the two disagree.
+  const airLane = { laneOrder: { [GROUP_SECTION]: [QUALIFIED_KEYS.airRoot, QUALIFIED_KEYS.proRoot, QUALIFIED_KEYS.airLane, QUALIFIED_KEYS.proLane] }, laneLifecycles: {} };
+  const proLane = { laneOrder: { [GROUP_SECTION]: [QUALIFIED_KEYS.proRoot, QUALIFIED_KEYS.airRoot, QUALIFIED_KEYS.airLane, QUALIFIED_KEYS.proLane] }, laneLifecycles: {} };
+
+  function Desktop({ account, viewer, lane }: { account: ReturnType<typeof createAccount>; viewer: MachineViewer; lane: ReturnType<typeof sidebarLaneState> }) {
+    useSyncExternalStore(account.view.sync.subscribe, account.view.sync.getSnapshot);
+    const signedIn = account.signedIn(viewer);
+    return (
+      <Sidebar
+        projects={signedIn.projects} activeProjectId={viewer.activeProjectId} worktrees={viewer.worktrees}
+        inactiveProjectWorktrees={viewer.inactiveProjectWorktrees} agents={[]} activePath=""
+        laneOrder={lane.laneOrder} laneLifecycles={lane.laneLifecycles}
+        laneOwners={laneOwnersOf(viewer.projects, viewer.self, viewer.remoteState)}
+        onSelectWorktree={vi.fn()} onCreateWorktree={vi.fn()}
+      />
+    );
+  }
+
+  const PATHS: Record<string, string> = {
+    [QUALIFIED_KEYS.airRoot]: AIR_ROOT.path, [QUALIFIED_KEYS.airLane]: AIR_LANE.path,
+    [QUALIFIED_KEYS.proRoot]: PRO_ROOT.path, [QUALIFIED_KEYS.proLane]: PRO_LANE.path,
+  };
+  const rendered = () => [...document.querySelectorAll("[data-shortcut-worktree-path]")]
+    .map((element) => element.getAttribute("data-shortcut-worktree-path"));
+
+  it("takes back the notice of a refused order once a machine was moved", async () => {
+    const refused = createFakeViewOwner("other");
+    workspaceViewStore.follow([{ ...refused.owner, connect: () => ({
+      ...refused.owner.connect(),
+      write: async () => { throw { code: "INVALID_REQUEST", message: "refused", details: {} }; },
+    }) }]);
+    try {
+      await whenViews(workspaceViewStore, () => workspaceViewStore.getSnapshot().views.other !== undefined);
+      await expect(workspaceViewStore.reorder("other", ["b", "a"], ["a", "b"])).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+
+      const account = createAccount();
+      const viewer = airViewer();
+      remoteHostStore.setHosts(viewer.hosts);
+      setAccountSidebarView(account.view);
+      render(<Desktop account={account} viewer={viewer} lane={airLane} />);
+      expect(screen.getByRole("alert").textContent).toBe("Could not save worktree order.");
+
+      const from = dragOf(viewer, PRO_ROOT, true);
+      await act(async () => {
+        dndHarness.props!.onDragStart!({ active: { data: { current: from } } });
+        dndHarness.props!.onDragEnd!({ active: { data: { current: from } }, over: { data: { current: dragOf(viewer, AIR_ROOT, false) } } });
+      });
+      expect(account.keys()).toEqual([PRO_KEY, OTHER_KEY, AIR_KEY]);
+      expect(screen.queryByRole("alert")).toBeNull();
+    } finally {
+      workspaceViewStore.follow([]);
+    }
+  });
+
+  it("follows a drag past the other machine on both desktops, each with its own hub", async () => {
+    const hub = createFakeLaneHub();
+    setLaneLifecycleTransport(hub.transport);
+    const account = createAccount();
+    const both = () => [visibleRenderedKeys(account.signedIn(airViewer()), airLane, accountKeyOf),
+      visibleRenderedKeys(account.signedIn(proViewer()), proLane, accountKeyOf)];
+    expect(both()).toEqual([AIR_FIRST, AIR_FIRST]);
+
+    const drag = async (viewer: MachineViewer, lane: typeof airLane, from: DragData, to: DragData, expected: readonly string[]) => {
+      remoteHostStore.setHosts(viewer.hosts);
+      setAccountSidebarView(account.view);
+      const desktop = render(<Desktop account={account} viewer={viewer} lane={lane} />);
+      await act(async () => {
+        dndHarness.props!.onDragStart!({ active: { data: { current: from } } });
+        dndHarness.props!.onDragEnd!({ active: { data: { current: from } }, over: { data: { current: to } } });
+      });
+      expect(rendered()).toEqual(expected.map((key) => PATHS[key]));
+      expect(screen.queryByRole("alert")).toBeNull();
+      desktop.unmount();
+    };
+
+    const air = airViewer();
+    await drag(air, airLane, dragOf(air, PRO_ROOT, true), dragOf(air, AIR_ROOT, false), PRO_FIRST);
+    expect(account.keys()).toEqual([PRO_KEY, OTHER_KEY, AIR_KEY]);
+    expect(both()).toEqual([PRO_FIRST, PRO_FIRST]);
+
+    const pro = proViewer();
+    await drag(pro, proLane, dragOf(pro, PRO_LANE, false), dragOf(pro, AIR_LANE, true), AIR_FIRST);
+    expect(account.keys()).toEqual([AIR_KEY, OTHER_KEY, PRO_KEY]);
+    expect(both()).toEqual([AIR_FIRST, AIR_FIRST]);
+    expect(hub.reorderCalls).toEqual([]);
+  });
+
+  it("numbers Cmd+1..9 by the account's machine order", () => {
+    const account = createAccount();
+    setAccountSidebarView(account.view);
+    const viewer = account.signedIn(proViewer());
+    const ladder = listShortcutWorktrees({
+      projects: viewer.projects, activeProjectId: viewer.activeProjectId, activeWorktrees: viewer.worktrees,
+      inactiveProjectWorktrees: viewer.inactiveProjectWorktrees, laneOrder: proLane.laneOrder, remoteState: viewer.remoteState,
+      laneOwners: laneOwnersOf(viewer.projects, viewer.self, viewer.remoteState),
+    });
+    expect(ladder.map((row) => row.path)).toEqual(AIR_FIRST.map((key) => PATHS[key]));
   });
 });

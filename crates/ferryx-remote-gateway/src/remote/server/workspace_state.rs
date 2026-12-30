@@ -119,19 +119,33 @@ pub fn compute_worktree_attention(
 }
 
 impl WorkspaceSnapshotCache {
-    pub fn build(registry: &crate::worktree::WorkspaceRegistry) -> Self {
+    /// `previous` supplies the rows of a workspace that cannot be listed now.
+    pub fn build(registry: &crate::worktree::WorkspaceRegistry, previous: Option<&Self>) -> Self {
+        let snapshot = |workspace_id: &str, mgr: &crate::worktree::WorktreeManager| {
+            let root = canonicalize_or_raw(mgr.repo_root());
+            let worktrees = mgr.list_worktrees().unwrap_or_else(|error| {
+                tracing::warn!(workspace_id, %error, "Could not list the worktrees of a workspace");
+                previous
+                    .into_iter()
+                    .flat_map(|cache| &cache.workspaces)
+                    .find(|known| known.workspace_id == workspace_id && known.root == root)
+                    .map(|known| known.worktrees.clone())
+                    .unwrap_or_default()
+            });
+            WorkspaceSnapshot {
+                workspace_id: workspace_id.to_owned(),
+                root,
+                worktrees,
+            }
+        };
         let mut entries = registry.list();
         // Deterministic order: `WorkspaceRegistry::list` iterates a `HashMap`, whose
         // order is unspecified and can vary between calls.
         entries.sort_by(|(a, _), (b, _)| a.cmp(b));
         if entries.len() <= 1 {
             let workspaces = entries
-                .into_iter()
-                .map(|(workspace_id, mgr)| WorkspaceSnapshot {
-                    workspace_id,
-                    root: canonicalize_or_raw(mgr.repo_root()),
-                    worktrees: mgr.list_worktrees().unwrap_or_default(),
-                })
+                .iter()
+                .map(|(workspace_id, mgr)| snapshot(workspace_id, mgr))
                 .collect();
             return Self { workspaces };
         }
@@ -150,14 +164,10 @@ impl WorkspaceSnapshotCache {
                         break;
                     }
                     let (ref workspace_id, ref mgr) = entries[idx];
-                    let snapshot = WorkspaceSnapshot {
-                        workspace_id: workspace_id.clone(),
-                        root: canonicalize_or_raw(mgr.repo_root()),
-                        worktrees: mgr.list_worktrees().unwrap_or_default(),
-                    };
+                    let listed = snapshot(workspace_id, mgr);
                     *slots[idx]
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(snapshot);
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(listed);
                 });
             }
         });

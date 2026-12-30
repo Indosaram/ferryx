@@ -90,7 +90,7 @@ export function useMachineSupervisorSources(input: SupervisorSourceInput): Super
     return id;
   };
 
-  const links = machines.map((machine) => ({ machine, link: machine.online === false ? null : linkFor(machine.machineId) }));
+  const links = machines.map((machine) => ({ machine, link: linkFor(machine.machineId) }));
   const linkKey = links.map(({ machine, link }) => `${machine.machineId}:${link ? idOf(link.transport) : "-"}:${link?.deviceToken ?? ""}`).join("|");
 
   const linksRef = useRef(links);

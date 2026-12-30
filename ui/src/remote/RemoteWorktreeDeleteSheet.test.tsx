@@ -102,7 +102,7 @@ describe("RemoteWorktreeDeleteSheet for an SSH worktree", () => {
     const send = vi.fn(async (_machineId: string | null, path: string, init: { method: "GET" | "DELETE"; body?: string }) => {
       calls.push({ path, method: init.method, body: init.body });
       return init.method === "GET"
-        ? { status: 200, body: JSON.stringify({ dirtyCount: 1, liveSessionIds: [], branchDeletion: { merged: true } }) }
+        ? { status: 200, body: JSON.stringify({ dirtyCount: 1, liveSessionIds: ["pane-1", "pane-2"], branchDeletion: { merged: true } }) }
         : { status: 204, body: "" };
     });
     const onDeleted = vi.fn();
@@ -119,7 +119,43 @@ describe("RemoteWorktreeDeleteSheet for an SSH worktree", () => {
     await waitFor(() => expect(onDeleted).toHaveBeenCalledTimes(1));
     const removal = calls.find((call) => call.method === "DELETE");
     expect(removal?.path).toBe("/api/v1/workspace/ssh-worktrees");
-    expect(JSON.parse(removal?.body ?? "null")).toEqual({ workspaceId: "ssh:abc", wsId: "ssh-abc", slug: "feat-x", destructive: true });
+    expect(JSON.parse(removal?.body ?? "null")).toEqual({ workspaceId: "ssh:abc", wsId: "ssh-abc", slug: "feat-x", destructive: true, sessionIds: ["pane-1", "pane-2"] });
+  });
+
+  it("names the terminals a delete ends and a lock held elsewhere", async () => {
+    const send = vi.fn(async (_machineId: string | null, _path: string, init: { method: "GET" | "DELETE"; body?: string }) => init.method === "GET"
+      ? { status: 200, body: JSON.stringify({ dirtyCount: 0, liveSessionIds: ["pane-1"], branchDeletion: { merged: true } }) }
+      : { status: 409, body: JSON.stringify({ error: { code: "WORKTREE_BUSY" } }) });
+    const onDeleted = vi.fn();
+    render(<RemoteWorktreeDeleteSheet target={{ ...TARGET, workspaceId: "ssh:abc", wsId: "ssh-abc" }} send={send} onClose={vi.fn()} onDeleted={onDeleted} />);
+
+    expect((await screen.findByTestId("delete-worktree-live")).textContent).toContain("Deleting it ends them");
+    fireEvent.click(screen.getByTestId("delete-worktree-confirm"));
+    expect((await screen.findByRole("alert")).textContent).toContain("another computer or window");
+    expect(onDeleted).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [["pane-2"], "1 of them is in use on another device."],
+    [undefined, null],
+  ])("names the terminals another device uses only when the computer says so (%j)", async (elsewhereSessionIds, notice) => {
+    const send = vi.fn(async () => ({
+      status: 200, body: JSON.stringify({ dirtyCount: 0, liveSessionIds: ["pane-1", "pane-2"], elsewhereSessionIds, branchDeletion: { merged: true } }) }));
+    render(<RemoteWorktreeDeleteSheet target={{ ...TARGET, workspaceId: "ssh:abc", wsId: "ssh-abc" }} send={send} onClose={vi.fn()} onDeleted={vi.fn()} />);
+
+    const text = (await screen.findByTestId("delete-worktree-live")).textContent;
+    expect(text).toContain("2 terminals are still open");
+    if (notice) expect(text).toContain(notice);
+    else expect(text).not.toContain("another device");
+  });
+
+  it("says why it cannot delete when a terminal's folder is unknown", async () => {
+    const send = vi.fn(async (_machineId: string | null, _path: string, _init: { method: "GET" | "DELETE" }) => (
+      { status: 409, body: JSON.stringify({ error: { code: "WORKTREE_PANES_UNKNOWN" } }) }));
+    render(<RemoteWorktreeDeleteSheet target={{ ...TARGET, workspaceId: "ssh:abc", wsId: "ssh-abc" }} send={send} onClose={vi.fn()} onDeleted={vi.fn()} />);
+
+    expect((await screen.findByRole("alert")).textContent).toContain("nothing was closed or deleted");
+    expect((screen.getByTestId("delete-worktree-confirm") as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("names the role panes working in the worktree and never sends the delete", async () => {

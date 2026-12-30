@@ -14,7 +14,10 @@
 //! `Ok(None)` instead of failing the session.
 //!
 //! Selections marked `org.nspasteboard.ConcealedType` / `TransientType`
-//! (password managers) are never sent to the client.
+//! (password managers) or `com.apple.is-remote-clipboard` (macOS Universal
+//! Clipboard promises) are never materialized or sent to the client.
+//! Remote writes use `NSPasteboardContentsOptions::CurrentHostOnly` so macOS
+//! Universal Clipboard does not re-broadcast them back to the peer.
 
 use ferryx_rd_proto::MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES;
 use std::time::Duration;
@@ -26,9 +29,10 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_CLIPBOARD_TEXT_LIMIT: usize = MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES as usize;
 const MAX_TIFF_INPUT_BYTES: usize = 64 * 1024 * 1024;
 
-const CONCEALED_TYPES: [&str; 2] = [
+const CONCEALED_TYPES: [&str; 3] = [
     "org.nspasteboard.ConcealedType",
     "org.nspasteboard.TransientType",
+    "com.apple.is-remote-clipboard",
 ];
 
 #[derive(Debug, Error)]
@@ -71,6 +75,24 @@ fn general_pasteboard() -> Option<objc2::rc::Retained<objc2_app_kit::NSPasteboar
     // returns an autoreleased `NSPasteboard *` or `nil`. Every caller runs
     // inside `objc2::rc::autoreleasepool`.
     unsafe { msg_send![class!(NSPasteboard), generalPasteboard] }
+}
+
+fn set_pasteboard_text_local_only(pasteboard: &objc2_app_kit::NSPasteboard, text: &str) -> bool {
+    let text = objc2_foundation::NSString::from_str(text);
+    pasteboard.prepareForNewContentsWithOptions(
+        objc2_app_kit::NSPasteboardContentsOptions::CurrentHostOnly,
+    );
+    // SAFETY: NSPasteboardTypeString is an immutable AppKit constant.
+    unsafe { pasteboard.setString_forType(&text, objc2_app_kit::NSPasteboardTypeString) }
+}
+
+fn set_pasteboard_png_local_only(pasteboard: &objc2_app_kit::NSPasteboard, bytes: &[u8]) -> bool {
+    let data = objc2_foundation::NSData::with_bytes(bytes);
+    pasteboard.prepareForNewContentsWithOptions(
+        objc2_app_kit::NSPasteboardContentsOptions::CurrentHostOnly,
+    );
+    // SAFETY: NSPasteboardTypePNG is an immutable AppKit constant.
+    unsafe { pasteboard.setData_forType(Some(&data), objc2_app_kit::NSPasteboardTypePNG) }
 }
 
 /// `NSPasteboard.generalPasteboard`. Each call runs inside an autorelease pool
@@ -130,10 +152,7 @@ impl Pasteboard for GeneralPasteboard {
             let Some(pasteboard) = general_pasteboard() else {
                 return false;
             };
-            let text = objc2_foundation::NSString::from_str(text);
-            pasteboard.clearContents();
-            // SAFETY: NSPasteboardTypeString is an immutable AppKit constant.
-            unsafe { pasteboard.setString_forType(&text, objc2_app_kit::NSPasteboardTypeString) }
+            set_pasteboard_text_local_only(&pasteboard, text)
         })
     }
 
@@ -142,10 +161,7 @@ impl Pasteboard for GeneralPasteboard {
             let Some(pasteboard) = general_pasteboard() else {
                 return false;
             };
-            let data = objc2_foundation::NSData::with_bytes(bytes);
-            pasteboard.clearContents();
-            // SAFETY: NSPasteboardTypePNG is an immutable AppKit constant.
-            unsafe { pasteboard.setData_forType(Some(&data), objc2_app_kit::NSPasteboardTypePNG) }
+            set_pasteboard_png_local_only(&pasteboard, bytes)
         })
     }
 }
@@ -372,6 +388,7 @@ mod tests {
         text: RefCell<Option<String>>,
         png: RefCell<Option<Vec<u8>>>,
         tiff: RefCell<Option<Vec<u8>>>,
+        payload_reads: RefCell<usize>,
         reject_writes: bool,
     }
 
@@ -384,6 +401,7 @@ mod tests {
                 text: RefCell::new(None),
                 png: RefCell::new(None),
                 tiff: RefCell::new(None),
+                payload_reads: RefCell::new(0),
                 reject_writes: false,
             }
         }
@@ -410,12 +428,15 @@ mod tests {
             self.types.borrow().clone()
         }
         fn text(&self) -> Option<String> {
+            *self.payload_reads.borrow_mut() += 1;
             self.text.borrow().clone()
         }
         fn png(&self) -> Option<Vec<u8>> {
+            *self.payload_reads.borrow_mut() += 1;
             self.png.borrow().clone()
         }
         fn tiff(&self) -> Option<Vec<u8>> {
+            *self.payload_reads.borrow_mut() += 1;
             self.tiff.borrow().clone()
         }
         fn set_text(&self, text: &str) -> bool {
@@ -615,5 +636,52 @@ mod tests {
         }
         assert_eq!(read_back.as_deref(), Some(marker.as_str()));
         assert_eq!(echoed, None);
+    }
+
+    #[test]
+    fn universal_clipboard_promise_is_skipped_without_reading_payload() {
+        let fake = Fake::default();
+        let mut clipboard = MacClipboard::with_pasteboard(&fake);
+
+        fake.local_copy("from macbook pro");
+        fake.types
+            .borrow_mut()
+            .push("com.apple.is-remote-clipboard".to_owned());
+        *fake.png.borrow_mut() = Some(png());
+
+        assert_eq!(clipboard.poll().unwrap(), None);
+        assert_eq!(clipboard.poll_image().unwrap(), None);
+        assert_eq!(clipboard.read_snapshot().unwrap(), None);
+        assert_eq!(
+            *fake.payload_reads.borrow(),
+            0,
+            "Universal Clipboard items must be skipped before calling stringForType/dataForType"
+        );
+    }
+
+    #[test]
+    fn local_only_pasteboard_writes_round_trip_on_unique_pasteboard() {
+        let image = png();
+        objc2::rc::autoreleasepool(|_| {
+            let pasteboard = objc2_app_kit::NSPasteboard::pasteboardWithUniqueName();
+            let before = pasteboard.changeCount();
+            assert!(set_pasteboard_text_local_only(
+                &pasteboard,
+                "local-only text"
+            ));
+            let after_text = pasteboard.changeCount();
+            assert!(after_text > before);
+            let read_text =
+                unsafe { pasteboard.stringForType(objc2_app_kit::NSPasteboardTypeString) }
+                    .map(|s| s.to_string());
+            assert_eq!(read_text.as_deref(), Some("local-only text"));
+
+            assert!(set_pasteboard_png_local_only(&pasteboard, &image));
+            assert!(pasteboard.changeCount() > after_text);
+            let read_png = unsafe { pasteboard.dataForType(objc2_app_kit::NSPasteboardTypePNG) }
+                .map(|d| d.to_vec());
+            assert_eq!(read_png.as_deref(), Some(image.as_slice()));
+            pasteboard.clearContents();
+        });
     }
 }

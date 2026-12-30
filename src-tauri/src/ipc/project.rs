@@ -133,9 +133,29 @@ pub async fn cmd_layout_get(
     workspace_id: String,
     worktree_key: Option<String>,
     after_revision: Option<u64>,
+    pending_leaves: Option<Vec<String>>,
 ) -> Result<crate::remote::machine_protocol::SharedLayout, IpcError> {
     daemon_client
-        .layout_get(&workspace_id, worktree_key.as_deref(), after_revision)
+        .layout_get(
+            &workspace_id,
+            worktree_key.as_deref(),
+            after_revision,
+            pending_leaves.unwrap_or_default(),
+        )
+        .await
+}
+
+#[cfg(feature = "desktop")]
+/// Reads one layout document only if it is the current one; `None` when the daemon predates
+/// layouts. An SSH target that does not answer is an error.
+#[tauri::command]
+pub async fn cmd_layout_get_current(
+    daemon_client: State<'_, Arc<DaemonClient>>,
+    workspace_id: String,
+    worktree_key: Option<String>,
+) -> Result<Option<crate::remote::machine_protocol::SharedLayout>, IpcError> {
+    daemon_client
+        .layout_get_current(&workspace_id, worktree_key.as_deref())
         .await
 }
 
@@ -166,7 +186,45 @@ pub async fn cmd_layout_wait(
     after_revision: u64,
 ) -> Result<crate::remote::machine_protocol::SharedLayout, IpcError> {
     daemon_client
-        .layout_get(&workspace_id, worktree_key.as_deref(), Some(after_revision))
+        .layout_get(
+            &workspace_id,
+            worktree_key.as_deref(),
+            Some(after_revision),
+            Vec::new(),
+        )
+        .await
+}
+
+#[cfg(feature = "desktop")]
+/// Reads one workspace's view document (worktree order and pane marks); `None` when the daemon
+/// predates it. With `after_revision` the daemon parks as it does for a layout.
+#[tauri::command]
+pub async fn cmd_workspace_view_get(
+    daemon_client: State<'_, Arc<DaemonClient>>,
+    workspace_id: String,
+    after_revision: Option<u64>,
+) -> Result<Option<crate::remote::machine_protocol::WorkspaceView>, IpcError> {
+    if !daemon_client.supports_workspace_view().await? {
+        return Ok(None);
+    }
+    daemon_client
+        .workspace_view_get(&workspace_id, after_revision)
+        .await
+        .map(Some)
+}
+
+#[cfg(feature = "desktop")]
+/// Writes worktree order and reads; a stale base answers the stored document with `conflict`.
+#[tauri::command]
+pub async fn cmd_workspace_view_put(
+    daemon_client: State<'_, Arc<DaemonClient>>,
+    workspace_id: String,
+    base_revision: u64,
+    worktree_order: Option<Vec<String>>,
+    read: Vec<crate::remote::machine_protocol::PaneMarkRead>,
+) -> Result<crate::remote::machine_protocol::WorkspaceViewPutOutcome, IpcError> {
+    daemon_client
+        .workspace_view_put(&workspace_id, base_revision, worktree_order, read)
         .await
 }
 
@@ -183,7 +241,7 @@ pub async fn cmd_project_refs(
         let manager = registry
             .manager(&request.workspace_id)
             .map_err(IpcError::from)?;
-        if !manager.is_git_backed() {
+        if !manager.git_backing().map_err(IpcError::from)? {
             return Ok(ProjectRefs::default());
         }
         project_refs(manager.repo_root())

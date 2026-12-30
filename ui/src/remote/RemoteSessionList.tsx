@@ -7,7 +7,7 @@ import { MultiTargetVoiceSheet, type VoiceTargetSession } from "./chat/MultiTarg
 import type { DictationSubmit, HostSttOption } from "./chat/useMultiDictation";
 import { IconButton } from "../components/ui/IconButton";
 import { buildRemoteInventory, declaresOwnProperty, type RemoteInventoryModel } from "./remoteInventoryView";
-import { isPathWithinWorktree, normalizeRemotePath } from "./remoteSessionInventory";
+import { isPathWithinWorktree, normalizeRemotePath, isListedPane } from "./remoteSessionInventory";
 import { RemoteSidebar, type RemoteRolePanes, type RemoteSidebarPending, type RemoteSidebarSessionTarget, type RemoteSidebarTarget } from "./RemoteSidebar";
 import type { RemoteWorktreeRowActions } from "./useRemoteWorktreeActions";
 import { RemoteTerminalTabStrip, stripTabs, type RemoteStripTab } from "./RemoteTerminalTabStrip";
@@ -861,7 +861,7 @@ export function sidebarSessionOption(
     const ownerSection = sections.find((section) => section.machineId === owned.machineId);
     const ownerNodePath = normalizeRemotePath(owned.node.path);
     const ownerCandidates = (ownerSection?.sessions ?? []).filter((entry) => {
-      if (entry.running === false) return false;
+      if (!isListedPane(entry)) return false;
       if (
         entry.workspaceId === owned.node.workspaceId &&
         (entry.worktreeSlug ?? null) === (owned.node.worktreeSlug ?? null)

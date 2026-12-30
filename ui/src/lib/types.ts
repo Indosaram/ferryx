@@ -126,6 +126,8 @@ export type Worktree = {
   stale?: boolean;
   offline?: boolean;
   disabled?: boolean;
+  /** Opening this offline row asks its machine again: nothing announces that an SSH machine is back. */
+  opensWhileOffline?: boolean;
   freshness?: WorktreeFreshness;
   path: string;
   head: string;
@@ -233,6 +235,27 @@ export type TerminalSignal = "interrupt" | "terminate" | "kill";
 
 export type SessionProcessState = "standby" | "running" | "suspended" | "hibernated";
 
+/** Capability of a host that restores its own panes after an abnormal loss. */
+export const PANE_CONTINUITY_CAPABILITY = "paneContinuityV1";
+
+/** The owning daemon's continuity record of one pane. Absent from older hosts. */
+export type PaneContinuity = {
+  state: "none" | "restoring" | "restored" | "interrupted" | "failed";
+  /** The owning daemon restores this pane itself, so a client must not resume it. */
+  owned: boolean;
+  /** The lost session this one replaces. */
+  recoveredFrom?: string | null;
+  reason?: string | null;
+  /** The workspace whose layouts have to show this running pane, which no layout ever named. */
+  awaitsTabIn?: string | null;
+  /** With `awaitsTabIn`: no desktop opened the pane, or the one that did had its time, so any may show it. */
+  unclaimed?: boolean;
+  /** A supervisor started this pane for its own work. */
+  background?: boolean;
+  /** For a session that exited: a later start of its owner can offer the pane again. */
+  mayReturn?: boolean;
+};
+
 export type TerminalSessionSummary = {
   sessionId: string;
   incarnation?: string | null;
@@ -244,7 +267,13 @@ export type TerminalSessionSummary = {
   processState?: SessionProcessState;
   /** Set for a pane the supervisor's hub launched; absent from older daemons. */
   rolePane?: import("./rolePanes").RolePane;
+  continuity?: PaneContinuity | null;
 };
+
+/** A session list; one that says it is partial left sessions out, so an absent row proves nothing. */
+export interface TerminalSessionList extends Array<TerminalSessionSummary> {
+  completeness?: "complete" | "partial";
+}
 
 export type AgentProviderSessionKey = "session_id" | "conversation_id";
 
@@ -269,6 +298,12 @@ export type SessionRecoveryState =
 export type RemoteFailure = {
   kind: "network" | "transport" | "authentication" | "missing" | "expired" | "protocol" | "busy" | "staleGeneration" | "disconnected";
   message: string;
+  /** Who controls the pane, when a paired host refused it with CONTROL_CONFLICT. */
+  holder?: string | null;
+  /** The host lets the user take the pane over from its holder. */
+  takeover?: boolean;
+  /** When the holder's user took the pane: 0 when it attached by itself, absent when the owner is too old to say. */
+  takenGeneration?: number | null;
 };
 export type RemoteReplayGap = { requestedAfterCursor: string; availableFromCursor: string };
 export type PairedTerminalStatusDescriptor = {
@@ -336,9 +371,26 @@ export type RemoteSessionStatusResponse = {
   paired?: PairedSessionStatus | null;
 };
 /** Connection of a paired proxy; generation 0 means it holds no controller right now. */
-export type PairedSessionStatus = Pick<TerminalRemoteStatus, "state" | "generation" | "failure">;
+export type PairedSessionStatus = Pick<TerminalRemoteStatus, "state" | "generation" | "failure"> & {
+  /**
+   * Set when the target owns the pane and runs nothing for it: it ended there, so nothing here
+   * resumes it. `continuity.mayReturn` then says whether the target's next start can offer it again.
+   */
+  endedOnTarget?: "ended" | "closed";
+  /** Set when the target still lists the pane but could not restore it, with the reason. */
+  continuity?: PaneContinuity | null;
+  /** Set when the target restored the pane under a new session: the pane moves there. */
+  replacement?: {
+    sessionId: string;
+    daemonEpoch: string;
+    incarnation: string;
+    continuity?: PaneContinuity | null;
+  } | null;
+};
 export type SshRecoveryStatus = Omit<TerminalRemoteStatus, "state"> & {
   state: RemoteConnectionState | "missing" | "legacyLost";
+  /** Why the owner could not restore the pane; only with `expired`. */
+  continuity?: PaneContinuity | null;
 };
 
 export type TerminalSession = {
@@ -396,7 +448,17 @@ export type TerminalSession = {
   setupCommand?: string;
   /** A pane the supervisor's hub launched: closing it only hides it, never ends its process. */
   rolePane?: import("./rolePanes").RolePane;
+  /** Transient: the owning daemon's continuity record of this pane, from its session row. Never persisted. */
+  continuity?: PaneContinuity | null;
+  /**
+   * The owner's session id behind a paired proxy, kept so a pane lost across a restart can be found.
+   * `daemonEpoch` is that session's epoch: whoever writes one of the two writes the other.
+   */
+  ownerSessionId?: string | null;
 };
+
+/** A session of a paired owner. Its id means nothing under another session's epoch; null is unknown. */
+export type OwnerSessionRef = { sessionId: string; daemonEpoch: string | null };
 
 export type TerminalTab = {
   kind?: "terminal";
@@ -1198,6 +1260,12 @@ export interface PersistedTerminalSession {
   providerSession?: AgentProviderSession | null;
   /** A pane the supervisor's hub launched; restored so closing it still only hides it. */
   rolePane?: import("./rolePanes").RolePane;
+  /** The owner's session id behind a paired proxy. */
+  ownerSessionId?: string | null;
+  /** Why the pane has no terminal: its first start failed with this. */
+  startFailure?: string;
+  /** Saved only for a pane its owner saw end. */
+  continuity?: PaneContinuity | null;
 }
 
 export interface PersistedWorkspace {
@@ -1225,6 +1293,8 @@ export interface PersistedWorkspaceSession {
   timestamp: number;
   activeWorkspaceId: string;
   workspaces: Record<string, PersistedWorkspace>;
+  /** Set by the backend in a window's file when the person closed the window. */
+  closedByUser?: boolean;
 }
 
 export type CliLauncherStatus = {

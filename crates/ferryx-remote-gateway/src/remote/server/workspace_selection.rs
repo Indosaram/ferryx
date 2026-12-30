@@ -50,12 +50,20 @@ pub async fn select_workspace(
     }
 
     if let Some(session_id) = payload.session_id.as_deref() {
-        let details = state
-            .session_backend
-            .describe_session(session_id)
-            .await
-            .map_err(|_| (StatusCode::BAD_REQUEST, "Session unavailable".into()))?;
-        if !details.running || details.workspace_id.as_deref() != Some(&payload.workspace_id) {
+        let details = state.session_backend.describe_session(session_id).await;
+        // A pane with no process can still be opened while this host holds it for restore. Its
+        // own records say so, never the request.
+        let workspace = match &details {
+            Ok(details) if details.running => details.workspace_id.clone(),
+            _ => state
+                .machine_services
+                .as_ref()
+                .and_then(|services| services.sessions.held_pane_workspace(session_id)),
+        };
+        if workspace.is_none() && details.is_err() {
+            return Err((StatusCode::BAD_REQUEST, "Session unavailable".into()));
+        }
+        if workspace.as_deref() != Some(&payload.workspace_id) {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "Session does not belong to project".into(),

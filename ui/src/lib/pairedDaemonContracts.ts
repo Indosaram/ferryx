@@ -1,5 +1,6 @@
 import type { RunTarget } from "./scopedContracts";
 import type { AgentContinueStartup } from "./tauri";
+import type { PaneContinuity } from "./types";
 
 export class MachineDecodeError extends Error {
   constructor(readonly code: "INVALID_REQUEST" | "PAYLOAD_TOO_LARGE") {
@@ -90,6 +91,23 @@ function provider(value: unknown) {
     ...(v.launcher === undefined || v.launcher === null ? {} : { launcher: choice(v.launcher, ["mhc"]) }),
     ...(v.transcriptPath === undefined ? {} : { transcriptPath: text(v.transcriptPath) }) };
 }
+// A malformed value, or a state added by a newer host, reads as absent so the session row survives.
+export function decodePaneContinuity(value: unknown): { continuity?: PaneContinuity } {
+  if (value === undefined || value === null) return {};
+  try {
+    const v = object(value);
+    return { continuity: { state: choice(v.state, ["none", "restoring", "restored", "interrupted", "failed"]), owned: bool(v.owned),
+      ...(v.recoveredFrom === undefined || v.recoveredFrom === null ? {} : { recoveredFrom: text(v.recoveredFrom) }),
+      ...(v.reason === undefined || v.reason === null ? {} : { reason: text(v.reason) }),
+      ...(v.awaitsTabIn === undefined || v.awaitsTabIn === null ? {} : { awaitsTabIn: text(v.awaitsTabIn) }),
+      ...(v.unclaimed === true ? { unclaimed: true } : {}),
+      ...(v.background === true ? { background: true } : {}),
+      ...(typeof v.mayReturn === "boolean" ? { mayReturn: v.mayReturn } : {}) } };
+  } catch (error) {
+    if (error instanceof MachineDecodeError) return {};
+    throw error;
+  }
+}
 function session(value: unknown) {
   const v = object(value);
   return { target: decodeRemoteTarget(v.target), workspaceId: text(v.workspaceId), worktree: nullable(v.worktree, identity),
@@ -98,6 +116,7 @@ function session(value: unknown) {
     ...(v.launchProviderSession === undefined || v.launchProviderSession === null ? {} : { launchProviderSession: provider(v.launchProviderSession) }),
     ...(v.title === undefined || v.title === null ? {} : { title: typeof v.title === "string" ? v.title : invalid() }),
     ...(v.agentType === undefined || v.agentType === null ? {} : { agentType: typeof v.agentType === "string" ? v.agentType : invalid() }),
+    ...decodePaneContinuity(v.continuity),
     startSequence: decodeU64(v.startSequence), endSequence: decodeU64(v.endSequence) };
 }
 export function decodePairedProject(value: unknown) {

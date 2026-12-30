@@ -804,6 +804,10 @@ export function useAccountWorktrees(
         noteSessionsPayload(machine.machineId, sessData);
 
         if (isGenerationAlive()) {
+          // The computer answered, so a presence the relay reported before is out of date.
+          setMachines((prev) => prev.some((listed) => listed.machineId === machine.machineId && listed.online === false)
+            ? prev.map((listed) => listed.machineId === machine.machineId ? machine : listed)
+            : prev);
           setMachineStatuses((prev) => ({
             ...prev,
             [machine.machineId]: {
@@ -1063,7 +1067,8 @@ export function useAccountWorktrees(
       try {
         const attachKey = await getOrCreateAttachKey();
         if (!attachKey || !isRetryAlive()) return;
-        await probeMachine(machine, attachKey, isRetryAlive);
+        // The cached presence is what the person is retrying past: the computer itself is asked.
+        await probeMachine({ ...machine, online: true }, attachKey, isRetryAlive);
       } catch (err) {
         if (isRetryAlive()) {
           setMachineStatuses((prev) => ({

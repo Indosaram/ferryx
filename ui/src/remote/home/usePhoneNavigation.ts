@@ -77,13 +77,21 @@ export type PhoneNavigation = {
 /**
  * `enabled` is false on wide layouts and before sign-in: then the hook neither reads nor
  * writes history, and the screen stays at the Supervisor home default.
+ *
+ * `openSessionId` is the session the page has open in either layout. Rotating a phone passes
+ * through the wide layout, so narrowing again returns to the Session screen it left, or to the
+ * session opened while the layout was wide.
  */
-export function usePhoneNavigation(enabled: boolean): PhoneNavigation {
+export function usePhoneNavigation(enabled: boolean, openSessionId: string | null = null): PhoneNavigation {
   const [screen, setScreen] = useState<PhoneScreen>(HOME_DEFAULT);
   /** A screen a view transition has committed to but not yet rendered (its update runs async). */
   const pendingRef = useRef<PhoneScreen | null>(null);
   const pendingBackToHomeRef = useRef(false);
   const moveSeqRef = useRef(0);
+  const openSessionIdRef = useRef(openSessionId);
+  openSessionIdRef.current = openSessionId;
+  /** What was on screen when the layout widened; null while the phone layout is the one shown. */
+  const widenedRef = useRef<{ readonly inSession: boolean; readonly sessionId: string | null } | null>(null);
   const screenRef = useRef(screen);
   screenRef.current = pendingRef.current ?? screen;
   /** Every screen change goes through here. Home <-> Session runs the matching slide unless
@@ -113,11 +121,27 @@ export function usePhoneNavigation(enabled: boolean): PhoneNavigation {
       // screen, whose history entry the wide layout does not own. Sign-out calls reset().
       pendingBackToHomeRef.current = false;
       const current = screenRef.current;
+      widenedRef.current = { inSession: current.kind === "session", sessionId: openSessionIdRef.current };
       if (current.kind === "session") moveTo({ kind: "home", destination: current.from }, true);
       return;
     }
-    // Anchor the current entry as the home the back gesture lands on.
-    writeHistory(screenRef.current, "replace");
+    const widened = widenedRef.current;
+    widenedRef.current = null;
+    const home = screenRef.current;
+    const returning = widened !== null && home.kind === "home" && openSessionIdRef.current !== null &&
+      (widened.inSession || openSessionIdRef.current !== widened.sessionId);
+    if (returning) {
+      const session: PhoneScreen = { kind: "session", from: home.destination };
+      // The entry pushed before the layout widened is still the current one and is used again.
+      if (screenFromState(window.history.state)?.kind !== "session") {
+        writeHistory(home, "replace");
+        writeHistory(session, "push");
+      }
+      moveTo(session, true);
+    } else {
+      // Anchor the current entry as the home the back gesture lands on.
+      writeHistory(home, "replace");
+    }
     const onPop = (event: PopStateEvent) => {
       const activeOverlay = overlayIdFromState(event.state);
       for (const id of inFlightOverlayIds) {
@@ -200,6 +224,7 @@ export function usePhoneNavigation(enabled: boolean): PhoneNavigation {
 
   const reset = useCallback(() => {
     pendingBackToHomeRef.current = false;
+    if (widenedRef.current) widenedRef.current = { inSession: false, sessionId: openSessionIdRef.current };
     moveTo(HOME_DEFAULT, true);
     if (enabled) writeHistory(HOME_DEFAULT, "replace");
   }, [enabled, moveTo]);

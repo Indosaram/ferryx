@@ -80,6 +80,7 @@ import {
   isChatPermissionMode,
   LAUNCHABLE_CHAT_AGENTS,
   normalizeLaunchAgentId,
+  phoneOpener,
   resolveLaunchEffort,
   SESSION_AGENT_LAUNCH_CAPABILITY,
   type ChatModelInfo,
@@ -136,6 +137,7 @@ import type { MobileChatComposerHandle } from "./chat/MobileChatComposer";
 import type { ComposerControlChange, ComposerControlNotice } from "./chat/MobileChatComposer";
 import { applyReferenceControl, REFERENCE_CONTROL_EFFORT_ID } from "./chat/referenceControl";
 import { referenceDrafts } from "./chat/referenceDraft";
+import { TerminalLineDrafts } from "./terminalLineDrafts";
 import { referenceQueues, type HeldMessage } from "./chat/referenceQueue";
 import {
   SEND_QUEUE_CAPABILITY,
@@ -284,7 +286,10 @@ import {
   selectInventorySession,
   type RemoteSessionInventory,
   type RemoteSessionInventoryEntry,
+  isListedPane,
 } from "./remoteSessionInventory";
+import { canRetryPane, findReplacementRow, isPaneEnded, paneContinuityNotice, paneRetryRefusal } from "../lib/paneContinuity";
+import { PANE_CONTINUITY_CAPABILITY } from "../lib/types";
 
 const EXTERNAL_WORKTREE_SPAWN_V1 = "externalWorktreeSpawnV1";
 
@@ -370,7 +375,9 @@ import {
 } from "./browserHandoff";
 import { RemoteBrowserHandoffBanner } from "./RemoteBrowserHandoffBanner";
 import { directSidebarInventory } from "./directSidebarInventory";
+import type { SidebarFetch } from "./remoteSidebarSource";
 import { useRemoteSidebarModel } from "./useRemoteSidebarModel";
+import { paneSelection, useRemotePaneMarks, WORKSPACE_VIEW_CAPABILITY } from "./useRemotePaneMarks";
 import { AccountButton } from "./home/AccountButton";
 import { HOME_HEADER_ICON } from "./home/PhoneHomeHeader";
 import { optionForSession } from "./home/phoneHomeModel";
@@ -1612,6 +1619,14 @@ const CHAT_VIEW_ONLY_WARNING =
   "This phone can only view this session, so that message wasn't sent. It is back in the message box.";
 const CHAT_OUTCOME_UNKNOWN_WARNING =
   "That message may have reached the session, but your computer didn't confirm it. It is back in the message box, held read-only, and won't be sent again on its own.";
+/** The same refusals for a held or queued message, whose row keeps the text. */
+const CHAT_ROW_NO_AGENT_WARNING =
+  "No agent is running in this terminal, so that message wasn't sent. It is still in the list by the message box.";
+const CHAT_ROW_SEND_FAILED_WARNING = "That message was not delivered. It is still in the list by the message box.";
+const CHAT_ROW_VIEW_ONLY_WARNING =
+  "This phone can only view this session, so that message wasn't sent. It is still in the list by the message box.";
+const CHAT_ROW_OUTCOME_UNKNOWN_WARNING =
+  "That message may have reached the session, but your computer didn't confirm it. It is still in the list by the message box and won't be sent again on its own.";
 const CHAT_STOP_REFUSED_WARNING =
   "Stop isn't available for this agent here, so nothing was sent. Open the terminal and press Ctrl-C to interrupt it.";
 const CHAT_QUEUE_POLL_MS = 2_000;
@@ -1619,6 +1634,7 @@ const CHAT_STOP_FAILED_WARNING = "The stop request was not delivered.";
 const CHAT_HELD_WARNING = "Not sent: answer with one of the options above.";
 const CHAT_AMBIGUOUS_ANSWER_WARNING = "That answer did not name exactly one option, so it was not sent.";
 const CHAT_NO_SESSION_WARNING = "This session is not attached yet, so nothing was sent.";
+const CHAT_PANE_STARTING_WARNING = "This terminal is still starting, so nothing was sent. Try again in a moment.";
 const CHAT_SUBMIT_TOO_LONG_WARNING = "That message is longer than the composer allows, so it was not sent.";
 const CHAT_OLDER_FAILED_WARNING = "Could not load earlier messages.";
 const CHAT_PROMPT_CHANGED_MESSAGE = "The question changed on your computer. Check it and answer again.";
@@ -1740,6 +1756,7 @@ function mapReferenceTurns(page: ReferenceHistoryPage): MobileChatMessageProps[]
       role: turn.role,
       content: text,
       timestamp: turn.startedAt ?? undefined,
+      lastActivityAt: turn.endedAt ?? undefined,
       referenceParts: parts,
       referenceSource: turn.source ?? null,
       referenceAbandoned: turn.abandoned ?? null,
@@ -2288,8 +2305,8 @@ export const RemoteHostConnection: React.FC<{
     if (host) remoteHostStore.upsertHost({ ...host, deviceToken: fresh });
     setToken((current) => (current === previous ? fresh : current));
   }), [hostId]);
-  const [model, setModel] = useState<RemoteWorkspaceModel>(EMPTY_MODEL);
-  const modelRef = useRef(model);
+  const [publishedModel, setModel] = useState<RemoteWorkspaceModel>(EMPTY_MODEL);
+  const modelRef = useRef(publishedModel);
   /** The session opened on this phone, including continuation, kept over desktop refreshes. */
   const localSessionRef = useRef<{ workspaceId: string; tabId: string; terminal: RemoteTerminalItem } | null>(null);
   /** Direct-mode freshly launched pane kept over early /workspace/state refreshes before desktop adoption. */
@@ -2303,7 +2320,7 @@ export const RemoteHostConnection: React.FC<{
   // Set by every user-driven selection that names a session or tab: the read-only
   // desktop-context sync must never replace an independently chosen session.
   const independentSessionRef = useRef(false);
-  modelRef.current = model;
+  modelRef.current = publishedModel;
   const [pending, setPending] = useState<RemoteContextOption | null>(null);
   const [selectorOpen, setSelectorOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
@@ -2427,6 +2444,10 @@ export const RemoteHostConnection: React.FC<{
   /** Bumped when a history read is refused TARGET_EXPIRED, so the pane's session rows are re-read. */
   const [chatSessionRowsTick, setChatSessionRowsTick] = useState(0);
   const [chatComposerNotice, setChatComposerNotice] = useState<string | null>(null);
+  /** The pane that last refused a message, and whether a row kept its text; the reason is shown for as long as it holds. */
+  const [chatRefused, setChatRefused] = useState<{ readonly sessionId: string | null; readonly keptInRow: boolean } | null>(null);
+  /** Sessions shown here that had an agent: without one now, they are no plain shell to start another in. */
+  const agentSessionsRef = useRef(new Set<string>());
   const [chatComposerNoticeAction, setChatComposerNoticeAction] = useState<{ readonly label: string; readonly onAction: () => void } | null>(null);
   // The fence the newest read was issued under: a response for another one is dropped.
   const chatFenceRef = useRef<ReferenceHistoryFence | null>(null);
@@ -2657,6 +2678,7 @@ export const RemoteHostConnection: React.FC<{
     setModel(EMPTY_MODEL);
     setPending(null);
     setOptimisticSessionId(null);
+    setHeldPick(null);
     optimisticSocketSessionIdRef.current = null;
     optimisticSocketClosedRef.current = false;
     pendingSelectionRef.current = null;
@@ -2749,6 +2771,53 @@ export const RemoteHostConnection: React.FC<{
   /* The machine inventory is read from effects and socket callbacks that are declared
      before the derived model below, so it is mirrored into a ref every render. */
   const inventoryRef = useRef<RemoteSessionInventory | null>(null);
+  /** A direct connection's session rows, kept apart from the account inventories. */
+  const [directHostRows, setDirectHostRows] = useState<{ connection: string; inventory: RemoteSessionInventory } | null>(null);
+  const directHostRowsRef = useRef(directHostRows);
+  /** A direct connection's pick of a held pane. `desktop` is where the desktop stood when it was
+      made (or since it reached the pane), so a later report elsewhere means it moved on.
+      `started` marks a pane begun here that no session list names yet. `agentType` is the last
+      agent known there: its agent until the list names the pane, afterwards only what it had. */
+  const [heldPick, setHeldPick] = useState<{ sessionId: string; tabId: string | null; desktop: string; started: boolean;
+    agentType: string | null;
+    place: { workspaceId: string; worktreeSlug: string | null; worktreeLabel: string | null; worktreePath: string | null } } | null>(null);
+  /** What this device shows. With no desktop window the owner's context stays where it was, so a
+      held pick names the project itself: the header, the tab strip and New terminal follow it. */
+  const model = useMemo<RemoteWorkspaceModel>(() => {
+    if (!heldPick || publishedModel.context.activeTabId) return publishedModel;
+    const { workspaceId, worktreeSlug, worktreeLabel, worktreePath } = heldPick.place;
+    const entries = directHostRows?.inventory.entries ?? [];
+    const entry = entries.find((row) => row.sessionId === heldPick.sessionId);
+    return {
+      ...publishedModel,
+      context: {
+        ...publishedModel.context,
+        workspaceId,
+        worktreeSlug,
+        worktreeLabel,
+        worktreePath,
+        daemonEpoch: entry?.daemonEpoch ?? publishedModel.context.daemonEpoch,
+        activeTerminal: {
+          sessionId: heldPick.sessionId,
+          running: entry?.running ?? heldPick.started,
+          title: entry?.title ?? "Terminal",
+          workspaceId,
+          worktreeLabel,
+        },
+        terminalTabs: machineTabsFromInventory(entries, workspaceId, worktreeSlug, worktreeLabel, { worktreePath }),
+      },
+    };
+  }, [directHostRows, heldPick, publishedModel]);
+  const [paneRetry, setPaneRetry] = useState<{ sessionId: string; pending: boolean; error: string | null } | null>(null);
+  /** The pane being retried, under its current id. */
+  const paneRetryInFlightRef = useRef<string | null>(null);
+  const heldPickRef = useRef(heldPick);
+  const sidebarSectionsRef = useRef<ReturnType<typeof useRemoteSidebarModel>>([]);
+  heldPickRef.current = heldPick;
+  const directConnectionRef = useRef<string | null>(null);
+  const directReadRef = useRef(0);
+  const directAppliedRef = useRef(0);
+  const directHeldRef = useRef<{ connection: string; sid: string } | null>(null);
   const scheduleInventoryRefreshRef = useRef<() => void>(() => {});
   // Re-arms the read-only desktop-context sync when a same-machine inventory refresh
   // (session started/exited boundary) lands: same-context tab changes are re-read
@@ -2763,6 +2832,22 @@ export const RemoteHostConnection: React.FC<{
   const lastFollowedRef = useRef<{ connection: AccountConnection; key: string | null } | null>(null);
   const exactContinuityRestoreRef = useRef(false);
   const restoredFocusBaseline = useRef<AccountConnection | null>(null);
+  // The chat someone has touched or typed in on this screen. Following the desktop away from it
+  // would hand their next message to another agent, so only a chat merely being watched follows.
+  const handledChatSessionRef = useRef<string | null>(null);
+  useEffect(() => {
+    const note = () => {
+      if (viewModeRef.current === "chat") {
+        handledChatSessionRef.current = modelRef.current.context.activeTerminal?.sessionId ?? null;
+      }
+    };
+    window.addEventListener("pointerdown", note, true);
+    window.addEventListener("keydown", note, true);
+    return () => {
+      window.removeEventListener("pointerdown", note, true);
+      window.removeEventListener("keydown", note, true);
+    };
+  }, []);
   /* The exact restore is a settle-scoped fence: it exists only while selectAccountOption is in
      flight for an automatically restored session, and it must end with that attempt. A follow
      that arrived during the window is remembered and replayed once the fence lifts. */
@@ -3280,6 +3365,100 @@ export const RemoteHostConnection: React.FC<{
     revokeDrafts(window.localStorage, remoteHostStore.getState().hosts[hostId]?.machineId ?? hostId);
   }, [hostId]);
 
+  /** The listed session that replaced `heldSid`, on either kind of connection. */
+  const findHeldReplacement = useCallback(async (
+    heldSid: string | null,
+    inventory: RemoteSessionInventory | null,
+    readDetail: (path: string) => Promise<Response>,
+  ) => {
+    if (!heldSid || !inventory) return undefined;
+    const named = findReplacementRow(inventory.entries, heldSid);
+    if (named || inventory.entries.some((entry) => entry.sessionId === heldSid)) return named;
+    /* A row names only the id it last replaced. After several restores while this phone was
+       away, the host's answer for the held id is what still leads to the current one. */
+    const detail = await readDetail(`/api/v1/sessions/${encodeURIComponent(heldSid)}`);
+    if (detail.status !== 404) return undefined;
+    const body = (await detail.json()) as { error?: { details?: { replacementSessionId?: unknown } } } | null;
+    const replacedBy = body?.error?.details?.replacementSessionId;
+    return typeof replacedBy === "string"
+      ? inventory.entries.find((entry) => entry.sessionId === replacedBy)
+      : undefined;
+  }, []);
+  const terminalLineDrafts = useMemo(() => new TerminalLineDrafts(hostId), [hostId]);
+  /** Moves what this phone holds for a pane to the session that replaced it. */
+  const moveToReplacement = useCallback((heldSid: string, replacement: RemoteSessionInventory["entries"][number]) => {
+    terminalLineDrafts.move(heldSid, replacement.sessionId);
+    const gateway = chatGatewayRef.current;
+    if (gateway?.referenceOwnerId) {
+      const draftOf = (backendSessionId: string) => ({
+        target: {
+          hostId: gateway.referenceHostId ?? REFERENCE_CHAT_DEFAULT_HOST_ID,
+          ownerId: gateway.referenceOwnerId!,
+          epoch: replacement.daemonEpoch ?? "",
+          backendSessionId,
+        },
+      });
+      referenceDrafts.move(draftOf(heldSid), draftOf(replacement.sessionId));
+    }
+    setOptimisticSessionId((optimistic) => (optimistic === heldSid ? replacement.sessionId : optimistic));
+    setHeldPick((pick) => (pick?.sessionId === heldSid ? { ...pick, sessionId: replacement.sessionId } : pick));
+    // A refused Retry stays with its pane under the new id.
+    setPaneRetry((retry) => (retry?.sessionId === heldSid ? { ...retry, sessionId: replacement.sessionId } : retry));
+    if (paneRetryInFlightRef.current === heldSid) paneRetryInFlightRef.current = replacement.sessionId;
+  }, [terminalLineDrafts]);
+
+  directConnectionRef.current = activeTunnelConnection ? null : `${transportBaseUrl}\n${token}`;
+  // Learned after the first load; becoming true loads again, with the session rows.
+  const directRestoresPanes = !activeTunnelConnection &&
+    chatGateway?.capabilities.includes(PANE_CONTINUITY_CAPABILITY) === true;
+
+  /** Reads a direct connection's session rows; a failed read keeps the ones already held. */
+  const followDirectSessions = useCallback(async (headers: { Authorization: string }) => {
+    const connection = directConnectionRef.current;
+    if (connection === null) return;
+    const read = ++directReadRef.current;
+    // Taken before the state read applies a new selection. It stays until a listing answers, so
+    // a failed read does not forget which pane's draft still has to move.
+    if (directHeldRef.current?.connection !== connection) {
+      // The pane this phone shows: its own held pick comes before the desktop's.
+      const sid = heldPickRef.current?.sessionId ?? localSessionRef.current?.terminal.sessionId ??
+        modelRef.current.context.activeTerminal?.sessionId ?? null;
+      directHeldRef.current = sid ? { connection, sid } : null;
+    }
+    const held = directHeldRef.current;
+    // Older than what is shown, or asked over a connection that is gone.
+    const stale = () => directConnectionRef.current !== connection || read < directAppliedRef.current;
+    try {
+      const listing = await remoteFetch(transportBaseUrl, "/api/v1/sessions", { headers });
+      /* Only a machine grant is served session rows with continuity; a mirror grant gets the
+         plain legacy list, which the parser refuses, and keeps following the desktop. */
+      if (!listing.ok || stale()) return;
+      const listed = (await listing.json()) as { sessions?: { target?: { machineId?: string } }[] } | null;
+      const parsed = parseSessionsPayload(listed?.sessions?.[0]?.target?.machineId ?? DIRECT_SIDEBAR_MACHINE, listed);
+      if (!parsed.ok || stale()) return;
+      directAppliedRef.current = read;
+      const previous = directHostRowsRef.current;
+      const inventory = mergeSessionInventory(
+        previous?.connection === connection ? previous.inventory : null, parsed.inventory);
+      directHostRowsRef.current = { connection, inventory };
+      setDirectHostRows(directHostRowsRef.current);
+      if (!held) return;
+      const replacement = await findHeldReplacement(held.sid, inventory,
+        (path) => remoteFetch(transportBaseUrl, path, { headers }));
+      if (stale()) return;
+      if (directHeldRef.current === held) directHeldRef.current = null;
+      if (!replacement) return;
+      moveToReplacement(held.sid, replacement);
+      const local = localSessionRef.current;
+      if (local?.terminal.sessionId === held.sid) {
+        localSessionRef.current = { ...local, terminal: { ...local.terminal, sessionId: replacement.sessionId } };
+        scheduleInventoryRefreshRef.current();
+      }
+    } catch (error) {
+      console.warn("The session list of this computer could not be read:", error);
+    }
+  }, [findHeldReplacement, moveToReplacement, transportBaseUrl]);
+
   const loadWorkspace = useCallback(async (): Promise<RemoteWorkspaceModel | null> => {
     if (!token) return null;
     try {
@@ -3398,10 +3577,36 @@ export const RemoteHostConnection: React.FC<{
           ? getAccountPreferredSessionId(relayUrl, machineId, currentWs, currentSlug)
           : null;
         const pendingSid = retainedWorkspace ? currentTarget?.sessionId ?? null : null;
-        const candidateSid = pendingSid ?? preferredSid ?? requestedSessionId;
-        const candidateEpoch = pendingSid
-          ? currentTarget?.daemonEpoch ?? sessionEpochsRef.current.get(pendingSid) ?? null
-          : sessionEpochsRef.current.get(candidateSid ?? "") ?? null;
+        const heldSid = pendingSid ?? preferredSid ?? requestedSessionId;
+        /* A host that restored this pane lists it under a new id: the selection, the message box
+           draft and the remembered pick move there, and nothing is started. */
+        /* A lookup that fails says nothing about the held pane: it is neither replaced nor cleared. */
+        let heldUnknown = false;
+        const replacement = await findHeldReplacement(heldSid, inventory, async (path) => {
+          const detail = await activeTunnelConnection.transport.fetchLike(path, { headers: authHeaders });
+          return tunnelRawToResponse(detail);
+        }).catch((error: unknown) => {
+          console.warn("The computer did not say what replaced the held terminal:", error);
+          heldUnknown = true;
+          return undefined;
+        });
+        const candidateSid = replacement?.sessionId ?? heldSid;
+        const candidateEpoch = replacement
+          ? replacement.daemonEpoch
+          : pendingSid
+            ? currentTarget?.daemonEpoch ?? sessionEpochsRef.current.get(pendingSid) ?? null
+            : sessionEpochsRef.current.get(candidateSid ?? "") ?? null;
+        if (replacement && heldSid) {
+          moveToReplacement(heldSid, replacement);
+          if (preferredSid === heldSid && currentWs) {
+            setAccountPreferredSessionId(relayUrl, machineId, currentWs, currentSlug, replacement.sessionId);
+          }
+          if (pendingSid === heldSid) {
+            setInitialAccountTarget((target) => target && target.sessionId === heldSid
+              ? { ...target, sessionId: replacement.sessionId, daemonEpoch: replacement.daemonEpoch }
+              : target);
+          }
+        }
 
         const chosen = candidateSid && inventory
           ? selectInventorySession(inventory, {
@@ -3431,7 +3636,7 @@ export const RemoteHostConnection: React.FC<{
           sid = samePrevious?.sessionId ?? null;
           activeTitle = samePrevious?.title ?? null;
           isRunning = samePrevious ? samePrevious.running !== false : false;
-        } else if (candidateSid && inventory?.completeness !== "complete") {
+        } else if (candidateSid && (heldUnknown || inventory?.completeness !== "complete")) {
           /* Absence in a partial or unknown answer is not evidence the terminal is gone,
              so the session the UI already shows stays selected. */
           sid = requestedSessionId;
@@ -3469,9 +3674,10 @@ export const RemoteHostConnection: React.FC<{
           options: accountDiscoveryRef.current.accountOptions,
         };
       }
-      const response = await remoteFetch(transportBaseUrl, "/api/v1/workspace/state", {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const headers = { Authorization: `Bearer ${token}` };
+      // Started beside the state read and never awaited: the desktop is followed with or without it.
+      if (directRestoresPanes) void followDirectSessions(headers);
+      const response = await remoteFetch(transportBaseUrl, "/api/v1/workspace/state", { headers });
       if (!response.ok) {
         if (response.status === 401 || response.status === 403) {
           setSignedOutNotice("This phone was signed out of your computer. Sign in to continue.");
@@ -3484,7 +3690,7 @@ export const RemoteHostConnection: React.FC<{
     } catch {
       return null;
     }
-  }, [activeTunnelConnection, disconnect, relayUrl, revokeHostDrafts, token, transportBaseUrl]);
+  }, [activeTunnelConnection, directRestoresPanes, disconnect, findHeldReplacement, followDirectSessions, moveToReplacement, relayUrl, revokeHostDrafts, token, transportBaseUrl]);
 
   const refreshWorkspace = useCallback(async (): Promise<RemoteWorkspaceModel | null> => {
     const refreshVersion = workspaceRefreshVersionRef.current;
@@ -3812,6 +4018,8 @@ export const RemoteHostConnection: React.FC<{
           setInitialAccountTarget(null);
         }
       }
+      // The new terminal takes over from the pane held here while it was awaited.
+      if (creating) setHeldPick(null);
       clearPendingSelection(true);
     }
   }, [clearPendingSelection, refreshWorkspace]);
@@ -3922,6 +4130,10 @@ export const RemoteHostConnection: React.FC<{
         if (inventoryEvent.kind !== "ignored") return;
       } else {
         supervisorBus.emit(DIRECT_SIDEBAR_MACHINE, text);
+        if (parseInventoryEvent(DIRECT_SIDEBAR_MACHINE, text).kind !== "ignored") {
+          scheduleInventoryRefreshRef.current();
+          return;
+        }
       }
 
       const change = parseActiveSelectionEvent(text);
@@ -4084,6 +4296,8 @@ export const RemoteHostConnection: React.FC<{
       } else if (initialAccountTargetRef.current && initialAccountTargetRef.current.continuitySource !== "restore") {
         // An automatic restore that the computer never confirms is not the person's failed pick.
         setCreationError("Your computer didn't confirm this worktree. It may be asleep. Try again or go back.");
+      } else if (!accountSessionTokenRef.current && !modelRef.current.context.activeTabId) {
+        setCreationError("No terminal is open there, and your computer has no window to start one.");
       }
       clearPendingSelection();
       // The picker is released, but the attempt's own bounded request may still answer.
@@ -4114,8 +4328,8 @@ export const RemoteHostConnection: React.FC<{
     const attemptIsCurrent = () => pendingSelectionRef.current === option || lateSelectionRef.current === option;
     setCreationError(null);
     creationSessionsRef.current = createTerminal ? new Set([
-      ...(model.context.terminalTabs?.flatMap((tab) => tab.sessionId ? [tab.sessionId] : []) ?? []),
-      ...(model.context.activeTerminal ? [model.context.activeTerminal.sessionId] : []),
+      ...(modelRef.current.context.terminalTabs?.flatMap((tab) => tab.sessionId ? [tab.sessionId] : []) ?? []),
+      ...(modelRef.current.context.activeTerminal ? [modelRef.current.context.activeTerminal.sessionId] : []),
     ]) : null;
     pendingSelectionRef.current = option;
     selectionRequestAcceptedRef.current = false;
@@ -4228,9 +4442,15 @@ export const RemoteHostConnection: React.FC<{
             };
             const expectedEpoch = (option as { daemonEpoch?: string | null }).daemonEpoch ??
               sessionEpochsRef.current.get(option.sessionId) ?? null;
-            const current = selectInventorySession(parsedListing.inventory, { ...lookup, daemonEpoch: expectedEpoch });
+            // A pane the host still holds is picked without a process: its notice offers Retry.
+            const select = (daemonEpoch?: string | null) => {
+              const found = selectInventorySession(parsedListing.inventory,
+                { ...lookup, daemonEpoch, requireRunning: false });
+              return found && isListedPane(found.entry) ? found : null;
+            };
+            const current = select(expectedEpoch);
             if (!current) {
-              if (expectedEpoch && selectInventorySession(parsedListing.inventory, lookup)) {
+              if (expectedEpoch && select()) {
                 throw new SelectionFailure("EPOCH_CHANGED");
               }
               if (parsedListing.inventory.completeness !== "complete") throw new SelectionFailure("INVENTORY_INCOMPLETE");
@@ -4261,7 +4481,8 @@ export const RemoteHostConnection: React.FC<{
                   optionScope,
                 )
               : null;
-            if (cachedId && !deterministic && !optionWorktreePath) {
+            // A partial list may only have left the remembered pane out.
+            if (cachedId && !deterministic && !optionWorktreePath && parsedListing.ok && isComplete) {
               setAccountPreferredSessionId(relayUrl, machineId, option.workspaceId, option.worktreeSlug, "");
             }
             if (deterministic) {
@@ -4349,6 +4570,7 @@ export const RemoteHostConnection: React.FC<{
             worktreeSlug: option.worktreeSlug,
             worktreePath: optionWorktreePath,
             startup,
+            capabilities: chatGatewayRef.current?.capabilities,
           });
           let createRes: { status: number; headers?: Record<string, string>; body: Uint8Array };
           try {
@@ -4538,6 +4760,7 @@ export const RemoteHostConnection: React.FC<{
           worktreeSlug: option.worktreeSlug,
           worktreePath: directWorktreePath,
           startup,
+          capabilities: gateway.capabilities,
         });
         let response: Response;
         try {
@@ -4582,7 +4805,27 @@ export const RemoteHostConnection: React.FC<{
           daemonEpoch: epoch,
           agentType: resolvedAgentType,
         });
-        const contextLabel = option.worktreeLabel ?? option.worktreeSlug ?? modelRef.current.context.worktreeLabel ?? "main";
+        const contextLabel = option.worktreeLabel ?? option.worktreeSlug ?? model.context.worktreeLabel ?? "main";
+        // No desktop will follow a launch beside a held pane, so the new pane is held in its place.
+        if (heldPickRef.current) {
+          setHeldPick({
+            ...heldPickRef.current,
+            sessionId: created.sessionId,
+            tabId: null,
+            started: true,
+            agentType: resolvedAgentType,
+            place: {
+              workspaceId: option.workspaceId,
+              worktreeSlug: option.worktreeSlug,
+              worktreeLabel: contextLabel,
+              worktreePath: directWorktreePath,
+            },
+          });
+          setCreationError(null);
+          clearPendingSelection(true);
+          scheduleInventoryRefreshRef.current();
+          return true;
+        }
         const active: RemoteTerminalItem = {
           sessionId: created.sessionId,
           running: true,
@@ -4715,6 +4958,49 @@ export const RemoteHostConnection: React.FC<{
      A pathless slugless pick that names a session of this checkout (an inventory row of the tab
      strip or Sessions sheet) is this checkout, not the repository root. */
   const selectContext = useCallback(async (requestedOption: RemoteContextOption, createTerminal = false, source: "explicit" | "restore" | "follow" = "explicit", capturedPublication?: PhoneContinuityPublication | null, launchOptions?: SelectContextLaunchOptions): Promise<boolean> => {
+    // A start may never be confirmed: the header, and so the next start, keep the held pane's place.
+    if (!createTerminal) setHeldPick(null);
+    let picked = requestedOption.sessionId;
+    // No desktop will answer for a tapped worktree row: open one of its panes here, a running one first.
+    if (!picked && source === "explicit" && !createTerminal && !activeTunnelConnection &&
+        !model.context.activeTabId) {
+      const panes = listedWorktreeSessions(sidebarSectionsRef.current[0], requestedOption)?.sessions ?? [];
+      picked = (panes.find((pane) => pane.running) ?? panes[0])?.sessionId;
+    }
+    const held = activeTunnelConnection || createTerminal || !picked ? undefined
+      : directHostRowsRef.current?.inventory.entries.find((entry) => entry.sessionId === picked);
+    // With no desktop window nothing confirms a selection, so a running pane is held here too.
+    if (held && isListedPane(held) && (!held.running || !model.context.activeTabId)) {
+      // Shown here whether or not a desktop window takes the selection; one that does focuses its tab.
+      setCreationError(null);
+      // A published tab may leave out its external worktree's folder; the worktree list knows it.
+      const listed = held.worktreeSlug || requestedOption.worktreePath ? undefined
+        : listedWorktreeSessions(sidebarSectionsRef.current[0], { workspaceId: null, worktreeSlug: null })?.targetOf(held);
+      const external = listed && listed.node.workspaceId === held.workspaceId && listed.node.worktreeSlug === null &&
+        !listed.node.root ? listed.node : null;
+      setHeldPick({
+        started: false,
+        agentType: held.agentType,
+        sessionId: held.sessionId,
+        tabId: requestedOption.tabId
+          ?? model.context.terminalTabs?.find((tab) => tab.sessionId === held.sessionId)?.id ?? null,
+        desktop: JSON.stringify([model.context.activeTabId ?? null, model.context.activeTerminal?.sessionId ?? null]),
+        place: {
+          workspaceId: held.workspaceId,
+          worktreeSlug: held.worktreeSlug,
+          worktreeLabel: held.worktreeLabel ?? external?.label ?? requestedOption.worktreeLabel ?? null,
+          worktreePath: held.worktreeSlug ? null : requestedOption.worktreePath ?? external?.path ?? null,
+        },
+      });
+      setOptimisticSessionId(null);
+      void remoteFetch(transportBaseUrl, "/api/v1/workspace/select", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ workspaceId: held.workspaceId, sessionId: held.sessionId,
+          ...(held.worktreeSlug ? { worktreeSlug: held.worktreeSlug } : {}) }),
+      }).catch((error: unknown) => console.warn("The desktop was not asked to focus this terminal:", error));
+      return true;
+    }
     const current = model.context;
     const namesCurrentSession = Boolean(requestedOption.sessionId)
       && (current.terminalTabs ?? []).some((tab) => tab.sessionId === requestedOption.sessionId && !tab.worktreeSlug);
@@ -4743,7 +5029,7 @@ export const RemoteHostConnection: React.FC<{
     });
     if (nextView !== viewModeRef.current) setViewMode(nextView);
     return ok;
-  }, [model.context, selectContextOnce, setViewMode]);
+  }, [activeTunnelConnection, model.context, selectContextOnce, setViewMode, token, transportBaseUrl]);
 
   // Account picker choices only record the target; the selection is issued here once the
   // committed token/connection for the chosen machine are visible to selectContext.
@@ -4912,7 +5198,8 @@ export const RemoteHostConnection: React.FC<{
         lastFollowedRef.current = { connection, key };
         // A newer desktop focus supersedes any timed-out attempt still waiting on its answer.
         lateSelectionRef.current = null;
-        if (alreadyShown) return;
+        const handled = handledChatSessionRef.current;
+        if (alreadyShown || (handled !== null && viewModeRef.current === "chat" && handled === current.activeTerminal?.sessionId)) return;
         const applied = await selectContextRef.current({
           machineId,
           workspaceId,
@@ -4983,7 +5270,35 @@ export const RemoteHostConnection: React.FC<{
   const activeTerminal = model.context.activeTerminal;
   const effectiveSessionId = initialAccountTarget
     ? null
-    : (optimisticSessionId ?? activeTerminal?.sessionId ?? null);
+    : (heldPick?.sessionId ?? optimisticSessionId ?? activeTerminal?.sessionId ?? null);
+
+  useEffect(() => {
+    if (!heldPick) return;
+    if (activeTunnelConnection) { setHeldPick(null); return; }
+    const tabId = model.context.activeTabId ?? null;
+    // Only a desktop window names a tab. Without one the pick holds.
+    if (!tabId) return;
+    const sessionId = model.context.activeTerminal?.sessionId ?? null;
+    const desktop = JSON.stringify([tabId, sessionId]);
+    if (sessionId === heldPick.sessionId || (sessionId === null && tabId === heldPick.tabId)) {
+      const running = directHostRows?.inventory.entries
+        .some((entry) => entry.sessionId === heldPick.sessionId && entry.running);
+      if (running) setHeldPick(null);
+      else if (desktop !== heldPick.desktop) setHeldPick({ ...heldPick, desktop });
+    } else if (desktop !== heldPick.desktop) {
+      setHeldPick(null);
+    }
+  }, [activeTunnelConnection, directHostRows, heldPick, model.context.activeTabId, model.context.activeTerminal?.sessionId]);
+
+  /* Once listed, a held pane is what its row says. The agent it had is remembered, so a pane that
+     Retry restores as a plain shell is not taken for one that never had an agent. */
+  useEffect(() => {
+    if (!heldPick) return;
+    const entry = directHostRows?.inventory.entries.find((row) => row.sessionId === heldPick.sessionId);
+    if (!entry) return;
+    const agentType = entry.agentType ?? heldPick.agentType;
+    if (heldPick.started || agentType !== heldPick.agentType) setHeldPick({ ...heldPick, started: false, agentType });
+  }, [directHostRows, heldPick]);
 
   /* Takeover authority belongs to the session it was granted for. If the user navigates away
      before the lazy mount dials, that authority must not survive and displace another holder
@@ -5011,7 +5326,7 @@ export const RemoteHostConnection: React.FC<{
   const isAccountMode = Boolean(accountSessionToken);
   // The supervisor-first phone home exists only for a signed-in account on a narrow layout.
   const phoneHome = !desktopSidebar && isAccountMode && planLimitNotice === null;
-  const phoneNav = usePhoneNavigation(phoneHome);
+  const phoneNav = usePhoneNavigation(phoneHome, effectiveSessionId);
   phoneNavResetRef.current = phoneNav.reset;
   const supervisorFeedEnabled = phoneHome || (desktopSidebar && isAccountMode && planLimitNotice === null);
   const phoneSupervisor = usePhoneSupervisor({
@@ -5526,14 +5841,71 @@ export const RemoteHostConnection: React.FC<{
   const activeMachineInventory = activeTunnelConnection
     ? accountDiscovery.sessionInventories[activeTunnelConnection.machine.machineId] ?? null
     : null;
+  const selectedInventory = activeTunnelConnection
+    ? activeMachineInventory
+    : directHostRows?.connection === directConnectionRef.current ? directHostRows.inventory : null;
+  const selectedSessionEntry = effectiveSessionId === null
+    ? undefined
+    : selectedInventory?.entries.find((entry) => entry.sessionId === effectiveSessionId);
+  const selectedSessionRestoring = selectedSessionEntry?.continuity?.state === "restoring";
+  const selectedContinuityNotice = selectedSessionEntry
+    ? paneContinuityNotice({
+        continuity: selectedSessionEntry.continuity,
+        lifecycle: selectedSessionEntry.running ? "working" : "exited",
+      })
+    : null;
   inventoryRef.current = activeMachineInventory;
+  const selectedSessionEnded = selectedSessionEntry?.running === false && isPaneEnded(selectedSessionEntry.continuity);
+  const canRetrySelectedPane = selectedSessionEnded && canRetryPane(selectedSessionEntry?.continuity) &&
+    chatGateway?.capabilities.includes(PANE_CONTINUITY_CAPABILITY) === true;
+  const retrySelectedPane = async (sessionId: string): Promise<void> => {
+    if (paneRetryInFlightRef.current === sessionId) return;
+    paneRetryInFlightRef.current = sessionId;
+    setPaneRetry({ sessionId, pending: true, error: null });
+    let error: string | null = null;
+    let settledId = sessionId;
+    try {
+      const path = `/api/v1/sessions/${encodeURIComponent(sessionId)}/restore`;
+      const init = { method: "POST", headers: { Authorization: `Bearer ${token}` } };
+      const response = activeTunnelConnection
+        ? tunnelRawToResponse(await activeTunnelConnection.transport.fetchLike(path, init))
+        : await remoteFetch(transportBaseUrl, path, init);
+      if (!response.ok) {
+        const body = (await response.json().catch(() => null)) as { error?: { code?: unknown; details?: unknown } } | null;
+        const code = typeof body?.error?.code === "string" ? body.error.code : null;
+        error = paneRetryRefusal(code, body?.error?.details, code ?? `HTTP ${response.status}`);
+      } else {
+        await refreshWorkspaceRef.current();
+      }
+    } catch (failure) {
+      error = failure instanceof Error ? failure.message : String(failure);
+    } finally {
+      settledId = paneRetryInFlightRef.current ?? sessionId;
+      paneRetryInFlightRef.current = null;
+    }
+    setPaneRetry({ sessionId: settledId, pending: false, error });
+  };
+  /* An ended pane can be retried from any machine; its terminal stopped dialling, so remount it
+     once the owner reports it running again. */
+  const endedPaneRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (selectedSessionEnded) {
+      endedPaneRef.current = effectiveSessionId;
+    } else if (selectedSessionEntry?.running && endedPaneRef.current === effectiveSessionId) {
+      endedPaneRef.current = null;
+      setTerminalRetry((current) => ({ generation: current.generation + 1, takeoverSessionId: null }));
+    }
+  }, [effectiveSessionId, selectedSessionEnded, selectedSessionEntry?.running]);
 
   /* The sidebar draws each machine's desktop-published model with the desktop's own view. */
-  const directSidebarFetch = useMemo(
+  const directSidebarFetch = useMemo<SidebarFetch | null>(
     () =>
       !isAccountMode && token
-        ? async (path: string) => {
-            const response = await remoteFetch(transportBaseUrl, path, { headers: { Authorization: `Bearer ${token}` } });
+        ? async (path, init) => {
+            const response = await remoteFetch(transportBaseUrl, path, {
+              ...init,
+              headers: { ...init?.headers, Authorization: `Bearer ${token}` },
+            });
             return { status: response.status, body: await response.text() };
           }
         : null,
@@ -5546,7 +5918,10 @@ export const RemoteHostConnection: React.FC<{
         ...(model.context.worktreePath ? { worktreePath: model.context.worktreePath } : {}),
       }
     : null;
-  const directInventory = useMemo(() => (isAccountMode ? null : directSidebarInventory(model)), [isAccountMode, model]);
+  const directInventory = useMemo(
+    () => (isAccountMode ? null : directSidebarInventory(model, selectedInventory)),
+    [isAccountMode, model, selectedInventory],
+  );
   const sidebarMachines = useRemoteSidebarMachines(
     isAccountMode
       ? {
@@ -5590,7 +5965,6 @@ export const RemoteHostConnection: React.FC<{
   // Role panes on the phone: hidden here like a closed desktop tab, and the supervisor's own
   // session read from its hub while it has no pane (stopped or failing), so Start stays in reach.
   const phoneHiddenRolePanes = usePhoneHiddenRolePanes();
-  const sidebarSectionsRef = useRef(sidebarSections);
   sidebarSectionsRef.current = sidebarSections;
   const [supervisorSessionNonce, setSupervisorSessionNonce] = useState(0);
   const supervisorPaneListed = sidebarSections.some((section) => section.machineId === phoneSupervisorMachineId
@@ -5678,15 +6052,31 @@ export const RemoteHostConnection: React.FC<{
       }
     : model;
 
-  const activeObservedTab = effectiveModel.context.terminalTabs?.find((tab) => tab.id === model.context.activeTabId);
+  // A held pick is the pane on screen, whatever tab a desktop window has open.
+  const activeObservedTab = effectiveModel.context.terminalTabs?.find((tab) =>
+    heldPick ? tab.sessionId === heldPick.sessionId : tab.id === model.context.activeTabId,
+  );
   // The pane's own agent first; a session no pane shows (an inventory row) or a pane published
   // without one still names its agent through the machine's session row.
-  const activeChatSessionId = activeObservedTab?.sessionId ?? model.context.activeTerminal?.sessionId ?? null;
-  const chatAgentType = activeObservedTab?.agentType
-    ?? (activeChatSessionId
-      ? activeMachineInventory?.entries.find((entry) => entry.sessionId === activeChatSessionId)?.agentType
-      : null)
-    ?? null;
+  const activeChatSessionId =
+    heldPick?.sessionId ?? activeObservedTab?.sessionId ?? model.context.activeTerminal?.sessionId ?? null;
+  const listedChatSession = activeChatSessionId
+    ? selectedInventory?.entries.find((entry) => entry.sessionId === activeChatSessionId)
+    : undefined;
+  // For a held pick the list decides as soon as it names the pane; the remembered agent only stands in.
+  const chatAgentType = (heldPick
+    ? listedChatSession ? listedChatSession.agentType : heldPick.agentType
+    : activeObservedTab?.agentType ?? listedChatSession?.agentType) ?? null;
+  const shownChatSessionId = activeChatSessionId === effectiveSessionId ? activeChatSessionId : null;
+  // A pane launched here names the agent that was asked for, which no list has confirmed yet.
+  if (shownChatSessionId !== null && chatAgentType && !launchPendingSessionsRef.current.has(shownChatSessionId)) {
+    agentSessionsRef.current.add(shownChatSessionId);
+  }
+  /** The shown pane had an agent and names none now: chat text would run as a command or start
+      another agent. The next list that names its agent ends this. */
+  const paneLostAgent =
+    !chatAgentType &&
+    (Boolean(heldPick?.agentType) || (shownChatSessionId !== null && agentSessionsRef.current.has(shownChatSessionId)));
   const chatActivity = activeObservedTab?.activityState ?? (activeObservedTab?.explicitIdle ? "idle" : null);
   // The gateway's own capabilities answer is the exact value the route compares a target
   // against, so it wins for existing sessions; a freshly launched session prefers the epoch
@@ -6853,7 +7243,7 @@ export const RemoteHostConnection: React.FC<{
    * assistant turn — and a send that was not accepted puts the text back in the box.
    */
   const sendChatMessage = useCallback(
-    async (rawText: string, heldId?: string): Promise<boolean> => {
+    async (rawText: string, heldId?: string, fromBox = true): Promise<boolean> => {
       const target = chatTargetRef.current;
       const sessionId = chatSessionIdRef.current;
       const bearer = chatTokenRef.current;
@@ -6981,16 +7371,21 @@ export const RemoteHostConnection: React.FC<{
                 warning !== CHAT_NO_AGENT &&
                 warning !== CHAT_OUTCOME_UNKNOWN_WARNING &&
                 warning !== SEND_QUEUE_UNSUPPORTED &&
-                warning !== CHAT_VIEW_ONLY_WARNING,
+                warning !== CHAT_VIEW_ONLY_WARNING &&
+                warning !== CHAT_ROW_SEND_FAILED_WARNING &&
+                warning !== CHAT_ROW_NO_AGENT_WARNING &&
+                warning !== CHAT_ROW_OUTCOME_UNKNOWN_WARNING &&
+                warning !== CHAT_ROW_VIEW_ONLY_WARNING,
             ),
           );
         }
         if (heldId === undefined) {
           // the acknowledgement settles the SENT PREFIX only: an edit made while it was in
-          // flight survives, and so does everything typed after it
-          const settled = referenceDrafts.settle(target, text);
+          // flight survives, and so does everything typed after it. Text that never was in the
+          // box has no prefix there to clear.
+          if (fromBox) referenceDrafts.settle(target, text);
           referenceDrafts.end(target, text);
-          if (stillCurrent) setChatDraftText(settled.text);
+          if (stillCurrent) setChatDraftText(referenceDrafts.read(target).text);
         } else {
           referenceQueues.remove(target, heldId);
           endHeldSend();
@@ -7001,14 +7396,13 @@ export const RemoteHostConnection: React.FC<{
         return true;
       }
       const unknown = referenceIsOutcomeUnknown(outcome.code);
+      /** The box was cleared when the text left it, and a row's text was never in it: whatever the
+          target's draft holds now is the person's own, also when it begins with the same words. */
+      const restoreUnsentDraft = (): void =>
+        referenceDrafts.set(target, (current) => (current.length === 0 ? text : `${text}\n${current}`));
       // Unknown stays held on the durable draft: do not end it, or a later begin would mint a
       // new operation. A settled rejection ends so an explicit retry can.
       if (unknown && heldId === undefined) referenceDrafts.holdUnknown(target);
-      const restoreUnsentDraft = (): void => {
-        const current = referenceDrafts.read(target).text;
-        if (current.length === 0) referenceDrafts.set(target, text);
-        else if (!current.startsWith(text)) referenceDrafts.set(target, `${text}\n${current}`);
-      };
       if (!stillCurrent) {
         endHeldSend();
         if (heldId === undefined) {
@@ -7019,14 +7413,15 @@ export const RemoteHostConnection: React.FC<{
       }
       // A refusal or an uncertain outcome removes the unconfirmed echo and restores the draft.
       // FORBIDDEN is the host's role refusal, whatever the pane runs, so it names the View role.
+      const isRow = heldId !== undefined;
       const refusal =
         outcome.code === "FORBIDDEN"
-          ? CHAT_VIEW_ONLY_WARNING
+          ? isRow ? CHAT_ROW_VIEW_ONLY_WARNING : CHAT_VIEW_ONLY_WARNING
           : unknown
-            ? CHAT_OUTCOME_UNKNOWN_WARNING
+            ? isRow ? CHAT_ROW_OUTCOME_UNKNOWN_WARNING : CHAT_OUTCOME_UNKNOWN_WARNING
             : chatRefusedWithoutAgent(outcome)
-              ? CHAT_NO_AGENT
-              : CHAT_SEND_FAILED_WARNING;
+              ? isRow ? CHAT_ROW_NO_AGENT_WARNING : CHAT_NO_AGENT
+              : isRow ? CHAT_ROW_SEND_FAILED_WARNING : CHAT_SEND_FAILED_WARNING;
       setChatComposerNotice(refusal);
       setChatMessages((prev) => prev.filter((message) => message.id !== pending.id));
       if (heldId === undefined) {
@@ -7379,9 +7774,10 @@ export const RemoteHostConnection: React.FC<{
     }, CHAT_HELD_UNDO_MS);
   }, [chatTargetIsCurrent]);
 
-  /** The composer's own send: a prompt turns the text into an answer, or holds it. */
+  /** The composer's own send: a prompt turns the text into an answer, or holds it. `fromBox` is
+      false for a queued row's text and for speech, which the message box never held. */
   const handleChatComposerSend = useCallback(
-    (text: string): boolean => {
+    (text: string, fromBox = true): boolean => {
       if (chatPrompt !== null) {
         const typed = referenceAnswerFromText(chatPrompt, text);
         if (typed === null) {
@@ -7451,7 +7847,7 @@ export const RemoteHostConnection: React.FC<{
         setChatHeld([...referenceQueues.read(target)]);
         setChatComposerNotice(null);
       }
-      void sendChatMessage(text);
+      void sendChatMessage(text, undefined, fromBox);
       return true;
     },
     [answerChatPrompt, chatPrompt, chatScreenRevision, chatTargetIsCurrent, holdChatMessage, sendChatMessage],
@@ -7582,11 +7978,35 @@ export const RemoteHostConnection: React.FC<{
     activeHost?.name?.trim() ||
     chatGateway?.machineId ||
     "your computer";
+  /** Why the shown pane takes no text now. A pane that ended or is still starting is no plain
+      shell, so text typed there must not start another agent either. */
+  const chatPaneBlock = ((): "ended" | "starting" | "noAgent" | null => {
+    if (selectedSessionEnded) return "ended";
+    if (!heldPick) return paneLostAgent ? "noAgent" : null;
+    if (!selectedSessionEntry) return heldPick.started || !selectedInventory ? "starting" : "ended";
+    if (!selectedSessionEntry.running) return selectedSessionRestoring ? "starting" : "ended";
+    if (paneLostAgent) return "noAgent";
+    // The first message still waits for the agent; a second one must not overtake it.
+    return effectiveSessionId !== null && launchPendingSessionsRef.current.has(effectiveSessionId)
+      && !chatObservedIdle && chatActivity !== "working" && chatPrompt === null
+      ? "starting"
+      : null;
+  })();
   const canLaunchChatOnPlainShell =
-    !normalizedChatProvider && Boolean(model.context.workspaceId) && hostSupportsAgentLaunch;
+    chatPaneBlock === null && !normalizedChatProvider && Boolean(model.context.workspaceId) && hostSupportsAgentLaunch;
   const runningChatHarnessId: HarnessId | null = normalizedChatProvider
     ? harnessDescriptor(normalizedChatProvider).id
     : null;
+  /* An agent pane whose history has not been read yet is not an empty chat: its starters would
+     stand in for a conversation that is still on its way. */
+  const chatHistoryPending =
+    Boolean(normalizedChatProvider) &&
+    effectiveSessionId !== null &&
+    chatPage === null &&
+    (chatGateway === null ||
+      (chatReferenceTarget !== null &&
+        !chatWarnings.includes(CHAT_NOT_STARTED_WARNING) &&
+        !chatWarnings.includes(CHAT_UNAVAILABLE_WARNING)));
   const openModelSheet = useCallback(() => {
     setModelSheetHarness(runningChatHarnessId ?? preferredNewChatProvider);
     setModelSheetOpen(true);
@@ -7714,10 +8134,12 @@ export const RemoteHostConnection: React.FC<{
   );
 
   const continuationAffordance = useMemo(() => {
-    if (!effectiveSessionId || !chatAgentType || !model.context.workspaceId) return null;
+    // A held pick keeps its own project, also beside a desktop window that shows another.
+    const workspaceId = heldPick?.place.workspaceId ?? model.context.workspaceId;
+    if (!effectiveSessionId || !chatAgentType || !workspaceId) return null;
     const tabs = effectiveModel.context.terminalTabs;
     const publishedTab = tabs?.find((tab) => tab.sessionId === effectiveSessionId);
-    const fromRows = remoteContinuationSessions(chatSessionRows, tabs, model.context.workspaceId);
+    const fromRows = remoteContinuationSessions(chatSessionRows, tabs, workspaceId);
     const rowSelected = fromRows.find((session) => session.id === effectiveSessionId);
     const tabProvider = providerSessionFromPublishedTab(publishedTab, chatAgentType);
     const selected = rowSelected
@@ -7726,11 +8148,11 @@ export const RemoteHostConnection: React.FC<{
         : { ...rowSelected, providerSession: tabProvider ?? publishedProviderSession(chatProviderSession, chatAgentType) })
       : remoteContinuationSession({
       sessionId: effectiveSessionId,
-      workspaceId: model.context.workspaceId,
+      workspaceId,
       agentType: chatAgentType,
       running: typeof publishedTab?.running === "boolean"
         ? publishedTab.running
-        : model.context.activeTerminal?.running !== false,
+        : (selectedSessionEntry?.running ?? model.context.activeTerminal?.running) !== false,
       activity: activeObservedTab?.activityState ?? null,
       providerSession: chatProviderSessionFromRows(chatSessionRows, effectiveSessionId, chatAgentType)
         ?? tabProvider
@@ -7756,8 +8178,10 @@ export const RemoteHostConnection: React.FC<{
     chatSessionRows,
     effectiveModel.context.terminalTabs,
     effectiveSessionId,
+    heldPick?.place.workspaceId,
     model.context.activeTerminal?.running,
     model.context.workspaceId,
+    selectedSessionEntry?.running,
   ]);
 
   const chatDraftUnsaved =
@@ -7845,7 +8269,11 @@ export const RemoteHostConnection: React.FC<{
     const affordance = continuationAffordance;
     const startup = affordance?.startup(mode) ?? null;
     const sourceSessionId = chatSessionIdRef.current;
-    const workspaceId = modelRef.current.context.workspaceId;
+    // Where the conversation is: a held pick's own place, else what the header names.
+    const { workspaceId, worktreeSlug, worktreeLabel, worktreePath: shownPath } =
+      heldPickRef.current?.place ?? model.context;
+    const besideHeldPick = heldPickRef.current !== null;
+    const agentType = chatAgentTypeRef.current;
     const bearer = chatTokenRef.current;
     if (!startup || !sourceSessionId || !workspaceId || !bearer) return;
     if (continuationUnknownHeld(startup) || continuationFlightRef.current) return;
@@ -7853,12 +8281,9 @@ export const RemoteHostConnection: React.FC<{
     const requestId = newChatRequestId();
     continuationFlightRef.current = true;
     setContinuationBusy(true);
-    const worktreeSlug = modelRef.current.context.worktreeSlug;
     const worktreePath =
-      !worktreeSlug &&
-      modelRef.current.context.worktreePath &&
-      chatGateway?.capabilities.includes(EXTERNAL_WORKTREE_SPAWN_V1)
-        ? modelRef.current.context.worktreePath
+      !worktreeSlug && shownPath && chatGateway?.capabilities.includes(EXTERNAL_WORKTREE_SPAWN_V1)
+        ? shownPath
         : null;
     const payload = {
       requestId,
@@ -7870,6 +8295,7 @@ export const RemoteHostConnection: React.FC<{
       inheritFromSessionId: null,
       cwdRelative: null,
       startup,
+      ...phoneOpener(chatGateway.capabilities),
     };
     const post = activeTunnelConnection
       ? activeTunnelConnection.transport.fetchLike("/api/v1/sessions", {
@@ -7903,13 +8329,21 @@ export const RemoteHostConnection: React.FC<{
           sessionEpochsRef.current.set(created.sessionId, created.daemonEpoch);
           setSessionEpochs((prev) => ({ ...prev, [created.sessionId]: created.daemonEpoch as string }));
         }
+        if (besideHeldPick) {
+          // Unless another pane was picked meanwhile, the new pane is held in the source's place.
+          setHeldPick((pick) => pick?.sessionId === sourceSessionId
+            ? { ...pick, sessionId: created.sessionId, tabId: null, started: true, agentType }
+            : pick);
+          scheduleInventoryRefreshRef.current();
+          return;
+        }
         const tabId = `continue-${created.sessionId}`;
         const active: RemoteTerminalItem = {
           sessionId: created.sessionId,
           running: true,
           title: "Continued",
           workspaceId,
-          worktreeLabel: modelRef.current.context.worktreeLabel,
+          worktreeLabel,
           ...(created.daemonEpoch ? { daemonEpoch: created.daemonEpoch } : {}),
         };
         independentSessionRef.current = true;
@@ -7945,7 +8379,7 @@ export const RemoteHostConnection: React.FC<{
       continuationFlightRef.current = false;
       setContinuationBusy(false);
     });
-  }, [activeTunnelConnection, chatGateway?.capabilities, continuationAffordance]);
+  }, [activeTunnelConnection, chatGateway?.capabilities, continuationAffordance, model.context]);
 
   /**
    * A prompt's answer files: the same host route and receipt as the composer's, with none of the
@@ -8025,6 +8459,23 @@ export const RemoteHostConnection: React.FC<{
     },
     [chatMessages, chatOlderMessages],
   );
+
+  // Said beside the message box: at the top of the transcript it is scrolled out of sight.
+  const chatStaleWarning =
+    chatWarnings.includes(CHAT_REFRESH_WARNING) && chatTranscript.some((message) => !message.id.startsWith("pending-"))
+      ? CHAT_REFRESH_WARNING
+      : null;
+  /* A tunnel that died while the chat is on screen meets no foreground or online event: the failed
+     read replaces it. Once a replacement was refused, the link discovery opens when the computer
+     answers again is taken over instead of waiting for a tap on Retry. */
+  const activeLinkDead = activeTunnelConnection?.isClosed === true && chatWarnings.includes(CHAT_REFRESH_WARNING);
+  const spareLinkOpen = activeTunnelConnection
+    ? accountDiscovery.peekConnection(activeTunnelConnection.machine.machineId) !== null
+    : false;
+  useEffect(() => {
+    if (tunnelResume === "idle" && activeLinkDead) void resumeTunnel(false);
+    if (tunnelResume === "failed" && spareLinkOpen) void resumeTunnel(true);
+  }, [activeLinkDead, resumeTunnel, spareLinkOpen, tunnelResume]);
 
   const chatSentPrompts = useMemo(() => {
     const seen = new Set<string>();
@@ -8138,7 +8589,7 @@ export const RemoteHostConnection: React.FC<{
   }, [chatLiveVoicePort, chatVoiceFetch]);
   const chatVoiceConversation = useVoiceConversation({
     port: chatVoicePort,
-    send: handleChatComposerSend,
+    send: (text) => handleChatComposerSend(text, false),
     messages: chatTranscript,
   });
   const chatHostStt = useMemo<HostSttOption | null>(() => {
@@ -8807,6 +9258,22 @@ export const RemoteHostConnection: React.FC<{
     };
   }, [canOpenMail, remoteMailTransport]);
 
+  const showPhoneHome = phoneHome
+    && (phoneNav.screen.kind === "home" || (!token && !initialAccountTarget && phoneOpening === null));
+  // The sign-in, incompatible-host and no-worktree-chosen screens show no pane.
+  const paneScreen = Boolean(token) && !schemaBlocked;
+  const shownMachineId = activeMachineId ?? DIRECT_SIDEBAR_MACHINE;
+  useRemotePaneMarks({
+    machine: paneScreen ? sidebarMachines.find((machine) => machine.machineId === shownMachineId) ?? null : null,
+    selection: paneSelection(selectedSessionEntry, sidebarSelection,
+      sidebarSections.find((section) => section.machineId === shownMachineId)),
+    sessionId: effectiveSessionId,
+    supported: chatGateway?.capabilities.includes(WORKSPACE_VIEW_CAPABILITY) === true,
+    viewing: paneScreen && !showPhoneHome && phoneOpening === null && planLimitNotice === null
+      && (viewMode === "chat" || viewMode === "terminal"),
+  });
+
+  // Every hook of this component sits above this line: the screens below return early.
   if (!token && !accountSessionToken) {
     return (
       <>
@@ -9142,10 +9609,15 @@ export const RemoteHostConnection: React.FC<{
   });
   // The phone's Sessions sheet lists what its home counts under this worktree: the home places a
   // session by its folder, so the strip alone misses shells another workspace id reported.
+  const directPhone = !desktopSidebar && !isAccountMode;
   const listedSessions = phoneHome
     ? listedWorktreeSessions(sidebarSections.find((section) => section.machineId === activeMachineId), model.context)
-    : null;
-  const sheetStripTabs = listedSessions
+    // A direct connection has one computer, and with no desktop window no worktree either.
+    // Without a desktop tab the gateway only names its first project as open, so list every session.
+    : directPhone ? listedWorktreeSessions(sidebarSections[0],
+      model.context.activeTabId ? model.context : { workspaceId: null, worktreeSlug: null }) : null;
+  // A direct connection's rows can miss sessions the strip knows (SSH), so they only add to it.
+  const sheetStripTabs = listedSessions && phoneHome
     ? sessionStripTabs.filter((tab) =>
         tab.pane
           ? tab.active || !tab.sessionId || !listedSessions.elsewhere.has(tab.sessionId)
@@ -9154,13 +9626,17 @@ export const RemoteHostConnection: React.FC<{
   const sheetOnlySessions = listedSessions
     ? listedSessions.sessions.filter((session) => !sheetStripTabs.some((tab) => tab.sessionId === session.sessionId))
     : [];
-  const sessionSheetTabs: RemoteTerminalTabInfo[] = [...sheetStripTabs.map((tab) => tab.pane ?? {
+  const placedTab = (tab: RemoteTerminalTabInfo): RemoteTerminalTabInfo => {
+    const place = tab.sessionId ? listedSessions?.placeOf(tab.sessionId) : null;
+    return place ? { ...tab, worktreeLabel: place } : tab;
+  };
+  const sessionSheetTabs: RemoteTerminalTabInfo[] = [...sheetStripTabs.map((tab) => placedTab(tab.pane ?? {
     id: tab.key,
     label: tab.label,
     ...(tab.sessionId ? { sessionId: tab.sessionId } : {}),
     ...(tab.agentType ? { agentType: tab.agentType } : {}),
     ...(tab.activity && tab.activity !== "failed" ? { activityState: tab.activity } : {}),
-  }), ...sheetOnlySessions.map((session) => ({
+  })), ...sheetOnlySessions.map((session) => placedTab({
     id: `session:${session.sessionId}`,
     label: session.rolePane ? rolePaneLabel(session.rolePane) : sessionLabel(session, model.context.worktreeLabel),
     sessionId: session.sessionId,
@@ -9465,8 +9941,6 @@ export const RemoteHostConnection: React.FC<{
 
   /* Phone home wiring. Every destination opens a session through the same account selection
      the worktree picker uses, then pushes the Session screen once the selection is under way. */
-  const showPhoneHome = phoneHome
-    && (phoneNav.screen.kind === "home" || (!token && !initialAccountTarget && phoneOpening === null));
   const openPhoneSession = (
     option: AccountWorktreeOption,
     createTerminal = false,
@@ -10109,6 +10583,27 @@ export const RemoteHostConnection: React.FC<{
         </div>
       ) : null}
 
+      {selectedContinuityNotice ? (
+        <div data-testid="remote-pane-continuity" role="status" className="mx-3 mt-2 rounded-lg bg-chat-surface-raised px-3 py-2 text-sm text-chat-foreground">
+          {selectedContinuityNotice}
+          {canRetrySelectedPane && effectiveSessionId !== null ? (
+            <div className="mt-1 flex items-center gap-3">
+              <button
+                type="button"
+                disabled={paneRetry?.sessionId === effectiveSessionId && paneRetry.pending}
+                onClick={() => { void retrySelectedPane(effectiveSessionId); }}
+                className="inline-flex min-h-11 items-center rounded-lg border border-chat-border bg-chat-surface px-3.5 text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+              >
+                Retry
+              </button>
+              {paneRetry?.sessionId === effectiveSessionId && paneRetry.error ? (
+                <span role="alert">{paneRetry.error}</span>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       {connectionStripModel && token ? (
         <div
           data-testid="remote-connection-strip"
@@ -10357,7 +10852,7 @@ export const RemoteHostConnection: React.FC<{
                     className="inline-flex h-11 min-w-0 items-center gap-1 rounded-full px-2.5 text-xs font-medium text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
                     <HarnessIcon id={activeHarness.id} className="size-4 shrink-0" />
-                    {runningModelName ? <span className="min-w-0 truncate">{runningModelName}</span> : null}
+                    {runningModelName ? <span className="max-w-44 truncate">{runningModelName}</span> : null}
                     <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 opacity-80" />
                   </button>
                 ) : undefined;
@@ -10387,7 +10882,7 @@ export const RemoteHostConnection: React.FC<{
                 warnings={
                   canLaunchChatOnPlainShell ||
                   chatTranscript.some((message) => !message.id.startsWith("pending-"))
-                    ? chatWarnings.filter((warning) => warning !== CHAT_NO_READER_WARNING)
+                    ? chatWarnings.filter((warning) => warning !== CHAT_NO_READER_WARNING && warning !== chatStaleWarning)
                     : chatWarnings
                         // The first message is on its way: the reader can see the conversation starting.
                         .filter((warning) => warning !== CHAT_NOT_STARTED_WARNING || chatTranscript.length === 0)
@@ -10402,6 +10897,8 @@ export const RemoteHostConnection: React.FC<{
                       : "idle"
                 }
                 onSendMessage={(text) => {
+                  setChatRefused(chatPaneBlock === null ? null : { sessionId: effectiveSessionId, keptInRow: false });
+                  if (chatPaneBlock !== null) return false;
                   if (!normalizedChatProvider && model.context.workspaceId) {
                     const trimmed = text.trim();
                     if (!trimmed || chatLaunchingAgent !== null) return false;
@@ -10452,7 +10949,11 @@ export const RemoteHostConnection: React.FC<{
                 queuedMessages={chatQueued}
                 onCancelQueued={cancelChatFollowUp}
                 onEditQueued={editChatQueued}
-                onSendQueuedNow={sendChatQueuedNow}
+                onSendQueuedNow={(id) => {
+                  const refused = chatPaneBlock === "noAgent" || chatPaneBlock === "ended";
+                  setChatRefused(refused ? { sessionId: effectiveSessionId, keptInRow: true } : null);
+                  if (!refused) sendChatQueuedNow(id);
+                }}
                 onRetryQueued={retryChatQueued}
                 onInterruptQueued={() => void stopChatExecution()}
                 onQueueMessage={queueChatFollowUp}
@@ -10460,6 +10961,8 @@ export const RemoteHostConnection: React.FC<{
                 onEditHeld={editChatHeld}
                 onSendHeld={(id) => {
                   if (chatHeldSendingRef.current.has(id)) return;
+                  setChatRefused(chatPaneBlock === null ? null : { sessionId: effectiveSessionId, keptInRow: true });
+                  if (chatPaneBlock !== null) return;
                   const held = chatHeld.find((message) => message.id === id);
                   if (held) void sendChatMessage(held.text, id);
                 }}
@@ -10469,7 +10972,18 @@ export const RemoteHostConnection: React.FC<{
                 composerWarning={
                   chatReferenceTarget !== null && referenceDrafts.isUnknownHeld(chatReferenceTarget)
                     ? CHAT_OUTCOME_UNKNOWN_WARNING
-                    : chatComposerNotice
+                    : chatPaneBlock !== null && chatRefused?.sessionId === effectiveSessionId
+                      ? chatPaneBlock === "starting"
+                        ? CHAT_PANE_STARTING_WARNING
+                        : chatPaneBlock === "noAgent" ? (chatRefused?.keptInRow ? CHAT_ROW_NO_AGENT_WARNING : CHAT_NO_AGENT)
+                        : `This terminal has ended, so nothing was sent. ${
+                            canRetrySelectedPane
+                              ? "Press Retry to bring it back."
+                              : continuationAffordance?.availableModes.length
+                                ? "Press Continue in new pane to go on."
+                                : "Start a new chat to go on."
+                          }`
+                      : chatComposerNotice ?? (connectionStripModel ? null : chatStaleWarning)
                 }
                 composerWarningAction={
                   chatReferenceTarget !== null && referenceDrafts.isUnknownHeld(chatReferenceTarget)
@@ -10483,6 +10997,18 @@ export const RemoteHostConnection: React.FC<{
                 }
                 harnessTrigger={mobileHarnessTrigger}
                 minimalEmptyState={false}
+                emptyState={
+                  chatHistoryPending ? (
+                    <div
+                      data-testid="chat-history-loading"
+                      role="status"
+                      className="flex flex-1 items-center justify-center gap-2 text-sm text-chat-foreground-secondary"
+                    >
+                      <LoaderCircle aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" />
+                      Loading this chat...
+                    </div>
+                  ) : undefined
+                }
                 composerCapabilities={chatDerivedControls.capabilities}
                 chipSources={chatChipSources}
                 permissionControl={chatDerivedControls.permissionControl}
@@ -10595,12 +11121,16 @@ export const RemoteHostConnection: React.FC<{
               daemonEpoch={terminalDaemonEpoch}
               onEpochUnknown={resolveTerminalEpoch}
               onAgentStateFrame={handleMachineAgentStateFrame}
+              lineDrafts={terminalLineDrafts}
               createWebSocket={terminalCreateWebSocket}
               takeover={terminalRetry.takeoverSessionId === effectiveSessionId}
               onTakeoverConsumed={() => setTerminalRetry((current) => current.generation === terminalRetry.generation
                 ? { ...current, takeoverSessionId: null } : current)}
               onTakeOver={() => handleTakeOverTerminal(effectiveSessionId)}
               connectionNoticeShown={Boolean(connectionStripModel && token)}
+              ownerRestoresPanes={chatGateway?.capabilities.includes(PANE_CONTINUITY_CAPABILITY) === true}
+              restoring={selectedSessionRestoring}
+              onOwnerLost={() => { void refreshWorkspaceRef.current(); }}
               optionsContainer={desktopSidebar ? undefined : terminalOptionsSlot}
               onOptionsClose={() => setMenuOpen(false)}
               pendingQuestionCount={terminalPendingQuestionCount}
@@ -10636,7 +11166,7 @@ export const RemoteHostConnection: React.FC<{
           const option = tab
             ? (tab.pane ? paneSelectionOption(effectiveModel, tab.pane) : tab.option)
             : session && listedSessions
-              ? sidebarSessionOption(effectiveModel, sidebarSections, { ...listedSessions.target, session })
+              ? sidebarSessionOption(effectiveModel, sidebarSections, { ...listedSessions.targetOf(session), session })
               : null;
           if (option) selectMirrorOption(option);
           setSwitcherOpen(false);

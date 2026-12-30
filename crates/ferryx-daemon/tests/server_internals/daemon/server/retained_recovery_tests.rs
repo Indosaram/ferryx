@@ -43,6 +43,176 @@ async fn request(daemon: &Arc<DaemonServer>, value: DaemonRequest) -> DaemonResp
     serde_json::from_str(&line).unwrap()
 }
 
+/// Until the panes of the earlier daemon have been looked at, the list lacks them.
+#[tokio::test]
+async fn summaries_are_partial_until_the_earlier_panes_are_planned() {
+    use crate::remote::machine_protocol::Completeness;
+    use ferryx_daemon::daemon::pane_continuity::generation::{
+        read_generation, DaemonStart, GenerationStart,
+    };
+    use ferryx_daemon::daemon::pane_continuity::store::PANE_RECORDS_FILE_NAME;
+    let (dir, daemon) = fixture();
+    let service = &daemon.session_service;
+    let completeness = || async {
+        match request(&daemon, DaemonRequest::ListSessionSummaries).await {
+            DaemonResponse::ListSessionSummariesOk { completeness, .. } => completeness,
+            other => panic!("unexpected response: {other:?}"),
+        }
+    };
+    assert_eq!(completeness().await, Completeness::Complete);
+
+    let start = GenerationStart {
+        epoch: service.epoch,
+        start: DaemonStart::Cold,
+        crash_log: None,
+        remote_sessions: dir.path().join("remote_sessions.json"),
+        previous_owner: None,
+        held: Default::default(),
+        predecessor_pids: Vec::new(),
+    };
+    let pending = Arc::new(read_generation(&service.pane_continuity, start));
+    // A file cannot be renamed over a directory.
+    let records = dir.path().join(PANE_RECORDS_FILE_NAME);
+    if records.exists() {
+        std::fs::remove_file(&records).unwrap();
+    }
+    std::fs::create_dir(&records).unwrap();
+    assert!(service
+        .open_pane_generation_or_defer(pending)
+        .await
+        .is_none());
+    assert_eq!(completeness().await, Completeness::Partial);
+}
+
+/// A removal that failed to close the panes or forget the layout, and fails again when the same
+/// folder is added, keeps the project out until it is finished.
+#[tokio::test]
+async fn a_project_is_not_added_again_before_its_removal_is_finished() {
+    use ferryx_daemon::daemon::pane_continuity::records::SpawnedPane;
+    use ferryx_daemon::daemon::pane_continuity::store::{
+        PaneState, PANE_LAYOUTS_FILE_NAME, PANE_RECORDS_FILE_NAME,
+    };
+    for file in [PANE_RECORDS_FILE_NAME, PANE_LAYOUTS_FILE_NAME] {
+        let (dir, daemon) = fixture();
+        let service = &daemon.session_service;
+        let repo = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let register = |id: &str, folder: &Path| DaemonRequest::RegisterWorkspace {
+            workspace_id: id.into(),
+            repo_root: folder.to_str().unwrap().into(),
+        };
+        let added = request(&daemon, register("ws", repo.path())).await;
+        assert!(matches!(added, DaemonResponse::RegisterWorkspaceOk));
+        let record = SpawnedPane {
+            session_id: "a",
+            workspace_id: "ws",
+            worktree: None,
+            cwd: repo.path().to_str().unwrap().into(),
+            size: (80, 24),
+            client_request_id: "a",
+            account_id: None,
+            shell: None,
+            startup: None,
+            pid: None,
+            restore: None,
+        }
+        .into_record();
+        let Ok(()) = service
+            .pane_continuity
+            .update_records_blocking(|file| {
+                file.records.insert("a".into(), record);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
+        let tab = crate::remote::machine_protocol::SharedTab {
+            content: None,
+            id: "tab".into(),
+            kind: "terminal".into(),
+            label: "tab".into(),
+            pinned: false,
+            pane_tree: Some(crate::remote::machine_protocol::SharedPane::leaf(
+                "leaf", "a",
+            )),
+        };
+        service.put_layout("ws", 0, vec![tab]).await.unwrap();
+
+        // A file cannot be renamed over a directory.
+        let path = dir.path().join(file);
+        let block = || {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        };
+        if file == PANE_RECORDS_FILE_NAME {
+            block();
+            assert!(service.handle_unregister_workspace("ws").await.is_err());
+        } else {
+            // This file also holds the record of the removal, so the first failure is a crash.
+            service.record_removal("ws").await.unwrap();
+            service.workspace_service.unregister("ws").unwrap();
+            block();
+        }
+        assert!(service.pane_continuity.layouts().removals.contains("ws"));
+
+        // The desktop still lists the project, which must not make the removal count as undone.
+        let sync = || DaemonRequest::SyncDesktopLocalProjects {
+            projects: vec![crate::remote::workspace_catalog::DesktopLocalProject {
+                workspace_id: "ws".into(),
+                repo_root: repo.path().to_path_buf(),
+            }],
+        };
+        let members = || {
+            let catalog = service.workspace_service.catalog().unwrap();
+            catalog.desktop_local_projects.unwrap_or_default().len()
+        };
+        let synced = request(&daemon, sync()).await;
+        assert!(matches!(synced, DaemonResponse::RegisterWorkspaceOk));
+        assert_eq!(members(), 0, "{file}");
+        assert!(service.pane_continuity.layouts().removals.contains("ws"));
+
+        match request(&daemon, register("ws", repo.path())).await {
+            DaemonResponse::Error { code, details, .. } => {
+                assert_eq!(code.as_deref(), Some("MACHINE_SERVICE_UNAVAILABLE"));
+                assert_eq!(details.unwrap()["retryable"], true);
+            }
+            answer => panic!("{file}: {answer:?}"),
+        }
+        assert!(!daemon.workspace_registry.contains("ws"), "{file}");
+        // Another project is not held up.
+        let added = request(&daemon, register("other", other.path())).await;
+        assert!(matches!(added, DaemonResponse::RegisterWorkspaceOk));
+
+        // Behind the run the first sync started, so the next sync finds none active.
+        assert!(service.finish_recorded_removals().await.contains("ws"));
+        let mut events = service.remote_event_tx.subscribe();
+        std::fs::remove_dir(&path).unwrap();
+        let synced = request(&daemon, sync()).await;
+        assert!(matches!(synced, DaemonResponse::RegisterWorkspaceOk));
+        let event = tokio::time::timeout(std::time::Duration::from_secs(30), events.recv())
+            .await
+            .expect("the desktop is asked for its list again")
+            .unwrap();
+        assert_eq!(event.event, "desktop_local_projects_resync");
+        let synced = request(&daemon, sync()).await;
+        assert!(matches!(synced, DaemonResponse::RegisterWorkspaceOk));
+        assert_eq!(members(), 1, "{file}");
+        let records = service.pane_continuity.records();
+        assert_eq!(records.records["a"].state, PaneState::Closed, "{file}");
+        let added = request(&daemon, register("ws", repo.path())).await;
+        assert!(matches!(added, DaemonResponse::RegisterWorkspaceOk));
+        assert_eq!(service.layout("ws").revision, 0, "{file}");
+
+        let next = DaemonServer::new_with_paths(
+            Some(dir.path().join("config")),
+            Some(dir.path().join("auth")),
+        );
+        let service = &next.session_service;
+        service.plan_pane_recovery(false, None).await;
+        assert!(service.recovery.take_next().is_none(), "{file}");
+        let records = service.pane_continuity.records();
+        assert_eq!(records.records["a"].state, PaneState::Closed, "{file}");
+    }
+}
+
 fn persist_ssh(daemon: &DaemonServer, id: &str) {
     let mut saved = crate::session::PersistedWorkspaceSession {
         version: 3,
@@ -510,6 +680,7 @@ fn paired_outcomes_map_to_ssh_connection_states() {
             Some(Kind::Expired),
         ),
     ] {
+        let conflict = reason == Some("CONTROL_CONFLICT");
         let status = PairedSessionStatus::from(&PairedRecoveryOutcome {
             backend_session_id: "daemon-session:pane".into(),
             daemon_epoch: "7".into(),
@@ -517,8 +688,27 @@ fn paired_outcomes_map_to_ssh_connection_states() {
             generation,
             state: state.into(),
             blocked_reason: reason.map(str::to_owned),
+            holder: conflict.then(|| "Studio".to_owned()),
+            takeover: conflict,
+            taken_generation: conflict.then_some(4),
             exit_code: None,
         });
+        // The pane builds its "Use here" button from the holder and the offer, and carries out an
+        // unanswered press only if nobody took the pane since.
+        let failure = status.failure.clone();
+        let taken = failure
+            .as_ref()
+            .and_then(|failure| failure.taken_generation);
+        assert_eq!(taken, conflict.then_some(4));
+        let wire = serde_json::to_value(&failure).unwrap();
+        assert_eq!(
+            wire["takenGeneration"].as_u64(),
+            conflict.then_some(4),
+            "the desktop reads this name"
+        );
+        assert_eq!(failure.is_some_and(|failure| failure.takeover), conflict);
+        let holder = status.failure.clone().and_then(|failure| failure.holder);
+        assert_eq!(holder.as_deref(), conflict.then_some("Studio"));
         assert_eq!(status.state, expected, "{state} {reason:?}");
         assert_eq!(status.generation, generation.unwrap_or(0), "{state}");
         assert_eq!(

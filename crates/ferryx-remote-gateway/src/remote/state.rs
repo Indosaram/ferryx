@@ -1576,6 +1576,11 @@ impl RemoteGatewayState {
         }
 
         let registry = self.workspace_registry.clone();
+        let previous = self
+            .snapshot_cache
+            .read()
+            .as_ref()
+            .map(|entry| Arc::clone(&entry.snapshot));
         #[cfg(any(test, feature = "test-support"))]
         let build_counter = Arc::clone(&self.snapshot_build_count);
         #[cfg(any(test, feature = "test-support"))]
@@ -1583,7 +1588,10 @@ impl RemoteGatewayState {
         let snapshot = ferryx_foundation::task::spawn_blocking(move || {
             #[cfg(any(test, feature = "test-support"))]
             build_counter.fetch_add(1, Ordering::AcqRel);
-            let snapshot = crate::remote::server::WorkspaceSnapshotCache::build(&registry);
+            let snapshot = crate::remote::server::WorkspaceSnapshotCache::build(
+                &registry,
+                previous.as_deref(),
+            );
             #[cfg(any(test, feature = "test-support"))]
             if let Some(hook) = post_build_hook.read().as_ref() {
                 hook();

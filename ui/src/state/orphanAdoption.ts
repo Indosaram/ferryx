@@ -1,5 +1,6 @@
-import { isTerminalTab, type TerminalSessionSummary, type Worktree } from "../lib/types";
-import { canonicalWorktreeKey, type PreSpawnedBackend, type WorkspaceState } from "./workspaceStore";
+import type { TerminalSessionSummary, Worktree } from "../lib/types";
+import { canonicalPath, shownPanes } from "./shownPanes";
+import type { PreSpawnedBackend, WorkspaceState } from "./workspaceStore";
 
 export type OrphanAdoptionPlanEntry = { backend: PreSpawnedBackend; worktree: Worktree };
 
@@ -35,7 +36,7 @@ export function planOrphanAdoption(
   const plan: OrphanAdoptionPlan = { adopt: [], alreadyAttached: [], missing: [] };
   const attached = attachedBackendSessionIds(state);
   const live = new Map(liveSessions.map((summary) => [summary.sessionId, summary]));
-  const activeWorktree = state.worktrees.find((worktree) => canonicalWorktreeKey(worktree.path) === canonicalWorktreeKey(state.activeWorktreePath ?? "")) ?? state.worktrees[0];
+  const activeWorktree = state.worktrees.find((worktree) => canonicalPath(worktree.path) === canonicalPath(state.activeWorktreePath)) ?? state.worktrees[0];
   for (const sessionId of new Set(sessionIds)) {
     if (attached.has(sessionId)) {
       plan.alreadyAttached.push(sessionId);
@@ -46,7 +47,7 @@ export function planOrphanAdoption(
       plan.missing.push(sessionId);
       continue;
     }
-    const worktree = state.worktrees.find((candidate) => canonicalWorktreeKey(candidate.path) === canonicalWorktreeKey(summary.worktreePath ?? "")) ?? activeWorktree;
+    const worktree = state.worktrees.find((candidate) => canonicalPath(candidate.path) === canonicalPath(summary.worktreePath)) ?? activeWorktree;
     if (!worktree) {
       plan.missing.push(sessionId);
       continue;
@@ -65,44 +66,9 @@ export function planOrphanAdoption(
   return plan;
 }
 
-/**
- * Backend sessions some pane of this window actually shows.
- *
- * A `sessions` entry alone does not mean a pane shows the session: closing or parking a layout
- * drops the tab while the entry (and its PTY) survives, which is exactly the state a click has to
- * recover from. Counting those entries as attached made the recovery queue treat the session as
- * already on screen and return without doing anything.
- */
+/** Backend sessions some pane of this window actually shows. */
 export function attachedBackendSessionIds(state: WorkspaceState): Set<string> {
-  const shown = new Set<string>();
-  const layouts = [state.layout, ...Object.values(state.worktreeLayouts ?? {})];
-  for (const layout of layouts) {
-    for (const tab of layout?.tabs ?? []) {
-      if (!isTerminalTab(tab)) continue;
-      const sessionId = tab.sessionId;
-      const backendSessionId = sessionId ? state.sessions[sessionId]?.backendSessionId : undefined;
-      if (backendSessionId) shown.add(backendSessionId);
-      for (const leafSessionId of Object.values(layout.layoutsByTabId?.[tab.id]?.sessionIdsByLeafId ?? {})) {
-        const leafBackendId = leafSessionId ? state.sessions[leafSessionId]?.backendSessionId : undefined;
-        if (leafBackendId) shown.add(leafBackendId);
-      }
-    }
-  }
-  return shown;
-}
-
-/**
- * Path comparison key. Mirrors `canonicalWorktreeKey` in `workspaceStore.ts`; kept local because a
- * value import of the store would drag its whole runtime (IPC, React, reducers) into every unit
- * test that only needs this planning rule.
- */
-function canonicalPath(path: string | null | undefined): string {
-  if (!path) return "";
-  if (/^\\\\\?\\/.test(path) || /^[a-zA-Z]:[\\/]/.test(path)) {
-    const stripped = path.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
-    return stripped.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-  }
-  return path.replace(/\/+$/, "");
+  return new Set(shownPanes(state).flatMap(({ session }) => session.backendSessionId ?? []));
 }
 
 /**

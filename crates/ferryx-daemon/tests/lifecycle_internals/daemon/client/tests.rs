@@ -757,6 +757,7 @@ fn test_p09_outer_budget_covers_all_underlying_phase_budgets() {
             },
             after_sequence: None,
         },
+        workspace_id: None,
     };
     let reattach_timeout = DaemonClient::outer_deadline_for_request(&reattach_req);
     assert!(
@@ -844,6 +845,7 @@ async fn test_p09_paired_host_request_timeout_budget_and_ambiguity() {
                 cwd_relative: None,
                 startup: crate::remote::machine_protocol::Startup::Shell,
                 shell: None,
+                opener: None,
             },
         },
     };
@@ -908,10 +910,10 @@ async fn ssh_reconnect_safety_desktop_missing_generation_never_uses_legacy_write
         reader.read_line(&mut line).await.unwrap();
         let request: DaemonRequest = serde_json::from_str(line.trim()).unwrap();
         let reply = DaemonResponse::RemoteSessionError {
-            failure: crate::terminal::remote::RemoteFailure {
-                kind: crate::terminal::remote::RemoteFailureKind::Disconnected,
-                message: "offline".into(),
-            },
+            failure: crate::terminal::remote::RemoteFailure::new(
+                crate::terminal::remote::RemoteFailureKind::Disconnected,
+                "offline",
+            ),
         };
         write
             .write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes())
@@ -1165,6 +1167,7 @@ async fn a_silent_handshake_with_an_unknown_owner_is_daemon_busy_and_starts_noth
             supervisor_pid: None,
             supervisor_start_time: None,
             audit_session_id: None,
+            continuity: false,
         },
     )
     .unwrap();
@@ -1279,6 +1282,7 @@ async fn a_silent_handshake_with_an_alive_owner_is_daemon_busy() {
             supervisor_pid: None,
             supervisor_start_time: None,
             audit_session_id: None,
+            continuity: false,
         },
     )
     .unwrap();

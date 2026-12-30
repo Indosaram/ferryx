@@ -77,6 +77,57 @@ async fn an_idle_session_takes_no_listing_until_activity_wakes_the_observer() {
     drop(output);
 }
 
+/// A listing that cannot tell what a silent pane runs is followed by another without activity,
+/// and a pane whose answer stays unknown stops asking.
+#[tokio::test]
+async fn an_unknown_answer_asks_for_two_more_listings_and_no_more() {
+    // Listings taken before the pane exists show nothing of it: its foreground is unknown.
+    let stale: Vec<_> = (0..3)
+        .map(|_| crate::terminal::foreground::capture_process_snapshot().unwrap())
+        .collect();
+    let stale = parking_lot::Mutex::new(stale);
+    let server = Arc::new(DaemonServer::new());
+    let mut command = portable_pty::CommandBuilder::new("/bin/bash");
+    command.args(["--noprofile", "--norc", "-i"]);
+    let (id, output) = server
+        .terminal_service
+        .pty_manager()
+        .spawn(command, 80, 24)
+        .unwrap();
+
+    let (listed_tx, mut listed) = tokio::sync::mpsc::unbounded_channel::<()>();
+    server.spawn_foreground_observer_with(Arc::new(move || {
+        let _ = listed_tx.send(());
+        match stale.lock().pop() {
+            Some(snapshot) => Ok(snapshot),
+            None => crate::terminal::foreground::capture_process_snapshot(),
+        }
+    }));
+    for listing in 1..=3 {
+        tokio::time::timeout(Duration::from_secs(10), listed.recv())
+            .await
+            .unwrap_or_else(|_| panic!("listing {listing} of a pane with an unknown foreground"))
+            .unwrap();
+    }
+    // This pane's output does not pass through the hub, so a late prompt wakes nothing. The
+    // absence of a listing is the behavior under test: observed over a window longer than
+    // the 2 s between two listings of one pane.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), listed.recv())
+            .await
+            .is_err(),
+        "a pane that stays unknown must stop asking"
+    );
+
+    server
+        .terminal_service
+        .pty_manager()
+        .close_session(&id)
+        .await
+        .unwrap();
+    drop(output);
+}
+
 /// The listing rate an active pane earns: each touch asks for one listing once the burst
 /// settles, and a pane that never stops gets at most one per interval.
 #[test]
@@ -87,6 +138,7 @@ fn activity_listings_settle_and_respect_the_interval() {
         last_activity: Some(at(0)),
         wanted_since: Some(at(0)),
         last_listed: None,
+        unknown_answers: 0,
     };
     assert_eq!(
         watch.listing_due_at(),

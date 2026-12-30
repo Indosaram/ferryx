@@ -83,8 +83,9 @@ fn parse_stat(pid: u32, stat: &str) -> Process {
     // The fields after the comm, read in order: `skip` passes over the fields before the wanted
     // one, so a field that does not parse still keeps the later ones at their positions.
     let mut fields = rest.split_ascii_whitespace();
+    let exited = matches!(fields.next(), Some("Z" | "X" | "x"));
     let mut next = |skip: usize| fields.nth(skip).and_then(|value| value.parse::<i64>().ok());
-    let parent = next(1);
+    let parent = next(0);
     let pgid = next(0);
     let tty = next(1);
     // starttime, field 22: clock ticks since boot.
@@ -96,6 +97,7 @@ fn parse_stat(pid: u32, stat: &str) -> Process {
         tty: tty.and_then(terminal_device),
         name: name.to_string(),
         started: started.and_then(|value| u64::try_from(value).ok()),
+        exited,
         command: std::sync::OnceLock::new(),
     }
 }
@@ -136,6 +138,8 @@ mod tests {
         assert_eq!(row.name, "a) b (c)");
         assert_eq!((row.parent, row.pgid), (Some(7), Some(42)));
         assert_eq!(row.started, Some(98765));
+        assert!(!row.exited);
+        assert!(parse_stat(44, "44 (node) Z 7 42 42 34819 42").exited);
         assert_eq!(row.tty, Some(libc::makedev(136, 3) as u64));
         let detached = parse_stat(43, "43 (kworker/0:1) I 2 0 0 0 -1 0");
         assert_eq!(detached.tty, None);

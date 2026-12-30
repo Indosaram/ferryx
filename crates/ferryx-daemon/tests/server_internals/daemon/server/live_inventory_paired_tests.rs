@@ -214,7 +214,7 @@ async fn retry_flags(
     incarnation: &str,
 ) -> (bool, bool, bool) {
     match client
-        .retry_paired_session(id.into(), epoch.into(), incarnation.into())
+        .retry_paired_session(id.into(), epoch.into(), incarnation.into(), false)
         .await
         .unwrap()
     {
@@ -478,6 +478,38 @@ async fn transferred_local_answers_session_not_owned_and_retained_session_is_ser
     }
     let retained = live_entry(&legacy, &id).await;
     assert!(retained.connected, "{retained:?}");
+    teardown(host, accept, daemon, &id).await;
+}
+
+/// A session the daemon routes but cannot describe is left out of the summaries, and the answer
+/// says that it is not complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn summaries_that_leave_a_session_out_are_partial() {
+    use crate::remote::machine_protocol::Completeness;
+    let root = tempfile::tempdir().unwrap();
+    let host = mock_host().await;
+    let (daemon, socket, descriptor, accept) = daemon_with_paired_host(root.path(), &host).await;
+    let client = crate::daemon::client::DaemonClient::new_with_socket(socket.clone());
+    let (id, _generation) = reattach_attached(&daemon, &client, descriptor).await;
+    let legacy = commit_predecessor_keeping_retained(&daemon, root.path()).await;
+    let on_legacy = crate::daemon::client::DaemonClient::new_with_socket(legacy);
+    let list = || async {
+        on_legacy
+            .list_session_summaries()
+            .await
+            .unwrap()
+            .expect("the daemon batches summaries")
+    };
+
+    let all = list().await;
+    assert!(all.sessions.iter().any(|entry| entry.session_id == id));
+    assert_eq!(all.completeness, Completeness::Complete);
+
+    daemon.handover_manager.note_transferred_local(&id);
+    let rest = list().await;
+    assert!(!rest.sessions.iter().any(|entry| entry.session_id == id));
+    assert_eq!(rest.completeness, Completeness::Partial);
+
     teardown(host, accept, daemon, &id).await;
 }
 

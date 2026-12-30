@@ -43,6 +43,7 @@ import { defaultContentForTab, focusedPaneSessionId, getTabPaneLayout, normalize
 import { paneBroadcastStore, usePaneBroadcastSelection } from "../state/paneBroadcast";
 import { computeTerminalTabDisplay, type TerminalTabDisplay } from "../state/tabDisplay";
 import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
+import { isOpenElsewhere, paneHolder } from "../lib/recoveryReasonCopy";
 import { toast } from "./ui/sonner";
 import { accountProviderOf, useAgentAccountProfiles, type AgentAccountProfile } from "../lib/agentAccounts";
 import { chatBindingNotice, chatBindingOf, isStandbyBackendSessionId, type ChatBinding } from "../lib/sessionLifecycle";
@@ -350,8 +351,8 @@ type TerminalSplitViewProps = {
   onReconnectSshSession?: (sessionId: string) => Promise<void> | void;
   onReconnectPairedSession?: (sessionId: string) => Promise<void> | void;
   onReconnectLocalSession?: (sessionId: string) => Promise<void> | void;
-  onRefreshSessionIdentity?: (sessionId: string, onResult: (result: import("../state/workspaceStore").LocalRecoveryAdmissionResult) => void) => () => void;
-  onOpenNewShell?: (sessionId: string) => void;
+  onRefreshSessionIdentity?: (sessionId: string, onResult: (result: import("../state/workspaceStore").LocalRecoveryAdmissionResult) => void, targetWorkspaceId?: string, takeover?: boolean) => () => void;
+  onOpenNewShell?: (sessionId: string, options?: { startNew?: boolean }) => void;
   /** Restart this pane's process in place, keeping its tab, pane and session id. */
   onRestartPane?: (sessionId: string) => void;
   onResetAgentState?: (tabId: string) => void;
@@ -1026,8 +1027,8 @@ type TabGroupViewProps = {
   onReconnectSshSession?: (sessionId: string) => Promise<void> | void;
   onReconnectPairedSession?: (sessionId: string) => Promise<void> | void;
   onReconnectLocalSession?: (sessionId: string) => Promise<void> | void;
-  onRefreshSessionIdentity?: (sessionId: string, onResult: (result: import("../state/workspaceStore").LocalRecoveryAdmissionResult) => void) => () => void;
-  onOpenNewShell?: (sessionId: string) => void;
+  onRefreshSessionIdentity?: (sessionId: string, onResult: (result: import("../state/workspaceStore").LocalRecoveryAdmissionResult) => void, targetWorkspaceId?: string, takeover?: boolean) => () => void;
+  onOpenNewShell?: (sessionId: string, options?: { startNew?: boolean }) => void;
   /** Restart this pane's process in place, keeping its tab, pane and session id. */
   onRestartPane?: (sessionId: string) => void;
   onBackendSessionUnavailable?: (
@@ -1162,7 +1163,11 @@ function TabGroupView({
       const session = sessions[sid];
       if (!session || isStandbyBackendSessionId(session.backendSessionId)) continue;
       let state: TabConnectionState | undefined;
-      if (session.recoveryState?.phase === "blocked") {
+      if (paneHolder(session)) {
+        // The machine answers; another device controls the pane.
+        continue;
+      }
+      if (session.recoveryState?.phase === "blocked" || isOpenElsewhere(session)) {
         state = "blocked";
       } else if (
         session.recoveryState?.phase === "recovering" ||
@@ -1430,8 +1435,8 @@ type PaneRendererProps = {
   onReconnectSshSession?: (sessionId: string) => Promise<void> | void;
   onReconnectPairedSession?: (sessionId: string) => Promise<void> | void;
   onReconnectLocalSession?: (sessionId: string) => Promise<void> | void;
-  onRefreshSessionIdentity?: (sessionId: string, onResult: (result: import("../state/workspaceStore").LocalRecoveryAdmissionResult) => void) => () => void;
-  onOpenNewShell?: (sessionId: string) => void;
+  onRefreshSessionIdentity?: (sessionId: string, onResult: (result: import("../state/workspaceStore").LocalRecoveryAdmissionResult) => void, targetWorkspaceId?: string, takeover?: boolean) => () => void;
+  onOpenNewShell?: (sessionId: string, options?: { startNew?: boolean }) => void;
   /** Restart this pane's process in place, keeping its tab, pane and session id. */
   onRestartPane?: (sessionId: string) => void;
   onBackendSessionUnavailable?: (
@@ -1760,8 +1765,8 @@ type PaneLeafViewProps = {
   onReconnectSshSession?: (sessionId: string) => Promise<void> | void;
   onReconnectPairedSession?: (sessionId: string) => Promise<void> | void;
   onReconnectLocalSession?: (sessionId: string) => Promise<void> | void;
-  onRefreshSessionIdentity?: (sessionId: string, onResult: (result: import("../state/workspaceStore").LocalRecoveryAdmissionResult) => void) => () => void;
-  onOpenNewShell?: (sessionId: string) => void;
+  onRefreshSessionIdentity?: (sessionId: string, onResult: (result: import("../state/workspaceStore").LocalRecoveryAdmissionResult) => void, targetWorkspaceId?: string, takeover?: boolean) => () => void;
+  onOpenNewShell?: (sessionId: string, options?: { startNew?: boolean }) => void;
   /** Restart this pane's process in place, keeping its tab, pane and session id. */
   onRestartPane?: (sessionId: string) => void;
   onBackendSessionUnavailable?: (

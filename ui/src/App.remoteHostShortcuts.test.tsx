@@ -27,6 +27,7 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
   getInitialProject: async () => ({ workspaceId: "local", repoRoot: "/local", gitRoot: null }),
   detectAgents: async () => [],
   listTerminalSessions: async () => [],
+  listTerminalInventory: async () => [],
   ensureTerminalEvents: async () => undefined,
   onWorktreeChanged: async () => () => undefined,
   onTerminalLifecycle: async () => () => undefined,

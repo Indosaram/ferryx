@@ -15,7 +15,8 @@ import { canonicalWorktreeKey } from "./workspaceStore";
 
 export type WorkspaceRuntimeServices = {
   ensureTerminalEvents: () => Promise<void>;
-  listWorktrees: (workspaceId: string) => Promise<Worktree[]>;
+  /** Null when the owner could not say which worktrees exist, as opposed to an answer without any. */
+  listWorktrees: (workspaceId: string) => Promise<Worktree[] | null>;
   onWorktreeChanged: (handler: (payload: WorktreeChangedPayload) => void) => Promise<() => void>;
   isTauriRuntime: () => boolean;
 };
@@ -23,7 +24,8 @@ export type WorkspaceRuntimeServices = {
 type UseWorkspaceRuntimeOptions = {
   workspaceId?: string;
   activeWorktreePath: string | null;
-  syncWorktrees: (worktrees: Worktree[]) => Promise<void>;
+  /** Answers with the rows the store holds afterwards. */
+  syncWorktrees: (listed: Worktree[] | null, options?: { root?: Worktree | null }) => Promise<Worktree[] | void>;
   ensureTabForWorktree: (worktree: Worktree, options?: { allowCreate?: boolean }) => Promise<string | null>;
   /// Synthesized primary "worktree" for plain (non-Git) workspaces whose root
   /// is the project folder itself. Used when the backend lists no worktrees.
@@ -34,6 +36,10 @@ type UseWorkspaceRuntimeOptions = {
   /// registration completes fails with WORKSPACE_NOT_FOUND and leaves the
   /// sidebar empty, so syncing waits for this to match `workspaceId`.
   registeredWorkspaceId?: string | null;
+  /** Names the owner while it can be asked, null while it cannot; a new name lists again. */
+  ownerReadyKey?: string | null;
+  /** True while the caller itself decides when to list again, so a window focus must not. */
+  isFocusRefreshHeld?: () => boolean;
   services?: WorkspaceRuntimeServices;
 };
 
@@ -58,7 +64,7 @@ const PREVIEW_WORKTREE: Worktree = {
 /// That refusal is retryable; without a retry the worktree list stays empty until next focus.
 const CAPACITY_RETRY_DELAYS_MS = [250, 500, 1000, 2000, 4000];
 
-async function listWithCapacityRetry(list: () => Promise<Worktree[]>, isCurrent: () => boolean): Promise<Worktree[]> {
+async function listWithCapacityRetry(list: () => Promise<Worktree[] | null>, isCurrent: () => boolean): Promise<Worktree[] | null> {
   for (let attempt = 0; ; attempt += 1) {
     try {
       return await list();
@@ -113,6 +119,8 @@ export function useWorkspaceRuntime({
   plainRootWorktree = null,
   rootOnly = false,
   registeredWorkspaceId,
+  ownerReadyKey = null,
+  isFocusRefreshHeld,
   services = defaultServices,
 }: UseWorkspaceRuntimeOptions) {
   const [runtimeError, setRuntimeError] = useState<StructuredIpcError | null>(null);
@@ -193,27 +201,22 @@ export function useWorkspaceRuntime({
           switchDebug("worktree.refresh.listed", {
             workspaceId,
             generation,
-            listedCount: listed.length,
-            listedPaths: listed.map((worktree) => worktree.path),
+            listedCount: listed?.length ?? null,
+            listedPaths: listed?.map((worktree) => worktree.path) ?? null,
             current: isCurrent(),
           });
           if (!isCurrent()) return;
           stage = "sync";
-          let worktrees = listed;
-          if (worktrees.length === 0) {
-            const plainRoot = plainRootRef.current;
-            if (plainRoot) {
-              worktrees = [plainRoot];
-            } else if (!servicesRef.current.isTauriRuntime()) {
-              worktrees = [PREVIEW_WORKTREE];
-            }
-          }
+          const root = plainRootRef.current;
+          const rows = listed?.length === 0 && !root && !servicesRef.current.isTauriRuntime() ? [PREVIEW_WORKTREE] : listed;
           switchDebug("worktree.refresh.sync.start", {
             workspaceId,
             generation,
-            worktreeCount: worktrees.length,
+            worktreeCount: rows?.length ?? null,
           });
-          await syncWorktreesRef.current(worktrees);
+          // The root of a plain folder is not a listing: the store keeps what it holds beside it.
+          const held = await (rows?.length ? syncWorktreesRef.current(rows) : syncWorktreesRef.current(rows, { root }));
+          const worktrees = Array.isArray(held) ? held : rows?.length ? rows : root ? [root] : [];
           switchDebug("worktree.refresh.sync.complete", {
             workspaceId,
             generation,
@@ -266,8 +269,25 @@ export function useWorkspaceRuntime({
     [workspaceId],
   );
 
+  const isFocusRefreshHeldRef = useRef(isFocusRefreshHeld);
+  isFocusRefreshHeldRef.current = isFocusRefreshHeld;
   const refreshWorktreesRef = useRef(refreshWorktrees);
   refreshWorktreesRef.current = refreshWorktrees;
+
+  // An owner that comes back is asked again: a listing it could not answer changed nothing.
+  const ownerReadyRef = useRef({ workspaceId, ownerReadyKey });
+  useEffect(() => {
+    const previous = ownerReadyRef.current;
+    ownerReadyRef.current = { workspaceId, ownerReadyKey };
+    if (!ownerReadyKey || previous.workspaceId !== workspaceId || previous.ownerReadyKey === ownerReadyKey) return;
+    const refresh = () => {
+      if (currentWorkspaceIdRef.current === workspaceId) void refreshWorktreesRef.current({ allowCreate: false });
+    };
+    // A refresh under way may have asked before the owner was ready.
+    const inFlight = refreshInFlightRef.current;
+    if (inFlight?.workspaceId === workspaceId) void inFlight.promise.then(refresh);
+    else refresh();
+  }, [ownerReadyKey, workspaceId]);
 
   useEffect(() => {
     if (registeredWorkspaceId !== undefined && registeredWorkspaceId !== workspaceId) {
@@ -302,6 +322,7 @@ export function useWorkspaceRuntime({
     };
 
     const handleFocus = () => {
+      if (isFocusRefreshHeldRef.current?.()) return;
       void refreshWorktreesRef.current({ allowCreate: false });
     };
 

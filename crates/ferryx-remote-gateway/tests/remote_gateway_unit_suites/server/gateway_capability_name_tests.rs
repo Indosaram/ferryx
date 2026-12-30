@@ -167,6 +167,70 @@ fn a_decision_reply_is_advertised_only_where_the_supervisor_routes_are() {
 }
 
 #[test]
+fn pane_continuity_capability_is_advertised_only_for_machine_control() {
+    let cap = ferryx_daemon_client::daemon::protocol::PANE_CONTINUITY_CAPABILITY;
+    assert!(gateway_capability_names(true, true, true, false, false, false).contains(&cap));
+    assert!(!gateway_capability_names(true, true, false, true, true, true).contains(&cap));
+    assert!(!gateway_capability_names(false, true, true, true, true, true).contains(&cap));
+}
+
+#[tokio::test]
+async fn retry_pane_restore_capability_refuses_an_unauthorized_device_like_session_create() {
+    use crate::remote::auth::{DeviceAccessScope, DevicePermission};
+
+    let root = tempfile::tempdir().unwrap();
+    let state = std::sync::Arc::new(crate::remote::state::RemoteGatewayState::new_with_paths(
+        std::sync::Arc::new(crate::terminal::TerminalService::default()),
+        crate::worktree::WorkspaceRegistry::new(),
+        Some(root.path().join("gateway.json")),
+        Some(root.path().join("auth.json")),
+    ));
+    let mut tokens = vec![None];
+    for permission in [DevicePermission::View, DevicePermission::Control] {
+        let pin = state
+            .auth_manager
+            .issue_test_grant(permission, DeviceAccessScope::Mirror)
+            .unwrap();
+        let (token, _) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "continuity")
+            .unwrap();
+        tokens.push(Some(token));
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let router = crate::remote::server::create_remote_router(state);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    for token in tokens {
+        let mut answers = Vec::new();
+        for path in ["/api/v1/sessions", "/api/v1/sessions/s/restore"] {
+            let mut request = client.post(format!("{origin}{path}"));
+            if let Some(token) = &token {
+                request = request.bearer_auth(token);
+            }
+            let response = request.send().await.unwrap();
+            let status = response.status().as_u16();
+            let body: serde_json::Value =
+                serde_json::from_str(&response.text().await.unwrap()).unwrap();
+            answers.push((status, body["error"]["code"].clone()));
+        }
+        let expected = if token.is_some() {
+            (403, serde_json::json!("MACHINE_ACCESS_REQUIRED"))
+        } else {
+            (401, serde_json::json!("UNAUTHORIZED"))
+        };
+        assert_eq!(answers, vec![expected.clone(), expected]);
+    }
+    server.abort();
+}
+
+#[test]
 fn worktree_retirement_and_agent_reset_are_advertised_only_for_machine_control() {
     for cap in [
         "worktreeRetireV1",

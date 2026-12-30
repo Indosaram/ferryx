@@ -513,7 +513,11 @@ fn args_match_agent(agent_type: &str, args: &str) -> bool {
 /// `--session/-s <id>`. Only ids in the provider's own shape are accepted, so a grok title or a
 /// missing value is not an id.
 fn resume_id_from_args(agent_type: &str, args: &str) -> Option<String> {
-    let tokens: Vec<&str> = args.split_whitespace().collect();
+    resume_id_from_tokens(agent_type, &args.split_whitespace().collect::<Vec<_>>())
+}
+
+/// [`resume_id_from_args`] for an argv that is already split.
+pub fn resume_id_from_tokens(agent_type: &str, tokens: &[&str]) -> Option<String> {
     // Each agent's resume flags and id shape are its registry entry's; the validators below are
     // shared by every agent that uses that shape.
     let flags = ferryx_agent_detect::registry::resume_flags(agent_type);

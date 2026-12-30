@@ -549,6 +549,7 @@ impl crate::daemon::owner_admission::OwnerProbe for GoneOwnerProbe {
             supervisor_pid: Some(78),
             supervisor_start_time: Some(780),
             audit_session_id: None,
+            continuity: false,
         }))
     }
     fn process_start_time(&self, pid: u32) -> Option<u64> {

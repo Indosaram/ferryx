@@ -448,6 +448,7 @@ fn give_all_back(service: &TerminalService, handoff: &mut HandoffClient, adopted
             tracing::warn!(session_id, %error, "undoing a keeper adoption failed");
         }
         service.output_hub().remove_session(session_id);
+        service.forget_adopted_end(session_id);
         if let Err(error) = handoff.release(session_id) {
             tracing::warn!(session_id, %error, "RELEASE_PTY failed; closing the handoff connection hands the PTY back");
         }

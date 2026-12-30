@@ -3453,7 +3453,7 @@ dependencies = [
 
 [[package]]
 name = "ferryx"
-version = "2026.1229.1"
+version = "2026.1230.1"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -4893,6 +4893,7 @@ dependencies = [
  "ferryx-terminal-runtime",
  "ferryx-terminal-types",
  "futures-util",
+ "gtk",
  "image",
  "libc",
  "memchr",

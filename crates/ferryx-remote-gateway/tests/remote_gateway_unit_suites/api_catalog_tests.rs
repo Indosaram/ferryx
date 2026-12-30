@@ -99,6 +99,13 @@ fn resolve_path(argument: &str) -> String {
         ("PAIR_ROUTE", crate::remote::remote_desktop::PAIR_ROUTE),
         #[cfg(feature = "remote-desktop")]
         ("STREAM_ROUTE", crate::remote::remote_desktop::STREAM_ROUTE),
+        #[cfg(feature = "remote-desktop")]
+        ("AGENT_ROUTE", crate::remote::remote_desktop::AGENT_ROUTE),
+        #[cfg(feature = "remote-desktop")]
+        (
+            "HANDOFF_RESOLVE_ROUTE",
+            crate::remote::remote_desktop::HANDOFF_RESOLVE_ROUTE,
+        ),
     ];
     constants
         .iter()

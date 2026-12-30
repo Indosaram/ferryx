@@ -1,7 +1,11 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { remoteHostStore, type RemoteHostStore } from "../state/remoteHostStore";
+import { noteMachineAnswered, pairedMachineKey } from "./machineContact";
+import { notePaneContinuitySupport } from "./paneContinuity";
+import { isMachineUnreachable } from "./recoveryReasonCopy";
 import { decodeMachineJson, decodePairedProject, decodeU64, type DiscoveredRepositories } from "./pairedDaemonContracts";
 import { decodeSharedLayout, isValidSharedWorktreeKey, type SharedLayout } from "../state/layoutSync";
+import { decodeWorkspaceView, type WorkspaceView } from "./workspaceView";
 import type { AgentContinueStartup } from "./tauri";
 import type { AgentProviderSession } from "./types";
 import type { BrowserSessionSummary } from "../remote/headlessBrowserApi";
@@ -31,9 +35,12 @@ export type PairedHostOperation =
   | { kind: "session"; sessionId: string; daemonEpoch: string }
   | { kind: "createSession"; request: CreateSessionRequest }
   | { kind: "closeSession"; sessionId: string; request: CloseSessionRequest }
+  | { kind: "restorePane"; sessionId: string }
   | { kind: "operation"; requestId: string }
-  | { kind: "layoutGet"; workspaceId: string; worktreeKey?: string; afterRevision?: string }
-  | { kind: "layoutPut"; workspaceId: string; worktreeKey?: string; baseRevision: string; tabs: unknown }
+  | { kind: "layoutGet"; workspaceId: string; worktreeKey?: string; afterRevision?: number }
+  | { kind: "layoutPut"; workspaceId: string; worktreeKey?: string; baseRevision: number; tabs: unknown }
+  | { kind: "viewGet"; workspaceId: string; afterRevision?: number }
+  | { kind: "viewPut"; workspaceId: string; baseRevision: number; worktreeOrder?: string[]; read: { leafId: string; episodeId: string }[] }
   | { kind: "browserSessions" } | { kind: "browserOpen"; url: string } | { kind: "browserClose"; browserId: string };
 export interface PairedHostOperationRequest extends PairedHostContext { operation: PairedHostOperation }
 export type PairedHostInvoke = (command: "paired_host_operation", args: { request: PairedHostOperationRequest }) => Promise<unknown>;
@@ -88,12 +95,14 @@ function mappedProjects(value: unknown, hostId: string) {
   return { ...list, projects: raw.projects.map(row => pairedProject(row, hostId)),
     unavailableWorkspaceIds: list.unavailableWorkspaceIds.map(desktopId) };
 }
-const requiredCapability = {
+type AdmittedOperation = Exclude<PairedHostOperation, { kind: "capabilities" }>;
+const requiredCapability: Record<AdmittedOperation["kind"], string> = {
   directories: "directoryBrowseV1", discoverRepos: "repoDiscoveryV1", projects: "machineWorkspaceV1", registerProject: "machineWorkspaceV1",
   unregisterProject: "machineWorkspaceV1", worktrees: "managedWorktreesV1", worktreeStatus: "managedWorktreesV1",
   createWorktree: "managedWorktreesV1", deleteWorktree: "managedWorktreesV1", sessions: "terminalCreateV1",
-  session: "terminalCreateV1", createSession: "terminalCreateV1", closeSession: "terminalCreateV1", operation: "machineWorkspaceV1",
+  session: "terminalCreateV1", createSession: "terminalCreateV1", closeSession: "terminalCreateV1", restorePane: "paneContinuityV1", operation: "machineWorkspaceV1",
   layoutGet: "layoutSyncV1", layoutPut: "layoutSyncV1",
+  viewGet: "workspaceViewV1", viewPut: "workspaceViewV1",
   browserSessions: "browserRemoteV1", browserOpen: "browserHeadlessV1", browserClose: "browserHeadlessV1",
 };
 function browserSession(value: unknown): BrowserSessionSummary {
@@ -135,7 +144,27 @@ function safeError(value: unknown): PairedOperationError {
     return new PairedOperationError(parsed.code, parsed.retryable, parsed.requestId, parsed.details, native.ambiguous === true);
   } catch { return new PairedOperationError("PAIRED_HOST_UNAVAILABLE"); }
 }
-/** Captured owner only. No active-host routing, credential access, retries, or UI feature enablement. */
+/** How long an owner that lacks a capability is taken at its word before it is asked again. */
+const UNSUPPORTED_RECHECK_MS = 30_000;
+type Capabilities = ReturnType<typeof capabilities>;
+/** One question about what the owner supports; `value` is set once it was answered. */
+type Asked = { answer: Promise<Capabilities>; at: number; isSettled: boolean; value?: Capabilities };
+/**
+ * The owner's own final answer about one request, such as a session it does not know. Every other
+ * failure may mean the owner went away or was replaced, so what it supports is asked again.
+ */
+function isOwnerVerdict(error: unknown): boolean {
+  return error instanceof PairedOperationError && error.requestId !== undefined && !error.retryable
+    && !error.ambiguous && error.code !== "UNSUPPORTED_CAPABILITY";
+}
+/** Whether the owner's daemon itself refused: a failure made on the way there names no request. */
+function isOwnerReply(error: PairedOperationError): boolean {
+  return Boolean(error.requestId) && !error.ambiguous && !isMachineUnreachable(error);
+}
+/**
+ * Captured owner only. No active-host routing, credential access, retries, or UI feature enablement.
+ * The adapter itself asks the owner what it supports before the first operation; callers need not.
+ */
 export function createPairedDaemonProjectAdapter(
   context: PairedHostContext,
   dependencies: { store?: RemoteHostStore; invoke?: PairedHostInvoke; isNative?: () => boolean } = {},
@@ -144,7 +173,7 @@ export function createPairedDaemonProjectAdapter(
   const store = dependencies.store ?? remoteHostStore;
   const native = dependencies.isNative ?? isTauri;
   const call = dependencies.invoke ?? ((command, args) => invoke<unknown>(command, args));
-  let negotiated: ReturnType<typeof capabilities> | undefined;
+  let asked: Asked | undefined;
   function current() {
     if (!native() || store.getState().nativeStatus !== "ready") return invalid("NATIVE_CONTEXT_REQUIRED");
     const host = store.getState().hosts[hostId];
@@ -153,16 +182,51 @@ export function createPairedDaemonProjectAdapter(
     if (!host.machineId) return invalid("NATIVE_CONTEXT_REQUIRED");
     return host;
   }
-  async function execute<T>(operation: PairedHostOperation, parse: (value: unknown, kind: string) => T): Promise<T> {
-    // A rolled-back or incompatible peer must not inherit earlier admission.
-    if (operation.kind === "capabilities") negotiated = undefined;
+  /** Asks the owner now; every operation started from here on waits for this answer. */
+  function ask(): Asked {
+    const answer = perform({ kind: "capabilities" }, value => {
+      const result = capabilities(value);
+      // Unknown capabilities are additive host features; admission is enforced per operation below.
+      if (result.accessScope !== "machine" || result.permission !== "control") return invalid("UNSUPPORTED_CAPABILITY");
+      return result;
+    });
+    const asking: Asked = { answer, at: Date.now(), isSettled: false };
+    asked = asking;
+    answer.then(value => {
+      Object.assign(asking, { value, at: Date.now(), isSettled: true });
+      notePaneContinuitySupport(hostId, value.capabilities);
+    }, (error: unknown) => {
+      asking.isSettled = true;
+      const isRefusal = error instanceof PairedOperationError && error.code === "UNSUPPORTED_CAPABILITY";
+      if (!isRefusal && asked === asking) asked = undefined;
+    });
+    return asking;
+  }
+  /** The answer that allows `needed`; throws when the owner does not offer all of it. */
+  async function admit(needed: readonly string[]): Promise<Asked> {
+    const allows = (value: Capabilities | undefined) => needed.every(name => value?.capabilities.includes(name));
+    if (asked?.isSettled && !allows(asked.value) && Date.now() - asked.at >= UNSUPPORTED_RECHECK_MS) asked = undefined;
+    const asking = asked ?? ask();
+    if (!allows(asking.value ?? await asking.answer)) return invalid("UNSUPPORTED_CAPABILITY");
+    return asking;
+  }
+  async function execute<T>(operation: AdmittedOperation, parse: (value: unknown, kind: string) => T): Promise<T> {
+    const isContinue = operation.kind === "createSession" && operation.request.startup.kind === "agentContinue";
+    const asking = await admit([requiredCapability[operation.kind], ...(isContinue ? ["terminalContinueV1"] : [])]);
+    try {
+      return await perform(operation, parse);
+    } catch (error) {
+      if (asked === asking && !isOwnerVerdict(error)) asked = undefined;
+      throw error;
+    }
+  }
+  async function perform<T>(operation: PairedHostOperation, parse: (value: unknown, kind: string) => T): Promise<T> {
     const host = current();
-    if (operation.kind !== "capabilities" && (!negotiated || !negotiated.capabilities.includes(requiredCapability[operation.kind]))) return invalid("UNSUPPORTED_CAPABILITY");
-    if (operation.kind === "createSession" && operation.request.startup.kind === "agentContinue" && !(negotiated && negotiated.capabilities.includes("terminalContinueV1"))) return invalid("UNSUPPORTED_CAPABILITY");
     if (operation.kind === "operation") json("operation", { state: "pending", requestId: operation.requestId });
     if ("workspaceId" in operation && operation.workspaceId !== undefined) remoteId(operation.workspaceId);
-    if (operation.kind === "layoutGet" && operation.afterRevision !== undefined) decodeU64(operation.afterRevision);
-    if (operation.kind === "layoutPut") decodeU64(operation.baseRevision);
+    // The host reads revisions as JSON numbers; a decimal string is refused before it leaves the desktop.
+    const revision = "baseRevision" in operation ? operation.baseRevision : "afterRevision" in operation ? operation.afterRevision : undefined;
+    if (revision !== undefined && !(Number.isSafeInteger(revision) && revision >= 0)) return invalid("INVALID_REQUEST");
     // The host accepts `main`, `wt:<slug>` or `ext:<hex>`; a raw path must never be sent as a key.
     if ((operation.kind === "layoutGet" || operation.kind === "layoutPut") && operation.worktreeKey !== undefined
       && !isValidSharedWorktreeKey(operation.worktreeKey)) return invalid("INVALID_REQUEST");
@@ -173,10 +237,16 @@ export function createPairedDaemonProjectAdapter(
     }
     let raw: unknown;
     try { raw = await call("paired_host_operation", { request: { hostId, generation, operation } }); }
-    catch (error) { current(); throw safeError(error); }
+    catch (error) {
+      current();
+      const failure = safeError(error);
+      if (isOwnerReply(failure)) noteMachineAnswered(pairedMachineKey(hostId));
+      throw failure;
+    }
     current();
     const envelope = object(raw);
     if (envelope.hostId !== hostId || envelope.generation !== generation) return invalid("CROSS_HOST_RESULT");
+    noteMachineAnswered(pairedMachineKey(hostId));
     const result = object(envelope.result);
     if (typeof result.kind !== "string" || !acceptedKinds(operation).includes(result.kind)) return invalid();
     // Check every remote session target, including journal outcomes, before parsing/adoption.
@@ -195,19 +265,16 @@ export function createPairedDaemonProjectAdapter(
     if (operation.kind === "session") {
       const detail = object(result.data);
       const target = object(detail.status === "expired" ? detail.target : object(detail.session).target);
-      if (target.sessionId !== operation.sessionId || target.daemonEpoch !== operation.daemonEpoch) return invalid("CROSS_HOST_RESULT");
+      // Epoch "0" asks about the session under whatever epoch its owner knows it.
+      if (target.sessionId !== operation.sessionId
+        || (operation.daemonEpoch !== "0" && target.daemonEpoch !== operation.daemonEpoch)) return invalid("CROSS_HOST_RESULT");
     }
     return parse(result.data, String(result.kind));
   }
   return {
     context: Object.freeze({ hostId, generation }),
-    capabilities: () => execute({ kind: "capabilities" }, value => {
-      const result = capabilities(value);
-      // Unknown capabilities are additive host features; admission is enforced per operation above.
-      if (result.accessScope !== "machine" || result.permission !== "control") return invalid("UNSUPPORTED_CAPABILITY");
-      negotiated = result;
-      return result;
-    }),
+    /** The owner's current answer, for a caller that reads it; a question already under way is shared. */
+    capabilities: () => (asked && !asked.isSettled ? asked : ask()).answer,
     directories: (path?: string, includeHidden = false) => execute({ kind: "directories", path, includeHidden }, directories),
     discoverRepos: (path?: string, options: { depth?: number; includeHidden?: boolean } = {}) => {
       if (options.depth !== undefined && (!Number.isInteger(options.depth) || options.depth < 1 || options.depth > 4)) return Promise.reject(new PairedOperationError("INVALID_REQUEST"));
@@ -224,6 +291,7 @@ export function createPairedDaemonProjectAdapter(
     session: (sessionId: string, daemonEpoch: string) => execute({ kind: "session", sessionId, daemonEpoch: decodeU64(daemonEpoch) }, sessionDetail),
     createSession: (request: CreateSessionRequest) => execute({ kind: "createSession", request }, session),
     closeSession: (sessionId: string, request: CloseSessionRequest) => execute({ kind: "closeSession", sessionId, request }, noContent),
+    restorePane: (sessionId: string) => execute({ kind: "restorePane", sessionId }, noContent),
     operation: (requestId: string) => execute({ kind: "operation", requestId }, value => {
       const parsed = operation(value);
       if (parsed.requestId !== requestId) return invalid();
@@ -232,13 +300,20 @@ export function createPairedDaemonProjectAdapter(
       return parsed;
     }),
     /** One workspace's shared layout document; `afterRevision` parks until it is newer. */
-    layoutGet: (workspaceId: string, afterRevision?: string, worktreeKey?: string) =>
+    layoutGet: (workspaceId: string, afterRevision?: number, worktreeKey?: string) =>
       execute({ kind: "layoutGet", workspaceId, ...(worktreeKey === undefined ? {} : { worktreeKey }), ...(afterRevision === undefined ? {} : { afterRevision }) },
         (value, kind) => layoutDocument(value, kind)),
     /** Publishes against `baseRevision`; a stale base answers the current document as a conflict. */
-    layoutPut: (workspaceId: string, baseRevision: string, tabs: unknown, worktreeKey?: string) =>
+    layoutPut: (workspaceId: string, baseRevision: number, tabs: unknown, worktreeKey?: string) =>
       execute({ kind: "layoutPut", workspaceId, ...(worktreeKey === undefined ? {} : { worktreeKey }), baseRevision, tabs },
         (value, kind) => layoutDocument(value, kind)),
+    /** One workspace's worktree order and pane marks; `afterRevision` parks until it changes. */
+    viewGet: (workspaceId: string, afterRevision?: number) =>
+      execute({ kind: "viewGet", workspaceId, ...(afterRevision === undefined ? {} : { afterRevision }) },
+        (value, kind) => viewDocument(value, kind).view),
+    /** Writes order and reads against `baseRevision`; a stale base answers the current document. */
+    viewPut: (workspaceId: string, baseRevision: number, change: { worktreeOrder?: string[]; read: { leafId: string; episodeId: string }[] }) =>
+      execute({ kind: "viewPut", workspaceId, baseRevision, ...change }, viewDocument),
     /** The browser tabs this host shares right now. */
     browserSessions: () => execute({ kind: "browserSessions" }, browserSessions),
     /** Opens a tab in the host's own background browser. */
@@ -256,8 +331,15 @@ function acceptedKinds(operation: PairedHostOperation): string[] {
   // A read never conflicts, so a conflict answer to one is a host bug worth rejecting.
   if (operation.kind === "layoutGet") return ["layout"];
   if (operation.kind === "layoutPut") return ["layout", "layoutConflict"];
+  if (operation.kind === "viewGet") return ["view"];
+  if (operation.kind === "viewPut") return ["view", "viewConflict"];
   if (operation.kind === "browserSessions" || operation.kind === "browserOpen" || operation.kind === "browserClose") return ["browser"];
   return [operation.kind];
+}
+function viewDocument(value: unknown, kind: string): { view: WorkspaceView; conflict: boolean } {
+  const view = decodeWorkspaceView(value);
+  if (!view) return invalid();
+  return { view, conflict: kind === "viewConflict" };
 }
 /**
  * A layout answer carries the document itself; `layoutConflict` is the host saying the caller's
