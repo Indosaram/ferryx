@@ -5010,7 +5010,7 @@ export const RemoteHostConnection: React.FC<{
   const isAccountMode = Boolean(accountSessionToken);
   // The supervisor-first phone home exists only for a signed-in account on a narrow layout.
   const phoneHome = !desktopSidebar && isAccountMode && planLimitNotice === null;
-  const phoneNav = usePhoneNavigation(phoneHome);
+  const phoneNav = usePhoneNavigation(phoneHome, effectiveSessionId);
   phoneNavResetRef.current = phoneNav.reset;
   const supervisorFeedEnabled = phoneHome || (desktopSidebar && isAccountMode && planLimitNotice === null);
   const phoneSupervisor = usePhoneSupervisor({
@@ -7529,6 +7529,16 @@ export const RemoteHostConnection: React.FC<{
   const runningChatHarnessId: HarnessId | null = normalizedChatProvider
     ? harnessDescriptor(normalizedChatProvider).id
     : null;
+  /* An agent pane whose history has not been read yet is not an empty chat: its starters would
+     stand in for a conversation that is still on its way. */
+  const chatHistoryPending =
+    Boolean(normalizedChatProvider) &&
+    effectiveSessionId !== null &&
+    chatPage === null &&
+    (chatGateway === null ||
+      (chatReferenceTarget !== null &&
+        !chatWarnings.includes(CHAT_NOT_STARTED_WARNING) &&
+        !chatWarnings.includes(CHAT_UNAVAILABLE_WARNING)));
   const openModelSheet = useCallback(() => {
     setModelSheetHarness(runningChatHarnessId ?? preferredNewChatProvider);
     setModelSheetOpen(true);
@@ -8041,6 +8051,23 @@ export const RemoteHostConnection: React.FC<{
     },
     [chatMessages, chatOlderMessages],
   );
+
+  // Said beside the message box: at the top of the transcript it is scrolled out of sight.
+  const chatStaleWarning =
+    chatWarnings.includes(CHAT_REFRESH_WARNING) && chatTranscript.some((message) => !message.id.startsWith("pending-"))
+      ? CHAT_REFRESH_WARNING
+      : null;
+  /* A tunnel that died while the chat is on screen meets no foreground or online event: the failed
+     read replaces it. Once a replacement was refused, the link discovery opens when the computer
+     answers again is taken over instead of waiting for a tap on Retry. */
+  const activeLinkDead = activeTunnelConnection?.isClosed === true && chatWarnings.includes(CHAT_REFRESH_WARNING);
+  const spareLinkOpen = activeTunnelConnection
+    ? accountDiscovery.peekConnection(activeTunnelConnection.machine.machineId) !== null
+    : false;
+  useEffect(() => {
+    if (tunnelResume === "idle" && activeLinkDead) void resumeTunnel(false);
+    if (tunnelResume === "failed" && spareLinkOpen) void resumeTunnel(true);
+  }, [activeLinkDead, resumeTunnel, spareLinkOpen, tunnelResume]);
 
   const chatSentPrompts = useMemo(() => {
     const seen = new Set<string>();
@@ -10390,7 +10417,7 @@ export const RemoteHostConnection: React.FC<{
                 warnings={
                   canLaunchChatOnPlainShell ||
                   chatTranscript.some((message) => !message.id.startsWith("pending-"))
-                    ? chatWarnings.filter((warning) => warning !== CHAT_NO_READER_WARNING)
+                    ? chatWarnings.filter((warning) => warning !== CHAT_NO_READER_WARNING && warning !== chatStaleWarning)
                     : chatWarnings
                         // The first message is on its way: the reader can see the conversation starting.
                         .filter((warning) => warning !== CHAT_NOT_STARTED_WARNING || chatTranscript.length === 0)
@@ -10471,7 +10498,7 @@ export const RemoteHostConnection: React.FC<{
                 composerWarning={
                   chatReferenceTarget !== null && referenceDrafts.isUnknownHeld(chatReferenceTarget)
                     ? CHAT_OUTCOME_UNKNOWN_WARNING
-                    : chatComposerNotice
+                    : chatComposerNotice ?? (connectionStripModel ? null : chatStaleWarning)
                 }
                 composerWarningAction={
                   chatReferenceTarget !== null && referenceDrafts.isUnknownHeld(chatReferenceTarget)
@@ -10485,6 +10512,18 @@ export const RemoteHostConnection: React.FC<{
                 }
                 harnessTrigger={mobileHarnessTrigger}
                 minimalEmptyState={false}
+                emptyState={
+                  chatHistoryPending ? (
+                    <div
+                      data-testid="chat-history-loading"
+                      role="status"
+                      className="flex flex-1 items-center justify-center gap-2 text-sm text-chat-foreground-secondary"
+                    >
+                      <LoaderCircle aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" />
+                      Loading this chat...
+                    </div>
+                  ) : undefined
+                }
                 composerCapabilities={chatDerivedControls.capabilities}
                 chipSources={chatChipSources}
                 permissionControl={chatDerivedControls.permissionControl}

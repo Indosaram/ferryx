@@ -78,9 +78,10 @@ export function useRemoteSidebarMachines(input: RemoteSidebarMachinesInput): Rem
     case "account":
       machines = input.machines.map((machine): RemoteSidebarMachine => {
         const status = input.statuses[machine.machineId];
-        const offline = machine.online === false || status?.status === "offline";
-        // An online machine is only read over an open tunnel; without one it keeps its last list.
-        const link = offline ? null : input.linkFor(machine.machineId);
+        // An open link proves the machine is up, whatever the relay's presence said when it was
+        // last asked; without one the machine keeps its last list.
+        const link = input.linkFor(machine.machineId);
+        const offline = link === null && (machine.online === false || status?.status === "offline");
         const discovered = discoverySidebarModel(status);
         return {
           machineId: machine.machineId,
@@ -91,7 +92,7 @@ export function useRemoteSidebarMachines(input: RemoteSidebarMachinesInput): Rem
           connectionId: link ? `${idOf(link.transport)}:${link.deviceToken}` : "unlinked",
           inventory: input.inventories[machine.machineId] ?? null,
           selection: machine.machineId === input.activeMachineId ? selection : null,
-          unreachable: offline || status?.status === "error",
+          unreachable: offline || (link === null && status?.status === "error"),
           fallback: link ? null : discovered,
           discovered,
         };

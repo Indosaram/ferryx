@@ -102,6 +102,29 @@ describe("usePhoneNavigation", () => {
     expect(result.current.screen).toEqual({ kind: "home", destination: "worktrees" });
   });
 
+  it("returns to the session it left, or one opened meanwhile, when the layout narrows again", () => {
+    const { result, rerender } = renderHook(({ on, session }) => usePhoneNavigation(on, session), {
+      initialProps: { on: true, session: "a" as string | null },
+    });
+    act(() => result.current.openSession());
+    const opened = window.history.length;
+    rerender({ on: false, session: "a" });
+    rerender({ on: true, session: "a" });
+    expect(result.current.screen).toEqual({ kind: "session", from: "worktrees" });
+    expect(window.history.length).toBe(opened);
+
+    // Left from the home screen: only a session opened while wide is shown.
+    popTo({ [PHONE_HISTORY_KEY]: { kind: "home", destination: "worktrees" } });
+    rerender({ on: false, session: "a" });
+    rerender({ on: true, session: "a" });
+    expect(result.current.screen).toEqual({ kind: "home", destination: "worktrees" });
+    rerender({ on: false, session: "a" });
+    rerender({ on: false, session: "b" });
+    rerender({ on: true, session: "b" });
+    expect(result.current.screen).toEqual({ kind: "session", from: "worktrees" });
+    expect(window.history.state?.[PHONE_HISTORY_KEY]).toEqual({ kind: "session", from: "worktrees" });
+  });
+
   it("resets to the Worktrees default on reset (sign-out)", () => {
     const { result } = renderHook(() => usePhoneNavigation(true));
     act(() => result.current.selectTab("supervisor"));
