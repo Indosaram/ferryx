@@ -504,8 +504,8 @@ fn revoke_and_retain_prune_seal_keys_and_seal_seqs_and_roll_back_on_persist_erro
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert!(persisted["seal_keys"].get("dev-1").is_none());
     assert!(persisted["seal_seqs"].get("dev-1").is_none());
-    assert_eq!(persisted["seal_seqs"]["dev-2"], 2);
-    assert_eq!(persisted["seal_seqs"]["dev-3"], 2);
+    assert_eq!(persisted["seal_seqs"]["dev-2"], SEAL_SEQ_PERSIST_STRIDE);
+    assert_eq!(persisted["seal_seqs"]["dev-3"], SEAL_SEQ_PERSIST_STRIDE);
 
     // Retaining only dev-3 prunes both dev-2 (with token) and dev-orphan (seal-only, no token).
     store
@@ -522,7 +522,7 @@ fn revoke_and_retain_prune_seal_keys_and_seal_seqs_and_roll_back_on_persist_erro
     assert!(persisted["seal_keys"].get("dev-orphan").is_none());
     assert!(persisted["seal_seqs"].get("dev-2").is_none());
     assert!(persisted["seal_seqs"].get("dev-orphan").is_none());
-    assert_eq!(persisted["seal_seqs"]["dev-3"], 2);
+    assert_eq!(persisted["seal_seqs"]["dev-3"], SEAL_SEQ_PERSIST_STRIDE);
 
     // Persisting failure rolls back apns, seal_keys, and seal_seqs atomically.
     let backup_dir = dir.path().join("store-dir-bak");
