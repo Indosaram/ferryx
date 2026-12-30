@@ -8227,7 +8227,7 @@ impl UdpSender {
                 self.audio_next_capture_at = self
                     .audio_next_capture_at
                     .map(|at| at + Duration::from_millis(10));
-                Ok(())
+                Ok::<(), SessionError>(())
             });
             self.audio_opus = Some(encoder);
             encode_result
