@@ -1827,7 +1827,7 @@ mod tests {
         assert_eq!(frame2.pixels, frame1.pixels);
 
         // Frame 3: mutate a single row via Arc::make_mut -> 11 O(1) hits, 1 row rebuilt, pixels differ.
-        Arc::make_mut(&mut snapshot.grid[5])[0].text = CellText::from("Z");
+        Arc::make_mut(&mut snapshot.grid[5])[0].text = ferryx_native_vt::CellText::from("Z");
         let ptr_before = renderer.row_cache.ptr_fast_path_hits;
         let frame3 = renderer.render_snapshot(&snapshot, None).unwrap();
         assert_eq!((frame3.rebuilt_row_count, frame3.reused_row_count), (1, 11));
@@ -1858,7 +1858,8 @@ mod tests {
         // Mutate a row using glyphs already resident in the shared atlas.
         for i in 0..5 {
             let ch = if i % 2 == 0 { hangul(0) } else { hangul(1) };
-            Arc::make_mut(&mut snapshot.grid[0])[0].text = CellText::from(ch.as_str());
+            Arc::make_mut(&mut snapshot.grid[0])[0].text =
+                ferryx_native_vt::CellText::from(ch.as_str());
             pane_a.render_snapshot(&snapshot, None).unwrap();
         }
         assert_eq!(
@@ -1877,12 +1878,18 @@ mod tests {
         pane_a.render_snapshot(&snapshot, None).unwrap();
 
         let iters = 100usize;
+        let (atlas_arc, atlas_is_shared) = pane_a.atlas_handle();
+        let mut atlas = atlas_arc.lock().unwrap();
         let t0 = std::time::Instant::now();
         for i in 0..iters {
             let glyph = hangul((i % 32) as u32);
-            Arc::make_mut(&mut snapshot.grid[0])[0].text = CellText::from(glyph.as_str());
-            pane_a.prepare_frame_instances(&snapshot, None).unwrap();
+            Arc::make_mut(&mut snapshot.grid[0])[0].text =
+                ferryx_native_vt::CellText::from(glyph.as_str());
+            pane_a
+                .prepare_frame_instances(&mut atlas, atlas_is_shared, &snapshot, None)
+                .unwrap();
         }
+        drop(atlas);
         let elapsed = t0.elapsed();
         println!(
             "10WH_BENCH row_cache_shared_dirty_frame grid=240x80 iters={} total_ms={:.2} per_iter_us={:.1} ptr_hits={} live_records={}",
