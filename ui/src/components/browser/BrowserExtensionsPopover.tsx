@@ -64,59 +64,137 @@ function formatExtensionError(error: unknown): string {
   return "Could not update extensions.";
 }
 
+const EMPTY_PINNED_EXTENSIONS: InstalledExtension[] = [];
+
+type PinnedProfileEntry = {
+  pinned: InstalledExtension[];
+  loaded: boolean;
+  inFlight: Promise<InstalledExtension[]> | null;
+  subscribers: Set<(next: InstalledExtension[]) => void>;
+};
+
+const pinnedByProfile = new Map<string, PinnedProfileEntry>();
+let pinnedSubscriberCount = 0;
+let pinnedUnlisten: (() => void) | undefined;
+let pinnedListenersStarted = false;
+
+function getOrCreatePinnedEntry(profileKey: string): PinnedProfileEntry {
+  let entry = pinnedByProfile.get(profileKey);
+  if (!entry) {
+    entry = { pinned: EMPTY_PINNED_EXTENSIONS, loaded: false, inFlight: null, subscribers: new Set() };
+    pinnedByProfile.set(profileKey, entry);
+  }
+  return entry;
+}
+
+function loadPinnedForProfile(profileKey: string, profileId: string | null | undefined): Promise<InstalledExtension[]> {
+  const entry = getOrCreatePinnedEntry(profileKey);
+  if (entry.inFlight) return entry.inFlight;
+  const request = listBrowserExtensions(profileId ?? undefined)
+    .then((listing) => {
+      const next = listing.extensions.filter((e) => e.enabled && e.pinned === true).slice(0, 4);
+      entry.pinned = next;
+      entry.loaded = true;
+      for (const cb of entry.subscribers) cb(next);
+      return next;
+    })
+    .catch(() => {
+      entry.pinned = EMPTY_PINNED_EXTENSIONS;
+      entry.loaded = true;
+      for (const cb of entry.subscribers) cb(EMPTY_PINNED_EXTENSIONS);
+      return EMPTY_PINNED_EXTENSIONS;
+    })
+    .finally(() => {
+      if (entry.inFlight === request) entry.inFlight = null;
+    });
+  entry.inFlight = request;
+  return request;
+}
+
+function onSharedLocalExtensionsChanged(event: Event): void {
+  const detail = (event as CustomEvent<{ profile?: string }>).detail;
+  const profileKey = normalizeProfileId(detail?.profile);
+  const entry = pinnedByProfile.get(profileKey);
+  if (entry && entry.subscribers.size > 0) {
+    void loadPinnedForProfile(profileKey, profileKey === "default" ? undefined : profileKey);
+  }
+}
+
+function ensurePinnedListeners(): void {
+  if (pinnedListenersStarted) return;
+  pinnedListenersStarted = true;
+  window.addEventListener(BROWSER_EXTENSIONS_LOCAL_CHANGED_EVENT, onSharedLocalExtensionsChanged);
+  void listen<{ profile?: string }>(BROWSER_EXTENSIONS_CHANGED_EVENT, (event) => {
+    const profileKey = normalizeProfileId(event.payload?.profile);
+    const entry = pinnedByProfile.get(profileKey);
+    if (entry && entry.subscribers.size > 0) {
+      void loadPinnedForProfile(profileKey, profileKey === "default" ? undefined : profileKey);
+    }
+  })
+    .then((cleanup) => {
+      if (pinnedSubscriberCount === 0) {
+        cleanup();
+        pinnedListenersStarted = false;
+      } else {
+        pinnedUnlisten = cleanup;
+      }
+    })
+    .catch(() => undefined);
+}
+
+function maybeReleasePinnedListeners(): void {
+  if (pinnedSubscriberCount > 0) return;
+  window.removeEventListener(BROWSER_EXTENSIONS_LOCAL_CHANGED_EVENT, onSharedLocalExtensionsChanged);
+  pinnedUnlisten?.();
+  pinnedUnlisten = undefined;
+  pinnedListenersStarted = false;
+}
+
+/** @internal Test helper to clear shared pinned-extension cache between test cases. */
+export function __resetPinnedExtensionsCacheForTests(): void {
+  pinnedByProfile.clear();
+  pinnedSubscriberCount = 0;
+  window.removeEventListener(BROWSER_EXTENSIONS_LOCAL_CHANGED_EVENT, onSharedLocalExtensionsChanged);
+  pinnedUnlisten?.();
+  pinnedUnlisten = undefined;
+  pinnedListenersStarted = false;
+}
+
 export function usePinnedBrowserExtensions(
   profileId: string | null | undefined,
   enabled: boolean,
 ): InstalledExtension[] {
-  const [pinned, setPinned] = useState<InstalledExtension[]>([]);
+  const profileKey = normalizeProfileId(profileId);
+  const [pinned, setPinned] = useState<InstalledExtension[]>(() => {
+    if (!enabled || !isTauri()) return EMPTY_PINNED_EXTENSIONS;
+    const entry = pinnedByProfile.get(profileKey);
+    return entry?.loaded ? entry.pinned : EMPTY_PINNED_EXTENSIONS;
+  });
 
   useEffect(() => {
     if (!enabled || !isTauri()) {
-      setPinned([]);
+      setPinned(EMPTY_PINNED_EXTENSIONS);
       return;
     }
 
-    let cancelled = false;
-    const expectedProfile = normalizeProfileId(profileId);
-    const load = () => {
-      void listBrowserExtensions(profileId ?? undefined)
-        .then((listing) => {
-          if (cancelled) return;
-          setPinned(listing.extensions.filter((e) => e.enabled && e.pinned === true).slice(0, 4));
-        })
-        .catch(() => {
-          if (!cancelled) setPinned([]);
-        });
-    };
+    const entry = getOrCreatePinnedEntry(profileKey);
+    const cb = (next: InstalledExtension[]) => setPinned(next);
+    entry.subscribers.add(cb);
+    pinnedSubscriberCount += 1;
+    ensurePinnedListeners();
 
-    load();
-
-    let unlisten: (() => void) | undefined;
-    void listen<{ profile?: string }>(BROWSER_EXTENSIONS_CHANGED_EVENT, (event) => {
-      if (normalizeProfileId(event.payload?.profile) === expectedProfile) {
-        load();
-      }
-    })
-      .then((cleanup) => {
-        if (cancelled) cleanup();
-        else unlisten = cleanup;
-      })
-      .catch(() => undefined);
-
-    const onLocalChanged = (event: Event) => {
-      const detail = (event as CustomEvent<{ profile?: string }>).detail;
-      if (normalizeProfileId(detail?.profile) === expectedProfile) {
-        load();
-      }
-    };
-    window.addEventListener(BROWSER_EXTENSIONS_LOCAL_CHANGED_EVENT, onLocalChanged);
+    if (entry.loaded) {
+      setPinned(entry.pinned);
+    } else {
+      void loadPinnedForProfile(profileKey, profileId);
+    }
 
     return () => {
-      cancelled = true;
-      unlisten?.();
-      window.removeEventListener(BROWSER_EXTENSIONS_LOCAL_CHANGED_EVENT, onLocalChanged);
+      entry.subscribers.delete(cb);
+      pinnedSubscriberCount = Math.max(0, pinnedSubscriberCount - 1);
+      maybeReleasePinnedListeners();
     };
-  }, [enabled, profileId]);
+  }, [enabled, profileId, profileKey]);
 
   return pinned;
 }
