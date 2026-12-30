@@ -2364,7 +2364,13 @@ fn normalize_legacy_email_date(raw: &str) -> Option<String> {
 pub(crate) fn migrate_v67(conn: &Connection) -> Result<(), AppError> {
     if table_exists(conn, "emails") {
         // Scope `emails_au` first so any date normalization updates below do not re-index FTS5.
-        if table_exists(conn, "emails_fts") {
+        if table_exists(conn, "emails_fts")
+            && table_has_column(conn, "emails", "subject")
+            && table_has_column(conn, "emails", "from_address")
+            && table_has_column(conn, "emails", "from_name")
+            && table_has_column(conn, "emails", "snippet")
+            && table_has_column(conn, "emails", "body_text")
+        {
             conn.execute_batch(
                 "DROP TRIGGER IF EXISTS emails_au;
                  CREATE TRIGGER emails_au AFTER UPDATE OF subject, from_address, from_name, snippet, body_text ON emails BEGIN
@@ -2378,37 +2384,53 @@ pub(crate) fn migrate_v67(conn: &Connection) -> Result<(), AppError> {
 
         // Normalize legacy non-canonical date strings to UTC RFC3339 (`YYYY-MM-DDTHH:MM:SSZ`)
         // before creating the date-ordered composite indexes.
-        let legacy_dates: Vec<(String, String)> = {
-            let mut stmt = conn.prepare(
-                "SELECT id, date FROM emails
-                 WHERE date IS NOT NULL
-                   AND date != ''
-                   AND date NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z'",
-            )?;
-            let rows = stmt
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            rows
-        };
-        if !legacy_dates.is_empty() {
-            let mut update_stmt = conn.prepare("UPDATE emails SET date = ?1 WHERE id = ?2")?;
-            for (id, raw_date) in legacy_dates {
-                if let Some(normalized) = normalize_legacy_email_date(&raw_date) {
-                    if normalized != raw_date {
-                        update_stmt.execute(rusqlite::params![normalized, id])?;
+        if table_has_column(conn, "emails", "date") {
+            let legacy_dates: Vec<(String, String)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, date FROM emails
+                     WHERE date IS NOT NULL
+                       AND date != ''
+                       AND date NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z'",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+            if !legacy_dates.is_empty() {
+                let mut update_stmt = conn.prepare("UPDATE emails SET date = ?1 WHERE id = ?2")?;
+                for (id, raw_date) in legacy_dates {
+                    if let Some(normalized) = normalize_legacy_email_date(&raw_date) {
+                        if normalized != raw_date {
+                            update_stmt.execute(rusqlite::params![normalized, id])?;
+                        }
                     }
                 }
             }
+
+            if table_has_column(conn, "emails", "from_address") {
+                conn.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_emails_account_from_norm_date
+                         ON emails(account_id, LOWER(TRIM(from_address)), date DESC);",
+                )?;
+            }
+            if table_has_column(conn, "emails", "is_read") {
+                conn.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_emails_account_read_date
+                         ON emails(account_id, is_read, date DESC);",
+                )?;
+            }
         }
 
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_emails_account_from_norm_date
-                 ON emails(account_id, LOWER(TRIM(from_address)), date DESC);
-             CREATE INDEX IF NOT EXISTS idx_emails_account_read_date
-                 ON emails(account_id, is_read, date DESC);
-             CREATE INDEX IF NOT EXISTS idx_emails_folder_read
-                 ON emails(folder_id, is_read, is_draft);",
-        )?;
+        if table_has_column(conn, "emails", "folder_id")
+            && table_has_column(conn, "emails", "is_read")
+            && table_has_column(conn, "emails", "is_draft")
+        {
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_emails_folder_read
+                     ON emails(folder_id, is_read, is_draft);",
+            )?;
+        }
     }
 
     conn.execute_batch("INSERT OR IGNORE INTO schema_version (version) VALUES (67);")?;
