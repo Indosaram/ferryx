@@ -405,6 +405,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::{CellSnapshot, CellText, CellWide, CursorSnapshot, RenderSnapshot};
+    use crate::CursorVisualStyle;
 
     fn hash_value<T: Hash + ?Sized>(value: &T) -> u64 {
         let mut hasher = DefaultHasher::new();
@@ -545,7 +546,14 @@ mod tests {
         let snap = RenderSnapshot {
             cols: 3,
             rows: 2,
-            cursor: CursorSnapshot::default(),
+            cursor: CursorSnapshot {
+                x: 0,
+                y: 0,
+                visible: true,
+                blinking: false,
+                wide_tail: false,
+                visual_style: CursorVisualStyle::Block,
+            },
             images: Vec::new(),
             grid: vec![Arc::new(row0), Arc::new(row1)],
         };
