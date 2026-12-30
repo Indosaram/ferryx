@@ -717,6 +717,12 @@ fn install_private(
     };
     undo.files.push((dest.to_owned(), aside));
     fs::rename(&incoming, dest)?;
+    if let Err(error) = ferryx_hub_core::staged_swap::prune_pre_move_backups(
+        dest,
+        ferryx_hub_core::staged_swap::PRE_MOVE_BACKUPS_KEPT,
+    ) {
+        tracing::warn!(%error, path = %dest.display(), "old pre-move backup cleanup failed");
+    }
     Ok(())
 }
 

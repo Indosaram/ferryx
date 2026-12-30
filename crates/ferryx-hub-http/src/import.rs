@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use sqlx::{Row, SqlitePool};
 
 use crate::error::{HubError, Result};
-use crate::storage;
+use crate::storage::{self, WriteTx};
+
+const IMPORT_TX_BATCH_SIZE: usize = 1_000;
 
 /// One-time copy of the hub tables from an existing omo-gateway database.
 ///
@@ -95,43 +97,47 @@ async fn copy_lanes(from: &SqlitePool, into: &SqlitePool) -> Result<u64> {
     .fetch_all(from)
     .await?;
     let mut copied = 0u64;
-    for (
-        key,
-        title,
-        lead,
-        cwd,
-        brief,
-        session,
-        thread,
-        status,
-        signals,
-        evidence,
-        claim_at,
-        turns,
-        activity,
-    ) in rows
-    {
-        let inserted = sqlx::query(
-            "INSERT INTO lanes(key,title,lead_session_key,cwd,brief_path,session_key,omo_thread_id,status,done_signals,claim_evidence,claim_at,turns_run,last_activity_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) \
-             ON CONFLICT(key) DO UPDATE SET title = excluded.title, lead_session_key = excluded.lead_session_key, cwd = excluded.cwd, brief_path = excluded.brief_path, session_key = excluded.session_key, omo_thread_id = excluded.omo_thread_id, status = excluded.status, done_signals = excluded.done_signals, claim_evidence = excluded.claim_evidence, claim_at = excluded.claim_at, turns_run = excluded.turns_run, last_activity_at = excluded.last_activity_at \
-             WHERE lanes.title IS NOT excluded.title OR lanes.lead_session_key IS NOT excluded.lead_session_key OR lanes.cwd IS NOT excluded.cwd OR lanes.brief_path IS NOT excluded.brief_path OR lanes.session_key IS NOT excluded.session_key OR lanes.omo_thread_id IS NOT excluded.omo_thread_id OR lanes.status IS NOT excluded.status OR lanes.done_signals IS NOT excluded.done_signals OR lanes.claim_evidence IS NOT excluded.claim_evidence OR lanes.claim_at IS NOT excluded.claim_at OR lanes.turns_run IS NOT excluded.turns_run OR lanes.last_activity_at IS NOT excluded.last_activity_at",
-        )
-        .bind(key)
-        .bind(title)
-        .bind(lead)
-        .bind(cwd)
-        .bind(brief)
-        .bind(session)
-        .bind(thread)
-        .bind(status)
-        .bind(signals)
-        .bind(evidence)
-        .bind(claim_at)
-        .bind(turns)
-        .bind(activity)
-        .execute(into)
-        .await?;
-        copied += inserted.rows_affected();
+    for chunk in rows.chunks(IMPORT_TX_BATCH_SIZE) {
+        let mut tx = into.begin_write().await?;
+        for (
+            key,
+            title,
+            lead,
+            cwd,
+            brief,
+            session,
+            thread,
+            status,
+            signals,
+            evidence,
+            claim_at,
+            turns,
+            activity,
+        ) in chunk
+        {
+            let inserted = sqlx::query(
+                "INSERT INTO lanes(key,title,lead_session_key,cwd,brief_path,session_key,omo_thread_id,status,done_signals,claim_evidence,claim_at,turns_run,last_activity_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) \
+                 ON CONFLICT(key) DO UPDATE SET title = excluded.title, lead_session_key = excluded.lead_session_key, cwd = excluded.cwd, brief_path = excluded.brief_path, session_key = excluded.session_key, omo_thread_id = excluded.omo_thread_id, status = excluded.status, done_signals = excluded.done_signals, claim_evidence = excluded.claim_evidence, claim_at = excluded.claim_at, turns_run = excluded.turns_run, last_activity_at = excluded.last_activity_at \
+                 WHERE lanes.title IS NOT excluded.title OR lanes.lead_session_key IS NOT excluded.lead_session_key OR lanes.cwd IS NOT excluded.cwd OR lanes.brief_path IS NOT excluded.brief_path OR lanes.session_key IS NOT excluded.session_key OR lanes.omo_thread_id IS NOT excluded.omo_thread_id OR lanes.status IS NOT excluded.status OR lanes.done_signals IS NOT excluded.done_signals OR lanes.claim_evidence IS NOT excluded.claim_evidence OR lanes.claim_at IS NOT excluded.claim_at OR lanes.turns_run IS NOT excluded.turns_run OR lanes.last_activity_at IS NOT excluded.last_activity_at",
+            )
+            .bind(key)
+            .bind(title)
+            .bind(lead)
+            .bind(cwd)
+            .bind(brief)
+            .bind(session)
+            .bind(thread)
+            .bind(status)
+            .bind(signals)
+            .bind(evidence)
+            .bind(claim_at)
+            .bind(*turns)
+            .bind(activity)
+            .execute(&mut *tx)
+            .await?;
+            copied += inserted.rows_affected();
+        }
+        tx.commit().await?;
     }
     Ok(copied)
 }
@@ -145,16 +151,20 @@ async fn copy_watches(from: &SqlitePool, into: &SqlitePool) -> Result<u64> {
             .fetch_all(from)
             .await?;
     let mut copied = 0u64;
-    for (target, added_at, reason) in rows {
-        let inserted = sqlx::query(
-            "INSERT OR IGNORE INTO session_watches(target, added_at, reason) VALUES(?,?,?)",
-        )
-        .bind(target)
-        .bind(added_at)
-        .bind(reason)
-        .execute(into)
-        .await?;
-        copied += inserted.rows_affected();
+    for chunk in rows.chunks(IMPORT_TX_BATCH_SIZE) {
+        let mut tx = into.begin_write().await?;
+        for (target, added_at, reason) in chunk {
+            let inserted = sqlx::query(
+                "INSERT OR IGNORE INTO session_watches(target, added_at, reason) VALUES(?,?,?)",
+            )
+            .bind(target)
+            .bind(added_at)
+            .bind(reason)
+            .execute(&mut *tx)
+            .await?;
+            copied += inserted.rows_affected();
+        }
+        tx.commit().await?;
     }
     Ok(copied)
 }
@@ -168,17 +178,21 @@ async fn copy_notices(from: &SqlitePool, into: &SqlitePool) -> Result<u64> {
             .fetch_all(from)
             .await?;
     let mut copied = 0u64;
-    for (key, target, kind, sent_at) in rows {
-        let inserted = sqlx::query(
-            "INSERT OR IGNORE INTO session_watch_notices(dedupe_key, target, kind, sent_at) VALUES(?,?,?,?)",
-        )
-        .bind(key)
-        .bind(target)
-        .bind(kind)
-        .bind(sent_at)
-        .execute(into)
-        .await?;
-        copied += inserted.rows_affected();
+    for chunk in rows.chunks(IMPORT_TX_BATCH_SIZE) {
+        let mut tx = into.begin_write().await?;
+        for (key, target, kind, sent_at) in chunk {
+            let inserted = sqlx::query(
+                "INSERT OR IGNORE INTO session_watch_notices(dedupe_key, target, kind, sent_at) VALUES(?,?,?,?)",
+            )
+            .bind(key)
+            .bind(target)
+            .bind(kind)
+            .bind(sent_at)
+            .execute(&mut *tx)
+            .await?;
+            copied += inserted.rows_affected();
+        }
+        tx.commit().await?;
     }
     Ok(copied)
 }
@@ -441,13 +455,17 @@ async fn copy_thread_refs(from: &SqlitePool, into: &SqlitePool) -> Result<u64> {
     .fetch_all(from)
     .await?;
     let mut copied = 0u64;
-    for (key, thread) in rows {
-        let updated = sqlx::query("UPDATE lanes SET thread_channel_id = ? WHERE key = ?")
-            .bind(&thread)
-            .bind(&key)
-            .execute(into)
-            .await?;
-        copied += updated.rows_affected();
+    for chunk in rows.chunks(IMPORT_TX_BATCH_SIZE) {
+        let mut tx = into.begin_write().await?;
+        for (key, thread) in chunk {
+            let updated = sqlx::query("UPDATE lanes SET thread_channel_id = ? WHERE key = ?")
+                .bind(thread)
+                .bind(key)
+                .execute(&mut *tx)
+                .await?;
+            copied += updated.rows_affected();
+        }
+        tx.commit().await?;
     }
     Ok(copied)
 }
@@ -506,25 +524,29 @@ async fn copy_named(from: &SqlitePool, into: &SqlitePool, table: &str) -> Result
         format!("INSERT OR IGNORE INTO {table} ({list}) VALUES ({placeholders})")
     };
     let mut copied = 0u64;
-    for row in selected {
-        let mut values = Vec::with_capacity(shared.len());
-        for index in 0..shared.len() {
-            values.push(cell_text(&row, index)?);
+    for chunk in selected.chunks(IMPORT_TX_BATCH_SIZE) {
+        let mut tx = into.begin_write().await?;
+        for row in chunk {
+            let mut values = Vec::with_capacity(shared.len());
+            for index in 0..shared.len() {
+                values.push(cell_text(row, index)?);
+            }
+            let mut statement = sqlx::query(&insert_sql);
+            for value in &values {
+                statement = statement.bind(value.clone());
+            }
+            let affected = statement.execute(&mut *tx).await?.rows_affected();
+            if affected == 0
+                && !primary.is_empty()
+                && !row_exists(&mut tx, table, &primary, &shared, &values).await?
+            {
+                return Err(HubError::message(format!(
+                    "{table} import skipped a row that is not already present"
+                )));
+            }
+            copied += affected;
         }
-        let mut statement = sqlx::query(&insert_sql);
-        for value in &values {
-            statement = statement.bind(value.clone());
-        }
-        let affected = statement.execute(into).await?.rows_affected();
-        if affected == 0
-            && !primary.is_empty()
-            && !row_exists(into, table, &primary, &shared, &values).await?
-        {
-            return Err(HubError::message(format!(
-                "{table} import skipped a row that is not already present"
-            )));
-        }
-        copied += affected;
+        tx.commit().await?;
     }
     Ok((copied, skipped))
 }
@@ -540,23 +562,27 @@ async fn copy_session_notes(from: &SqlitePool, into: &SqlitePool) -> Result<u64>
     .fetch_all(from)
     .await?;
     let mut copied = 0;
-    for (id, session_key, content, metadata, created_at, updated_at) in rows {
-        copied += sqlx::query(
-            "INSERT INTO supervisor_memory(memory_id, kind, text, source, source_ref, session_key,
-                metadata_json, created_at, updated_at)
-             VALUES(?, 'note', ?, 'session', ?, ?, ?, ?, ?)
-             ON CONFLICT(memory_id) DO NOTHING",
-        )
-        .bind(id)
-        .bind(content)
-        .bind(&session_key)
-        .bind(&session_key)
-        .bind(metadata)
-        .bind(created_at)
-        .bind(updated_at)
-        .execute(into)
-        .await?
-        .rows_affected();
+    for chunk in rows.chunks(IMPORT_TX_BATCH_SIZE) {
+        let mut tx = into.begin_write().await?;
+        for (id, session_key, content, metadata, created_at, updated_at) in chunk {
+            copied += sqlx::query(
+                "INSERT INTO supervisor_memory(memory_id, kind, text, source, source_ref, session_key,
+                    metadata_json, created_at, updated_at)
+                 VALUES(?, 'note', ?, 'session', ?, ?, ?, ?, ?)
+                 ON CONFLICT(memory_id) DO NOTHING",
+            )
+            .bind(id)
+            .bind(content)
+            .bind(session_key)
+            .bind(session_key)
+            .bind(metadata)
+            .bind(created_at)
+            .bind(updated_at)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        tx.commit().await?;
     }
     Ok(copied)
 }
@@ -654,7 +680,7 @@ async fn primary_key(pool: &SqlitePool, table: &str) -> Result<Vec<String>> {
 }
 
 async fn row_exists(
-    pool: &SqlitePool,
+    conn: &mut sqlx::SqliteConnection,
     table: &str,
     primary: &[String],
     columns: &[&str],
@@ -677,7 +703,7 @@ async fn row_exists(
     for value in bound {
         query = query.bind(value);
     }
-    Ok(query.fetch_optional(pool).await?.is_some())
+    Ok(query.fetch_optional(conn).await?.is_some())
 }
 
 fn cell_text(row: &sqlx::sqlite::SqliteRow, index: usize) -> Result<Option<String>> {
@@ -710,23 +736,27 @@ async fn copy_cron_jobs(from: &SqlitePool, into: &SqlitePool) -> Result<u64> {
     .fetch_all(from)
     .await?;
     let mut copied = 0u64;
-    for (id, session_key, expression, payload_json, enabled, next_run_at) in rows {
-        let (_, delivery) = crate::schedule::map_payload(&payload_json)?;
-        let inserted = sqlx::query(
-            "INSERT INTO scheduled_jobs(id, session_key, expression, payload_json, enabled, next_run_at, delivery_json) VALUES(?,?,?,?,?,?,?) \
-             ON CONFLICT(id) DO UPDATE SET session_key = excluded.session_key, expression = excluded.expression, payload_json = excluded.payload_json, enabled = excluded.enabled, next_run_at = excluded.next_run_at, delivery_json = excluded.delivery_json \
-             WHERE scheduled_jobs.session_key IS NOT excluded.session_key OR scheduled_jobs.expression IS NOT excluded.expression OR scheduled_jobs.payload_json IS NOT excluded.payload_json OR scheduled_jobs.enabled IS NOT excluded.enabled OR scheduled_jobs.next_run_at IS NOT excluded.next_run_at OR scheduled_jobs.delivery_json IS NOT excluded.delivery_json",
-        )
-        .bind(&id)
-        .bind(&session_key)
-        .bind(&expression)
-        .bind(&payload_json)
-        .bind(enabled)
-        .bind(&next_run_at)
-        .bind(&delivery)
-        .execute(into)
-        .await?;
-        copied += inserted.rows_affected();
+    for chunk in rows.chunks(IMPORT_TX_BATCH_SIZE) {
+        let mut tx = into.begin_write().await?;
+        for (id, session_key, expression, payload_json, enabled, next_run_at) in chunk {
+            let (_, delivery) = crate::schedule::map_payload(payload_json)?;
+            let inserted = sqlx::query(
+                "INSERT INTO scheduled_jobs(id, session_key, expression, payload_json, enabled, next_run_at, delivery_json) VALUES(?,?,?,?,?,?,?) \
+                 ON CONFLICT(id) DO UPDATE SET session_key = excluded.session_key, expression = excluded.expression, payload_json = excluded.payload_json, enabled = excluded.enabled, next_run_at = excluded.next_run_at, delivery_json = excluded.delivery_json \
+                 WHERE scheduled_jobs.session_key IS NOT excluded.session_key OR scheduled_jobs.expression IS NOT excluded.expression OR scheduled_jobs.payload_json IS NOT excluded.payload_json OR scheduled_jobs.enabled IS NOT excluded.enabled OR scheduled_jobs.next_run_at IS NOT excluded.next_run_at OR scheduled_jobs.delivery_json IS NOT excluded.delivery_json",
+            )
+            .bind(id)
+            .bind(session_key)
+            .bind(expression)
+            .bind(payload_json)
+            .bind(*enabled)
+            .bind(next_run_at)
+            .bind(&delivery)
+            .execute(&mut *tx)
+            .await?;
+            copied += inserted.rows_affected();
+        }
+        tx.commit().await?;
     }
     Ok(copied)
 }
@@ -1345,5 +1375,60 @@ mod tests {
                 .unwrap();
         assert_eq!(problem, ("failed".into(), "boom".into()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn batched_import_copies_more_than_one_tx_chunk_and_is_idempotent() {
+        let from = storage::memory().await.unwrap();
+        let into = storage::memory().await.unwrap();
+        let total = (IMPORT_TX_BATCH_SIZE + 250) as i64;
+        let mut tx = from.begin_write().await.unwrap();
+        for i in 0..total {
+            sqlx::query(
+                "INSERT INTO messages(id, session_key, role, content, sequence)
+                 VALUES(?, 'slack:C1', 'user', 'batch-msg', ?)",
+            )
+            .bind(format!("msg-{i}"))
+            .bind(i + 1)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let (copied, skipped) = copy_named(&from, &into, "messages").await.unwrap();
+        assert_eq!(copied, total as u64);
+        assert_eq!(skipped, 0);
+        // Second run is idempotent and hits row_exists inside the write transaction without deadlock.
+        let (copied_again, skipped_again) = copy_named(&from, &into, "messages").await.unwrap();
+        assert_eq!(copied_again, 0);
+        assert_eq!(skipped_again, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_10wh_import_batched_tx() {
+        let from = storage::memory().await.unwrap();
+        let into = storage::memory().await.unwrap();
+        let total = 3_000i64;
+        let mut tx = from.begin_write().await.unwrap();
+        for i in 0..total {
+            sqlx::query(
+                "INSERT INTO messages(id, session_key, role, content, sequence)
+                 VALUES(?, 'slack:C1', 'user', 'import-bench', ?)",
+            )
+            .bind(format!("imp-{i}"))
+            .bind(i + 1)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let start = std::time::Instant::now();
+        let (copied, _) = copy_named(&from, &into, "messages").await.unwrap();
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(copied, total as u64);
+        println!("10WH_BENCH import_copy_named rows={total} batch_size={IMPORT_TX_BATCH_SIZE} total_ms={elapsed_ms:.2}");
     }
 }

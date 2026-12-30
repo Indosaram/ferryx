@@ -87,14 +87,31 @@ impl WireCodec for FrameParity {
     }
 }
 
-/// Stripe count rounded down so parity never exceeds the requested overhead.
-/// Zero or non-finite redundancy disables parity.
+/// Minimum redundancy threshold (1% measured loss -> 2% target redundancy) at
+/// which small multi-chunk frames (`chunks >= 2`) receive at least 1 parity
+/// chunk instead of rounding down to zero.
+const SMALL_FRAME_FEC_MIN_REDUNDANCY: f64 = 0.02;
+
+/// Stripe count for a frame under `redundancy`.
+///
+/// Zero or non-finite redundancy disables parity (zero overhead on clean
+/// links). Under active loss (`redundancy >= 0.02`) for multi-chunk frames
+/// (`chunks >= 2`), rounds up with a minimum of 1 parity chunk so small/medium
+/// P-frames do not collapse to 0% FEC protection.
 pub fn parity_count_for(chunks: usize, redundancy: f64) -> u16 {
     if chunks == 0 || !redundancy.is_finite() || redundancy <= 0.0 {
         return 0;
     }
-    let wanted = (chunks as f64 * redundancy.clamp(0.0, 1.0)).floor() as usize;
-    wanted.min(chunks.min(MAX_CHUNKS_PER_FRAME as usize)) as u16
+    let clamped = redundancy.clamp(0.0, 1.0);
+    let max_parity = chunks.min(MAX_CHUNKS_PER_FRAME as usize);
+    let wanted = if chunks >= 2 && clamped >= SMALL_FRAME_FEC_MIN_REDUNDANCY {
+        // Subtract a tiny epsilon before `ceil()` so exact products like
+        // `100.0 * 0.14` (14.000000000000002 in IEEE-754) do not round up by 1.
+        ((chunks as f64 * clamped) - 1e-9).ceil().max(1.0) as usize
+    } else {
+        (chunks as f64 * clamped).floor() as usize
+    };
+    wanted.min(max_parity) as u16
 }
 
 /// Builds every parity for `chunks` (indexed in frame order).
@@ -362,12 +379,21 @@ mod tests {
     fn parity_count_scales_with_redundancy() {
         assert_eq!(parity_count_for(0, 0.2), 0);
         assert_eq!(parity_count_for(1, 0.0), 0);
-        assert_eq!(parity_count_for(4, 0.2), 0);
+        assert_eq!(parity_count_for(1, 0.2), 0);
+        // Multi-chunk frames under active loss (>= 2% redundancy / >= 1% loss)
+        // receive at least 1 parity chunk rather than collapsing to 0% FEC.
+        assert_eq!(parity_count_for(2, 0.02), 1);
+        assert_eq!(parity_count_for(4, 0.04), 1);
+        assert_eq!(parity_count_for(4, 0.2), 1);
+        assert_eq!(parity_count_for(8, 0.04), 1);
+        assert_eq!(parity_count_for(16, 0.06), 1);
+        assert_eq!(parity_count_for(4, 0.01), 0);
         assert_eq!(parity_count_for(10, f64::NAN), 0);
         assert_eq!(parity_count_for(10, f64::INFINITY), 0);
         assert_eq!(parity_count_for(10, 0.1), 1);
         assert_eq!(parity_count_for(10, 0.2), 2);
         assert_eq!(parity_count_for(10, 2.0), 10);
+        assert_eq!(parity_count_for(100, 0.14), 14);
         assert_eq!(parity_count_for(100, 0.33), 33);
     }
 

@@ -27,8 +27,76 @@ pub fn init_database(db_path: &Path) -> Result<Connection, AppError> {
     conn.execute_batch("PRAGMA temp_store=MEMORY;")?;
 
     migrations::run_migrations(&conn)?;
+    ensure_performance_indexes(&conn)?;
 
     Ok(conn)
+}
+
+fn table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        rusqlite::params![table],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
+    let quoted = table.replace('\'', "''");
+    conn.prepare(&format!(
+        "SELECT 1 FROM pragma_table_info('{quoted}') WHERE name = ?1"
+    ))
+    .and_then(|mut stmt| stmt.exists(rusqlite::params![column]))
+    .unwrap_or(false)
+}
+
+/// Installs idempotent secondary/partial indexes after migrations.
+///
+/// Guarded by table and column checks so partial or legacy test schemas never fail.
+pub fn ensure_performance_indexes(conn: &Connection) -> Result<(), AppError> {
+    if table_exists(conn, "pending_mutations") {
+        if column_exists(conn, "pending_mutations", "account_id")
+            && column_exists(conn, "pending_mutations", "folder_path")
+            && column_exists(conn, "pending_mutations", "email_uid")
+            && column_exists(conn, "pending_mutations", "calendar_event_id")
+            && column_exists(conn, "pending_mutations", "payload_json")
+        {
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_pending_mutations_mail_lookup
+                 ON pending_mutations(account_id, folder_path, email_uid)
+                 WHERE calendar_event_id IS NULL
+                   AND (CASE WHEN payload_json IS NOT NULL AND json_valid(payload_json)
+                        THEN COALESCE(json_extract(payload_json, '$.dead_letter'), 0)
+                        ELSE 0 END) = 0;",
+            )?;
+        }
+        if column_exists(conn, "pending_mutations", "account_id")
+            && column_exists(conn, "pending_mutations", "payload_json")
+        {
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_pending_mutations_rule_origin
+                 ON pending_mutations(
+                     account_id,
+                     json_extract(payload_json, '$.message_key'),
+                     json_extract(payload_json, '$.rule_id'),
+                     json_extract(payload_json, '$.rule_revision')
+                 )
+                 WHERE payload_json IS NOT NULL AND json_valid(payload_json);",
+            )?;
+        }
+    }
+
+    if table_exists(conn, "agent_messages")
+        && column_exists(conn, "agent_messages", "session_id")
+        && column_exists(conn, "agent_messages", "created_at")
+    {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_agent_messages_session_created
+             ON agent_messages(session_id, created_at);",
+        )?;
+    }
+
+    Ok(())
 }
 
 /// The one connection to a mail database, shared by every caller.
@@ -296,6 +364,7 @@ fn finish_pool_setup(conn: Connection, db_path: &Path) -> Result<SqlitePool, App
     .map_err(|e| db_step_error("connection pragmas", db_path, &e))?;
 
     migrations::run_migrations(&conn)?;
+    ensure_performance_indexes(&conn)?;
 
     // Fold the schema the migrations just wrote into the database file itself.
     // With one long-lived connection nothing else would ever checkpoint, so the
@@ -573,6 +642,9 @@ pub fn init_encrypted_database_pool(db_path: &Path, key: &str) -> Result<Encrypt
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        ensure_performance_indexes, init_database, init_database_pool, remove_database_files,
+    };
     use rusqlite::Connection;
 
     fn setup_test_db() -> Connection {
@@ -959,5 +1031,227 @@ mod tests {
             )
             .unwrap();
         assert_eq!(needing_fetch_after, 0);
+    }
+
+    #[test]
+    fn ensure_performance_indexes_installs_and_uses_indexes_on_full_schema() {
+        let db_path =
+            std::env::temp_dir().join(format!("fx-mail-perf-indexes-{}.db", uuid::Uuid::new_v4()));
+        let pool = init_database_pool(&db_path).unwrap();
+        let conn = pool.get().unwrap();
+
+        conn.execute(
+            "INSERT INTO accounts (id, email, display_name, imap_host, imap_port, imap_encryption, smtp_host, smtp_port, smtp_encryption, username, password)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            rusqlite::params![
+                "acc1",
+                "user@example.com",
+                "User",
+                "imap.example.com",
+                993,
+                "Tls",
+                "smtp.example.com",
+                587,
+                "StartTls",
+                "user@example.com",
+                "secret"
+            ],
+        )
+        .unwrap();
+
+        // Seed valid, invalid JSON, dead-lettered, and 'now' timestamp rows.
+        conn.execute(
+            "INSERT INTO pending_mutations (id, account_id, email_uid, folder_path, mutation_type, created_at, payload_json)
+             VALUES ('pm1', 'acc1', 42, 'INBOX', 'mark_read', 'now', '{\"message_key\":\"mid:1\",\"rule_id\":\"r1\",\"rule_revision\":1}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pending_mutations (id, account_id, email_uid, folder_path, mutation_type, created_at, payload_json)
+             VALUES ('pm2', 'acc1', 43, 'INBOX', 'star', 'now', 'not-valid-json')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pending_mutations (id, account_id, email_uid, folder_path, mutation_type, created_at, payload_json)
+             VALUES ('pm3', 'acc1', 44, 'INBOX', 'delete', 'now', '{\"dead_letter\":true}')",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO agent_sessions (id, account_id, title, created_at, updated_at)
+             VALUES ('s1', 'acc1', 'Session', 'now', 'now')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_messages (id, session_id, role, content, created_at)
+             VALUES ('m1', 's1', 'user', 'hello', 'now')",
+            [],
+        )
+        .unwrap();
+
+        let plan_for = |sql: &str| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let details: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            details.join(" | ")
+        };
+
+        let mail_lookup_plan = plan_for(
+            "SELECT EXISTS(SELECT 1 FROM pending_mutations
+              WHERE account_id='acc1' AND folder_path='INBOX' AND email_uid=42
+                AND calendar_event_id IS NULL
+                AND (CASE WHEN payload_json IS NOT NULL AND json_valid(payload_json)
+                     THEN COALESCE(json_extract(payload_json, '$.dead_letter'), 0)
+                     ELSE 0 END) = 0)",
+        );
+        assert!(
+            mail_lookup_plan.contains("idx_pending_mutations_mail_lookup"),
+            "expected idx_pending_mutations_mail_lookup in plan: {mail_lookup_plan}"
+        );
+
+        let rule_origin_plan = plan_for(
+            "SELECT 1 FROM pending_mutations
+              WHERE account_id = 'acc1'
+                AND payload_json IS NOT NULL
+                AND json_valid(payload_json)
+                AND json_extract(payload_json, '$.message_key') = 'mid:1'
+                AND json_extract(payload_json, '$.rule_id') = 'r1'
+                AND json_extract(payload_json, '$.rule_revision') = 1",
+        );
+        assert!(
+            rule_origin_plan.contains("idx_pending_mutations_rule_origin"),
+            "expected idx_pending_mutations_rule_origin in plan: {rule_origin_plan}"
+        );
+
+        let agent_msg_plan = plan_for(
+            "SELECT id, role, content, created_at FROM agent_messages
+              WHERE session_id = 's1' ORDER BY created_at ASC",
+        );
+        assert!(
+            agent_msg_plan.contains("idx_agent_messages_session_created"),
+            "expected idx_agent_messages_session_created in plan: {agent_msg_plan}"
+        );
+
+        // Verify live vs dead-letter behavior via offline_queue service.
+        assert!(crate::services::offline_queue::has_pending_mail_mutation(
+            &conn, "acc1", "INBOX", 42
+        )
+        .unwrap());
+        assert!(crate::services::offline_queue::has_pending_mail_mutation(
+            &conn, "acc1", "INBOX", 43
+        )
+        .unwrap());
+        assert!(!crate::services::offline_queue::has_pending_mail_mutation(
+            &conn, "acc1", "INBOX", 44
+        )
+        .unwrap());
+        drop(conn);
+        drop(pool);
+        remove_database_files(&db_path);
+    }
+
+    #[test]
+    fn ensure_performance_indexes_is_safe_on_partial_and_empty_schemas() {
+        let empty = Connection::open_in_memory().unwrap();
+        ensure_performance_indexes(&empty).unwrap();
+
+        let partial = Connection::open_in_memory().unwrap();
+        partial
+            .execute_batch(
+                "CREATE TABLE pending_mutations (id TEXT PRIMARY KEY, account_id TEXT NOT NULL);
+                 CREATE TABLE agent_messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL);",
+            )
+            .unwrap();
+        ensure_performance_indexes(&partial).unwrap();
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_pending_mutations_and_agent_messages_indexes() {
+        let db_path =
+            std::env::temp_dir().join(format!("fx-mail-bench-indexes-{}.db", uuid::Uuid::new_v4()));
+        let conn = init_database(&db_path).unwrap();
+
+        conn.execute(
+            "INSERT INTO accounts (id, email, display_name, imap_host, imap_port, imap_encryption, smtp_host, smtp_port, smtp_encryption, username, password)
+             VALUES ('acc1', 'bench@example.com', 'Bench', 'imap.example.com', 993, 'Tls', 'smtp.example.com', 587, 'StartTls', 'bench@example.com', 'secret')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_sessions (id, account_id, title, created_at, updated_at)
+             VALUES ('s1', 'acc1', 'Bench Session', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..2000_i64 {
+                let payload = format!(
+                    "{{\"message_key\":\"mid:{i}\",\"rule_id\":\"r1\",\"rule_revision\":1}}"
+                );
+                tx.execute(
+                    "INSERT INTO pending_mutations (id, account_id, email_uid, folder_path, mutation_type, payload_json)
+                     VALUES (?1, 'acc1', ?2, 'INBOX', 'mark_read', ?3)",
+                    rusqlite::params![format!("pm-{i}"), i + 1, payload],
+                )
+                .unwrap();
+            }
+            for i in 0..5000_i64 {
+                tx.execute(
+                    "INSERT INTO agent_messages (id, session_id, role, content, created_at)
+                     VALUES (?1, 's1', 'user', 'msg', ?2)",
+                    rusqlite::params![format!("m-{i}"), format!("2026-01-01T00:00:{:05}", i)],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let t0 = std::time::Instant::now();
+        let mut hits = 0usize;
+        for uid in 1..=5000_u32 {
+            if crate::services::offline_queue::has_pending_mail_mutation(
+                &conn, "acc1", "INBOX", uid,
+            )
+            .unwrap()
+            {
+                hits += 1;
+            }
+        }
+        let mail_lookup_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(hits, 2000);
+        println!(
+            "10WH_BENCH pending_mutations_mail_lookup lookups=5000 elapsed_ms={mail_lookup_ms:.3}"
+        );
+
+        let t1 = std::time::Instant::now();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id FROM agent_messages WHERE session_id = ?1 ORDER BY created_at ASC LIMIT 50",
+            )
+            .unwrap();
+        for _ in 0..200 {
+            let rows: Vec<String> = stmt
+                .query_map(["s1"], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(rows.len(), 50);
+        }
+        let agent_msg_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "10WH_BENCH agent_messages_session_created queries=200 elapsed_ms={agent_msg_ms:.3}"
+        );
+        drop(stmt);
+        drop(conn);
+        remove_database_files(&db_path);
     }
 }

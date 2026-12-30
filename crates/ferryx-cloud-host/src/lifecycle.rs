@@ -22,8 +22,10 @@
 //! hard deadline as its own auto-stop, so a machine dies at that ceiling even if this Mac never runs
 //! a ferryx command again.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
+
+use futures_util::stream::{self, StreamExt};
 
 use ferryx_foundation::ipc_error::IpcError;
 
@@ -41,6 +43,8 @@ pub const HARD_MAX_SECONDS: u64 = 6 * 60 * 60;
 /// Prefix every machine we create carries at the provider, so the orphan scan can recognise our own
 /// machines on an account that also holds hand-made ones.
 pub const TAG_PREFIX: &str = "fx-";
+/// Maximum concurrent provider API calls during a single reconcile sweep.
+const RECONCILE_CONCURRENCY: usize = 8;
 
 /// The typed failure of a lifecycle call. `code()` is the stable token a CLI or a test asserts on.
 #[derive(Debug)]
@@ -652,127 +656,174 @@ impl Sweep<'_> {
                     continue;
                 }
             };
-            let live_ids: BTreeSet<String> =
-                listed.iter().map(|row| row.sandbox_id.clone()).collect();
+            let live_ids: HashSet<&str> =
+                listed.iter().map(|row| row.sandbox_id.as_str()).collect();
 
             let rows: Vec<CatalogRow> = current
                 .live()
                 .filter(|row| row.provider == provider_name)
                 .cloned()
                 .collect();
-            for row in rows {
-                report.examined += 1;
-                if !live_ids.contains(&row.sandbox_id) {
-                    // (b) The provider's listing does not have it. Tombstone only on proof.
-                    match provider.get(&row.sandbox_id).await {
-                        Ok(info) if info.state == SandboxState::Deleted => {
-                            mark_deleted(&mut current, &row.name, &row.sandbox_id);
-                            deleted_sandboxes.push((row.name.clone(), row.sandbox_id.clone()));
-                            report.records.push(record(
-                                provider_name,
-                                &row,
-                                SweepAction::ConfirmedGone,
-                            ));
-                        }
-                        Err(error) if error.is_not_found() => {
-                            mark_deleted(&mut current, &row.name, &row.sandbox_id);
-                            deleted_sandboxes.push((row.name.clone(), row.sandbox_id.clone()));
-                            report.records.push(record(
-                                provider_name,
-                                &row,
-                                SweepAction::ConfirmedGone,
-                            ));
-                        }
-                        Ok(_) => {}
-                        Err(error) => report.failures.push(SweepFailure {
-                            provider: provider_name.to_string(),
-                            name: row.name.clone(),
-                            detail: format!("get failed: {error}"),
-                        }),
-                    }
-                    continue;
-                }
+            report.examined += rows.len();
 
-                // (d) Hard ceiling first: a machine past it is deleted even while it is in use.
-                if row.is_past_hard_deadline(self.now_ms) {
-                    match provider.delete(&row.sandbox_id).await {
-                        Ok(()) => {
-                            mark_deleted(&mut current, &row.name, &row.sandbox_id);
-                            deleted_sandboxes.push((row.name.clone(), row.sandbox_id.clone()));
-                            report
-                                .records
-                                .push(record(provider_name, &row, SweepAction::Deleted));
-                        }
-                        Err(error) if error.is_not_found() => {
-                            mark_deleted(&mut current, &row.name, &row.sandbox_id);
-                            deleted_sandboxes.push((row.name.clone(), row.sandbox_id.clone()));
-                            report
-                                .records
-                                .push(record(provider_name, &row, SweepAction::Deleted));
-                        }
-                        Err(error) => report.failures.push(SweepFailure {
-                            provider: provider_name.to_string(),
-                            name: row.name.clone(),
-                            detail: format!("delete past the hard deadline failed: {error}"),
-                        }),
-                    }
-                    continue;
-                }
+            enum RowCheckOutcome {
+                ConfirmedGone(CatalogRow),
+                Deleted(CatalogRow),
+                Stopped(CatalogRow),
+                Failure { name: String, detail: String },
+                None,
+            }
 
-                // (d) Idle: stop, never delete, so the disk and the home directory survive a resume.
-                if row.is_idle(self.now_ms) {
-                    match provider.stop(&row.sandbox_id).await {
-                        Ok(()) => {
-                            report
-                                .records
-                                .push(record(provider_name, &row, SweepAction::Stopped));
+            let now_ms = self.now_ms;
+            let row_outcomes: Vec<RowCheckOutcome> = stream::iter(rows)
+                .map(|row| {
+                    let provider = Arc::clone(provider);
+                    let in_live = live_ids.contains(row.sandbox_id.as_str());
+                    async move {
+                        if !in_live {
+                            // (b) The provider's listing does not have it. Tombstone only on proof.
+                            match provider.get(&row.sandbox_id).await {
+                                Ok(info) if info.state == SandboxState::Deleted => {
+                                    RowCheckOutcome::ConfirmedGone(row)
+                                }
+                                Err(error) if error.is_not_found() => {
+                                    RowCheckOutcome::ConfirmedGone(row)
+                                }
+                                Ok(_) => RowCheckOutcome::None,
+                                Err(error) => RowCheckOutcome::Failure {
+                                    name: row.name,
+                                    detail: format!("get failed: {error}"),
+                                },
+                            }
+                        } else if row.is_past_hard_deadline(now_ms) {
+                            // (d) Hard ceiling first: a machine past it is deleted even while it is in use.
+                            match provider.delete(&row.sandbox_id).await {
+                                Ok(()) => RowCheckOutcome::Deleted(row),
+                                Err(error) if error.is_not_found() => RowCheckOutcome::Deleted(row),
+                                Err(error) => RowCheckOutcome::Failure {
+                                    name: row.name,
+                                    detail: format!(
+                                        "delete past the hard deadline failed: {error}"
+                                    ),
+                                },
+                            }
+                        } else if row.is_idle(now_ms) {
+                            // (d) Idle: stop, never delete, so the disk and the home directory survive a resume.
+                            match provider.stop(&row.sandbox_id).await {
+                                Ok(()) => RowCheckOutcome::Stopped(row),
+                                Err(error) => RowCheckOutcome::Failure {
+                                    name: row.name,
+                                    detail: format!("idle stop failed: {error}"),
+                                },
+                            }
+                        } else {
+                            RowCheckOutcome::None
                         }
-                        Err(error) => report.failures.push(SweepFailure {
-                            provider: provider_name.to_string(),
-                            name: row.name.clone(),
-                            detail: format!("idle stop failed: {error}"),
-                        }),
                     }
+                })
+                .buffered(RECONCILE_CONCURRENCY)
+                .collect()
+                .await;
+
+            for outcome in row_outcomes {
+                match outcome {
+                    RowCheckOutcome::ConfirmedGone(row) => {
+                        mark_deleted(&mut current, &row.name, &row.sandbox_id);
+                        deleted_sandboxes.push((row.name.clone(), row.sandbox_id.clone()));
+                        report.records.push(record(
+                            provider_name,
+                            &row,
+                            SweepAction::ConfirmedGone,
+                        ));
+                    }
+                    RowCheckOutcome::Deleted(row) => {
+                        mark_deleted(&mut current, &row.name, &row.sandbox_id);
+                        deleted_sandboxes.push((row.name.clone(), row.sandbox_id.clone()));
+                        report
+                            .records
+                            .push(record(provider_name, &row, SweepAction::Deleted));
+                    }
+                    RowCheckOutcome::Stopped(row) => {
+                        report
+                            .records
+                            .push(record(provider_name, &row, SweepAction::Stopped));
+                    }
+                    RowCheckOutcome::Failure { name, detail } => {
+                        report.failures.push(SweepFailure {
+                            provider: provider_name.to_string(),
+                            name,
+                            detail,
+                        });
+                    }
+                    RowCheckOutcome::None => {}
                 }
             }
 
             // (c) Orphans: machines we tagged that no catalog row names. Reported always; deleted
             //     only when their age proves they are past the hard ceiling.
-            for listed_row in &listed {
-                if current.row_for_sandbox(&listed_row.sandbox_id).is_some() {
-                    continue;
-                }
-                let Some(name) = listed_row.name.as_deref() else {
-                    continue;
-                };
-                if !name.starts_with(TAG_PREFIX) {
-                    continue;
-                }
-                let mut orphan = OrphanRecord {
-                    provider: provider_name.to_string(),
-                    sandbox_id: listed_row.sandbox_id.clone(),
-                    name: Some(name.to_string()),
-                    created_at: listed_row.created_at,
-                    deleted: false,
-                };
-                let old_enough = listed_row
-                    .created_at
-                    .is_some_and(|created_at| self.now_ms.saturating_sub(created_at) > hard_max);
-                if old_enough {
-                    match provider.delete(&listed_row.sandbox_id).await {
-                        Ok(())
-                        | Err(SandboxError {
-                            kind: ErrorKind::NotFound,
-                            ..
-                        }) => {
-                            orphan.deleted = true;
-                        }
-                        Err(error) => report.failures.push(SweepFailure {
-                            provider: provider_name.to_string(),
-                            name: name.to_string(),
-                            detail: format!("orphan delete failed: {error}"),
-                        }),
+            let catalog_sandbox_ids: HashSet<&str> = current
+                .rows
+                .iter()
+                .map(|row| row.sandbox_id.as_str())
+                .collect();
+            let orphan_candidates: Vec<(OrphanRecord, bool)> = listed
+                .iter()
+                .filter_map(|listed_row| {
+                    if catalog_sandbox_ids.contains(listed_row.sandbox_id.as_str()) {
+                        return None;
                     }
+                    let name = listed_row.name.as_deref()?;
+                    if !name.starts_with(TAG_PREFIX) {
+                        return None;
+                    }
+                    let old_enough = listed_row
+                        .created_at
+                        .is_some_and(|created_at| now_ms.saturating_sub(created_at) > hard_max);
+                    Some((
+                        OrphanRecord {
+                            provider: provider_name.to_string(),
+                            sandbox_id: listed_row.sandbox_id.clone(),
+                            name: Some(name.to_string()),
+                            created_at: listed_row.created_at,
+                            deleted: false,
+                        },
+                        old_enough,
+                    ))
+                })
+                .collect();
+            let orphan_outcomes: Vec<(OrphanRecord, Option<SweepFailure>)> =
+                stream::iter(orphan_candidates)
+                    .map(|(mut orphan, old_enough)| {
+                        let provider = Arc::clone(provider);
+                        async move {
+                            let mut failure = None;
+                            if old_enough {
+                                match provider.delete(&orphan.sandbox_id).await {
+                                    Ok(())
+                                    | Err(SandboxError {
+                                        kind: ErrorKind::NotFound,
+                                        ..
+                                    }) => {
+                                        orphan.deleted = true;
+                                    }
+                                    Err(error) => {
+                                        failure = Some(SweepFailure {
+                                            provider: orphan.provider.clone(),
+                                            name: orphan.name.clone().unwrap_or_default(),
+                                            detail: format!("orphan delete failed: {error}"),
+                                        });
+                                    }
+                                }
+                            }
+                            (orphan, failure)
+                        }
+                    })
+                    .buffered(RECONCILE_CONCURRENCY)
+                    .collect()
+                    .await;
+            for (orphan, failure) in orphan_outcomes {
+                if let Some(failure) = failure {
+                    report.failures.push(failure);
                 }
                 report.orphans.push(orphan);
             }
@@ -814,8 +865,13 @@ impl Sweep<'_> {
         // only this run's, also returns records an older build leaked. Released only after the
         // tombstone is saved, as in `delete_with_scheduler`.
         if let Some(slots) = self.slots {
-            for row in current.rows.iter().filter(|row| row.is_tombstone()) {
-                release_slot(slots, slots.lease_of(&row.name).await?.as_ref()).await;
+            if current.rows.iter().any(|row| row.is_tombstone()) {
+                let mut leases = slots.list_leases().await?;
+                for row in current.rows.iter().filter(|row| row.is_tombstone()) {
+                    if let Some(lease) = leases.remove(&row.name) {
+                        release_slot(slots, Some(&lease)).await;
+                    }
+                }
             }
         }
 
@@ -2647,6 +2703,262 @@ mod tests {
             saved.state,
             SandboxState::Ready,
             "sweep must not tombstone a newer sandbox that reused the same name"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_runs_provider_rpcs_concurrently_and_preserves_order_with_partial_failures() {
+        struct SlowProvider {
+            in_flight: Arc<AtomicUsize>,
+            max_in_flight: Arc<AtomicUsize>,
+            listed: Vec<super::super::ListedSandbox>,
+        }
+
+        #[async_trait::async_trait]
+        impl SandboxProvider for SlowProvider {
+            fn capabilities(&self) -> Capabilities {
+                Capabilities {
+                    ttl_required: false,
+                    native_auto_stop: true,
+                    max_ttl_seconds: Some(3600),
+                    transport: Transport::Ssh,
+                }
+            }
+            async fn create(&self, _spec: CreateSandbox) -> Result<String, SandboxError> {
+                unreachable!()
+            }
+            async fn get(
+                &self,
+                sandbox_id: &str,
+            ) -> Result<super::super::SandboxInfo, SandboxError> {
+                let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                if sandbox_id == "sbx-err" {
+                    return Err(SandboxError::new(
+                        ErrorKind::Retryable,
+                        "slow",
+                        sandbox_id,
+                        "transient timeout",
+                    ));
+                }
+                Err(SandboxError::new(
+                    ErrorKind::NotFound,
+                    "slow",
+                    sandbox_id,
+                    "gone",
+                ))
+            }
+            async fn stop(&self, _sandbox_id: &str) -> Result<(), SandboxError> {
+                let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn resume(
+                &self,
+                _sandbox_id: &str,
+                _ttl_seconds: Option<u64>,
+            ) -> Result<(), SandboxError> {
+                Ok(())
+            }
+            async fn delete(&self, _sandbox_id: &str) -> Result<(), SandboxError> {
+                Ok(())
+            }
+            async fn extend_ttl(
+                &self,
+                _sandbox_id: &str,
+                _ttl_seconds: Option<u64>,
+            ) -> Result<(), SandboxError> {
+                Ok(())
+            }
+            async fn exec(
+                &self,
+                _sandbox_id: &str,
+                _command: &str,
+                _timeout_seconds: u64,
+            ) -> Result<super::super::ExecResult, SandboxError> {
+                unreachable!()
+            }
+            async fn list(&self) -> Result<Vec<super::super::ListedSandbox>, SandboxError> {
+                Ok(self.listed.clone())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = store(&dir);
+        let mut rows = Vec::new();
+        for idx in 0..16usize {
+            let sbx_id = if idx == 5 {
+                "sbx-err".to_string()
+            } else {
+                format!("sbx-{idx:02}")
+            };
+            rows.push(CatalogRow {
+                name: format!("fx-box-{idx:02}"),
+                provider: "slow".into(),
+                sandbox_id: sbx_id,
+                transport: Transport::Ssh,
+                created_at: 1_000,
+                last_used_at: 1_000,
+                ttl_seconds: 1_800,
+                hard_deadline: 100_000_000,
+                state: SandboxState::Ready,
+                socket_path: None,
+                slot: None,
+                profile: Profile::Omo,
+            });
+        }
+        catalog
+            .modify(move |c| {
+                for row in rows {
+                    c.upsert(row);
+                }
+            })
+            .await
+            .unwrap();
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let mut registry = ProviderRegistry::new();
+        registry.insert(
+            "slow",
+            Arc::new(SlowProvider {
+                in_flight: Arc::clone(&in_flight),
+                max_in_flight: Arc::clone(&max_in_flight),
+                listed: Vec::new(),
+            }) as Arc<dyn SandboxProvider>,
+        );
+
+        let report = reconcile_with(&catalog, &registry, None, None, 2_500)
+            .await
+            .unwrap();
+        assert_eq!(report.examined, 16);
+        assert_eq!(report.records.len(), 15);
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].name, "fx-box-05");
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) > 1,
+            "expected concurrent provider fanout, saw max_in_flight={}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) <= RECONCILE_CONCURRENCY,
+            "concurrency must be bounded by RECONCILE_CONCURRENCY"
+        );
+        for pair in report.records.windows(2) {
+            assert!(
+                pair[0].name < pair[1].name,
+                "buffered() must preserve deterministic row ordering"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_reconcile_concurrent_fanout() {
+        struct DelayedProvider;
+
+        #[async_trait::async_trait]
+        impl SandboxProvider for DelayedProvider {
+            fn capabilities(&self) -> Capabilities {
+                Capabilities {
+                    ttl_required: false,
+                    native_auto_stop: true,
+                    max_ttl_seconds: Some(3600),
+                    transport: Transport::Ssh,
+                }
+            }
+            async fn create(&self, _spec: CreateSandbox) -> Result<String, SandboxError> {
+                unreachable!()
+            }
+            async fn get(
+                &self,
+                sandbox_id: &str,
+            ) -> Result<super::super::SandboxInfo, SandboxError> {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                Err(SandboxError::new(
+                    ErrorKind::NotFound,
+                    "delayed",
+                    sandbox_id,
+                    "gone",
+                ))
+            }
+            async fn stop(&self, _sandbox_id: &str) -> Result<(), SandboxError> {
+                Ok(())
+            }
+            async fn resume(
+                &self,
+                _sandbox_id: &str,
+                _ttl_seconds: Option<u64>,
+            ) -> Result<(), SandboxError> {
+                Ok(())
+            }
+            async fn delete(&self, _sandbox_id: &str) -> Result<(), SandboxError> {
+                Ok(())
+            }
+            async fn extend_ttl(
+                &self,
+                _sandbox_id: &str,
+                _ttl_seconds: Option<u64>,
+            ) -> Result<(), SandboxError> {
+                Ok(())
+            }
+            async fn exec(
+                &self,
+                _sandbox_id: &str,
+                _command: &str,
+                _timeout_seconds: u64,
+            ) -> Result<super::super::ExecResult, SandboxError> {
+                unreachable!()
+            }
+            async fn list(&self) -> Result<Vec<super::super::ListedSandbox>, SandboxError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = store(&dir);
+        let rows: Vec<CatalogRow> = (0..32usize)
+            .map(|idx| CatalogRow {
+                name: format!("fx-bench-{idx:02}"),
+                provider: "delayed".into(),
+                sandbox_id: format!("sbx-{idx:02}"),
+                transport: Transport::Ssh,
+                created_at: 1_000,
+                last_used_at: 1_000,
+                ttl_seconds: 1_800,
+                hard_deadline: 100_000_000,
+                state: SandboxState::Ready,
+                socket_path: None,
+                slot: None,
+                profile: Profile::Omo,
+            })
+            .collect();
+        catalog
+            .modify(move |c| {
+                for row in rows {
+                    c.upsert(row);
+                }
+            })
+            .await
+            .unwrap();
+        let mut registry = ProviderRegistry::new();
+        registry.insert(
+            "delayed",
+            Arc::new(DelayedProvider) as Arc<dyn SandboxProvider>,
+        );
+
+        let started = std::time::Instant::now();
+        let report = reconcile_with(&catalog, &registry, None, None, 2_500)
+            .await
+            .unwrap();
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(report.records.len(), 32);
+        println!(
+            "10WH_BENCH lifecycle::reconcile boxes=32 concurrency={RECONCILE_CONCURRENCY} elapsed_ms={elapsed_ms:.2}"
         );
     }
 }

@@ -3,7 +3,10 @@ import { Paperclip, ExternalLink, Download } from "lucide-react";
 import type { EmailDetail } from "../../types";
 import { useSettings } from "../../hooks/useSettings";
 import { useAppDarkTheme } from "../../hooks/useAppDarkTheme";
-import { prepareIframeHtml } from "../../utils/emailHtmlProcessing";
+import {
+  applyIframeThemeAndFont,
+  prepareSanitizedIframeDocument,
+} from "../../utils/emailHtmlProcessing";
 import { isDangerousAttachment } from "../../utils/attachmentSafety";
 import { MAHO_SINK_MARKER } from "../../utils/sanitizeHtml";
 import { AttachmentPreview } from "./EmailContent";
@@ -85,25 +88,29 @@ export function EmailBodyView({
   const shouldBlockImages = blockRemoteImages && imagesBlocked;
   const htmlToRender = (!showOriginalBody && translatedHtml) ? translatedHtml : email.body_html;
 
-  const processedHtmlInfo = useMemo(() => {
+  const sanitizedHtmlInfo = useMemo(() => {
     if (!htmlToRender) {
       return { html: "", blockedCount: 0, trackersBlocked: 0, trackerDomains: [] as string[] };
     }
-    return prepareIframeHtml(htmlToRender, {
+    return prepareSanitizedIframeDocument(htmlToRender, {
       blockImages: shouldBlockImages,
       blockTrackers: blockTrackers,
-      isDark: htmlDarkMode,
-      fontFamily: emailBodyFontFamily,
-      fontSize: emailBodyFontSize,
     });
-  }, [
-    htmlToRender,
-    shouldBlockImages,
-    blockTrackers,
-    htmlDarkMode,
-    emailBodyFontFamily,
-    emailBodyFontSize,
-  ]);
+  }, [htmlToRender, shouldBlockImages, blockTrackers]);
+
+  const processedHtmlInfo = useMemo(() => {
+    if (!sanitizedHtmlInfo.html) {
+      return sanitizedHtmlInfo;
+    }
+    return {
+      ...sanitizedHtmlInfo,
+      html: applyIframeThemeAndFont(sanitizedHtmlInfo.html, {
+        isDark: htmlDarkMode,
+        fontFamily: emailBodyFontFamily,
+        fontSize: emailBodyFontSize,
+      }),
+    };
+  }, [sanitizedHtmlInfo, htmlDarkMode, emailBodyFontFamily, emailBodyFontSize]);
 
   // Toggle theme class on the iframe HTML element when htmlDarkMode changes
   useEffect(() => {

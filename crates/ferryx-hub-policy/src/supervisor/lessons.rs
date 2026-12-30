@@ -24,6 +24,8 @@
 //! Writing (A1): [`reflect`] asks the judge one closed `LessonReflect` question (lesson or no
 //! lesson), then authors a reusable rule with `LessonAuthor`, falling back to the summary's
 //! first sentence if authoring fails.
+use std::sync::atomic::{AtomicI64, Ordering};
+
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use sqlx::sqlite::SqliteRow;
@@ -359,7 +361,7 @@ pub async fn injection_block_with_ids(
     project: &str,
     situation: &[&str],
 ) -> Result<Option<(String, Vec<String>)>, sqlx::Error> {
-    retire_stale(pool, Utc::now()).await?;
+    retire_stale_if_due(pool, Utc::now()).await?;
     let rows = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM supervisor_memory
          WHERE kind = 'lesson' AND domain = ? AND project_id = ? AND state != 'retired'"
@@ -405,7 +407,7 @@ pub async fn injection_block_with_ids_for_turn(
     project: &str,
     situation: &[&str],
 ) -> Result<Option<(String, Vec<String>)>, sqlx::Error> {
-    retire_stale(pool, Utc::now()).await?;
+    retire_stale_if_due(pool, Utc::now()).await?;
     let rows = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM supervisor_memory
          WHERE kind = 'lesson' AND domain = ? AND project_id = ? AND state != 'retired'"
@@ -840,46 +842,66 @@ pub async fn observe(
     Ok(())
 }
 
+/// Minimum interval between automatic stale-lesson sweeps from hot-path injection reads.
+const RETIRE_STALE_INTERVAL_SECS: i64 = 15 * 60;
+static LAST_RETIRE_STALE_EPOCH_SECS: AtomicI64 = AtomicI64::new(i64::MIN);
+
+async fn retire_stale_if_due(pool: &SqlitePool, now: DateTime<Utc>) -> Result<u64, sqlx::Error> {
+    retire_stale_if_due_with(&LAST_RETIRE_STALE_EPOCH_SECS, pool, now).await
+}
+
+async fn retire_stale_if_due_with(
+    last_epoch: &AtomicI64,
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
+    let now_secs = now.timestamp();
+    let last = last_epoch.load(Ordering::Relaxed);
+    if last != i64::MIN && now_secs.saturating_sub(last) < RETIRE_STALE_INTERVAL_SECS {
+        return Ok(0);
+    }
+    if last_epoch
+        .compare_exchange(last, now_secs, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return Ok(0);
+    }
+    match retire_stale(pool, now).await {
+        Ok(retired) => Ok(retired),
+        Err(err) => {
+            let _ =
+                last_epoch.compare_exchange(now_secs, last, Ordering::AcqRel, Ordering::Relaxed);
+            Err(err)
+        }
+    }
+}
+
 /// Retires unpinned lessons nothing injected for [`STALE_DAYS`] days before `now` (counted
 /// from creation when never injected), and unpinned lessons injected [`USELESS_INJECTIONS`]
 /// times that never helped. Returns how many were retired.
 pub async fn retire_stale(pool: &SqlitePool, now: DateTime<Utc>) -> Result<u64, sqlx::Error> {
-    let rows: Vec<(String, Option<String>, String, i64, i64)> = sqlx::query_as(
-        "SELECT memory_id, last_injected_at, created_at, injected, helped FROM supervisor_memory
-         WHERE kind = 'lesson' AND pinned = 0 AND state != 'retired'",
-    )
-    .fetch_all(pool)
-    .await?;
-    let cutoff = now - Duration::days(STALE_DAYS);
-    let doomed: Vec<String> = rows
-        .into_iter()
-        .filter(|(_, last, created, injected, helped)| {
-            let since = last.as_deref().unwrap_or(created.as_str());
-            let stale = DateTime::parse_from_rfc3339(since)
-                .map(|at| at.with_timezone(&Utc) < cutoff)
-                .unwrap_or(false);
-            stale || (*injected >= USELESS_INJECTIONS && *helped == 0)
-        })
-        .map(|(id, ..)| id)
-        .collect();
-    if doomed.is_empty() {
-        return Ok(0);
-    }
+    let cutoff = (now - Duration::days(STALE_DAYS)).to_rfc3339();
     let stamp = now.to_rfc3339();
-    let mut tx = pool.begin_write().await?;
-    let mut retired = 0;
-    for id in &doomed {
-        retired += sqlx::query(
-            "UPDATE supervisor_memory SET state = 'retired', updated_at = ?
-             WHERE memory_id = ? AND state != 'retired'",
-        )
-        .bind(&stamp)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    }
-    tx.commit().await?;
+    let retired = sqlx::query(
+        "UPDATE supervisor_memory
+         SET state = 'retired', updated_at = ?1
+         WHERE kind = 'lesson'
+           AND pinned = 0
+           AND state != 'retired'
+           AND (
+             (injected >= ?2 AND helped = 0)
+             OR (
+               COALESCE(last_injected_at, created_at) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+               AND julianday(COALESCE(last_injected_at, created_at)) < julianday(?3)
+             )
+           )",
+    )
+    .bind(&stamp)
+    .bind(USELESS_INJECTIONS)
+    .bind(&cutoff)
+    .execute(pool)
+    .await?
+    .rows_affected();
     Ok(retired)
 }
 
@@ -1755,5 +1777,150 @@ mod tests {
         let after = get(&pool, &report_rule.id).await.unwrap().unwrap();
         assert_eq!((after.helped, after.hurt), (1, 1));
         assert_eq!(sweep_report_outcomes(&pool, now).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn retire_stale_handles_timestamp_formats_corrupt_values_and_throttle_interval() {
+        let pool = pool().await;
+        let stale_z = lesson(&pool, PROJECT, "stale z").await;
+        let stale_plus = lesson(&pool, PROJECT, "stale plus").await;
+        let fresh_tz = lesson(&pool, PROJECT, "fresh offset").await;
+        let now_literal = lesson(&pool, PROJECT, "literal now").await;
+        let corrupt = lesson(&pool, PROJECT, "corrupt ts").await;
+        let now = Utc::now();
+        let old_z = (now - Duration::days(STALE_DAYS + 2))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let old_plus = (now - Duration::days(STALE_DAYS + 1)).to_rfc3339();
+        let recent_offset = (now - Duration::days(STALE_DAYS - 1) + Duration::hours(9))
+            .format("%Y-%m-%dT%H:%M:%S+09:00")
+            .to_string();
+
+        set(&pool, &stale_z.id, &format!("last_injected_at = '{old_z}'")).await;
+        set(
+            &pool,
+            &stale_plus.id,
+            &format!("last_injected_at = '{old_plus}'"),
+        )
+        .await;
+        set(
+            &pool,
+            &fresh_tz.id,
+            &format!("last_injected_at = '{recent_offset}', created_at = '{old_z}'"),
+        )
+        .await;
+        set(
+            &pool,
+            &now_literal.id,
+            "last_injected_at = NULL, created_at = 'now'",
+        )
+        .await;
+        set(
+            &pool,
+            &corrupt.id,
+            "last_injected_at = NULL, created_at = 'not-a-timestamp'",
+        )
+        .await;
+
+        let gate = AtomicI64::new(i64::MIN);
+        assert_eq!(
+            retire_stale_if_due_with(&gate, &pool, now).await.unwrap(),
+            2
+        );
+        assert_eq!(
+            get(&pool, &stale_z.id).await.unwrap().unwrap().state,
+            LessonState::Retired
+        );
+        assert_eq!(
+            get(&pool, &stale_plus.id).await.unwrap().unwrap().state,
+            LessonState::Retired
+        );
+        assert_eq!(
+            get(&pool, &fresh_tz.id).await.unwrap().unwrap().state,
+            LessonState::Candidate
+        );
+        assert_eq!(
+            get(&pool, &now_literal.id).await.unwrap().unwrap().state,
+            LessonState::Candidate
+        );
+        assert_eq!(
+            get(&pool, &corrupt.id).await.unwrap().unwrap().state,
+            LessonState::Candidate
+        );
+
+        // Within the 15-minute throttle window, a newly-stale lesson is skipped.
+        let newly_stale = lesson(&pool, PROJECT, "newly stale").await;
+        set(
+            &pool,
+            &newly_stale.id,
+            &format!("last_injected_at = '{old_plus}'"),
+        )
+        .await;
+        assert_eq!(
+            retire_stale_if_due_with(&gate, &pool, now + Duration::minutes(5))
+                .await
+                .unwrap(),
+            0
+        );
+        // Once the 15-minute window elapses, the sweep runs and retires it.
+        assert_eq!(
+            retire_stale_if_due_with(&gate, &pool, now + Duration::minutes(16))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            get(&pool, &newly_stale.id).await.unwrap().unwrap().state,
+            LessonState::Retired
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_10wh_retire_stale_set_based_and_throttled() {
+        let pool = pool().await;
+        let now = Utc::now();
+        let old = (now - Duration::days(STALE_DAYS + 5)).to_rfc3339();
+        let recent = (now - Duration::days(1)).to_rfc3339();
+        let mut tx = pool.begin_write().await.unwrap();
+        for i in 0..2_000i64 {
+            let ts = if i % 4 == 0 { &old } else { &recent };
+            sqlx::query(
+                "INSERT INTO supervisor_memory
+                    (memory_id, domain, project_id, text, rationale, keywords, source_ref, kind, source,
+                     state, pinned, injected, helped, hurt, last_injected_at, created_at, updated_at)
+                 VALUES (?, 'goal', ?, 'rule', '', '', 'e', 'lesson', 'reflection',
+                     'candidate', 0, 1, 0, 0, ?, ?, ?)",
+            )
+            .bind(format!("bench-lesson-{i}"))
+            .bind(PROJECT)
+            .bind(ts)
+            .bind(ts)
+            .bind(ts)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let start = std::time::Instant::now();
+        let retired = retire_stale(&pool, now).await.unwrap();
+        let direct_ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(retired, 500);
+
+        let gate = AtomicI64::new(now.timestamp());
+        let start_throttled = std::time::Instant::now();
+        for _ in 0..1_000 {
+            assert_eq!(
+                retire_stale_if_due_with(&gate, &pool, now + Duration::seconds(30))
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+        let throttled_ms = start_throttled.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "10WH_BENCH lessons_retire_stale rows=2000 set_update_ms={direct_ms:.2} throttled_1000_calls_ms={throttled_ms:.3}"
+        );
     }
 }

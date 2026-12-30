@@ -1,3 +1,6 @@
+; Place the 150x57 interior header image on the right edge (matching Horizon Dusk mockup and WiX banner).
+!define MUI_HEADERIMAGE_RIGHT
+
 ; Lists Ferryx as a mail app in Windows Default Apps. It never changes the user's default.
 !macro NSIS_HOOK_POSTINSTALL
   WriteRegStr SHCTX "Software\Classes\Ferryx.mailto" "" "Ferryx Mail URL"

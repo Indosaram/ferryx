@@ -117,8 +117,12 @@ fn run_wlr(
     )
     .map_err(WlrError::Connect)?;
     capture.enable_cursor_metadata(metadata_cursor);
+    capture.set_use_damage(true);
     let mut cursor = CursorEmitter::default();
     let interval = Duration::from_micros(1_000_000 / u64::from(fps));
+    // Match Windows DXGI's 2 Hz (500 ms) idle keepalive on static desktops.
+    const STATIC_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(500);
+    let mut last_emit = Instant::now();
     while !handoff.is_stopped() {
         let started = Instant::now();
         if let Some(frame) = capture
@@ -126,7 +130,11 @@ fn run_wlr(
             .map_err(WlrError::Stream)?
         {
             publish(handoff, frame, scale_permille);
+            last_emit = Instant::now();
             handoff.pace_until(started + interval);
+        } else if last_emit.elapsed() >= STATIC_KEEPALIVE_INTERVAL {
+            capture.request_immediate_frame();
+            last_emit = Instant::now();
         }
         if let Some((position, shape)) = capture.take_cursor() {
             cursor.emit(sender, handoff, position, shape);
@@ -145,7 +153,7 @@ pub(crate) fn publish_captured(
 
 fn publish(
     handoff: &native_pipeline::Handoff<LinuxRawFrame>,
-    frame: crate::capture_linux::CapturedFrame,
+    mut frame: crate::capture_linux::CapturedFrame,
     scale_permille: u16,
 ) {
     let captured_at = Instant::now();
@@ -164,7 +172,12 @@ fn publish(
         );
         (bgra, width as usize * 4, width, height)
     } else {
-        (frame.bgra, frame.stride as usize, frame.width, frame.height)
+        (
+            std::mem::take(&mut frame.bgra),
+            frame.stride as usize,
+            frame.width,
+            frame.height,
+        )
     };
     handoff.publish(LinuxRawFrame {
         bgra,

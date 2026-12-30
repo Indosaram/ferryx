@@ -48,18 +48,19 @@ pub async fn serve_connection<R, W>(
     host.register_conn(conn.clone());
 
     let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut offset: usize = 0;
     let mut chunk = vec![0u8; 64 * 1024];
     let mut hello_done = false;
     'conn: loop {
         loop {
-            match decode_frame(&buf) {
+            match decode_frame(&buf[offset..]) {
                 Ok(Decoded::NeedMore) => break,
                 Ok(Decoded::Rejected {
                     consumed,
                     header,
                     error,
                 }) => {
-                    buf.drain(..consumed);
+                    offset += consumed;
                     let detail = match error {
                         PayloadError::UnknownCommand(command) => {
                             ErrorDetail::UnknownCommand { command }
@@ -84,7 +85,7 @@ pub async fn serve_connection<R, W>(
                     header,
                     frame,
                 }) => {
-                    buf.drain(..consumed);
+                    offset += consumed;
                     if !hello_done {
                         match frame.message {
                             Message::Hello(h) => {
@@ -171,6 +172,14 @@ pub async fn serve_connection<R, W>(
                 | Err(FatalFrameError::Truncated) => break 'conn,
             }
         }
+        if offset > 0 {
+            if offset == buf.len() {
+                buf.clear();
+            } else {
+                buf.drain(..offset);
+            }
+            offset = 0;
+        }
         if outbox.is_closed() {
             break;
         }
@@ -182,4 +191,104 @@ pub async fn serve_connection<R, W>(
     host.conn_closed(conn.id);
     outbox.close();
     let _ = writer_task.await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_decode_handles_partial_and_multi_frame_chunks_without_loss() {
+        let mut wire = Vec::new();
+        let count = 256u64;
+        for req_id in 0..count {
+            wire.extend_from_slice(
+                &Frame {
+                    session_id: Uuid::default(),
+                    request_id: req_id,
+                    flags: 0,
+                    message: Message::GetSessionState,
+                }
+                .encode(),
+            );
+        }
+        // Feed in awkward 37-byte chunks to exercise partial-frame compaction.
+        let mut buf = Vec::new();
+        let mut offset = 0usize;
+        let mut decoded_ids = Vec::new();
+        for piece in wire.chunks(37) {
+            buf.extend_from_slice(piece);
+            loop {
+                match decode_frame(&buf[offset..]) {
+                    Ok(Decoded::NeedMore) => break,
+                    Ok(Decoded::Frame {
+                        consumed, frame, ..
+                    }) => {
+                        offset += consumed;
+                        assert!(matches!(frame.message, Message::GetSessionState));
+                        decoded_ids.push(frame.request_id);
+                    }
+                    other => panic!("unexpected decode result: {other:?}"),
+                }
+            }
+            if offset > 0 {
+                if offset == buf.len() {
+                    buf.clear();
+                } else {
+                    buf.drain(..offset);
+                }
+                offset = 0;
+            }
+        }
+        assert!(buf.is_empty());
+        assert_eq!(decoded_ids, (0..count).collect::<Vec<_>>());
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_cursor_frame_decode_50k_frames() {
+        let mut wire = Vec::with_capacity(50_000 * 48);
+        for req_id in 0..50_000u64 {
+            wire.extend_from_slice(
+                &Frame {
+                    session_id: Uuid::default(),
+                    request_id: req_id,
+                    flags: 0,
+                    message: Message::GetSessionState,
+                }
+                .encode(),
+            );
+        }
+        let started = std::time::Instant::now();
+        let mut buf = Vec::with_capacity(64 * 1024);
+        let mut offset = 0usize;
+        let mut count = 0usize;
+        for chunk in wire.chunks(64 * 1024) {
+            buf.extend_from_slice(chunk);
+            loop {
+                match decode_frame(&buf[offset..]) {
+                    Ok(Decoded::NeedMore) => break,
+                    Ok(Decoded::Frame { consumed, .. }) => {
+                        offset += consumed;
+                        count += 1;
+                    }
+                    other => panic!("unexpected decode: {other:?}"),
+                }
+            }
+            if offset > 0 {
+                if offset == buf.len() {
+                    buf.clear();
+                } else {
+                    buf.drain(..offset);
+                }
+                offset = 0;
+            }
+        }
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(count, 50_000);
+        println!(
+            "10WH_BENCH ferryx_host::conn_cursor_decode frames={count} bytes={} elapsed_ms={elapsed_ms:.3}",
+            wire.len()
+        );
+    }
 }

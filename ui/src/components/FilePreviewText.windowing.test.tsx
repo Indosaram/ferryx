@@ -164,7 +164,7 @@ describe("FilePreviewText windowed source view", () => {
     expect(renderedLineNumbers().length).toBeLessThan(200);
   });
 
-  it("keeps syntax highlight on lines without a match while searching", () => {
+  it("keeps syntax highlight on lines without a match while searching", async () => {
     const text = numberedText(3_000, (n) => (n === 1 ? "export const answer = 42;" : `const v${n} = ${n};`));
     const { container } = render(
       <FilePreviewText {...propsOf({ payload: payloadOf({ text, displayName: "big.ts" }) })} />,
@@ -174,8 +174,13 @@ describe("FilePreviewText windowed source view", () => {
 
     expect(screen.getByTestId("file-preview-match-0")).toHaveTextContent("answer");
     // The matched line renders literal segments; its neighbours keep their highlighted markup.
-    expect(screen.getByTestId("file-preview-line-1").querySelector(".hljs-line")).toBeNull();
-    expect(screen.getByTestId("file-preview-line-2").querySelector(".hljs-line")).not.toBeNull();
-    expect(container.querySelectorAll(".hljs-keyword").length).toBeGreaterThan(10);
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("file-preview-line-1").querySelector(".hljs-line")).toBeNull();
+        expect(screen.getByTestId("file-preview-line-2").querySelector(".hljs-line")).not.toBeNull();
+        expect(container.querySelectorAll(".hljs-keyword").length).toBeGreaterThan(10);
+      },
+      { timeout: 5000 },
+    );
   });
 });

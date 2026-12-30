@@ -319,12 +319,80 @@ impl ContinuityFile for PaneRecords {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    exists: bool,
+    len: u64,
+    mtime_secs: Option<u64>,
+    mtime_nanos: Option<u32>,
+    #[cfg(unix)]
+    ino: Option<u64>,
+    #[cfg(unix)]
+    ctime: Option<i64>,
+    #[cfg(unix)]
+    ctime_nsec: Option<i64>,
+}
+
+fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let (mtime_secs, mtime_nanos) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or((None, None), |d| {
+                    (Some(d.as_secs()), Some(d.subsec_nanos()))
+                });
+            #[cfg(unix)]
+            let (ino, ctime, ctime_nsec) = {
+                use std::os::unix::fs::MetadataExt as _;
+                (
+                    Some(meta.ino()),
+                    Some(meta.ctime()),
+                    Some(meta.ctime_nsec()),
+                )
+            };
+            Some(FileFingerprint {
+                exists: true,
+                len: meta.len(),
+                mtime_secs,
+                mtime_nanos,
+                #[cfg(unix)]
+                ino,
+                #[cfg(unix)]
+                ctime,
+                #[cfg(unix)]
+                ctime_nsec,
+            })
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(FileFingerprint {
+            exists: false,
+            len: 0,
+            mtime_secs: None,
+            mtime_nanos: None,
+            #[cfg(unix)]
+            ino: None,
+            #[cfg(unix)]
+            ctime: None,
+            #[cfg(unix)]
+            ctime_nsec: None,
+        }),
+        // Any other error (permission/transient I/O): return None so `reload`
+        // never skips re-reading and always goes through `read_or_quarantine`.
+        Err(_) => None,
+    }
+}
+
 struct Document<T> {
     path: PathBuf,
     /// Held from reading the committed state until the replacement is published.
     writer: Mutex<()>,
     /// Never held across disk I/O.
     current: RwLock<Arc<T>>,
+    /// Metadata fingerprint of `path` matching `current`; guarded by `writer`.
+    /// Lets cold-boot `reload()` skip redundant disk read + JSON parse when no
+    /// predecessor wrote between `load()` and lock acquisition.
+    last_fingerprint: Mutex<Option<FileFingerprint>>,
     /// Shared by both files. An update holds it for reading until its write is on disk, so
     /// closing waits for the writes in progress.
     writes_closed: Arc<RwLock<bool>>,
@@ -332,11 +400,22 @@ struct Document<T> {
 
 impl<T: ContinuityFile> Document<T> {
     fn load(path: PathBuf, writes_closed: Arc<RwLock<bool>>) -> Self {
-        let current = RwLock::new(Arc::new(read_or_quarantine(&path)));
+        let fp_before = file_fingerprint(&path);
+        let value = read_or_quarantine(&path);
+        let fp_after = file_fingerprint(&path);
+        // Only cache the fingerprint when the file did not change during the read
+        // (e.g., no concurrent writer raced with load and no quarantine rewrite occurred).
+        let cached_fp = if fp_before == fp_after {
+            fp_after
+        } else {
+            None
+        };
+        let current = RwLock::new(Arc::new(value));
         Self {
             path,
             writer: Mutex::new(()),
             current,
+            last_fingerprint: Mutex::new(cached_fp),
             writes_closed,
         }
     }
@@ -347,8 +426,14 @@ impl<T: ContinuityFile> Document<T> {
 
     fn reload(&self) {
         let _writer = self.writer.lock();
+        let disk_fp = file_fingerprint(&self.path);
+        if disk_fp.is_some() && disk_fp == *self.last_fingerprint.lock() {
+            return;
+        }
         let loaded = Arc::new(read_or_quarantine(&self.path));
+        let fp_after = file_fingerprint(&self.path);
         *self.current.write() = loaded;
+        *self.last_fingerprint.lock() = if disk_fp == fp_after { fp_after } else { None };
     }
 
     fn update<R, E>(
@@ -372,6 +457,7 @@ impl<T: ContinuityFile> Document<T> {
                 source,
             })?;
             *self.current.write() = Arc::new(next);
+            *self.last_fingerprint.lock() = file_fingerprint(&self.path);
         }
         Ok(Ok(value))
     }
@@ -608,7 +694,9 @@ impl PaneContinuityStore {
         std::fs::File::options()
             .write(true)
             .open(&self.records.path)?
-            .set_modified(now)
+            .set_modified(now)?;
+        *self.records.last_fingerprint.lock() = file_fingerprint(&self.records.path);
+        Ok(())
     }
 
     /// The last committed records.

@@ -16,7 +16,7 @@ import type { AgentProviderSession, PaneContinuity, RegisteredProject, TerminalS
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import {
   applySharedLayout,
-  canonicalJson,
+  deepEqualJson,
   createLayoutSyncLoop,
   createLeafSessionResolver,
   forEachSharedLeaf,
@@ -731,9 +731,9 @@ export function useLayoutSync({
         const now = localTabs();
         const { view } = mergeLayouts({ base: before, seen: before, mine: now, theirs: doc.tabs });
         let shown: SharedTab[] | undefined = now;
-        if (canonicalJson(view) === canonicalJson(now)) snapshotRef.current = JSON.stringify(now);
+        if (deepEqualJson(view, now)) snapshotRef.current = JSON.stringify(now);
         else shown = applyDocument({ ...doc, tabs: view });
-        if (canonicalJson(view) === canonicalJson(doc.tabs)) return shown;
+        if (deepEqualJson(view, doc.tabs)) return shown;
         // The loop already holds this document's revision, so the edits publish on top of it.
         loopRef.current?.localChanged();
         return doc.tabs;

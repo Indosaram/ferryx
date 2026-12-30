@@ -12,7 +12,7 @@
 //! `<spec>` is a JSON object with a `kind` or one of the one-line forms below.
 use std::path::{Component, Path};
 
-use super::signals::{parse_signals, DoneSignal, MAX_COMMAND_TIMEOUT_SECS};
+use super::signals::{compile_cached_regex, parse_signals, DoneSignal, MAX_COMMAND_TIMEOUT_SECS};
 
 /// The separator of a requirement's inline check.
 pub const INLINE_CHECK: &str = "| check:";
@@ -287,7 +287,7 @@ pub fn admit_check(signal: &DoneSignal) -> Result<(), String> {
                 }
             }
             if let Some(pattern) = stdout_regex {
-                regex::Regex::new(pattern)
+                compile_cached_regex(pattern)
                     .map_err(|error| format!("stdout_pattern does not compile: {error}"))?;
             }
             Ok(())
@@ -323,7 +323,7 @@ pub fn admit_check(signal: &DoneSignal) -> Result<(), String> {
                 return Err(format!("http status {status} is not an HTTP status"));
             }
             if let Some(pattern) = body_regex {
-                regex::Regex::new(pattern)
+                compile_cached_regex(pattern)
                     .map_err(|error| format!("http body pattern does not compile: {error}"))?;
             }
             Ok(())
