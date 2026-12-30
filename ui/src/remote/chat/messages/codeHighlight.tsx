@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { memo, useEffect, useMemo, useState } from "react";
 
 import { cn } from "../../../lib/cn";
 
@@ -144,10 +144,10 @@ export const HighlightedCodeLines: React.FC<{
   fenceLanguage: string;
   className?: string;
   testId?: string;
-}> = ({ code, fenceLanguage, className, testId }) => {
+}> = memo(({ code, fenceLanguage, className, testId }) => {
   const [loaded, setLoaded] = useState(() => highlightModule !== undefined);
   // A block too large to highlight never pays for the lazy load.
-  const tooLarge = isCodeBlockTooLarge(code);
+  const tooLarge = useMemo(() => isCodeBlockTooLarge(code), [code]);
   useEffect(() => {
     if (loaded || tooLarge) return;
     let active = true;
@@ -159,15 +159,22 @@ export const HighlightedCodeLines: React.FC<{
     };
   }, [loaded, tooLarge]);
 
-  const result =
-    loaded && !tooLarge
-      ? highlightLinesSync(code, fenceLanguage)
-      : { lines: null, language: null };
+  const result = useMemo(
+    () =>
+      loaded && !tooLarge
+        ? highlightLinesSync(code, fenceLanguage)
+        : { lines: null, language: null },
+    [loaded, tooLarge, code, fenceLanguage],
+  );
+  const fallbackLines = useMemo(
+    () => (result.lines === null ? plainLines(code) : null),
+    [result.lines, code],
+  );
   // Plain code until the grammar arrives: the block never renders empty.
   if (result.lines === null) {
     return (
       <span data-testid={testId ?? "highlighted-code-lines"} data-highlighted="false">
-        {plainLines(code).map((line, index) => (
+        {fallbackLines!.map((line, index) => (
           <PlainLine key={index} line={line} />
         ))}
       </span>
@@ -185,7 +192,7 @@ export const HighlightedCodeLines: React.FC<{
       ))}
     </span>
   );
-};
+});
 
 /** True when a code block is too large to highlight; the plain code renders instead. */
 export function isCodeBlockTooLarge(code: string): boolean {

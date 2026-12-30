@@ -1193,6 +1193,15 @@ export type PersistedLayoutSource = {
   } | undefined>;
 };
 
+export type PublishPersistedLayoutsOptions = {
+  /**
+   * Workspace ids already confirmed to hold a daemon layout at revision > 0 (or seeded).
+   * Entries here skip the fresh-socket `LayoutGet` check on subsequent saves; workspaces that
+   * disappear from the iterable are pruned so re-added workspaces are checked again.
+   */
+  confirmedPublished?: Set<string>;
+};
+
 /**
  * Seeds the daemon with the layout of every local workspace the window is not showing. Only a
  * workspace the daemon holds at revision 0 is written: a newer document may have come from a
@@ -1204,18 +1213,32 @@ export async function publishPersistedLayouts(
   workspaces: Iterable<PersistedLayoutSource>,
   transportFor: (workspaceId: string) => LayoutSyncTransport,
   skipWorkspaceId: string | null,
+  options?: PublishPersistedLayoutsOptions,
 ): Promise<string[]> {
+  const workspaceList = Array.from(workspaces);
+  const confirmedPublished = options?.confirmedPublished;
+  if (confirmedPublished && confirmedPublished.size > 0) {
+    const presentIds = new Set(workspaceList.map((workspace) => workspace.workspaceId));
+    for (const id of confirmedPublished) {
+      if (!presentIds.has(id)) confirmedPublished.delete(id);
+    }
+  }
   // Each workspace is its own document, so the reads and seeds run side by side, a few at a time:
   // each read opens its own daemon connection, so the fan-out stays bounded.
   const outcomes = await mapLimit(
-    Array.from(workspaces),
+    workspaceList,
     PUBLISH_LAYOUT_CONCURRENCY,
     async (workspace): Promise<string | null> => {
       if (workspace.workspaceId === skipWorkspaceId) return null;
       if (workspace.target?.kind === "pairedDaemon") return null;
+      if (confirmedPublished?.has(workspace.workspaceId)) return null;
       const transport = transportFor(workspace.workspaceId);
       const current = await transport.get(null);
-      if (!current || current.revision !== 0) return null;
+      if (!current) return null;
+      if (current.revision !== 0) {
+        confirmedPublished?.add(workspace.workspaceId);
+        return null;
+      }
       const sessions: Record<string, LayoutSyncSession> = {};
       for (const [id, session] of Object.entries(workspace.terminalSessions)) {
         sessions[id] = {
@@ -1257,6 +1280,9 @@ export async function publishPersistedLayouts(
       const { tabs } = mergeLayouts({ base: [], seen: [], mine, theirs: [] });
       if (tabs.length === 0) return null;
       const result = await transport.put(0, tabs);
+      if (!result.conflict || result.layout.revision > 0) {
+        confirmedPublished?.add(workspace.workspaceId);
+      }
       return result.conflict ? null : workspace.workspaceId;
     },
   );
@@ -1413,6 +1439,50 @@ export function canonicalJson(value: unknown): string {
     part && typeof part === "object" && !Array.isArray(part)
       ? Object.fromEntries(Object.entries(part).sort(([a], [b]) => (a < b ? -1 : 1)))
       : part);
+}
+
+/**
+ * Key-order-independent JSON equality matching `canonicalJson(a) === canonicalJson(b)` without
+ * allocating sorted objects or serialized strings, and exiting early on the first mismatch.
+ */
+export function deepEqualJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+    const aNull = a === null || (typeof a === "number" && !Number.isFinite(a));
+    const bNull = b === null || (typeof b === "number" && !Number.isFinite(b));
+    return aNull && bNull;
+  }
+  const aIsArray = Array.isArray(a);
+  if (aIsArray !== Array.isArray(b)) return false;
+  if (aIsArray) {
+    const arrA = a as unknown[];
+    const arrB = b as unknown[];
+    if (arrA.length !== arrB.length) return false;
+    for (let i = 0; i < arrA.length; i++) {
+      const va = arrA[i] === undefined ? null : arrA[i];
+      const vb = arrB[i] === undefined ? null : arrB[i];
+      if (!deepEqualJson(va, vb)) return false;
+    }
+    return true;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  let countA = 0;
+  for (const key in objA) {
+    if (!Object.prototype.hasOwnProperty.call(objA, key)) continue;
+    const va = objA[key];
+    if (va === undefined) continue;
+    countA++;
+    if (!Object.prototype.hasOwnProperty.call(objB, key)) return false;
+    const vb = objB[key];
+    if (vb === undefined || !deepEqualJson(va, vb)) return false;
+  }
+  let countB = 0;
+  for (const key in objB) {
+    if (!Object.prototype.hasOwnProperty.call(objB, key)) continue;
+    if (objB[key] !== undefined) countB++;
+  }
+  return countA === countB;
 }
 
 const MAX_UNANSWERED_PUTS = 8;
@@ -1594,7 +1664,7 @@ function leavesByKey(tabs: readonly SharedTab[]): Map<string, SharedLeaf> {
   return new Map(tabs.flatMap((tab) => paneLeaves(tab.paneTree).map((leaf) => [paneKey(tab.id, leaf.leafId), leaf] as const)));
 }
 
-const same = (left: unknown, right: unknown) => canonicalJson(left) === canonicalJson(right);
+const same = (left: unknown, right: unknown) => deepEqualJson(left, right);
 
 /** A tab only this window can show (Mail, a remote browser, a file outside the workspace). */
 const isWindowOnly = (tab: SharedTab) => !tab.paneTree && !tab.content && tab.kind !== "terminal";

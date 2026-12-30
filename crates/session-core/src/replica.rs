@@ -99,6 +99,21 @@ impl Replica {
         }
     }
 
+    pub fn from_body_owned(b: SBody) -> Self {
+        Replica {
+            cols: b.cols,
+            rows: b.rows,
+            screen: b.screen,
+            cursor: b.cursor,
+            modes: b.modes,
+            palette: b.palette,
+            title: b.title,
+            hyperlinks: b.hyperlinks.into_iter().map(|h| (h.id, h.uri)).collect(),
+            scrollback: b.scrollback.into(),
+            exit_info: b.exit_info,
+        }
+    }
+
     pub fn to_body(&self) -> SBody {
         SBody {
             cols: self.cols,
@@ -132,6 +147,9 @@ impl Replica {
     }
 
     pub fn prune_hyperlinks(&mut self) {
+        if self.hyperlinks.is_empty() {
+            return;
+        }
         let keep = self.referenced_links();
         self.hyperlinks.retain(|id, _| keep.contains(id));
     }
@@ -186,7 +204,14 @@ impl Replica {
         if let Some(e) = &d.exit_info {
             self.exit_info = Some(e.clone());
         }
-        self.prune_hyperlinks();
+        if !self.hyperlinks.is_empty()
+            && (d.size.is_some()
+                || !d.dirty_rows.is_empty()
+                || d.scrollback_evicted_before.is_some()
+                || !d.hyperlinks_added.is_empty())
+        {
+            self.prune_hyperlinks();
+        }
         d.ui_events.clone()
     }
 
@@ -274,31 +299,39 @@ pub fn diff(
     base: u64,
     new: u64,
 ) -> Result<Delta, DiffError> {
-    let scroll_common = prev
-        .scrollback
-        .iter()
-        .filter(|(id, _)| next.first_line_id().is_some_and(|f| *id >= f));
-    let next_by_id: BTreeMap<u64, &RowData> =
-        next.scrollback.iter().map(|(id, r)| (*id, r)).collect();
-    for (id, row) in scroll_common {
-        match next_by_id.get(id) {
-            Some(r) if *r == row => {}
-            _ => return Err(DiffError::ScrollbackRewritten),
-        }
-    }
     let prev_last = prev.last_line_id();
-    let appended: Vec<(u64, RowData)> = next
-        .scrollback
-        .iter()
-        .filter(|(id, _)| prev_last.map_or(true, |l| *id > l))
-        .cloned()
-        .collect();
-    if let (Some(pl), Some(nf)) = (prev_last, next.first_line_id()) {
-        if nf <= pl && !prev.scrollback.iter().any(|(id, _)| *id == nf) {
+    let next_first = next.first_line_id();
+    if let Some(nf) = next_first {
+        let prev_start = prev.scrollback.partition_point(|(id, _)| *id < nf);
+        if prev_last.is_some_and(|pl| nf <= pl)
+            && !prev
+                .scrollback
+                .get(prev_start)
+                .is_some_and(|(id, _)| *id == nf)
+        {
             return Err(DiffError::ScrollbackRewritten);
         }
+        let mut next_iter = next.scrollback.iter().peekable();
+        for (pid, prow) in prev.scrollback.range(prev_start..) {
+            while next_iter.peek().is_some_and(|(nid, _)| *nid < *pid) {
+                next_iter.next();
+            }
+            match next_iter.peek() {
+                Some((nid, nrow)) if *nid == *pid && *nrow == *prow => {
+                    next_iter.next();
+                }
+                _ => return Err(DiffError::ScrollbackRewritten),
+            }
+        }
     }
-    let evicted_before = match (prev.first_line_id(), next.first_line_id()) {
+    let appended: Vec<(u64, RowData)> = match prev_last {
+        Some(pl) => {
+            let start = next.scrollback.partition_point(|(id, _)| *id <= pl);
+            next.scrollback.range(start..).cloned().collect()
+        }
+        None => next.scrollback.iter().cloned().collect(),
+    };
+    let evicted_before = match (prev.first_line_id(), next_first) {
         (Some(pf), Some(nf)) if nf > pf => Some(nf),
         (Some(_), None) => Some(
             prev_last
@@ -992,5 +1025,209 @@ mod tests {
         assert_eq!(merge_owned(std::iter::empty()), None);
         assert_eq!(merge_owned(vec![d1.clone()]), merge(&[d1.clone()]));
         assert_eq!(merge_owned(vec![d1.clone(), d2.clone()]), merge(&[d1, d2]));
+    }
+
+    #[test]
+    fn from_body_owned_matches_from_body() {
+        let mut r = Replica::new(4, 2);
+        r.screen[0] = sample_row(false);
+        r.screen[1] = sample_row(true);
+        r.title = "owned-test".to_owned();
+        r.hyperlinks.insert(7, "https://example.com/7".to_owned());
+        r.scrollback.push_back((1, sample_row(false)));
+        r.scrollback.push_back((2, sample_row(true)));
+        r.exit_info = Some(ExitInfo {
+            exit_code: Some(0),
+            posix_signal: None,
+        });
+        let body = r.to_body();
+        assert_eq!(
+            Replica::from_body_owned(body.clone()),
+            Replica::from_body(&body)
+        );
+    }
+
+    #[test]
+    fn diff_two_pointer_matches_all_scrollback_edge_and_bad_conditions() {
+        let row_a = sample_row(false);
+        let row_b = sample_row(true);
+        let row_c = blank_row(3);
+
+        // 1. Normal partial eviction + append round-trips via apply_delta.
+        let mut prev = Replica::new(3, 2);
+        prev.scrollback.push_back((1, row_a.clone()));
+        prev.scrollback.push_back((2, row_b.clone()));
+        prev.scrollback.push_back((3, row_c.clone()));
+        let mut next = prev.clone();
+        next.scrollback.pop_front();
+        next.scrollback.push_back((4, row_a.clone()));
+        next.scrollback.push_back((5, row_b.clone()));
+
+        let delta = diff(&prev, &next, 1, 10, 11).unwrap();
+        assert_eq!(delta.scrollback_evicted_before, Some(2));
+        assert_eq!(
+            delta.scrollback_appended,
+            vec![(4, row_a.clone()), (5, row_b.clone())]
+        );
+        let mut applied = prev.clone();
+        applied.apply_delta(&delta);
+        assert_eq!(applied, next);
+
+        // 2. Rewritten row in common range -> ScrollbackRewritten.
+        let mut rewritten = prev.clone();
+        rewritten.scrollback[1].1 = row_c.clone();
+        assert_eq!(
+            diff(&prev, &rewritten, 1, 10, 11),
+            Err(DiffError::ScrollbackRewritten)
+        );
+
+        // 3. Deleted row in middle -> ScrollbackRewritten.
+        let mut deleted_mid = prev.clone();
+        deleted_mid.scrollback.remove(1);
+        assert_eq!(
+            diff(&prev, &deleted_mid, 1, 10, 11),
+            Err(DiffError::ScrollbackRewritten)
+        );
+
+        // 4. nf <= pl where nf is not in prev -> ScrollbackRewritten.
+        let mut sparse_prev = Replica::new(3, 2);
+        sparse_prev.scrollback.push_back((10, row_a.clone()));
+        sparse_prev.scrollback.push_back((20, row_b.clone()));
+        let mut bad_nf = Replica::new(3, 2);
+        bad_nf.scrollback.push_back((15, row_c.clone()));
+        bad_nf.scrollback.push_back((20, row_b.clone()));
+        assert_eq!(
+            diff(&sparse_prev, &bad_nf, 1, 10, 11),
+            Err(DiffError::ScrollbackRewritten)
+        );
+
+        // 5. Complete eviction + disjoint new lines (nf > pl) -> Ok.
+        let mut disjoint_next = Replica::new(3, 2);
+        disjoint_next.scrollback.push_back((10, row_a.clone()));
+        let delta = diff(&prev, &disjoint_next, 1, 10, 11).unwrap();
+        assert_eq!(delta.scrollback_evicted_before, Some(10));
+        assert_eq!(delta.scrollback_appended, vec![(10, row_a.clone())]);
+
+        // 6. Evicted to empty -> Ok.
+        let empty_next = Replica::new(3, 2);
+        let delta = diff(&prev, &empty_next, 1, 10, 11).unwrap();
+        assert_eq!(delta.scrollback_evicted_before, Some(4));
+        assert!(delta.scrollback_appended.is_empty());
+    }
+
+    #[test]
+    fn apply_delta_prunes_hyperlinks_only_when_necessary_and_always_when_unreferenced() {
+        let mut r = Replica::new(3, 2);
+        r.screen[0] = sample_row(false); // references hyperlink_id 7
+        r.hyperlinks
+            .insert(7, "https://example.com/live".to_owned());
+
+        // Cursor-only delta keeps live hyperlink without scanning.
+        let cursor_delta = Delta {
+            subscription_id: 1,
+            base_revision: 1,
+            new_revision: 2,
+            size: None,
+            cursor: Some(Cursor {
+                row: 1,
+                col: 1,
+                style: CursorStyle::Bar,
+                blinking: false,
+                visible: true,
+            }),
+            modes: None,
+            palette: None,
+            title: None,
+            dirty_rows: Vec::new(),
+            hyperlinks_added: Vec::new(),
+            scrollback_appended: Vec::new(),
+            scrollback_evicted_before: None,
+            exit_info: None,
+            ui_events: Vec::new(),
+        };
+        r.apply_delta(&cursor_delta);
+        assert!(r.hyperlinks.contains_key(&7));
+
+        // Unreferenced hyperlink added in delta is still pruned.
+        let orphan_link_delta = Delta {
+            base_revision: 2,
+            new_revision: 3,
+            hyperlinks_added: vec![Hyperlink {
+                id: 99,
+                uri: "https://example.com/orphan".to_owned(),
+            }],
+            ..cursor_delta.clone()
+        };
+        r.apply_delta(&orphan_link_delta);
+        assert!(r.hyperlinks.contains_key(&7));
+        assert!(!r.hyperlinks.contains_key(&99));
+
+        // Overwriting screen row 0 removes the last reference to hyperlink 7 -> pruned.
+        let clear_row_delta = Delta {
+            base_revision: 3,
+            new_revision: 4,
+            dirty_rows: vec![(0, blank_row(3))],
+            ..cursor_delta
+        };
+        r.apply_delta(&clear_row_delta);
+        assert!(r.hyperlinks.is_empty());
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_replica_hotpaths() {
+        let mut prev = Replica::new(80, 24);
+        let row = blank_row(80);
+        for id in 1..=50_000u64 {
+            prev.scrollback.push_back((id, row.clone()));
+        }
+        let cursor_delta = Delta {
+            subscription_id: 1,
+            base_revision: 1,
+            new_revision: 2,
+            size: None,
+            cursor: Some(Cursor {
+                row: 5,
+                col: 10,
+                style: CursorStyle::Block,
+                blinking: false,
+                visible: true,
+            }),
+            modes: None,
+            palette: None,
+            title: None,
+            dirty_rows: Vec::new(),
+            hyperlinks_added: Vec::new(),
+            scrollback_appended: Vec::new(),
+            scrollback_evicted_before: None,
+            exit_info: None,
+            ui_events: Vec::new(),
+        };
+
+        let iters = 200u32;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            prev.apply_delta(&cursor_delta);
+        }
+        let apply_us = t0.elapsed().as_micros() as f64 / iters as f64;
+
+        let mut next = prev.clone();
+        for id in 50_001..=50_005u64 {
+            next.scrollback.push_back((id, row.clone()));
+        }
+        let t1 = std::time::Instant::now();
+        let d = diff(&prev, &next, 1, 1, 2).unwrap();
+        let diff_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(d.scrollback_appended.len(), 5);
+
+        let body = next.to_body();
+        let t2 = std::time::Instant::now();
+        let owned = Replica::from_body_owned(body);
+        let _digest = owned.state_digest();
+        let install_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "10WH_BENCH session_core_replica apply_delta_us={apply_us:.2} diff_50k_ms={diff_ms:.2} install_owned_digest_ms={install_ms:.2}"
+        );
     }
 }

@@ -1,5 +1,5 @@
 import { useDndMonitor } from "@dnd-kit/core";
-import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type HTMLAttributes, type ReactNode, type RefObject } from "react";
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type HTMLAttributes, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import type { HostPlatform } from "../../lib/platform";
 import type { HostConnectivity } from "../../lib/types";
@@ -69,9 +69,43 @@ function scheduleSidebarHoverPreload(id: string, onPreload: SidebarHoverPreload)
   preloadSlot = slot;
 }
 
+type OpenIdStore = {
+  get: () => string | undefined;
+  set: (next: string | undefined) => void;
+  subscribe: (listener: () => void) => () => void;
+};
+
+function createOpenIdStore(): OpenIdStore {
+  let current: string | undefined = undefined;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => current,
+    set(next) {
+      if (current === next) return;
+      current = next;
+      for (const listener of listeners) listener();
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
+const NOOP_SUBSCRIBE = () => () => {};
+const NOOP_ENTER = () => undefined;
+const NOOP_PRELOAD = () => undefined;
+const DISABLED_OPEN_ID_STORE: OpenIdStore = {
+  get: () => undefined,
+  set: () => undefined,
+  subscribe: NOOP_SUBSCRIBE,
+};
+
 type OpenCard = { id: string; trigger: HTMLElement; boundary: HTMLElement; payload: SidebarHoverCardPayload };
 type CardContext = {
-  openId?: string;
+  openIdStore: OpenIdStore;
   tooltipId: string;
   keyboard: RefObject<boolean | null>;
   enter: (id: string, trigger: HTMLElement, payload: SidebarHoverCardPayload, immediate: boolean) => void;
@@ -85,13 +119,26 @@ export function SidebarHoverCardProvider({ children, disabled = false }: { child
   const outer = useContext(Context);
   const dismiss = outer?.dismiss;
   useEffect(() => { if (disabled) dismiss?.(); }, [disabled, dismiss]);
-  return outer ? <Context.Provider value={disabled ? { ...outer, openId: undefined, enter: () => undefined, preload: () => undefined } : outer}>{children}</Context.Provider> : (
+  const disabledOuter = useMemo<CardContext | null>(
+    () =>
+      outer
+        ? {
+            ...outer,
+            openIdStore: DISABLED_OPEN_ID_STORE,
+            enter: NOOP_ENTER,
+            preload: NOOP_PRELOAD,
+          }
+        : null,
+    [outer],
+  );
+  return outer ? <Context.Provider value={disabled ? disabledOuter : outer}>{children}</Context.Provider> : (
     <HoverCardRoot disabled={disabled}>{children}</HoverCardRoot>
   );
 }
 
 function HoverCardRoot({ children, disabled }: { children: ReactNode; disabled: boolean }) {
   const tooltipId = useId();
+  const openIdStore = useMemo(() => createOpenIdStore(), []);
   const [card, setCard] = useState<OpenCard | null>(null);
   const current = useRef<OpenCard | null>(null);
   const pending = useRef<string | null>(null);
@@ -114,8 +161,9 @@ function HoverCardRoot({ children, disabled }: { children: ReactNode; disabled: 
     pending.current = null;
     warmUntil.current = warm && current.current ? Date.now() + 400 : 0;
     current.current = null;
+    openIdStore.set(undefined);
     setCard(null);
-  }, []);
+  }, [openIdStore]);
   const enter = useCallback((id: string, trigger: HTMLElement, payload: SidebarHoverCardPayload, immediate: boolean) => {
     if (disabledRef.current || dragging.current) return;
     const boundary = trigger.closest<HTMLElement>('[data-sidebar-boundary="true"]');
@@ -137,11 +185,12 @@ function HoverCardRoot({ children, disabled }: { children: ReactNode; disabled: 
       if (!trigger.isConnected || disabledRef.current || dragging.current) return;
       const next = { id, trigger, boundary, payload };
       current.current = next;
+      openIdStore.set(id);
       setCard(next);
     };
     if (immediate || warm) open();
     else timer.current = setTimeout(open, 400);
-  }, [dismiss]);
+  }, [dismiss, openIdStore]);
   const preload = useCallback((id: string, onPreload: SidebarHoverPreload) => {
     if (disabledRef.current || dragging.current) return;
     scheduleSidebarHoverPreload(id, onPreload);
@@ -190,7 +239,7 @@ function HoverCardRoot({ children, disabled }: { children: ReactNode; disabled: 
     const top = Math.max(8, Math.min(preferredTop, Math.max(8, window.innerHeight - 8 - cardHeight)));
     setPosition({ left, top, width });
   }, [card]);
-  const value = useMemo(() => ({ openId: card?.id, tooltipId, keyboard, enter, dismiss, preload, setDragging }), [card?.id, tooltipId, enter, dismiss, preload, setDragging]);
+  const value = useMemo(() => ({ openIdStore, tooltipId, keyboard, enter, dismiss, preload, setDragging }), [openIdStore, tooltipId, enter, dismiss, preload, setDragging]);
   const connectivity = card?.payload.hostConnectivity;
   return <Context.Provider value={value}>
     {children}
@@ -218,6 +267,12 @@ export function useSidebarHoverCardTrigger({ id, payload, disabled = false, onPr
 }): HTMLAttributes<HTMLElement> {
   const context = useContext(Context);
   const dismiss = context?.dismiss;
+  const subscribe = context && !disabled ? context.openIdStore.subscribe : NOOP_SUBSCRIBE;
+  const isOpen = useSyncExternalStore(
+    subscribe,
+    () => (context && !disabled ? context.openIdStore.get() === id : false),
+    () => false,
+  );
   useEffect(() => () => {
     dismiss?.(id);
     releaseSidebarHoverPreload(id);
@@ -229,7 +284,7 @@ export function useSidebarHoverCardTrigger({ id, payload, disabled = false, onPr
   }, [disabled, dismiss, id]);
   if (!context || disabled) return {};
   return {
-    "aria-describedby": context.openId === id ? context.tooltipId : undefined,
+    "aria-describedby": isOpen ? context.tooltipId : undefined,
     onPointerEnter: (event) => {
       if (event.pointerType === "touch") return;
       context.enter(id, event.currentTarget, payload, false);

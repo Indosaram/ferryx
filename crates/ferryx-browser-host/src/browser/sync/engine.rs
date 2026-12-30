@@ -10,7 +10,7 @@
 //!
 //! Deletes are explicit tombstones; a record missing locally is never taken as deleted.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::Serialize;
@@ -38,6 +38,9 @@ const FEED_PAGE: usize = 500;
 const MAX_ATTEMPTS: usize = 4;
 /// Upload batches stay under this many plaintext bytes (the server caps the request body).
 const MAX_BATCH_BYTES: usize = 1_500_000;
+/// Safety lookback subtracted from `last_sync_at` for steady-state incremental history export
+/// so same-millisecond writes or small clock adjustments are never missed.
+const INCREMENTAL_HISTORY_LOOKBACK_MS: i64 = 5_000;
 
 fn hash(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
@@ -203,18 +206,24 @@ pub fn sync_once(ctx: &SyncContext) -> Result<SyncReport, SyncError> {
         if let Some(shared) = &ctx.shared {
             sync_legacy_tabs_from_shared(shared.as_ref(), &state, &config)?;
         }
+        let incremental_history = attempt == 1
+            && applied.stale_outbound.is_none()
+            && config.last_sync_at.is_some()
+            && !report.history_changed;
         match push(
             ctx,
             &state,
             &config,
             &key,
             applied.stale_outbound.as_ref(),
+            incremental_history,
             &mut report,
         ) {
             Ok(()) => break,
             Err(WriteFailure::Conflict(conflicts)) if attempt < MAX_ATTEMPTS => {
                 report.conflicts_retried += 1;
                 let now = now_ms();
+                let mut legacy_conflicts = Vec::new();
                 for (collection, id, version) in conflicts {
                     if is_daemon_collection(&collection) {
                         if let Some(shared) = &ctx.shared {
@@ -222,8 +231,9 @@ pub fn sync_once(ctx: &SyncContext) -> Result<SyncReport, SyncError> {
                             continue;
                         }
                     }
-                    state.set_mirror(&collection, &id, version, "")?;
+                    legacy_conflicts.push((collection, id, version, String::new()));
                 }
+                state.set_mirrors_batch(&legacy_conflicts, None)?;
             }
             Err(WriteFailure::Conflict(_)) => return Err(SyncError::Conflict),
             Err(WriteFailure::Other(error)) => return Err(error),
@@ -367,16 +377,11 @@ fn commit_pulled(
     mirrors: Vec<MirrorEntry>,
     cursor: i64,
 ) -> Result<(), SyncError> {
-    for entry in mirrors {
-        state.set_mirror(&entry.collection, &entry.id, entry.version, &entry.hash)?;
-    }
-    let mut config = state.config()?;
-    let next_cursor = cursor.max(config.cursor);
-    if next_cursor != config.cursor {
-        config.cursor = next_cursor;
-        state.set_config(&config)?;
-    }
-    Ok(())
+    let batch: Vec<(String, String, i64, String)> = mirrors
+        .into_iter()
+        .map(|entry| (entry.collection, entry.id, entry.version, entry.hash))
+        .collect();
+    state.set_mirrors_batch(&batch, Some(cursor))
 }
 
 /// Decrypts and parses one change, queuing it for the merge and its mirror entry for commit.
@@ -724,6 +729,7 @@ fn local_legacy_records(
     ctx: &SyncContext,
     state: &SyncState,
     config: &SyncConfig,
+    incremental_history: bool,
 ) -> Result<Vec<(String, String, Vec<u8>)>, SyncError> {
     let me = config.device_id.as_str();
     let mut out = Vec::new();
@@ -735,13 +741,25 @@ fn local_legacy_records(
         out.push((BOOKMARKS.to_string(), id, encode(&record)?));
     }
     let since = now_ms().saturating_sub(HISTORY_RETENTION_MS);
+    let updated_since = incremental_history.then_some(config.last_sync_at).flatten();
     let (urls, ranges) = ctx
         .library
         .with_history(|history| {
-            Ok((
-                history.sync_export(since, HISTORY_UPLOAD_LIMIT)?,
-                history.cleared_ranges(since)?,
-            ))
+            let use_delta = match updated_since {
+                Some(last_sync_at) => history
+                    .last_import_at()?
+                    .map_or(true, |imported_at| imported_at < last_sync_at),
+                None => false,
+            };
+            let urls = match (use_delta, updated_since) {
+                (true, Some(last_sync_at)) => history.sync_export_updated_since(
+                    since,
+                    last_sync_at.saturating_sub(INCREMENTAL_HISTORY_LOOKBACK_MS),
+                    HISTORY_UPLOAD_LIMIT,
+                )?,
+                _ => history.sync_export(since, HISTORY_UPLOAD_LIMIT)?,
+            };
+            Ok((urls, history.cleared_ranges(since)?))
         })
         .map_err(SyncError::local)?;
     for url in urls {
@@ -870,14 +888,25 @@ fn push(
     config: &SyncConfig,
     key: &SyncKey,
     stale_outbound: Option<&SharedSyncBatch>,
+    incremental_history: bool,
     report: &mut SyncReport,
 ) -> Result<(), WriteFailure> {
     let mut pending: Vec<(SyncWrite, String)> = Vec::new();
-    for (collection, id, plaintext) in local_legacy_records(ctx, state, config)? {
+    let mut mirror_maps: HashMap<String, HashMap<String, (i64, String)>> = HashMap::new();
+    for (collection, id, plaintext) in
+        local_legacy_records(ctx, state, config, incremental_history)?
+    {
         let digest = hash(&plaintext);
-        let (version, known) = state
-            .mirror(&collection, &id)?
-            .unwrap_or((0, String::new()));
+        let mirrors = match mirror_maps.entry(collection.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(state.load_mirror_map(&collection)?)
+            }
+        };
+        let (version, known) = mirrors
+            .get(&id)
+            .map(|(version, hash)| (*version, hash.as_str()))
+            .unwrap_or((0, ""));
         if known == digest {
             continue;
         }
@@ -968,6 +997,7 @@ fn write_all(
         };
         let result = ctx.server.write(key_id, &request)?;
         let now = now_ms();
+        let mut legacy_mirrors = Vec::new();
         for written in result.written {
             let digest = digests
                 .get(&(written.collection.clone(), written.id.clone()))
@@ -986,9 +1016,10 @@ fn write_all(
                     continue;
                 }
             }
-            state.set_mirror(&written.collection, &written.id, written.version, &digest)?;
+            legacy_mirrors.push((written.collection, written.id, written.version, digest));
             report.uploaded += 1;
         }
+        state.set_mirrors_batch(&legacy_mirrors, None)?;
     }
     Ok(())
 }
@@ -1058,9 +1089,11 @@ fn share_key(
     match write_all(ctx, state, &config.key_id, pending, report) {
         Ok(()) => report.keys_shared = report.uploaded - before,
         Err(WriteFailure::Conflict(conflicts)) => {
-            for (collection, id, version) in conflicts {
-                let _ = state.set_mirror(&collection, &id, version, "");
-            }
+            let batch: Vec<(String, String, i64, String)> = conflicts
+                .into_iter()
+                .map(|(collection, id, version)| (collection, id, version, String::new()))
+                .collect();
+            let _ = state.set_mirrors_batch(&batch, None);
             report.key_share_error =
                 Some("a sealed key changed on the server; retrying next cycle".into());
         }
@@ -1496,5 +1529,173 @@ mod tests {
             .unwrap()
             .tabs
             .contains_key("tab-crash-test"));
+    }
+
+    #[test]
+    fn incremental_history_push_converges_on_visits_deletes_and_historical_imports() {
+        use std::sync::Mutex;
+
+        use crate::browser::library::history::{history_guid, ImportedVisit};
+        use ferryx_remote_core::browser_sync::SyncWritten;
+
+        struct RecordingServer {
+            account_id: String,
+            key_id: String,
+            written_ids: Mutex<Vec<String>>,
+            versions: Mutex<HashMap<(String, String), i64>>,
+        }
+
+        impl SyncServer for RecordingServer {
+            fn meta(&self) -> Result<SyncMeta, SyncError> {
+                Ok(SyncMeta {
+                    account_id: self.account_id.clone(),
+                    key_id: Some(self.key_id.clone()),
+                    cursor: 0,
+                    used_bytes: 0,
+                    record_count: 0,
+                    quota_bytes: 1_000_000,
+                    quota_records: 10_000,
+                    devices: Vec::new(),
+                    features: Vec::new(),
+                })
+            }
+            fn put_key(
+                &self,
+                _expected_key_id: Option<&str>,
+                _key_id: &str,
+            ) -> Result<SyncMeta, SyncError> {
+                unreachable!()
+            }
+            fn put_device(&self, _device_id: &str, _name: &str) -> Result<(), SyncError> {
+                Ok(())
+            }
+            fn delete_device(&self, _device_id: &str) -> Result<(), SyncError> {
+                unreachable!()
+            }
+            fn delete_all(&self) -> Result<(), SyncError> {
+                unreachable!()
+            }
+            fn changes(&self, since: i64, _limit: usize) -> Result<SyncChanges, SyncError> {
+                Ok(SyncChanges {
+                    changes: Vec::new(),
+                    cursor: since,
+                    more: false,
+                })
+            }
+            fn record(
+                &self,
+                _collection: &str,
+                _id: &str,
+            ) -> Result<Option<SyncChange>, SyncError> {
+                Ok(None)
+            }
+            fn write(
+                &self,
+                _key_id: &str,
+                batch: &SyncWriteBatch,
+            ) -> Result<SyncWriteResult, WriteFailure> {
+                let mut written = Vec::with_capacity(batch.records.len());
+                let mut versions = self.versions.lock().unwrap();
+                let mut log = self.written_ids.lock().unwrap();
+                for rec in &batch.records {
+                    let v = versions
+                        .entry((rec.collection.clone(), rec.id.clone()))
+                        .and_modify(|ver| *ver += 1)
+                        .or_insert(1);
+                    log.push(rec.id.clone());
+                    written.push(SyncWritten {
+                        collection: rec.collection.clone(),
+                        id: rec.id.clone(),
+                        version: *v,
+                        seq: *v,
+                    });
+                }
+                Ok(SyncWriteResult { cursor: 0, written })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = SyncKey::generate();
+        let key_id = key.key_id();
+        let account_id = "acct-inc".to_string();
+        let state = SyncState::open(&SyncState::default_path(dir.path())).unwrap();
+        state
+            .set_config(&SyncConfig {
+                enabled: true,
+                account_id: account_id.clone(),
+                account_origin: "https://account.test".into(),
+                key_id: key_id.clone(),
+                cursor: 0,
+                device_id: "local-dev".into(),
+                device_name: "Local".into(),
+                last_sync_at: None,
+            })
+            .unwrap();
+
+        let server = Arc::new(RecordingServer {
+            account_id,
+            key_id,
+            written_ids: Mutex::new(Vec::new()),
+            versions: Mutex::new(HashMap::new()),
+        });
+        let library = Arc::new(BrowserLibrary::new(dir.path()));
+        let now = now_ms();
+        library
+            .with_history(|history| {
+                history.record_visit("https://initial.example/", Some("Init"), now, false)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let ctx = SyncContext {
+            data_dir: dir.path().to_path_buf(),
+            library: library.clone(),
+            server: server.clone(),
+            broker: Arc::new(NoopBroker),
+            key_slot: Arc::new(FixedKeySlot(key)),
+            shared: None,
+        };
+
+        // Initial sync uploads the initial URL and sets `last_sync_at`.
+        let r1 = sync_once(&ctx).unwrap();
+        assert_eq!(r1.uploaded, 1);
+        assert!(state.config().unwrap().last_sync_at.is_some());
+
+        // Steady-state cycle with no changes uploads nothing.
+        let r2 = sync_once(&ctx).unwrap();
+        assert_eq!(r2.uploaded, 0);
+
+        // New visit + delete during steady-state incremental push both upload.
+        library
+            .with_history(|history| {
+                history.record_visit("https://delta.example/", Some("Delta"), now_ms(), false)?;
+                history.delete_url("https://initial.example/")?;
+                Ok(())
+            })
+            .unwrap();
+        let r3 = sync_once(&ctx).unwrap();
+        assert_eq!(r3.uploaded, 2);
+
+        // Importing a historical visit (10 days old) after `last_sync_at` triggers full-export
+        // fallback via `last_import_at` so the historical visit is still uploaded.
+        let ten_days_ago = now_ms().saturating_sub(10 * 86_400_000);
+        library
+            .with_history(|history| {
+                history.import_new(&[ImportedVisit {
+                    url: "https://imported-old.example/".into(),
+                    title: Some("Imported Old".into()),
+                    visited_at: ten_days_ago,
+                    visit_count: 1,
+                }])?;
+                Ok(())
+            })
+            .unwrap();
+        let r4 = sync_once(&ctx).unwrap();
+        assert_eq!(r4.uploaded, 1);
+        assert!(server
+            .written_ids
+            .lock()
+            .unwrap()
+            .contains(&history_guid("https://imported-old.example/")));
     }
 }

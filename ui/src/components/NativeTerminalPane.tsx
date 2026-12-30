@@ -712,7 +712,14 @@ function isCoalescablePrintableText(input: NativeTerminalInput): input is { read
     !/[\u0000-\u001f\u007f]/.test(input.text);
 }
 
+let wheelCoalescingForTest: boolean | null = null;
+
+export function setNativeTerminalWheelCoalescingForTest(enabled: boolean | null): void {
+  wheelCoalescingForTest = enabled;
+}
+
 export function resetNativeTerminalPaneForTest(): void {
+  wheelCoalescingForTest = null;
   sessionInputRecoveries.clear();
   mountedNativeTerminalSessionCounts.clear();
   lastFocusedNativeTerminalSessionId = null;
@@ -934,9 +941,35 @@ export function NativeTerminalPane({
   const remoteGeneration = session?.remoteGeneration ?? null;
   const remoteConnectionState = session?.remoteConnectionState ?? null;
   const wheelPixelRemainderRef = useRef(0);
+  type PendingWheelBatch = {
+    sessionId: string;
+    generation: number | null;
+    rows: number;
+    clientX: number;
+    clientY: number;
+    modifiers: {
+      shift: boolean;
+      ctrl: boolean;
+      alt: boolean;
+      superKey: boolean;
+      capsLock: boolean;
+      numLock: boolean;
+    };
+  };
+  const pendingWheelRef = useRef<PendingWheelBatch | null>(null);
+  const wheelRafRef = useRef<number | null>(null);
+  const cancelPendingWheel = useCallback(() => {
+    if (wheelRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(wheelRafRef.current);
+    }
+    wheelRafRef.current = null;
+    pendingWheelRef.current = null;
+  }, []);
   useLayoutEffect(() => {
     wheelPixelRemainderRef.current = 0;
-  }, [bindingKey, paneIdentity, remoteGeneration, visible]);
+    cancelPendingWheel();
+  }, [bindingKey, paneIdentity, remoteGeneration, visible, cancelPendingWheel]);
+  useEffect(() => cancelPendingWheel, [cancelPendingWheel]);
   const quarantinedBindingRef = useRef<{ readonly sessionId: string; readonly bindingKey: string } | null>(null);
   useEffect(() => {
     if (quarantinedBindingRef.current && quarantinedBindingRef.current.bindingKey !== bindingKey) {
@@ -5040,39 +5073,106 @@ export function NativeTerminalPane({
         // rows rather than wrapping or replaying them on a later wheel event.
         const rows = Math.max(-32768, Math.min(32767, deltaRows));
         if (rows === 0) return;
-        const viewport = viewportRef.current;
-        if (!viewport) return;
-        const rect = viewport.getBoundingClientRect();
         const generation = isRemoteWorkspaceId(session?.workspaceId) ? session?.remoteGeneration ?? null : null;
-        const wheelPayload = {
-          position: { x: event.clientX - rect.left, y: event.clientY - rect.top },
-          modifiers: {
-            shift: event.shiftKey,
-            ctrl: event.ctrlKey,
-            alt: event.altKey,
-            superKey: event.metaKey,
-            capsLock: event.getModifierState("CapsLock"),
-            numLock: event.getModifierState("NumLock"),
-          },
+        const modifiers = {
+          shift: event.shiftKey,
+          ctrl: event.ctrlKey,
+          alt: event.altKey,
+          superKey: event.metaKey,
+          capsLock: event.getModifierState("CapsLock"),
+          numLock: event.getModifierState("NumLock"),
         };
 
-        void terminalInputQueue.enqueue(targetSessionId, generation, 32, () =>
-          invoke("cmd_native_terminal_scroll", {
-            sessionId: targetSessionId,
-            behavior: { type: "delta", rows },
-            wheel: wheelPayload,
-            ...(generation != null ? { generation } : {}),
-          }),
-          undefined,
-          "wheel",
-          undefined,
-          { pointer: true },
-        )
-          .then(refreshScrollbar)
-          .catch((error: unknown) => {
-            if (error instanceof NativeTerminalStaleGenerationError) return;
-            reportNativeTerminalIpcFailure("cmd_native_terminal_scroll", error);
-          });
+        const dispatchWheelBatch = (batch: PendingWheelBatch) => {
+          const clampedRows = Math.max(-32768, Math.min(32767, batch.rows));
+          if (clampedRows === 0) return;
+          const viewport = viewportRef.current;
+          if (!viewport) return;
+          const rect = viewport.getBoundingClientRect();
+          const wheelPayload = {
+            position: { x: batch.clientX - rect.left, y: batch.clientY - rect.top },
+            modifiers: batch.modifiers,
+          };
+
+          void terminalInputQueue.enqueue(batch.sessionId, batch.generation, 32, () =>
+            invoke("cmd_native_terminal_scroll", {
+              sessionId: batch.sessionId,
+              behavior: { type: "delta", rows: clampedRows },
+              wheel: wheelPayload,
+              ...(batch.generation != null ? { generation: batch.generation } : {}),
+            }),
+            undefined,
+            "wheel",
+            undefined,
+            { pointer: true },
+          )
+            .then(refreshScrollbar)
+            .catch((error: unknown) => {
+              if (error instanceof NativeTerminalStaleGenerationError) return;
+              reportNativeTerminalIpcFailure("cmd_native_terminal_scroll", error);
+            });
+        };
+
+        // Coalesce high-polling trusted user wheel bursts (120Hz–1000Hz) to 1 reflow + 1 scroll IPC per rAF,
+        // flushing immediately when modifier keys or target session/generation change mid-frame.
+        if ((wheelCoalescingForTest ?? event.nativeEvent.isTrusted) && typeof requestAnimationFrame === "function") {
+          const flushPending = () => {
+            if (wheelRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+              cancelAnimationFrame(wheelRafRef.current);
+            }
+            wheelRafRef.current = null;
+            const pending = pendingWheelRef.current;
+            pendingWheelRef.current = null;
+            if (pending) dispatchWheelBatch(pending);
+          };
+          const existing = pendingWheelRef.current;
+          if (
+            existing &&
+            (existing.sessionId !== targetSessionId ||
+              existing.generation !== generation ||
+              existing.modifiers.shift !== modifiers.shift ||
+              existing.modifiers.ctrl !== modifiers.ctrl ||
+              existing.modifiers.alt !== modifiers.alt ||
+              existing.modifiers.superKey !== modifiers.superKey ||
+              existing.modifiers.capsLock !== modifiers.capsLock ||
+              existing.modifiers.numLock !== modifiers.numLock)
+          ) {
+            flushPending();
+          }
+          const current = pendingWheelRef.current;
+          if (current) {
+            current.rows = Math.max(-32768, Math.min(32767, current.rows + rows));
+            current.clientX = event.clientX;
+            current.clientY = event.clientY;
+          } else {
+            pendingWheelRef.current = {
+              sessionId: targetSessionId,
+              generation,
+              rows,
+              clientX: event.clientX,
+              clientY: event.clientY,
+              modifiers,
+            };
+          }
+          if (wheelRafRef.current === null) {
+            wheelRafRef.current = requestAnimationFrame(() => {
+              wheelRafRef.current = null;
+              const pending = pendingWheelRef.current;
+              pendingWheelRef.current = null;
+              if (pending) dispatchWheelBatch(pending);
+            });
+          }
+          return;
+        }
+
+        dispatchWheelBatch({
+          sessionId: targetSessionId,
+          generation,
+          rows,
+          clientX: event.clientX,
+          clientY: event.clientY,
+          modifiers,
+        });
       }}
     >
       {isCmdHeld && linkHover && (

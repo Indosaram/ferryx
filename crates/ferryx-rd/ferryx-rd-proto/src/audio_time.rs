@@ -3,13 +3,28 @@
 use crate::Capabilities;
 
 pub fn audio_source_prefix(payload: &[u8], capture_us: u64, capabilities: Capabilities) -> Vec<u8> {
-    if !capabilities.contains(Capabilities::AUDIO_SOURCE_TIME) {
-        return payload.to_vec();
-    }
-    let mut output = Vec::with_capacity(payload.len() + 8);
-    output.extend_from_slice(&capture_us.to_be_bytes());
-    output.extend_from_slice(payload);
+    let mut output = Vec::new();
+    write_audio_source_prefix_into(payload, capture_us, capabilities, &mut output);
     output
+}
+
+/// Writes `payload` (prefixed with big-endian `capture_us` when `AUDIO_SOURCE_TIME`
+/// is negotiated) into caller-owned `out`, clearing any previous bytes so steady-state
+/// callers avoid per-frame heap allocations.
+pub fn write_audio_source_prefix_into(
+    payload: &[u8],
+    capture_us: u64,
+    capabilities: Capabilities,
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    if capabilities.contains(Capabilities::AUDIO_SOURCE_TIME) {
+        out.reserve(payload.len() + 8);
+        out.extend_from_slice(&capture_us.to_be_bytes());
+    } else {
+        out.reserve(payload.len());
+    }
+    out.extend_from_slice(payload);
 }
 
 pub fn split_audio_source_time(
@@ -48,5 +63,24 @@ mod tests {
             }
         }
         assert!(split_audio_source_time(&[0; 7], Capabilities::AUDIO_SOURCE_TIME).is_none());
+    }
+
+    #[test]
+    fn write_audio_source_prefix_into_reuses_capacity_and_matches_allocating_helper() {
+        let mut scratch = Vec::with_capacity(64);
+        let initial_cap = scratch.capacity();
+        for caps in [
+            Capabilities::empty(),
+            Capabilities::AUDIO_OPUS,
+            Capabilities::AUDIO_SOURCE_TIME,
+            Capabilities::AUDIO_OPUS | Capabilities::AUDIO_SOURCE_TIME,
+        ] {
+            write_audio_source_prefix_into(&[1, 0xf4, 0xff, 0xfe], 987_654, caps, &mut scratch);
+            assert_eq!(
+                scratch,
+                audio_source_prefix(&[1, 0xf4, 0xff, 0xfe], 987_654, caps)
+            );
+            assert_eq!(scratch.capacity(), initial_cap);
+        }
     }
 }

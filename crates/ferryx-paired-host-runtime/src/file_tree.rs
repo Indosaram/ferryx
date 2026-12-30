@@ -7,6 +7,8 @@ pub use ferryx_daemon_client::paired_host::file_tree::{
     PAIRED_FILE_LIST_CAPABILITY, PAIRED_FILE_MKDIR_CAPABILITY,
 };
 use ferryx_daemon_client::remote::machine_protocol as m;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::path::{Path, PathBuf};
 
 /// Advertised by a local daemon whose protocol carries [crate::client::Operation::FileList].
@@ -14,7 +16,7 @@ pub const PAIRED_FILE_LIST_PROXY_CAPABILITY: &str = "pairedFileListProxyV1";
 /// Advertised by a local daemon whose protocol carries [crate::client::Operation::FileMkdir].
 pub const PAIRED_FILE_MKDIR_PROXY_CAPABILITY: &str = "pairedFileMkdirProxyV1";
 
-const LIST_PAGE_ENTRIES: usize = 64;
+const LIST_PAGE_ENTRIES: usize = 1024;
 const LIST_JSON_BUDGET: usize = 48 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,8 +94,7 @@ fn child_name(entry: &std::fs::DirEntry) -> Result<String, HostTreeError> {
     Ok(name)
 }
 
-fn kind_of(meta: &std::fs::Metadata) -> m::FileKind {
-    let file_type = meta.file_type();
+fn kind_of_file_type(file_type: std::fs::FileType) -> m::FileKind {
     if file_type.is_symlink() {
         m::FileKind::Symlink
     } else if file_type.is_dir() {
@@ -102,6 +103,31 @@ fn kind_of(meta: &std::fs::Metadata) -> m::FileKind {
         m::FileKind::File
     } else {
         m::FileKind::Other
+    }
+}
+
+struct Candidate {
+    name: String,
+    entry: std::fs::DirEntry,
+}
+
+impl PartialEq for Candidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
+impl Eq for Candidate {}
+
+impl PartialOrd for Candidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Candidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.name.cmp(&other.name)
     }
 }
 
@@ -136,7 +162,10 @@ pub fn serve_host_list(
     if !own.is_dir() {
         return Err(HostTreeError::NotRegularFile);
     }
-    let mut classified = Vec::new();
+    // Keep only the lexicographically smallest LIST_PAGE_ENTRIES candidates in a bounded max-heap
+    // so we never call file_type() / lstat() on entries that cannot fit on this page.
+    let mut heap: BinaryHeap<Candidate> = BinaryHeap::with_capacity(LIST_PAGE_ENTRIES + 1);
+    let mut has_more = false;
     for child in std::fs::read_dir(&resolved).map_err(io_error)? {
         let child = child.map_err(io_error)?;
         let name = child_name(&child)?;
@@ -151,34 +180,55 @@ pub fn serve_host_list(
         {
             continue;
         }
-        let meta = std::fs::symlink_metadata(child.path()).map_err(io_error)?;
-        classified.push(m::FileListEntry {
-            name,
-            kind: kind_of(&meta),
-        });
+        if heap.len() < LIST_PAGE_ENTRIES {
+            heap.push(Candidate { name, entry: child });
+        } else {
+            has_more = true;
+            if heap.peek().is_some_and(|max| name < max.name) {
+                heap.pop();
+                heap.push(Candidate { name, entry: child });
+            }
+        }
     }
-    classified.sort_by(|left, right| left.name.cmp(&right.name));
-    let mut entries = Vec::new();
+    let candidates = heap.into_sorted_vec();
+    let empty_result = m::FileListResult {
+        path: path.clone(),
+        entries: Vec::new(),
+        truncated: true,
+    };
+    let mut json_bytes = serde_json::to_vec(&empty_result)
+        .map_err(|_| HostTreeError::Unavailable)?
+        .len();
+    let mut entries = Vec::with_capacity(candidates.len());
     let mut truncated = false;
-    for entry in classified {
-        let mut trial = entries.clone();
-        trial.push(entry.clone());
-        let trial_result = m::FileListResult {
-            path: path.clone(),
-            entries: trial,
-            truncated: true,
+    for candidate in candidates {
+        // DirEntry::file_type() uses d_type without extra syscalls on macOS/Linux and does not
+        // follow symlinks, falling back to symlink_metadata only when d_type is unknown.
+        let file_type = candidate.entry.file_type().map_err(io_error)?;
+        let entry = m::FileListEntry {
+            name: candidate.name,
+            kind: kind_of_file_type(file_type),
         };
-        let size = serde_json::to_vec(&trial_result)
+        let entry_bytes = serde_json::to_vec(&entry)
             .map_err(|_| HostTreeError::Unavailable)?
             .len();
-        if entries.len() >= LIST_PAGE_ENTRIES || size > LIST_JSON_BUDGET {
+        let added = if entries.is_empty() {
+            entry_bytes
+        } else {
+            entry_bytes + 1
+        };
+        if json_bytes + added > LIST_JSON_BUDGET {
             if entries.is_empty() {
                 return Err(HostTreeError::TooLarge);
             }
             truncated = true;
             break;
         }
+        json_bytes += added;
         entries.push(entry);
+    }
+    if !truncated && has_more {
+        truncated = true;
     }
     Ok(m::FileListResult {
         path,
@@ -386,6 +436,100 @@ mod tests {
         assert!(!second.truncated);
         assert_eq!(second.entries.len(), 1);
         assert_eq!(second.entries[0].name, format!("f{:04}", LIST_PAGE_ENTRIES));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn budget_cap_paginates_long_filenames_without_gaps_or_overflow() {
+        let root = std::env::temp_dir().join(format!("ferryx-budget-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let pad = "a".repeat(180);
+        let total = 350usize;
+        for index in 0..total {
+            std::fs::write(root.join(format!("item-{index:04}-{pad}")), b"x").unwrap();
+        }
+        let mut cursor: Option<String> = None;
+        let mut collected = Vec::new();
+        let mut pages = 0usize;
+        loop {
+            let page = serve_host_list(
+                &list(root.to_str().unwrap(), cursor.as_deref()),
+                Some(&root),
+            )
+            .unwrap();
+            let encoded = serde_json::to_vec(&page).unwrap();
+            assert!(
+                encoded.len() <= LIST_JSON_BUDGET + 1,
+                "page size {} exceeded budget {}",
+                encoded.len(),
+                LIST_JSON_BUDGET
+            );
+            assert!(encoded.len() < m::MACHINE_JSON_MAX_BYTES);
+            pages += 1;
+            let last = page.entries.last().map(|e| e.name.clone());
+            collected.extend(page.entries.into_iter().map(|e| e.name));
+            if !page.truncated {
+                break;
+            }
+            cursor = last;
+        }
+        assert!(pages >= 2, "long names should hit JSON budget across pages");
+        assert_eq!(collected.len(), total);
+        for pair in collected.windows(2) {
+            assert!(pair[0] < pair[1], "entries must be strictly sorted");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exact_page_boundary_and_trailing_cursor_are_not_truncated() {
+        let root = std::env::temp_dir().join(format!("ferryx-exact-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        for index in 0..LIST_PAGE_ENTRIES {
+            std::fs::write(root.join(format!("e{index:04}")), b"x").unwrap();
+        }
+        let page = serve_host_list(&list(root.to_str().unwrap(), None), Some(&root)).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.entries.len(), LIST_PAGE_ENTRIES);
+        let last = page.entries.last().unwrap().name.clone();
+        let after =
+            serve_host_list(&list(root.to_str().unwrap(), Some(&last)), Some(&root)).unwrap();
+        assert!(!after.truncated);
+        assert!(after.entries.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_serve_host_list_10k_dir() {
+        let root = std::env::temp_dir().join(format!("ferryx-bench-10k-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let total = 10_000usize;
+        for index in 0..total {
+            std::fs::write(root.join(format!("file_{index:05}.txt")), b"").unwrap();
+        }
+        let started = std::time::Instant::now();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0usize;
+        let mut seen = 0usize;
+        loop {
+            let page = serve_host_list(
+                &list(root.to_str().unwrap(), cursor.as_deref()),
+                Some(&root),
+            )
+            .unwrap();
+            pages += 1;
+            seen += page.entries.len();
+            if !page.truncated {
+                break;
+            }
+            cursor = page.entries.last().map(|e| e.name.clone());
+        }
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(seen, total);
+        println!(
+            "10WH_BENCH file_tree::serve_host_list entries={total} pages={pages} elapsed_ms={elapsed_ms:.2}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

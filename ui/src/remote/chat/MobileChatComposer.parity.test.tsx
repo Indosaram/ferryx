@@ -477,7 +477,7 @@ describe("MobileChatComposer parity (G3)", () => {
     fireEvent.click(screen.getByTestId("composer-execution-mode-control-option-plan"));
     fireEvent.click(screen.getByTestId("composer-tune-pill"));
     expect(screen.getByTestId("composer-thinking-control")).toHaveAttribute("data-value", "medium");
-    expect(screen.getByRole("option", { name: "max" })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "Max" })).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("composer-thinking-control-option-xhigh"));
     expect(onExecutionMode).toHaveBeenCalledWith("plan");
     expect(onThinking).toHaveBeenCalledWith("xhigh");

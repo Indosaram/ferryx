@@ -14,7 +14,7 @@
 //! because no run can order another epoch's numbers. Only a cursor carrying this run's epoch,
 //! inside the retained tail and above the gap boundary, replays.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -571,9 +571,26 @@ pub type StampSink = Arc<dyn Fn(&str, &SessionStamps) + Send + Sync>;
 /// Receives the session id whenever `remove_session` clears a pane from the bus.
 pub type RemovalSink = Arc<dyn Fn(&str) + Send + Sync>;
 
+#[derive(Default)]
+struct JournalBatchAccum {
+    removed: std::collections::BTreeSet<String>,
+    stamps: std::collections::BTreeMap<String, SessionStamps>,
+    observations: VecDeque<(String, AgentObservation)>,
+}
+
+impl From<JournalBatchAccum> for JournalBatch {
+    fn from(accum: JournalBatchAccum) -> Self {
+        Self {
+            removed: accum.removed,
+            stamps: accum.stamps,
+            observations: accum.observations.into(),
+        }
+    }
+}
+
 /// One update folded into the batch: stamps keep only the newest per session, observations keep
 /// every row in arrival order (a replay is a sequence, not a set).
-fn push_update(batch: &mut JournalBatch, update: JournalUpdate) {
+fn push_update(batch: &mut JournalBatchAccum, update: JournalUpdate) {
     match update {
         JournalUpdate::Removed(id) => {
             batch.stamps.remove(&id);
@@ -585,9 +602,9 @@ fn push_update(batch: &mut JournalBatch, update: JournalUpdate) {
             batch.stamps.insert(id, stamps);
         }
         JournalUpdate::Observed(instance, observation) => {
-            batch.observations.push((instance, observation));
+            batch.observations.push_back((instance, observation));
             while batch.observations.len() > JOURNAL_OBSERVATIONS_PER_WRITE {
-                batch.observations.remove(0);
+                batch.observations.pop_front();
             }
         }
     }
@@ -602,15 +619,17 @@ pub fn next_journal_batch(
     updates: &std::sync::mpsc::Receiver<JournalUpdate>,
     window: Duration,
 ) -> Option<(JournalBatch, bool)> {
-    let mut batch = JournalBatch::default();
+    let mut batch = JournalBatchAccum::default();
     push_update(&mut batch, updates.recv().ok()?);
     let deadline = std::time::Instant::now() + window;
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         match updates.recv_timeout(left) {
             Ok(update) => push_update(&mut batch, update),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Some((batch, false)),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Some((batch, true)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Some((batch.into(), false)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Some((batch.into(), true));
+            }
         }
     }
 }
@@ -1096,7 +1115,7 @@ impl AgentEventBus {
         for observation in retained.drain(..) {
             log.latest
                 .insert(observation.session_id.clone(), observation.clone());
-            log.retained.push_back(observation);
+            push_retained_sorted(&mut log.retained, observation);
         }
         let working_starts: Vec<(String, i64)> = log
             .latest
@@ -1953,7 +1972,7 @@ impl AgentEventBus {
             log.seeds.remove(&observation.session_id);
             log.latest
                 .insert(observation.session_id.clone(), observation.clone());
-            log.retained.push_back(observation.clone());
+            push_retained_sorted(&mut log.retained, observation.clone());
             while log.retained.len() > log.capacity {
                 if let Some(evicted) = log.retained.pop_front() {
                     log.evicted_through = log.evicted_through.max(evicted.sequence);
@@ -2042,7 +2061,6 @@ impl AgentEventBus {
     pub fn replay_in_instance(&self, after: u64, instance: Option<&str>) -> AgentReplay {
         let head = self.domain_head();
         let log = self.log.lock();
-        let snapshot = snapshot_of(&log.latest);
         // A cursor past every issued sequence belongs to another daemon run. A cursor inside
         // the domain but past the last agent observation is current, not a gap: other machine
         // events share these numbers.
@@ -2051,20 +2069,37 @@ impl AgentEventBus {
             || after < log.evicted_through
         {
             return AgentReplay::Gap {
-                snapshot,
+                snapshot: snapshot_of(&log.latest),
                 after_sequence: log.revision,
             };
         }
-        AgentReplay::Events {
-            events: log
+        let events = if after >= log.revision {
+            Vec::new()
+        } else {
+            let start = log
                 .retained
-                .iter()
-                .filter(|event| event.sequence > after)
-                .cloned()
-                .collect(),
+                .partition_point(|event| event.sequence <= after);
+            log.retained.range(start..).cloned().collect()
+        };
+        AgentReplay::Events {
+            events,
             // Never the domain head: an observation can hold a sequence before it is logged.
             after_sequence: log.revision.max(after),
         }
+    }
+}
+
+/// Inserts an observation into `retained` preserving non-decreasing `sequence` order so
+/// `replay_in_instance` can binary-search with `partition_point` even under concurrent publishes.
+fn push_retained_sorted(retained: &mut VecDeque<AgentObservation>, observation: AgentObservation) {
+    if retained
+        .back()
+        .is_some_and(|last| last.sequence > observation.sequence)
+    {
+        let idx = retained.partition_point(|event| event.sequence <= observation.sequence);
+        retained.insert(idx, observation);
+    } else {
+        retained.push_back(observation);
     }
 }
 
@@ -2383,8 +2418,9 @@ pub async fn wait_multi(
     timeout: Duration,
 ) -> MultiWaitOutcome {
     let mut unique_ids: Vec<String> = Vec::with_capacity(session_ids.len());
+    let mut watched: HashSet<String> = HashSet::with_capacity(session_ids.len());
     for sid in session_ids {
-        if !unique_ids.iter().any(|existing| existing == sid) {
+        if watched.insert(sid.clone()) {
             unique_ids.push(sid.clone());
         }
     }
@@ -2396,14 +2432,14 @@ pub async fn wait_multi(
     let mut observations: HashMap<String, AgentObservation> = HashMap::new();
     let mut child_results: HashMap<String, ChildResultReport> = HashMap::new();
     let mut exit_reasons: HashMap<String, ExitWithoutReportReason> = HashMap::new();
-    let mut resolved: HashMap<String, bool> = HashMap::new();
+    let mut resolved: HashSet<String> = HashSet::new();
     let mut exited_map: HashMap<String, bool> = HashMap::new();
 
     // Seed from current latest bus state and recorded child results.
     for sid in &unique_ids {
         if let Some(obs) = bus.latest(sid) {
             if matches_until(&obs, until) {
-                resolved.insert(sid.clone(), true);
+                resolved.insert(sid.clone());
             }
             observations.insert(sid.clone(), obs);
         }
@@ -2413,9 +2449,9 @@ pub async fn wait_multi(
             }
             if child_report_is_failure(&report) {
                 exited_map.insert(sid.clone(), true);
-                resolved.insert(sid.clone(), true);
+                resolved.insert(sid.clone());
             } else if child_report_is_terminal(&report) {
-                resolved.insert(sid.clone(), true);
+                resolved.insert(sid.clone());
             }
             child_results.insert(sid.clone(), report);
         }
@@ -2423,27 +2459,23 @@ pub async fn wait_multi(
 
     let mut wake_session_id: Option<String> = unique_ids
         .iter()
-        .find(|sid| resolved.get(*sid).copied().unwrap_or(false))
+        .find(|sid| resolved.contains(*sid))
         .cloned();
 
-    let is_done = |resolved: &HashMap<String, bool>, unique_ids: &[String]| -> bool {
-        if unique_ids.is_empty() {
+    let is_done = |resolved: &HashSet<String>, total: usize| -> bool {
+        if total == 0 {
             return true;
         }
         match mode {
-            WaitMode::Any => unique_ids
-                .iter()
-                .any(|sid| resolved.get(sid).copied().unwrap_or(false)),
-            WaitMode::All => unique_ids
-                .iter()
-                .all(|sid| resolved.get(sid).copied().unwrap_or(false)),
+            WaitMode::Any => !resolved.is_empty(),
+            WaitMode::All => resolved.len() >= total,
         }
     };
 
     let mut timed_out = false;
     let deadline = tokio::time::Instant::now() + timeout;
 
-    while !is_done(&resolved, &unique_ids) {
+    while !is_done(&resolved, unique_ids.len()) {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             timed_out = true;
@@ -2458,12 +2490,12 @@ pub async fn wait_multi(
             res = obs_rx.recv() => {
                 match res {
                     Ok(obs) => {
-                        if unique_ids.iter().any(|sid| sid == &obs.session_id) {
+                        if watched.contains(&obs.session_id) {
                             let sid = obs.session_id.clone();
                             let matched = matches_until(&obs, until);
                             observations.insert(sid.clone(), obs);
                             if matched {
-                                resolved.insert(sid.clone(), true);
+                                resolved.insert(sid.clone());
                                 if wake_session_id.is_none() {
                                     wake_session_id = Some(sid);
                                 }
@@ -2476,7 +2508,7 @@ pub async fn wait_multi(
                                 let matched = matches_until(&obs, until);
                                 observations.insert(sid.clone(), obs);
                                 if matched {
-                                    resolved.insert(sid.clone(), true);
+                                    resolved.insert(sid.clone());
                                     if wake_session_id.is_none() {
                                         wake_session_id = Some(sid.clone());
                                     }
@@ -2490,19 +2522,19 @@ pub async fn wait_multi(
             res = child_rx.recv() => {
                 match res {
                     Ok(report) => {
-                        if unique_ids.iter().any(|sid| sid == &report.session_id) {
+                        if watched.contains(&report.session_id) {
                             let sid = report.session_id.clone();
                             if let Some(reason) = report.exit_classification {
                                 exit_reasons.insert(sid.clone(), reason);
                             }
                             if child_report_is_failure(&report) {
                                 exited_map.insert(sid.clone(), true);
-                                resolved.insert(sid.clone(), true);
+                                resolved.insert(sid.clone());
                                 if wake_session_id.is_none() {
                                     wake_session_id = Some(sid.clone());
                                 }
                             } else if child_report_is_terminal(&report) {
-                                resolved.insert(sid.clone(), true);
+                                resolved.insert(sid.clone());
                                 if wake_session_id.is_none() {
                                     wake_session_id = Some(sid.clone());
                                 }
@@ -2518,12 +2550,12 @@ pub async fn wait_multi(
                                 }
                                 if child_report_is_failure(&report) {
                                     exited_map.insert(sid.clone(), true);
-                                    resolved.insert(sid.clone(), true);
+                                    resolved.insert(sid.clone());
                                     if wake_session_id.is_none() {
                                         wake_session_id = Some(sid.clone());
                                     }
                                 } else if child_report_is_terminal(&report) {
-                                    resolved.insert(sid.clone(), true);
+                                    resolved.insert(sid.clone());
                                     if wake_session_id.is_none() {
                                         wake_session_id = Some(sid.clone());
                                     }
@@ -2537,14 +2569,12 @@ pub async fn wait_multi(
             }
             res = removed_rx.recv() => {
                 if let Ok((removed_sid, _)) = res {
-                    if unique_ids.iter().any(|sid| sid == &removed_sid)
-                        && !resolved.get(&removed_sid).copied().unwrap_or(false)
-                    {
+                    if watched.contains(&removed_sid) && !resolved.contains(&removed_sid) {
                         exited_map.insert(removed_sid.clone(), true);
                         exit_reasons
                             .entry(removed_sid.clone())
                             .or_insert(ExitWithoutReportReason::ProcessExit);
-                        resolved.insert(removed_sid.clone(), true);
+                        resolved.insert(removed_sid.clone());
                         if wake_session_id.is_none() {
                             wake_session_id = Some(removed_sid);
                         }
@@ -4503,5 +4533,211 @@ mod tests {
         // Removing the session clears its provider_session_id.
         bus.remove_session("s1");
         assert_eq!(bus.provider_session_id("s1"), None);
+    }
+
+    #[test]
+    fn replay_in_instance_partition_point_exact_across_head_tail_gap_and_out_of_order() {
+        let bus = AgentEventBus::new(16);
+        let mut seqs = Vec::new();
+        for i in 0..24 {
+            let obs = bus.publish(ObservationDraft {
+                session_id: format!("sess-{}", i % 8),
+                state: AgentControlState::Working,
+                state_source: AgentStateSource::Screen,
+                tier: AgentTier::Screen,
+                prompt_id: None,
+                kind: None,
+                screen_revision: Some(format!("rev-{i}")),
+                workspace_id: None,
+                outcome: None,
+                interrupted: false,
+                lease_expires_at_ms: None,
+            });
+            seqs.push(obs.sequence);
+        }
+        let head = *seqs.last().unwrap();
+        let instance = bus.instance().to_string();
+
+        // At head: empty Events, no Gap.
+        match bus.replay_in_instance(head, Some(&instance)) {
+            AgentReplay::Events {
+                events,
+                after_sequence,
+            } => {
+                assert!(events.is_empty());
+                assert_eq!(after_sequence, head);
+            }
+            AgentReplay::Gap { .. } => panic!("at-head cursor must not be a gap"),
+        }
+
+        // 5 before head: exact last 5 observations in strictly ascending sequence order.
+        match bus.replay_in_instance(head - 5, Some(&instance)) {
+            AgentReplay::Events {
+                events,
+                after_sequence,
+            } => {
+                let got: Vec<u64> = events.iter().map(|e| e.sequence).collect();
+                assert_eq!(got, vec![head - 4, head - 3, head - 2, head - 1, head]);
+                assert_eq!(after_sequence, head);
+            }
+            AgentReplay::Gap { .. } => panic!("in-tail cursor must not be a gap"),
+        }
+
+        // Evicted cursor or wrong/missing instance returns Gap with sorted snapshot.
+        match bus.replay_in_instance(1, Some(&instance)) {
+            AgentReplay::Gap {
+                snapshot,
+                after_sequence,
+            } => {
+                assert_eq!(after_sequence, head);
+                assert_eq!(snapshot.len(), 8);
+                let ids: Vec<&str> = snapshot.iter().map(|s| s.session_id.as_str()).collect();
+                let mut sorted = ids.clone();
+                sorted.sort();
+                assert_eq!(ids, sorted);
+            }
+            AgentReplay::Events { .. } => panic!("evicted cursor must return Gap"),
+        }
+        assert!(matches!(
+            bus.replay_in_instance(head, None),
+            AgentReplay::Gap { .. }
+        ));
+
+        // Out-of-order insertion helper keeps retained sorted for partition_point.
+        let mut retained = VecDeque::new();
+        for seq in [10_u64, 30, 20, 25, 5, 30] {
+            let mut obs = bus.latest("sess-0").unwrap();
+            obs.sequence = seq;
+            push_retained_sorted(&mut retained, obs);
+        }
+        let ordered: Vec<u64> = retained.iter().map(|o| o.sequence).collect();
+        assert_eq!(ordered, vec![5, 10, 20, 25, 30, 30]);
+    }
+
+    #[test]
+    fn next_journal_batch_evicts_oldest_observations_in_order_on_overflow() {
+        let bus = AgentEventBus::new(16);
+        let template = bus.publish(ObservationDraft {
+            session_id: "s-batch".into(),
+            state: AgentControlState::Working,
+            state_source: AgentStateSource::Screen,
+            tier: AgentTier::Screen,
+            prompt_id: None,
+            kind: None,
+            screen_revision: Some("r0".into()),
+            workspace_id: None,
+            outcome: None,
+            interrupted: false,
+            lease_expires_at_ms: None,
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let total = JOURNAL_OBSERVATIONS_PER_WRITE + 150;
+        for seq in 1..=total {
+            let mut obs = template.clone();
+            obs.sequence = seq as u64;
+            tx.send(JournalUpdate::Observed("ep-1".into(), obs))
+                .unwrap();
+        }
+        drop(tx);
+        let (batch, closed) = next_journal_batch(&rx, Duration::from_secs(1)).unwrap();
+        assert!(closed);
+        assert_eq!(batch.observations.len(), JOURNAL_OBSERVATIONS_PER_WRITE);
+        assert_eq!(batch.observations.first().unwrap().1.sequence, 151);
+        assert_eq!(batch.observations.last().unwrap().1.sequence, total as u64);
+    }
+
+    #[tokio::test]
+    async fn wait_multi_deduplicates_and_resolves_many_sessions_in_all_mode() {
+        let bus = Arc::new(AgentEventBus::new(256));
+        let mut requested: Vec<String> = (0..64).map(|i| format!("w-{i}")).collect();
+        requested.push("w-0".into());
+        requested.push("w-63".into());
+
+        let publisher = Arc::clone(&bus);
+        let handle = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            // Interleave unrelated noise sessions with watched sessions.
+            for i in 0..64 {
+                publisher.publish(ObservationDraft {
+                    session_id: format!("noise-{i}"),
+                    state: AgentControlState::Idle,
+                    state_source: AgentStateSource::Screen,
+                    tier: AgentTier::Screen,
+                    prompt_id: None,
+                    kind: None,
+                    screen_revision: None,
+                    workspace_id: None,
+                    outcome: None,
+                    interrupted: false,
+                    lease_expires_at_ms: None,
+                });
+                publisher.publish(ObservationDraft {
+                    session_id: format!("w-{i}"),
+                    state: AgentControlState::Idle,
+                    state_source: AgentStateSource::Screen,
+                    tier: AgentTier::Screen,
+                    prompt_id: None,
+                    kind: None,
+                    screen_revision: None,
+                    workspace_id: None,
+                    outcome: None,
+                    interrupted: false,
+                    lease_expires_at_ms: None,
+                });
+            }
+        });
+
+        let outcome = wait_multi(
+            &bus,
+            &requested,
+            WaitMode::All,
+            "idle",
+            Duration::from_secs(5),
+        )
+        .await;
+        handle.await.unwrap();
+        assert!(outcome.completed);
+        assert!(!outcome.timed_out);
+        assert_eq!(outcome.sessions.len(), 64);
+        assert!(outcome.sessions.iter().all(|s| s.matched));
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_events_replay_in_instance() {
+        let bus = AgentEventBus::new(4_096);
+        let mut head = 0;
+        for i in 0..4_096usize {
+            let obs = bus.publish(ObservationDraft {
+                session_id: format!("bench-session-{}", i % 500),
+                state: AgentControlState::Working,
+                state_source: AgentStateSource::Screen,
+                tier: AgentTier::Screen,
+                prompt_id: None,
+                kind: None,
+                screen_revision: Some(format!("rev-{i}")),
+                workspace_id: None,
+                outcome: None,
+                interrupted: false,
+                lease_expires_at_ms: None,
+            });
+            head = obs.sequence;
+        }
+        let instance = bus.instance().to_string();
+        let started = std::time::Instant::now();
+        let mut returned_events = 0usize;
+        for i in 0..2_000u64 {
+            let cursor = head.saturating_sub(i % 4);
+            if let AgentReplay::Events { events, .. } =
+                bus.replay_in_instance(cursor, Some(&instance))
+            {
+                returned_events += events.len();
+            }
+        }
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "10WH_BENCH events_replay_in_instance_2000_calls elapsed_ms={elapsed_ms:.3} returned_events={returned_events}"
+        );
+        assert_eq!(returned_events, 3_000);
     }
 }

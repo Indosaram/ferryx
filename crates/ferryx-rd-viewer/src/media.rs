@@ -530,12 +530,29 @@ pub struct RdCursorPayload {
     pub hotspot_y: Option<u16>,
 }
 
+/// Maximum number of cursor shapes retained in the viewer-side LRU cache.
+/// Kept in sync with the frontend `RemoteDesktopPane` cursor LRU cache capacity.
+pub const CURSOR_SHAPE_LRU_CAPACITY: usize = 64;
+
 #[derive(Default)]
 pub struct RdCursorEncoder {
-    last_sent_shape_id: Option<u32>,
+    /// Most-recently-used cursor shape IDs already delivered to the frontend
+    /// (oldest at index 0, newest at the back). Bounded by [`CURSOR_SHAPE_LRU_CAPACITY`].
+    sent_shape_ids: Vec<u32>,
 }
 
 impl RdCursorEncoder {
+    /// Clears the delivered cursor shape cache (e.g. across reconnects where a new host
+    /// session may reuse the same numeric shape IDs for different bitmaps).
+    pub fn reset(&mut self) {
+        self.sent_shape_ids.clear();
+    }
+
+    /// Number of cursor shapes currently tracked in the LRU cache.
+    pub fn cached_len(&self) -> usize {
+        self.sent_shape_ids.len()
+    }
+
     pub fn encode(
         &mut self,
         cursor: &ferryx_rd_app::CursorState,
@@ -555,20 +572,24 @@ impl RdCursorEncoder {
             hotspot_x: None,
             hotspot_y: None,
         };
-        if shape_id != self.last_sent_shape_id {
-            if let Some(id) = shape_id {
-                if let Some(shape) = shape_lookup(id) {
-                    payload.rgba_base64 = Some(STANDARD.encode(&shape.rgba));
-                    payload.width = Some(shape.width);
-                    payload.height = Some(shape.height);
-                    payload.hotspot_x = Some(shape.hotspot_x);
-                    payload.hotspot_y = Some(shape.hotspot_y);
-                    self.last_sent_shape_id = Some(id);
+        if let Some(id) = shape_id {
+            if let Some(pos) = self.sent_shape_ids.iter().rposition(|&cached| cached == id) {
+                // Promote hit to MRU (back) without re-encoding or resending RGBA bytes.
+                if pos + 1 < self.sent_shape_ids.len() {
+                    self.sent_shape_ids[pos..].rotate_left(1);
                 }
-                // Do not mark a cache miss sent: a later update must retry it.
-            } else {
-                self.last_sent_shape_id = None;
+            } else if let Some(shape) = shape_lookup(id) {
+                payload.rgba_base64 = Some(STANDARD.encode(&shape.rgba));
+                payload.width = Some(shape.width);
+                payload.height = Some(shape.height);
+                payload.hotspot_x = Some(shape.hotspot_x);
+                payload.hotspot_y = Some(shape.hotspot_y);
+                if self.sent_shape_ids.len() >= CURSOR_SHAPE_LRU_CAPACITY {
+                    self.sent_shape_ids.remove(0);
+                }
+                self.sent_shape_ids.push(id);
             }
+            // Do not mark a cache miss sent: a later update must retry it.
         }
         let mut frame = vec![FRAME_KIND_CURSOR];
         serde_json::to_writer(&mut frame, &payload).expect("cursor payload serializes to JSON");
@@ -2548,6 +2569,216 @@ pub(crate) mod tests {
         let payload: RdCursorPayload = serde_json::from_slice(&frame[1..]).unwrap();
         assert_eq!(payload.shape_id, None);
         assert!(!payload.visible);
+    }
+
+    #[test]
+    fn cursor_lru_avoids_thrashing_on_alternating_shapes() {
+        let mut encoder = RdCursorEncoder::default();
+        let mut lookups = 0usize;
+        for step in 0..100 {
+            let shape_id = if step % 2 == 0 { 1 } else { 2 };
+            let cursor = ferryx_rd_app::CursorState {
+                x: 0.5,
+                y: 0.5,
+                cursor_type: 0,
+                shape_id,
+            };
+            let decoded = decode_cursor(&encoder.encode(&cursor, |id| {
+                lookups += 1;
+                Some(shape(id, [id as u8, 2, 3, 255]))
+            }));
+            assert_eq!(decoded["shapeId"], shape_id);
+            if step < 2 {
+                assert!(decoded.get("rgbaBase64").is_some());
+            } else {
+                assert!(decoded.get("rgbaBase64").is_none());
+            }
+        }
+        assert_eq!(lookups, 2);
+        assert_eq!(encoder.cached_len(), 2);
+    }
+
+    #[test]
+    fn cursor_lru_evicts_least_recently_used_beyond_capacity_and_resets() {
+        let mut encoder = RdCursorEncoder::default();
+        let mut lookups = 0usize;
+        for id in 1..=(CURSOR_SHAPE_LRU_CAPACITY as u32) {
+            let cursor = ferryx_rd_app::CursorState {
+                x: 0.1,
+                y: 0.2,
+                cursor_type: 0,
+                shape_id: id,
+            };
+            let decoded = decode_cursor(&encoder.encode(&cursor, |sid| {
+                lookups += 1;
+                Some(shape(sid, [sid as u8, 0, 0, 255]))
+            }));
+            assert!(decoded.get("rgbaBase64").is_some());
+        }
+        assert_eq!(lookups, CURSOR_SHAPE_LRU_CAPACITY);
+        assert_eq!(encoder.cached_len(), CURSOR_SHAPE_LRU_CAPACITY);
+
+        // Touch shape 1 so it becomes MRU and shape 2 becomes LRU.
+        let hit = decode_cursor(&encoder.encode(
+            &ferryx_rd_app::CursorState {
+                x: 0.2,
+                y: 0.3,
+                cursor_type: 0,
+                shape_id: 1,
+            },
+            |_| panic!("shape 1 should still be cached"),
+        ));
+        assert!(hit.get("rgbaBase64").is_none());
+
+        // Insert shape 65: must evict LRU (shape 2), NOT shape 1.
+        let next_id = (CURSOR_SHAPE_LRU_CAPACITY as u32) + 1;
+        let inserted = decode_cursor(&encoder.encode(
+            &ferryx_rd_app::CursorState {
+                x: 0.3,
+                y: 0.4,
+                cursor_type: 0,
+                shape_id: next_id,
+            },
+            |sid| {
+                lookups += 1;
+                Some(shape(sid, [9, 9, 9, 255]))
+            },
+        ));
+        assert!(inserted.get("rgbaBase64").is_some());
+        assert_eq!(encoder.cached_len(), CURSOR_SHAPE_LRU_CAPACITY);
+
+        // Shape 1 must still be cached (no lookup).
+        let still_cached = decode_cursor(&encoder.encode(
+            &ferryx_rd_app::CursorState {
+                x: 0.4,
+                y: 0.5,
+                cursor_type: 0,
+                shape_id: 1,
+            },
+            |_| panic!("shape 1 should survive eviction of shape 2"),
+        ));
+        assert!(still_cached.get("rgbaBase64").is_none());
+
+        // Shape 2 was evicted and must trigger a fresh lookup + resend.
+        let resent = decode_cursor(&encoder.encode(
+            &ferryx_rd_app::CursorState {
+                x: 0.5,
+                y: 0.6,
+                cursor_type: 0,
+                shape_id: 2,
+            },
+            |sid| {
+                lookups += 1;
+                Some(shape(sid, [2, 0, 0, 255]))
+            },
+        ));
+        assert!(resent.get("rgbaBase64").is_some());
+        assert_eq!(lookups, CURSOR_SHAPE_LRU_CAPACITY + 2);
+
+        // Reset clears the cache so a reconnected host session re-sends shape 1.
+        encoder.reset();
+        assert_eq!(encoder.cached_len(), 0);
+        let after_reset = decode_cursor(&encoder.encode(
+            &ferryx_rd_app::CursorState {
+                x: 0.6,
+                y: 0.7,
+                cursor_type: 0,
+                shape_id: 1,
+            },
+            |sid| {
+                lookups += 1;
+                Some(shape(sid, [1, 1, 1, 255]))
+            },
+        ));
+        assert!(after_reset.get("rgbaBase64").is_some());
+        assert_eq!(lookups, CURSOR_SHAPE_LRU_CAPACITY + 3);
+    }
+
+    #[test]
+    fn cursor_lru_preserves_cache_across_legacy_zero_shape_and_missing_lookup() {
+        let mut encoder = RdCursorEncoder::default();
+        let cursor_a = ferryx_rd_app::CursorState {
+            x: 0.25,
+            y: 0.25,
+            cursor_type: 0,
+            shape_id: 42,
+        };
+        let first = decode_cursor(&encoder.encode(&cursor_a, |id| Some(shape(id, [7, 8, 9, 255]))));
+        assert!(first.get("rgbaBase64").is_some());
+
+        // Transient legacy cursor (shape_id = 0) and missing shape lookup (99 -> None)
+        // must not evict or corrupt previously cached shape 42.
+        let _ = encoder.encode(&ferryx_rd_app::CursorState::default(), |_| {
+            panic!("zero shape_id must not call lookup")
+        });
+        let missing = decode_cursor(&encoder.encode(
+            &ferryx_rd_app::CursorState {
+                x: 0.3,
+                y: 0.3,
+                cursor_type: 0,
+                shape_id: 99,
+            },
+            |_| None,
+        ));
+        assert!(missing.get("rgbaBase64").is_none());
+
+        let hit = decode_cursor(&encoder.encode(&cursor_a, |_| {
+            panic!("shape 42 must remain cached after legacy and missing updates")
+        }));
+        assert!(hit.get("rgbaBase64").is_none());
+        assert_eq!(encoder.cached_len(), 1);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_cursor_encoder_lru() {
+        let rgba_a = vec![0xAAu8; 64 * 64 * 4];
+        let rgba_b = vec![0x55u8; 64 * 64 * 4];
+        let shape_a = ferryx_rd_proto::CursorShape {
+            shape_id: 1,
+            width: 64,
+            height: 64,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: rgba_a,
+        };
+        let shape_b = ferryx_rd_proto::CursorShape {
+            shape_id: 2,
+            width: 64,
+            height: 64,
+            hotspot_x: 8,
+            hotspot_y: 8,
+            rgba: rgba_b,
+        };
+
+        let mut encoder = RdCursorEncoder::default();
+        let mut total_bytes = 0usize;
+        let mut lookups = 0usize;
+        let started = Instant::now();
+        for step in 0..1_000u32 {
+            let shape_id = if step % 2 == 0 { 1 } else { 2 };
+            let cursor = ferryx_rd_app::CursorState {
+                x: 0.5,
+                y: 0.5,
+                cursor_type: 0,
+                shape_id,
+            };
+            let frame = encoder.encode(&cursor, |id| {
+                lookups += 1;
+                Some(if id == 1 {
+                    shape_a.clone()
+                } else {
+                    shape_b.clone()
+                })
+            });
+            total_bytes += frame.len();
+        }
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(lookups, 2);
+        println!(
+            "10WH_BENCH rd_cursor_encoder_lru transitions=1000 lookups={} total_bytes={} elapsed_ms={:.3}",
+            lookups, total_bytes, elapsed_ms
+        );
     }
 
     #[derive(Clone, Default)]

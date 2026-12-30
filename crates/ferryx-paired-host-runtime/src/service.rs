@@ -885,6 +885,48 @@ impl PairedHostService {
         Ok(())
     }
 
+    /// Forgets multiple hosts in a single atomic disk commit (inventory, SSH aliases, and home
+    /// routes), skipping any target whose generation went stale since the caller's snapshot.
+    pub async fn forget_many(&self, targets: Vec<(String, Epoch)>) -> Result<Vec<String>> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let platform = Arc::clone(&self.platform);
+        let forgotten = self
+            .run(move |store| {
+                let mut platform = platform.lock().map_err(|_| InventoryError::Unavailable)?;
+                let forgotten = store.forget_many(&targets)?;
+                if !forgotten.is_empty() {
+                    let ids: Vec<String> = forgotten.iter().map(|(id, _)| id.clone()).collect();
+                    super::home_route::forget_many(store.directory(), &ids);
+                    for id in &ids {
+                        platform.remove(id);
+                    }
+                }
+                Ok(forgotten)
+            })
+            .await?;
+        let mut forgotten_ids = Vec::with_capacity(forgotten.len());
+        for (host_id, expected) in forgotten {
+            // Synchronously drop the forgotten credential's direct worker and route.
+            stop_direct(&GLOBAL_DIRECT_ROUTES, &host_id, expected.0);
+            super::relay_mux::evict_host(&host_id);
+            super::secure_http::evict_sessions(&host_id, None);
+            self.drop_reachability(&host_id);
+            self.authority_changed(&host_id);
+            if let Some(sink) = &self.event_sink {
+                sink(InventoryChangeEvent {
+                    r#type: "forget".into(),
+                    host: None,
+                    host_id: Some(host_id.clone()),
+                    generation: Some(expected.0.to_string()),
+                });
+            }
+            forgotten_ids.push(host_id);
+        }
+        Ok(forgotten_ids)
+    }
+
     /// Unconditionally revokes one exact generation: marks it Revoked, clears its device
     /// token and bumps the generation. Only for an auth failure a fresh re-check already
     /// confirmed; every auth-failure caller goes through

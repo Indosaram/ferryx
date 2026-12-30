@@ -31,6 +31,8 @@ const MAX_RESUME_STREAMS_PER_DEVICE: usize = 32;
 
 const DATA_CHUNK: usize = 16 * 1024;
 const MAX_FRAME: usize = 1 + 8 + DATA_CHUNK;
+/// Maximum framed bytes coalesced in `write_frames` before flushing a burst of `Data` frames.
+const WRITE_BATCH_LIMIT: usize = 256 * 1024;
 const ACK_STRIDE: u64 = 64 * 1024;
 /// Below the 100 ms the peer is promised, leaving room for a write already under way.
 const ACK_DELAY: Duration = Duration::from_millis(50);
@@ -239,6 +241,7 @@ impl Frame {
     }
 }
 
+#[cfg(test)]
 enum Outbound {
     Send(Frame),
     /// The stream ended and the peer is still owed a `Close`.
@@ -247,6 +250,53 @@ enum Outbound {
     Finished,
     Wait(Option<Instant>),
     Stop(AttachmentExit),
+}
+
+enum OutboundAction {
+    /// Appended one length-prefixed `Data` frame to the batch buffer.
+    Data,
+    /// Appended one length-prefixed control or `Eof` frame; flush promptly.
+    Control,
+    /// Appended `Close`; flush, shut down, and exit with `EndReason`.
+    Close(EndReason),
+    /// Both directions are done; the stream can end.
+    Finished,
+    Wait(Option<Instant>),
+    Stop(AttachmentExit),
+}
+
+fn encode_framed_progress(tag: u8, progress: Progress, out: &mut Vec<u8>) {
+    out.extend_from_slice(&14u32.to_be_bytes());
+    out.push(tag);
+    out.extend_from_slice(&progress.received.to_be_bytes());
+    out.extend_from_slice(&progress.window.to_be_bytes());
+    out.push(u8::from(progress.eof));
+}
+
+fn encode_framed_u64(tag: u8, value: u64, out: &mut Vec<u8>) {
+    out.extend_from_slice(&9u32.to_be_bytes());
+    out.push(tag);
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+fn encode_framed_close(out: &mut Vec<u8>) {
+    out.extend_from_slice(&1u32.to_be_bytes());
+    out.push(FRAME_CLOSE);
+}
+
+fn push_ring_slice(out: &mut Vec<u8>, ring: &VecDeque<u8>, start: usize, take: usize) {
+    let (front, back) = ring.as_slices();
+    if start < front.len() {
+        let first = take.min(front.len() - start);
+        out.extend_from_slice(&front[start..start + first]);
+        let rest = take - first;
+        if rest > 0 {
+            out.extend_from_slice(&back[..rest]);
+        }
+    } else {
+        let back_start = start - front.len();
+        out.extend_from_slice(&back[back_start..back_start + take]);
+    }
 }
 
 struct Inner {
@@ -615,6 +665,7 @@ impl Inner {
             || (peer_end <= self.rx_received && true_end > self.rx_received)
     }
 
+    #[cfg(test)]
     fn next_outbound(&mut self, epoch: u64, now: Instant) -> Outbound {
         if self.current != Some(epoch) {
             return Outbound::Stop(AttachmentExit::Superseded);
@@ -666,6 +717,74 @@ impl Inner {
             return Outbound::Finished;
         }
         Outbound::Wait(self.ack_due)
+    }
+
+    /// Encodes the next length-prefixed outbound frame directly into `out`, avoiding per-frame
+    /// heap allocations and copying `tx_ring` slices directly via `VecDeque::as_slices`.
+    fn encode_next_outbound(
+        &mut self,
+        epoch: u64,
+        now: Instant,
+        out: &mut Vec<u8>,
+    ) -> OutboundAction {
+        if self.current != Some(epoch) {
+            return OutboundAction::Stop(AttachmentExit::Superseded);
+        }
+        if let Some(reason) = self.ended {
+            return if std::mem::take(&mut self.close_owed) {
+                encode_framed_close(out);
+                OutboundAction::Close(reason)
+            } else {
+                OutboundAction::Stop(AttachmentExit::Ended(reason))
+            };
+        }
+        if std::mem::take(&mut self.ping_unsent) {
+            encode_framed_u64(FRAME_PING, self.ping_seq, out);
+            return OutboundAction::Control;
+        }
+        if let Some(seq) = self.pong_owed.take() {
+            encode_framed_u64(FRAME_PONG, seq, out);
+            return OutboundAction::Control;
+        }
+        if self.ack_needed(now) {
+            self.advertised = self.progress();
+            self.ack_now = false;
+            self.ack_due = None;
+            encode_framed_progress(FRAME_ACK, self.advertised, out);
+            return OutboundAction::Control;
+        }
+        let limit = self.tx_end().min(self.tx_peer_end);
+        if self.tx_sent < limit {
+            let offset = self.tx_sent;
+            let start = (offset - self.tx_base) as usize;
+            let take = ((limit - offset) as usize).min(DATA_CHUNK);
+            let payload_len = (1 + 8 + take) as u32;
+            out.reserve(4 + 1 + 8 + take);
+            out.extend_from_slice(&payload_len.to_be_bytes());
+            out.push(FRAME_DATA);
+            out.extend_from_slice(&offset.to_be_bytes());
+            push_ring_slice(out, &self.tx_ring, start, take);
+            self.tx_sent += take as u64;
+            if self.tx_sent > self.tx_high {
+                self.tx_high = self.tx_sent;
+                self.sent_marks.push_back((self.tx_sent, now));
+            }
+            if let Some(waker) = self.write_waker.take() {
+                waker.wake();
+            }
+            return OutboundAction::Data;
+        }
+        if self.tx_eof && !self.tx_eof_sent && self.tx_sent == self.tx_end() {
+            self.tx_eof_sent = true;
+            encode_framed_u64(FRAME_EOF, self.tx_sent, out);
+            return OutboundAction::Control;
+        }
+        if self.tx_eof_acked
+            && (self.closing_since.is_some() || (self.rx_eof && self.advertised.eof))
+        {
+            return OutboundAction::Finished;
+        }
+        OutboundAction::Wait(self.ack_due)
     }
 }
 
@@ -905,6 +1024,14 @@ async fn read_frames<R: AsyncRead + Unpin>(
     }
 }
 
+async fn write_and_flush_batch<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+) -> io::Result<()> {
+    writer.write_all(bytes).await?;
+    writer.flush().await
+}
+
 async fn write_frames<W: AsyncWrite + Unpin>(
     shared: &Shared,
     epoch: u64,
@@ -912,18 +1039,76 @@ async fn write_frames<W: AsyncWrite + Unpin>(
 ) -> AttachmentExit {
     let mut changes = shared.changes.subscribe();
     let mut keepalive_at = Instant::now() + KEEPALIVE_INTERVAL;
+    let mut batch = Vec::with_capacity(4 + MAX_FRAME);
     loop {
         changes.mark_unchanged();
-        let outbound = shared.inner.lock().next_outbound(epoch, Instant::now());
-        let (frame, last) = match outbound {
-            Outbound::Send(frame) => (frame, None),
-            Outbound::Close(reason) => (Frame::Close, Some(AttachmentExit::Ended(reason))),
-            Outbound::Finished => {
-                shared.update(|inner| inner.end(EndReason::Closed));
-                continue;
+        batch.clear();
+        let mut exit_after_flush: Option<AttachmentExit> = None;
+        let mut wait_ack_due: Option<Option<Instant>> = None;
+        let mut stop_now: Option<AttachmentExit> = None;
+        let mut finished = false;
+
+        {
+            let now = Instant::now();
+            let mut inner = shared.inner.lock();
+            loop {
+                match inner.encode_next_outbound(epoch, now, &mut batch) {
+                    OutboundAction::Data => {
+                        if batch.len() >= WRITE_BATCH_LIMIT {
+                            break;
+                        }
+                    }
+                    OutboundAction::Control => {
+                        break;
+                    }
+                    OutboundAction::Close(reason) => {
+                        exit_after_flush = Some(AttachmentExit::Ended(reason));
+                        break;
+                    }
+                    OutboundAction::Finished => {
+                        finished = true;
+                        break;
+                    }
+                    OutboundAction::Wait(ack_due) => {
+                        wait_ack_due = Some(ack_due);
+                        break;
+                    }
+                    OutboundAction::Stop(exit) => {
+                        stop_now = Some(exit);
+                        break;
+                    }
+                }
             }
-            Outbound::Stop(exit) => return exit,
-            Outbound::Wait(ack_due) => {
+        }
+
+        if !batch.is_empty() {
+            if let Err(error) = write_and_flush_batch(writer, &batch).await {
+                tracing::debug!(%error, "resume attachment: write failed");
+                // The reader may still hold the peer's `Close`.
+                tokio::time::sleep(DRAIN_GRACE).await;
+                return AttachmentExit::Disconnected;
+            }
+            keepalive_at = Instant::now() + KEEPALIVE_INTERVAL;
+            if batch.capacity() > WRITE_BATCH_LIMIT * 2 {
+                batch.shrink_to(WRITE_BATCH_LIMIT);
+            }
+        }
+
+        if let Some(exit) = exit_after_flush {
+            if let Err(error) = writer.shutdown().await {
+                tracing::debug!(%error, "resume attachment: shutdown after close failed");
+            }
+            return exit;
+        }
+        if finished {
+            shared.update(|inner| inner.end(EndReason::Closed));
+            continue;
+        }
+        if let Some(exit) = stop_now {
+            return exit;
+        }
+        if let Some(ack_due) = wait_ack_due {
+            if batch.is_empty() {
                 let wake_at = ack_due.map_or(keepalive_at, |due| due.min(keepalive_at));
                 tokio::select! {
                     _ = changes.changed() => {}
@@ -934,22 +1119,8 @@ async fn write_frames<W: AsyncWrite + Unpin>(
                         }
                     }
                 }
-                continue;
             }
-        };
-        if let Err(error) = write_frame(writer, &frame.encode()).await {
-            tracing::debug!(%error, "resume attachment: write failed");
-            // The reader may still hold the peer's `Close`.
-            tokio::time::sleep(DRAIN_GRACE).await;
-            return AttachmentExit::Disconnected;
         }
-        if let Some(exit) = last {
-            if let Err(error) = writer.shutdown().await {
-                tracing::debug!(%error, "resume attachment: shutdown after close failed");
-            }
-            return exit;
-        }
-        keepalive_at = Instant::now() + KEEPALIVE_INTERVAL;
     }
 }
 
@@ -1723,5 +1894,180 @@ mod tests {
                 Some(ResumeRefusal::Limit)
             );
         }
+    }
+
+    struct CountingTransport {
+        inner: DuplexStream,
+        writes: Arc<AtomicUsize>,
+        flushes: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for CountingTransport {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for CountingTransport {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flushes.fetch_add(1, Ordering::Relaxed);
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[test]
+    fn push_ring_slice_handles_wrapped_vecdeque_boundaries() {
+        let mut ring = VecDeque::with_capacity(16);
+        for b in 0u8..12 {
+            ring.push_back(b);
+        }
+        // Drain front and push more so `as_slices()` has both front and back non-empty.
+        ring.drain(..8);
+        for b in 12u8..24 {
+            ring.push_back(b);
+        }
+        let (front, back) = ring.as_slices();
+        assert!(!front.is_empty() && !back.is_empty(), "ring must wrap");
+        let full: Vec<u8> = ring.iter().copied().collect();
+
+        for start in 0..=full.len() {
+            for take in 0..=(full.len() - start) {
+                let mut out = Vec::new();
+                push_ring_slice(&mut out, &ring, start, take);
+                assert_eq!(out, &full[start..start + take], "start={start} take={take}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn write_frames_batches_bulk_data_and_flushes_interactive_immediately() {
+        let config = ResumeConfig {
+            ring_capacity: 2 * 1024 * 1024,
+            unsent_limit: 1024 * 1024,
+            detach_limit: Duration::from_secs(10),
+            unacked_limit: None,
+        };
+        let (client, mut client_io) = ResumePipe::new(config);
+        let (host, mut host_io) = ResumePipe::new(config);
+        let (a, b) = tokio::io::duplex(1024 * 1024);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let counting_a = CountingTransport {
+            inner: a,
+            writes: Arc::clone(&writes),
+            flushes: Arc::clone(&flushes),
+        };
+        let (near, far) = tokio::join!(client.attach(counting_a), host.attach(b));
+        let near = tokio::spawn(near.expect("client attach").run());
+        let far = tokio::spawn(far.expect("host attach").run());
+
+        // Interactive single small write must flush immediately and arrive intact.
+        client_io.write_all(b"ping-interactive").await.unwrap();
+        let mut small = [0u8; 16];
+        timeout(WAIT, host_io.read_exact(&mut small))
+            .await
+            .expect("interactive arrives promptly")
+            .unwrap();
+        assert_eq!(&small, b"ping-interactive");
+
+        // Bulk 512 KiB write (= 32 x 16 KiB Data frames): batched flush uses far fewer than 32 flushes.
+        let flushes_before = flushes.load(Ordering::Relaxed);
+        let payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+        let payload_copy = payload.clone();
+        let writer_task = tokio::spawn(async move {
+            client_io.write_all(&payload_copy).await.unwrap();
+            client_io.shutdown().await.unwrap();
+            client_io
+        });
+        let mut received = vec![0u8; payload.len()];
+        timeout(WAIT, host_io.read_exact(&mut received))
+            .await
+            .expect("bulk read")
+            .unwrap();
+        assert_eq!(received, payload);
+        let flushes_used = flushes.load(Ordering::Relaxed) - flushes_before;
+        assert!(
+            flushes_used <= 16,
+            "expected batched flushes (<= 16 for 32 chunks), got {flushes_used}"
+        );
+
+        let _client_io = writer_task.await.unwrap();
+        client.abort();
+        let _ = timeout(WAIT, near).await;
+        let _ = timeout(WAIT, far).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_10wh_resume_pipe_batched_throughput() {
+        let config = ResumeConfig {
+            ring_capacity: 4 * 1024 * 1024,
+            unsent_limit: 1024 * 1024,
+            detach_limit: Duration::from_secs(30),
+            unacked_limit: None,
+        };
+        let (client, mut client_io) = ResumePipe::new(config);
+        let (host, mut host_io) = ResumePipe::new(config);
+        let (a, b) = tokio::io::duplex(1024 * 1024);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let counting_a = CountingTransport {
+            inner: a,
+            writes: Arc::clone(&writes),
+            flushes: Arc::clone(&flushes),
+        };
+        let (near, far) = tokio::join!(client.attach(counting_a), host.attach(b));
+        let near = tokio::spawn(near.expect("client attach").run());
+        let far = tokio::spawn(far.expect("host attach").run());
+
+        let total_bytes = 16 * 1024 * 1024usize;
+        let chunk = vec![0x5au8; 256 * 1024];
+        let start = std::time::Instant::now();
+        let writer_task = tokio::spawn(async move {
+            let mut remaining = total_bytes;
+            while remaining > 0 {
+                let n = remaining.min(chunk.len());
+                client_io.write_all(&chunk[..n]).await.unwrap();
+                remaining -= n;
+            }
+            client_io.shutdown().await.unwrap();
+            client_io
+        });
+        let mut sink = vec![0u8; 256 * 1024];
+        let mut got = 0usize;
+        while got < total_bytes {
+            let n = host_io.read(&mut sink).await.unwrap();
+            assert!(n > 0);
+            got += n;
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "10WH_BENCH resume_pipe_bulk bytes={} writes={} flushes={} elapsed_ms={:.3}",
+            total_bytes,
+            writes.load(Ordering::Relaxed),
+            flushes.load(Ordering::Relaxed),
+            elapsed.as_secs_f64() * 1000.0
+        );
+        let _client_io = writer_task.await.unwrap();
+        client.abort();
+        let _ = near.await;
+        let _ = far.await;
     }
 }

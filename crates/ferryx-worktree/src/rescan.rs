@@ -717,21 +717,25 @@ where
     })
 }
 
-/// The directories whose writes can move the admin fingerprint of
-/// `repo_root`: the common git dir itself (HEAD, packed-refs, the
-/// `worktrees` dir appearing), plus `worktrees/` (per-checkout HEAD, gitdir,
-/// locked), `refs/heads/` (branch tips) and `reftable/` when they exist.
-/// Objects and logs are never watched. Empty when `repo_root` is no checkout.
-fn admin_watch_paths(repo_root: &Path) -> Vec<(PathBuf, notify::RecursiveMode)> {
+/// Maximum number of workspaces swept concurrently during multi-workspace baseline, reconcile,
+/// or safety sweeps. Bounded so a 100-workspace fleet saturates cores without spawning an
+/// unbounded storm of `git worktree list` children.
+const RESCAN_SWEEP_CONCURRENCY: usize = 8;
+
+/// The canonical common git dir and subdirectories whose writes can move the admin fingerprint of
+/// `repo_root`: the common git dir itself (HEAD, packed-refs, the `worktrees` dir appearing),
+/// plus `worktrees/` (per-checkout HEAD, gitdir, locked), `refs/heads/` (branch tips) and
+/// `reftable/` when they exist. Objects and logs are never watched. `None` when `repo_root` is
+/// no checkout.
+fn admin_watch_target(
+    repo_root: &Path,
+) -> Option<(PathBuf, Vec<(PathBuf, notify::RecursiveMode)>)> {
     use notify::RecursiveMode::{NonRecursive, Recursive};
     // Canonical, so a linked checkout's `<admin>/../..` commondir and the
     // main checkout name the same directories (and match the OS's event paths).
-    let Some(common_dir) = resolve_git_dir(repo_root)
+    let common_dir = resolve_git_dir(repo_root)
         .and_then(|dir| resolve_common_dir(&dir))
-        .and_then(|dir| std::fs::canonicalize(dir).ok())
-    else {
-        return Vec::new();
-    };
+        .and_then(|dir| std::fs::canonicalize(dir).ok())?;
     let mut paths = Vec::new();
     for (relative, mode) in [
         ("", NonRecursive),
@@ -748,7 +752,14 @@ fn admin_watch_paths(repo_root: &Path) -> Vec<(PathBuf, notify::RecursiveMode)> 
             paths.push((path, mode));
         }
     }
-    paths
+    Some((common_dir, paths))
+}
+
+#[cfg(test)]
+fn admin_watch_paths(repo_root: &Path) -> Vec<(PathBuf, notify::RecursiveMode)> {
+    admin_watch_target(repo_root)
+        .map(|(_, paths)| paths)
+        .unwrap_or_default()
 }
 
 /// Native watches on the admin stores of every registered git workspace. Any
@@ -758,10 +769,18 @@ fn admin_watch_paths(repo_root: &Path) -> Vec<(PathBuf, notify::RecursiveMode)> 
 struct AdminWatch {
     watcher: notify::RecommendedWatcher,
     watched: HashMap<PathBuf, notify::RecursiveMode>,
+    /// Per registered `repo_root`: its canonical common git dir and the paths currently watched
+    /// for it, so single-repo wakes can target only the dirty root without re-syncing the fleet.
+    watched_by_root: HashMap<PathBuf, (PathBuf, Vec<PathBuf>)>,
     /// Paths the OS reported removed. A watched directory that was deleted
     /// (git drops an empty `worktrees/`) lost its native watch even when it
     /// is recreated under the same name, so `sync` re-arms these.
     removed: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Raw event paths from non-`Nothing` watch notifications since the previous sweep.
+    dirty_paths: Arc<Mutex<Vec<PathBuf>>>,
+    /// Set when the watch backend drops/overflows events or emits a pathless notification,
+    /// requiring a full-fleet sweep rather than a dirty-root targeted sweep.
+    full_sweep_needed: Arc<std::sync::atomic::AtomicBool>,
     /// Set by an event that may have added, removed or moved a checkout.
     /// Such a change skips the ref-change spacing (see `run_rescan_loop`).
     worktree_set_changed: Arc<std::sync::atomic::AtomicBool>,
@@ -846,6 +865,10 @@ impl AdminWatch {
     fn new(wake: tokio::sync::mpsc::Sender<()>) -> notify::Result<Self> {
         let removed: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
         let reported = Arc::clone(&removed);
+        let dirty_paths: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+        let dirty = Arc::clone(&dirty_paths);
+        let full_sweep_needed: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+        let full_needed = Arc::clone(&full_sweep_needed);
         let worktree_set_changed: Arc<std::sync::atomic::AtomicBool> = Arc::default();
         let set_changed = Arc::clone(&worktree_set_changed);
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
@@ -854,11 +877,20 @@ impl AdminWatch {
                     if matches!(event.kind, notify::EventKind::Remove(_)) {
                         reported.lock().extend(event.paths.iter().cloned());
                     }
-                    classify_admin_event(&event)
+                    let change = classify_admin_event(&event);
+                    if change != AdminChange::Nothing {
+                        if event.paths.is_empty() {
+                            full_needed.store(true, std::sync::atomic::Ordering::Release);
+                        } else {
+                            dirty.lock().extend(event.paths);
+                        }
+                    }
+                    change
                 }
                 // A dropped or overflowed watch may have hidden a change.
                 Err(error) => {
                     tracing::debug!(%error, "worktree admin watch error");
+                    full_needed.store(true, std::sync::atomic::Ordering::Release);
                     AdminChange::WorktreeSet
                 }
             };
@@ -876,19 +908,54 @@ impl AdminWatch {
         Ok(Self {
             watcher,
             watched: HashMap::new(),
+            watched_by_root: HashMap::new(),
             removed,
+            dirty_paths,
+            full_sweep_needed,
             worktree_set_changed,
         })
+    }
+
+    /// Maps raw watch event paths to the registered `repo_root`s whose canonical common git dir
+    /// contains them. Returns `None` when `event_paths` is empty or any path fails to match a
+    /// known watched common dir (caller safely falls back to a full sweep).
+    fn match_dirty_roots(&self, event_paths: &[PathBuf]) -> Option<HashSet<PathBuf>> {
+        if event_paths.is_empty() || self.watched_by_root.is_empty() {
+            return None;
+        }
+        let mut matched = HashSet::new();
+        for event_path in event_paths {
+            let mut found = false;
+            for (repo_root, (common_dir, _)) in &self.watched_by_root {
+                if event_path.starts_with(common_dir) {
+                    matched.insert(repo_root.clone());
+                    found = true;
+                }
+            }
+            if !found {
+                return None;
+            }
+        }
+        Some(matched)
     }
 
     /// Re-arms the watch set for `roots`: directories that appeared (a first
     /// `worktrees/`) are added, ones that went away are dropped. Blocking.
     fn sync(&mut self, roots: &[PathBuf]) {
         use notify::Watcher as _;
-        let wanted: HashMap<PathBuf, notify::RecursiveMode> = roots
-            .iter()
-            .flat_map(|root| admin_watch_paths(root))
-            .collect();
+        let mut wanted: HashMap<PathBuf, notify::RecursiveMode> = HashMap::new();
+        let mut by_root: HashMap<PathBuf, (PathBuf, Vec<PathBuf>)> =
+            HashMap::with_capacity(roots.len());
+        for root in roots {
+            if let Some((common_dir, paths)) = admin_watch_target(root) {
+                let mut root_paths = Vec::with_capacity(paths.len());
+                for (path, mode) in paths {
+                    root_paths.push(path.clone());
+                    wanted.insert(path, mode);
+                }
+                by_root.insert(root.clone(), (common_dir, root_paths));
+            }
+        }
         let removed = std::mem::take(&mut *self.removed.lock());
         self.watched.retain(|path, mode| {
             if wanted.get(path) == Some(&*mode) && !removed.contains(path) {
@@ -914,7 +981,128 @@ impl AdminWatch {
                 ),
             }
         }
+        self.watched_by_root = by_root;
     }
+
+    /// Re-arms watches ONLY for `dirty_roots`, leaving all other registered workspaces untouched.
+    fn sync_subset(&mut self, dirty_roots: &[PathBuf]) {
+        use notify::Watcher as _;
+        let removed = std::mem::take(&mut *self.removed.lock());
+        // Drop any removed watch paths first so recreated directories get freshly armed.
+        for path in &removed {
+            if self.watched.remove(path).is_some() {
+                let _ = self.watcher.unwatch(path);
+            }
+        }
+
+        let dirty_set: HashSet<&PathBuf> = dirty_roots.iter().collect();
+        // Collect paths still needed by non-dirty roots so we never unwatch a shared common dir.
+        let mut kept_by_others: HashSet<PathBuf> = HashSet::new();
+        for (root, (_, paths)) in &self.watched_by_root {
+            if !dirty_set.contains(root) {
+                kept_by_others.extend(paths.iter().cloned());
+            }
+        }
+
+        let mut wanted_dirty: HashMap<PathBuf, notify::RecursiveMode> = HashMap::new();
+        let mut old_dirty_paths: Vec<PathBuf> = Vec::new();
+        for root in dirty_roots {
+            if let Some((_, old_paths)) = self.watched_by_root.remove(root) {
+                old_dirty_paths.extend(old_paths);
+            }
+            if let Some((common_dir, paths)) = admin_watch_target(root) {
+                let mut root_paths = Vec::with_capacity(paths.len());
+                for (path, mode) in paths {
+                    root_paths.push(path.clone());
+                    wanted_dirty.insert(path, mode);
+                }
+                self.watched_by_root
+                    .insert(root.clone(), (common_dir, root_paths));
+            }
+        }
+
+        for old_path in old_dirty_paths {
+            if kept_by_others.contains(&old_path) {
+                continue;
+            }
+            let keep = wanted_dirty
+                .get(&old_path)
+                .is_some_and(|mode| self.watched.get(&old_path) == Some(mode));
+            if !keep && self.watched.remove(&old_path).is_some() {
+                let _ = self.watcher.unwatch(&old_path);
+            }
+        }
+
+        for (path, mode) in wanted_dirty {
+            if self.watched.get(&path) == Some(&mode) {
+                continue;
+            }
+            if self.watched.remove(&path).is_some() {
+                let _ = self.watcher.unwatch(&path);
+            }
+            match self.watcher.watch(&path, mode) {
+                Ok(()) => {
+                    self.watched.insert(path, mode);
+                }
+                Err(error) => tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "cannot watch worktree admin dir"
+                ),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SweepTrigger {
+    Full,
+    Watch { worktree_set_changed: bool },
+}
+
+async fn sweep_one_workspace_bounded(
+    cache: Arc<WorktreeRescanCache>,
+    workspace_id: String,
+    manager: WorktreeManager,
+    now: Instant,
+    stagger: Duration,
+) -> (
+    String,
+    Result<
+        Result<Vec<DetectedWorktreeChange>, ferryx_foundation::ipc_error::IpcError>,
+        tokio::time::error::Elapsed,
+    >,
+) {
+    let closure_workspace_id = workspace_id.clone();
+    let scan = tokio::time::timeout(
+        // Deliberately wider than the GitBudget: the budget is
+        // what kills a hung git child, this only keeps a wedged
+        // sweep from delaying every other workspace forever.
+        WORKSPACE_SCAN_TIMEOUT + Duration::from_secs(5),
+        run_blocking(move || {
+            // Installed on the blocking worker, never on the
+            // async caller: the budget is thread-local, so it
+            // must live on the thread that spawns git children.
+            let (_grant, revoked) = tokio::sync::watch::channel(false);
+            let budget = GitBudget {
+                deadline: Instant::now() + WORKSPACE_SCAN_TIMEOUT,
+                revoked,
+                cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                cancellation: None,
+            };
+            Ok(sweep_workspace_with_budget(
+                &cache,
+                &closure_workspace_id,
+                &manager,
+                now,
+                stagger,
+                &probe_fingerprint,
+                budget,
+            ))
+        }),
+    )
+    .await;
+    (workspace_id, scan)
 }
 
 /// The rescan loop: sweep every registered workspace, then sleep until an
@@ -923,7 +1111,8 @@ impl AdminWatch {
 /// that only moved refs or HEADs (every commit an agent makes) sweeps no
 /// sooner than `ref_change_spacing` after the previous sweep, so a burst of
 /// commits costs one `git` subprocess per spacing, not one per commit.
-/// Each workspace is scanned in its own bounded `run_blocking` job and its
+/// Each workspace is scanned in its own bounded `run_blocking` job (up to
+/// `RESCAN_SWEEP_CONCURRENCY` in parallel for multi-workspace sweeps) and its
 /// result is handed to `on_scanned` immediately (an empty list included), so
 /// a hung scan for one workspace delays (bounded by the timeout) but never
 /// blocks the others. The first sweep establishes the baseline silently.
@@ -947,6 +1136,18 @@ pub async fn run_rescan_loop<F>(
         .as_ref()
         .map(|watch| Arc::clone(&watch.worktree_set_changed))
         .unwrap_or_default();
+    let dirty_paths = watch
+        .as_ref()
+        .map(|watch| Arc::clone(&watch.dirty_paths))
+        .unwrap_or_default();
+    let full_sweep_needed = watch
+        .as_ref()
+        .map(|watch| Arc::clone(&watch.full_sweep_needed))
+        .unwrap_or_default();
+    let removed_paths = watch
+        .as_ref()
+        .map(|watch| Arc::clone(&watch.removed))
+        .unwrap_or_default();
     let sweep_interval = if watch.is_some() {
         WORKTREE_SAFETY_SWEEP_INTERVAL
     } else {
@@ -957,6 +1158,7 @@ pub async fn run_rescan_loop<F>(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The first tick is immediate: the baseline sweep.
     ticker.tick().await;
+    let mut trigger = SweepTrigger::Full;
     loop {
         let now = Instant::now();
         let mut workspaces = registry.list();
@@ -966,21 +1168,54 @@ pub async fn run_rescan_loop<F>(
         let active_ids: HashSet<String> = workspaces.iter().map(|(id, _)| id.clone()).collect();
         cache.retain_workspaces(&active_ids);
 
-        // Armed before the sweep, so a change racing the scan still wakes the
-        // next one.
+        let drained_dirty = std::mem::take(&mut *dirty_paths.lock());
+        let overflowed = full_sweep_needed.swap(false, std::sync::atomic::Ordering::AcqRel);
+        let has_removed = !removed_paths.lock().is_empty();
+
+        // Decide whether this wake can target only dirty repo roots or requires a full sweep.
+        let dirty_target_roots: Option<HashSet<PathBuf>> = match (trigger, overflowed, &watch) {
+            (SweepTrigger::Watch { .. }, false, Some(armed)) => {
+                armed.match_dirty_roots(&drained_dirty)
+            }
+            _ => None,
+        };
+
+        // Armed before the sweep, so a change racing the scan still wakes the next one.
         if let Some(armed) = watch.take() {
-            let roots: Vec<PathBuf> = workspaces
-                .iter()
-                .filter(|(_, manager)| manager.is_git_backed())
-                .map(|(_, manager)| manager.repo_root().to_path_buf())
-                .collect();
-            match run_blocking(move || {
-                let mut armed = armed;
-                armed.sync(&roots);
-                Ok(armed)
-            })
-            .await
-            {
+            let sync_outcome = match (&dirty_target_roots, trigger) {
+                // Ordinary ref-only watch wake on already-watched roots: skip AdminWatch::sync!
+                (
+                    Some(_),
+                    SweepTrigger::Watch {
+                        worktree_set_changed: false,
+                    },
+                ) if !has_removed => Ok(armed),
+                // Worktree-set or removal wake on targeted dirty roots: re-arm only those roots.
+                (Some(dirty_roots), SweepTrigger::Watch { .. }) => {
+                    let subset: Vec<PathBuf> = dirty_roots.iter().cloned().collect();
+                    run_blocking(move || {
+                        let mut armed = armed;
+                        armed.sync_subset(&subset);
+                        Ok(armed)
+                    })
+                    .await
+                }
+                // Full baseline / membership / safety / overflow sweep: sync entire fleet.
+                _ => {
+                    let roots: Vec<PathBuf> = workspaces
+                        .iter()
+                        .filter(|(_, manager)| manager.is_git_backed())
+                        .map(|(_, manager)| manager.repo_root().to_path_buf())
+                        .collect();
+                    run_blocking(move || {
+                        let mut armed = armed;
+                        armed.sync(&roots);
+                        Ok(armed)
+                    })
+                    .await
+                }
+            };
+            match sync_outcome {
                 Ok(armed) => watch = Some(armed),
                 Err(error) => {
                     tracing::warn!(%error, "worktree admin watch sync failed; polling instead");
@@ -994,6 +1229,7 @@ pub async fn run_rescan_loop<F>(
         }
 
         let mut git_index = 0usize;
+        let mut scheduled: Vec<(String, WorktreeManager, Duration)> = Vec::new();
         for (workspace_id, manager) in workspaces {
             let stagger = if manager.is_git_backed() {
                 let offset = reconcile_stagger_offset(git_index);
@@ -1002,52 +1238,74 @@ pub async fn run_rescan_loop<F>(
             } else {
                 Duration::ZERO
             };
-            let workspace_cache = Arc::clone(&cache);
-            // Owned copy for the blocking closure; the original stays for
-            // logging in the match arms below.
-            let closure_workspace_id = workspace_id.clone();
-            let scan = tokio::time::timeout(
-                // Deliberately wider than the GitBudget: the budget is
-                // what kills a hung git child, this only keeps a wedged
-                // sweep from delaying every other workspace forever.
-                WORKSPACE_SCAN_TIMEOUT + Duration::from_secs(5),
-                run_blocking(move || {
-                    // Installed on the blocking worker, never on the
-                    // async caller: the budget is thread-local, so it
-                    // must live on the thread that spawns git children.
-                    let (_grant, revoked) = tokio::sync::watch::channel(false);
-                    let budget = GitBudget {
-                        deadline: Instant::now() + WORKSPACE_SCAN_TIMEOUT,
-                        revoked,
-                        cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                        cancellation: None,
+            if let Some(dirty_roots) = &dirty_target_roots {
+                if !dirty_roots.contains(manager.repo_root()) {
+                    continue;
+                }
+            }
+            scheduled.push((workspace_id, manager, stagger));
+        }
+
+        let mut handle_scan_result = |workspace_id: String,
+                                      scan: Result<
+            Result<Vec<DetectedWorktreeChange>, ferryx_foundation::ipc_error::IpcError>,
+            tokio::time::error::Elapsed,
+        >| match scan {
+            Ok(Ok(changes)) => on_scanned(changes),
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    workspace_id = %workspace_id,
+                    error = %error,
+                    "worktree rescan sweep failed"
+                );
+            }
+            Err(_elapsed) => {
+                tracing::warn!(
+                    workspace_id = %workspace_id,
+                    "worktree rescan scan exceeded its budget; skipping this sweep"
+                );
+            }
+        };
+
+        if scheduled.len() <= 1 {
+            for (workspace_id, manager, stagger) in scheduled {
+                let (id, scan) = sweep_one_workspace_bounded(
+                    Arc::clone(&cache),
+                    workspace_id,
+                    manager,
+                    now,
+                    stagger,
+                )
+                .await;
+                handle_scan_result(id, scan);
+            }
+        } else {
+            let semaphore = Arc::new(tokio::sync::Semaphore::new(RESCAN_SWEEP_CONCURRENCY));
+            let mut join_set = tokio::task::JoinSet::new();
+            for (workspace_id, manager, stagger) in scheduled {
+                let sem = Arc::clone(&semaphore);
+                let workspace_cache = Arc::clone(&cache);
+                join_set.spawn(async move {
+                    let _permit = match sem.acquire_owned().await {
+                        Ok(permit) => permit,
+                        Err(_) => return (workspace_id, Ok(Ok(Vec::new()))),
                     };
-                    Ok(sweep_workspace_with_budget(
-                        &workspace_cache,
-                        &closure_workspace_id,
-                        &manager,
+                    sweep_one_workspace_bounded(
+                        workspace_cache,
+                        workspace_id,
+                        manager,
                         now,
                         stagger,
-                        &probe_fingerprint,
-                        budget,
-                    ))
-                }),
-            )
-            .await;
-            match scan {
-                Ok(Ok(changes)) => on_scanned(changes),
-                Ok(Err(error)) => {
-                    tracing::warn!(
-                        workspace_id = %workspace_id,
-                        error = %error,
-                        "worktree rescan sweep failed"
-                    );
-                }
-                Err(_elapsed) => {
-                    tracing::warn!(
-                        workspace_id = %workspace_id,
-                        "worktree rescan scan exceeded its budget; skipping this sweep"
-                    );
+                    )
+                    .await
+                });
+            }
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok((workspace_id, scan)) => handle_scan_result(workspace_id, scan),
+                    Err(error) => {
+                        tracing::warn!(%error, "worktree rescan worker task failed");
+                    }
                 }
             }
         }
@@ -1063,14 +1321,28 @@ pub async fn run_rescan_loop<F>(
                 }
             };
             tokio::select! {
-                _ = ticker.tick() => break,
-                _ = membership.notified() => break,
-                _ = refs_deadline => break,
+                _ = ticker.tick() => {
+                    trigger = SweepTrigger::Full;
+                    break;
+                }
+                _ = membership.notified() => {
+                    trigger = SweepTrigger::Full;
+                    break;
+                }
+                _ = refs_deadline => {
+                    trigger = SweepTrigger::Watch {
+                        worktree_set_changed: false,
+                    };
+                    break;
+                }
                 Some(()) = woken.recv() => {
                     // Let the rest of the burst land, then sweep once for all of it.
                     tokio::time::sleep(WATCH_DEBOUNCE).await;
                     while woken.try_recv().is_ok() {}
                     if worktree_set_changed.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                        trigger = SweepTrigger::Watch {
+                            worktree_set_changed: true,
+                        };
                         break;
                     }
                     refs_due.get_or_insert(swept_at + ref_change_spacing);
@@ -2152,5 +2424,162 @@ mod tests {
             ProbeOutcome::TimedOut => panic!("probe timed out on local tempdir"),
         };
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn admin_watch_match_dirty_roots_targets_single_repo_and_falls_back_on_unknown() {
+        let (_t1, m1) = setup_test_repo();
+        let (_t2, m2) = setup_test_repo();
+        let root1 = m1.repo_root().to_path_buf();
+        let root2 = m2.repo_root().to_path_buf();
+        let (wake, _rx) = tokio::sync::mpsc::channel(1);
+        let mut watch = AdminWatch::new(wake).expect("watcher");
+        watch.sync(&[root1.clone(), root2.clone()]);
+
+        let common1 = watch.watched_by_root.get(&root1).unwrap().0.clone();
+        let matched = watch
+            .match_dirty_roots(&[common1.join("refs/heads/main")])
+            .expect("known common dir matches");
+        assert_eq!(matched.len(), 1);
+        assert!(matched.contains(&root1));
+        assert!(!matched.contains(&root2));
+
+        // Empty or unknown paths must return None so caller falls back to a full sweep.
+        assert!(watch.match_dirty_roots(&[]).is_none());
+        assert!(watch
+            .match_dirty_roots(&[PathBuf::from("/nonexistent/outside/path/.git/HEAD")])
+            .is_none());
+
+        // Creating a worktree in repo 1 and calling sync_subset arms repo 1's `worktrees/`
+        // without touching repo 2's watches.
+        git::run_git(&root1, &["worktree", "add", "-b", "sub-wt", "sub-wt"]).unwrap();
+        watch.sync_subset(&[root1.clone()]);
+        assert!(
+            watch.watched.contains_key(&common1.join("worktrees")),
+            "sync_subset must arm newly created worktrees/ dir"
+        );
+        let common2 = watch.watched_by_root.get(&root2).unwrap().0.clone();
+        assert!(
+            watch.watched.contains_key(&common2),
+            "sync_subset must preserve untouched repos' watches"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_repo_commit_wake_targets_only_dirty_workspace() {
+        let (_t1, m1) = setup_test_repo();
+        let (_t2, m2) = setup_test_repo();
+        let (_t3, m3) = setup_test_repo();
+        let registry = WorkspaceRegistry::new();
+        registry.register("ws-1", m1.repo_root()).unwrap();
+        registry.register("ws-2", m2.repo_root()).unwrap();
+        registry.register("ws-3", m3.repo_root()).unwrap();
+
+        let (scanned_tx, mut scanned) = tokio::sync::mpsc::unbounded_channel();
+        let rescan = tokio::spawn(run_rescan_loop(
+            registry.clone(),
+            Duration::from_millis(200),
+            move |changes| {
+                let _ = scanned_tx.send(changes);
+            },
+        ));
+
+        // Wait for all 3 baseline sweeps.
+        for _ in 0..3 {
+            let baseline = tokio::time::timeout(Duration::from_secs(30), scanned.recv())
+                .await
+                .expect("baseline sweep")
+                .expect("loop running");
+            assert!(baseline.is_empty());
+        }
+
+        // Mutate only ws-2.
+        std::fs::write(m2.repo_root().join("README.md"), "targeted\n").unwrap();
+        git::run_git(m2.repo_root(), &["commit", "-qam", "targeted"]).unwrap();
+
+        let changes = loop {
+            let batch = tokio::time::timeout(Duration::from_secs(10), scanned.recv())
+                .await
+                .expect("ws-2 commit reported")
+                .expect("loop running");
+            if !batch.is_empty() {
+                break batch;
+            }
+        };
+        assert!(changes.iter().all(|c| c.workspace_id == "ws-2"));
+
+        rescan.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "10WH benchmark"]
+    async fn bench_10wh_rescan_dirty_wake_and_parallel_sweep() {
+        let repo_count = 24usize;
+        let mut repos = Vec::with_capacity(repo_count);
+        for i in 0..repo_count {
+            let (temp, manager) = setup_test_repo();
+            repos.push((format!("ws-{i:02}"), temp, manager));
+        }
+        let roots: Vec<PathBuf> = repos
+            .iter()
+            .map(|(_, _, m)| m.repo_root().to_path_buf())
+            .collect();
+
+        // Measure serial baseline sweep vs bounded parallel sweep.
+        let serial_cache = Arc::new(WorktreeRescanCache::default());
+        let now = Instant::now();
+        let t_serial = Instant::now();
+        for (idx, (id, _, manager)) in repos.iter().enumerate() {
+            let (_, scan) = sweep_one_workspace_bounded(
+                Arc::clone(&serial_cache),
+                id.clone(),
+                manager.clone(),
+                now,
+                reconcile_stagger_offset(idx),
+            )
+            .await;
+            assert!(scan.is_ok());
+        }
+        let serial_ms = t_serial.elapsed().as_secs_f64() * 1000.0;
+
+        let parallel_cache = Arc::new(WorktreeRescanCache::default());
+        let t_parallel = Instant::now();
+        let sem = Arc::new(tokio::sync::Semaphore::new(RESCAN_SWEEP_CONCURRENCY));
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, (id, _, manager)) in repos.iter().enumerate() {
+            let sem = Arc::clone(&sem);
+            let cache = Arc::clone(&parallel_cache);
+            let id = id.clone();
+            let manager = manager.clone();
+            join_set.spawn(async move {
+                let _permit = sem.acquire_owned().await.unwrap();
+                sweep_one_workspace_bounded(cache, id, manager, now, reconcile_stagger_offset(idx))
+                    .await
+            });
+        }
+        while let Some(joined) = join_set.join_next().await {
+            assert!(joined.unwrap().1.is_ok());
+        }
+        let parallel_ms = t_parallel.elapsed().as_secs_f64() * 1000.0;
+
+        // Measure full AdminWatch::sync vs targeted dirty-root match.
+        let (wake, _rx) = tokio::sync::mpsc::channel(1);
+        let mut watch = AdminWatch::new(wake).expect("watcher");
+        let t_sync = Instant::now();
+        watch.sync(&roots);
+        let full_sync_ms = t_sync.elapsed().as_secs_f64() * 1000.0;
+
+        let common0 = watch.watched_by_root.get(&roots[0]).unwrap().0.clone();
+        let t_match = Instant::now();
+        let matched = watch
+            .match_dirty_roots(&[common0.join("refs/heads/main")])
+            .unwrap();
+        let targeted_match_ms = t_match.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(matched.len(), 1);
+
+        println!(
+            "10WH_BENCH worktree_rescan repos={repo_count} serial_sweep_ms={serial_ms:.2} parallel_sweep_ms={parallel_ms:.2} speedup_sweep={:.2}x full_sync_ms={full_sync_ms:.2} targeted_match_ms={targeted_match_ms:.4}",
+            serial_ms / parallel_ms.max(1e-6),
+        );
     }
 }

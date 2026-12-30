@@ -1,6 +1,6 @@
 import {
   encodeFrame,
-  decodeFrames,
+  FrameDecoder,
   attachPrologue,
   createNoiseInitiator,
   MAX_ATTACH_PLAINTEXT,
@@ -253,11 +253,7 @@ export interface OpenAccountTunnelOpts {
   onSilent?: () => void;
 }
 
-function toCleanBytes(arr: Uint8Array): Uint8Array {
-  const out = new Uint8Array(arr.length);
-  out.set(arr);
-  return out;
-}
+const READ_BUFFER_DETACH_MIN_BYTES = 64 * 1024;
 
 function sliceBytes(arr: Uint8Array, start: number, end?: number): Uint8Array {
   const actualEnd = end !== undefined ? end : arr.length;
@@ -560,6 +556,24 @@ export function createTunnelTransport(stream: TunnelByteStream, onSilent?: () =>
     return index;
   }
 
+  /**
+   * Advances readBuffer without copying per chunk, detaching only when a tiny tail
+   * would otherwise pin a large backing ArrayBuffer.
+   */
+  function advanceReadBuffer(consumed: number): void {
+    const rest = readBuffer.subarray(consumed);
+    if (rest.length === 0) {
+      readBuffer = new Uint8Array(0);
+    } else if (
+      rest.buffer.byteLength >= READ_BUFFER_DETACH_MIN_BYTES &&
+      rest.length * 4 < rest.buffer.byteLength
+    ) {
+      readBuffer = sliceBytes(rest, 0);
+    } else {
+      readBuffer = rest;
+    }
+  }
+
   async function parseHeaders(): Promise<{ status: number; headers: Record<string, string> }> {
     const headerEndIndex = await readUntil(
       CRLF_CRLF,
@@ -569,10 +583,9 @@ export function createTunnelTransport(stream: TunnelByteStream, onSilent?: () =>
         tooLarge("HTTP_HEADERS_TOO_LARGE", `response headers exceed ${MAX_TUNNEL_RESPONSE_HEADER_BYTES} bytes`),
     );
 
-    const headerBytes = sliceBytes(readBuffer, 0, headerEndIndex);
-    readBuffer = sliceBytes(readBuffer, headerEndIndex + 4);
-
+    const headerBytes = readBuffer.subarray(0, headerEndIndex);
     const headerText = new TextDecoder("utf-8").decode(headerBytes);
+    advanceReadBuffer(headerEndIndex + 4);
     const lines = headerText.split("\r\n");
     if (lines.length === 0) {
       throw new TunnelError("HTTP_MALFORMED_RESPONSE", "empty status line");
@@ -618,9 +631,8 @@ export function createTunnelTransport(stream: TunnelByteStream, onSilent?: () =>
           () => tooLarge("HTTP_CHUNK_SIZE_LINE_TOO_LARGE", "chunk-size line exceeds header cap"),
         );
 
-        const sizeLineBytes = sliceBytes(readBuffer, 0, crlfIndex);
-        readBuffer = sliceBytes(readBuffer, crlfIndex + 2);
-        const sizeStr = textDecoder.decode(sizeLineBytes).split(";")[0].trim();
+        const sizeStr = textDecoder.decode(readBuffer.subarray(0, crlfIndex)).split(";")[0].trim();
+        advanceReadBuffer(crlfIndex + 2);
         const chunkSize = parseInt(sizeStr, 16);
         if (isNaN(chunkSize) || chunkSize < 0) {
           throw new TunnelError("HTTP_INVALID_CHUNK_SIZE", `'${sizeStr}'`);
@@ -636,7 +648,7 @@ export function createTunnelTransport(stream: TunnelByteStream, onSilent?: () =>
           }
           if (trailerEnd !== -1) {
             if (trailerEnd === 0) {
-              readBuffer = sliceBytes(readBuffer, 2);
+              advanceReadBuffer(2);
             } else {
               let doubleCrlf = findSubarray(readBuffer, CRLF_CRLF);
               while (doubleCrlf === -1) {
@@ -646,7 +658,7 @@ export function createTunnelTransport(stream: TunnelByteStream, onSilent?: () =>
                 doubleCrlf = findSubarray(readBuffer, CRLF_CRLF);
               }
               if (doubleCrlf !== -1) {
-                readBuffer = sliceBytes(readBuffer, doubleCrlf + 4);
+                advanceReadBuffer(doubleCrlf + 4);
               }
             }
           }
@@ -662,12 +674,12 @@ export function createTunnelTransport(stream: TunnelByteStream, onSilent?: () =>
           () => new TunnelError("HTTP_PREMATURE_CLOSE", "stream closed while reading chunk data"),
         );
 
-        const chunkData = sliceBytes(readBuffer, 0, chunkSize);
         if (readBuffer[chunkSize] !== 0x0d || readBuffer[chunkSize + 1] !== 0x0a) {
           throw new TunnelError("HTTP_MALFORMED_CHUNK", "missing CRLF after chunk data");
         }
-        readBuffer = sliceBytes(readBuffer, chunkSize + 2);
-        chunks.push(chunkData);
+        // concatBytes(...chunks) copies every chunk into the returned buffer, so a view suffices here.
+        chunks.push(readBuffer.subarray(0, chunkSize));
+        advanceReadBuffer(chunkSize + 2);
       }
 
       return concatBytes(...chunks);
@@ -686,7 +698,7 @@ export function createTunnelTransport(stream: TunnelByteStream, onSilent?: () =>
       }
       await fillTo(len, (have) => new TunnelError("HTTP_PREMATURE_CLOSE", `expected ${len} bytes, got ${have}`));
       const body = sliceBytes(readBuffer, 0, len);
-      readBuffer = sliceBytes(readBuffer, len);
+      advanceReadBuffer(len);
       return body;
     }
 
@@ -1340,7 +1352,7 @@ export async function openAccountTunnel(
   let pendingReadReject: ((err: Error) => void) | null = null;
   let isClosed = false;
   let socketError: Error | null = null;
-  let rxBuffer: Uint8Array = new Uint8Array(0);
+  const rxDecoder = new FrameDecoder();
   // Every inbound event (message, error, close) runs on this chain so plaintext reaches
   // readers in arrival order even if AEAD decrypts settle out of order, and a close or
   // error never overtakes a message that arrived before it.
@@ -1361,6 +1373,7 @@ export async function openAccountTunnel(
     if (err && !socketError) socketError = err;
     if (isClosed) return;
     isClosed = true;
+    rxDecoder.clear();
     try {
       ws.close();
     } catch {
@@ -1391,9 +1404,8 @@ export async function openAccountTunnel(
 
   async function handleIncomingEncryptedBytes(raw: Uint8Array) {
     if (isClosed) return;
-    rxBuffer = concatBytes(rxBuffer, raw);
-    const { messages, rest: remaining } = decodeFrames(rxBuffer);
-    rxBuffer = toCleanBytes(remaining);
+    rxDecoder.push(raw);
+    const messages = rxDecoder.pullFrames();
     for (const ciphertext of messages) {
       const plaintext = await initiator.decrypt(ciphertext);
       pushPlaintext(plaintext);
@@ -1434,7 +1446,7 @@ export async function openAccountTunnel(
           });
           return;
         }
-        const bytes = toCleanBytes(new Uint8Array(data));
+        const bytes = new Uint8Array(data);
         enqueueIncoming(() => handleIncomingEncryptedBytes(bytes));
         return;
       }
@@ -1447,7 +1459,7 @@ export async function openAccountTunnel(
         if (typeof data === "string") {
           throw new TunnelError("NON_BINARY_MESSAGE", "received non-binary WebSocket message");
         }
-        await handleIncomingEncryptedBytes(toCleanBytes(new Uint8Array(data)));
+        await handleIncomingEncryptedBytes(new Uint8Array(data));
         return;
       }
       if (typeof data === "string") {
@@ -1457,35 +1469,25 @@ export async function openAccountTunnel(
         return;
       }
 
-      const raw = toCleanBytes(new Uint8Array(data));
-
-      rxBuffer = concatBytes(rxBuffer, raw);
+      rxDecoder.push(new Uint8Array(data));
       try {
-        const { messages, rest: remaining } = decodeFrames(rxBuffer);
-        if (messages.length > 0) {
-          const msg2 = messages[0];
-          rxBuffer = toCleanBytes(remaining);
+        const msg2 = rxDecoder.pullFrame();
+        if (msg2 !== null) {
           await initiator.processHandshakeMessage2(msg2);
           handshakeComplete = true;
           if (timeoutId) clearTimeout(timeoutId);
 
-          for (let i = 1; i < messages.length; i++) {
-            const pt = await initiator.decrypt(messages[i]);
+          const trailing = rxDecoder.pullFrames();
+          for (const ct of trailing) {
+            const pt = await initiator.decrypt(ct);
             pushPlaintext(pt);
-          }
-          if (rxBuffer.length > 0) {
-            const decoded = decodeFrames(rxBuffer);
-            rxBuffer = toCleanBytes(decoded.rest);
-            for (const ct of decoded.messages) {
-              const pt = await initiator.decrypt(ct);
-              pushPlaintext(pt);
-            }
           }
 
           resolve();
         }
       } catch (err) {
         if (timeoutId) clearTimeout(timeoutId);
+        rxDecoder.clear();
         ws.close();
         reject(err instanceof Error ? err : new Error(String(err)));
       }

@@ -737,6 +737,40 @@ async fn store_kakao_room_reads(pool: &SqlitePool, rooms: &[(&str, &Value)]) -> 
     Ok(())
 }
 
+#[cfg(any(feature = "hub-slack", feature = "hub-discord", feature = "hub-voice"))]
+const KAKAO_FETCH_CONCURRENCY: usize = 16;
+#[cfg(any(feature = "hub-slack", feature = "hub-discord", feature = "hub-voice"))]
+const KAKAO_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(any(feature = "hub-slack", feature = "hub-discord", feature = "hub-voice"))]
+fn is_loopback_base(base: &str) -> bool {
+    url::Url::parse(base)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host == "127.0.0.1"
+                || host == "::1"
+                || host == "[::1]"
+        })
+}
+
+#[cfg(any(feature = "hub-slack", feature = "hub-discord", feature = "hub-voice"))]
+fn kakao_http_client(base: &str) -> &'static reqwest::Client {
+    if is_loopback_base(base) {
+        static LOOPBACK_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        LOOPBACK_CLIENT.get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+    } else {
+        static DEFAULT_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        DEFAULT_CLIENT.get_or_init(reqwest::Client::new)
+    }
+}
+
 pub async fn fetch_kakao_at(
     pool: &SqlitePool,
     base: &str,
@@ -745,7 +779,7 @@ pub async fn fetch_kakao_at(
 ) -> Result<(Vec<SourceItem>, String)> {
     #[cfg(any(feature = "hub-slack", feature = "hub-discord", feature = "hub-voice"))]
     {
-        let client = reqwest::Client::new();
+        let client = kakao_http_client(base);
         let configured: Option<std::collections::HashSet<String>> = rooms.map(|value| {
             value
                 .split(',')
@@ -756,6 +790,7 @@ pub async fn fetch_kakao_at(
         });
         let rooms_value: Value = client
             .get(format!("{base}/api/rooms"))
+            .timeout(KAKAO_REQUEST_TIMEOUT)
             .send()
             .await
             .map_err(|error| HubError::message(format!("PirateTalk rooms: {error}")))?
@@ -781,52 +816,85 @@ pub async fn fetch_kakao_at(
             tracing::warn!(%error, "KakaoTalk room read state was not stored; collecting anyway");
         }
         let mut cursor_map = crate::inbox_sources::parse_kakao_cursor(cursor);
-        let mut items = Vec::new();
-        for (id, room) in rooms {
-            let title = room.get("title").and_then(Value::as_str);
-            let room_type = room.get("type").and_then(Value::as_str).unwrap_or("");
-            let floor = cursor_map.get(id).cloned().unwrap_or_default();
-            let mut before = String::new();
-            let mut newest = floor.clone();
-            loop {
-                let url = if before.is_empty() {
-                    format!("{base}/api/rooms/{}/messages", path_escape(id))
-                } else {
-                    format!(
-                        "{base}/api/rooms/{}/messages?before_id={}",
-                        path_escape(id),
-                        path_escape(&before)
-                    )
-                };
-                let page: Value = client
-                    .get(url)
-                    .send()
-                    .await
-                    .map_err(|error| HubError::message(format!("PirateTalk messages: {error}")))?
-                    .error_for_status()
-                    .map_err(|error| HubError::message(format!("PirateTalk messages: {error}")))?
-                    .json()
-                    .await
-                    .map_err(|error| {
-                        HubError::message(format!("PirateTalk messages JSON: {error}"))
-                    })?;
-                let (page_items, oldest, top) = kakao_items(id, title, room_type, &page, &floor)?;
-                if let Some(top) = top {
-                    if top > newest {
-                        newest = top;
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(KAKAO_FETCH_CONCURRENCY));
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, (id, room)) in rooms.into_iter().enumerate() {
+            let id = id.to_owned();
+            let title = room.get("title").and_then(Value::as_str).map(str::to_owned);
+            let room_type = room
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let floor = cursor_map.get(&id).cloned().unwrap_or_default();
+            let base = base.to_owned();
+            let sem = std::sync::Arc::clone(&sem);
+            join_set.spawn(async move {
+                let _permit = sem.acquire_owned().await.map_err(|_| {
+                    HubError::message("PirateTalk room fetch semaphore closed unexpectedly")
+                })?;
+                let mut before = String::new();
+                let mut newest = floor.clone();
+                let mut room_items = Vec::new();
+                loop {
+                    let url = if before.is_empty() {
+                        format!("{base}/api/rooms/{}/messages", path_escape(&id))
+                    } else {
+                        format!(
+                            "{base}/api/rooms/{}/messages?before_id={}",
+                            path_escape(&id),
+                            path_escape(&before)
+                        )
+                    };
+                    let page: Value = client
+                        .get(url)
+                        .timeout(KAKAO_REQUEST_TIMEOUT)
+                        .send()
+                        .await
+                        .map_err(|error| {
+                            HubError::message(format!("PirateTalk messages: {error}"))
+                        })?
+                        .error_for_status()
+                        .map_err(|error| {
+                            HubError::message(format!("PirateTalk messages: {error}"))
+                        })?
+                        .json()
+                        .await
+                        .map_err(|error| {
+                            HubError::message(format!("PirateTalk messages JSON: {error}"))
+                        })?;
+                    let (page_items, oldest, top) =
+                        kakao_items(&id, title.as_deref(), &room_type, &page, &floor)?;
+                    if let Some(top) = top {
+                        if top > newest {
+                            newest = top;
+                        }
                     }
+                    room_items.extend(page_items);
+                    let Some(oldest) = oldest else { break };
+                    if !before.is_empty() && oldest >= before {
+                        return Err(HubError::message(
+                            "PirateTalk paging cursor did not move backwards",
+                        ));
+                    }
+                    before = oldest;
                 }
-                items.extend(page_items);
-                let Some(oldest) = oldest else { break };
-                if !before.is_empty() && oldest >= before {
-                    return Err(HubError::message(
-                        "PirateTalk paging cursor did not move backwards",
-                    ));
-                }
-                before = oldest;
-            }
+                Ok::<_, HubError>((idx, id, room_items, newest))
+            });
+        }
+        let mut collected = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            let outcome = joined.map_err(|error| {
+                HubError::message(format!("PirateTalk room fetch task failed: {error}"))
+            })??;
+            collected.push(outcome);
+        }
+        collected.sort_by_key(|(idx, _, _, _)| *idx);
+        let mut items = Vec::new();
+        for (_, id, room_items, newest) in collected {
+            items.extend(room_items);
             if !newest.is_empty() {
-                cursor_map.insert(id.to_owned(), newest);
+                cursor_map.insert(id, newest);
             }
         }
         let next = serde_json::to_string(&cursor_map).unwrap_or_else(|_| "{}".into());

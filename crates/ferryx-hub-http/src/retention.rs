@@ -53,6 +53,9 @@ const SCRATCH_PREFIXES: [&str; 2] = [".adopt-read-", ".checkpoint-staging-"];
 /// Copies the engine makes of the supervisor profile's config each time it rewrites it.
 const CONFIG_BACKUP_PREFIX: &str = "omo.jsonc.bak.";
 const CONFIG_BACKUPS_KEPT: usize = 5;
+/// Archived hub snapshots left by lease handovers (`hub.sqlite.pre-lease-<ts>`).
+const PRE_LEASE_SUFFIX: &str = ".pre-lease-";
+const PRE_LEASE_BACKUPS_KEPT: usize = 2;
 
 impl PruneReport {
     pub fn total(&self) -> u64 {
@@ -100,8 +103,37 @@ fn cutoff(now: DateTime<Utc>, days: i64) -> Result<String> {
         .ok_or_else(|| HubError::message(format!("retention of {days} days is out of range")))
 }
 
+/// Conservative ISO-8601 upper-bound string (`cutoff + 15h` in UTC `Z` format) used as an
+/// index-friendly range pre-filter before `julianday(col) < julianday(?)`. Covers every Earth
+/// timezone offset (up to UTC+14) and space-separated SQLite `datetime()` strings while keeping
+/// exact semantic parity with `julianday(col) < julianday(cutoff)` across mixed timezones.
+fn cutoff_upper_bound(now: DateTime<Utc>, days: i64) -> Result<String> {
+    let span = TimeDelta::try_days(days)
+        .ok_or_else(|| HubError::message(format!("retention of {days} days is out of range")))?;
+    let pad = TimeDelta::try_hours(15)
+        .ok_or_else(|| HubError::message("retention upper bound padding overflow"))?;
+    now.checked_sub_signed(span)
+        .and_then(|at| at.checked_add_signed(pad))
+        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .ok_or_else(|| HubError::message(format!("retention of {days} days is out of range")))
+}
+
 async fn delete_before(pool: &SqlitePool, sql: &str, cutoff: &str) -> Result<u64> {
     Ok(sqlx::query(sql)
+        .bind(cutoff)
+        .execute(pool)
+        .await?
+        .rows_affected())
+}
+
+async fn delete_before_indexed(
+    pool: &SqlitePool,
+    sql: &str,
+    upper_bound: &str,
+    cutoff: &str,
+) -> Result<u64> {
+    Ok(sqlx::query(sql)
+        .bind(upper_bound)
         .bind(cutoff)
         .execute(pool)
         .await?
@@ -125,63 +157,76 @@ pub async fn prune_older_than(
         ));
     }
     let cut = cutoff(now, retention_days)?;
+    let cut_hi = cutoff_upper_bound(now, retention_days)?;
     // Only seen-markers whose inbox row is gone; a live row keeps its marker so it is
     // never surfaced twice.
-    let action_loop_seen = delete_before(
+    let action_loop_seen = delete_before_indexed(
         pool,
         "DELETE FROM action_loop_seen
-          WHERE julianday(seen_at) < julianday(?)
+          WHERE seen_at < ? AND julianday(seen_at) < julianday(?)
             AND (
               (item_key LIKE 'inbox:%' AND NOT EXISTS (
                   SELECT 1 FROM inbox_items i WHERE action_loop_seen.item_key = 'inbox:' || i.id))
               OR (item_key LIKE 'lane_event:%' AND NOT EXISTS (
                   SELECT 1 FROM lane_events e WHERE action_loop_seen.item_key = 'lane_event:' || e.id))
             )",
+        &cut_hi,
         &cut,
     )
     .await?;
-    let action_loop_outcomes = delete_before(
+    let action_loop_outcomes = delete_before_indexed(
         pool,
         "DELETE FROM action_loop_outcomes
-          WHERE status IN ('verified', 'failed') AND julianday(updated_at) < julianday(?)",
+          WHERE status IN ('verified', 'failed')
+            AND updated_at < ? AND julianday(updated_at) < julianday(?)",
+        &cut_hi,
         &cut,
     )
     .await?;
-    let session_watch_notices = delete_before(
+    let session_watch_notices = delete_before_indexed(
         pool,
-        "DELETE FROM session_watch_notices WHERE julianday(sent_at) < julianday(?)",
+        "DELETE FROM session_watch_notices
+          WHERE sent_at < ? AND julianday(sent_at) < julianday(?)",
+        &cut_hi,
         &cut,
     )
     .await?;
-    let watch_notice_bindings = delete_before(
+    let watch_notice_bindings = delete_before_indexed(
         pool,
-        "DELETE FROM watch_notice_bindings WHERE julianday(created_at) < julianday(?)",
+        "DELETE FROM watch_notice_bindings
+          WHERE created_at < ? AND julianday(created_at) < julianday(?)",
+        &cut_hi,
         &cut,
     )
     .await?;
-    let chat_outbox = delete_before(
+    let chat_outbox = delete_before_indexed(
         pool,
         "DELETE FROM chat_outbox
           WHERE (delivered_at IS NOT NULL OR cancelled_at IS NOT NULL OR failed_at IS NOT NULL
                  OR send_uncertain_at IS NOT NULL)
-            AND julianday(created_at) < julianday(?)
+            AND created_at < ? AND julianday(created_at) < julianday(?)
             AND NOT EXISTS (SELECT 1 FROM turn_failure_notices t WHERE t.outbox_id = chat_outbox.id)
             AND NOT EXISTS (SELECT 1 FROM supervisor_goal_reports g WHERE g.outbox_id = chat_outbox.id)",
+        &cut_hi,
         &cut,
     )
     .await?;
     let mut ledgers = 0;
     for (table, at, over) in SETTLED_LEDGERS {
-        ledgers += delete_before(
+        ledgers += delete_before_indexed(
             pool,
-            &format!("DELETE FROM {table} WHERE {over} AND julianday({at}) < julianday(?)"),
+            &format!(
+                "DELETE FROM {table} WHERE {over} AND {at} < ? AND julianday({at}) < julianday(?)"
+            ),
+            &cut_hi,
             &cut,
         )
         .await?;
     }
-    let hub_log = delete_before(
+    let hub_log = delete_before_indexed(
         pool,
-        "DELETE FROM hub_log WHERE julianday(at) < julianday(?)",
+        "DELETE FROM hub_log WHERE at < ? AND julianday(at) < julianday(?)",
+        &cut_hi,
         &cut,
     )
     .await?;
@@ -206,7 +251,8 @@ pub async fn prune_older_than(
 }
 
 /// Removes what crashes and engine launches leave in `hub_dir`: scratch directories older than
-/// a day, and all but the newest [`CONFIG_BACKUPS_KEPT`] config backups. Blocking.
+/// a day, old `hub.sqlite.pre-move-*` / `hub.sqlite.pre-lease-*` backup groups beyond the newest
+/// retained copies, and all but the newest [`CONFIG_BACKUPS_KEPT`] config backups. Blocking.
 fn sweep_files(hub_dir: &Path, now: std::time::SystemTime) -> std::io::Result<usize> {
     let mut removed = 0;
     for entry in std::fs::read_dir(hub_dir)? {
@@ -223,6 +269,16 @@ fn sweep_files(hub_dir: &Path, now: std::time::SystemTime) -> std::io::Result<us
             removed += 1;
         }
     }
+    let live_db = hub_dir.join("hub.sqlite");
+    removed += ferryx_hub_core::staged_swap::prune_pre_move_backups(
+        &live_db,
+        ferryx_hub_core::staged_swap::PRE_MOVE_BACKUPS_KEPT,
+    )?;
+    removed += ferryx_hub_core::staged_swap::prune_stamped_backups(
+        &live_db,
+        PRE_LEASE_SUFFIX,
+        PRE_LEASE_BACKUPS_KEPT,
+    )?;
     let profile = hub_dir
         .join(crate::supervisor::legacy_profile::PROFILE_DIRNAME)
         .join(".omo");
@@ -271,17 +327,27 @@ pub async fn serve(pool: SqlitePool, hub_dir: PathBuf) {
             Err(error) => tracing::warn!(%error, "leftover hub files were not removed"),
         }
         match prune(&pool, Utc::now()).await {
-            Ok(report) => tracing::info!(
-                total = report.total(),
-                action_loop = report.action_loop_seen,
-                outcomes = report.action_loop_outcomes,
-                notices = report.session_watch_notices,
-                outbox = report.chat_outbox,
-                hub_log = report.hub_log,
-                cron_runs = report.cron_runs,
-                ledgers = report.ledgers,
-                "storage retention sweep"
-            ),
+            Ok(report) => {
+                tracing::info!(
+                    total = report.total(),
+                    action_loop = report.action_loop_seen,
+                    outcomes = report.action_loop_outcomes,
+                    notices = report.session_watch_notices,
+                    outbox = report.chat_outbox,
+                    hub_log = report.hub_log,
+                    cron_runs = report.cron_runs,
+                    ledgers = report.ledgers,
+                    "storage retention sweep"
+                );
+                if report.total() > 0 {
+                    if let Err(error) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                        .execute(&pool)
+                        .await
+                    {
+                        tracing::warn!(%error, "post-retention wal_checkpoint failed");
+                    }
+                }
+            }
             Err(error) => tracing::warn!(%error, "storage retention sweep failed"),
         }
         tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
@@ -428,5 +494,96 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(unsent, 1, "an undelivered reply is never pruned");
+    }
+
+    #[tokio::test]
+    async fn prune_handles_mixed_timezones_and_space_datetimes_accurately() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-10-30T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        // Cutoff is 2026-09-30T12:00:00Z (30 days prior).
+        let cases = [
+            // Strictly older across UTC Z, +00:00, +09:00, -09:00, and SQLite space format:
+            ("2026-09-30T11:59:59Z", "old-utc-z"),
+            ("2026-09-30T11:59:59+00:00", "old-utc-offset"),
+            ("2026-09-30T20:59:59+09:00", "old-kst"),
+            ("2026-09-30T02:59:59-09:00", "old-akdt"),
+            ("2026-09-30 11:59:59", "old-space"),
+            // Strictly newer across negative offset (lexicographically earlier date!), +09:00, and 'now':
+            ("2026-09-30T03:00:01-09:00", "new-akdt"),
+            ("2026-09-30T21:00:01+09:00", "new-kst"),
+            ("2026-09-30T12:00:01+00:00", "new-utc-offset"),
+            ("now", "literal-now"),
+        ];
+        for (at, msg) in cases {
+            sqlx::query("INSERT INTO hub_log(at, level, message) VALUES(?, 'info', ?)")
+                .bind(at)
+                .bind(msg)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let report = prune_older_than(&pool, 30, 14, now).await.unwrap();
+        assert_eq!(report.hub_log, 5);
+        let remaining: Vec<String> =
+            sqlx::query_scalar("SELECT message FROM hub_log ORDER BY message")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            remaining,
+            vec!["literal-now", "new-akdt", "new-kst", "new-utc-offset"]
+        );
+    }
+
+    #[test]
+    fn sweep_files_prunes_old_pre_move_and_pre_lease_keeping_safety_copies() {
+        let dir =
+            std::env::temp_dir().join(format!("ferryx-retention-sweep-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for stamp in ["100", "200", "300", "400"] {
+            std::fs::write(dir.join(format!("hub.sqlite.pre-move-{stamp}")), b"m").unwrap();
+            std::fs::write(dir.join(format!("hub.sqlite.pre-lease-{stamp}")), b"l").unwrap();
+        }
+        let removed = sweep_files(&dir, std::time::SystemTime::now()).unwrap();
+        assert_eq!(removed, 4);
+        assert!(dir.join("hub.sqlite.pre-move-300").exists());
+        assert!(dir.join("hub.sqlite.pre-move-400").exists());
+        assert!(!dir.join("hub.sqlite.pre-move-100").exists());
+        assert!(!dir.join("hub.sqlite.pre-move-200").exists());
+        assert!(dir.join("hub.sqlite.pre-lease-300").exists());
+        assert!(dir.join("hub.sqlite.pre-lease-400").exists());
+        assert!(!dir.join("hub.sqlite.pre-lease-100").exists());
+        assert!(!dir.join("hub.sqlite.pre-lease-200").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_10wh_retention_prune_100k_rows() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-10-30T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut tx = pool.begin().await.unwrap();
+        for i in 0..100_000i64 {
+            let days_ago = if i < 200 { 45 } else { i % 20 };
+            let at = (now - TimeDelta::days(days_ago)).to_rfc3339();
+            sqlx::query("INSERT INTO hub_log(at, level, message) VALUES(?, 'info', 'x')")
+                .bind(at)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let start = std::time::Instant::now();
+        let report = prune_older_than(&pool, 30, 14, now).await.unwrap();
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "10WH_BENCH hub_retention_prune_100k total_ms={elapsed_ms:.3} pruned={}",
+            report.hub_log
+        );
+        assert_eq!(report.hub_log, 200);
     }
 }
