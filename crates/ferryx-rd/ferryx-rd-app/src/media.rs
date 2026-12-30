@@ -1580,7 +1580,7 @@ mod transport_signal_tests {
             total_chunks,
             total_size: total_size as u32,
         };
-        frames.push_header(h1, 0, base).unwrap();
+        frames.push_header(h1.clone(), 0, base).unwrap();
         let mut assembled = None;
         for idx in (0..total_chunks).rev() {
             let start = usize::from(idx) * stride;
