@@ -648,11 +648,23 @@ fn local_ipc_availability(
 type FrameSenderMap =
     Arc<parking_lot::Mutex<HashMap<String, tokio::sync::broadcast::Sender<Arc<[u8]>>>>>;
 
+#[cfg(unix)]
+struct PersistentIpcConn {
+    reader: tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: tokio::net::unix::OwnedWriteHalf,
+}
+
 /// Local IPC framed provider connecting daemon to GUI process (§1.1, §4.4)
 pub struct LocalIpcBrowserBackend {
     socket_path: String,
     #[cfg(unix)]
     local_credential: Option<String>,
+    /// Cached token read from `<socket>.token` so steady-state commands avoid disk I/O.
+    #[cfg(unix)]
+    cached_token: Arc<tokio::sync::Mutex<Option<String>>>,
+    /// Persistent authenticated Unix domain socket reused across framed requests.
+    #[cfg(unix)]
+    persistent_conn: Arc<tokio::sync::Mutex<Option<PersistentIpcConn>>>,
     /// Bounds each unix-socket GUI round-trip step. Off unix the transport is the
     /// `Unavailable` stub, which never reads from the GUI.
     #[cfg(unix)]
@@ -685,6 +697,10 @@ impl LocalIpcBrowserBackend {
             socket_path,
             #[cfg(unix)]
             local_credential,
+            #[cfg(unix)]
+            cached_token: Arc::new(tokio::sync::Mutex::new(None)),
+            #[cfg(unix)]
+            persistent_conn: Arc::new(tokio::sync::Mutex::new(None)),
             #[cfg(unix)]
             io_timeout: DEFAULT_IPC_IO_TIMEOUT,
             frame_senders: Arc::new(parking_lot::Mutex::new(HashMap::new())),
@@ -884,10 +900,30 @@ impl LocalIpcBrowserBackend {
     }
 
     #[cfg(unix)]
-    async fn send_framed_request(
+    async fn resolve_ipc_token(&self, sock_path: &std::path::Path, force_reread: bool) -> String {
+        if let Some(ref t) = self.local_credential {
+            return t.clone();
+        }
+        if !force_reread {
+            if let Some(cached) = self.cached_token.lock().await.clone() {
+                return cached;
+            }
+        }
+        let token_path =
+            sock_path.with_file_name(match sock_path.file_name().and_then(|n| n.to_str()) {
+                Some(name) => format!("{name}.token"),
+                None => "browser.token".to_string(),
+            });
+        let token = read_local_ipc_token(&token_path).await;
+        *self.cached_token.lock().await = Some(token.clone());
+        token
+    }
+
+    #[cfg(unix)]
+    async fn connect_and_attach(
         &self,
-        request_bytes: &[u8],
-    ) -> Result<Vec<u8>, RemoteBrowserError> {
+        force_reread_token: bool,
+    ) -> Result<PersistentIpcConn, RemoteBrowserError> {
         use tokio::io::{AsyncWriteExt, BufReader};
 
         if self.socket_path.is_empty() {
@@ -911,17 +947,7 @@ impl LocalIpcBrowserBackend {
 
         let (reader, mut writer) = stream.into_split();
         let mut reader = BufReader::new(reader);
-
-        let token = if let Some(ref t) = self.local_credential {
-            t.clone()
-        } else {
-            let token_path =
-                sock_path.with_file_name(match sock_path.file_name().and_then(|n| n.to_str()) {
-                    Some(name) => format!("{name}.token"),
-                    None => "browser.token".to_string(),
-                });
-            read_local_ipc_token(&token_path).await
-        };
+        let token = self.resolve_ipc_token(sock_path, force_reread_token).await;
 
         let handshake = serde_json::json!({
             "command": "remoteAttach",
@@ -954,20 +980,75 @@ impl LocalIpcBrowserBackend {
             return Err(RemoteBrowserError::Forbidden(err_msg.to_string()));
         }
 
-        let frame = Self::encode_ipc_frame(Self::IPC_CONTENT_TYPE_JSON, request_bytes)?;
-        writer.write_all(&frame).await.map_err(|e| {
-            RemoteBrowserError::ExecutionFailed(format!("Failed to write framed request: {e}"))
-        })?;
-        writer.flush().await.map_err(|e| {
-            RemoteBrowserError::ExecutionFailed(format!("Failed to flush framed request: {e}"))
-        })?;
+        Ok(PersistentIpcConn { reader, writer })
+    }
 
-        let (_, payload) = tokio::time::timeout(self.io_timeout, read_ipc_frame(&mut reader))
-            .await
-            .map_err(|_| {
-                RemoteBrowserError::Unavailable("Timed out waiting for the GUI response".into())
-            })??;
-        Ok(payload)
+    #[cfg(unix)]
+    async fn send_framed_request(
+        &self,
+        request_bytes: &[u8],
+    ) -> Result<Vec<u8>, RemoteBrowserError> {
+        use tokio::io::AsyncWriteExt;
+
+        let frame = Self::encode_ipc_frame(Self::IPC_CONTENT_TYPE_JSON, request_bytes)?;
+        let mut guard = self.persistent_conn.lock().await;
+
+        for attempt in 0..2 {
+            if guard.is_none() {
+                let conn = match self.connect_and_attach(false).await {
+                    Ok(conn) => conn,
+                    Err(RemoteBrowserError::Forbidden(_)) if self.local_credential.is_none() => {
+                        // Token on disk may have rotated; re-read once and retry handshake.
+                        self.connect_and_attach(true).await?
+                    }
+                    Err(err) => return Err(err),
+                };
+                *guard = Some(conn);
+            }
+
+            let conn = guard.as_mut().expect("persistent IPC conn initialized");
+            if let Err(e) = conn.writer.write_all(&frame).await {
+                *guard = None;
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(RemoteBrowserError::ExecutionFailed(format!(
+                    "Failed to write framed request: {e}"
+                )));
+            }
+            if let Err(e) = conn.writer.flush().await {
+                *guard = None;
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(RemoteBrowserError::ExecutionFailed(format!(
+                    "Failed to flush framed request: {e}"
+                )));
+            }
+
+            match tokio::time::timeout(self.io_timeout, read_ipc_frame(&mut conn.reader)).await {
+                Ok(Ok((_, payload))) => return Ok(payload),
+                Ok(Err(err)) => {
+                    *guard = None;
+                    let msg = err.to_string().to_ascii_lowercase();
+                    let is_broken = msg.contains("eof")
+                        || msg.contains("broken pipe")
+                        || msg.contains("connection reset");
+                    if attempt == 0 && is_broken {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(_) => {
+                    *guard = None;
+                    return Err(RemoteBrowserError::Unavailable(
+                        "Timed out waiting for the GUI response".into(),
+                    ));
+                }
+            }
+        }
+
+        unreachable!("bounded reconnect loop always returns within two attempts")
     }
 }
 
@@ -4969,6 +5050,130 @@ pub mod tests {
                 kind: "confirm".into(),
                 message: "Leave?".into()
             }
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_ipc_reuses_persistent_connection_and_reconnects_on_eof() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("browser.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let server = tokio::spawn(async move {
+            for conn_idx in 0..2 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let (reader, mut writer) = stream.into_split();
+                let mut reader = BufReader::new(reader);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.expect("handshake");
+                writer
+                    .write_all(b"{\"type\":\"remoteAttached\"}\n")
+                    .await
+                    .expect("attached");
+                writer.flush().await.expect("flush");
+                // First connection serves 3 requests then closes to force reconnect.
+                let serve = if conn_idx == 0 { 3 } else { 1 };
+                for _ in 0..serve {
+                    let (_, payload) = read_ipc_frame(&mut reader).await.expect("req frame");
+                    let resp = LocalIpcBrowserBackend::encode_ipc_frame(
+                        LocalIpcBrowserBackend::IPC_CONTENT_TYPE_JSON,
+                        &payload,
+                    )
+                    .expect("encode");
+                    writer.write_all(&resp).await.expect("write resp");
+                    writer.flush().await.expect("flush resp");
+                }
+            }
+        });
+
+        let backend = LocalIpcBrowserBackend::new(
+            sock_path.to_string_lossy().into_owned(),
+            Some("tok".into()),
+        );
+        for i in 0..3 {
+            let msg = format!("{{\"n\":{i}}}");
+            let out = backend
+                .send_framed_request(msg.as_bytes())
+                .await
+                .expect("ok");
+            assert_eq!(out, msg.as_bytes());
+        }
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "reused single connection"
+        );
+        // 4th request hits EOF on the closed socket and transparently reconnects once.
+        let out = backend
+            .send_framed_request(b"{\"n\":3}")
+            .await
+            .expect("reconnected");
+        assert_eq!(out, b"{\"n\":3}");
+        assert_eq!(accepts.load(Ordering::SeqCst), 2, "reconnected once");
+        server.await.expect("server");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_local_ipc_persistent_conn() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("bench.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("handshake");
+            writer
+                .write_all(b"{\"type\":\"remoteAttached\"}\n")
+                .await
+                .expect("attached");
+            writer.flush().await.expect("flush");
+            while let Ok((_, payload)) = read_ipc_frame(&mut reader).await {
+                let resp = LocalIpcBrowserBackend::encode_ipc_frame(
+                    LocalIpcBrowserBackend::IPC_CONTENT_TYPE_JSON,
+                    &payload,
+                )
+                .expect("encode");
+                if writer.write_all(&resp).await.is_err() || writer.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let backend = LocalIpcBrowserBackend::new(
+            sock_path.to_string_lossy().into_owned(),
+            Some("tok".into()),
+        );
+        let iters = 500usize;
+        let start = std::time::Instant::now();
+        for _ in 0..iters {
+            let out = backend
+                .send_framed_request(b"{\"op\":\"ping\"}")
+                .await
+                .expect("ok");
+            assert_eq!(out, b"{\"op\":\"ping\"}");
+        }
+        let elapsed = start.elapsed();
+        drop(backend);
+        let _ = server.await;
+        println!(
+            "10WH_BENCH local_ipc_persistent iters={iters} elapsed_ms={:.3} per_cmd_ms={:.4}",
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1000.0 / iters as f64
         );
     }
 }

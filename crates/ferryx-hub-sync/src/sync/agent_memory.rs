@@ -1202,16 +1202,21 @@ pub async fn retry_refused(
     harness: &str,
     permanent: bool,
 ) -> Result<()> {
-    sqlx::query(
+    let sql = if permanent {
         "UPDATE agent_memory SET local_state = 'pending'
           WHERE group_id = ? AND harness = ?
-            AND (local_state = 'refused' OR (? AND local_state = 'declined'))",
-    )
-    .bind(group.as_str())
-    .bind(harness)
-    .bind(permanent)
-    .execute(store.pool())
-    .await?;
+            AND local_state IN ('refused', 'declined')"
+    } else {
+        "UPDATE agent_memory SET local_state = 'pending'
+          WHERE group_id = ? AND harness = ?
+            AND local_state IN ('refused', 'declined')
+            AND local_state = 'refused'"
+    };
+    sqlx::query(sql)
+        .bind(group.as_str())
+        .bind(harness)
+        .execute(store.pool())
+        .await?;
     Ok(())
 }
 

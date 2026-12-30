@@ -1,6 +1,6 @@
 //! Native child-surface presentation for decoded remote desktop NV12 frames.
 
-use ferryx_rd_decode::{ColorMatrix, DecodedVideoFrame, Nv12ColorInfo};
+use ferryx_rd_decode::{ColorMatrix, DecodedVideoFrame, Nv12ColorInfo, Nv12FrameRef};
 
 use ferryx_native_terminal::child_surface::{ChildSurfaceGeometry, GeometryLatch};
 use ferryx_native_terminal::composition::LogicalBounds;
@@ -348,7 +348,15 @@ impl RdNativeSurface {
         &mut self,
         decoded: &DecodedVideoFrame,
     ) -> Result<(u32, u32), RdSurfaceError> {
-        let frame = &decoded.frame;
+        self.present_nv12_ref(&Nv12FrameRef::from_decoded(decoded))
+    }
+
+    /// Uploads borrowed NV12 planes directly into the GPU textures without an intermediate
+    /// CPU plane copy. `wgpu::Queue::write_texture` copies into its staging ring before returning.
+    pub fn present_nv12_ref(
+        &mut self,
+        frame: &Nv12FrameRef<'_>,
+    ) -> Result<(u32, u32), RdSurfaceError> {
         let dimensions = (frame.width, frame.height);
         if !self.visible {
             return Ok(dimensions);
@@ -400,14 +408,14 @@ impl RdNativeSurface {
         for (texture, plane, stride, width, height) in [
             (
                 &textures.y_tex,
-                &frame.y_plane,
+                frame.y_plane,
                 frame.y_stride,
                 frame.width,
                 frame.height,
             ),
             (
                 &textures.uv_tex,
-                &frame.uv_plane,
+                frame.uv_plane,
                 frame.uv_stride,
                 frame.width / 2,
                 frame.height / 2,
@@ -450,11 +458,11 @@ impl RdNativeSurface {
         };
         let uniforms = FrameUniforms {
             rect: [rect.offset_x, rect.offset_y, rect.scale_x, rect.scale_y],
-            matrix_id: match decoded.color.matrix {
+            matrix_id: match frame.color.matrix {
                 ColorMatrix::Bt601 => 0,
                 ColorMatrix::Bt709 => 1,
             },
-            full_range: u32::from(decoded.color.full_range),
+            full_range: u32::from(frame.color.full_range),
             padding: [0; 2],
         };
         self.gpu
@@ -510,7 +518,7 @@ impl RdNativeSurface {
             // X11 drops what is presented to an unmapped window, so show this frame once more:
             // a host with a still screen may send no other.
             #[cfg(target_os = "linux")]
-            return self.present_frame(decoded);
+            return self.present_nv12_ref(frame);
         }
         Ok(dimensions)
     }

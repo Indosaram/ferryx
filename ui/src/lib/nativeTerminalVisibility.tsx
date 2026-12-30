@@ -120,11 +120,51 @@ type OverlayState = {
   occluders: readonly Occluder[];
 };
 
-const overlaySubscribers = new Set<(state: OverlayState) => void>();
+type BoxReader = (element: Element) => DOMRect;
+type OverlaySubscriber = (state: OverlayState, readBox: BoxReader) => void;
+
+const overlaySubscribers = new Set<OverlaySubscriber>();
 let overlayObserver: MutationObserver | null = null;
 let rectOccluderCleanup: (() => void) | null = null;
 let observedRectOccluders: Element[] = [];
+let currentOverlayState: OverlayState | null = null;
+let rectRefreshFrame: number | null = null;
+let rectRefreshPending = false;
+let mountLayoutFrame: number | null = null;
 let lastReportedInputOwner: boolean | undefined;
+
+const RECT_VISIBILITY_ATTRIBUTES = new Set(["data-visible", "data-removed", "data-state"]);
+const RECT_SETTLED_EVENTS = new Set(["transitionend", "transitioncancel", "animationend", "animationcancel"]);
+
+function readElementBox(element: Element): DOMRect {
+  return element.getBoundingClientRect();
+}
+
+function createBoxReader(): BoxReader {
+  let cache: Map<Element, DOMRect> | null = null;
+  return (element: Element) => {
+    if (cache === null) {
+      cache = new Map();
+    } else {
+      const hit = cache.get(element);
+      if (hit !== undefined) return hit;
+    }
+    const rect = element.getBoundingClientRect();
+    cache.set(element, rect);
+    return rect;
+  };
+}
+
+function hasAnyOverlaySurface(state: OverlayState | null): boolean {
+  if (!state) return false;
+  return (
+    state.inputOwned ||
+    state.occluding ||
+    state.externalInputOwned ||
+    state.wheelOwned ||
+    state.occluders.length > 0
+  );
+}
 
 function getOverlayState(): OverlayState {
   if (typeof document === "undefined") {
@@ -204,9 +244,14 @@ function boxOf(element: Element): OcclusionRect {
 }
 
 /** CSS box offsets that keep `target`'s content off the toasts inside `toasterSelector`. */
-function toastInset(occluders: readonly Occluder[], target: Element | null, toasterSelector: string): string {
+function toastInset(
+  occluders: readonly Occluder[],
+  target: Element | null,
+  toasterSelector: string,
+  readBox: BoxReader = readElementBox,
+): string {
   if (target === null) return "0px";
-  const box = target.getBoundingClientRect();
+  const box = readBox(target);
   let top = box.bottom;
   let left = box.right;
   for (const occluder of occluders) {
@@ -228,20 +273,32 @@ function toastInset(occluders: readonly Occluder[], target: Element | null, toas
   return "0px";
 }
 
-function persistentToastPadding(occluders: readonly Occluder[], target: Element | null): string {
-  return toastInset(occluders, target, PERSISTENT_TOASTS_SELECTOR);
+function persistentToastPadding(
+  occluders: readonly Occluder[],
+  target: Element | null,
+  readBox: BoxReader = readElementBox,
+): string {
+  return toastInset(occluders, target, PERSISTENT_TOASTS_SELECTOR, readBox);
 }
 
 /** macOS terminals sit below the DOM, so toasts already paint over them there. */
-function terminalToastInset(occluders: readonly Occluder[], target: Element | null): string {
-  return isMacShortcutPlatform() ? "0px" : toastInset(occluders, target, TOASTER_SELECTOR);
+function terminalToastInset(
+  occluders: readonly Occluder[],
+  target: Element | null,
+  readBox: BoxReader = readElementBox,
+): string {
+  return isMacShortcutPlatform() ? "0px" : toastInset(occluders, target, TOASTER_SELECTOR, readBox);
 }
 
 /** Whether any occluder covers part of `target`. An unmeasured target counts as covered. */
-function occludesTarget(occluders: readonly Occluder[], target: Element | null): boolean {
+function occludesTarget(
+  occluders: readonly Occluder[],
+  target: Element | null,
+  readBox: BoxReader = readElementBox,
+): boolean {
   if (occluders.length === 0) return false;
   if (target === null) return true;
-  const box = target.getBoundingClientRect();
+  const box = readBox(target);
   return occluders.some((occluder) => {
     if (occluder === "viewport") return true;
     // An occluder that wraps `target` (such as a floating card around its own browser pane)
@@ -272,6 +329,96 @@ function reportDomOverlayInputOwner(active: boolean): void {
   });
 }
 
+function notifyOverlaySubscribers(state: OverlayState): void {
+  if (overlaySubscribers.size === 0) return;
+  const readBox = createBoxReader();
+  for (const subscriber of overlaySubscribers) subscriber(state, readBox);
+}
+
+function cancelPendingRectRefresh(): void {
+  if (rectRefreshFrame !== null) {
+    cancelAnimationFrame(rectRefreshFrame);
+    rectRefreshFrame = null;
+  }
+  if (mountLayoutFrame !== null) {
+    cancelAnimationFrame(mountLayoutFrame);
+    mountLayoutFrame = null;
+  }
+  rectRefreshPending = false;
+}
+
+/**
+ * Re-measures only the tracked rect occluders without re-running the 4 full-document
+ * `querySelectorAll` scans. Falls back to a full `updateOverlayState()` if any tracked
+ * occluder was detached from the DOM.
+ */
+function refreshObservedRectOccluders(): void {
+  if (overlaySubscribers.size === 0) return;
+  const current = currentOverlayState;
+  if (!current || observedRectOccluders.length === 0) {
+    updateOverlayState();
+    return;
+  }
+  const nextOccluders: Occluder[] = [];
+  for (const occluder of current.occluders) {
+    if (occluder === "viewport") {
+      nextOccluders.push("viewport");
+      continue;
+    }
+    if (!occluder.element.isConnected) {
+      updateOverlayState();
+      return;
+    }
+    nextOccluders.push(boxOf(occluder.element));
+  }
+  const next: OverlayState = { ...current, occluders: nextOccluders };
+  currentOverlayState = next;
+  notifyOverlaySubscribers(next);
+}
+
+/**
+ * Leading + trailing rAF coalescing for rect-occluder geometry changes (`style`/`class`/
+ * `ResizeObserver`/transition events): the first change in a frame re-measures immediately
+ * (so animations/transitions never unmask for a frame), and any further mutations in the
+ * same frame coalesce into at most one trailing `requestAnimationFrame`.
+ */
+function scheduleRectOccluderRefresh(trailingOnly = false): void {
+  if (overlaySubscribers.size === 0) return;
+  if (typeof requestAnimationFrame !== "function") {
+    refreshObservedRectOccluders();
+    return;
+  }
+  if (mountLayoutFrame !== null) {
+    cancelAnimationFrame(mountLayoutFrame);
+    mountLayoutFrame = null;
+  }
+  if (rectRefreshFrame !== null) {
+    rectRefreshPending = true;
+    return;
+  }
+  if (!trailingOnly) {
+    refreshObservedRectOccluders();
+  } else {
+    rectRefreshPending = true;
+  }
+  rectRefreshFrame = requestAnimationFrame(() => {
+    rectRefreshFrame = null;
+    if (rectRefreshPending) {
+      rectRefreshPending = false;
+      refreshObservedRectOccluders();
+    }
+  });
+}
+
+function scheduleMountLayoutRefresh(): void {
+  if (overlaySubscribers.size === 0 || typeof requestAnimationFrame !== "function") return;
+  if (mountLayoutFrame !== null) return;
+  mountLayoutFrame = requestAnimationFrame(() => {
+    mountLayoutFrame = null;
+    refreshObservedRectOccluders();
+  });
+}
+
 function syncRectOccluderObservers(occluders: readonly Occluder[]): void {
   const nextElements: Element[] = [];
   for (const occluder of occluders) {
@@ -288,20 +435,37 @@ function syncRectOccluderObservers(occluders: readonly Occluder[]): void {
   rectOccluderCleanup?.();
   rectOccluderCleanup = null;
 
-  if (nextElements.length === 0) return;
+  if (nextElements.length === 0) {
+    cancelPendingRectRefresh();
+    return;
+  }
 
   const styleObserver = typeof MutationObserver !== "undefined"
-    ? new MutationObserver(() => {
-        updateOverlayState();
+    ? new MutationObserver((records) => {
+        for (const record of records) {
+          if (record.attributeName !== null && RECT_VISIBILITY_ATTRIBUTES.has(record.attributeName)) {
+            updateOverlayState();
+            return;
+          }
+        }
+        scheduleRectOccluderRefresh();
       })
     : null;
   const resizeObserver = typeof ResizeObserver !== "undefined"
     ? new ResizeObserver(() => {
-        updateOverlayState();
+        scheduleRectOccluderRefresh();
       })
     : null;
-  const onTransitionOrAnimation = () => {
-    updateOverlayState();
+  const onTransitionOrAnimation = (event: Event) => {
+    if (RECT_SETTLED_EVENTS.has(event.type)) {
+      cancelPendingRectRefresh();
+      refreshObservedRectOccluders();
+      return;
+    }
+    scheduleRectOccluderRefresh();
+  };
+  const onWindowResize = () => {
+    scheduleRectOccluderRefresh(true);
   };
 
   for (const el of nextElements) {
@@ -314,6 +478,9 @@ function syncRectOccluderObservers(occluders: readonly Occluder[]): void {
       el.addEventListener(eventName, onTransitionOrAnimation);
     }
   }
+  if (typeof window !== "undefined") {
+    window.addEventListener("resize", onWindowResize);
+  }
 
   rectOccluderCleanup = () => {
     styleObserver?.disconnect();
@@ -323,14 +490,23 @@ function syncRectOccluderObservers(occluders: readonly Occluder[]): void {
         el.removeEventListener(eventName, onTransitionOrAnimation);
       }
     }
+    if (typeof window !== "undefined") {
+      window.removeEventListener("resize", onWindowResize);
+    }
   };
+
+  // An anchored popover may be placed by a style write after mount (it starts off screen until
+  // its position is computed), so schedule a single shared rAF re-measure once laid out.
+  scheduleMountLayoutRefresh();
 }
 
 function updateOverlayState(): void {
+  cancelPendingRectRefresh();
   const next = getOverlayState();
+  currentOverlayState = next;
   syncRectOccluderObservers(next.occluders);
   reportDomOverlayInputOwner(next.inputOwned || next.wheelOwned);
-  for (const subscriber of overlaySubscribers) subscriber(next);
+  notifyOverlaySubscribers(next);
 }
 
 /** Re-measures active occlusion boxes after a programmatic move/resize without a DOM mutation. */
@@ -339,23 +515,51 @@ export function notifyNativeSurfaceOcclusionChanged(): void {
   updateOverlayState();
 }
 
+function couldBeScannedSurface(el: Element): boolean {
+  return (
+    el.hasAttribute("role") ||
+    el.hasAttribute("data-native-terminal-input-owner") ||
+    el.hasAttribute("data-native-terminal-wheel-owner") ||
+    el.hasAttribute("data-native-browser-occlusion") ||
+    el.hasAttribute("data-sonner-toast")
+  );
+}
+
 function holdsScannedSurface(node: Node): boolean {
   // Removed subtrees are detached but still queryable.
-  return node instanceof Element &&
-    (node.matches(SCANNED_SURFACE_SELECTOR) || node.querySelector(SCANNED_SURFACE_SELECTOR) !== null);
+  if (!(node instanceof Element)) return false;
+  if (couldBeScannedSurface(node) && node.matches(SCANNED_SURFACE_SELECTOR)) return true;
+  if (node.firstElementChild === null) return false;
+  // Walk descendants checking cheap O(1) attribute presence before running complex CSS selector matching.
+  const stack: Element[] = [node];
+  while (stack.length > 0) {
+    const parent = stack.pop()!;
+    let child = parent.firstElementChild;
+    while (child !== null) {
+      if (couldBeScannedSurface(child) && child.matches(SCANNED_SURFACE_SELECTOR)) return true;
+      if (child.firstElementChild !== null) stack.push(child);
+      child = child.nextElementSibling;
+    }
+  }
+  return false;
 }
 
 /** Whether a mutation can change what getOverlayState reports; any other DOM churn is skipped. */
 function affectsOverlayState(record: MutationRecord): boolean {
   if (record.type === "attributes") {
     if (!(record.target instanceof Element)) return false;
-    if (holdsScannedSurface(record.target) || record.target.closest(SURFACE_CONTAINER_SELECTOR) !== null) {
+    if (record.attributeName !== null && SURFACE_IDENTITY_ATTRIBUTES.has(record.attributeName)) {
       return true;
     }
-    return record.attributeName !== null && SURFACE_IDENTITY_ATTRIBUTES.has(record.attributeName);
+    if (holdsScannedSurface(record.target)) return true;
+    return hasAnyOverlaySurface(currentOverlayState) && record.target.closest(SURFACE_CONTAINER_SELECTOR) !== null;
   }
-  // Content changing inside a surface (or a menu inside a popper wrapper) can resize or open it.
-  if (record.target instanceof Element && record.target.closest(SURFACE_CONTAINER_SELECTOR) !== null) {
+  // Content changing inside an active surface (or a menu inside a popper wrapper) can resize or open it.
+  if (
+    hasAnyOverlaySurface(currentOverlayState) &&
+    record.target instanceof Element &&
+    record.target.closest(SURFACE_CONTAINER_SELECTOR) !== null
+  ) {
     return true;
   }
   for (const node of record.addedNodes) if (holdsScannedSurface(node)) return true;
@@ -363,7 +567,7 @@ function affectsOverlayState(record: MutationRecord): boolean {
   return false;
 }
 
-function subscribeOverlayState(subscriber: (state: OverlayState) => void): () => void {
+function subscribeOverlayState(subscriber: OverlaySubscriber): () => void {
   overlaySubscribers.add(subscriber);
   if (!overlayObserver) {
     overlayObserver = new MutationObserver((records) => {
@@ -379,8 +583,12 @@ function subscribeOverlayState(subscriber: (state: OverlayState) => void): () =>
         "aria-hidden", "hidden",
       ],
     });
+    updateOverlayState();
+  } else if (currentOverlayState !== null) {
+    subscriber(currentOverlayState, createBoxReader());
+  } else {
+    updateOverlayState();
   }
-  updateOverlayState();
   return () => {
     overlaySubscribers.delete(subscriber);
     if (overlaySubscribers.size === 0) {
@@ -388,7 +596,9 @@ function subscribeOverlayState(subscriber: (state: OverlayState) => void): () =>
       overlayObserver = null;
       rectOccluderCleanup?.();
       rectOccluderCleanup = null;
+      cancelPendingRectRefresh();
       observedRectOccluders = [];
+      currentOverlayState = null;
       lastReportedInputOwner = undefined;
     }
   };
@@ -400,7 +610,9 @@ export function resetNativeTerminalVisibilityForTests(): void {
   overlayObserver = null;
   rectOccluderCleanup?.();
   rectOccluderCleanup = null;
+  cancelPendingRectRefresh();
   observedRectOccluders = [];
+  currentOverlayState = null;
   overlaySubscribers.clear();
   lastReportedInputOwner = undefined;
 }
@@ -472,9 +684,9 @@ export function useNativeSurfaceOwnerOccluded(): boolean {
 /** `measure` of the current occluders against `target`, kept current as either moves. */
 function useOcclusionMeasure<T extends boolean | string>(
   target: RefObject<Element | null>,
-  measure: (occluders: readonly Occluder[], target: Element | null) => T,
+  measure: (occluders: readonly Occluder[], target: Element | null, readBox?: BoxReader) => T,
 ): T {
-  const [measured, setMeasured] = useState<T>(() => measure(getOverlayState().occluders, null));
+  const [measured, setMeasured] = useState<T>(() => measure((currentOverlayState ?? getOverlayState()).occluders, null));
 
   useEffect(() => {
     if (typeof document === "undefined" || typeof MutationObserver === "undefined") {
@@ -485,8 +697,8 @@ function useOcclusionMeasure<T extends boolean | string>(
     let targetMoveCleanup: (() => void) | null = null;
 
     const recheck = () => {
-      // Measured afresh: a window resize moves a fixed toast without any mutation on it.
-      setMeasured(measure(getOverlayState().occluders, target.current));
+      const occluders = (currentOverlayState ?? getOverlayState()).occluders;
+      setMeasured(measure(occluders, target.current));
     };
 
     const scheduleRecheck = () => {
@@ -531,28 +743,22 @@ function useOcclusionMeasure<T extends boolean | string>(
         scheduleRecheck();
       };
       document.addEventListener("scroll", onScroll, { capture: true, passive: true });
-      window.addEventListener("resize", scheduleRecheck);
 
       targetMoveCleanup = () => {
         resizeObserver?.disconnect();
         ancestorObserver?.disconnect();
         document.removeEventListener("scroll", onScroll, { capture: true });
-        window.removeEventListener("resize", scheduleRecheck);
       };
     };
 
-    const unsubscribe = subscribeOverlayState((next) => {
-      setMeasured(measure(next.occluders, target.current));
+    const unsubscribe = subscribeOverlayState((next, readBox) => {
+      setMeasured(measure(next.occluders, target.current, readBox));
       const hasRectOccluder = next.occluders.some((occluder) => occluder !== "viewport");
       syncTargetMoveWatchers(hasRectOccluder);
       if (frame !== null) {
         cancelAnimationFrame(frame);
         frame = null;
       }
-      if (!hasRectOccluder) return;
-      // An anchored popover is placed by a style write the observer does not watch (it starts
-      // off screen until its position is computed), so its box is measured again once laid out.
-      scheduleRecheck();
     });
     return () => {
       if (frame !== null) cancelAnimationFrame(frame);

@@ -83,6 +83,7 @@ pub struct ViewerInfo {
 
 type FrameBroadcasters =
     Arc<parking_lot::Mutex<HashMap<String, tokio::sync::broadcast::Sender<Vec<u8>>>>>;
+type LastFrames = Arc<parking_lot::Mutex<HashMap<String, Vec<u8>>>>;
 
 type SubscribersPerBrowser = Arc<parking_lot::Mutex<HashMap<String, HashMap<String, ViewerInfo>>>>;
 type QuarantinedPermits = Arc<
@@ -100,6 +101,7 @@ struct ProducerStopper {
     active_stream_ids: Arc<parking_lot::Mutex<HashMap<String, u32>>>,
     captures_in_progress: Arc<AtomicUsize>,
     quarantined_permits: QuarantinedPermits,
+    last_frames: LastFrames,
 }
 
 impl ProducerStopper {
@@ -118,6 +120,7 @@ impl ProducerStopper {
         drop(active_map);
         self.active_stream_ids.lock().remove(browser_id);
         self.producer_handles.lock().remove(browser_id);
+        self.last_frames.lock().remove(browser_id);
         if drop_subscribers {
             self.subscribers.lock().remove(browser_id);
         }
@@ -149,6 +152,7 @@ pub struct BrowserRemoteService {
     desktop_epoch: Arc<AtomicU64>,
     service_epoch: u64,
     frame_broadcaster: FrameBroadcasters,
+    last_frames: LastFrames,
     snapshot_source: Arc<parking_lot::RwLock<Arc<dyn BrowserSnapshotSource>>>,
     native_capture_semaphore: Arc<tokio::sync::Semaphore>,
     quarantined_permits: QuarantinedPermits,
@@ -187,6 +191,7 @@ impl BrowserRemoteService {
             desktop_epoch: Arc::new(AtomicU64::new(1)),
             service_epoch: 1,
             frame_broadcaster: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            last_frames: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             snapshot_source: Arc::new(parking_lot::RwLock::new(Arc::new(
                 UnsupportedSnapshotSource,
             ))),
@@ -216,6 +221,7 @@ impl BrowserRemoteService {
             desktop_epoch: Arc::new(AtomicU64::new(1)),
             service_epoch: 1,
             frame_broadcaster: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            last_frames: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             snapshot_source: Arc::new(parking_lot::RwLock::new(snapshot_source)),
             native_capture_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
             quarantined_permits: Arc::new(parking_lot::Mutex::new(HashMap::new())),
@@ -231,6 +237,10 @@ impl BrowserRemoteService {
 
     pub fn frame_broadcaster(&self) -> &FrameBroadcasters {
         &self.frame_broadcaster
+    }
+
+    pub fn latest_frame(&self, browser_id: &str) -> Option<Vec<u8>> {
+        self.last_frames.lock().get(browser_id).cloned()
     }
 
     pub fn active_stream_id(&self, browser_id: &str) -> Option<u32> {
@@ -258,6 +268,7 @@ impl BrowserRemoteService {
             active_stream_ids: Arc::clone(&self.active_stream_ids),
             captures_in_progress: Arc::clone(&self.captures_in_progress),
             quarantined_permits: Arc::clone(&self.quarantined_permits),
+            last_frames: Arc::clone(&self.last_frames),
         }
     }
 
@@ -440,6 +451,15 @@ impl BrowserRemoteService {
 
         if was_empty {
             self.spawn_capture_producer(browser_id.to_string(), stream_id, negotiated.clone());
+        } else {
+            // Deliver the latest cached frame immediately to newly joined viewers even when
+            // the page is static, and wake the producer if it was parked.
+            if let Some(cached_frame) = self.last_frames.lock().get(browser_id).cloned() {
+                if let Some(tx) = self.frame_broadcaster.lock().get(browser_id).cloned() {
+                    let _ = tx.send(cached_frame);
+                }
+            }
+            self.visibility_notify.notify_waiters();
         }
 
         Ok((subscription_id, negotiated))
@@ -473,6 +493,7 @@ impl BrowserRemoteService {
                     handle.abort();
                 }
                 self.frame_broadcaster.lock().remove(browser_id);
+                self.last_frames.lock().remove(browser_id);
             }
         }
 
@@ -531,6 +552,7 @@ impl BrowserRemoteService {
         let native_capture_semaphore = Arc::clone(&self.native_capture_semaphore);
         let quarantined_permits = Arc::clone(&self.quarantined_permits);
         let visibility_notify = Arc::clone(&self.visibility_notify);
+        let last_frames = Arc::clone(&self.last_frames);
         let manager = self.manager.clone();
         let desktop_epoch = Arc::clone(&self.desktop_epoch);
         let service_epoch = self.service_epoch;
@@ -845,6 +867,9 @@ impl BrowserRemoteService {
                         continue;
                     }
                 };
+                last_frames
+                    .lock()
+                    .insert(browser_id_clone.clone(), frame_bytes.clone());
                 if tx.send(frame_bytes).is_err() && had_receivers {
                     // All frame receivers disconnected during send: stop GUI capture immediately (R6-9)
                     stopper.stop(&browser_id_clone, true);
@@ -1709,5 +1734,62 @@ mod tests {
         assert!(!resumed.is_empty());
 
         service.unsubscribe(&b1, &sub);
+    }
+
+    #[tokio::test]
+    async fn newly_joined_viewer_receives_cached_frame_immediately_on_static_page() {
+        use crate::browser::snapshot_source::{
+            sample_valid_jpeg_bytes, BrowserSnapshot, FakeBrowserSnapshotSource,
+            FakeSnapshotBehavior,
+        };
+
+        let (service, b1) = create_test_service();
+        let source = Arc::new(FakeBrowserSnapshotSource::new(FakeSnapshotBehavior::Fixed(
+            BrowserSnapshot::new(
+                sample_valid_jpeg_bytes(),
+                SnapshotFormat::Jpeg { quality: 70 },
+                800,
+                600,
+            ),
+        )));
+        service.set_snapshot_source(source);
+
+        let mut rx1 = service.subscribe_frames(&b1);
+        let slow_profile = NegotiatedCaptureProfile {
+            interval_ms: 5000,
+            ..Default::default()
+        };
+        let (sub1, _) = service
+            .subscribe_with_profile(&b1, "dev-1", "v-1", Some(slow_profile))
+            .unwrap();
+
+        // First viewer receives the initial frame and populates the cached frame.
+        let initial = tokio::time::timeout(std::time::Duration::from_secs(1), rx1.recv())
+            .await
+            .expect("initial frame for viewer 1")
+            .expect("channel open");
+        assert!(!initial.is_empty());
+        assert_eq!(
+            service.latest_frame(&b1).as_deref(),
+            Some(initial.as_slice())
+        );
+
+        // A second viewer joins while the producer is waiting on its 5 s interval:
+        // it must receive the cached frame immediately (well under 100 ms).
+        let mut rx2 = service.subscribe_frames(&b1);
+        let sub2 = service.subscribe(&b1, "dev-2", "v-2").unwrap();
+        let immediate = tokio::time::timeout(std::time::Duration::from_millis(100), rx2.recv())
+            .await
+            .expect("newly joined viewer must receive cached frame immediately")
+            .expect("channel open");
+        assert_eq!(immediate, initial);
+
+        assert!(service.unsubscribe(&b1, &sub1));
+        assert!(service.unsubscribe(&b1, &sub2));
+        assert_eq!(
+            service.latest_frame(&b1),
+            None,
+            "last unsubscribe clears cached frame"
+        );
     }
 }

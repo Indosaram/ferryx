@@ -734,3 +734,220 @@ async fn owner_messages_answered_within_60s_count_on_every_adapter() {
         .unwrap();
     assert_eq!(measured.owner_messages_answered_60s, 5);
 }
+
+#[tokio::test]
+async fn hub_supervisor_runtime_indexes_and_started_line_plan() {
+    let pool = memory_pool_long_timeout().await;
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'index'
+          AND name IN (
+            'idx_supervisor_requests_msg_id',
+            'idx_supervisor_questions_open_status',
+            'idx_supervisor_questions_asked_by',
+            'idx_supervisor_goal_runs_running',
+            'idx_supervisor_goal_runs_queued',
+            'idx_supervisor_memory_sources_ingest_state'
+          )
+          ORDER BY name",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(names.len(), 6, "expected all 6 0962 indexes, got {names:?}");
+
+    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+        "EXPLAIN QUERY PLAN
+         SELECT DISTINCT goal_id FROM supervisor_requests
+          WHERE source_adapter = ?1
+            AND (source_message_id = ?2
+                 OR (source_message_id >= ?2 || '#' AND source_message_id < ?2 || '$'))",
+    )
+    .bind("slack")
+    .bind("msg-1")
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        plan.iter()
+            .any(|row| row.3.contains("sqlite_autoindex_supervisor_requests_1")),
+        "expected unique index lookup in plan, got {plan:?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|row| row.3.contains("SCAN supervisor_requests")),
+        "must not full-scan supervisor_requests: {plan:?}"
+    );
+}
+
+#[tokio::test]
+async fn started_line_matches_exact_and_hash_parts_only() {
+    let pool = memory_pool_long_timeout().await;
+    let sup_id = uuid::Uuid::new_v4().to_string();
+    let proj_id = uuid::Uuid::new_v4().to_string();
+    let g1 = uuid::Uuid::new_v4().to_string();
+    let g2 = uuid::Uuid::new_v4().to_string();
+    let g3 = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO supervisor_identity(supervisor_id, owner_principal, memory_name, created_at)
+         VALUES (?, 'owner-1', 'ferryx-supervisor', 'now')",
+    )
+    .bind(&sup_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO supervisor_projects(project_id, supervisor_id, name, repo_identity, created_at)
+         VALUES (?, ?, 'proj', 'repo', 'now')",
+    )
+    .bind(&proj_id)
+    .bind(&sup_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (lane, goal) in [("lane-1", &g1), ("lane-2", &g2), ("lane-3", &g3)] {
+        sqlx::query(
+            "INSERT INTO lanes(key, title, lead_session_key, cwd, brief_path, session_key, status,
+                done_signals, last_activity_at, created_at, updated_at)
+             VALUES (?, ?, 'lead', '/tmp', '/tmp/brief.md', 'sess', 'working', '[]', 'now', 'now', 'now')",
+        )
+        .bind(lane)
+        .bind(lane)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO lane_goal(lane_key, mode, turn_limit, turns_used, revision, converge_misses, updated_at)
+             VALUES (?, 'supervised', 10, 0, 1, 0, 'now')",
+        )
+        .bind(lane)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key, owner_principal,
+                run_state, revision, operation_grant, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'owner-1', 'running', 1, '[]', 'now', 'now')",
+        )
+        .bind(goal)
+        .bind(&sup_id)
+        .bind(&proj_id)
+        .bind(lane)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let sha = "a".repeat(64);
+    for (adapter, msg_id, goal) in [
+        ("slack", "m1", &g1),
+        ("slack", "m1#part1", &g2),
+        ("slack", "m1$other", &g3),
+        ("slack", "m10", &g3),
+    ] {
+        sqlx::query(
+            "INSERT INTO supervisor_requests(source_adapter, source_message_id, body, body_sha256,
+                supervisor_id, goal_id, owner_principal, admitted_revision, created_at)
+             VALUES (?, ?, 'body', ?, ?, ?, 'owner-1', 1, 'now')",
+        )
+        .bind(adapter)
+        .bind(msg_id)
+        .bind(&sha)
+        .bind(&sup_id)
+        .bind(goal)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let mut conn = pool.acquire().await.unwrap();
+    let line = started_line(&mut conn, "slack", "m1", "en")
+        .await
+        .unwrap()
+        .expect("started line");
+    assert!(line.contains(&g1), "missing exact goal {g1}: {line}");
+    assert!(line.contains(&g2), "missing #part goal {g2}: {line}");
+    assert!(!line.contains(&g3), "must not match $ or 0 suffix: {line}");
+    assert!(started_line(&mut conn, "slack", "missing", "en")
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+#[ignore = "10WH benchmark"]
+async fn bench_started_line_sargable_lookup() {
+    let pool = memory_pool_long_timeout().await;
+    let sup_id = uuid::Uuid::new_v4().to_string();
+    let proj_id = uuid::Uuid::new_v4().to_string();
+    let goal_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO supervisor_identity(supervisor_id, owner_principal, memory_name, created_at)
+         VALUES (?, 'owner-1', 'ferryx-supervisor', 'now')",
+    )
+    .bind(&sup_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO supervisor_projects(project_id, supervisor_id, name, repo_identity, created_at)
+         VALUES (?, ?, 'proj', 'repo', 'now')",
+    )
+    .bind(&proj_id)
+    .bind(&sup_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO lanes(key, title, lead_session_key, cwd, brief_path, session_key, status,
+            done_signals, last_activity_at, created_at, updated_at)
+         VALUES ('bench-lane', 'bench', 'lead', '/tmp', '/tmp/brief.md', 'sess', 'working', '[]', 'now', 'now', 'now')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO lane_goal(lane_key, mode, turn_limit, turns_used, revision, converge_misses, updated_at)
+         VALUES ('bench-lane', 'supervised', 10, 0, 1, 0, 'now')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key, owner_principal,
+            run_state, revision, operation_grant, created_at, updated_at)
+         VALUES (?, ?, ?, 'bench-lane', 'owner-1', 'running', 1, '[]', 'now', 'now')",
+    )
+    .bind(&goal_id)
+    .bind(&sup_id)
+    .bind(&proj_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let sha = "a".repeat(64);
+    for i in 0..500u32 {
+        sqlx::query(
+            "INSERT INTO supervisor_requests(source_adapter, source_message_id, body, body_sha256,
+                supervisor_id, goal_id, owner_principal, admitted_revision, created_at)
+             VALUES ('slack', ?, 'body', ?, ?, ?, 'owner-1', 1, 'now')",
+        )
+        .bind(format!("bench-{i}"))
+        .bind(&sha)
+        .bind(&sup_id)
+        .bind(&goal_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let mut conn = pool.acquire().await.unwrap();
+    let iterations = 200u32;
+    let start = std::time::Instant::now();
+    for i in 0..iterations {
+        let _ = started_line(&mut conn, "slack", &format!("bench-{}", i % 500), "en")
+            .await
+            .unwrap();
+    }
+    let elapsed_us = start.elapsed().as_micros();
+    println!(
+        "10WH_BENCH ferryx_hub_supervisor.started_line iterations={iterations} rows=500 elapsed_us={elapsed_us}"
+    );
+}

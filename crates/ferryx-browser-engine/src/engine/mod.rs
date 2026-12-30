@@ -752,47 +752,346 @@ fn devtools(tab: String, id: u32, session: Option<&str>, method: &str, params: &
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ForwardedDevtoolsEvent {
+    session: Option<String>,
+    method: String,
+    params: String,
+}
+
+const MAX_CDP_JSON_DEPTH: usize = 128;
+
+fn skip_json_ws(bytes: &[u8], pos: &mut usize) {
+    while let Some(&b) = bytes.get(*pos) {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            *pos += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Scans a JSON string token starting at `bytes[*pos] == b'"'`, returning whether it contained
+/// any backslash escape sequence.
+fn skip_json_string(bytes: &[u8], pos: &mut usize) -> Option<bool> {
+    if bytes.get(*pos) != Some(&b'"') {
+        return None;
+    }
+    *pos += 1;
+    let mut has_escape = false;
+    while *pos < bytes.len() {
+        match bytes[*pos] {
+            b'"' => {
+                *pos += 1;
+                return Some(has_escape);
+            }
+            b'\\' => {
+                has_escape = true;
+                *pos += 1;
+                if *pos >= bytes.len() {
+                    return None;
+                }
+                *pos += 1;
+            }
+            0x00..=0x1F => return None,
+            _ => *pos += 1,
+        }
+    }
+    None
+}
+
+fn decode_json_string<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<std::borrow::Cow<'a, str>> {
+    let start = *pos;
+    let has_escape = skip_json_string(bytes, pos)?;
+    let raw = &bytes[start..*pos];
+    if !has_escape {
+        std::str::from_utf8(&raw[1..raw.len() - 1])
+            .ok()
+            .map(std::borrow::Cow::Borrowed)
+    } else {
+        serde_json::from_slice::<String>(raw)
+            .ok()
+            .map(std::borrow::Cow::Owned)
+    }
+}
+
+fn skip_json_number(bytes: &[u8], pos: &mut usize) -> Option<()> {
+    if bytes.get(*pos) == Some(&b'-') {
+        *pos += 1;
+    }
+    match bytes.get(*pos) {
+        Some(&b'0') => *pos += 1,
+        Some(b'1'..=b'9') => {
+            *pos += 1;
+            while matches!(bytes.get(*pos), Some(b'0'..=b'9')) {
+                *pos += 1;
+            }
+        }
+        _ => return None,
+    }
+    if bytes.get(*pos) == Some(&b'.') {
+        *pos += 1;
+        if !matches!(bytes.get(*pos), Some(b'0'..=b'9')) {
+            return None;
+        }
+        while matches!(bytes.get(*pos), Some(b'0'..=b'9')) {
+            *pos += 1;
+        }
+    }
+    if matches!(bytes.get(*pos), Some(b'e' | b'E')) {
+        *pos += 1;
+        if matches!(bytes.get(*pos), Some(b'+' | b'-')) {
+            *pos += 1;
+        }
+        if !matches!(bytes.get(*pos), Some(b'0'..=b'9')) {
+            return None;
+        }
+        while matches!(bytes.get(*pos), Some(b'0'..=b'9')) {
+            *pos += 1;
+        }
+    }
+    Some(())
+}
+
+fn skip_json_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
+    if depth > MAX_CDP_JSON_DEPTH {
+        return None;
+    }
+    skip_json_ws(bytes, pos);
+    match bytes.get(*pos)? {
+        b'"' => {
+            skip_json_string(bytes, pos)?;
+            Some(())
+        }
+        b'{' => {
+            *pos += 1;
+            skip_json_ws(bytes, pos);
+            if bytes.get(*pos) == Some(&b'}') {
+                *pos += 1;
+                return Some(());
+            }
+            loop {
+                skip_json_string(bytes, pos)?;
+                skip_json_ws(bytes, pos);
+                if bytes.get(*pos) != Some(&b':') {
+                    return None;
+                }
+                *pos += 1;
+                skip_json_value(bytes, pos, depth + 1)?;
+                skip_json_ws(bytes, pos);
+                match bytes.get(*pos) {
+                    Some(&b',') => {
+                        *pos += 1;
+                        skip_json_ws(bytes, pos);
+                    }
+                    Some(&b'}') => {
+                        *pos += 1;
+                        return Some(());
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            *pos += 1;
+            skip_json_ws(bytes, pos);
+            if bytes.get(*pos) == Some(&b']') {
+                *pos += 1;
+                return Some(());
+            }
+            loop {
+                skip_json_value(bytes, pos, depth + 1)?;
+                skip_json_ws(bytes, pos);
+                match bytes.get(*pos) {
+                    Some(&b',') => {
+                        *pos += 1;
+                        skip_json_ws(bytes, pos);
+                    }
+                    Some(&b']') => {
+                        *pos += 1;
+                        return Some(());
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b't' if bytes[*pos..].starts_with(b"true") => {
+            *pos += 4;
+            Some(())
+        }
+        b'f' if bytes[*pos..].starts_with(b"false") => {
+            *pos += 5;
+            Some(())
+        }
+        b'n' if bytes[*pos..].starts_with(b"null") => {
+            *pos += 4;
+            Some(())
+        }
+        b'-' | b'0'..=b'9' => skip_json_number(bytes, pos),
+        _ => None,
+    }
+}
+
+/// Extracts a top-level string field `target_key` from a JSON object without building a DOM tree.
+fn extract_top_level_string_field<'a>(
+    bytes: &'a [u8],
+    target_key: &str,
+) -> Option<std::borrow::Cow<'a, str>> {
+    let mut pos = 0;
+    skip_json_ws(bytes, &mut pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return None;
+    }
+    pos += 1;
+    skip_json_ws(bytes, &mut pos);
+    if bytes.get(pos) == Some(&b'}') {
+        return None;
+    }
+    loop {
+        let key = decode_json_string(bytes, &mut pos)?;
+        skip_json_ws(bytes, &mut pos);
+        if bytes.get(pos) != Some(&b':') {
+            return None;
+        }
+        pos += 1;
+        skip_json_ws(bytes, &mut pos);
+        if key.as_ref() == target_key {
+            return if bytes.get(pos) == Some(&b'"') {
+                decode_json_string(bytes, &mut pos)
+            } else {
+                None
+            };
+        }
+        skip_json_value(bytes, &mut pos, 0)?;
+        skip_json_ws(bytes, &mut pos);
+        match bytes.get(pos) {
+            Some(&b',') => {
+                pos += 1;
+                skip_json_ws(bytes, &mut pos);
+            }
+            Some(&b'}') => return None,
+            _ => return None,
+        }
+    }
+}
+
+/// Zero-DOM envelope parser for raw CDP messages: returns immediately on method results (`"id"`)
+/// or unforwarded `"method"` names without allocating a `serde_json::Value` tree, and slices
+/// `"params"` verbatim without re-serializing.
+fn parse_forwarded_devtools_event(message: &[u8]) -> Option<ForwardedDevtoolsEvent> {
+    let mut pos = 0;
+    skip_json_ws(message, &mut pos);
+    if message.get(pos) != Some(&b'{') {
+        return None;
+    }
+    pos += 1;
+    skip_json_ws(message, &mut pos);
+    if message.get(pos) == Some(&b'}') {
+        return None;
+    }
+
+    let mut method: Option<String> = None;
+    let mut session_id: Option<String> = None;
+    let mut params_range: Option<std::ops::Range<usize>> = None;
+
+    loop {
+        let key = decode_json_string(message, &mut pos)?;
+        skip_json_ws(message, &mut pos);
+        if message.get(pos) != Some(&b':') {
+            return None;
+        }
+        pos += 1;
+        skip_json_ws(message, &mut pos);
+
+        match key.as_ref() {
+            "id" => return None,
+            "method" => {
+                if message.get(pos) == Some(&b'"') {
+                    let value = decode_json_string(message, &mut pos)?;
+                    if !ferryx_browser_engine_protocol::is_forwarded_cdp_event(&value) {
+                        return None;
+                    }
+                    method = Some(value.into_owned());
+                } else {
+                    skip_json_value(message, &mut pos, 0)?;
+                    method = None;
+                }
+            }
+            "sessionId" => {
+                if message.get(pos) == Some(&b'"') {
+                    let value = decode_json_string(message, &mut pos)?;
+                    session_id = Some(value.into_owned());
+                } else {
+                    skip_json_value(message, &mut pos, 0)?;
+                    session_id = None;
+                }
+            }
+            "params" => {
+                let start = pos;
+                skip_json_value(message, &mut pos, 0)?;
+                params_range = Some(start..pos);
+            }
+            _ => skip_json_value(message, &mut pos, 0)?,
+        }
+
+        skip_json_ws(message, &mut pos);
+        match message.get(pos) {
+            Some(&b',') => {
+                pos += 1;
+                skip_json_ws(message, &mut pos);
+            }
+            Some(&b'}') => {
+                pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    skip_json_ws(message, &mut pos);
+    if pos != message.len() {
+        return None;
+    }
+
+    let method = method?;
+    // A binding call is forwarded for the media probe's / element picker's bindings only: the
+    // vault's carries a submitted password and must never leave the engine.
+    if method == "Runtime.bindingCalled" {
+        let params_bytes = params_range.as_ref().map(|r| &message[r.clone()])?;
+        let binding_name = extract_top_level_string_field(params_bytes, "name")?;
+        if !ferryx_browser_engine_protocol::is_forwarded_binding(&binding_name) {
+            return None;
+        }
+    }
+
+    let session =
+        session_id.filter(|session| ferryx_browser_engine_protocol::is_cdp_session_id(session));
+    let params = match params_range {
+        Some(range) => std::str::from_utf8(&message[range]).ok()?.to_string(),
+        None => "{}".to_string(),
+    };
+
+    Some(ForwardedDevtoolsEvent {
+        session,
+        method,
+        params,
+    })
+}
+
 /// Emits a forwarded CDP event for the tab `browser` belongs to. Method results (`id`) and
 /// events outside `FORWARDED_CDP_EVENTS` are left alone.
 fn forward_devtools_event(browser: &mut Browser, message: &[u8]) {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(message) else {
+    let Some(forwarded) = parse_forwarded_devtools_event(message) else {
         return;
     };
-    if value.get("id").is_some() {
-        return;
-    }
-    let Some(method) = value.get("method").and_then(serde_json::Value::as_str) else {
-        return;
-    };
-    if !ferryx_browser_engine_protocol::is_forwarded_cdp_event(method) {
-        return;
-    }
-    // A binding call is forwarded for the media probe's binding only: the vault's carries a
-    // submitted password and must never leave the engine.
-    if method == "Runtime.bindingCalled"
-        && !value
-            .pointer("/params/name")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(ferryx_browser_engine_protocol::is_forwarded_binding)
-    {
-        return;
-    }
     let Some(Key::Tab(tab)) = key_of(browser) else {
         return;
     };
-    let session = value
-        .get("sessionId")
-        .and_then(serde_json::Value::as_str)
-        .filter(|session| ferryx_browser_engine_protocol::is_cdp_session_id(session))
-        .map(str::to_string);
-    let params = value
-        .get("params")
-        .map_or_else(|| "{}".to_string(), serde_json::Value::to_string);
     emit(Event::DevtoolsEvent {
         tab,
-        session,
-        method: method.to_string(),
-        params,
+        session: forwarded.session,
+        method: forwarded.method,
+        params: forwarded.params,
     });
 }
 
@@ -1170,9 +1469,9 @@ fn macos_bundle_paths(exe: &std::path::Path) -> Option<(std::path::PathBuf, std:
 #[cfg(test)]
 mod tests {
     use super::{
-        BrowserKeyIndex, FocusStep, Key, PopupDecision, browser_switches, focus_step,
-        is_blocked_chrome_profile_url, macos_bundle_paths, omnibox_offset, parse_css_color,
-        popup_decision,
+        BrowserKeyIndex, FocusStep, ForwardedDevtoolsEvent, Key, PopupDecision, browser_switches,
+        focus_step, is_blocked_chrome_profile_url, macos_bundle_paths, omnibox_offset,
+        parse_css_color, parse_forwarded_devtools_event, popup_decision,
     };
     use cef::WindowOpenDisposition;
     use std::path::{Path, PathBuf};
@@ -1231,6 +1530,171 @@ mod tests {
         println!(
             "10WH_BENCH browser_engine_key_index tabs={tabs} callbacks={callbacks} elapsed_ms={elapsed_ms:.3}"
         );
+    }
+
+    #[test]
+    fn forwarded_devtools_event_skips_results_and_unforwarded_events() {
+        let screenshot = format!(
+            r#"{{"id":42,"result":{{"data":"{}"}}}}"#,
+            "A".repeat(2 * 1024 * 1024)
+        );
+        assert_eq!(parse_forwarded_devtools_event(screenshot.as_bytes()), None);
+        assert_eq!(
+            parse_forwarded_devtools_event(
+                br#"{"method":"Network.dataReceived","params":{"dataLength":4096}}"#
+            ),
+            None
+        );
+        // An "id" appearing after a forwarded method still marks a method result/call.
+        assert_eq!(
+            parse_forwarded_devtools_event(
+                br#"{"method":"Network.responseReceived","params":{},"id":9}"#
+            ),
+            None
+        );
+        assert_eq!(parse_forwarded_devtools_event(b"{}"), None);
+    }
+
+    #[test]
+    fn forwarded_devtools_event_preserves_session_params_and_blocks_vault_binding() {
+        let raw = br#"{"method":"Network.responseReceived","sessionId":"SESSION-1","params":{"requestId":"r1","status":200}}"#;
+        assert_eq!(
+            parse_forwarded_devtools_event(raw),
+            Some(ForwardedDevtoolsEvent {
+                session: Some("SESSION-1".to_string()),
+                method: "Network.responseReceived".to_string(),
+                params: r#"{"requestId":"r1","status":200}"#.to_string(),
+            })
+        );
+
+        // Missing params defaults to "{}".
+        let no_params = br#"{"method":"Target.detachedFromTarget"}"#;
+        assert_eq!(
+            parse_forwarded_devtools_event(no_params),
+            Some(ForwardedDevtoolsEvent {
+                session: None,
+                method: "Target.detachedFromTarget".to_string(),
+                params: "{}".to_string(),
+            })
+        );
+
+        // Media fallback binding is forwarded; vault binding MUST stay inside the engine.
+        let media_binding = format!(
+            r#"{{"method":"Runtime.bindingCalled","params":{{"name":"{}","payload":"codec"}}}}"#,
+            ferryx_browser_engine_protocol::MEDIA_FALLBACK_BINDING
+        );
+        assert!(parse_forwarded_devtools_event(media_binding.as_bytes()).is_some());
+
+        let vault_binding = format!(
+            r#"{{"method":"Runtime.bindingCalled","params":{{"name":"{}","payload":"secret"}}}}"#,
+            ferryx_browser_engine_protocol::VAULT_BINDING_NAME
+        );
+        assert_eq!(
+            parse_forwarded_devtools_event(vault_binding.as_bytes()),
+            None
+        );
+    }
+
+    #[test]
+    fn forwarded_devtools_event_rejects_malformed_and_deeply_nested_json() {
+        assert_eq!(parse_forwarded_devtools_event(b"not json"), None);
+        assert_eq!(
+            parse_forwarded_devtools_event(
+                br#"{"method":"Network.responseReceived","params":{"a":1}} trailing"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_forwarded_devtools_event(
+                br#"{"method":"Network.responseReceived","params":{"a":1"#
+            ),
+            None
+        );
+        let deep = format!(
+            r#"{{"method":"Network.responseReceived","params":{}{}}}"#,
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        assert_eq!(parse_forwarded_devtools_event(deep.as_bytes()), None);
+    }
+
+    #[ignore = "10WH benchmark"]
+    #[test]
+    fn bench_10wh_forward_devtools_event_zero_dom() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let unforwarded = format!(
+            r#"{{"method":"Network.dataReceived","params":{{"requestId":"r1","chunk":"{}"}}}}"#,
+            "x".repeat(1024)
+        );
+        let forwarded = br#"{"method":"Network.responseReceived","sessionId":"S1","params":{"requestId":"r1","status":200}}"#;
+        let screenshot = format!(
+            r#"{{"id":7,"result":{{"data":"{}"}}}}"#,
+            "A".repeat(2 * 1024 * 1024)
+        );
+
+        let rounds = 10;
+        let before_start = Instant::now();
+        let mut before_forwarded = 0usize;
+        for _ in 0..rounds {
+            for _ in 0..480 {
+                let v: serde_json::Value =
+                    serde_json::from_slice(black_box(unforwarded.as_bytes())).unwrap();
+                if v.get("id").is_none()
+                    && v.get("method")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(ferryx_browser_engine_protocol::is_forwarded_cdp_event)
+                {
+                    before_forwarded += 1;
+                }
+            }
+            for _ in 0..20 {
+                let v: serde_json::Value = serde_json::from_slice(black_box(forwarded)).unwrap();
+                if v.get("id").is_none()
+                    && v.get("method")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(ferryx_browser_engine_protocol::is_forwarded_cdp_event)
+                {
+                    let _ = v.get("params").map(serde_json::Value::to_string);
+                    before_forwarded += 1;
+                }
+            }
+            for _ in 0..10 {
+                let v: serde_json::Value =
+                    serde_json::from_slice(black_box(screenshot.as_bytes())).unwrap();
+                if v.get("id").is_none() {
+                    before_forwarded += 1;
+                }
+            }
+        }
+        let before_ms = before_start.elapsed().as_secs_f64() * 1000.0;
+
+        let after_start = Instant::now();
+        let mut after_forwarded = 0usize;
+        for _ in 0..rounds {
+            for _ in 0..480 {
+                if parse_forwarded_devtools_event(black_box(unforwarded.as_bytes())).is_some() {
+                    after_forwarded += 1;
+                }
+            }
+            for _ in 0..20 {
+                if parse_forwarded_devtools_event(black_box(forwarded)).is_some() {
+                    after_forwarded += 1;
+                }
+            }
+            for _ in 0..10 {
+                if parse_forwarded_devtools_event(black_box(screenshot.as_bytes())).is_some() {
+                    after_forwarded += 1;
+                }
+            }
+        }
+        let after_ms = after_start.elapsed().as_secs_f64() * 1000.0;
+        let speedup = before_ms / after_ms.max(0.0001);
+        println!(
+            "10WH_BENCH forward_devtools_event before_ms={before_ms:.3} after_ms={after_ms:.3} speedup={speedup:.1}x before_forwarded={before_forwarded} after_forwarded={after_forwarded}"
+        );
+        assert_eq!(before_forwarded, after_forwarded);
     }
 
     #[test]

@@ -27,8 +27,160 @@ pub fn init_database(db_path: &Path) -> Result<Connection, AppError> {
     conn.execute_batch("PRAGMA temp_store=MEMORY;")?;
 
     migrations::run_migrations(&conn)?;
+    ensure_filtered_emails_au_trigger(&conn)?;
+    ensure_performance_indexes(&conn)?;
+    ensure_email_perf_indexes(&conn)?;
 
     Ok(conn)
+}
+
+fn emails_has_columns(conn: &Connection, columns: &[&str]) -> bool {
+    if !table_exists(conn, "emails") {
+        return false;
+    }
+    columns
+        .iter()
+        .all(|column| column_exists(conn, "emails", column))
+}
+
+/// Idempotently installs covering and partial performance indexes for email
+/// folder counts and body-fetch backfill without colliding with schema
+/// migration version numbers.
+pub fn ensure_email_perf_indexes(conn: &Connection) -> Result<(), AppError> {
+    if emails_has_columns(conn, &["folder_id", "is_read"]) {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_emails_folder_unread_count
+                ON emails(folder_id, is_read);",
+        )?;
+    }
+    if emails_has_columns(
+        conn,
+        &["account_id", "date", "uid", "body_fetched_at", "is_draft"],
+    ) {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_emails_acc_unfetched_date
+                ON emails(account_id, date DESC, uid)
+                WHERE body_fetched_at IS NULL AND is_draft = 0;",
+        )?;
+    }
+    Ok(())
+}
+
+/// Upgrades the legacy unfiltered `emails_au` FTS5 trigger idempotently so
+/// updates to non-FTS columns (`is_read`, `is_starred`, `folder_id`, `date`,
+/// etc.) do not re-tokenize and re-index `body_text` twice.
+pub fn ensure_filtered_emails_au_trigger(conn: &Connection) -> Result<(), AppError> {
+    let has_fts: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'emails')
+                AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'emails_fts')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if !has_fts {
+        return Ok(());
+    }
+    let current_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'emails_au'",
+            [],
+            |row| row.get(0),
+        )
+        .ok()
+        .flatten();
+    if let Some(sql) = current_sql.as_deref() {
+        let lower = sql.to_ascii_lowercase();
+        if lower.contains("after update of subject, from_address, from_name, snippet, body_text")
+            && lower.contains("when old.subject is not new.subject")
+        {
+            return Ok(());
+        }
+    }
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS emails_au;
+         CREATE TRIGGER emails_au
+         AFTER UPDATE OF subject, from_address, from_name, snippet, body_text ON emails
+         WHEN OLD.subject IS NOT NEW.subject
+           OR OLD.from_address IS NOT NEW.from_address
+           OR OLD.from_name IS NOT NEW.from_name
+           OR OLD.snippet IS NOT NEW.snippet
+           OR OLD.body_text IS NOT NEW.body_text
+         BEGIN
+             INSERT INTO emails_fts(emails_fts, rowid, subject, from_address, from_name, snippet, body_text)
+             VALUES ('delete', OLD.rowid, OLD.subject, OLD.from_address, OLD.from_name, OLD.snippet, OLD.body_text);
+             INSERT INTO emails_fts(rowid, subject, from_address, from_name, snippet, body_text)
+             VALUES (NEW.rowid, NEW.subject, NEW.from_address, NEW.from_name, NEW.snippet, NEW.body_text);
+         END;",
+    )?;
+    Ok(())
+}
+
+fn table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        rusqlite::params![table],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
+    let quoted = table.replace('\'', "''");
+    conn.prepare(&format!(
+        "SELECT 1 FROM pragma_table_info('{quoted}') WHERE name = ?1"
+    ))
+    .and_then(|mut stmt| stmt.exists(rusqlite::params![column]))
+    .unwrap_or(false)
+}
+
+/// Installs idempotent secondary/partial indexes after migrations.
+///
+/// Guarded by table and column checks so partial or legacy test schemas never fail.
+pub fn ensure_performance_indexes(conn: &Connection) -> Result<(), AppError> {
+    if table_exists(conn, "pending_mutations") {
+        if column_exists(conn, "pending_mutations", "account_id")
+            && column_exists(conn, "pending_mutations", "folder_path")
+            && column_exists(conn, "pending_mutations", "email_uid")
+            && column_exists(conn, "pending_mutations", "calendar_event_id")
+            && column_exists(conn, "pending_mutations", "payload_json")
+        {
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_pending_mutations_mail_lookup
+                 ON pending_mutations(account_id, folder_path, email_uid)
+                 WHERE calendar_event_id IS NULL
+                   AND (CASE WHEN payload_json IS NOT NULL AND json_valid(payload_json)
+                        THEN COALESCE(json_extract(payload_json, '$.dead_letter'), 0)
+                        ELSE 0 END) = 0;",
+            )?;
+        }
+        if column_exists(conn, "pending_mutations", "account_id")
+            && column_exists(conn, "pending_mutations", "payload_json")
+        {
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_pending_mutations_rule_origin
+                 ON pending_mutations(
+                     account_id,
+                     json_extract(payload_json, '$.message_key'),
+                     json_extract(payload_json, '$.rule_id'),
+                     json_extract(payload_json, '$.rule_revision')
+                 )
+                 WHERE payload_json IS NOT NULL AND json_valid(payload_json);",
+            )?;
+        }
+    }
+
+    if table_exists(conn, "agent_messages")
+        && column_exists(conn, "agent_messages", "session_id")
+        && column_exists(conn, "agent_messages", "created_at")
+    {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_agent_messages_session_created
+             ON agent_messages(session_id, created_at);",
+        )?;
+    }
+
+    Ok(())
 }
 
 /// The one connection to a mail database, shared by every caller.
@@ -296,6 +448,9 @@ fn finish_pool_setup(conn: Connection, db_path: &Path) -> Result<SqlitePool, App
     .map_err(|e| db_step_error("connection pragmas", db_path, &e))?;
 
     migrations::run_migrations(&conn)?;
+    ensure_filtered_emails_au_trigger(&conn)?;
+    ensure_performance_indexes(&conn)?;
+    ensure_email_perf_indexes(&conn)?;
 
     // Fold the schema the migrations just wrote into the database file itself.
     // With one long-lived connection nothing else would ever checkpoint, so the
@@ -573,6 +728,9 @@ pub fn init_encrypted_database_pool(db_path: &Path, key: &str) -> Result<Encrypt
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        ensure_performance_indexes, init_database, init_database_pool, remove_database_files,
+    };
     use rusqlite::Connection;
 
     fn setup_test_db() -> Connection {
@@ -959,5 +1117,349 @@ mod tests {
             )
             .unwrap();
         assert_eq!(needing_fetch_after, 0);
+    }
+
+    #[test]
+    fn ensure_performance_indexes_installs_and_uses_indexes_on_full_schema() {
+        let db_path =
+            std::env::temp_dir().join(format!("fx-mail-perf-indexes-{}.db", uuid::Uuid::new_v4()));
+        let pool = init_database_pool(&db_path).unwrap();
+        let conn = pool.get().unwrap();
+
+        conn.execute(
+            "INSERT INTO accounts (id, email, display_name, imap_host, imap_port, imap_encryption, smtp_host, smtp_port, smtp_encryption, username, password)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            rusqlite::params![
+                "acc1",
+                "user@example.com",
+                "User",
+                "imap.example.com",
+                993,
+                "Tls",
+                "smtp.example.com",
+                587,
+                "StartTls",
+                "user@example.com",
+                "secret"
+            ],
+        )
+        .unwrap();
+
+        // Seed valid, invalid JSON, dead-lettered, and 'now' timestamp rows.
+        conn.execute(
+            "INSERT INTO pending_mutations (id, account_id, email_uid, folder_path, mutation_type, created_at, payload_json)
+             VALUES ('pm1', 'acc1', 42, 'INBOX', 'mark_read', 'now', '{\"message_key\":\"mid:1\",\"rule_id\":\"r1\",\"rule_revision\":1}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pending_mutations (id, account_id, email_uid, folder_path, mutation_type, created_at, payload_json)
+             VALUES ('pm2', 'acc1', 43, 'INBOX', 'star', 'now', 'not-valid-json')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pending_mutations (id, account_id, email_uid, folder_path, mutation_type, created_at, payload_json)
+             VALUES ('pm3', 'acc1', 44, 'INBOX', 'delete', 'now', '{\"dead_letter\":true}')",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO agent_sessions (id, account_id, title, created_at, updated_at)
+             VALUES ('s1', 'acc1', 'Session', 'now', 'now')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_messages (id, session_id, role, content, created_at)
+             VALUES ('m1', 's1', 'user', 'hello', 'now')",
+            [],
+        )
+        .unwrap();
+
+        let plan_for = |sql: &str| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let details: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            details.join(" | ")
+        };
+
+        let mail_lookup_plan = plan_for(
+            "SELECT EXISTS(SELECT 1 FROM pending_mutations
+              WHERE account_id='acc1' AND folder_path='INBOX' AND email_uid=42
+                AND calendar_event_id IS NULL
+                AND (CASE WHEN payload_json IS NOT NULL AND json_valid(payload_json)
+                     THEN COALESCE(json_extract(payload_json, '$.dead_letter'), 0)
+                     ELSE 0 END) = 0)",
+        );
+        assert!(
+            mail_lookup_plan.contains("idx_pending_mutations_mail_lookup"),
+            "expected idx_pending_mutations_mail_lookup in plan: {mail_lookup_plan}"
+        );
+
+        let rule_origin_plan = plan_for(
+            "SELECT 1 FROM pending_mutations
+              WHERE account_id = 'acc1'
+                AND payload_json IS NOT NULL
+                AND json_valid(payload_json)
+                AND json_extract(payload_json, '$.message_key') = 'mid:1'
+                AND json_extract(payload_json, '$.rule_id') = 'r1'
+                AND json_extract(payload_json, '$.rule_revision') = 1",
+        );
+        assert!(
+            rule_origin_plan.contains("idx_pending_mutations_rule_origin"),
+            "expected idx_pending_mutations_rule_origin in plan: {rule_origin_plan}"
+        );
+
+        let agent_msg_plan = plan_for(
+            "SELECT id, role, content, created_at FROM agent_messages
+              WHERE session_id = 's1' ORDER BY created_at ASC",
+        );
+        assert!(
+            agent_msg_plan.contains("idx_agent_messages_session_created"),
+            "expected idx_agent_messages_session_created in plan: {agent_msg_plan}"
+        );
+
+        // Verify live vs dead-letter behavior via offline_queue service.
+        assert!(crate::services::offline_queue::has_pending_mail_mutation(
+            &conn, "acc1", "INBOX", 42
+        )
+        .unwrap());
+        assert!(crate::services::offline_queue::has_pending_mail_mutation(
+            &conn, "acc1", "INBOX", 43
+        )
+        .unwrap());
+        assert!(!crate::services::offline_queue::has_pending_mail_mutation(
+            &conn, "acc1", "INBOX", 44
+        )
+        .unwrap());
+        drop(conn);
+        drop(pool);
+        remove_database_files(&db_path);
+    }
+
+    #[test]
+    fn ensure_performance_indexes_is_safe_on_partial_and_empty_schemas() {
+        let empty = Connection::open_in_memory().unwrap();
+        ensure_performance_indexes(&empty).unwrap();
+
+        let partial = Connection::open_in_memory().unwrap();
+        partial
+            .execute_batch(
+                "CREATE TABLE pending_mutations (id TEXT PRIMARY KEY, account_id TEXT NOT NULL);
+                 CREATE TABLE agent_messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL);",
+            )
+            .unwrap();
+        ensure_performance_indexes(&partial).unwrap();
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_pending_mutations_and_agent_messages_indexes() {
+        let db_path =
+            std::env::temp_dir().join(format!("fx-mail-bench-indexes-{}.db", uuid::Uuid::new_v4()));
+        let conn = init_database(&db_path).unwrap();
+
+        conn.execute(
+            "INSERT INTO accounts (id, email, display_name, imap_host, imap_port, imap_encryption, smtp_host, smtp_port, smtp_encryption, username, password)
+             VALUES ('acc1', 'bench@example.com', 'Bench', 'imap.example.com', 993, 'Tls', 'smtp.example.com', 587, 'StartTls', 'bench@example.com', 'secret')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_sessions (id, account_id, title, created_at, updated_at)
+             VALUES ('s1', 'acc1', 'Bench Session', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..2000_i64 {
+                let payload = format!(
+                    "{{\"message_key\":\"mid:{i}\",\"rule_id\":\"r1\",\"rule_revision\":1}}"
+                );
+                tx.execute(
+                    "INSERT INTO pending_mutations (id, account_id, email_uid, folder_path, mutation_type, payload_json)
+                     VALUES (?1, 'acc1', ?2, 'INBOX', 'mark_read', ?3)",
+                    rusqlite::params![format!("pm-{i}"), i + 1, payload],
+                )
+                .unwrap();
+            }
+            for i in 0..5000_i64 {
+                tx.execute(
+                    "INSERT INTO agent_messages (id, session_id, role, content, created_at)
+                     VALUES (?1, 's1', 'user', 'msg', ?2)",
+                    rusqlite::params![format!("m-{i}"), format!("2026-01-01T00:00:{:05}", i)],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let t0 = std::time::Instant::now();
+        let mut hits = 0usize;
+        for uid in 1..=5000_u32 {
+            if crate::services::offline_queue::has_pending_mail_mutation(
+                &conn, "acc1", "INBOX", uid,
+            )
+            .unwrap()
+            {
+                hits += 1;
+            }
+        }
+        let mail_lookup_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(hits, 2000);
+        println!(
+            "10WH_BENCH pending_mutations_mail_lookup lookups=5000 elapsed_ms={mail_lookup_ms:.3}"
+        );
+
+        let t1 = std::time::Instant::now();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id FROM agent_messages WHERE session_id = ?1 ORDER BY created_at ASC LIMIT 50",
+            )
+            .unwrap();
+        for _ in 0..200 {
+            let rows: Vec<String> = stmt
+                .query_map(["s1"], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(rows.len(), 50);
+        }
+        let agent_msg_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "10WH_BENCH agent_messages_session_created queries=200 elapsed_ms={agent_msg_ms:.3}"
+        );
+        drop(stmt);
+        drop(conn);
+        remove_database_files(&db_path);
+    }
+}
+
+#[cfg(test)]
+mod w3_email_fts_tests {
+    use super::*;
+
+    fn seed_account_and_folder(conn: &Connection) {
+        conn.execute("PRAGMA foreign_keys = ON;", []).unwrap();
+        migrations::run_migrations(conn).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, email, display_name, imap_host, imap_port, imap_encryption, smtp_host, smtp_port, smtp_encryption, username)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rusqlite::params![
+                "acc1",
+                "alice@example.test",
+                "Alice",
+                "imap.example.test",
+                993,
+                "Tls",
+                "smtp.example.test",
+                587,
+                "Tls",
+                "alice"
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO folders (id, account_id, name, path, folder_type) VALUES ('f1', 'acc1', 'INBOX', 'INBOX', 'inbox')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO folders (id, account_id, name, path, folder_type) VALUES ('f2', 'acc1', 'Archive', 'Archive', 'archive')",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn ensure_filtered_emails_au_trigger_is_idempotent_and_syncs_fts() {
+        // Legacy/partial DB without emails/emails_fts must be a safe no-op.
+        let bare = Connection::open_in_memory().unwrap();
+        ensure_filtered_emails_au_trigger(&bare).unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        seed_account_and_folder(&conn);
+        ensure_filtered_emails_au_trigger(&conn).unwrap();
+        ensure_filtered_emails_au_trigger(&conn).unwrap();
+
+        let trigger_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'emails_au'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let lower = trigger_sql.to_ascii_lowercase();
+        assert!(
+            lower.contains("after update of subject, from_address, from_name, snippet, body_text")
+        );
+        assert!(lower.contains("when old.subject is not new.subject"));
+
+        conn.execute(
+            "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, from_name, date, snippet, is_read, is_starred, is_draft, has_attachments, body_text, raw_size)
+             VALUES ('e1', 'acc1', 'f1', 1, '<m1@test>', 'Quarterly Alpha', 'bob@example.test', 'Bob', '2026-12-30 00:00:00', 'Initial snippet', 0, 0, 0, 0, 'Body contains zebra', 100)",
+            [],
+        )
+        .unwrap();
+
+        let matches = |q: &str| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM emails_fts WHERE emails_fts MATCH ?1",
+                [q],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(matches("zebra"), 1);
+
+        // Non-FTS updates must preserve FTS5 visibility.
+        conn.execute(
+            "UPDATE emails SET is_read = 1, is_starred = 1, folder_id = 'f2', date = 'now' WHERE id = 'e1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(matches("zebra"), 1);
+        assert_eq!(matches("Alpha"), 1);
+
+        // FTS column update (including NULL -> non-NULL) must update FTS5.
+        conn.execute(
+            "UPDATE emails SET subject = 'Quarterly Beta', body_text = 'Updated giraffe' WHERE id = 'e1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(matches("Alpha"), 0);
+        assert_eq!(matches("zebra"), 0);
+        assert_eq!(matches("Beta"), 1);
+        assert_eq!(matches("giraffe"), 1);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_w3_filtered_emails_au_trigger() {
+        let conn = Connection::open_in_memory().unwrap();
+        seed_account_and_folder(&conn);
+        ensure_filtered_emails_au_trigger(&conn).unwrap();
+        let body: String = (0..120).map(|i| format!("token_{i} payload ")).collect();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        for i in 0..1000 {
+            conn.execute(
+                "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, date, snippet, is_read, is_starred, is_draft, has_attachments, body_text, raw_size)
+                 VALUES (?1, 'acc1', 'f1', ?2, ?3, 'Bench Subject', 'sender@example.test', '2026-12-30 00:00:00', 'snip', 0, 0, 0, 0, ?4, 2000)",
+                rusqlite::params![format!("b{i}"), i + 1, format!("<b{i}@test>"), body],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("COMMIT;").unwrap();
+        let start = std::time::Instant::now();
+        conn.execute("UPDATE emails SET is_read = 1", []).unwrap();
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!("10WH_BENCH emails_au_update_is_read rows=1000 elapsed_ms={elapsed_ms:.3}");
     }
 }

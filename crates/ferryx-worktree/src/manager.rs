@@ -183,6 +183,9 @@ pub struct WorktreeManager {
     dirty_snapshots: Arc<Mutex<HashMap<PathBuf, bool>>>,
     hydration_summaries: Arc<Mutex<HashMap<PathBuf, hydrate::HydrationSummary>>>,
     revision: Arc<std::sync::atomic::AtomicU64>,
+    /// Cached canonical `--git-common-dir` for `repo_root` so custody/retirement paths do not
+    /// re-spawn `git rev-parse --git-common-dir` on every transaction and state read/write.
+    cached_common_dir: Arc<Mutex<Option<PathBuf>>>,
 }
 
 /// Whether the root is a Git checkout, re-probed only when its `.git` entry appears or
@@ -355,6 +358,7 @@ impl WorktreeManager {
             dirty_snapshots: Arc::new(Mutex::new(HashMap::new())),
             hydration_summaries: Arc::new(Mutex::new(HashMap::new())),
             revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            cached_common_dir: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -369,6 +373,7 @@ impl WorktreeManager {
             dirty_snapshots: Arc::new(Mutex::new(HashMap::new())),
             hydration_summaries: Arc::new(Mutex::new(HashMap::new())),
             revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            cached_common_dir: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -392,6 +397,7 @@ impl WorktreeManager {
             dirty_snapshots: Arc::new(Mutex::new(HashMap::new())),
             hydration_summaries: Arc::new(Mutex::new(HashMap::new())),
             revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            cached_common_dir: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -423,7 +429,19 @@ impl WorktreeManager {
             dirty_snapshots: Arc::new(Mutex::new(HashMap::new())),
             hydration_summaries: Arc::new(Mutex::new(HashMap::new())),
             revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            cached_common_dir: Arc::new(Mutex::new(None)),
         })
+    }
+
+    fn common_dir(&self) -> Result<PathBuf, WorktreeError> {
+        if let Some(cached) = self.cached_common_dir.lock().clone() {
+            if cached.exists() {
+                return Ok(cached);
+            }
+        }
+        let resolved = custody::common_dir(&self.repo_root)?;
+        *self.cached_common_dir.lock() = Some(resolved.clone());
+        Ok(resolved)
     }
 
     pub fn revision(&self) -> u64 {
@@ -1298,22 +1316,46 @@ impl WorktreeManager {
         force: bool,
         reject_dirty: bool,
     ) -> Result<bool, WorktreeError> {
-        let _custody_guard = custody::transaction(&self.repo_root)?;
+        let common_dir = self.common_dir()?;
+        let _custody_guard = custody::transaction_in(&common_dir)?;
         let record = self.deletion_record(worktree_path)?;
-        let canonical = record.path.clone();
-        custody::refuse_locked(&self.repo_root, &canonical)?;
-        let missing = !canonical.try_exists()?;
-        if let Some(owner_id) = self.writer_leases.owner_canonical(&canonical) {
+        custody::refuse_locked_with_record(&common_dir, &record)?;
+        if let Some(owner_id) = self.writer_leases.owner_canonical(&record.path) {
             return Err(WorktreeError::WriterAlreadyActive {
-                path: canonical,
+                path: record.path,
                 owner_id,
             });
         }
+        let missing = !record.path.try_exists()?;
         let dirty_state = if missing {
             DirtyState::clean()
         } else {
-            self.check_dirty(&canonical)?
+            self.check_dirty(&record.path)?
         };
+        let (pruned, _) = self.remove_worktree_with_context(
+            &common_dir,
+            &record,
+            missing,
+            dirty_state,
+            None,
+            force,
+            reject_dirty,
+        )?;
+        Ok(pruned)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn remove_worktree_with_context(
+        &self,
+        common_dir: &Path,
+        record: &Worktree,
+        missing: bool,
+        dirty_state: DirtyState,
+        preview: Option<&BranchDeletionPreview>,
+        force: bool,
+        reject_dirty: bool,
+    ) -> Result<(bool, Option<RetirementReceipt>), WorktreeError> {
+        let canonical = record.path.clone();
         if reject_dirty && dirty_state.is_dirty {
             let count = dirty_state.files.len();
             let files = dirty_state
@@ -1328,11 +1370,18 @@ impl WorktreeManager {
             });
         }
 
-        if missing {
+        let receipt = if missing {
             git_worktree_remove(&self.repo_root, &canonical, force)?;
+            None
         } else {
-            self.retire_worktree(&record, dirty_state.is_dirty, retirement_now_ms()?)?;
-        }
+            Some(self.retire_worktree_with_context(
+                common_dir,
+                record,
+                dirty_state.is_dirty,
+                retirement_now_ms()?,
+                preview,
+            )?)
+        };
         self.dirty_snapshots.lock().remove(&canonical);
         self.hydration_summaries.lock().remove(&canonical);
         self.bump_revision();
@@ -1357,7 +1406,7 @@ impl WorktreeManager {
                 source: Box::new(source),
             })?;
         }
-        Ok(true)
+        Ok((true, receipt))
     }
 
     pub fn remove_worktree(&self, worktree_path: &Path, force: bool) -> Result<(), WorktreeError> {
@@ -1406,47 +1455,64 @@ impl WorktreeManager {
         &self,
         branch: &str,
     ) -> Result<BranchDeletionPreview, WorktreeError> {
-        let branch = branch.to_owned();
-        let head = run_git(
-            &self.repo_root,
-            &[
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("refs/heads/{branch}^{{commit}}"),
-            ],
-        )?
-        .trim()
-        .to_owned();
-        let merged = self.branch_is_merged(&branch)?;
-        let upstream = run_git(
-            &self.repo_root,
-            &[
-                "rev-parse",
-                "--abbrev-ref",
-                &format!("{branch}@{{upstream}}"),
-            ],
-        )
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+        self.branch_deletion_preview_for_record(branch, None, true)
+    }
 
-        let (ahead, behind) = if let Some(upstream_ref) = upstream.as_deref() {
-            let counts = run_git(
+    fn branch_deletion_preview_for_record(
+        &self,
+        branch: &str,
+        known_head: Option<&str>,
+        need_upstream_when_merged: bool,
+    ) -> Result<BranchDeletionPreview, WorktreeError> {
+        let branch = branch.to_owned();
+        let head = match known_head {
+            Some(head) if super::temp_index::is_tree_oid(head) => head.to_owned(),
+            _ => run_git(
                 &self.repo_root,
                 &[
-                    "rev-list",
-                    "--left-right",
-                    "--count",
-                    &format!("{upstream_ref}...{branch}"),
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("refs/heads/{branch}^{{commit}}"),
                 ],
-            )?;
-            let mut values = counts.split_whitespace();
-            let behind = values.next().and_then(|value| value.parse::<u64>().ok());
-            let ahead = values.next().and_then(|value| value.parse::<u64>().ok());
-            (ahead, behind)
+            )?
+            .trim()
+            .to_owned(),
+        };
+        let merged = self.branch_is_merged(&branch)?;
+        let (upstream, ahead, behind) = if !merged || need_upstream_when_merged {
+            let upstream = run_git(
+                &self.repo_root,
+                &[
+                    "rev-parse",
+                    "--abbrev-ref",
+                    &format!("{branch}@{{upstream}}"),
+                ],
+            )
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+
+            let (ahead, behind) = if let Some(upstream_ref) = upstream.as_deref() {
+                let counts = run_git(
+                    &self.repo_root,
+                    &[
+                        "rev-list",
+                        "--left-right",
+                        "--count",
+                        &format!("{upstream_ref}...{branch}"),
+                    ],
+                )?;
+                let mut values = counts.split_whitespace();
+                let behind = values.next().and_then(|value| value.parse::<u64>().ok());
+                let ahead = values.next().and_then(|value| value.parse::<u64>().ok());
+                (ahead, behind)
+            } else {
+                (None, None)
+            };
+            (upstream, ahead, behind)
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         Ok(BranchDeletionPreview {
@@ -1469,8 +1535,10 @@ impl WorktreeManager {
         destructive: bool,
     ) -> Result<bool, WorktreeError> {
         let _delete_guard = self.delete_lock.lock();
+        let common_dir = self.common_dir()?;
+        let _custody_guard = custody::transaction_in(&common_dir)?;
         let record = self.deletion_record(worktree_path)?;
-        custody::refuse_locked(&self.repo_root, &record.path)?;
+        custody::refuse_locked_with_record(&common_dir, &record)?;
         if let Some(owner_id) = self.writer_leases.owner_canonical(&record.path) {
             return Err(WorktreeError::WriterAlreadyActive {
                 path: record.path,
@@ -1478,32 +1546,45 @@ impl WorktreeManager {
             });
         }
 
-        let branch = if delete_branch {
-            let preview = self.branch_deletion_preview(worktree_path)?;
+        let (branch, preview) = if delete_branch {
+            let branch = record
+                .branch_short_name()
+                .ok_or_else(|| WorktreeError::ParseError("Detached worktree has no branch".into()))?
+                .to_string();
+            let preview =
+                self.branch_deletion_preview_for_record(&branch, Some(&record.head), false)?;
             if !destructive && !preview.merged {
                 return Err(WorktreeError::UnmergedBranch {
                     branch: preview.branch,
                     head: preview.head,
                 });
             }
-            Some(preview.branch)
+            (Some(branch), Some(preview))
         } else {
-            None
+            (None, None)
         };
 
         let missing = !record.path.try_exists()?;
-        let pruned = self.remove_worktree_locked(worktree_path, destructive, !destructive)?;
+        let dirty_state = if missing {
+            DirtyState::clean()
+        } else {
+            self.check_dirty(&record.path)?
+        };
+        let (pruned, receipt) = self.remove_worktree_with_context(
+            &common_dir,
+            &record,
+            missing,
+            dirty_state,
+            preview.as_ref(),
+            destructive,
+            !destructive,
+        )?;
+        drop(_custody_guard);
         if let Some(branch) = branch {
             if !missing {
-                // The same path can have been retired before; this removal's receipt is the newest.
-                let receipt = self
-                    .retired_worktrees()?
-                    .into_iter()
-                    .filter(|row| row.original_path == record.path)
-                    .max_by_key(|row| row.retired_at_ms)
-                    .ok_or_else(|| {
-                        WorktreeError::ParseError("Missing retirement receipt".into())
-                    })?;
+                let receipt = receipt.ok_or_else(|| {
+                    WorktreeError::ParseError("Missing retirement receipt".into())
+                })?;
                 run_git(
                     &receipt.retired_path,
                     &["checkout", "--detach", &receipt.head_sha],
@@ -1514,9 +1595,13 @@ impl WorktreeManager {
         Ok(pruned)
     }
 
-    fn save_retirement(&self, receipt: &RetirementReceipt) -> Result<(), WorktreeError> {
+    fn save_retirement_in(
+        &self,
+        common_dir: &Path,
+        receipt: &RetirementReceipt,
+    ) -> Result<(), WorktreeError> {
         let payload = serde_json::to_string(receipt).map_err(custody::state_error)?;
-        custody::store(&self.repo_root)?
+        custody::store_in(common_dir)?
             .update(receipt.retired_at_ms, |state| {
                 let row = state
                     .retirement_receipts
@@ -1531,7 +1616,8 @@ impl WorktreeManager {
     }
 
     pub fn retired_worktrees(&self) -> Result<Vec<RetirementReceipt>, WorktreeError> {
-        let state = custody::store(&self.repo_root)?
+        let common_dir = self.common_dir()?;
+        let state = custody::store_in(&common_dir)?
             .snapshot()
             .map_err(custody::state_error)?;
         state
@@ -1573,14 +1659,27 @@ impl WorktreeManager {
         Ok(receipt)
     }
 
+    #[cfg(test)]
     fn retire_worktree(
         &self,
         record: &Worktree,
         dirty: bool,
         now_ms: u64,
     ) -> Result<(), WorktreeError> {
-        let admin = run_git(&record.path, &["rev-parse", "--absolute-git-dir"])?;
-        if fs::canonicalize(admin.trim())? == custody::common_dir(&record.path)? {
+        let common_dir = self.common_dir()?;
+        self.retire_worktree_with_context(&common_dir, record, dirty, now_ms, None)
+            .map(|_| ())
+    }
+
+    fn retire_worktree_with_context(
+        &self,
+        common_dir: &Path,
+        record: &Worktree,
+        dirty: bool,
+        now_ms: u64,
+        preview: Option<&BranchDeletionPreview>,
+    ) -> Result<RetirementReceipt, WorktreeError> {
+        if worktree_admin_dir_is_primary(&record.path, common_dir)? {
             return Err(WorktreeError::InvalidPath {
                 path: record.path.clone(),
                 reason: "Primary checkouts cannot be retired".into(),
@@ -1597,11 +1696,18 @@ impl WorktreeManager {
             .map(|dir| self.repo_root.join(dir))
             .find(|root| record.path.starts_with(root))
             .unwrap_or_else(|| self.repo_root.join(naming::WORKTREE_DIR));
-        let preview = self.branch_deletion_preview_for_ref(
-            record
-                .branch_short_name()
-                .ok_or_else(|| WorktreeError::ParseError("Detached worktree".into()))?,
-        )?;
+        let owned_preview;
+        let preview = match preview {
+            Some(preview) => preview,
+            None => {
+                let branch = record
+                    .branch_short_name()
+                    .ok_or_else(|| WorktreeError::ParseError("Detached worktree".into()))?;
+                owned_preview =
+                    self.branch_deletion_preview_for_record(branch, Some(&record.head), false)?;
+                &owned_preview
+            }
+        };
         let unpushed = !preview.merged
             && (preview.upstream.is_none() || preview.ahead.is_none_or(|ahead| ahead > 0));
         let tier = if dirty || unpushed {
@@ -1634,16 +1740,19 @@ impl WorktreeManager {
             tier,
             dirty,
             unpushed,
-            size_bytes: retirement_size(&record.path)?,
+            // Defer full-tree disk walking off the hot delete path; `preview_purge_retired`
+            // measures the exact retired directory size on demand.
+            size_bytes: 0,
             retired_at_ms: now_ms,
             state: RetirementState::ArchivePending,
         };
-        self.save_retirement(&receipt)?;
+        self.save_retirement_in(common_dir, &receipt)?;
         if let Err(error) = self.move_into_retirement(&receipt) {
-            return Err(self.abandon_retirement(&receipt, error));
+            return Err(self.abandon_retirement_in(common_dir, &receipt, error));
         }
         receipt.state = RetirementState::Archived;
-        self.save_retirement(&receipt)
+        self.save_retirement_in(common_dir, &receipt)?;
+        Ok(receipt)
     }
 
     /// Pins the retired HEAD, then moves the checkout into its retirement tier.
@@ -1670,8 +1779,9 @@ impl WorktreeManager {
 
     /// A retirement that left the checkout in place must not strand a pending receipt or a pin;
     /// one that may have moved anything keeps its pending receipt for recovery.
-    fn abandon_retirement(
+    fn abandon_retirement_in(
         &self,
+        common_dir: &Path,
         receipt: &RetirementReceipt,
         error: WorktreeError,
     ) -> WorktreeError {
@@ -1685,7 +1795,7 @@ impl WorktreeManager {
                 .is_ok_and(|exists| !exists);
         if in_place {
             if let Err(cleanup) = delete_retired_ref(&self.repo_root, &receipt.id)
-                .and_then(|()| self.forget_retirement(receipt))
+                .and_then(|()| self.forget_retirement_in(common_dir, receipt))
             {
                 tracing::warn!(receipt = %receipt.id, %cleanup, "failed to discard an abandoned retirement");
             }
@@ -1694,7 +1804,16 @@ impl WorktreeManager {
     }
 
     fn forget_retirement(&self, receipt: &RetirementReceipt) -> Result<(), WorktreeError> {
-        custody::store(&self.repo_root)?
+        let common_dir = self.common_dir()?;
+        self.forget_retirement_in(&common_dir, receipt)
+    }
+
+    fn forget_retirement_in(
+        &self,
+        common_dir: &Path,
+        receipt: &RetirementReceipt,
+    ) -> Result<(), WorktreeError> {
+        custody::store_in(common_dir)?
             .update(receipt.retired_at_ms, |state| {
                 state.retirement_receipts.remove(&receipt.id);
                 Ok(())
@@ -1704,7 +1823,8 @@ impl WorktreeManager {
 
     pub fn restore_retired_worktree(&self, receipt_id: &str) -> Result<(), WorktreeError> {
         let _guard = self.delete_lock.lock();
-        let _custody_guard = custody::transaction(&self.repo_root)?;
+        let common_dir = self.common_dir()?;
+        let _custody_guard = custody::transaction_in(&common_dir)?;
         let receipt = self.retirement(receipt_id)?;
         if receipt.retired_path.try_exists()? {
             self.canonical_allowed_path(&receipt.retired_path)?;
@@ -1796,7 +1916,8 @@ impl WorktreeManager {
     /// The caller must obtain explicit owner confirmation before invoking this operation.
     pub fn purge_retired_worktree(&self, receipt_id: &str) -> Result<(), WorktreeError> {
         let _guard = self.delete_lock.lock();
-        let _custody_guard = custody::transaction(&self.repo_root)?;
+        let common_dir = self.common_dir()?;
+        let _custody_guard = custody::transaction_in(&common_dir)?;
         self.purge_retired_locked(receipt_id, None)
     }
 
@@ -1842,7 +1963,8 @@ impl WorktreeManager {
 
     pub fn sweep_expired_trash(&self, now_ms: u64) -> Result<(), WorktreeError> {
         let _guard = self.delete_lock.lock();
-        let _custody_guard = custody::transaction(&self.repo_root)?;
+        let common_dir = self.common_dir()?;
+        let _custody_guard = custody::transaction_in(&common_dir)?;
         for receipt in self.retired_worktrees()? {
             if receipt.tier == RetirementTier::Trash
                 && receipt.auto_purge_at_ms.is_some_and(|at| now_ms >= at)
@@ -1902,14 +2024,54 @@ fn retirement_now_ms() -> Result<u64, WorktreeError> {
     u64::try_from(elapsed.as_millis()).map_err(custody::state_error)
 }
 
-fn retirement_size(path: &Path) -> Result<u64, WorktreeError> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_dir() || metadata.is_symlink() {
-        return Ok(metadata.len());
+/// Checks whether `record_path`'s git admin directory is the repository's primary `common_dir`
+/// without spawning `git` in the common case (linked worktree `.git` pointer file or primary
+/// `.git/` directory).
+fn worktree_admin_dir_is_primary(
+    record_path: &Path,
+    common_dir: &Path,
+) -> Result<bool, WorktreeError> {
+    let dot_git = record_path.join(".git");
+    if let Ok(meta) = fs::metadata(&dot_git) {
+        if meta.is_dir() {
+            return Ok(fs::canonicalize(&dot_git)? == common_dir);
+        }
+        if meta.is_file() {
+            if let Ok(raw) = fs::read_to_string(&dot_git) {
+                if let Some(gitdir_raw) = raw
+                    .lines()
+                    .next()
+                    .and_then(|line| line.trim().strip_prefix("gitdir:"))
+                    .map(str::trim)
+                {
+                    let gitdir = if Path::new(gitdir_raw).is_absolute() {
+                        PathBuf::from(gitdir_raw)
+                    } else {
+                        join_git_relative_path(record_path, gitdir_raw)
+                    };
+                    if let Ok(canonical) = fs::canonicalize(&gitdir) {
+                        return Ok(canonical == common_dir);
+                    }
+                }
+            }
+        }
     }
+    let admin = run_git(record_path, &["rev-parse", "--absolute-git-dir"])?;
+    Ok(fs::canonicalize(admin.trim())? == common_dir)
+}
+
+fn retirement_size(path: &Path) -> Result<u64, WorktreeError> {
+    let mut stack = vec![path.to_path_buf()];
     let mut total: u64 = 0;
-    for entry in fs::read_dir(path)? {
-        total = total.saturating_add(retirement_size(&entry?.path())?);
+    while let Some(current) = stack.pop() {
+        let metadata = fs::symlink_metadata(&current)?;
+        if !metadata.is_dir() || metadata.is_symlink() {
+            total = total.saturating_add(metadata.len());
+            continue;
+        }
+        for entry in fs::read_dir(&current)? {
+            stack.push(entry?.path());
+        }
     }
     Ok(total)
 }
@@ -2146,6 +2308,123 @@ mod retirement_tests {
         manager.purge_retired_worktree(&receipt.id).unwrap();
         assert!(!receipt.retired_path.exists());
         assert_eq!(pinned(&manager, &receipt.id), None);
+    }
+
+    #[test]
+    fn delete_worktree_and_branch_deduplicates_read_only_git_spawns_and_keeps_guards() {
+        let (_temp, manager) = super::super::tests::setup_test_repo();
+        // Warm the cached common_dir once.
+        let _ = manager.common_dir().unwrap();
+
+        // Guard 1: dirty worktree still refused on non-destructive delete.
+        let dirty_path = checkout(&manager, "dirty-guard");
+        fs::write(dirty_path.join("untracked.txt"), "dirty\n").unwrap();
+        assert!(matches!(
+            manager.delete_worktree_and_branch(&dirty_path, true),
+            Err(WorktreeError::DirtyWorktree { .. })
+        ));
+        fs::remove_file(dirty_path.join("untracked.txt")).unwrap();
+
+        // Guard 2: unmerged branch still refused on non-destructive delete.
+        let unmerged_path = checkout(&manager, "unmerged-guard");
+        fs::write(unmerged_path.join("feature.txt"), "unmerged\n").unwrap();
+        run_git(&unmerged_path, &["add", "feature.txt"]).unwrap();
+        run_git(
+            &unmerged_path,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "unmerged commit",
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            manager.delete_worktree_and_branch(&unmerged_path, true),
+            Err(WorktreeError::UnmergedBranch { .. })
+        ));
+
+        // Clean merged worktree delete: count read-only git spawns (was 21 before Win #5).
+        let clean_path = checkout(&manager, "fast-delete");
+        let commands = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&commands);
+        crate::git::with_git_observer(
+            Arc::new(move |_cwd, args| {
+                if let Some(sub) = args.first() {
+                    sink.lock().push((*sub).to_string());
+                }
+            }),
+            || {
+                manager
+                    .delete_worktree_and_branch(&clean_path, true)
+                    .unwrap();
+            },
+        );
+        let recorded = commands.lock().clone();
+        let read_only_spawns = recorded
+            .iter()
+            .filter(|cmd| {
+                matches!(
+                    cmd.as_str(),
+                    "rev-parse" | "status" | "merge-base" | "rev-list"
+                )
+            })
+            .count();
+        assert!(
+            read_only_spawns <= 4,
+            "expected <= 4 read-only git spawns, got {read_only_spawns}: {recorded:?}"
+        );
+        assert!(!clean_path.exists());
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_delete_worktree_and_branch() {
+        let (_temp, manager) = super::super::tests::setup_test_repo();
+        let root = manager.repo_root().to_path_buf();
+        for pkg in 0..10 {
+            let dir = root.join(format!("pkg-{pkg:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            for i in 0..200 {
+                fs::write(dir.join(format!("f-{i:04}.txt")), "payload\n").unwrap();
+            }
+        }
+        run_git(&root, &["add", "-A"]).unwrap();
+        run_git(
+            &root,
+            &[
+                "-c",
+                "user.name=Bench",
+                "-c",
+                "user.email=bench@example.com",
+                "commit",
+                "-m",
+                "seed 2000 files",
+            ],
+        )
+        .unwrap();
+        let _ = manager.common_dir().unwrap();
+        let path = checkout(&manager, "bench-del");
+
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&count);
+        let t0 = std::time::Instant::now();
+        crate::git::with_git_observer(
+            Arc::new(move |_cwd, _args| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }),
+            || {
+                manager.delete_worktree_and_branch(&path, true).unwrap();
+            },
+        );
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let spawns = count.load(std::sync::atomic::Ordering::Relaxed);
+        println!(
+            "10WH_BENCH delete_worktree_files=2000 elapsed_ms={elapsed_ms:.2} git_spawns={spawns}"
+        );
     }
 }
 

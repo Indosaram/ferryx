@@ -20,7 +20,25 @@ import {
   type PreviewRejectionReason,
 } from "../lib/previewMarkdown";
 import { desktopAssetReader } from "../lib/previewAssetsDesktop";
-import { highlightLines, languageForPath } from "../lib/previewHighlight";
+type PreviewHighlightModule = typeof import("../lib/previewHighlight");
+
+let previewHighlightModule: PreviewHighlightModule | undefined;
+let previewHighlightLoad: Promise<PreviewHighlightModule | undefined> | undefined;
+
+function loadPreviewHighlight(): Promise<PreviewHighlightModule | undefined> {
+  if (previewHighlightModule) return Promise.resolve(previewHighlightModule);
+  previewHighlightLoad ??= import("../lib/previewHighlight").then(
+    (loaded) => {
+      previewHighlightModule = loaded;
+      return loaded;
+    },
+    () => {
+      previewHighlightLoad = undefined;
+      return undefined;
+    },
+  );
+  return previewHighlightLoad;
+}
 import { DocumentImage, keepDocumentUrl, useAssetLoader } from "./preview/documentAssets";
 import { extractMarkdownHeadingIndex, type MarkdownHeadingIndex } from "../lib/markdownToc";
 import { useLineWindow } from "../lib/useLineWindow";
@@ -45,6 +63,12 @@ const EMPTY_HEADING_INDEX: MarkdownHeadingIndex = { headings: [], slugByLine: ne
 export const SOURCE_WINDOW_THRESHOLD = 2000;
 /** Pitch of one unwrapped source line: `text-[12px] leading-5` is a 20px line box. */
 const SOURCE_LINE_HEIGHT = 20;
+/** Files larger than these thresholds highlight the initial viewport synchronously and defer full-file highlighting. */
+const ASYNC_HIGHLIGHT_LINE_THRESHOLD = 600;
+const ASYNC_HIGHLIGHT_BYTE_THRESHOLD = 32 * 1024;
+const INITIAL_HIGHLIGHT_WINDOW = 160;
+const MAX_HIGHLIGHT_BYTES = 512 * 1024;
+const MAX_HIGHLIGHT_LINES = 20000;
 
 /** A scroll/selection target that waits until its line is mounted by the window. */
 type PendingReveal = { index: number; attempted: boolean };
@@ -84,16 +108,25 @@ export function FilePreviewText({
   const lines = useMemo(() => splitPreviewLines(text), [text]);
   const caret = useMemo(() => (target ? clampPreviewTarget(target, lines) : null), [target, lines]);
 
+  const [highlighter, setHighlighter] = useState<PreviewHighlightModule | undefined>(
+    () => previewHighlightModule,
+  );
+
+  useEffect(() => {
+    if (payload.kind !== "text" || highlighter) return;
+    let active = true;
+    void loadPreviewHighlight().then((loaded) => {
+      if (active && loaded) setHighlighter(loaded);
+    });
+    return () => {
+      active = false;
+    };
+  }, [payload.kind, highlighter]);
+
   const highlightLanguage = useMemo(() => {
-    if (payload.kind !== "text") return null;
-    return languageForPath(payload.displayName);
-  }, [payload.kind, payload.displayName]);
-
-  const highlightedLines = useMemo(() => {
-    if (!highlightLanguage) return null;
-    return highlightLines(text, highlightLanguage);
-  }, [text, highlightLanguage]);
-
+    if (payload.kind !== "text" || !highlighter) return null;
+    return highlighter.languageForPath(payload.displayName);
+  }, [payload.kind, payload.displayName, highlighter]);
   const [query, setQuery] = useState("");
   const [requestedMatch, setRequestedMatch] = useState(0);
   const matches = useMemo(() => findPreviewMatches(lines, query), [lines, query]);
@@ -160,6 +193,73 @@ export function FilePreviewText({
     return `calc(${longest}ch + 3.25rem)`;
   }, [lines, windowed, wordWrap]);
   const { scrollRef: setWindowScroller, scrollToIndex, start: windowStart, end: windowEnd } = lineWindow;
+  const highlightChunkStart = windowed ? Math.floor(windowStart / 64) * 64 : 0;
+  const highlightChunkEnd = windowed ? Math.ceil(windowEnd / 64) * 64 : 0;
+  const highlightedWindow = useMemo(() => {
+    if (!highlightLanguage || !highlighter || !windowed) return null;
+    return highlighter.highlightLineWindow(lines, highlightChunkStart, highlightChunkEnd, highlightLanguage);
+  }, [lines, highlightChunkStart, highlightChunkEnd, highlightLanguage, highlighter, windowed]);
+
+  const shouldDeferFullHighlight =
+    !windowed &&
+    highlightLanguage !== null &&
+    highlighter !== null &&
+    text.length <= MAX_HIGHLIGHT_BYTES &&
+    lines.length <= MAX_HIGHLIGHT_LINES &&
+    (lines.length > ASYNC_HIGHLIGHT_LINE_THRESHOLD || text.length > ASYNC_HIGHLIGHT_BYTE_THRESHOLD);
+
+  const deferredFocusIndex = shouldDeferFullHighlight && caret ? Math.max(0, caret.line - 1) : 0;
+
+  const syncHighlighted = useMemo<{
+    readonly full: readonly string[] | null;
+    readonly partialStart: number;
+    readonly partial: readonly string[] | null;
+  }>(() => {
+    if (windowed || !highlightLanguage || !highlighter || text.length > MAX_HIGHLIGHT_BYTES || lines.length > MAX_HIGHLIGHT_LINES) {
+      return { full: null, partialStart: 0, partial: null };
+    }
+    if (!shouldDeferFullHighlight) {
+      return { full: highlighter.highlightLines(text, highlightLanguage), partialStart: 0, partial: null };
+    }
+    const partialStart = Math.max(0, deferredFocusIndex - 60);
+    const partialEnd = Math.min(lines.length, partialStart + INITIAL_HIGHLIGHT_WINDOW);
+    const sliceText = lines.slice(partialStart, partialEnd).join("\n");
+    return {
+      full: null,
+      partialStart,
+      partial: highlighter.highlightLines(sliceText, highlightLanguage),
+    };
+  }, [windowed, text, lines, highlightLanguage, highlighter, shouldDeferFullHighlight, deferredFocusIndex]);
+
+  const [asyncFullHighlight, setAsyncFullHighlight] = useState<{
+    readonly text: string;
+    readonly language: string;
+    readonly lines: readonly string[] | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!shouldDeferFullHighlight || !highlightLanguage || !highlighter) return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      if (cancelled) return;
+      const computed = highlighter.highlightLines(text, highlightLanguage);
+      if (!cancelled) {
+        setAsyncFullHighlight({ text, language: highlightLanguage, lines: computed });
+      }
+    }, 0);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [shouldDeferFullHighlight, highlightLanguage, highlighter, text]);
+
+  const fullHighlightedLines =
+    syncHighlighted.full ??
+    (asyncFullHighlight &&
+    asyncFullHighlight.text === text &&
+    asyncFullHighlight.language === highlightLanguage
+      ? asyncFullHighlight.lines
+      : null);
   const setSourceElement = useCallback(
     (element: HTMLDivElement | null) => {
       sourceRef.current = element;
@@ -430,11 +530,20 @@ export function FilePreviewText({
               const matchOffset = firstIndexByLine.get(index) ?? -1;
               const ownsActiveMatch =
                 matchOffset >= 0 && activeMatch >= matchOffset && activeMatch < matchOffset + lineMatches.length;
+              const highlightedHtml = highlightedWindow
+                ? highlightedWindow.lines[index - highlightedWindow.start]
+                : fullHighlightedLines
+                  ? fullHighlightedLines[index]
+                  : syncHighlighted.partial &&
+                      index >= syncHighlighted.partialStart &&
+                      index < syncHighlighted.partialStart + syncHighlighted.partial.length
+                    ? syncHighlighted.partial[index - syncHighlighted.partialStart]
+                    : undefined;
               return (
                 <SourceLine
                   key={index}
                   line={line}
-                  highlightedHtml={highlightedLines?.[index]}
+                  highlightedHtml={highlightedHtml}
                   number={index + 1}
                   caret={caret && caret.line === index + 1 ? caret : null}
                   matches={lineMatches}
@@ -729,7 +838,7 @@ type PreviewMarkdownDocumentProps = {
   slugByLine: ReadonlyMap<number, string>;
 };
 
-function PreviewMarkdownDocument({
+const PreviewMarkdownDocument = memo(function PreviewMarkdownDocument({
   source,
   handle,
   capability,
@@ -774,7 +883,7 @@ function PreviewMarkdownDocument({
   );
 
   return <MarkdownDocument text={source} components={components} urlTransform={keepDocumentUrl} />;
-}
+});
 
 function PreviewHeading({
   level,

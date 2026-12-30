@@ -28,8 +28,8 @@ import time
 MAGIC = b"\nFXTUNNEL1\n"
 READY, OPEN, OPENED, REFUSED, DATA, CLOSE, WINDOW, RUN, EXIT, SIGNAL, PING, PONG = range(1, 13)
 STDOUT, STDERR = 1, 2
-WINDOW_BYTES = 128 * 1024
-CHUNK = 32 * 1024
+WINDOW_BYTES = 2 * 1024 * 1024
+CHUNK = 64 * 1024
 SILENCE_SECONDS = 90
 KILL_GRACE_SECONDS = 5
 SYSTEM_BUNDLES = (
@@ -169,6 +169,7 @@ class Stream:
     def __init__(self, tunnel, ident):
         self.tunnel, self.ident = tunnel, ident
         self.credit, self.inbox, self.closed, self.opened = WINDOW_BYTES, [], False, None
+        self.unacked = 0
         self.cond = threading.Condition()
 
     def send(self, data):
@@ -190,7 +191,13 @@ class Stream:
             if not self.inbox:
                 return b""
             data = self.inbox.pop(0)
-        self.tunnel.send(WINDOW, self.ident, struct.pack("!I", len(data)))
+            self.unacked += len(data)
+            ack = 0
+            if self.unacked >= WINDOW_BYTES // 4 or not self.inbox:
+                ack = self.unacked
+                self.unacked = 0
+        if ack:
+            self.tunnel.send(WINDOW, self.ident, struct.pack("!I", ack))
         return data
 
     def event(self, change):
