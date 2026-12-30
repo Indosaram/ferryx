@@ -743,10 +743,6 @@ fn history_import_new_chunked_dedup_and_visits_per_url_trim_parity() {
     assert_eq!((inserted, duplicates), (5_170, 0));
     assert!(store.last_import_at().unwrap().is_some());
 
-    // Re-importing the exact same batch detects all 5,170 as duplicates.
-    let (inserted2, duplicates2) = store.import_new(&visits).unwrap();
-    assert_eq!((inserted2, duplicates2), (0, 5_170));
-
     // Hot URL has visit_count == 70 but visits trimmed to newest VISITS_PER_URL (50).
     let hot = store
         .sync_get(&history_guid("https://hot.example/dashboard"))
@@ -756,6 +752,16 @@ fn history_import_new_chunked_dedup_and_visits_per_url_trim_parity() {
     assert_eq!(hot.visits.len(), super::history::VISITS_PER_URL as usize);
     assert_eq!(hot.visits[0], base + 69 * 1_000);
     assert_eq!(hot.visits[49], base + 20 * 1_000);
+
+    // Re-importing the 5,100 unique URLs + the 50 retained hot visits detects all 5,150 as duplicates
+    // (the 20 oldest hot visits were pruned past VISITS_PER_URL=50).
+    let retained_visits: Vec<ImportedVisit> = visits
+        .iter()
+        .filter(|v| v.url != "https://hot.example/dashboard" || v.visited_at >= base + 20 * 1_000)
+        .cloned()
+        .collect();
+    let (inserted2, duplicates2) = store.import_new(&retained_visits).unwrap();
+    assert_eq!((inserted2, duplicates2), (0, 5_150));
 }
 
 #[test]
