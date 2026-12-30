@@ -80,8 +80,9 @@ static AUTH_MONOTONIC_EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock:
 static AUTH_STORE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn monotonic_now_ms() -> u64 {
-    // +1 so 0 is strictly reserved for "never checked / invalidated".
-    (AUTH_MONOTONIC_EPOCH.elapsed().as_millis() as u64).saturating_add(1)
+    // Start well above 0 so 0 is strictly reserved for "never checked / invalidated" and
+    // backdating past FINGERPRINT_CHECK_TTL_MS in freshly spawned test processes never clamps.
+    (AUTH_MONOTONIC_EPOCH.elapsed().as_millis() as u64).saturating_add(1_000_000)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
