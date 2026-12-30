@@ -12,9 +12,11 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen }));
 
 import {
+  findBookmarkByUrl,
   normalizeSuggestionUrl,
   rankOmniboxSuggestions,
   useBookmarks,
+  type BookmarkTree,
   type BookmarksView,
   type HostHistoryEntry,
 } from "./browserLibrary";
@@ -212,5 +214,42 @@ describe("useBookmarks", () => {
       resolveListen?.(unlisten);
     });
     expect(unlisten).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("findBookmarkByUrl", () => {
+  it("indexes large bookmark trees and invalidates on array or bookmark url mutations", () => {
+    const bookmarks = Array.from({ length: 5000 }, (_, index) => ({
+      id: `bm-${index}`,
+      title: `Bookmark ${index}`,
+      url: `https://site-${index}.example.com/path`,
+      parentId: "bar",
+      position: index,
+      createdAt: index + 1,
+    }));
+    const tree: BookmarkTree = { version: 1, folders: [], bookmarks };
+
+    expect(findBookmarkByUrl(tree, "https://site-4999.example.com/path/")?.id).toBe("bm-4999");
+    expect(findBookmarkByUrl(tree, "https://missing.example.com")).toBeNull();
+
+    // Mutate array via push -> index must rebuild and find the new bookmark.
+    bookmarks.push({
+      id: "bm-5000",
+      title: "Bookmark 5000",
+      url: "https://pushed.example.com/",
+      parentId: "bar",
+      position: 5000,
+      createdAt: 5001,
+    });
+    expect(findBookmarkByUrl(tree, "https://pushed.example.com")?.id).toBe("bm-5000");
+
+    // Mutate an existing bookmark's url in place -> stale URL must miss and new URL must hit.
+    bookmarks[10].url = "https://mutated-10.example.com/new";
+    expect(findBookmarkByUrl(tree, "https://site-10.example.com/path")).toBeNull();
+    expect(findBookmarkByUrl(tree, "https://mutated-10.example.com/new")?.id).toBe("bm-10");
+
+    // Remove bookmark via splice -> index must rebuild and miss removed URL.
+    bookmarks.splice(bookmarks.length - 1, 1);
+    expect(findBookmarkByUrl(tree, "https://pushed.example.com")).toBeNull();
   });
 });

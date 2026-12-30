@@ -20,7 +20,25 @@ import {
   type PreviewRejectionReason,
 } from "../lib/previewMarkdown";
 import { desktopAssetReader } from "../lib/previewAssetsDesktop";
-import { highlightLines, languageForPath } from "../lib/previewHighlight";
+type PreviewHighlightModule = typeof import("../lib/previewHighlight");
+
+let previewHighlightModule: PreviewHighlightModule | undefined;
+let previewHighlightLoad: Promise<PreviewHighlightModule | undefined> | undefined;
+
+function loadPreviewHighlight(): Promise<PreviewHighlightModule | undefined> {
+  if (previewHighlightModule) return Promise.resolve(previewHighlightModule);
+  previewHighlightLoad ??= import("../lib/previewHighlight").then(
+    (loaded) => {
+      previewHighlightModule = loaded;
+      return loaded;
+    },
+    () => {
+      previewHighlightLoad = undefined;
+      return undefined;
+    },
+  );
+  return previewHighlightLoad;
+}
 import { DocumentImage, keepDocumentUrl, useAssetLoader } from "./preview/documentAssets";
 import { extractMarkdownHeadingIndex, type MarkdownHeadingIndex } from "../lib/markdownToc";
 import { useLineWindow } from "../lib/useLineWindow";
@@ -84,15 +102,30 @@ export function FilePreviewText({
   const lines = useMemo(() => splitPreviewLines(text), [text]);
   const caret = useMemo(() => (target ? clampPreviewTarget(target, lines) : null), [target, lines]);
 
+  const [highlighter, setHighlighter] = useState<PreviewHighlightModule | undefined>(
+    () => previewHighlightModule,
+  );
+
+  useEffect(() => {
+    if (payload.kind !== "text" || highlighter) return;
+    let active = true;
+    void loadPreviewHighlight().then((loaded) => {
+      if (active && loaded) setHighlighter(loaded);
+    });
+    return () => {
+      active = false;
+    };
+  }, [payload.kind, highlighter]);
+
   const highlightLanguage = useMemo(() => {
-    if (payload.kind !== "text") return null;
-    return languageForPath(payload.displayName);
-  }, [payload.kind, payload.displayName]);
+    if (payload.kind !== "text" || !highlighter) return null;
+    return highlighter.languageForPath(payload.displayName);
+  }, [payload.kind, payload.displayName, highlighter]);
 
   const highlightedLines = useMemo(() => {
-    if (!highlightLanguage) return null;
-    return highlightLines(text, highlightLanguage);
-  }, [text, highlightLanguage]);
+    if (!highlightLanguage || !highlighter) return null;
+    return highlighter.highlightLines(text, highlightLanguage);
+  }, [text, highlightLanguage, highlighter]);
 
   const [query, setQuery] = useState("");
   const [requestedMatch, setRequestedMatch] = useState(0);

@@ -686,4 +686,87 @@ describe("browserStore", () => {
       expect(store.getState().miniBrowserId).toBe("mini");
     });
   });
+
+  describe("persistence, batched migration & selector stability", () => {
+    it("skips localStorage.setItem on live-only tab commits and byte-identical persists", () => {
+      const storage = memoryStorage();
+      const setItemSpy = vi.spyOn(storage, "setItem");
+      const tracked = createTestStore(storage);
+
+      tracked.upsertTab({ browserId: "b1", url: "https://example.test/page", title: "Example" });
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+      setItemSpy.mockClear();
+
+      // Live/ephemeral-only updates must trigger zero localStorage writes.
+      for (let i = 0; i < 20; i += 1) {
+        tracked.setState((prev) => ({
+          ...prev,
+          tabs: {
+            ...prev.tabs,
+            b1: {
+              ...prev.tabs.b1,
+              loading: i % 2 === 0,
+              canGoBack: i % 3 === 0,
+              canGoForward: i % 4 === 0,
+              playingMedia: i % 5 === 0,
+              agentControlled: i % 2 === 1,
+              hydrationError: i % 2 === 0 ? "ERR_TEMP" : undefined,
+            },
+          },
+        }));
+      }
+      expect(setItemSpy).not.toHaveBeenCalled();
+
+      // A persisted field change still writes once.
+      tracked.upsertTab({ browserId: "b1", title: "Updated Title" });
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it("batches runBrowserStoreMigrationOnce into a single store persistence write for 250 legacy tabs", () => {
+      const storage = memoryStorage();
+      const layoutTabs = Array.from({ length: 250 }, (_, index) =>
+        legacyBrowserTab(`legacy-${index}`, `https://legacy-${index}.test/`, `Legacy ${index}`, "/repo/main"),
+      );
+      const persisted = persistedWorkspace({
+        workspaceId: "ws-1",
+        layoutTabs,
+      });
+
+      const setItemSpy = vi.spyOn(storage, "setItem");
+      const tracked = createTestStore(storage);
+      expect(
+        runBrowserStoreMigrationOnce({
+          persistedWorkspaceState: persisted,
+          store: tracked,
+          storage,
+          now: NOW,
+        }),
+      ).toBe(true);
+
+      expect(Object.keys(tracked.getState().tabs)).toHaveLength(250);
+      // 1 write for the batched browser store + 1 write for the migration-done marker.
+      expect(setItemSpy).toHaveBeenCalledTimes(2);
+      expect(storage.getItem(BROWSER_STORE_MIGRATION_KEY)).toBe("1");
+      expect(storage.getItem(BROWSER_STORE_STORAGE_KEY)).toContain("legacy-249");
+    });
+
+    it("preserves array reference identity for unaffected section selectors when another tab toggles loading", () => {
+      store.upsertTab({ browserId: "fav-1", url: "https://fav.test", section: "favorite" });
+      store.upsertTab({ browserId: "pin-1", url: "https://pin.test", section: "pinned" });
+      store.upsertTab({ browserId: "today-1", url: "https://today.test", section: "today" });
+
+      const todayBefore = selectTodayTabs(store.getState());
+      const pinnedBefore = selectPinnedTabs(store.getState());
+      const favBefore = selectFavoriteTabs(store.getState());
+
+      store.setState((prev) => ({
+        ...prev,
+        tabs: { ...prev.tabs, "fav-1": { ...prev.tabs["fav-1"], loading: true } },
+      }));
+
+      expect(selectTodayTabs(store.getState())).toBe(todayBefore);
+      expect(selectPinnedTabs(store.getState())).toBe(pinnedBefore);
+      expect(selectFavoriteTabs(store.getState())).not.toBe(favBefore);
+    });
+  });
 });

@@ -17,7 +17,7 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import {
   DEFAULT_AGENT_COMMANDS,
@@ -62,7 +62,9 @@ import {
 import type { TerminalSession } from "../../../lib/types";
 import { referenceDrafts } from "../../../remote/chat/referenceDraft";
 import type { BrowserStoreTab } from "../../../state/browserStore";
-import { LocalChatPane } from "../../LocalChatPane";
+const LocalChatPane = lazy(() =>
+  import("../../LocalChatPane").then((m) => ({ default: m.LocalChatPane })),
+);
 import { TerminalPane } from "../../TerminalPane";
 import type { RenderChatPaneArgs } from "../../TerminalSplitView";
 import type { BrowserAgentActivity } from "./MahoAgentControl";
@@ -868,7 +870,11 @@ export function MahoBrowserChatPanel({
               className={viewMode === "terminal" ? "hidden" : "flex h-full min-h-0 flex-1 flex-col"}
               aria-hidden={viewMode === "terminal" || undefined}
             >
-              {renderChatPane ? renderChatPane(chatArgs) : <LocalChatPane {...chatArgs} />}
+              {renderChatPane ? renderChatPane(chatArgs) : (
+                <Suspense fallback={null}>
+                  <LocalChatPane {...chatArgs} />
+                </Suspense>
+              )}
             </div>
             {viewMode === "terminal" ? (
               <div className="flex h-full min-h-0 flex-1 flex-col">

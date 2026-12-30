@@ -24,12 +24,23 @@ use crate::supervisor::panel_contract::HealthKind;
 /// Longest wait between passes when no deadline is armed: agent state changes are polled.
 const POLL: Duration = Duration::from_secs(60);
 const INVENTORY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum concurrent worktree fingerprint probes (local git or remote SSH) per oversight tick.
+pub(super) const FINGERPRINT_CONCURRENCY: usize = 8;
 /// How long a fault without a reset time stops the clocks: longer than the five-hour window of a
 /// usage limit. A wait that recovery still follows is not bounded by it.
 const PROVIDER_WAIT_MS: i64 = 6 * 3_600_000;
 
 /// One overseen lane row: key, lead, pane, host and worktree.
 type OverseenRow = (String, String, Option<String>, Option<String>, String);
+
+struct PreparedLane<'a> {
+    lane: &'a LaneRef,
+    reading: LaneReading,
+    backend: Backend,
+    state: AgentState,
+    row: super::store::Row,
+    needs_fingerprint: bool,
+}
 
 /// A lane as the pass sees it. A supervisor goal's lane names the pane of its execution binding
 /// (a dispatched or a handed-over session); a legacy lane names its own pane.
@@ -195,7 +206,7 @@ impl Oversight {
             return Ok(None);
         }
         let states = self.states.read(&lanes).await;
-        let mut next: Option<i64> = None;
+        let mut prepared = Vec::with_capacity(lanes.len());
         for lane in &lanes {
             let reading = states
                 .get(&lane.key)
@@ -205,14 +216,32 @@ impl Oversight {
                     sequence: None,
                     ..(Backend::Unknown, AgentState::Unknown).into()
                 });
-            if let Some(at) = self.pass(lane, &reading, now).await? {
+            if let Some(item) = self.prepare_lane(lane, reading, now).await? {
+                prepared.push(item);
+            }
+        }
+        let to_probe: Vec<(usize, LaneRef)> = prepared
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| item.needs_fingerprint.then(|| (idx, item.lane.clone())))
+            .collect();
+        let mut fingerprints = probe_fingerprints(&self.effects, to_probe).await;
+        let mut next: Option<i64> = None;
+        for (idx, item) in prepared.into_iter().enumerate() {
+            let fingerprint = fingerprints.remove(&idx).flatten();
+            if let Some(at) = self.finish_lane(item, fingerprint, now).await? {
                 next = Some(next.map_or(at, |next| next.min(at)));
             }
         }
         Ok(next)
     }
 
-    async fn pass(&self, lane: &LaneRef, reading: &LaneReading, now: i64) -> Result<Option<i64>> {
+    async fn prepare_lane<'a>(
+        &self,
+        lane: &'a LaneRef,
+        reading: LaneReading,
+        now: i64,
+    ) -> Result<Option<PreparedLane<'a>>> {
         let backend = reading.backend;
         let typed = reading.source == StateSource::TypedEvent && backend.typed_events();
         let state = match reading.state {
@@ -273,9 +302,33 @@ impl Oversight {
             )
             .await?;
         }
+        let needs_fingerprint = backend.active() && state == AgentState::Working;
+        Ok(Some(PreparedLane {
+            lane,
+            reading,
+            backend,
+            state,
+            row,
+            needs_fingerprint,
+        }))
+    }
+
+    async fn finish_lane(
+        &self,
+        prepared: PreparedLane<'_>,
+        fingerprint: Option<String>,
+        now: i64,
+    ) -> Result<Option<i64>> {
+        let PreparedLane {
+            lane,
+            reading,
+            backend,
+            state,
+            mut row,
+            needs_fingerprint,
+        } = prepared;
         // The stuck rule's worktree fingerprint, read only while the agent is busy.
-        if backend.active() && state == AgentState::Working {
-            let fingerprint = self.effects.fingerprint(lane).await;
+        if needs_fingerprint {
             note_fingerprint(&self.pool, &lane.key, row.run, fingerprint.as_deref(), now).await?;
             row = load(&self.pool, &lane.key)
                 .await?
@@ -561,53 +614,88 @@ impl OversightEffects for PaneEffects {
     }
 }
 
-/// HEAD plus the porcelain status (with untracked files) of the worktree at `cwd`, hashed; `None`
-/// when git cannot read it. Blocking: run it off the async runtime.
-fn worktree_fingerprint(cwd: &std::path::Path) -> Option<String> {
-    let git = |args: &[&str]| -> Option<Vec<u8>> {
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .args(args)
-            .output()
-            .ok()?;
-        output.status.success().then_some(output.stdout)
-    };
-    let head = git(&FINGERPRINT_HEAD)?;
-    let status = git(&FINGERPRINT_STATUS)?;
-    Some(fingerprint_of(&head, &status))
+/// Probes worktree fingerprints for busy lanes with bounded concurrency ([`FINGERPRINT_CONCURRENCY`]).
+pub(super) async fn probe_fingerprints(
+    effects: &Arc<dyn OversightEffects>,
+    lanes: Vec<(usize, LaneRef)>,
+) -> HashMap<usize, Option<String>> {
+    if lanes.is_empty() {
+        return HashMap::new();
+    }
+    if lanes.len() == 1 {
+        let mut out = HashMap::with_capacity(1);
+        if let Some((idx, lane)) = lanes.into_iter().next() {
+            let fp = effects.fingerprint(&lane).await;
+            out.insert(idx, fp);
+        }
+        return out;
+    }
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(FINGERPRINT_CONCURRENCY));
+    let mut join_set = tokio::task::JoinSet::new();
+    for (idx, lane) in lanes {
+        let effects = Arc::clone(effects);
+        let semaphore = Arc::clone(&semaphore);
+        join_set.spawn(async move {
+            let _permit = semaphore.acquire_owned().await.ok();
+            let fp = effects.fingerprint(&lane).await;
+            (idx, fp)
+        });
+    }
+    let mut out = HashMap::new();
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((idx, fp)) = joined {
+            out.insert(idx, fp);
+        }
+    }
+    out
 }
 
-const FINGERPRINT_HEAD: [&str; 2] = ["rev-parse", "HEAD"];
-const FINGERPRINT_STATUS: [&str; 4] = ["status", "--porcelain=v1", "-z", "--untracked-files=all"];
+/// HEAD plus the porcelain v2 status (with branch OID and untracked files) of the worktree at
+/// `cwd`, hashed in a single git invocation; `None` when git cannot read it. Blocking: run it off
+/// the async runtime.
+pub(super) fn worktree_fingerprint(cwd: &std::path::Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(FINGERPRINT_STATUS)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| fingerprint_of(&output.stdout))
+}
 
-fn fingerprint_of(head: &[u8], status: &[u8]) -> String {
+const FINGERPRINT_STATUS: [&str; 5] = [
+    "status",
+    "--porcelain=v2",
+    "--branch",
+    "-z",
+    "--untracked-files=normal",
+];
+
+fn fingerprint_of(status: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    hash.update(head);
     hash.update(status);
     format!("{:x}", hash.finalize())
 }
 
-/// [`worktree_fingerprint`] of a worktree on paired host `host`, read with git there.
+/// [`worktree_fingerprint`] of a worktree on paired host `host`, read with a single git call there.
 pub(super) async fn remote_fingerprint(host: &str, cwd: &str) -> Option<String> {
     let paired = crate::paired_lane::current();
-    let mut outputs = Vec::with_capacity(2);
-    for args in [&FINGERPRINT_HEAD[..], &FINGERPRINT_STATUS[..]] {
-        let argv: Vec<String> = std::iter::once("git")
-            .chain(args.iter().copied())
-            .map(str::to_owned)
-            .collect();
-        let run = paired
-            .run_command(host, cwd, &argv, Duration::from_secs(30))
-            .await
-            .ok()?;
-        if run.exit_code != Some(0) {
-            return None;
-        }
-        outputs.push(run.stdout);
+    let argv: Vec<String> = std::iter::once("git")
+        .chain(FINGERPRINT_STATUS.iter().copied())
+        .map(str::to_owned)
+        .collect();
+    let run = paired
+        .run_command(host, cwd, &argv, Duration::from_secs(30))
+        .await
+        .ok()?;
+    if run.exit_code != Some(0) {
+        return None;
     }
-    Some(fingerprint_of(outputs[0].as_bytes(), outputs[1].as_bytes()))
+    Some(fingerprint_of(run.stdout.as_bytes()))
 }
 
 /// The production pass over the live fleet with the system clock.

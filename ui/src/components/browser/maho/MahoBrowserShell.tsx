@@ -23,6 +23,8 @@
 // message text.
 
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -114,7 +116,9 @@ import {
 } from "../../../state/browserSessionHydration";
 import { remoteHostStore, selectHostList } from "../../../state/remoteHostStore";
 import { dispatchBrowserPaneTool } from "../../BrowserPane";
-import { RemoteBrowserPane } from "../../RemoteBrowserPane";
+const RemoteBrowserPane = lazy(() =>
+  import("../../RemoteBrowserPane").then((m) => ({ default: m.RemoteBrowserPane })),
+);
 import { MAC_TRAFFIC_LIGHT_OVERHANG } from "../../activity/DesktopActivityBar";
 import { toast } from "../../ui/sonner";
 import { BrowserModeCanvas } from "./BrowserModeCanvas";
@@ -638,6 +642,7 @@ export function useMahoBrowserShell({
     let disposed = false;
     let unsupported = false;
     let previousId = selectFocusedBrowserId(store.getState());
+    let previousTabs = store.getState().tabs;
     const inFlight = new Set<string>();
     const recapture = new Set<string>();
     const isPrivateTab = (tab: { private?: boolean; profileId?: string } | undefined) =>
@@ -667,6 +672,8 @@ export function useMahoBrowserShell({
       const nextId = selectFocusedBrowserId(next);
       if (previousId && previousId !== nextId) void refresh(previousId);
       previousId = nextId;
+      if (next.tabs === previousTabs) return;
+      previousTabs = next.tabs;
       thumbnailStore.prune((id) => Boolean(next.tabs[id]) && !isPrivateTab(next.tabs[id]));
     });
     const unlisten = onBrowserStateChanged((event) => {
@@ -1027,7 +1034,9 @@ export function useMahoBrowserShell({
 
   const renderRemoteBrowserPane = useCallback(
     (props: { hostId: string; browserId: string; visible: boolean }) => (
-      <RemoteBrowserPane {...props} />
+      <Suspense fallback={null}>
+        <RemoteBrowserPane {...props} />
+      </Suspense>
     ),
     [],
   );

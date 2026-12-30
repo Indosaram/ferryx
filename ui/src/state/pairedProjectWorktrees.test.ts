@@ -228,4 +228,115 @@ describe("listPairedProjectWorktrees transport retry", () => {
     await expect(listPairedProjectWorktrees(project)).rejects.toThrow("TIMEOUT");
     expect(adapter.projects).toHaveBeenCalledTimes(1);
   });
+
+  it("retries STALE_REVISION against older hosts and succeeds once catalog settles", async () => {
+    readyHost();
+    let projectsCalls = 0;
+    adapter.projects.mockImplementation(() => {
+      projectsCalls += 1;
+      if (projectsCalls <= 2) return Promise.reject(new PairedOperationError("STALE_REVISION"));
+      return Promise.resolve(readyProjects());
+    });
+    adapter.worktrees.mockResolvedValue({ worktrees: [{ workspaceId: "repo", path: "/srv/repo" }] });
+
+    const result = await listPairedProjectWorktrees(project);
+    expect(projectsCalls).toBe(3);
+    expect(result).toEqual([{ workspaceId: project.workspaceId, path: "/srv/repo" }]);
+  });
+
+  it("coalesces concurrent projects probes for projects on the same host and generation", async () => {
+    readyHost();
+    const projectB: RegisteredProject = {
+      workspaceId: `daemon:${"b".repeat(64)}`,
+      remoteWorkspaceId: "repo-b",
+      repoRoot: "/srv/repo-b",
+      gitRoot: "/srv/repo-b",
+      target: { kind: "pairedDaemon", hostId: "a" },
+    };
+    const projectC: RegisteredProject = {
+      workspaceId: `daemon:${"c".repeat(64)}`,
+      remoteWorkspaceId: "repo-c",
+      repoRoot: "/srv/repo-c",
+      gitRoot: "/srv/repo-c",
+      target: { kind: "pairedDaemon", hostId: "a" },
+    };
+    let resolveProjects!: (value: unknown) => void;
+    const projectsGate = new Promise((resolve) => {
+      resolveProjects = resolve;
+    });
+    adapter.projects.mockReturnValue(projectsGate);
+    adapter.worktrees.mockImplementation(async (remoteId: string) => ({
+      worktrees: [{ workspaceId: remoteId, path: `/srv/${remoteId}` }],
+    }));
+
+    const calls = Promise.all([
+      listPairedProjectWorktrees(project),
+      listPairedProjectWorktrees(project),
+      listPairedProjectWorktrees(projectB),
+      listPairedProjectWorktrees(projectC),
+    ]);
+    await Promise.resolve();
+    resolveProjects({
+      completeness: "complete",
+      unavailableWorkspaceIds: [],
+      projects: [
+        { ...project, availability: "ready" },
+        { ...projectB, availability: "ready" },
+        { ...projectC, availability: "ready" },
+      ],
+    });
+    const [a1, a2, b, c] = await calls;
+
+    expect(adapter.projects).toHaveBeenCalledTimes(1);
+    expect(adapter.worktrees).toHaveBeenCalledTimes(3);
+    expect(a1).toEqual([{ workspaceId: project.workspaceId, path: "/srv/repo" }]);
+    expect(a2).toEqual([{ workspaceId: project.workspaceId, path: "/srv/repo" }]);
+    expect(b).toEqual([{ workspaceId: projectB.workspaceId, path: "/srv/repo-b" }]);
+    expect(c).toEqual([{ workspaceId: projectC.workspaceId, path: "/srv/repo-c" }]);
+  });
+
+  it("returns null instead of retrying when host generation advances or host goes offline during backoff", async () => {
+    vi.useFakeTimers();
+    try {
+      for (const transition of ["generation", "offline"] as const) {
+        vi.clearAllMocks();
+        readyHost();
+        adapter.projects.mockRejectedValueOnce(new PairedOperationError("STALE_REVISION"));
+        const pending = listPairedProjectWorktrees(project);
+        await Promise.resolve();
+        await Promise.resolve();
+
+        remoteHostStore.setState((s) => ({
+          ...s,
+          hosts: {
+            a: {
+              ...s.hosts.a,
+              ...(transition === "generation" ? { generation: "2" } : { online: false }),
+            },
+          },
+        }));
+
+        await vi.advanceTimersByTimeAsync(350);
+        const result = await pending;
+        expect(result).toBeNull();
+        expect(adapter.projects).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("returns null instead of throwing STALE_HOST_GENERATION when generation bumps mid-flight", async () => {
+    readyHost();
+    adapter.projects.mockImplementationOnce(async () => {
+      remoteHostStore.setState((s) => ({
+        ...s,
+        hosts: { a: { ...s.hosts.a, generation: "2" } },
+      }));
+      throw new PairedOperationError("STALE_HOST_GENERATION");
+    });
+
+    await expect(listPairedProjectWorktrees(project)).resolves.toBeNull();
+    expect(adapter.projects).toHaveBeenCalledTimes(1);
+  });
 });
