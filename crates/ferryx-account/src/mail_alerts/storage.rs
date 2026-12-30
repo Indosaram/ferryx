@@ -863,3 +863,44 @@ pub fn decrypt_device_push_token_for_delivery(
         Ok((platform, apns_env, token))
     })
 }
+
+/// Resolves a mailbox's owning device push token and collapse ID in a single SQLite read.
+pub fn decrypt_mailbox_delivery_target(
+    dir: &Path,
+    token_key: &[u8; 32],
+    mailbox_handle: &str,
+) -> Result<
+    (
+        PushPlatform,
+        Option<ApnsEnvironment>,
+        String,
+        Option<String>,
+    ),
+    ApiError,
+> {
+    lease_read(dir, |conn| {
+        if !tables_ready(conn)? {
+            return Err(unavailable());
+        }
+        let row: Option<(String, Vec<u8>, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT d.push_platform, d.push_token_enc, d.apns_env, m.collapse_id
+                 FROM mail_alert_mailboxes m
+                 JOIN mail_alert_devices d ON d.device_id = m.device_id
+                 WHERE m.mailbox_handle = ?1",
+                params![mailbox_handle],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(sql_err("failed to query mailbox delivery target"))?;
+
+        let (plat_raw, enc, env_raw, collapse_id) = row.ok_or_else(mailbox_not_found)?;
+        let platform = PushPlatform::parse(&plat_raw)?;
+        let apns_env = env_raw.as_deref().map(ApnsEnvironment::parse).transpose()?;
+        let pt_bytes = decrypt_push_token(token_key, &enc)
+            .map_err(|_| ApiError::internal("failed to decrypt stored push token"))?;
+        let token = String::from_utf8(pt_bytes)
+            .map_err(|_| ApiError::internal("stored push token is not valid UTF-8"))?;
+        Ok((platform, apns_env, token, collapse_id))
+    })
+}

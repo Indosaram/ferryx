@@ -213,6 +213,10 @@ impl HevcDecoder {
         HardwareAcceleration::VideoToolbox
     }
 
+    pub fn recycle_frame(&self, frame: Nv12Frame) {
+        crate::recycle_nv12_frame(frame);
+    }
+
     fn create_session(format_desc: ffi::CMVideoFormatDescriptionRef) -> Result<Self, DecodeError> {
         let shared = Arc::new(SharedState::new());
         let raw_context = Arc::into_raw(shared.clone()) as *mut c_void;

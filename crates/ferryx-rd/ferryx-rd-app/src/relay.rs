@@ -7,8 +7,8 @@ use std::{
 };
 
 use ferryx_rd_proto::{
-    decode_relay_frame, encode_relay_frame, relay_token, PacketHeader, PacketType, RelayControl,
-    WireCodec, RELAY_CHANNEL_TCP, RELAY_CHANNEL_UDP,
+    decode_relay_frame_ref, encode_relay_frame, relay_token, PacketHeader, PacketType,
+    RelayControl, WireCodec, RELAY_CHANNEL_TCP, RELAY_CHANNEL_UDP,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
@@ -16,7 +16,10 @@ use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
     sync::{mpsc, watch, Notify},
 };
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+
+type RelaySocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+const CONTROL_QUEUE_DEPTH: usize = 64;
 
 /// Bounded non-mic UDP uplink queue so congested uplink bursts drop datagrams
 /// instead of growing without limit or stalling the WebSocket reader.
@@ -131,16 +134,12 @@ pub async fn start_client_bridge(
     })
 }
 
-async fn run_client_bridge(
-    socket: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
-    stream: TcpStream,
-    udp: UdpSocket,
-) {
+async fn run_client_bridge(socket: RelaySocket, stream: TcpStream, udp: UdpSocket) {
     let (mut ws_sink, mut ws_stream) = socket.split();
     let (mut read_half, mut write_half) = stream.into_split();
     let udp = Arc::new(udp);
     let (peer_tx, peer_rx) = watch::channel::<Option<SocketAddr>>(None);
-    let (pong_tx, mut pong_rx) = mpsc::channel::<Message>(16);
+    let (pong_tx, mut pong_rx) = mpsc::channel::<Message>(CONTROL_QUEUE_DEPTH);
     let (tcp_uplink, mut tcp_uplink_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (udp_uplink, mut udp_uplink_rx) = mpsc::channel::<Vec<u8>>(UDP_UPLINK_CAPACITY);
     let mic_uplink = Arc::new(Mutex::new(MicUplinkQueue::default()));
@@ -152,18 +151,18 @@ async fn run_client_bridge(
         while let Some(incoming) = ws_stream.next().await {
             match incoming {
                 Ok(Message::Binary(bytes)) => {
-                    let Ok(frame) = decode_relay_frame(bytes.as_ref()) else {
+                    let Ok(frame) = decode_relay_frame_ref(bytes.as_ref()) else {
                         continue;
                     };
                     if frame.channel == RELAY_CHANNEL_TCP {
-                        if write_half.write_all(&frame.payload).await.is_err() {
+                        if write_half.write_all(frame.payload).await.is_err() {
                             break;
                         }
                     } else if frame.channel == RELAY_CHANNEL_UDP {
                         let Some(peer) = *peer_rx.borrow() else {
                             continue;
                         };
-                        if let Err(error) = udp_down.send_to(&frame.payload, peer).await {
+                        if let Err(error) = udp_down.send_to(frame.payload, peer).await {
                             if is_transient_udp_send_error(&error) {
                                 continue;
                             }
@@ -350,6 +349,7 @@ impl MicUplinkQueue {
         self.frames.push_back((now, datagram));
     }
 
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.frames.is_empty()
     }
@@ -514,7 +514,7 @@ mod tests {
             let Some(Ok(Message::Binary(first_up))) = ws.next().await else {
                 panic!("expected initial UDP uplink");
             };
-            let first_frame = decode_relay_frame(first_up.as_ref()).unwrap();
+            let first_frame = decode_relay_frame_ref(first_up.as_ref()).unwrap();
             assert_eq!(first_frame.channel, RELAY_CHANNEL_UDP);
 
             // Push downlink UDP + TCP frames while the client blasts uplink datagrams.
@@ -625,5 +625,78 @@ mod tests {
             "10WH_BENCH ferryx_rd_app::relay_split_ws frames={received}/{FRAMES} elapsed_us={elapsed_us}"
         );
         relay_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn split_client_bridge_forwards_both_directions_under_uplink_burst() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let relay_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let Message::Text(_) = ws.next().await.unwrap().unwrap() else {
+                panic!("expected connect control");
+            };
+            ws.send(Message::Text(
+                serde_json::to_string(&RelayControl::Connected)
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            // Send downlink TCP frame immediately.
+            let down = encode_relay_frame(&[1_u8; 16], RELAY_CHANNEL_TCP, b"downlink-ok").unwrap();
+            ws.send(Message::Binary(down.into())).await.unwrap();
+            // Receive burst of uplink frames from client.
+            let mut received = 0_usize;
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Binary(bytes) = msg {
+                    let frame = decode_relay_frame_ref(bytes.as_ref()).unwrap();
+                    assert_eq!(frame.session_id, [0_u8; 16]);
+                    assert_eq!(frame.channel, RELAY_CHANNEL_TCP);
+                    received += frame.payload.len();
+                    if received >= 16 * 1024 {
+                        break;
+                    }
+                }
+            }
+            received
+        });
+
+        let bridge = start_client_bridge(&format!("ws://{addr}"), "host-1", b"secret")
+            .await
+            .unwrap();
+        let mut local_tcp = TcpStream::connect(bridge.local_tcp).await.unwrap();
+        let mut got = [0_u8; 11];
+        tokio::time::timeout(Duration::from_secs(2), local_tcp.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got, b"downlink-ok");
+
+        let burst = vec![0x5a_u8; 16 * 1024];
+        local_tcp.write_all(&burst).await.unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(2), relay_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, burst.len());
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_client_relay_zero_copy_decode() {
+        let payload = vec![0x22_u8; 1200];
+        let encoded = encode_relay_frame(&[7_u8; 16], RELAY_CHANNEL_UDP, &payload).unwrap();
+        let started = Instant::now();
+        let mut checksum = 0_usize;
+        for _ in 0..200_000 {
+            let frame = decode_relay_frame_ref(&encoded).unwrap();
+            checksum = checksum.wrapping_add(frame.payload.len() + usize::from(frame.channel));
+        }
+        println!(
+            "10WH_BENCH ferryx-rd-app decode_ref_200k_1200B={:.3}ms checksum={checksum}",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
     }
 }

@@ -655,7 +655,6 @@ impl PairedHostService {
         local: Option<&str>,
         hosts: Vec<super::inventory::HostView>,
     ) -> Vec<String> {
-        let mut forgotten = Vec::new();
         // A row is forgettable only for an origin this account can speak for: the credential's
         // own, and every origin the listed machines still enroll through. Another relay's rows
         // are never pruned here, and a previous account's rows return on signing back in.
@@ -669,6 +668,7 @@ impl PairedHostService {
             .iter()
             .map(|machine| machine.machine_id.as_str())
             .collect();
+        let mut targets = Vec::new();
         for host in hosts {
             if listed_ids.contains(host.machine_id.as_str()) {
                 continue;
@@ -679,32 +679,28 @@ impl PairedHostService {
             if self.reconcile_state.is_claimed(&host.machine_id).await {
                 continue;
             }
-            forgotten.extend(self.forget_account_row(host, &origins).await);
+            if normalize_relay_origin(&host.relay_origin)
+                .is_some_and(|origin| origins.contains(&origin))
+            {
+                targets.push((host.host_id, host.generation));
+            }
         }
-        forgotten
+        self.forget_account_rows(targets).await
     }
 
-    /// Forgets `host` when it was paired through one of `origins`, and returns its id if so.
-    async fn forget_account_row(
+    /// Forgets all `targets` in one atomic batch commit, returning the ids actually forgotten.
+    async fn forget_account_rows(
         &self,
-        host: super::inventory::HostView,
-        origins: &HashSet<String>,
-    ) -> Option<String> {
-        if !origins.contains(&normalize_relay_origin(&host.relay_origin)?) {
-            return None;
+        targets: Vec<(String, ferryx_foundation::scoped_contracts::Epoch)>,
+    ) -> Vec<String> {
+        if targets.is_empty() {
+            return Vec::new();
         }
-        match self.forget(host.host_id.clone(), host.generation).await {
-            Ok(()) => Some(host.host_id),
-            // A concurrent re-pair bumped the generation between the snapshot and the
-            // forget: the newer pairing wins and the row stays.
-            Err(error) if error.code == "PAIRED_HOST_STALE_GENERATION" => None,
+        match self.forget_many(targets).await {
+            Ok(forgotten) => forgotten,
             Err(error) => {
-                tracing::debug!(
-                    code = %error.code,
-                    host_id = %host.host_id,
-                    "account prune forget failed"
-                );
-                None
+                tracing::debug!(code = %error.code, "account prune batch forget failed");
+                Vec::new()
             }
         }
     }
@@ -991,14 +987,16 @@ impl PairedHostService {
                 return Vec::new();
             }
         };
-        let mut forgotten = Vec::new();
-        for host in hosts {
-            if Some(&host.machine_id) == local.as_ref() {
-                continue;
-            }
-            forgotten.extend(self.forget_account_row(host, &origins).await);
-        }
-        forgotten
+        let targets: Vec<_> = hosts
+            .into_iter()
+            .filter(|host| Some(&host.machine_id) != local.as_ref())
+            .filter(|host| {
+                normalize_relay_origin(&host.relay_origin)
+                    .is_some_and(|origin| origins.contains(&origin))
+            })
+            .map(|host| (host.host_id, host.generation))
+            .collect();
+        self.forget_account_rows(targets).await
     }
 
     /// Enrolls this machine into `origin` when it holds no local enrollment there. The enrollment

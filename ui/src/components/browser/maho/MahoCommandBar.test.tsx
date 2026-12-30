@@ -972,4 +972,42 @@ describe("MahoCommandBar", () => {
     expect(runToggle).toHaveBeenCalledTimes(2);
     expect(runReload).not.toHaveBeenCalled();
   });
+
+  it("short-circuits result computation while closed and populates immediately when opened", () => {
+    for (let i = 0; i < 100; i += 1) {
+      browserStore.upsertTab({ browserId: `bg-${i}`, url: `https://bg-${i}.test`, title: `Background ${i}` });
+    }
+    const { rerender } = render(
+      <MahoCommandBar
+        open={false}
+        mode="navigate"
+        onClose={vi.fn()}
+        onNavigate={vi.fn()}
+        onSelectOpenTab={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("option")).toBeNull();
+
+    // Background tab churn while closed renders nothing.
+    act(() => {
+      browserStore.setState((prev) => ({
+        ...prev,
+        tabs: { ...prev.tabs, "bg-0": { ...prev.tabs["bg-0"], loading: true } },
+      }));
+      browserStore.upsertTab({ browserId: "bg-1", title: "Updated Background 1" });
+    });
+    expect(screen.queryByRole("option")).toBeNull();
+
+    // Opening immediately populates results including the updated tab.
+    rerender(
+      <MahoCommandBar
+        open
+        mode="navigate"
+        onClose={vi.fn()}
+        onNavigate={vi.fn()}
+        onSelectOpenTab={vi.fn()}
+      />,
+    );
+    expect(screen.getAllByRole("option").length).toBeGreaterThan(0);
+  });
 });

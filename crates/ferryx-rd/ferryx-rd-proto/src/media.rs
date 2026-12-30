@@ -187,6 +187,15 @@ pub struct FrameChunk {
     pub data: Vec<u8>,
 }
 
+/// Borrowed view of a decoded [`FrameChunk`] referencing the input datagram
+/// directly without allocating or shifting the 6-byte header out of a `Vec`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameChunkRef<'a> {
+    pub frame_id: u32,
+    pub chunk_index: u16,
+    pub data: &'a [u8],
+}
+
 impl FrameChunk {
     pub const HEADER_SIZE: usize = 6;
 
@@ -250,6 +259,18 @@ impl FrameChunk {
             });
         }
         Ok((frame_id, chunk_index))
+    }
+
+    /// Same wire format and validation as [`WireCodec::decode`], but borrows
+    /// the chunk payload slice directly from `input` with zero allocation and
+    /// zero header-drain memmove.
+    pub fn decode_ref(input: &[u8]) -> Result<FrameChunkRef<'_>, CodecError> {
+        let (frame_id, chunk_index) = Self::decode_header(input)?;
+        Ok(FrameChunkRef {
+            frame_id,
+            chunk_index,
+            data: &input[Self::HEADER_SIZE..],
+        })
     }
 
     /// Same wire format and validation as [`WireCodec::decode`], but reuses
@@ -601,9 +622,17 @@ mod tests {
                 FrameChunk::decode(&bytes[..cut])
             );
         }
-        let mut bad_index = bytes;
+        let mut bad_index = bytes.clone();
         bad_index[4..6].copy_from_slice(&MAX_CHUNKS_PER_FRAME.to_le_bytes());
         assert!(FrameChunk::decode_owned(bad_index).is_err());
+
+        let borrowed = FrameChunk::decode_ref(&bytes).unwrap();
+        assert_eq!(borrowed.frame_id, chunk.frame_id);
+        assert_eq!(borrowed.chunk_index, chunk.chunk_index);
+        assert_eq!(borrowed.data, chunk.data.as_slice());
+        for cut in 0..FrameChunk::HEADER_SIZE {
+            assert!(FrameChunk::decode_ref(&bytes[..cut]).is_err());
+        }
     }
 
     #[test]

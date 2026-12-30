@@ -2,7 +2,7 @@
 
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     time::Duration,
 };
 
@@ -66,7 +66,11 @@ impl StunClient {
     /// contacted with `send_to`, never `connect`, so the socket's peer is left
     /// untouched and other traffic on it is unaffected.
     pub async fn fetch_public_address(&self, socket: &UdpSocket) -> Result<SocketAddr, StunError> {
-        let server = resolve_ipv4(&self.server)?;
+        let deadline = Instant::now() + self.request_timeout;
+        let server = match timeout_at(deadline, resolve_ipv4(&self.server)).await {
+            Err(_) => return Err(StunError::Timeout),
+            Ok(result) => result?,
+        };
 
         let mut transaction_id = [0_u8; 12];
         rand_bytes(&mut transaction_id).map_err(StunError::Random)?;
@@ -77,7 +81,6 @@ impl StunClient {
             .map_err(StunError::Io)?;
 
         let mut response = [0_u8; 2048];
-        let deadline = Instant::now() + self.request_timeout;
         loop {
             let (count, source) = match timeout_at(deadline, socket.recv_from(&mut response)).await
             {
@@ -95,9 +98,9 @@ impl StunClient {
     }
 }
 
-fn resolve_ipv4(server: &str) -> Result<SocketAddr, StunError> {
-    server
-        .to_socket_addrs()
+async fn resolve_ipv4(server: &str) -> Result<SocketAddr, StunError> {
+    tokio::net::lookup_host(server)
+        .await
         .map_err(StunError::Resolve)?
         .find(SocketAddr::is_ipv4)
         .ok_or(StunError::NoAddress)
@@ -265,6 +268,41 @@ mod tests {
         assert!(matches!(
             parse_binding_response(&response, [4_u8; 12]),
             Err(StunError::Invalid("transaction ID mismatch"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn fetch_public_address_resolves_async_and_parses_loopback_reply() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let expected: SocketAddr = "198.51.100.42:54321".parse().unwrap();
+        let responder = tokio::spawn(async move {
+            let mut buf = [0_u8; 512];
+            let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+            assert!(len >= HEADER_SIZE);
+            let tx_id: [u8; 12] = buf[8..20].try_into().unwrap();
+            let SocketAddr::V4(v4) = expected else {
+                unreachable!()
+            };
+            let mut value = vec![0, 1];
+            value.extend_from_slice(&(v4.port() ^ (MAGIC_COOKIE >> 16) as u16).to_be_bytes());
+            value.extend_from_slice(&(u32::from(*v4.ip()) ^ MAGIC_COOKIE).to_be_bytes());
+            let reply = response_with_attribute(tx_id, XOR_MAPPED_ADDRESS, &value);
+            server.send_to(&reply, peer).await.unwrap();
+        });
+
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = StunClient::new(server_addr.to_string());
+        let mapped = client.fetch_public_address(&client_sock).await.unwrap();
+        assert_eq!(mapped, expected);
+        responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolve_ipv4_rejects_ipv6_only_literal() {
+        assert!(matches!(
+            resolve_ipv4("[::1]:3478").await,
+            Err(StunError::NoAddress)
         ));
     }
 }

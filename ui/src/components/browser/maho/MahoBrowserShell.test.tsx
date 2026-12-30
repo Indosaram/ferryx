@@ -863,8 +863,8 @@ describe("Maho browser shell parity wiring", () => {
     await act(async () => { store.touch("secret"); });
 
     expect(host.invoke).not.toHaveBeenCalledWith("cmd_browser_capture_thumbnail", { browserId: "secret" });
-    const libraryEl = shellCaptured.sidebarProps?.libraryContent as ReactElement<{ thumbnails?: Record<string, string> }> | undefined;
-    expect(libraryEl?.props.thumbnails).toEqual({ "tab-0": "data:image/png;base64,tab-0" });
+    const libraryEl = shellCaptured.sidebarProps?.libraryContent as ReactElement<{ thumbnailStore?: { getSnapshot: () => Record<string, string> } }> | undefined;
+    expect(libraryEl?.props.thumbnailStore?.getSnapshot()).toEqual({ "tab-0": "data:image/png;base64,tab-0" });
   });
 
   it("offsets the docked mini by the real measured agent panel width when rendered in the canvas overlay", async () => {
@@ -1020,10 +1020,10 @@ describe("Maho browser shell parity wiring", () => {
         store.touch("tab-1");
         fakePane.setAttribute("data-browser-id", "tab-1");
       });
+      shortcut("command-bar");
       await vi.waitFor(() => expect(host.invoke).toHaveBeenCalledWith("cmd_browser_snapshot_capability", { browserId: "tab-1" }));
       // Let the capability answer reach the shell's state.
       await act(async () => {});
-      shortcut("command-bar");
       const input = screen.getByRole("combobox");
       fireEvent.change(input, { target: { value: ">Find in page" } });
       expect(screen.getByRole("option", { name: "Find in page" })).toBeInTheDocument();

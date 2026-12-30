@@ -1546,8 +1546,10 @@ pub fn decode_stream_frame(frame: &[u8]) -> Option<(StreamChannel, &[u8])> {
     }
 }
 
-pub async fn write_stdio_frame<W: tokio::io::AsyncWrite + Unpin>(
-    writer: &mut W,
+/// Appends one length-prefixed stdio bridge frame (`[len:4 BE][chan:1][payload]`) to `buf`
+/// without allocating a separate per-frame vector.
+pub fn append_stdio_frame(
+    buf: &mut Vec<u8>,
     channel: StreamChannel,
     payload: &[u8],
 ) -> std::io::Result<()> {
@@ -1558,15 +1560,36 @@ pub async fn write_stdio_frame<W: tokio::io::AsyncWrite + Unpin>(
             "stdio bridge frame exceeds limit",
         ));
     }
-    let mut frame = Vec::with_capacity(5 + payload.len());
-    frame.extend_from_slice(&(total as u32).to_be_bytes());
-    frame.push(match channel {
+    buf.reserve(5 + payload.len());
+    buf.extend_from_slice(&(total as u32).to_be_bytes());
+    buf.push(match channel {
         StreamChannel::Tcp => CHANNEL_TCP,
         StreamChannel::Udp => CHANNEL_UDP,
     });
-    frame.extend_from_slice(payload);
+    buf.extend_from_slice(payload);
+    Ok(())
+}
+
+pub async fn write_stdio_frame<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    channel: StreamChannel,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let mut frame = Vec::with_capacity(5 + payload.len());
+    append_stdio_frame(&mut frame, channel, payload)?;
     writer.write_all(&frame).await?;
     writer.flush().await
+}
+
+fn decode_stdio_channel(channel_byte: u8, payload_len: usize) -> std::io::Result<StreamChannel> {
+    match channel_byte {
+        CHANNEL_TCP if payload_len <= MAX_TCP_CHUNK => Ok(StreamChannel::Tcp),
+        CHANNEL_UDP => Ok(StreamChannel::Udp),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid stdio bridge channel",
+        )),
+    }
 }
 
 pub async fn read_stdio_frame<R: tokio::io::AsyncRead + Unpin>(
@@ -1585,15 +1608,13 @@ pub async fn read_stdio_frame<R: tokio::io::AsyncRead + Unpin>(
             "invalid stdio bridge frame length",
         ));
     }
-    let mut frame = vec![0_u8; total];
-    reader.read_exact(&mut frame).await?;
-    let Some((channel, payload)) = decode_stream_frame(&frame) else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid stdio bridge channel",
-        ));
-    };
-    Ok(Some((channel, payload.to_vec())))
+    let mut chan_buf = [0_u8; 1];
+    reader.read_exact(&mut chan_buf).await?;
+    let payload_len = total - 1;
+    let channel = decode_stdio_channel(chan_buf[0], payload_len)?;
+    let mut payload = vec![0_u8; payload_len];
+    reader.read_exact(&mut payload).await?;
+    Ok(Some((channel, payload)))
 }
 
 pub fn read_stdio_frame_sync<R: std::io::Read>(
@@ -1612,34 +1633,83 @@ pub fn read_stdio_frame_sync<R: std::io::Read>(
             "invalid stdio bridge frame length",
         ));
     }
-    let mut frame = vec![0_u8; total];
-    reader.read_exact(&mut frame)?;
-    let Some((channel, payload)) = decode_stream_frame(&frame) else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid stdio bridge channel",
-        ));
-    };
-    Ok(Some((channel, payload.to_vec())))
+    let mut chan_buf = [0_u8; 1];
+    reader.read_exact(&mut chan_buf)?;
+    let payload_len = total - 1;
+    let channel = decode_stdio_channel(chan_buf[0], payload_len)?;
+    let mut payload = vec![0_u8; payload_len];
+    reader.read_exact(&mut payload)?;
+    Ok(Some((channel, payload)))
 }
 
 /// How long a bridge whose sending failed still takes in what the other side sent before it went
 /// away: the reason the host ended the session is the last of it.
 pub const LAST_MESSAGES_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
-async fn run_stdio_bridge_with_rx<W: tokio::io::AsyncWrite + Unpin>(
+/// Bounded outbound TCP control queue between host loopback TCP and the stdio writer.
+const STDIO_TCP_OUTBOUND_QUEUE: usize = 64;
+/// Bounded outbound UDP media queue decoupling loopback `udp.recv()` from SSH stdout
+/// backpressure so control-plane TCP never head-of-line blocks behind stale video.
+const STDIO_UDP_OUTBOUND_QUEUE: usize = 512;
+/// Upper bound on already-queued stdio frames coalesced before one `write_all` + `flush`.
+const STDIO_FLUSH_BATCH_LIMIT: usize = 64;
+/// Bounded batch queue feeding the dedicated blocking stdout OS thread.
+const STDIO_STDOUT_THREAD_QUEUE: usize = 4;
+/// `BufWriter` capacity for the dedicated blocking stdout OS thread.
+const STDIO_STDOUT_BUF_CAPACITY: usize = 128 * 1024;
+
+enum StdioOutput<W> {
+    Async(W),
+    Thread {
+        tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+        err_rx: tokio::sync::oneshot::Receiver<std::io::Error>,
+    },
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> StdioOutput<W> {
+    async fn write_batch(&mut self, batch: &mut Vec<u8>) -> std::io::Result<()> {
+        match self {
+            Self::Async(writer) => {
+                writer.write_all(batch).await?;
+                writer.flush().await?;
+                batch.clear();
+                Ok(())
+            }
+            Self::Thread { tx, err_rx } => {
+                let chunk = std::mem::replace(batch, Vec::with_capacity(64 * 1024));
+                if tx.send(chunk).await.is_err() {
+                    if let Ok(error) = err_rx.try_recv() {
+                        return Err(error);
+                    }
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "stdio stdout writer thread closed",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+async fn run_stdio_bridge_with_output<W: tokio::io::AsyncWrite + Unpin>(
     tcp_port: u16,
     udp_port: u16,
     mut in_rx: tokio::sync::mpsc::Receiver<std::io::Result<(StreamChannel, Vec<u8>)>>,
-    mut output: W,
+    mut output: StdioOutput<W>,
 ) -> std::io::Result<()> {
     let tcp_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port));
     let udp_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, udp_port));
     let tcp = tokio::net::TcpStream::connect(tcp_addr).await?;
     tcp.set_nodelay(true)?;
     let udp = tokio::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
+    configure_loopback_udp_buffers(&udp);
     udp.connect(udp_addr).await?;
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
+    let (tcp_out_tx, mut tcp_out_rx) =
+        tokio::sync::mpsc::channel::<Vec<u8>>(STDIO_TCP_OUTBOUND_QUEUE);
+    let (udp_out_tx, mut udp_out_rx) =
+        tokio::sync::mpsc::channel::<Vec<u8>>(STDIO_UDP_OUTBOUND_QUEUE);
     // Each direction is a future of its own: a link that takes no more video must not hold up the
     // viewer's input, microphone and keepalive.
     let to_host = async {
@@ -1659,34 +1729,101 @@ async fn run_stdio_bridge_with_rx<W: tokio::io::AsyncWrite + Unpin>(
         }
         Ok::<(), std::io::Error>(())
     };
-    let to_viewer = async {
+    let host_tcp = async move {
         let mut tcp_buf = vec![0_u8; MAX_TCP_CHUNK];
-        let mut udp_buf = vec![0_u8; 64 * 1024];
         loop {
-            tokio::select! {
-                read = tcp_read.read(&mut tcp_buf) => {
-                    let n = read?;
-                    if n == 0 {
-                        return Ok::<(), std::io::Error>(());
-                    }
-                    write_stdio_frame(&mut output, StreamChannel::Tcp, &tcp_buf[..n]).await?;
-                }
-                received = udp.recv(&mut udp_buf) => match received {
-                    Ok(n) => {
-                        write_stdio_frame(&mut output, StreamChannel::Udp, &udp_buf[..n]).await?;
-                    }
-                    // Connected UDP sockets on Windows surface ICMP Port Unreachable as
-                    // ConnectionReset; keep the session alive across transient datagram drops.
-                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
-                    Err(error) => return Err(error),
-                }
+            let n = tcp_read.read(&mut tcp_buf).await?;
+            if n == 0 {
+                drop(tcp_out_tx);
+                return Ok::<(), std::io::Error>(());
+            }
+            if tcp_out_tx.send(tcp_buf[..n].to_vec()).await.is_err() {
+                return Ok(());
             }
         }
     };
+    let host_udp = async {
+        let mut udp_buf = vec![0_u8; 64 * 1024];
+        let mut dropped_media_frames: u64 = 0;
+        loop {
+            match udp.recv(&mut udp_buf).await {
+                Ok(n) => match udp_out_tx.try_send(udp_buf[..n].to_vec()) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        dropped_media_frames = dropped_media_frames.saturating_add(1);
+                        if dropped_media_frames == 1 || dropped_media_frames % 256 == 0 {
+                            tracing::debug!(
+                                dropped_media_frames,
+                                "stdio bridge outbound UDP queue full; dropping datagram"
+                            );
+                        }
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        return Ok::<(), std::io::Error>(());
+                    }
+                },
+                // Connected UDP sockets on Windows surface ICMP Port Unreachable as
+                // ConnectionReset; keep the session alive across transient datagram drops.
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                Err(error) => return Err(error),
+            }
+        }
+    };
+    let stdio_writer = async {
+        let mut batch = Vec::with_capacity(64 * 1024);
+        loop {
+            batch.clear();
+            let (first_ch, first_payload) = tokio::select! {
+                biased;
+                tcp_frame = tcp_out_rx.recv() => match tcp_frame {
+                    Some(payload) => (StreamChannel::Tcp, payload),
+                    None => return Ok::<(), std::io::Error>(()),
+                },
+                udp_frame = udp_out_rx.recv() => match udp_frame {
+                    Some(payload) => (StreamChannel::Udp, payload),
+                    None => return Ok(()),
+                },
+            };
+            append_stdio_frame(&mut batch, first_ch, &first_payload)?;
+            let mut tcp_eof = false;
+            for _ in 1..STDIO_FLUSH_BATCH_LIMIT {
+                let next = match tcp_out_rx.try_recv() {
+                    Ok(payload) => Some((StreamChannel::Tcp, payload)),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        tcp_eof = true;
+                        None
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => udp_out_rx
+                        .try_recv()
+                        .ok()
+                        .map(|payload| (StreamChannel::Udp, payload)),
+                };
+                let Some((ch, payload)) = next else {
+                    break;
+                };
+                append_stdio_frame(&mut batch, ch, &payload)?;
+            }
+            output.write_batch(&mut batch).await?;
+            if tcp_eof {
+                return Ok(());
+            }
+        }
+    };
+    let to_viewer = async { tokio::try_join!(host_tcp, stdio_writer).map(|((), ())| ()) };
     tokio::select! {
         ended = to_host => ended,
         ended = to_viewer => ended,
+        ended = host_udp => ended,
     }
+}
+
+async fn run_stdio_bridge_with_rx<W: tokio::io::AsyncWrite + Unpin>(
+    tcp_port: u16,
+    udp_port: u16,
+    in_rx: tokio::sync::mpsc::Receiver<std::io::Result<(StreamChannel, Vec<u8>)>>,
+    output: W,
+) -> std::io::Result<()> {
+    run_stdio_bridge_with_output(tcp_port, udp_port, in_rx, StdioOutput::Async(output)).await
 }
 
 /// Runs the stdio bridge over arbitrary async streams, isolating framed reads in a dedicated
@@ -1747,8 +1884,38 @@ pub async fn run_stdio_bridge(tcp_port: u16, udp_port: u16) -> std::io::Result<(
                 }
             }
         })?;
-    let stdout = tokio::io::stdout();
-    run_stdio_bridge_with_rx(tcp_port, udp_port, in_rx, stdout).await
+    // Dedicated OS thread for buffered stdout writes: eliminates per-packet `tokio::io::stdout()`
+    // `spawn_blocking` dispatches while keeping backpressure bounded on slow SSH pipes.
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(STDIO_STDOUT_THREAD_QUEUE);
+    let (out_err_tx, out_err_rx) = tokio::sync::oneshot::channel::<std::io::Error>();
+    let stdout_thread = std::thread::Builder::new()
+        .name("ferryx-rd-stdout".into())
+        .spawn(move || {
+            use std::io::Write as _;
+            let stdout = std::io::stdout();
+            let mut writer =
+                std::io::BufWriter::with_capacity(STDIO_STDOUT_BUF_CAPACITY, stdout.lock());
+            while let Some(chunk) = out_rx.blocking_recv() {
+                if let Err(error) = writer.write_all(&chunk).and_then(|()| writer.flush()) {
+                    let _ = out_err_tx.send(error);
+                    break;
+                }
+            }
+        })?;
+    let outcome = run_stdio_bridge_with_output(
+        tcp_port,
+        udp_port,
+        in_rx,
+        StdioOutput::<tokio::io::Sink>::Thread {
+            tx: out_tx,
+            err_rx: out_err_rx,
+        },
+    )
+    .await;
+    if outcome.is_ok() {
+        let _ = stdout_thread.join();
+    }
+    outcome
 }
 
 /// Direct QUIC datagram media state for one stream: the connection, the minted channel id, the
@@ -3701,6 +3868,264 @@ mod tests {
             })
             .await
             .expect("test bounded");
+        }
+
+        #[tokio::test]
+        async fn read_stdio_frame_exact_wire_parity_and_malformed_inputs() {
+            // 1) Exact wire format parity + empty payload round-trip (async and sync).
+            let mut wire = Vec::new();
+            append_stdio_frame(&mut wire, StreamChannel::Tcp, b"").expect("empty tcp");
+            append_stdio_frame(&mut wire, StreamChannel::Udp, &[1, 2, 3, 4]).expect("udp");
+            assert_eq!(&wire[..5], &[0, 0, 0, 1, CHANNEL_TCP]);
+
+            let mut async_cur = std::io::Cursor::new(wire.clone());
+            assert_eq!(
+                read_stdio_frame(&mut async_cur).await.expect("async empty"),
+                Some((StreamChannel::Tcp, Vec::new()))
+            );
+            assert_eq!(
+                read_stdio_frame(&mut async_cur).await.expect("async udp"),
+                Some((StreamChannel::Udp, vec![1, 2, 3, 4]))
+            );
+            assert_eq!(
+                read_stdio_frame(&mut async_cur).await.expect("async eof"),
+                None
+            );
+
+            let mut sync_cur = std::io::Cursor::new(wire);
+            assert_eq!(
+                read_stdio_frame_sync(&mut sync_cur).expect("sync empty"),
+                Some((StreamChannel::Tcp, Vec::new()))
+            );
+            assert_eq!(
+                read_stdio_frame_sync(&mut sync_cur).expect("sync udp"),
+                Some((StreamChannel::Udp, vec![1, 2, 3, 4]))
+            );
+            assert_eq!(
+                read_stdio_frame_sync(&mut sync_cur).expect("sync eof"),
+                None
+            );
+
+            // 2) Zero length -> InvalidData (not EOF).
+            let zero_len = [0_u8; 4];
+            assert_eq!(
+                read_stdio_frame(&mut std::io::Cursor::new(zero_len))
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                read_stdio_frame_sync(&mut std::io::Cursor::new(zero_len))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidData
+            );
+
+            // 3) Oversized length -> InvalidData.
+            let huge_len = ((MAX_STREAM_MESSAGE + 1) as u32).to_be_bytes();
+            assert_eq!(
+                read_stdio_frame(&mut std::io::Cursor::new(huge_len))
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                read_stdio_frame_sync(&mut std::io::Cursor::new(huge_len))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidData
+            );
+
+            // 4) Unknown channel -> InvalidData.
+            let bad_chan = [0, 0, 0, 2, 0xFF, 0x42];
+            assert_eq!(
+                read_stdio_frame(&mut std::io::Cursor::new(bad_chan))
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                read_stdio_frame_sync(&mut std::io::Cursor::new(bad_chan))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidData
+            );
+
+            // 5) Oversized TCP chunk -> InvalidData.
+            let mut big_tcp = Vec::new();
+            big_tcp.extend_from_slice(&((1 + MAX_TCP_CHUNK + 1) as u32).to_be_bytes());
+            big_tcp.push(CHANNEL_TCP);
+            big_tcp.resize(5 + MAX_TCP_CHUNK + 1, 0xAA);
+            assert_eq!(
+                read_stdio_frame(&mut std::io::Cursor::new(big_tcp.clone()))
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                read_stdio_frame_sync(&mut std::io::Cursor::new(big_tcp))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidData
+            );
+
+            // 6) Truncated payload after valid header -> UnexpectedEof.
+            let truncated = [0, 0, 0, 5, CHANNEL_UDP, 1, 2];
+            assert_eq!(
+                read_stdio_frame(&mut std::io::Cursor::new(truncated))
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+            assert_eq!(
+                read_stdio_frame_sync(&mut std::io::Cursor::new(truncated))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn stdio_bridge_prioritizes_tcp_under_flooded_udp_backpressure() {
+            tokio::time::timeout(BOUND, async {
+                let host_tcp = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .expect("bind tcp");
+                let host_udp = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .expect("bind udp");
+                let (mut client_to_bridge, bridge_in) = tokio::io::duplex(4096);
+                // Small duplex buffer forces backpressure as soon as UDP floods.
+                let (bridge_out, mut bridge_to_client) = tokio::io::duplex(4096);
+
+                let bridge_task = tokio::spawn(run_stdio_bridge_io(
+                    host_tcp.local_addr().expect("tcp addr").port(),
+                    host_udp.local_addr().expect("udp addr").port(),
+                    bridge_in,
+                    bridge_out,
+                ));
+                let (mut server_tcp, _) = host_tcp.accept().await.expect("accept");
+
+                // Learn bridge UDP peer.
+                write_stdio_frame(&mut client_to_bridge, StreamChannel::Udp, b"hi")
+                    .await
+                    .expect("udp probe");
+                let mut ubuf = [0_u8; 64];
+                let (n, bridge_udp) = host_udp.recv_from(&mut ubuf).await.expect("recv probe");
+                assert_eq!(&ubuf[..n], b"hi");
+
+                // Flood UDP while stdout is not drained, overflowing STDIO_UDP_OUTBOUND_QUEUE.
+                let udp_payload = vec![0x5Au8; 1200];
+                for _ in 0..900 {
+                    let _ = host_udp.send_to(&udp_payload, bridge_udp).await;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+
+                // Send a critical TCP control message and close host TCP after flushing it.
+                server_tcp
+                    .write_all(b"ctrl-priority")
+                    .await
+                    .expect("write ctrl");
+                server_tcp.shutdown().await.expect("shutdown tcp");
+
+                // Drain bridge output: TCP control must arrive without waiting for all 900 UDPs,
+                // and must arrive intact before bridge exits.
+                let mut tcp_seen = Vec::new();
+                let mut udp_before_tcp = 0usize;
+                let mut total_udp = 0usize;
+                while let Some((ch, payload)) = read_stdio_frame(&mut bridge_to_client)
+                    .await
+                    .expect("read frame")
+                {
+                    match ch {
+                        StreamChannel::Tcp => tcp_seen.extend_from_slice(&payload),
+                        StreamChannel::Udp => {
+                            total_udp += 1;
+                            if tcp_seen.is_empty() {
+                                udp_before_tcp += 1;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(tcp_seen, b"ctrl-priority");
+                // Biased select prioritizes TCP ahead of the queued UDP backlog (only the
+                // already-in-flight batch before TCP arrived can precede it).
+                assert!(
+                    udp_before_tcp <= STDIO_FLUSH_BATCH_LIMIT * 2,
+                    "TCP control frame waited behind {udp_before_tcp} UDP frames (total={total_udp})"
+                );
+
+                drop(client_to_bridge);
+                bridge_task.await.expect("bridge join").expect("bridge ok");
+            })
+            .await
+            .expect("test bounded");
+        }
+
+        #[tokio::test]
+        #[ignore = "10WH benchmark"]
+        async fn bench_10wh_stdio_frame_50k_packets() {
+            use std::time::Instant;
+            let payload = vec![0xABu8; 1200];
+            let n = 50_000usize;
+
+            let (mut r1, mut w1) = tokio::io::duplex(256 * 1024);
+            let drain1 = tokio::spawn(async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut total = 0usize;
+                while let Ok(k) = r1.read(&mut buf).await {
+                    if k == 0 {
+                        break;
+                    }
+                    total += k;
+                }
+                total
+            });
+            let t0 = Instant::now();
+            for _ in 0..n {
+                write_stdio_frame(&mut w1, StreamChannel::Udp, &payload)
+                    .await
+                    .expect("write");
+            }
+            drop(w1);
+            let bytes1 = drain1.await.expect("drain1");
+            let base_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let (mut r2, mut w2) = tokio::io::duplex(256 * 1024);
+            let drain2 = tokio::spawn(async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut total = 0usize;
+                while let Ok(k) = r2.read(&mut buf).await {
+                    if k == 0 {
+                        break;
+                    }
+                    total += k;
+                }
+                total
+            });
+            let t1 = Instant::now();
+            let mut batch = Vec::with_capacity(STDIO_FLUSH_BATCH_LIMIT * (5 + payload.len()));
+            for i in 0..n {
+                append_stdio_frame(&mut batch, StreamChannel::Udp, &payload).expect("append");
+                if (i + 1) % STDIO_FLUSH_BATCH_LIMIT == 0 || i + 1 == n {
+                    w2.write_all(&batch).await.expect("write batch");
+                    w2.flush().await.expect("flush batch");
+                    batch.clear();
+                }
+            }
+            drop(w2);
+            let bytes2 = drain2.await.expect("drain2");
+            let opt_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(bytes1, bytes2);
+            eprintln!(
+                "10WH_BENCH stdio_50k_pkts baseline_ms={base_ms:.2} batched_ms={opt_ms:.2} speedup={:.2}x",
+                base_ms / opt_ms
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

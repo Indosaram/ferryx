@@ -1,7 +1,5 @@
 //! AES-256-GCM protection for v3 UDP datagrams.
 
-use std::collections::HashMap;
-
 use aes_gcm::{
     aead::{AeadInPlace, KeyInit},
     Aes256Gcm, Nonce, Tag,
@@ -292,14 +290,20 @@ pub fn send_datagram_batch(
     peer: std::net::SocketAddr,
     datagrams: &[Vec<u8>],
 ) -> std::io::Result<usize> {
+    if datagrams.is_empty() {
+        return Ok(0);
+    }
+    const STACK_BATCH: usize = 16;
     use std::ffi::c_void;
     use std::os::fd::AsRawFd;
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct IoVec {
         base: *const u8,
         len: usize,
     }
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct Msg {
         name: *const c_void,
         name_len: u32,
@@ -310,6 +314,7 @@ pub fn send_datagram_batch(
         flags: i32,
     }
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct MultiMsg {
         msg: Msg,
         len: u32,
@@ -336,6 +341,55 @@ pub fn send_datagram_batch(
             28
         }
     };
+    if datagrams.len() <= STACK_BATCH {
+        let mut iov = [IoVec {
+            base: std::ptr::null(),
+            len: 0,
+        }; STACK_BATCH];
+        for (slot, datagram) in iov.iter_mut().zip(datagrams) {
+            *slot = IoVec {
+                base: datagram.as_ptr(),
+                len: datagram.len(),
+            };
+        }
+        let mut messages = [MultiMsg {
+            msg: Msg {
+                name: std::ptr::null(),
+                name_len: 0,
+                iov: std::ptr::null_mut(),
+                iov_len: 0,
+                control: std::ptr::null(),
+                control_len: 0,
+                flags: 0,
+            },
+            len: 0,
+        }; STACK_BATCH];
+        for (slot, iov_entry) in messages
+            .iter_mut()
+            .zip(iov.iter_mut())
+            .take(datagrams.len())
+        {
+            slot.msg = Msg {
+                name: address.0.as_ptr().cast(),
+                name_len: size,
+                iov: iov_entry,
+                iov_len: 1,
+                control: std::ptr::null(),
+                control_len: 0,
+                flags: 0,
+            };
+        }
+        let count = datagrams.len() as u32;
+        // SAFETY: `messages[..count]`, `iov[..count]`, `address`, and every
+        // `datagrams[..count]` buffer live unmoved through this call.
+        // MSG_DONTWAIT prevents kernel-buffer congestion from blocking audio dispatch.
+        let result = unsafe { sendmmsg(socket.as_raw_fd(), messages.as_mut_ptr(), count, 0x40) };
+        return if result < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(result as usize)
+        };
+    }
     let mut iov: Vec<_> = datagrams
         .iter()
         .map(|d| IoVec {
@@ -358,9 +412,6 @@ pub fn send_datagram_batch(
             len: 0,
         })
         .collect();
-    if messages.is_empty() {
-        return Ok(0);
-    }
     let count = u32::try_from(messages.len())
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     // SAFETY: all message, address and iovec backing storage lives through this call.
@@ -415,68 +466,82 @@ pub enum DatagramError {
     InvalidHeader(#[from] ferryx_rd_proto::CodecError),
 }
 
-#[derive(Debug, Default)]
+/// Fixed ring bitset width in 64-bit words. Must be a power of two strictly
+/// greater than `REPLAY_WINDOW_SIZE / 64 + 1` (65) so the oldest and newest
+/// blocks of a 4096-counter window never alias the same ring slot.
+const REPLAY_WINDOW_WORDS: usize = 128;
+
+#[derive(Debug)]
 struct ReplayWindow {
     highest_received: u64,
     received_any: bool,
-    blocks: HashMap<u64, u64>,
+    words: [u64; REPLAY_WINDOW_WORDS],
     #[cfg(test)]
     prune_visits: usize,
 }
 
-impl ReplayWindow {
-    fn with_window_capacity() -> Self {
+impl Default for ReplayWindow {
+    fn default() -> Self {
         Self {
             highest_received: 0,
             received_any: false,
-            blocks: HashMap::with_capacity((REPLAY_WINDOW_SIZE / 64) as usize + 2),
+            words: [0; REPLAY_WINDOW_WORDS],
             #[cfg(test)]
             prune_visits: 0,
         }
     }
+}
 
-    fn can_accept(&self, counter: u64) -> bool {
-        if self.received_any
-            && counter < self.highest_received
-            && self.highest_received - counter >= REPLAY_WINDOW_SIZE
-        {
-            return false;
-        }
-
-        let block = counter / 64;
-        let mask = 1_u64 << (counter % 64);
-        self.blocks
-            .get(&block)
-            .map_or(true, |seen| seen & mask == 0)
+impl ReplayWindow {
+    #[inline]
+    fn with_window_capacity() -> Self {
+        Self::default()
     }
 
-    fn record(&mut self, counter: u64) {
-        let block = counter / 64;
-        let mask = 1_u64 << (counter % 64);
-        *self.blocks.entry(block).or_default() |= mask;
-
-        let previous_oldest_block = self
-            .highest_received
-            .saturating_sub(REPLAY_WINDOW_SIZE.saturating_sub(1))
-            / 64;
+    #[inline]
+    fn can_accept(&self, counter: u64) -> bool {
         if !self.received_any || counter > self.highest_received {
+            return true;
+        }
+        if self.highest_received - counter >= REPLAY_WINDOW_SIZE {
+            return false;
+        }
+        let block = counter >> 6;
+        let mask = 1_u64 << (counter & 63);
+        self.words[(block as usize) & (REPLAY_WINDOW_WORDS - 1)] & mask == 0
+    }
+
+    #[inline]
+    fn record(&mut self, counter: u64) {
+        let block = counter >> 6;
+        let mask = 1_u64 << (counter & 63);
+        if !self.received_any {
             self.highest_received = counter;
             self.received_any = true;
+            self.words[(block as usize) & (REPLAY_WINDOW_WORDS - 1)] = mask;
+            return;
         }
-
-        let oldest_counter = self
-            .highest_received
-            .saturating_sub(REPLAY_WINDOW_SIZE.saturating_sub(1));
-        let oldest_block = oldest_counter / 64;
-        if oldest_block > previous_oldest_block {
-            self.blocks.retain(|block, _| {
+        if counter > self.highest_received {
+            let old_block = self.highest_received >> 6;
+            let diff = block - old_block;
+            if diff >= REPLAY_WINDOW_WORDS as u64 {
+                self.words.fill(0);
                 #[cfg(test)]
                 {
-                    self.prune_visits += 1;
+                    self.prune_visits += REPLAY_WINDOW_WORDS;
                 }
-                *block >= oldest_block
-            });
+            } else if diff > 0 {
+                for b in (old_block + 1)..=block {
+                    self.words[(b as usize) & (REPLAY_WINDOW_WORDS - 1)] = 0;
+                    #[cfg(test)]
+                    {
+                        self.prune_visits += 1;
+                    }
+                }
+            }
+            self.highest_received = counter;
         }
+        self.words[(block as usize) & (REPLAY_WINDOW_WORDS - 1)] |= mask;
     }
 }
 
@@ -784,6 +849,71 @@ pub(crate) mod tests {
                 assert_eq!(payload, vec![sequence as u8; 32]);
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn send_datagram_batch_handles_empty_stack_boundary_and_heap_fallback() {
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let peer = rx.local_addr().unwrap();
+        assert_eq!(send_datagram_batch(&tx, peer, &[]).unwrap(), 0);
+
+        let (mut cipher, mut decipher) = matching_pair();
+        let mut next_seq = 1_u32;
+        for batch_len in [16_usize, 20_usize] {
+            let start_seq = next_seq;
+            let batch: Vec<_> = (0..batch_len)
+                .map(|_| {
+                    let seq = next_seq;
+                    next_seq += 1;
+                    cipher
+                        .seal_datagram(
+                            &PacketHeader::new(PacketType::FrameChunk, seq, 0, 0),
+                            &[seq as u8; 24],
+                        )
+                        .unwrap()
+                })
+                .collect();
+            let sent = send_datagram_batch(&tx, peer, &batch).unwrap();
+            assert_eq!(sent, batch_len);
+            for offset in 0..batch_len {
+                let expected_seq = start_seq + offset as u32;
+                let mut packet = [0_u8; 1200];
+                let size = rx.recv(&mut packet).unwrap();
+                let (header, payload) = decipher.open_datagram(&packet[..size]).unwrap();
+                assert_eq!(header.sequence, expected_seq);
+                assert_eq!(payload, vec![expected_seq as u8; 24]);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_send_datagram_batch_stack_fast_path() {
+        const BURSTS: usize = 5_000;
+        const BATCH_LEN: usize = 8;
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = rx.local_addr().unwrap();
+        let batch: Vec<Vec<u8>> = (0..BATCH_LEN).map(|i| vec![i as u8; 1200]).collect();
+        let start = std::time::Instant::now();
+        let mut sent_total = 0usize;
+        for _ in 0..BURSTS {
+            if let Ok(sent) = send_datagram_batch(&tx, peer, &batch) {
+                sent_total += sent;
+            }
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "10WH_BENCH send_datagram_batch_stack_fast_path bursts={} sent={} elapsed_ms={:.3}",
+            BURSTS,
+            sent_total,
+            elapsed.as_secs_f64() * 1000.0
+        );
     }
 
     #[test]
@@ -1153,8 +1283,66 @@ pub(crate) mod tests {
             window.prune_visits <= maximum_visits,
             "replay pruning rescans blocks without an eviction boundary"
         );
-        assert!(window.blocks.len() <= 65);
         assert!(!window.can_accept(0));
+    }
+
+    #[test]
+    fn replay_bitset_handles_out_of_order_duplicates_and_huge_jumps() {
+        let mut window = ReplayWindow::default();
+        // Record 0, jump by exact REPLAY_WINDOW_SIZE (4096) -> 0 is stale, 1 is edge.
+        assert!(window.can_accept(0));
+        window.record(0);
+        assert!(!window.can_accept(0));
+        assert!(window.can_accept(REPLAY_WINDOW_SIZE));
+        window.record(REPLAY_WINDOW_SIZE);
+        assert!(!window.can_accept(0));
+        assert!(window.can_accept(1));
+        window.record(1);
+        assert!(!window.can_accept(1));
+        assert!(!window.can_accept(REPLAY_WINDOW_SIZE));
+
+        // Huge jump past full 128-word ring resets old slots cleanly.
+        let far = 1_000_000_u64;
+        assert!(window.can_accept(far));
+        window.record(far);
+        assert!(!window.can_accept(far));
+        assert!(!window.can_accept(far - REPLAY_WINDOW_SIZE));
+        assert!(window.can_accept(far - REPLAY_WINDOW_SIZE + 1));
+        window.record(far - REPLAY_WINDOW_SIZE + 1);
+        assert!(!window.can_accept(far - REPLAY_WINDOW_SIZE + 1));
+
+        // Near u64::MAX without overflow.
+        let near_max = u64::MAX - 2;
+        assert!(window.can_accept(near_max));
+        window.record(near_max);
+        assert!(window.can_accept(u64::MAX));
+        window.record(u64::MAX);
+        assert!(!window.can_accept(near_max));
+        assert!(window.can_accept(u64::MAX - 1));
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_replay_window_2m_packets() {
+        let mut window = ReplayWindow::default();
+        let start = std::time::Instant::now();
+        let mut accepted = 0u64;
+        for i in 0..2_000_000u64 {
+            // Mix in-order, 5% out-of-order, and 2% duplicate counters.
+            let seq = if i % 50 == 0 && i > 10 {
+                i - 10
+            } else if i % 20 == 0 && i > 3 {
+                i - 3
+            } else {
+                i
+            };
+            if window.can_accept(seq) {
+                window.record(seq);
+                accepted += 1;
+            }
+        }
+        let elapsed_us = start.elapsed().as_micros();
+        println!("10WH_BENCH replay_window pkts=2000000 accepted={accepted} total_us={elapsed_us}");
     }
 
     #[test]

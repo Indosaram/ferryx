@@ -54,6 +54,9 @@ pub const DEFAULT_UDP_PORT: u16 = 19_731;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 pub const HANDSHAKE_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+/// RFC 8305 Happy-Eyeballs head-start given to direct TCP connect before launching
+/// the relay fallback bridge in parallel when a relay URL is configured.
+const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -443,12 +446,18 @@ pub struct SessionInterruptHandle {
     cancelled: Arc<AtomicBool>,
     udp: Arc<Mutex<Option<Arc<UdpTransport>>>>,
     cancel_signal: tokio::sync::watch::Sender<bool>,
+    cancel_wake: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl SessionInterruptHandle {
     pub fn interrupt(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         self.cancel_signal.send_replace(true);
+        {
+            let mut woke = self.cancel_wake.0.lock().unwrap_or_else(|e| e.into_inner());
+            *woke = true;
+            self.cancel_wake.1.notify_all();
+        }
         if let Ok(guard) = self.socket.lock() {
             if let Some(ref socket) = *guard {
                 let _ = ferryx_rd_net::shutdown_socket(socket);
@@ -496,6 +505,7 @@ pub struct ClientSession {
     text_sequence: Arc<AtomicU32>,
     input_send: Arc<Mutex<ferryx_rd_proto::InputJournal>>,
     cancel_signal: tokio::sync::watch::Sender<bool>,
+    cancel_wake: Arc<(Mutex<bool>, Condvar)>,
     tcp_runtime: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
     udp: Arc<Mutex<Option<Arc<UdpTransport>>>>,
     udp_send: Arc<Mutex<Option<DatagramCipher>>>,
@@ -513,6 +523,10 @@ pub struct ClientSession {
     udp_registered: Arc<AtomicBool>,
     registration_attempts: Arc<AtomicU32>,
     relay_endpoint: Arc<Mutex<Option<(String, u16, u16)>>>,
+    /// Remembers when the last successful unpinned connection ran over relay so automatic
+    /// reconnects dial relay immediately (0 ms stagger) while letting `DirectPathClient`
+    /// upgrade to direct UDP in the background.
+    last_connected_via_relay: Arc<AtomicBool>,
     /// Caller-provided endpoint (for example a loopback tunnel bridge) that every
     /// pairing connect and automatic reconnect uses instead of `config.host`.
     pinned_endpoint: Arc<Mutex<Option<(String, u16, u16)>>>,
@@ -548,6 +562,7 @@ impl ClientSession {
             text_sequence: Arc::new(AtomicU32::new(0)),
             input_send: Arc::new(Mutex::new(ferryx_rd_proto::InputJournal::default())),
             cancel_signal: tokio::sync::watch::channel(false).0,
+            cancel_wake: Arc::new((Mutex::new(false), Condvar::new())),
             tcp_runtime: Arc::new(Mutex::new(None)),
             udp: Arc::new(Mutex::new(None)),
             udp_send: Arc::new(Mutex::new(None)),
@@ -559,6 +574,7 @@ impl ClientSession {
             udp_registered: Arc::new(AtomicBool::new(false)),
             registration_attempts: Arc::new(AtomicU32::new(0)),
             relay_endpoint: Arc::new(Mutex::new(None)),
+            last_connected_via_relay: Arc::new(AtomicBool::new(false)),
             pinned_endpoint: Arc::new(Mutex::new(None)),
             relay_stop: Arc::new(Mutex::new(None)),
             relay_worker: Arc::new(Mutex::new(None)),
@@ -1138,9 +1154,51 @@ impl ClientSession {
         *self
             .relay_endpoint
             .lock()
-            .map_err(|_| SessionError::Poisoned)? = pinned;
-        match self.connect_with_psk(psk.clone(), SessionState::AwaitingHandshakeAck) {
-            Ok(()) => self.begin_handshake(pairing),
+            .map_err(|_| SessionError::Poisoned)? = pinned.clone();
+
+        // Pinned endpoints or pairings without a relay URL connect straight to the target.
+        if pinned.is_some() || pairing.relay_url.is_none() {
+            self.connect_with_psk(psk, SessionState::AwaitingHandshakeAck)?;
+            if pinned.is_none() {
+                self.last_connected_via_relay.store(false, Ordering::SeqCst);
+            }
+            return self.begin_handshake(pairing);
+        }
+
+        // Relay affinity: if the previous unpinned session was already running over relay,
+        // dial relay immediately (0 ms stagger) while DirectPathClient upgrades in the background.
+        if self.last_connected_via_relay.load(Ordering::SeqCst) {
+            if let Some(endpoint) = self.open_relay_fallback(&pairing) {
+                *self
+                    .relay_endpoint
+                    .lock()
+                    .map_err(|_| SessionError::Poisoned)? = Some(endpoint);
+                match self.connect_with_psk(psk.clone(), SessionState::AwaitingHandshakeAck) {
+                    Ok(()) => {
+                        self.last_connected_via_relay.store(true, Ordering::SeqCst);
+                        return self.begin_handshake(pairing);
+                    }
+                    Err(relay_error) => {
+                        if self.is_cancelled() {
+                            return Err(SessionError::Cancelled);
+                        }
+                        self.stop_relay_bridge();
+                        match self.connect_with_psk(psk, SessionState::AwaitingHandshakeAck) {
+                            Ok(()) => {
+                                self.last_connected_via_relay.store(false, Ordering::SeqCst);
+                                return self.begin_handshake(pairing);
+                            }
+                            Err(_) => return Err(relay_error),
+                        }
+                    }
+                }
+            }
+        }
+
+        // Happy Eyeballs (RFC 8305): dial direct immediately and launch relay fallback after
+        // HAPPY_EYEBALLS_STAGGER (250 ms) if direct has not yet connected, taking the first winner.
+        let direct_addr = match resolve_one((&*self.config.host, self.config.tcp_port)) {
+            Ok(addr) => addr,
             Err(direct_error) => {
                 if self.is_cancelled() {
                     return Err(SessionError::Cancelled);
@@ -1151,11 +1209,67 @@ impl ClientSession {
                         .lock()
                         .map_err(|_| SessionError::Poisoned)? = Some(endpoint);
                     self.connect_with_psk(psk, SessionState::AwaitingHandshakeAck)?;
-                    self.begin_handshake(pairing)
-                } else {
-                    Err(direct_error)
+                    self.last_connected_via_relay.store(true, Ordering::SeqCst);
+                    return self.begin_handshake(pairing);
+                }
+                return Err(direct_error);
+            }
+        };
+
+        let timeout = self.config.connect_timeout;
+        let relay_session = self.clone();
+        let stop_session = self.clone();
+        let relay_pairing = pairing.clone();
+        match race_direct_and_relay(
+            HAPPY_EYEBALLS_STAGGER,
+            timeout,
+            &self.cancelled,
+            move || std::net::TcpStream::connect_timeout(&direct_addr, timeout),
+            move || relay_session.open_relay_fallback(&relay_pairing),
+            move || stop_session.stop_relay_bridge(),
+        ) {
+            HappyEyeballsOutcome::Direct(tcp) => {
+                match self.connect_with_psk_stream(
+                    psk.clone(),
+                    SessionState::AwaitingHandshakeAck,
+                    Some(tcp),
+                ) {
+                    Ok(()) => {
+                        self.last_connected_via_relay.store(false, Ordering::SeqCst);
+                        self.begin_handshake(pairing)
+                    }
+                    Err(direct_error) => {
+                        if self.is_cancelled() {
+                            return Err(SessionError::Cancelled);
+                        }
+                        if let Some(endpoint) = self.open_relay_fallback(&pairing) {
+                            *self
+                                .relay_endpoint
+                                .lock()
+                                .map_err(|_| SessionError::Poisoned)? = Some(endpoint);
+                            self.connect_with_psk(psk, SessionState::AwaitingHandshakeAck)?;
+                            self.last_connected_via_relay.store(true, Ordering::SeqCst);
+                            self.begin_handshake(pairing)
+                        } else {
+                            Err(direct_error)
+                        }
+                    }
                 }
             }
+            HappyEyeballsOutcome::Relay(endpoint) => {
+                *self
+                    .relay_endpoint
+                    .lock()
+                    .map_err(|_| SessionError::Poisoned)? = Some(endpoint);
+                self.connect_with_psk(psk, SessionState::AwaitingHandshakeAck)?;
+                self.last_connected_via_relay.store(true, Ordering::SeqCst);
+                self.begin_handshake(pairing)
+            }
+            HappyEyeballsOutcome::Cancelled => {
+                self.stop_relay_bridge();
+                Err(SessionError::Cancelled)
+            }
+            HappyEyeballsOutcome::Failed(error) => Err(SessionError::Io(error)),
         }
     }
 
@@ -1777,18 +1891,12 @@ impl ClientSession {
                                 state.clipboard_text_chunks.discard();
                                 state.parity.probe = None;
                             }
-                            let runtime = match tokio::runtime::Builder::new_current_thread()
-                                .enable_all()
-                                .build()
-                            {
-                                Ok(runtime) => runtime,
-                                Err(error) => {
-                                    reason = error.to_string();
-                                    break false;
-                                }
-                            };
-                            let mut cancel = session.cancel_signal.subscribe();
-                            let cancelled = runtime.block_on(async { tokio::select! { _ = &mut stopped => true, _ = cancel.changed() => true, _ = tokio::time::sleep(delay) => false } });
+                            let cancelled = wait_for_reconnect_delay(
+                                delay,
+                                &mut stopped,
+                                &session.cancelled,
+                                &session.cancel_wake,
+                            );
                             if cancelled || session.is_cancelled() {
                                 break false;
                             }
@@ -2164,6 +2272,7 @@ impl ClientSession {
             cancelled: self.cancelled.clone(),
             udp: self.udp.clone(),
             cancel_signal: self.cancel_signal.clone(),
+            cancel_wake: self.cancel_wake.clone(),
         }
     }
 
@@ -2273,6 +2382,15 @@ impl ClientSession {
         psk: PskIdentity,
         next_state: SessionState,
     ) -> Result<(), SessionError> {
+        self.connect_with_psk_stream(psk, next_state, None)
+    }
+
+    fn connect_with_psk_stream(
+        &self,
+        psk: PskIdentity,
+        next_state: SessionState,
+        preconnected: Option<std::net::TcpStream>,
+    ) -> Result<(), SessionError> {
         let owner = self
             .tcp_runtime
             .lock()
@@ -2302,21 +2420,6 @@ impl ClientSession {
             state.cursor = CursorState::default();
             state.cursor_shapes.clear();
         }
-        self.emit_progress(ConnectPhase::Resolving);
-        let address = {
-            let override_endpoint = self
-                .relay_endpoint
-                .lock()
-                .map_err(|_| SessionError::Poisoned)?;
-            if let Some((host, tcp_port, _)) = override_endpoint.as_ref() {
-                resolve_one((host.as_str(), *tcp_port))?
-            } else {
-                resolve_one((&*self.config.host, self.config.tcp_port))?
-            }
-        };
-        if self.cancelled.load(Ordering::SeqCst) {
-            return Err(SessionError::Cancelled);
-        }
         self.state
             .lock()
             .map_err(|_| SessionError::Poisoned)?
@@ -2327,31 +2430,55 @@ impl ClientSession {
             .map_err(|_| SessionError::Poisoned)?
             .frames
             .set_receiver_trace(self.trace.clone());
-        // This synchronous API is also called inside Tokio tasks. Keep the
-        // bounded socket connect off the caller's runtime, and abandon its
-        // result on cancellation (a late socket is dropped with the channel).
-        self.emit_progress(ConnectPhase::Connecting);
-        let timeout = self.config.connect_timeout;
-        let deadline = std::time::Instant::now() + timeout;
-        let (connected_tx, connected_rx) = mpsc::channel();
-        thread::Builder::new()
-            .name("ferryx-rd-client-connect".into())
-            .spawn(move || {
-                let _ = connected_tx.send(std::net::TcpStream::connect_timeout(&address, timeout));
-            })?;
-        let tcp = loop {
-            if self.is_cancelled() {
-                return Err(SessionError::Cancelled);
+        let tcp = match preconnected {
+            Some(tcp) => {
+                self.emit_progress(ConnectPhase::Connecting);
+                tcp
             }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(SessionError::Io(io::ErrorKind::TimedOut.into()));
-            }
-            match connected_rx.recv_timeout(remaining.min(Duration::from_millis(25))) {
-                Ok(result) => break result?,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(SessionError::TcpRuntimeStopped);
+            None => {
+                self.emit_progress(ConnectPhase::Resolving);
+                let address = {
+                    let override_endpoint = self
+                        .relay_endpoint
+                        .lock()
+                        .map_err(|_| SessionError::Poisoned)?;
+                    if let Some((host, tcp_port, _)) = override_endpoint.as_ref() {
+                        resolve_one((host.as_str(), *tcp_port))?
+                    } else {
+                        resolve_one((&*self.config.host, self.config.tcp_port))?
+                    }
+                };
+                if self.cancelled.load(Ordering::SeqCst) {
+                    return Err(SessionError::Cancelled);
+                }
+                // This synchronous API is also called inside Tokio tasks. Keep the
+                // bounded socket connect off the caller's runtime, and abandon its
+                // result on cancellation (a late socket is dropped with the channel).
+                self.emit_progress(ConnectPhase::Connecting);
+                let timeout = self.config.connect_timeout;
+                let deadline = std::time::Instant::now() + timeout;
+                let (connected_tx, connected_rx) = mpsc::channel();
+                thread::Builder::new()
+                    .name("ferryx-rd-client-connect".into())
+                    .spawn(move || {
+                        let _ = connected_tx
+                            .send(std::net::TcpStream::connect_timeout(&address, timeout));
+                    })?;
+                loop {
+                    if self.is_cancelled() {
+                        return Err(SessionError::Cancelled);
+                    }
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(SessionError::Io(io::ErrorKind::TimedOut.into()));
+                    }
+                    match connected_rx.recv_timeout(remaining.min(Duration::from_millis(25))) {
+                        Ok(result) => break result?,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err(SessionError::TcpRuntimeStopped);
+                        }
+                    }
                 }
             }
         };
@@ -3731,6 +3858,10 @@ impl SessionRuntime {
         // recovery). Interrupt only to abort an in-flight automatic reconnect,
         // and restore the cancel flag afterwards unless it was already set.
         let mut restore = None;
+        let wake = self
+            .interrupt
+            .as_ref()
+            .map(|(interrupt, _)| interrupt.cancel_wake.clone());
         if let Some((interrupt, reconnecting)) = self.interrupt.take() {
             if reconnecting.load(Ordering::SeqCst) && !interrupt.is_cancelled() {
                 interrupt.interrupt();
@@ -3740,6 +3871,10 @@ impl SessionRuntime {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
+        if let Some(wake) = wake {
+            let _guard = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+            wake.1.notify_all();
+        }
         let joined = self.worker.take().map(|worker| worker.join());
         if let Some(interrupt) = restore {
             interrupt.cancelled.store(false, Ordering::SeqCst);
@@ -3747,6 +3882,11 @@ impl SessionRuntime {
                 *cancelled = false;
                 false
             });
+            *interrupt
+                .cancel_wake
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = false;
         }
         if let Some(Err(payload)) = joined {
             self.events.close();
@@ -3768,6 +3908,186 @@ impl SessionRuntime {
 impl Drop for SessionRuntime {
     fn drop(&mut self) {
         let _ = self.stop();
+    }
+}
+
+enum HappyEyeballsOutcome<D, R> {
+    Direct(D),
+    Relay(R),
+    Failed(io::Error),
+    Cancelled,
+}
+
+enum RaceMsg<D, R> {
+    Direct(io::Result<D>),
+    Relay(Option<R>),
+}
+
+/// Races a direct connection attempt against a staggered relay fallback (RFC 8305).
+/// Direct starts immediately; relay launches after `stagger` (or immediately if direct
+/// fails before `stagger`). First winner returns; any late relay winner is cleaned up
+/// via `stop_relay_fn`.
+fn race_direct_and_relay<D, R, FDirect, FRelay, FStopRelay>(
+    stagger: Duration,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+    direct_fn: FDirect,
+    relay_fn: FRelay,
+    stop_relay_fn: FStopRelay,
+) -> HappyEyeballsOutcome<D, R>
+where
+    D: Send + 'static,
+    R: Send + 'static,
+    FDirect: FnOnce() -> io::Result<D> + Send + 'static,
+    FRelay: FnOnce() -> Option<R> + Send + 'static,
+    FStopRelay: FnOnce() + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel::<RaceMsg<D, R>>();
+    let tx_direct = tx.clone();
+    if let Err(error) = thread::Builder::new()
+        .name("ferryx-rd-he-direct".into())
+        .spawn(move || {
+            let _ = tx_direct.send(RaceMsg::Direct(direct_fn()));
+        })
+    {
+        return HappyEyeballsOutcome::Failed(error);
+    }
+
+    let started = std::time::Instant::now();
+    let deadline = started + timeout;
+    let stagger_at = started + stagger;
+    let relay_aborted = Arc::new(AtomicBool::new(false));
+    let mut relay_launcher = Some((relay_fn, stop_relay_fn));
+    let mut relay_launched = false;
+    let mut direct_done = false;
+    let mut relay_done = false;
+    let mut direct_err: Option<io::Error> = None;
+
+    let launch_relay = |launcher: &mut Option<(FRelay, FStopRelay)>,
+                        tx: &mpsc::Sender<RaceMsg<D, R>>,
+                        aborted: &Arc<AtomicBool>|
+     -> bool {
+        let Some((rf, stop_rf)) = launcher.take() else {
+            return false;
+        };
+        let tx_r = tx.clone();
+        let aborted_r = Arc::clone(aborted);
+        if thread::Builder::new()
+            .name("ferryx-rd-he-relay".into())
+            .spawn(move || {
+                let outcome = rf();
+                if aborted_r.load(Ordering::SeqCst) {
+                    if outcome.is_some() {
+                        stop_rf();
+                    }
+                    return;
+                }
+                if tx_r.send(RaceMsg::Relay(outcome)).is_err() {
+                    stop_rf();
+                }
+            })
+            .is_err()
+        {
+            return false;
+        }
+        true
+    };
+
+    loop {
+        if cancelled.load(Ordering::SeqCst) {
+            relay_aborted.store(true, Ordering::SeqCst);
+            return HappyEyeballsOutcome::Cancelled;
+        }
+        if direct_done && !relay_launched {
+            relay_launched = true;
+            if !launch_relay(&mut relay_launcher, &tx, &relay_aborted) {
+                relay_done = true;
+            }
+        }
+        if direct_done && relay_done {
+            return HappyEyeballsOutcome::Failed(
+                direct_err.unwrap_or_else(|| io::ErrorKind::TimedOut.into()),
+            );
+        }
+        let now = std::time::Instant::now();
+        if !relay_launched && now >= stagger_at {
+            relay_launched = true;
+            if !launch_relay(&mut relay_launcher, &tx, &relay_aborted) {
+                relay_done = true;
+            }
+        }
+        if now >= deadline {
+            relay_aborted.store(true, Ordering::SeqCst);
+            return HappyEyeballsOutcome::Failed(
+                direct_err.unwrap_or_else(|| io::ErrorKind::TimedOut.into()),
+            );
+        }
+        let mut wait = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(25));
+        if !relay_launched {
+            wait = wait.min(stagger_at.saturating_duration_since(now));
+        }
+        match rx.recv_timeout(wait) {
+            Ok(RaceMsg::Direct(Ok(direct))) => {
+                relay_aborted.store(true, Ordering::SeqCst);
+                return HappyEyeballsOutcome::Direct(direct);
+            }
+            Ok(RaceMsg::Direct(Err(err))) => {
+                direct_done = true;
+                direct_err = Some(err);
+            }
+            Ok(RaceMsg::Relay(Some(relay))) => {
+                return HappyEyeballsOutcome::Relay(relay);
+            }
+            Ok(RaceMsg::Relay(None)) => {
+                relay_done = true;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return HappyEyeballsOutcome::Failed(
+                    direct_err.unwrap_or_else(|| io::ErrorKind::TimedOut.into()),
+                );
+            }
+        }
+    }
+}
+
+/// Waits up to `delay` on `wake`'s Condvar, returning `true` immediately when `stopped` or
+/// `cancelled` fires. Avoids building a throwaway Tokio runtime on every reconnect retry.
+fn wait_for_reconnect_delay(
+    delay: Duration,
+    stopped: &mut tokio::sync::oneshot::Receiver<()>,
+    cancelled: &AtomicBool,
+    wake: &(Mutex<bool>, Condvar),
+) -> bool {
+    let is_stopped = |rx: &mut tokio::sync::oneshot::Receiver<()>| {
+        !matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        )
+    };
+    let deadline = std::time::Instant::now() + delay;
+    let mut guard = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if is_stopped(stopped) || cancelled.load(Ordering::SeqCst) || *guard {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let (next_guard, timeout) = wake
+            .1
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next_guard;
+        if is_stopped(stopped) || cancelled.load(Ordering::SeqCst) || *guard {
+            return true;
+        }
+        if timeout.timed_out() {
+            return false;
+        }
     }
 }
 
@@ -3978,7 +4298,7 @@ mod owned_abr_tests {
                 .as_ref()
                 .unwrap()
                 .current_bitrate(),
-            12_375_000
+            13_500_000
         );
     }
 }
@@ -5269,5 +5589,177 @@ mod input_clipboard_overhaul_tests {
         assert_eq!(input.key_code, '한' as u16);
         legacy.disconnect().unwrap();
         host.join().unwrap();
+    }
+
+    #[test]
+    fn wait_for_reconnect_delay_wakes_immediately_on_cancel_or_stop() {
+        // 1) Normal timeout completes and returns false.
+        let (_stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+        let cancelled = AtomicBool::new(false);
+        let wake = (Mutex::new(false), Condvar::new());
+        let t0 = std::time::Instant::now();
+        assert!(!wait_for_reconnect_delay(
+            Duration::from_millis(15),
+            &mut stop_rx,
+            &cancelled,
+            &wake,
+        ));
+        assert!(t0.elapsed() >= Duration::from_millis(10));
+
+        // 2) Cancel wakes a long (10s) delay immediately (< 200 ms).
+        let (_stop_tx2, mut stop_rx2) = tokio::sync::oneshot::channel();
+        let cancelled2 = Arc::new(AtomicBool::new(false));
+        let wake2 = Arc::new((Mutex::new(false), Condvar::new()));
+        let c_clone = Arc::clone(&cancelled2);
+        let w_clone = Arc::clone(&wake2);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            c_clone.store(true, Ordering::SeqCst);
+            *w_clone.0.lock().unwrap() = true;
+            w_clone.1.notify_all();
+        });
+        let t1 = std::time::Instant::now();
+        assert!(wait_for_reconnect_delay(
+            Duration::from_secs(10),
+            &mut stop_rx2,
+            &cancelled2,
+            &wake2,
+        ));
+        assert!(t1.elapsed() < Duration::from_millis(500));
+        trigger.join().unwrap();
+
+        // 3) Oneshot stop wakes a long delay immediately.
+        let (stop_tx3, mut stop_rx3) = tokio::sync::oneshot::channel();
+        let cancelled3 = AtomicBool::new(false);
+        let wake3 = Arc::new((Mutex::new(false), Condvar::new()));
+        let w3_clone = Arc::clone(&wake3);
+        let trigger3 = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            let _ = stop_tx3.send(());
+            let _g = w3_clone.0.lock().unwrap();
+            w3_clone.1.notify_all();
+        });
+        let t2 = std::time::Instant::now();
+        assert!(wait_for_reconnect_delay(
+            Duration::from_secs(10),
+            &mut stop_rx3,
+            &cancelled3,
+            &wake3,
+        ));
+        assert!(t2.elapsed() < Duration::from_millis(500));
+        trigger3.join().unwrap();
+    }
+
+    #[test]
+    fn happy_eyeballs_fast_direct_skips_relay_and_blackhole_falls_back_after_stagger() {
+        let cancelled = AtomicBool::new(false);
+
+        // 1) Fast direct wins before stagger -> relay is never even launched.
+        let relay_called = Arc::new(AtomicBool::new(false));
+        let rc = Arc::clone(&relay_called);
+        let out = race_direct_and_relay(
+            Duration::from_millis(150),
+            Duration::from_secs(2),
+            &cancelled,
+            || Ok("direct-fast"),
+            move || {
+                rc.store(true, Ordering::SeqCst);
+                Some("relay-unused")
+            },
+            || {},
+        );
+        assert!(matches!(out, HappyEyeballsOutcome::Direct("direct-fast")));
+        assert!(!relay_called.load(Ordering::SeqCst));
+
+        // 2) Blackholed direct hangs past stagger -> relay wins rapidly without waiting for timeout.
+        let t0 = std::time::Instant::now();
+        let out = race_direct_and_relay(
+            Duration::from_millis(40),
+            Duration::from_secs(5),
+            &cancelled,
+            || {
+                thread::sleep(Duration::from_secs(2));
+                Err::<(), io::Error>(io::ErrorKind::TimedOut.into())
+            },
+            || {
+                thread::sleep(Duration::from_millis(15));
+                Some(("127.0.0.1".to_owned(), 19730u16, 19731u16))
+            },
+            || {},
+        );
+        let elapsed = t0.elapsed();
+        assert!(matches!(out, HappyEyeballsOutcome::Relay(_)));
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "relay fallback should win right after stagger, took {elapsed:?}"
+        );
+
+        // 3) Immediate direct failure triggers relay immediately without waiting out stagger.
+        let t1 = std::time::Instant::now();
+        let out = race_direct_and_relay(
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            &cancelled,
+            || Err::<(), io::Error>(io::ErrorKind::ConnectionRefused.into()),
+            || Some("relay-immediate"),
+            || {},
+        );
+        assert!(matches!(
+            out,
+            HappyEyeballsOutcome::Relay("relay-immediate")
+        ));
+        assert!(t1.elapsed() < Duration::from_millis(500));
+
+        // 4) Slow direct wins after relay launched -> losing relay triggers cleanup callback.
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let cl = Arc::clone(&cleaned);
+        let out = race_direct_and_relay(
+            Duration::from_millis(15),
+            Duration::from_secs(2),
+            &cancelled,
+            || {
+                thread::sleep(Duration::from_millis(45));
+                Ok("direct-won-late")
+            },
+            || {
+                thread::sleep(Duration::from_millis(90));
+                Some("relay-loser")
+            },
+            move || cl.store(true, Ordering::SeqCst),
+        );
+        assert!(matches!(
+            out,
+            HappyEyeballsOutcome::Direct("direct-won-late")
+        ));
+        thread::sleep(Duration::from_millis(120));
+        assert!(cleaned.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_reconnect_wait_200_iters() {
+        let iters = 200usize;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt");
+            rt.block_on(async { tokio::task::yield_now().await });
+        }
+        let rt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        let cancelled = AtomicBool::new(false);
+        let wake = (Mutex::new(false), Condvar::new());
+        for _ in 0..iters {
+            let (_tx, mut rx) = tokio::sync::oneshot::channel();
+            let _ = wait_for_reconnect_delay(Duration::ZERO, &mut rx, &cancelled, &wake);
+        }
+        let cv_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "10WH_BENCH reconnect_wait_200_iters tokio_rt_ms={rt_ms:.2} condvar_ms={cv_ms:.2} speedup={:.1}x",
+            rt_ms / cv_ms
+        );
     }
 }

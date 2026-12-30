@@ -127,6 +127,73 @@ fn sanitize_fts_query(input: &str) -> String {
         .join(" ")
 }
 
+/// Build an FTS5 column prefix prefilter for `from:` / `subject:` while keeping
+/// `LIKE '%...%'` as the exact substring post-filter. Returns `None` for values
+/// with SQL `LIKE` wildcards or fewer than 2 alphanumeric characters.
+fn build_fts_column_prefilter(column: &str, value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.contains('%') || trimmed.contains('_') {
+        return None;
+    }
+    let alnum_count = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
+    if alnum_count < 2 {
+        return None;
+    }
+    let escaped = trimmed.replace('"', "\"\"");
+    Some(format!("{column}:\"{escaped}\"*"))
+}
+
+/// O(log N) index check on `idx_emails_date` for legacy RFC2822 or non-ISO date strings.
+/// Canonical UTC RFC3339 timestamps start with `'0'..'9'`; RFC2822 weekdays (`Mon,`..`Sun,`)
+/// start with ASCII letters (`>= ':'`).
+fn has_non_iso_dates(conn: &rusqlite::Connection) -> Result<bool, AppError> {
+    let has_legacy: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM emails WHERE date >= ':')
+             OR EXISTS(SELECT 1 FROM emails WHERE date < '0')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(has_legacy != 0)
+}
+
+fn count_matching_rows(
+    conn: &rusqlite::Connection,
+    from_clause: &str,
+    where_sql: &str,
+    params: &[Value],
+) -> Result<i64, AppError> {
+    let sql = format!("SELECT COUNT(*) FROM {from_clause} {where_sql}");
+    let count: i64 = conn.query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
+        row.get(0)
+    })?;
+    Ok(count)
+}
+
+fn count_distinct_messages(
+    conn: &rusqlite::Connection,
+    from_clause: &str,
+    where_sql: &str,
+    params: &[Value],
+) -> Result<i64, AppError> {
+    let sql = format!(
+        "SELECT COUNT(DISTINCT CASE
+             WHEN e.message_id IS NULL OR e.message_id = '' THEN 'id:' || e.id
+             ELSE e.account_id || char(0) || e.message_id
+         END)
+         FROM {from_clause} {where_sql}"
+    );
+    let count: i64 = conn.query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
+        row.get(0)
+    })?;
+    Ok(count)
+}
+
+const SEARCH_SELECT_COLUMNS: &str =
+    "e.id, e.account_id, e.folder_id, e.uid, e.message_id, e.subject, e.from_address,
+                e.from_name, e.date, e.snippet, e.is_read, e.is_starred,
+                e.is_draft, e.has_attachments, e.smart_category, e.is_pinned,
+                e.snoozed_until, e.reminder_at";
+
 pub fn search_emails(
     conn: &rusqlite::Connection,
     query: &SearchQuery,
@@ -160,13 +227,32 @@ pub fn search_emails(
         "(e.snoozed_until IS NULL OR julianday(e.snoozed_until) <= julianday('now'))".to_string(),
     ];
 
-    let join_clause = if has_fts {
+    let mut fts_clauses: Vec<String> = Vec::new();
+    if has_fts {
         let sanitized = sanitize_fts_query(query.query.trim());
-        params.push(Value::Text(sanitized));
+        if !sanitized.is_empty() {
+            fts_clauses.push(sanitized);
+        }
+    }
+    if let Some(ref from) = query.from {
+        if let Some(clause) = build_fts_column_prefilter("from_address", from) {
+            fts_clauses.push(clause);
+        }
+    }
+    if let Some(ref subject) = query.subject {
+        if let Some(clause) = build_fts_column_prefilter("subject", subject) {
+            fts_clauses.push(clause);
+        }
+    }
+
+    // Drive from `emails_fts` first via `CROSS JOIN` when FTS5 is active so SQLite
+    // never scans an `account_id` index on `emails` and probes FTS5 row-by-row.
+    let from_clause = if !fts_clauses.is_empty() {
+        params.push(Value::Text(fts_clauses.join(" ")));
         where_clauses.push(format!("emails_fts MATCH ?{}", params.len()));
-        "JOIN emails_fts fts ON fts.rowid = e.rowid"
+        "emails_fts fts CROSS JOIN emails e ON e.rowid = fts.rowid"
     } else {
-        ""
+        "emails e"
     };
 
     if let Some(ref account_id) = query.account_id {
@@ -223,6 +309,107 @@ pub fn search_emails(
         .and(date_to)
         .and_then(|date| date.checked_add_signed(chrono::Duration::days(1)));
 
+    // Fast SQL-pushed ORDER BY + LIMIT/OFFSET path when all stored dates are canonical ISO/UTC.
+    if limit >= 0 && !has_non_iso_dates(conn)? {
+        if let Some(from) = date_from {
+            params.push(Value::Text(
+                from.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            ));
+            where_clauses.push(format!("e.date >= ?{}", params.len()));
+        }
+        match (date_to_exclusive, date_to) {
+            (Some(end), _) => {
+                params.push(Value::Text(
+                    end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                ));
+                where_clauses.push(format!("e.date < ?{}", params.len()));
+            }
+            (_, Some(end)) => {
+                params.push(Value::Text(
+                    end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                ));
+                where_clauses.push(format!("e.date <= ?{}", params.len()));
+            }
+            _ => {}
+        }
+
+        let where_sql = format!("WHERE {}", where_clauses.join(" AND "));
+        let offset_clamped = offset.max(0);
+
+        if query.folder_id.is_some() {
+            let total_count = count_matching_rows(conn, from_clause, &where_sql, &params)?;
+            let mut page_params = params;
+            page_params.push(Value::Integer(limit));
+            let limit_idx = page_params.len();
+            page_params.push(Value::Integer(offset_clamped));
+            let offset_idx = page_params.len();
+            let select_sql = format!(
+                "SELECT {SEARCH_SELECT_COLUMNS}
+                 FROM {from_clause} {where_sql}
+                 ORDER BY e.date DESC, e.id ASC
+                 LIMIT ?{limit_idx} OFFSET ?{offset_idx}",
+            );
+            let mut stmt = conn.prepare(&select_sql)?;
+            let emails = stmt
+                .query_map(
+                    rusqlite::params_from_iter(page_params.iter()),
+                    row_to_email_summary,
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(SearchResult {
+                emails,
+                total_count,
+                query: query.query.clone(),
+            });
+        }
+
+        let offset_usize = offset_clamped as usize;
+        let limit_usize = limit as usize;
+        let needed = offset_usize.saturating_add(limit_usize);
+        let mut fetch_limit = (needed.saturating_mul(2).saturating_add(16).max(64)) as i64;
+        loop {
+            let mut page_params = params.clone();
+            page_params.push(Value::Integer(fetch_limit));
+            let limit_idx = page_params.len();
+            let select_sql = format!(
+                "SELECT {SEARCH_SELECT_COLUMNS}
+                 FROM {from_clause} {where_sql}
+                 ORDER BY e.date DESC, e.id ASC
+                 LIMIT ?{limit_idx}",
+            );
+            let mut stmt = conn.prepare(&select_sql)?;
+            let raw_emails = stmt
+                .query_map(
+                    rusqlite::params_from_iter(page_params.iter()),
+                    row_to_email_summary,
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            let raw_len = raw_emails.len();
+            let collapsed = collapse_folder_copies(conn, raw_emails)?;
+            let exhausted = (raw_len as i64) < fetch_limit;
+            if exhausted || collapsed.len() >= needed {
+                let total_count = if exhausted {
+                    collapsed.len() as i64
+                } else if collapsed.len() == raw_len {
+                    count_matching_rows(conn, from_clause, &where_sql, &params)?
+                } else {
+                    count_distinct_messages(conn, from_clause, &where_sql, &params)?
+                };
+                let emails = collapsed
+                    .into_iter()
+                    .skip(offset_usize)
+                    .take(limit_usize)
+                    .collect();
+                return Ok(SearchResult {
+                    emails,
+                    total_count,
+                    query: query.query.clone(),
+                });
+            }
+            fetch_limit = fetch_limit.saturating_mul(2);
+        }
+    }
+
     let where_sql = if where_clauses.is_empty() {
         "WHERE 1=1".to_string()
     } else {
@@ -230,12 +417,8 @@ pub fn search_emails(
     };
 
     let select_sql = format!(
-        "SELECT e.id, e.account_id, e.folder_id, e.uid, e.message_id, e.subject, e.from_address,
-                e.from_name, e.date, e.snippet, e.is_read, e.is_starred,
-                e.is_draft, e.has_attachments, e.smart_category, e.is_pinned,
-                e.snoozed_until, e.reminder_at
-         FROM emails e
-         {join_clause} {where_sql}",
+        "SELECT {SEARCH_SELECT_COLUMNS}
+         FROM {from_clause} {where_sql}",
     );
 
     let mut stmt = conn.prepare(&select_sql)?;
@@ -744,5 +927,207 @@ mod tests {
         assert_eq!(result2.emails.len(), 1);
         assert_eq!(result2.total_count, 2);
         assert_ne!(result1.emails[0].id, result2.emails[0].id);
+    }
+
+    #[test]
+    fn test_fast_path_pagination_and_collapse_folder_copies_with_duplicates() {
+        let conn = setup_test_db();
+        seed_test_data(&conn);
+        conn.execute(
+            "INSERT INTO folders (id, account_id, name, path, folder_type)
+             VALUES ('allmail', 'acc1', 'All Mail', '[Gmail]/All Mail', 'archive')",
+            [],
+        )
+        .unwrap();
+        // Insert 120 unique unread emails in INBOX AND duplicate copies in [Gmail]/All Mail
+        // so both overscan expansion and COUNT(DISTINCT ...) are exercised.
+        let tx = conn.unchecked_transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, date, is_read)
+                     VALUES (?1, 'acc1', ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+                )
+                .unwrap();
+            for i in 1..=120_i64 {
+                let hour = (i / 60) % 24;
+                let min = i % 60;
+                let date = format!("2025-03-01T{hour:02}:{min:02}:00Z");
+                let msg_id = format!("<dup-{i}@example.com>");
+                let from = format!("newsletter-{i}@ex.org");
+                stmt.execute(rusqlite::params![
+                    format!("inb-{i}"),
+                    "fold1",
+                    100 + i,
+                    &msg_id,
+                    format!("Digest #{i}"),
+                    &from,
+                    &date,
+                ])
+                .unwrap();
+                stmt.execute(rusqlite::params![
+                    format!("all-{i}"),
+                    "allmail",
+                    1000 + i,
+                    &msg_id,
+                    format!("Digest #{i}"),
+                    &from,
+                    &date,
+                ])
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        // Cross-folder search: 120 new unread + 1 seeded unread (em1) = 121 unique unread messages.
+        let page1 = search_emails(
+            &conn,
+            &SearchQuery {
+                account_id: Some("acc1".into()),
+                is_unread: Some(true),
+                limit: Some(10),
+                offset: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(page1.total_count, 121);
+        assert_eq!(page1.emails.len(), 10);
+        // Every collapsed row must prefer the INBOX copy over [Gmail]/All Mail.
+        assert!(page1.emails.iter().all(|e| e.folder_id == "fold1"));
+        assert_eq!(page1.emails[0].id, "inb-120");
+        assert_eq!(page1.emails[9].id, "inb-111");
+
+        let page2 = search_emails(
+            &conn,
+            &SearchQuery {
+                account_id: Some("acc1".into()),
+                is_unread: Some(true),
+                limit: Some(10),
+                offset: Some(10),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(page2.total_count, 121);
+        assert_eq!(page2.emails.len(), 10);
+        assert_eq!(page2.emails[0].id, "inb-110");
+
+        // Folder-scoped search skips collapsing and uses direct SQL LIMIT/OFFSET.
+        let scoped = search_emails(
+            &conn,
+            &SearchQuery {
+                account_id: Some("acc1".into()),
+                folder_id: Some("allmail".into()),
+                is_unread: Some(true),
+                limit: Some(5),
+                offset: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(scoped.total_count, 120);
+        assert_eq!(scoped.emails.len(), 5);
+        assert_eq!(scoped.emails[0].id, "all-120");
+
+        // FTS5 from: prefilter + LIKE post-filter exact substring parity:
+        // "newsletter-10" matches newsletter-10 and newsletter-100..109 (11 unique messages).
+        let from_res = search_emails(
+            &conn,
+            &SearchQuery {
+                account_id: Some("acc1".into()),
+                from: Some("newsletter-10".into()),
+                limit: Some(50),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(from_res.total_count, 11);
+        assert_eq!(from_res.emails.len(), 11);
+        assert!(from_res
+            .emails
+            .iter()
+            .all(|e| e.from_address.contains("newsletter-10")));
+
+        // Short (<2 alnum) from: query skips FTS5 prefilter and still works via LIKE.
+        let short_from = search_emails(
+            &conn,
+            &SearchQuery {
+                account_id: Some("acc1".into()),
+                from: Some("s".into()),
+                limit: Some(5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!short_from.emails.is_empty());
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_search_unread_and_from_100k() {
+        let conn = setup_test_db();
+        seed_test_data(&conn);
+        let tx = conn.unchecked_transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, date, is_read)
+                     VALUES (?1, 'acc1', 'fold1', ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .unwrap();
+            for i in 10..=100_009_i64 {
+                let day = (i % 28) + 1;
+                let sec = i % 60;
+                stmt.execute(rusqlite::params![
+                    format!("s-bench-{i}"),
+                    i,
+                    format!("<s-bench-{i}@ex.org>"),
+                    if i % 10 == 0 {
+                        format!("Re: Invoice #{i}")
+                    } else {
+                        format!("Weekly update #{i}")
+                    },
+                    format!("newsletter-{}@ex.org", i % 2000),
+                    format!("2025-01-{day:02}T12:00:{sec:02}Z"),
+                    if i % 5 == 0 { 0 } else { 1 },
+                ])
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        let t0 = std::time::Instant::now();
+        let r1 = search_emails(
+            &conn,
+            &SearchQuery {
+                account_id: Some("acc1".into()),
+                is_unread: Some(true),
+                limit: Some(50),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let unread_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        let r2 = search_emails(
+            &conn,
+            &SearchQuery {
+                account_id: Some("acc1".into()),
+                from: Some("newsletter-10".into()),
+                limit: Some(50),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let from_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(r1.emails.len(), 50);
+        assert_eq!(r2.emails.len(), 50);
+        eprintln!(
+            "10WH_BENCH search_emails_100k: is_unread={unread_ms:.2}ms (total={}) from_prefilter={from_ms:.2}ms (total={})",
+            r1.total_count, r2.total_count
+        );
     }
 }

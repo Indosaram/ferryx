@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,6 +41,29 @@ const GRANT_DELIVERY_FAILURE_STATUS: StatusCode = StatusCode::SERVICE_UNAVAILABL
 /// without bound even within a single expiry window.
 const RATE_TABLE_MAX_ENTRIES: usize = 4096;
 
+/// Interval between amortized full-table sweeps of rate-limiter maps.
+const RATE_TABLE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Minimum spacing between capacity-triggered full-table sweeps so a flood of new keys at
+/// capacity degrades to O(1) FIFO eviction instead of scanning every entry per request.
+const RATE_TABLE_FULL_SWEEP_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// Interval between amortized full-table sweeps of open enrollment challenges (seconds).
+const CHALLENGE_SWEEP_INTERVAL_SECS: u64 = 60;
+
+#[derive(Default)]
+struct RateTableMeta {
+    order: VecDeque<String>,
+    last_sweep: Option<Instant>,
+}
+
+#[derive(Default)]
+struct ChallengeMeta {
+    per_machine: HashMap<String, usize>,
+    order: VecDeque<String>,
+    last_sweep: Option<u64>,
+}
+
 /// Freshness window for determining machine online status from `last_seen_at`.
 ///
 /// In Ferryx, daemons establish active presence through control channels and periodic
@@ -73,10 +96,13 @@ pub struct AccountState {
     pub proxy_headers: ProxyHeaders,
     http_client: reqwest::Client,
     login_attempts: Mutex<HashMap<String, Vec<Instant>>>,
+    login_attempts_meta: Mutex<RateTableMeta>,
     onboarding_rates: Mutex<HashMap<String, Vec<Instant>>>,
+    onboarding_rates_meta: Mutex<RateTableMeta>,
     /// Open enrollment challenges keyed by their nonce, so one machine may hold several and an
     /// attempt with a wrong nonce cannot reach, overwrite or consume another caller's challenge.
     challenges: Mutex<HashMap<String, EnrollChallenge>>,
+    challenge_meta: Mutex<ChallengeMeta>,
     signing_key: Mutex<Option<Arc<SigningKey>>>,
     liveness_probe: Mutex<Option<MachineLivenessProbe>>,
     home_relay_probe: Mutex<Option<HomeRelayProbe>>,
@@ -189,8 +215,11 @@ impl AccountState {
             proxy_headers: ProxyHeaders::Untrusted,
             http_client,
             login_attempts: Mutex::new(HashMap::new()),
+            login_attempts_meta: Mutex::new(RateTableMeta::default()),
             onboarding_rates: Mutex::new(HashMap::new()),
+            onboarding_rates_meta: Mutex::new(RateTableMeta::default()),
             challenges: Mutex::new(HashMap::new()),
+            challenge_meta: Mutex::new(ChallengeMeta::default()),
             signing_key: Mutex::new(None),
             liveness_probe: Mutex::new(None),
             home_relay_probe: Mutex::new(None),
@@ -307,65 +336,111 @@ impl AccountState {
         self
     }
 
-    fn allow_login_request(&self, email: &str) -> bool {
-        if self.login_requests_per_hour == 0 {
+    fn allow_rate_key(
+        map: &mut HashMap<String, Vec<Instant>>,
+        meta: &mut RateTableMeta,
+        key: &str,
+        limit: usize,
+        window: Duration,
+    ) -> bool {
+        if limit == 0 {
             return false;
         }
-        let login_window = Duration::from_secs(3600);
-        let mut attempts = self.login_attempts.lock();
-        attempts.retain(|_, hits| {
-            hits.retain(|at| at.elapsed() < login_window);
-            !hits.is_empty()
-        });
-        if let Some(window) = attempts.get_mut(email) {
-            if window.len() as u32 >= self.login_requests_per_hour {
+        let now = Instant::now();
+        let needs_periodic_sweep = meta
+            .last_sweep
+            .is_none_or(|last| now.saturating_duration_since(last) >= RATE_TABLE_SWEEP_INTERVAL);
+        if needs_periodic_sweep {
+            map.retain(|_, hits| {
+                hits.retain(|at| now.saturating_duration_since(*at) < window);
+                !hits.is_empty()
+            });
+            meta.order.retain(|k| map.contains_key(k));
+            meta.last_sweep = Some(now);
+        }
+        if let Some(hits) = map.get_mut(key) {
+            hits.retain(|at| now.saturating_duration_since(*at) < window);
+            if hits.len() >= limit {
                 return false;
             }
-            window.push(Instant::now());
+            hits.push(now);
             return true;
         }
-        if attempts.len() >= RATE_TABLE_MAX_ENTRIES {
-            if let Some(oldest_key) = attempts
-                .iter()
-                .min_by_key(|(_, hits)| hits.last().copied())
-                .map(|(k, _)| k.clone())
-            {
-                attempts.remove(&oldest_key);
+        if map.len() >= RATE_TABLE_MAX_ENTRIES {
+            let can_sweep_now = meta.last_sweep.is_none_or(|last| {
+                now.saturating_duration_since(last) >= RATE_TABLE_FULL_SWEEP_COOLDOWN
+            });
+            if can_sweep_now {
+                map.retain(|_, hits| {
+                    hits.retain(|at| now.saturating_duration_since(*at) < window);
+                    !hits.is_empty()
+                });
+                meta.order.retain(|k| map.contains_key(k));
+                meta.last_sweep = Some(now);
             }
         }
-        attempts.insert(email.to_string(), vec![Instant::now()]);
+        if map.len() >= RATE_TABLE_MAX_ENTRIES {
+            let mut evicted = false;
+            while let Some(candidate) = meta.order.pop_front() {
+                if map.remove(&candidate).is_some() {
+                    evicted = true;
+                    break;
+                }
+            }
+            if !evicted {
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, hits)| hits.last().copied())
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                }
+            }
+        }
+        if meta.order.len() > RATE_TABLE_MAX_ENTRIES.saturating_mul(2) {
+            meta.order.retain(|k| map.contains_key(k));
+        }
+        let key_owned = key.to_string();
+        meta.order.push_back(key_owned.clone());
+        map.insert(key_owned, vec![now]);
         true
+    }
+
+    fn sweep_challenges_locked(
+        challenges: &mut HashMap<String, EnrollChallenge>,
+        meta: &mut ChallengeMeta,
+        timestamp: u64,
+    ) {
+        challenges.retain(|_, challenge| challenge.expires_at > timestamp);
+        meta.per_machine.clear();
+        for challenge in challenges.values() {
+            *meta
+                .per_machine
+                .entry(challenge.machine_id.clone())
+                .or_insert(0) += 1;
+        }
+        meta.order.retain(|nonce| challenges.contains_key(nonce));
+        meta.last_sweep = Some(timestamp);
+    }
+
+    fn allow_login_request(&self, email: &str) -> bool {
+        let mut attempts = self.login_attempts.lock();
+        let mut meta = self.login_attempts_meta.lock();
+        Self::allow_rate_key(
+            &mut attempts,
+            &mut meta,
+            email,
+            self.login_requests_per_hour as usize,
+            Duration::from_secs(3600),
+        )
     }
 
     /// Sliding-window limiter for the onboarding endpoints (machine-request create per IP,
     /// lookup per user). Records the attempt only when it is allowed.
     pub(crate) fn allow_onboarding_rate(&self, key: &str, limit: usize, window: Duration) -> bool {
-        if limit == 0 {
-            return false;
-        }
         let mut rates = self.onboarding_rates.lock();
-        rates.retain(|_, hits| {
-            hits.retain(|at| at.elapsed() < window);
-            !hits.is_empty()
-        });
-        if let Some(hits) = rates.get_mut(key) {
-            if hits.len() >= limit {
-                return false;
-            }
-            hits.push(Instant::now());
-            return true;
-        }
-        if rates.len() >= RATE_TABLE_MAX_ENTRIES {
-            if let Some(oldest_key) = rates
-                .iter()
-                .min_by_key(|(_, hits)| hits.last().copied())
-                .map(|(k, _)| k.clone())
-            {
-                rates.remove(&oldest_key);
-            }
-        }
-        rates.insert(key.to_string(), vec![Instant::now()]);
-        true
+        let mut meta = self.onboarding_rates_meta.lock();
+        Self::allow_rate_key(&mut rates, &mut meta, key, limit, window)
     }
 
     /// Opens a challenge for `machine_id`, or `None` when that machine already holds
@@ -375,22 +450,60 @@ impl AccountState {
         let timestamp = now_secs();
         let expires_at = timestamp + 120;
         let mut challenges = self.challenges.lock();
-        challenges.retain(|_, challenge| challenge.expires_at > timestamp);
-        let open_for_machine = challenges
-            .values()
-            .filter(|challenge| challenge.machine_id == machine_id)
-            .count();
+        let mut meta = self.challenge_meta.lock();
+        let needs_periodic_sweep = meta
+            .last_sweep
+            .is_none_or(|last| timestamp.saturating_sub(last) >= CHALLENGE_SWEEP_INTERVAL_SECS);
+        if needs_periodic_sweep {
+            Self::sweep_challenges_locked(&mut challenges, &mut meta, timestamp);
+        }
+        let open_for_machine = meta.per_machine.get(machine_id).copied().unwrap_or(0);
         if open_for_machine >= ENROLL_CHALLENGES_PER_MACHINE {
-            return None;
+            Self::sweep_challenges_locked(&mut challenges, &mut meta, timestamp);
+            if meta.per_machine.get(machine_id).copied().unwrap_or(0)
+                >= ENROLL_CHALLENGES_PER_MACHINE
+            {
+                return None;
+            }
         }
         if challenges.len() >= RATE_TABLE_MAX_ENTRIES {
-            if let Some(oldest_key) = challenges
-                .iter()
-                .min_by_key(|(_, challenge)| challenge.expires_at)
-                .map(|(k, _)| k.clone())
-            {
-                challenges.remove(&oldest_key);
+            let can_sweep_now = meta
+                .last_sweep
+                .is_none_or(|last| timestamp.saturating_sub(last) >= 1);
+            if can_sweep_now {
+                Self::sweep_challenges_locked(&mut challenges, &mut meta, timestamp);
             }
+        }
+        if challenges.len() >= RATE_TABLE_MAX_ENTRIES {
+            let mut evicted_machine: Option<String> = None;
+            while let Some(candidate) = meta.order.pop_front() {
+                if let Some(removed) = challenges.remove(&candidate) {
+                    evicted_machine = Some(removed.machine_id);
+                    break;
+                }
+            }
+            if evicted_machine.is_none() {
+                if let Some(oldest_key) = challenges
+                    .iter()
+                    .min_by_key(|(_, challenge)| challenge.expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    if let Some(removed) = challenges.remove(&oldest_key) {
+                        evicted_machine = Some(removed.machine_id);
+                    }
+                }
+            }
+            if let Some(evicted_machine_id) = evicted_machine {
+                if let Some(count) = meta.per_machine.get_mut(&evicted_machine_id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        meta.per_machine.remove(&evicted_machine_id);
+                    }
+                }
+            }
+        }
+        if meta.order.len() > RATE_TABLE_MAX_ENTRIES.saturating_mul(2) {
+            meta.order.retain(|n| challenges.contains_key(n));
         }
         challenges.insert(
             nonce.clone(),
@@ -399,6 +512,8 @@ impl AccountState {
                 expires_at,
             },
         );
+        meta.order.push_back(nonce.clone());
+        *meta.per_machine.entry(machine_id.to_string()).or_insert(0) += 1;
         Some(AccountEnrollChallenge {
             nonce,
             timestamp,
@@ -417,9 +532,17 @@ impl AccountState {
         {
             return false;
         }
-        challenges
-            .remove(nonce)
-            .is_some_and(|challenge| challenge.expires_at > now)
+        let mut meta = self.challenge_meta.lock();
+        let Some(removed) = challenges.remove(nonce) else {
+            return false;
+        };
+        if let Some(count) = meta.per_machine.get_mut(&removed.machine_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                meta.per_machine.remove(&removed.machine_id);
+            }
+        }
+        removed.expires_at > now
     }
 
     fn load_inner(&self) -> Result<AccountStore, String> {
@@ -939,10 +1062,10 @@ fn require_user(state: &AccountState, headers: &HeaderMap) -> Result<UserRecord,
     let token = bearer(headers)
         .ok_or_else(|| ApiError::unauthorized("UNAUTHORIZED", "missing bearer token"))?;
     let now = now_secs();
-    state.read(|store| {
-        store
-            .user_for_session(&token, now)
-            .cloned()
+    let hash = token_hash(&token);
+    super::store::store_sqlite::lease_read(&state.data_dir, |conn| {
+        super::store::store_sqlite::codec::load_user_for_session_hash(conn, &hash, now)
+            .map_err(ApiError::internal)?
             .ok_or_else(|| ApiError::unauthorized("UNAUTHORIZED", "unknown or expired session"))
     })
 }
@@ -959,12 +1082,9 @@ pub fn try_machine_for_owner(
     user_id: &str,
     machine_id: &str,
 ) -> Result<Option<MachineRecord>, ApiError> {
-    state.read(|store| {
-        Ok(store
-            .machines
-            .values()
-            .find(|m| m.machine_id == machine_id && m.owner_user_id == user_id)
-            .cloned())
+    super::store::store_sqlite::lease_read(&state.data_dir, |conn| {
+        super::store::store_sqlite::codec::load_machine_for_owner(conn, user_id, machine_id)
+            .map_err(ApiError::internal)
     })
 }
 
@@ -986,12 +1106,9 @@ pub fn try_enrolled_machine_by_id(
     state: &AccountState,
     machine_id: &str,
 ) -> Result<Option<MachineRecord>, ApiError> {
-    state.read(|store| {
-        Ok(store
-            .machines
-            .values()
-            .find(|m| m.machine_id == machine_id)
-            .cloned())
+    super::store::store_sqlite::lease_read(&state.data_dir, |conn| {
+        super::store::store_sqlite::codec::load_machine_by_id(conn, machine_id)
+            .map_err(ApiError::internal)
     })
 }
 
@@ -2055,7 +2172,58 @@ pub(crate) fn authenticate_account_reader(
     method: &str,
     path: &str,
 ) -> Result<UserRecord, ApiError> {
-    state.read(|store| account_reader_in_store(store, headers, method, path))
+    let now = now_secs();
+    if headers.contains_key(axum::http::header::AUTHORIZATION) {
+        let Some(token) = bearer(headers) else {
+            return Err(ApiError::unauthorized(
+                "UNAUTHORIZED",
+                "unknown or expired session",
+            ));
+        };
+        let hash = token_hash(&token);
+        return super::store::store_sqlite::lease_read(&state.data_dir, |conn| {
+            super::store::store_sqlite::codec::load_user_for_session_hash(conn, &hash, now)
+                .map_err(ApiError::internal)?
+                .ok_or_else(|| ApiError::unauthorized("UNAUTHORIZED", "unknown or expired session"))
+        });
+    }
+    use crate::peer_record as pr;
+    let Some(id) = header_str(headers, pr::PEER_AUTH_MACHINE_HEADER) else {
+        return Err(ApiError::unauthorized(
+            "UNAUTHORIZED",
+            "missing bearer token",
+        ));
+    };
+    let refused = || {
+        ApiError::unauthorized(
+            "MACHINE_AUTH_REQUIRED",
+            "valid enrolled machine signature required",
+        )
+    };
+    let timestamp = header_str(headers, pr::PEER_AUTH_TS_HEADER)
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(refused)?;
+    let signature = header_str(headers, pr::PEER_AUTH_SIG_HEADER).ok_or_else(refused)?;
+    if timestamp.abs_diff(now) > PEER_RECORD_CLOCK_SKEW_SECS {
+        return Err(refused());
+    }
+    let nonce = format!("ferryx-account-machine-v1:{id}:{method}:{path}");
+    super::store::store_sqlite::lease_read(&state.data_dir, |conn| {
+        let machine = super::store::store_sqlite::codec::load_machine_by_id(conn, id)
+            .map_err(ApiError::internal)?
+            .ok_or_else(refused)?;
+        if !ferryx_remote_core::auth::verify_machine_signature(
+            &machine.public_key,
+            &nonce,
+            timestamp,
+            signature,
+        ) {
+            return Err(refused());
+        }
+        super::store::store_sqlite::codec::load_user_by_id(conn, &machine.owner_user_id)
+            .map_err(ApiError::internal)?
+            .ok_or_else(refused)
+    })
 }
 
 /// Owners whose machines `user_id` may list and revoke: themselves, plus every member of their
@@ -2474,10 +2642,19 @@ pub async fn get_peer_record(
 }
 
 pub fn owner_stopped_at(state: &AccountState, user_id: &str) -> Option<u64> {
-    state
-        .read(|store| Ok(owner_stopped_at_in_store(store, user_id)))
-        .ok()
-        .flatten()
+    super::store::store_sqlite::lease_read(&state.data_dir, |conn| {
+        let owner_key =
+            match super::store::store_sqlite::codec::load_primary_org_membership(conn, user_id)? {
+                Some((org_id, _)) => format!("org:{org_id}"),
+                None => user_id.to_string(),
+            };
+        Ok::<_, String>(
+            super::store::store_sqlite::codec::load_billing_state(conn, &owner_key)?
+                .and_then(|b| b.stopped_at),
+        )
+    })
+    .ok()
+    .flatten()
 }
 
 pub fn owner_stopped_at_in_store(store: &AccountStore, user_id: &str) -> Option<u64> {
@@ -6770,5 +6947,72 @@ mod tests {
             Some("*")
         );
         server.abort();
+    }
+
+    #[test]
+    fn rate_limiters_and_challenges_handle_saturation_and_expiry_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
+        let state = AccountState::new(tmp.path().join("account"), "https://account.test", mailer)
+            .with_limits(2, DEFAULT_MAX_BODY_BYTES);
+
+        // Fill login_attempts to capacity through allow_login_request and verify FIFO cap.
+        for i in 0..RATE_TABLE_MAX_ENTRIES {
+            assert!(state.allow_login_request(&format!("u-{i}@example.test")));
+        }
+        assert!(state.allow_login_request("overflow-a@example.test"));
+        assert!(state.allow_login_request("overflow-b@example.test"));
+        assert_eq!(state.login_attempts.lock().len(), RATE_TABLE_MAX_ENTRIES);
+        assert!(state
+            .login_attempts
+            .lock()
+            .contains_key("overflow-b@example.test"));
+
+        // Per-key limit still enforced without sweeping the whole map.
+        assert!(state.allow_login_request("overflow-b@example.test"));
+        assert!(!state.allow_login_request("overflow-b@example.test"));
+
+        // Expired challenges for a machine must be swept when per-machine cap triggers.
+        let past_exp = now_secs().saturating_sub(10);
+        {
+            let mut challenges = state.challenges.lock();
+            for i in 0..ENROLL_CHALLENGES_PER_MACHINE {
+                challenges.insert(
+                    format!("exp-{i}"),
+                    EnrollChallenge {
+                        machine_id: "mach-exp".into(),
+                        expires_at: past_exp,
+                    },
+                );
+            }
+        }
+        assert!(state.open_challenge("mach-exp").is_some());
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_account_rate_limiters_and_challenges() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mailer = Arc::new(crate::mailer::FileMailer::with_dir(tmp.path().join("mail")));
+        let state = AccountState::new(tmp.path().join("account"), "https://account.test", mailer);
+        for i in 0..RATE_TABLE_MAX_ENTRIES {
+            let _ = state.allow_login_request(&format!("seed-{i}@example.test"));
+        }
+        let start = Instant::now();
+        for i in 0..2000 {
+            let _ = state.allow_login_request(&format!("hot-{}@example.test", i % 512));
+        }
+        let rate_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+        let ch_start = Instant::now();
+        for i in 0..500 {
+            let mid = format!("bench-m-{i}");
+            let ch = state.open_challenge(&mid).expect("open challenge");
+            assert!(state.take_challenge(&mid, &ch.nonce, now_secs()));
+        }
+        let ch_ms = ch_start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "10WH_BENCH account_rate_limiter_2k_at_4096 ms={rate_ms:.3} challenge_500_roundtrips_ms={ch_ms:.3}"
+        );
     }
 }

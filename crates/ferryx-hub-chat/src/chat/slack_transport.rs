@@ -404,7 +404,7 @@ impl ChannelAdapter for SlackChannel {
             let token = super::slack::bot_token()
                 .ok_or_else(|| HubError::config("SLACK_BOT_TOKEN is not set"))?;
             let failed = |error: reqwest::Error| HubError::message(error.to_string());
-            let response = reqwest::Client::new()
+            let response = super::slack::http_client(url)
                 .get(url)
                 .bearer_auth(token)
                 .timeout(std::time::Duration::from_secs(60))

@@ -1060,11 +1060,14 @@ describe("native turn props as mapReferenceTurns builds them", () => {
 
     const desktopBubble = screen.getByTestId("user-message-bubble");
     expect(desktopBubble.parentElement).toHaveClass("max-w-[80%]");
-    expect(desktopBubble).toHaveClass("rounded-2xl", "p-3", "text-sm", "leading-relaxed", "bg-chat-user-bubble");
+    expect(desktopBubble).toHaveClass("rounded-2xl", "px-3.5", "py-2", "text-sm", "leading-relaxed", "bg-chat-user-bubble");
     expect(desktopBubble).not.toHaveClass("border");
     expect(screen.getByTestId("assistant-message-body")).toHaveClass("text-sm", "leading-relaxed");
     const richProse = screen.getByText("Rich desktop prose.").closest(".chat-markdown")!.parentElement!;
     expect(richProse).toHaveClass("text-sm", "leading-relaxed", "text-chat-foreground");
+    // A desktop answer sits in a bordered card; a phone gives it the whole width.
+    expect(richProse).toHaveClass("rounded-2xl", "border", "bg-chat-surface");
+    expect(screen.getByTestId("assistant-message-body")).toHaveClass("rounded-2xl", "border", "bg-chat-surface");
     cleanup();
 
     render(

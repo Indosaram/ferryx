@@ -2,6 +2,7 @@
 //! Microsoft Graph Inbox subscription without resource data. All calls block. Errors carry a
 //! status, never a response body or a token.
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use reqwest::blocking::{Client, RequestBuilder, Response};
@@ -109,6 +110,7 @@ pub fn gmail_due(watched: Option<(u64, u64)>, now: u64) -> bool {
 pub struct Providers {
     endpoints: Endpoints,
     deadline: Option<Instant>,
+    client: OnceLock<Client>,
 }
 
 impl Providers {
@@ -116,7 +118,22 @@ impl Providers {
         Self {
             endpoints,
             deadline,
+            client: OnceLock::new(),
         }
+    }
+
+    fn client(&self) -> Result<&Client, WatchError> {
+        if let Some(client) = self.client.get() {
+            return Ok(client);
+        }
+        let unreachable =
+            |error: &dyn std::fmt::Display| WatchError::Unreachable(error.to_string());
+        let built = ferryx_mail_core::tls::http_blocking_client_builder()
+            .map_err(|error| unreachable(&error))?
+            .timeout(TIMEOUT)
+            .build()
+            .map_err(|error| unreachable(&error))?;
+        Ok(self.client.get_or_init(|| built))
     }
 
     fn request(
@@ -125,8 +142,6 @@ impl Providers {
         url: String,
         token: &str,
     ) -> Result<RequestBuilder, WatchError> {
-        let unreachable =
-            |error: &dyn std::fmt::Display| WatchError::Unreachable(error.to_string());
         let timeout = match self.deadline {
             Some(deadline) => deadline
                 .checked_duration_since(Instant::now())
@@ -134,12 +149,11 @@ impl Providers {
                 .min(TIMEOUT),
             None => TIMEOUT,
         };
-        let client: Client = ferryx_mail_core::tls::http_blocking_client_builder()
-            .map_err(|error| unreachable(&error))?
+        let client = self.client()?;
+        Ok(client
+            .request(method, url)
             .timeout(timeout)
-            .build()
-            .map_err(|error| unreachable(&error))?;
-        Ok(client.request(method, url).bearer_auth(token))
+            .bearer_auth(token))
     }
 
     fn send(request: RequestBuilder) -> Result<Response, WatchError> {
