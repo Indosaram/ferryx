@@ -233,12 +233,16 @@ function resultFallbackIcon(row: MahoCommandBarResult) {
   return <Globe />;
 }
 
-/** Address as a reader thinks of it: no scheme, no `www.`, no trailing slash. */
-function compactUrl(url: string): string {
-  return decodeUriSafe(url)
+function stripUrlSchemeAndSlash(decoded: string): string {
+  return decoded
     .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
     .replace(/^www\./i, "")
     .replace(/\/$/, "");
+}
+
+/** Address as a reader thinks of it: no scheme, no `www.`, no trailing slash. */
+function compactUrl(url: string): string {
+  return stripUrlSchemeAndSlash(decodeUriSafe(url));
 }
 
 type PreparedCommandBarCandidate = {
@@ -261,10 +265,7 @@ function getPreparedCandidate(item: object, url: string, rawTitle: string): Prep
   const cached = preparedCommandBarCache.get(item);
   if (cached && cached.url === url && cached.rawTitle === rawTitle) return cached;
   const decodedUrl = decodeUriSafe(url);
-  const subtitle = decodedUrl
-    .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
-    .replace(/^www\./i, "")
-    .replace(/\/$/, "");
+  const subtitle = stripUrlSchemeAndSlash(decodedUrl);
   const title = rawTitle.trim() || subtitle;
   const urlNorm = normalizeFuzzyText(url);
   const decodedUrlNorm = decodedUrl === url ? null : normalizeFuzzyText(decodedUrl);
@@ -316,21 +317,6 @@ function candidateScorePrepared(preparedQuery: PreparedFuzzyQuery, candidate: Pr
     best = Math.max(best, fuzzyMatchPrepared(preparedQuery, candidate.titleNorm));
   }
   return best;
-}
-
-/**
- * Best fuzzy score over the page title, the full URL and the compact URL - the same
- * three ways `rankOmniboxSuggestions` reads a page, so both launchers agree.
- */
-function candidateScore(query: string, url: string, title: string): number {
-  const preparedQuery = prepareFuzzyQuery(query);
-  const decodedUrl = decodeUriSafe(url);
-  return Math.max(
-    fuzzyMatchPrepared(preparedQuery, normalizeFuzzyText(url)),
-    decodedUrl === url ? 0 : fuzzyMatchPrepared(preparedQuery, normalizeFuzzyText(decodedUrl)),
-    fuzzyMatchPrepared(preparedQuery, normalizeFuzzyText(compactUrl(url))),
-    title ? fuzzyMatchPrepared(preparedQuery, normalizeFuzzyText(title)) : 0,
-  );
 }
 
 function isStrongCommandTitleMatch(filter: string, title: string): boolean {
@@ -695,12 +681,14 @@ export function MahoCommandBar({
       }
       if (commandsMode) {
         const filter = query.replace(/^>\s*/, "").trim();
+        const preparedFilter = filter ? prepareFuzzyQuery(filter) : null;
         const scored = commands
           .filter((command) => !command.disabled)
           .map((command) => {
-            if (!filter) return { command, strong: true, score: 1 };
+            if (!preparedFilter) return { command, strong: true, score: 1 };
             const strong = isStrongCommandTitleMatch(filter, command.title);
-            const fuzzy = candidateScore(filter, command.id, command.title);
+            const prepared = getPreparedCandidate(command, command.id, command.title);
+            const fuzzy = candidateScorePrepared(preparedFilter, prepared);
             const score = fuzzy + (strong ? STRONG_MATCH_BONUS : 0);
             return { command, strong, score };
           })

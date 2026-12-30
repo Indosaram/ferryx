@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 
 import { isSupportedHistoryUrl } from "./browserHistory";
 import { isPrivateBrowserProfileId, loadBrowserSettings } from "./browserSettings";
@@ -9,6 +9,17 @@ import { BROWSER_TAB_NAVIGATION_STORAGE_KEY } from "./storageKeys";
 export const BROWSER_TAB_NAVIGATION_LIMIT = 50;
 /** Tabs whose stacks are persisted; the least recently navigated are dropped first. */
 export const BROWSER_TAB_NAVIGATION_TAB_LIMIT = 200;
+/** Trailing debounce window for coalescing `localStorage.setItem` persistence. */
+export const BROWSER_TAB_NAVIGATION_PERSIST_DEBOUNCE_MS = 500;
+
+export type BrowserTabNavigationStoreOptions = {
+  /**
+   * Trailing debounce delay (ms) before writing to `storage`.
+   * Defaults to `BROWSER_TAB_NAVIGATION_PERSIST_DEBOUNCE_MS` (500 ms) for default browser
+   * storage, and `0` (synchronous) when a custom `storage` getter is injected unless overridden.
+   */
+  persistDebounceMs?: number;
+};
 
 export type BrowserNavigationEntry = { url: string; title: string | null };
 
@@ -132,6 +143,24 @@ function persistsNavigation(storage: Storage): boolean {
   return settings.restoreTabsOnLaunch && settings.rememberBrowsingHistory;
 }
 
+function serializeTabStacksMap(stacks: Map<string, TabStack>): string {
+  const entriesToWrite: Iterable<[string, TabStack]> =
+    stacks.size <= BROWSER_TAB_NAVIGATION_TAB_LIMIT
+      ? stacks.entries()
+      : [...stacks.entries()]
+          .sort(([, left], [, right]) => right.updatedAt - left.updatedAt)
+          .slice(0, BROWSER_TAB_NAVIGATION_TAB_LIMIT);
+  const result: Record<string, PersistedBrowserNavigation> = {};
+  for (const [browserId, stack] of entriesToWrite) {
+    result[browserId] = {
+      entries: stack.entries,
+      index: stack.index,
+      updatedAt: stack.updatedAt,
+    };
+  }
+  return JSON.stringify(result);
+}
+
 /**
  * Per-tab back/forward stack kept by Ferryx for both engines. Neither the system webview nor the
  * Chromium engine can import history, so after a restart the stack (persisted under
@@ -141,12 +170,22 @@ function persistsNavigation(storage: Storage): boolean {
 export class BrowserTabNavigationStore {
   private stacks: Map<string, TabStack> | null = null;
   private readonly listeners = new Set<() => void>();
+  private readonly tabListeners = new Map<string, Set<() => void>>();
+  private readonly tabVersions = new Map<string, number>();
   private version = 0;
+  private readonly persistDebounceMs: number;
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private dirty = false;
+  private lifecycleBound = false;
 
   constructor(
     private readonly storage: () => Storage | null = defaultStorage,
     private readonly now: () => number = Date.now,
-  ) {}
+    options?: BrowserTabNavigationStoreOptions,
+  ) {
+    this.persistDebounceMs = options?.persistDebounceMs
+      ?? (storage === defaultStorage ? BROWSER_TAB_NAVIGATION_PERSIST_DEBOUNCE_MS : 0);
+  }
 
   readonly subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -155,7 +194,76 @@ export class BrowserTabNavigationStore {
     };
   };
 
+  readonly subscribeTab = (browserId: string, listener: () => void): (() => void) => {
+    if (!browserId) return () => {};
+    let set = this.tabListeners.get(browserId);
+    if (!set) {
+      set = new Set<() => void>();
+      this.tabListeners.set(browserId, set);
+    }
+    set.add(listener);
+    return () => {
+      const current = this.tabListeners.get(browserId);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) this.tabListeners.delete(browserId);
+    };
+  };
+
   readonly getVersion = (): number => this.version;
+
+  readonly getTabVersion = (browserId: string): number => this.tabVersions.get(browserId) ?? 0;
+
+  private ensureLifecycleFlush(): void {
+    if (this.lifecycleBound || typeof window === "undefined") return;
+    this.lifecycleBound = true;
+    const handleFlush = () => {
+      this.flush();
+    };
+    window.addEventListener("pagehide", handleFlush);
+    window.addEventListener("beforeunload", handleFlush);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "hidden") this.flush();
+      });
+    }
+  }
+
+  /** Synchronously persists any pending debounced navigation changes to `storage`. */
+  flush(): void {
+    if (this.persistTimer !== null) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    if (!this.dirty) return;
+    this.dirty = false;
+    const storage = this.storage();
+    if (!storage) return;
+    try {
+      const stacks = this.load();
+      if (stacks.size === 0 || !persistsNavigation(storage)) {
+        storage.removeItem(BROWSER_TAB_NAVIGATION_STORAGE_KEY);
+      } else {
+        storage.setItem(BROWSER_TAB_NAVIGATION_STORAGE_KEY, serializeTabStacksMap(stacks));
+      }
+    } catch {
+      // Ignore disabled storage and quota failures; the in-memory stack still works.
+    }
+  }
+
+  private schedulePersist(immediate: boolean): void {
+    this.dirty = true;
+    if (immediate || this.persistDebounceMs <= 0) {
+      this.flush();
+      return;
+    }
+    this.ensureLifecycleFlush();
+    if (this.persistTimer !== null) clearTimeout(this.persistTimer);
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      this.flush();
+    }, this.persistDebounceMs);
+  }
 
   private load(): Map<string, TabStack> {
     if (this.stacks) return this.stacks;
@@ -176,19 +284,28 @@ export class BrowserTabNavigationStore {
     return stacks;
   }
 
-  private changed(): void {
+  private changed(affectedBrowserId?: string, immediatePersist = false): void {
     this.version += 1;
-    const storage = this.storage();
-    if (storage) {
-      try {
-        const stacks = this.load();
-        if (stacks.size === 0 || !persistsNavigation(storage)) {
-          storage.removeItem(BROWSER_TAB_NAVIGATION_STORAGE_KEY);
-        } else {
-          storage.setItem(BROWSER_TAB_NAVIGATION_STORAGE_KEY, serializeBrowserTabNavigation(Object.fromEntries(stacks)));
-        }
-      } catch {
-        // Ignore disabled storage and quota failures; the in-memory stack still works.
+    if (affectedBrowserId !== undefined) {
+      this.tabVersions.set(affectedBrowserId, (this.tabVersions.get(affectedBrowserId) ?? 0) + 1);
+    } else {
+      const keys = new Set<string>([...this.tabVersions.keys(), ...this.tabListeners.keys()]);
+      for (const key of keys) {
+        this.tabVersions.set(key, (this.tabVersions.get(key) ?? 0) + 1);
+      }
+    }
+
+    const stacks = this.load();
+    this.schedulePersist(immediatePersist || stacks.size === 0);
+
+    if (affectedBrowserId !== undefined) {
+      const scoped = this.tabListeners.get(affectedBrowserId);
+      if (scoped) {
+        for (const listener of scoped) listener();
+      }
+    } else {
+      for (const scoped of this.tabListeners.values()) {
+        for (const listener of scoped) listener();
       }
     }
     for (const listener of this.listeners) listener();
@@ -211,7 +328,7 @@ export class BrowserTabNavigationStore {
         pending: null,
         navigatedThisRun: true,
       });
-      this.changed();
+      this.changed(browserId);
       return;
     }
 
@@ -250,7 +367,7 @@ export class BrowserTabNavigationStore {
     // A title arriving for the current page is not navigation; every other path moved the tab.
     if (moved) stack.navigatedThisRun = true;
     stack.updatedAt = this.now();
-    this.changed();
+    this.changed(browserId);
   }
 
   /**
@@ -277,16 +394,16 @@ export class BrowserTabNavigationStore {
     stack.nativeTop = stack.index;
     stack.pending = null;
     stack.navigatedThisRun = false;
-    this.changed();
+    this.changed(browserId);
   }
 
   forget(browserId: string): void {
-    if (this.load().delete(browserId)) this.changed();
+    if (this.load().delete(browserId)) this.changed(browserId);
   }
 
   clear(): void {
     this.stacks = new Map();
-    this.changed();
+    this.changed(undefined, true);
   }
 
   snapshot(browserId: string): { entries: BrowserNavigationEntry[]; index: number } | null {
@@ -364,6 +481,14 @@ export function useBrowserTabNavigation(
   engineCanGoForward: boolean,
   store: BrowserTabNavigationStore = browserTabNavigation,
 ): BrowserNavigationAvailability {
-  useSyncExternalStore(store.subscribe, store.getVersion, store.getVersion);
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => store.subscribeTab(browserId, onStoreChange),
+    [browserId, store],
+  );
+  const getSnapshot = useCallback(
+    () => store.getTabVersion(browserId),
+    [browserId, store],
+  );
+  useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   return store.availability(browserId, engineCanGoBack, engineCanGoForward);
 }

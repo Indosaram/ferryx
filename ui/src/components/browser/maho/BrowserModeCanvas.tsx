@@ -262,7 +262,6 @@ export function BrowserModeCanvas({
     },
     store,
   );
-  const miniBrowserId = useBrowserStore((snapshot) => snapshot.miniBrowserId, store);
   const hasLiveSpaceTab = useBrowserStore(
     (snapshot) => {
       const id = snapshot.activeBrowserIdBySpace[targetSpaceId] ?? null;
@@ -277,11 +276,23 @@ export function BrowserModeCanvas({
     },
     store,
   );
+  const nextAutoClaimBrowserId = useBrowserStore(
+    (snapshot) => {
+      if (!active) return null;
+      const currentActiveId = snapshot.activeBrowserIdBySpace[targetSpaceId];
+      if (currentActiveId && snapshot.tabs[currentActiveId]) return null;
+      const next = tabsInMruOrder(snapshot, targetSpaceId).find(
+        (tab) => tab.browserId !== snapshot.miniBrowserId && tab.state !== "asleep",
+      );
+      return next?.browserId ?? null;
+    },
+    store,
+  );
   const themeBase = useMahoThemeBase(scheme);
   const activeSpace = useBrowserStore((snapshot) => snapshot.spaces[targetSpaceId], store);
+  const spaceColor = activeSpace?.color;
   const localMachineId = useBrowserStore((snapshot) => snapshot.localMachineId, store);
   const deviceNames = useBrowserStore((snapshot) => snapshot.deviceNames, store);
-  const spaceColor = activeSpace?.color;
   const paletteStyle = useMemo(
     () => (spaceColor ? (spacePaletteStyle(spaceColor, scheme, themeBase) as CSSProperties) : undefined),
     [scheme, spaceColor, themeBase],
@@ -362,17 +373,12 @@ export function BrowserModeCanvas({
   // tab instead of leaving the canvas blank. Asleep synced tabs are NEVER auto-claimed (receiving
   // synced tabs must never create sessions without explicit user selection).
   useEffect(() => {
-    if (!active || activeTab || !hasLiveSpaceTab) return;
-    // The mini page is on its own card; it must not be mounted here as well.
-    const next = tabsInMruOrder(store.getState(), targetSpaceId).find(
-      (tab) => tab.browserId !== miniBrowserId && tab.state !== "asleep",
-    );
-    if (!next) return;
-    store.touch(next.browserId);
-  }, [active, activeTab, hasLiveSpaceTab, miniBrowserId, store, targetSpaceId]);
+    if (!active || activeTab || !nextAutoClaimBrowserId) return;
+    store.touch(nextAutoClaimBrowserId);
+  }, [active, activeTab, nextAutoClaimBrowserId, store]);
 
-  const splitCandidate = useBrowserStore(
-    (snapshot) => selectSplitCandidate(snapshot, targetSpaceId),
+  const hasSplitCandidate = useBrowserStore(
+    (snapshot) => Boolean(selectSplitCandidate(snapshot, targetSpaceId)),
     store,
   );
 
@@ -776,9 +782,9 @@ export function BrowserModeCanvas({
                           <button
                             type="button"
                             onClick={startSplit}
-                            disabled={Boolean(secondaryPane) || !splitCandidate}
+                            disabled={Boolean(secondaryPane) || !hasSplitCandidate}
                             aria-label="Split view"
-                            title={secondaryPane || splitCandidate ? "Split view" : "Open another tab to split"}
+                            title={secondaryPane || hasSplitCandidate ? "Split view" : "Open another tab to split"}
                             aria-pressed={secondaryPane ? "true" : "false"}
                             className="maho-contents-header__button"
                           >

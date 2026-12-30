@@ -3439,6 +3439,20 @@ export function useBrowserStore<T = BrowserStoreState>(
 }
 
 /**
+ * Like `useBrowserStore`, but preserves the previous array reference when every element in the
+ * newly selected array is `Object.is`-identical. Prevents unrelated store mutations (such as a
+ * background tab's title/loading update) from cascading re-renders into list sections whose items
+ * did not change.
+ */
+export function useBrowserStoreArray<T>(
+  selector: (state: BrowserStoreState) => T[],
+  store: BrowserStore = browserStore,
+  _cacheKey?: unknown,
+): T[] {
+  return useBrowserStore(selector, store, shallowArrayEqual);
+}
+
+/**
  * Legacy sources are the persisted workspace session (`PersistedWorkspaceSession`) or a live
  * `WorkspaceState`; both expose the same layout shape (`tabs`, `layoutsByTabId[..].contentsByLeafId`).
  * Reading them structurally keeps this store decoupled from `workspaceStore.ts`.

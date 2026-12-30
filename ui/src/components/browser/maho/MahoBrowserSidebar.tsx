@@ -13,7 +13,7 @@
 import { DndContext, PointerSensor, KeyboardSensor, closestCenter, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
 import { sortableKeyboardCoordinates } from "@dnd-kit/sortable";
 import { X } from "lucide-react";
-import { useCallback, useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useState, type CSSProperties, type ReactNode } from "react";
 
 import {
   browserStore,
@@ -135,14 +135,12 @@ export function MahoBrowserSidebar({
   onKeepAgentTab,
 }: MahoBrowserSidebarProps) {
   const [creatingSpace, setCreatingSpace] = useState(false);
-  const agentTabs = useBrowserStore(selectAgentTabs, store, shallowArrayEqual);
-  const spaces = useBrowserStore(selectSpaceList, store, shallowArrayEqual);
-  const activeSpaceId = useBrowserStore((snapshot) => snapshot.activeSpaceId, store);
-  const lastRegistryError = useBrowserStore((snapshot) => snapshot.lastRegistryError, store);
-  const space = useMemo(
-    () => spaces.find((candidate) => candidate.id === (spaceId ?? activeSpaceId)) ?? spaces[0],
-    [spaceId, spaces, activeSpaceId],
+  const space = useBrowserStore(
+    (snapshot) => snapshot.spaces[spaceId ?? snapshot.activeSpaceId] ?? selectSpaceList(snapshot)[0],
+    store,
   );
+  const agentTabs = useBrowserStore(selectAgentTabs, store, shallowArrayEqual);
+  const lastRegistryError = useBrowserStore((snapshot) => snapshot.lastRegistryError, store);
   const selectedBrowserId = useBrowserStore(
     (snapshot) => activeBrowserId ?? selectFocusedBrowserId(snapshot, space?.id),
     store,

@@ -375,11 +375,18 @@ export function normalizeFuzzyText(value: string): string {
 export type PreparedFuzzyQuery = Readonly<{
   q: string;
   hasDelimiter: boolean;
+  qNorm: string;
+  qHasBoundary: boolean;
 }>;
+
+export function hasFuzzyBoundaryChar(normalizedQuery: string): boolean {
+  return FUZZY_DELIMITER_RE.test(normalizedQuery);
+}
 
 export function prepareFuzzyQuery(query: string): PreparedFuzzyQuery {
   const q = normalizeFuzzyText(query.trim());
-  return { q, hasDelimiter: FUZZY_DELIMITER_RE.test(q) };
+  const hasDelimiter = FUZZY_DELIMITER_RE.test(q);
+  return { q, hasDelimiter, qNorm: q, qHasBoundary: hasDelimiter };
 }
 
 /**
@@ -413,6 +420,15 @@ export function fuzzyMatchPrepared(preparedQuery: PreparedFuzzyQuery, c: string)
   if (qIdx === qLen) return 20;
 
   return 0;
+}
+
+/**
+ * Computes a fuzzy relevance score against pre-normalized lowercase (NFC) query and candidate
+ * strings. Mathematically identical to `fuzzyMatchScore`, without per-call NFC normalization or
+ * temporary `.split(...)` segment allocations.
+ */
+export function fuzzyMatchPreNormalized(qNorm: string, qHasBoundary: boolean, cNorm: string): number {
+  return fuzzyMatchPrepared({ q: qNorm, hasDelimiter: qHasBoundary, qNorm, qHasBoundary }, cNorm);
 }
 
 function decodeUriSafe(value: string): string {

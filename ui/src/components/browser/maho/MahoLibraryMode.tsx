@@ -62,13 +62,24 @@ import {
   type NativeMenuEntry,
   type NativeMenuPoint,
 } from "../../../lib/contextMenu";
-import { browserStore, isSpaceIdentityIcon, selectSpaceList, shallowArrayEqual, useBrowserStore, type BrowserStore } from "../../../state/browserStore";
+import {
+  browserStore,
+  isSpaceIdentityIcon,
+  selectSpaceList,
+  shallowArrayEqual,
+  useBrowserStore,
+  type BrowserStore,
+  type BrowserStoreTab,
+} from "../../../state/browserStore";
 import { MahoSpaceIdentity } from "./MahoSpaceIdentity";
 import { MAHO_LAYOUT_TOKENS } from "./mahoTokens";
 import "./surfaces/library.css";
 
 const LIBRARY = MAHO_LAYOUT_TOKENS.library;
 const HISTORY_LIMIT = 100;
+/** Initial row window mounted for large Library lists (bookmarks, archive, spaces). */
+export const LIBRARY_WINDOW_INITIAL = 100;
+export const LIBRARY_WINDOW_STEP = 100;
 const VIRTUALIZE_THRESHOLD = 60;
 const VIRTUAL_FALLBACK_LIMIT = 60;
 const HISTORY_SEARCH_DEBOUNCE_MS = 150;
@@ -288,8 +299,9 @@ function LibrarySpaces({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: 
   const activeSpaceId = useBrowserStore((snapshot) => snapshot.activeSpaceId, store);
   const miniBrowserId = useBrowserStore((snapshot) => snapshot.miniBrowserId, store);
   const tabs = useBrowserStore((snapshot) => snapshot.tabs, store);
+  const [expandedLimits, setExpandedLimits] = useState<Readonly<Record<string, number>>>({});
   const tabsBySpace = useMemo(() => {
-    const map = new Map<string, Array<(typeof tabs)[string]>>();
+    const map = new Map<string, BrowserStoreTab[]>();
     for (const id in tabs) {
       const tab = tabs[id];
       if (tab.browserId === miniBrowserId) continue;
@@ -308,6 +320,9 @@ function LibrarySpaces({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: 
       {spaces.map((space) => {
         const isActive = space.id === activeSpaceId;
         const spaceTabs = tabsBySpace.get(space.id) ?? [];
+        const limit = expandedLimits[space.id] ?? LIBRARY_WINDOW_INITIAL;
+        const visibleTabs = spaceTabs.length > limit ? spaceTabs.slice(0, limit) : spaceTabs;
+        const remaining = spaceTabs.length - visibleTabs.length;
         return (
           <section
             key={space.id}
@@ -337,8 +352,9 @@ function LibrarySpaces({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: 
             </button>
             {spaceTabs.length > 0 ? (
               <ul aria-label={`${space.name} tabs`} className="maho-library-space-tabs">
-                {spaceTabs.map((tab) => {
-                  const label = tab.title.trim() || compactLocation(tab.url);
+                {visibleTabs.map((tab) => {
+                  const location = compactLocation(tab.url);
+                  const label = tab.title.trim() || location;
                   return (
                     <li key={tab.browserId} className="maho-library-row">
                       <button
@@ -355,12 +371,29 @@ function LibrarySpaces({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: 
                         </span>
                         <span className="min-w-0 flex-1">
                           <span className="maho-library-row__title">{label}</span>
-                          <span className="maho-library-row__subtitle">{compactLocation(tab.url)}</span>
+                          <span className="maho-library-row__subtitle">{location}</span>
                         </span>
                       </button>
                     </li>
                   );
                 })}
+                {remaining > 0 ? (
+                  <li className="px-2 py-1.5">
+                    <button
+                      type="button"
+                      className="maho-library-btn maho-library-btn--ghost w-full"
+                      data-testid={`maho-library-space-more-${space.id}`}
+                      onClick={() =>
+                        setExpandedLimits((current) => ({
+                          ...current,
+                          [space.id]: (current[space.id] ?? LIBRARY_WINDOW_INITIAL) + LIBRARY_WINDOW_STEP,
+                        }))
+                      }
+                    >
+                      {`Show more (${remaining} remaining)`}
+                    </button>
+                  </li>
+                ) : null}
               </ul>
             ) : (
               <p className="maho-library-space-empty">No open tabs in this Space.</p>
@@ -474,9 +507,13 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
   const archive = useBrowserStore((state) => state.archive, store);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("Any time");
+  const [visibleCount, setVisibleCount] = useState(LIBRARY_WINDOW_INITIAL);
   const [error, setError] = useState<string | null>(null);
   const menuAbortRef = useRef<AbortController | null>(null);
   useEffect(() => () => menuAbortRef.current?.abort(), []);
+  useEffect(() => {
+    setVisibleCount(LIBRARY_WINDOW_INITIAL);
+  }, [query, filter]);
   const deleteEntry = (id: string) => {
     try {
       const exists = store.getState().archive.some((entry) => entry.tab.browserId === id);
@@ -502,9 +539,16 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
       .sort((left, right) => right.archivedAt - left.archivedAt);
   }, [archive, terms, filter]);
 
+  const visibleRows = useMemo(
+    () => (rows.length > visibleCount ? rows.slice(0, visibleCount) : rows),
+    [rows, visibleCount],
+  );
+  const remainingCount = rows.length - visibleRows.length;
+
   // Maho groups the archive into date sections and shows each section's own count; the
-  // sections are built once per result set instead of being recomputed per row.
-  const sections = useMemo(() => groupArchiveRows(rows), [rows]);
+  // sections are built once per visible window (and full rows for virtualizer).
+  const allSections = useMemo(() => groupArchiveRows(rows), [rows]);
+  const sections = useMemo(() => groupArchiveRows(visibleRows), [visibleRows]);
 
   const restore = (browserId: string) => {
     try {
@@ -553,14 +597,14 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
       | { kind: "header"; key: string; title: string; count: number }
       | { kind: "entry"; key: string; entry: (typeof rows)[number] }
     > = [];
-    for (const section of sections) {
+    for (const section of allSections) {
       out.push({ kind: "header", key: `h:${section.title}`, title: section.title, count: section.entries.length });
       for (const entry of section.entries) {
         out.push({ kind: "entry", key: entry.tab.browserId, entry });
       }
     }
     return out;
-  }, [sections]);
+  }, [allSections]);
   const virtualize = rows.length > VIRTUALIZE_THRESHOLD;
   const archiveVirtualizer = useVirtualizer({
     count: flatArchiveItems.length,
@@ -619,7 +663,19 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
           {error}
         </div>
       ) : null}
-      <ul ref={listRef} aria-label="Archived tabs" className="maho-library-list">
+      <ul
+        ref={listRef}
+        aria-label="Archived tabs"
+        className="maho-library-list"
+        onScroll={(event) => {
+          if (virtualize && !useFallbackWindow) return;
+          if (remainingCount <= 0) return;
+          const el = event.currentTarget;
+          if (el.scrollTop + el.clientHeight >= el.scrollHeight - 200) {
+            setVisibleCount((current) => Math.min(rows.length, current + LIBRARY_WINDOW_STEP));
+          }
+        }}
+      >
         {rows.length === 0 ? (
           <li className="maho-library-empty">
             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="18" height="4" rx="1" /><path d="M5 7v13h14V7M10 11h4" /></svg>
@@ -652,35 +708,36 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
               })}
             </ul>
           </li>
-        ) : useFallbackWindow ? (
-          flatArchiveItems.slice(0, VIRTUAL_FALLBACK_LIMIT).map((item) => (
-            <li key={item.key}>
-              {item.kind === "header" ? (
-                <div className="maho-library-date" role="group" aria-label={`${item.title}, ${archiveCountText(item.count, item.count)}`}>
-                  <span>{item.title}</span>
-                  <span className="maho-library-date__count" data-testid={`archive-group-count-${item.title}`}>{item.count}</span>
-                </div>
-              ) : (
-                renderArchiveEntry(item.entry)
-              )}
-            </li>
-          ))
         ) : (
-          sections.map((section) => (
-            <li key={section.title} className="maho-library-section">
-              <div className="maho-library-date" role="group" aria-label={`${section.title}, ${archiveCountText(section.entries.length, section.entries.length)}`}>
-                <span>{section.title}</span>
-                <span className="maho-library-date__count" data-testid={`archive-group-count-${section.title}`}>{section.entries.length}</span>
-              </div>
-              <ul aria-label={section.title} className="maho-library-section__list">
-                {section.entries.map((entry) => (
-                  <li key={entry.tab.browserId}>
-                    {renderArchiveEntry(entry)}
-                  </li>
-                ))}
-              </ul>
-            </li>
-          ))
+          <>
+            {sections.map((section) => (
+              <li key={section.title} className="maho-library-section">
+                <div className="maho-library-date" role="group" aria-label={`${section.title}, ${archiveCountText(section.entries.length, section.entries.length)}`}>
+                  <span>{section.title}</span>
+                  <span className="maho-library-date__count" data-testid={`archive-group-count-${section.title}`}>{section.entries.length}</span>
+                </div>
+                <ul aria-label={section.title} className="maho-library-section__list">
+                  {section.entries.map((entry) => (
+                    <li key={entry.tab.browserId}>
+                      {renderArchiveEntry(entry)}
+                    </li>
+                  ))}
+                </ul>
+              </li>
+            ))}
+            {remainingCount > 0 ? (
+              <li className="px-2 py-2">
+                <button
+                  type="button"
+                  className="maho-library-btn maho-library-btn--ghost w-full"
+                  data-testid="maho-library-archive-more"
+                  onClick={() => setVisibleCount((current) => Math.min(rows.length, current + LIBRARY_WINDOW_STEP))}
+                >
+                  {`Show more archived tabs (${remainingCount} remaining)`}
+                </button>
+              </li>
+            ) : null}
+          </>
         )}
       </ul>
     </div>
@@ -717,6 +774,7 @@ export function groupArchiveRows<T extends { archivedAt: number }>(
   rows: readonly T[],
   now = Date.now(),
 ): Array<{ title: string; entries: T[] }> {
+  if (rows.length === 0) return [];
   const today = new Date(now);
   const todayUtc = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
   const sections: Array<{ title: string; entries: T[] }> = [];
@@ -1355,11 +1413,20 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
       });
   };
 
+  const [visibleCount, setVisibleCount] = useState(LIBRARY_WINDOW_INITIAL);
+  useEffect(() => {
+    setVisibleCount(LIBRARY_WINDOW_INITIAL);
+  }, [query]);
   const terms = useMemo(() => searchTerms(query), [query]);
   const rows = useMemo(
     () => tree.bookmarks.filter((mark) => matchesTerms(terms, `${mark.title} ${mark.url}`)),
     [terms, tree.bookmarks],
   );
+  const visibleRows = useMemo(
+    () => (rows.length > visibleCount ? rows.slice(0, visibleCount) : rows),
+    [rows, visibleCount],
+  );
+  const remainingCount = rows.length - visibleRows.length;
 
   const virtualize = rows.length > VIRTUALIZE_THRESHOLD;
   const bookmarkVirtualizer = useVirtualizer({
@@ -1518,7 +1585,19 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
           {error}
         </div>
       ) : null}
-      <ul ref={listRef} aria-label="Bookmarks" className="maho-library-manager-list min-h-0 flex-1 overflow-y-auto">
+      <ul
+        ref={listRef}
+        aria-label="Bookmarks"
+        className="maho-library-manager-list min-h-0 flex-1 overflow-y-auto"
+        onScroll={(event) => {
+          if (virtualize && !useFallbackWindow) return;
+          if (remainingCount <= 0) return;
+          const el = event.currentTarget;
+          if (el.scrollTop + el.clientHeight >= el.scrollHeight - 200) {
+            setVisibleCount((current) => Math.min(rows.length, current + LIBRARY_WINDOW_STEP));
+          }
+        }}
+      >
         {rows.length === 0 ? (
           <li className="maho-library-empty">
             <Bookmark aria-hidden="true" />
@@ -1546,7 +1625,21 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
             </ul>
           </li>
         ) : (
-          (useFallbackWindow ? rows.slice(0, VIRTUAL_FALLBACK_LIMIT) : rows).map((mark) => renderBookmarkRow(mark))
+          <>
+            {visibleRows.map((mark) => renderBookmarkRow(mark))}
+            {remainingCount > 0 ? (
+              <li className="px-2 py-2">
+                <button
+                  type="button"
+                  className="maho-library-btn maho-library-btn--ghost w-full"
+                  data-testid="maho-library-bookmarks-more"
+                  onClick={() => setVisibleCount((current) => Math.min(rows.length, current + LIBRARY_WINDOW_STEP))}
+                >
+                  {`Show more bookmarks (${remainingCount} remaining)`}
+                </button>
+              </li>
+            ) : null}
+          </>
         )}
       </ul>
     </div>
