@@ -292,7 +292,7 @@ impl FakeBox {
         );
         let client = upstream_client().resolve("bound.test", upstream);
         let proxy = CredentialProxy::new(vec![credential], client.build().unwrap()).unwrap();
-        let (mut io, host) = tokio::io::duplex(1 << 20);
+        let (mut io, host) = tokio::io::duplex(4 * WINDOW_BYTES);
         let (reader, writer) = tokio::io::split(host);
         let spec = RunSpec {
             argv: vec!["true".into()],
@@ -364,18 +364,16 @@ async fn a_forged_open_is_refused_and_a_flood_ends_the_session() {
         );
     }
     assert_eq!(fake.open(99, "bound.test", port).await, OPENED);
-    let flood_chunks = WINDOW_BYTES / (CHUNK * 2) + 4;
-    let payload = vec![b'x'; CHUNK * 2];
+    let flood_chunks = WINDOW_BYTES / MAX_FRAME + 2;
+    let mut flood_buf = Vec::with_capacity(flood_chunks * (9 + MAX_FRAME));
+    let payload = vec![b'x'; MAX_FRAME];
     for _ in 0..flood_chunks {
-        let mut frame = Vec::with_capacity(9 + payload.len());
-        frame.push(DATA);
-        frame.extend_from_slice(&99u32.to_be_bytes());
-        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        frame.extend_from_slice(&payload);
-        if fake.io.write_all(&frame).await.is_err() {
-            break;
-        }
+        flood_buf.push(DATA);
+        flood_buf.extend_from_slice(&99u32.to_be_bytes());
+        flood_buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        flood_buf.extend_from_slice(&payload);
     }
+    let _ = fake.io.write_all(&flood_buf).await;
     let error = fake.run.await.unwrap().unwrap_err();
     assert!(error.contains("window"), "{error}");
 }
