@@ -274,7 +274,7 @@ fn checkout_read_connection(
                         db_path.display()
                     )
                 })?;
-                configure_fast_connection(&conn, true)?;
+                configure_fast_connection(&conn, read_only)?;
                 let user_version: u32 = conn
                     .query_row("PRAGMA user_version", [], |row| row.get(0))
                     .map_err(|error| format!("Failed to query PRAGMA user_version: {error}"))?;
@@ -287,8 +287,10 @@ fn checkout_read_connection(
     }
 
     let (conn, identity) = initialize_store_once(dir, read_only)?;
-    conn.pragma_update(None, "query_only", "ON")
-        .map_err(|error| format!("Failed to enable query_only: {error}"))?;
+    if read_only {
+        conn.pragma_update(None, "query_only", "ON")
+            .map_err(|error| format!("Failed to enable query_only: {error}"))?;
+    }
     Ok((identity, conn))
 }
 
@@ -400,8 +402,7 @@ where
     Ok(result)
 }
 
-/// Runs a read on a pooled warm `PRAGMA query_only = ON` connection; works on a read-only
-/// replica too.
+/// Runs a read on a pooled warm connection (`PRAGMA query_only = ON` on read-only replicas).
 pub fn lease_read<T, E, F>(dir: &Path, read_fn: F) -> Result<T, E>
 where
     E: From<String>,
@@ -823,7 +824,9 @@ mod tests {
         })
         .unwrap();
 
-        // Pooled read connections enforce PRAGMA query_only = ON.
+        // Read-only replica connections enforce PRAGMA query_only = ON.
+        let standby_marker = dir.path().join(STANDBY_MARKER_FILENAME);
+        std::fs::write(&standby_marker, b"standby\n").unwrap();
         let write_err: Result<(), String> = lease_read(dir.path(), |conn| {
             conn.execute(
                 "INSERT INTO users (user_id, email, created_at) VALUES ('u2', 'u2@test.local', 1)",
@@ -834,8 +837,9 @@ mod tests {
         });
         assert!(
             write_err.is_err(),
-            "lease_read connection must be query_only"
+            "read-only replica lease_read connection must be query_only"
         );
+        std::fs::remove_file(&standby_marker).unwrap();
 
         let handles: Vec<_> = (0..16)
             .map(|tid| {
