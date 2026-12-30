@@ -404,6 +404,8 @@ export type BrowserStore = BrowserStoreActions & {
   flushRegistryOps: () => Promise<void>;
   /** Clears `lastRegistryError`. */
   clearRegistryError: () => void;
+  /** Synchronously flushes any pending coalesced localStorage write. */
+  flushPersist: () => void;
 };
 
 export type BrowserStoreOptions = {
@@ -411,6 +413,8 @@ export type BrowserStoreOptions = {
   now?: () => number;
   createId?: (prefix: string) => string;
   initialState?: BrowserStoreState;
+  /** Coalesce localStorage writes over this window (ms). Defaults to 150ms for default localStorage and 0 for injected test Storage. */
+  persistDebounceMs?: number;
 };
 
 const SECTION_VALUES: readonly BrowserSection[] = ["favorite", "pinned", "today"];
@@ -484,13 +488,7 @@ function sortTabs(tabs: Iterable<BrowserStoreTab>): BrowserStoreTab[] {
   return [...tabs].sort((left, right) => left.order - right.order || left.browserId.localeCompare(right.browserId));
 }
 
-/**
- * Drops the fields that mirror the host's live session (navigation state, load state, a failed
- * hydration, an agent acting on the tab) before writing to disk: they describe a webview or a
- * controller that will not exist after a restart, so persisting them would restore a tab that
- * claims to be loading - or broken, or agent controlled - while it is not.
- */
-const LIVE_ONLY_TAB_KEYS = new Set<string>([
+const LIVE_ONLY_TAB_KEYS: ReadonlySet<string> = new Set([
   "loading",
   "canGoBack",
   "canGoForward",
@@ -503,63 +501,75 @@ const LIVE_ONLY_TAB_KEYS = new Set<string>([
   "hasUnsavedInput",
 ]);
 
-function persistedTabFieldsDiffer(a: BrowserStoreTab, b: BrowserStoreTab): boolean {
-  for (const key of Object.keys(a) as (keyof BrowserStoreTab)[]) {
-    if (LIVE_ONLY_TAB_KEYS.has(key)) continue;
-    if (a[key] !== b[key]) return true;
+function sameWorktreeTag(a: BrowserWorktreeTag | undefined, b: BrowserWorktreeTag | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.workspaceId === b.workspaceId && a.worktreePath === b.worktreePath && a.label === b.label;
+}
+
+function hasPersistedTabChange(prevTab: BrowserStoreTab, nextTab: BrowserStoreTab, registryMode: boolean): boolean {
+  if (prevTab === nextTab) return false;
+  if (prevTab.private && nextTab.private) return false;
+  if (prevTab.private !== nextTab.private) return true;
+  if (registryMode) {
+    return prevTab.lastActiveAt !== nextTab.lastActiveAt || !sameWorktreeTag(prevTab.worktreeTag, nextTab.worktreeTag);
   }
-  for (const key of Object.keys(b) as (keyof BrowserStoreTab)[]) {
+  const prevRec = prevTab as unknown as Record<string, unknown>;
+  const nextRec = nextTab as unknown as Record<string, unknown>;
+  for (const key in nextRec) {
     if (LIVE_ONLY_TAB_KEYS.has(key)) continue;
-    if (!(key in a) && b[key] !== undefined) return true;
+    if (!Object.is(prevRec[key], nextRec[key])) return true;
+  }
+  for (const key in prevRec) {
+    if (LIVE_ONLY_TAB_KEYS.has(key)) continue;
+    if (!(key in nextRec) && prevRec[key] !== undefined) return true;
+  }
+  return false;
+}
+
+function hasPersistedStateChange(prev: BrowserStoreState | null, next: BrowserStoreState): boolean {
+  if (prev === null) return true;
+  if (
+    prev.registryMode !== next.registryMode
+    || prev.activeSpaceId !== next.activeSpaceId
+    || prev.miniBrowserId !== next.miniBrowserId
+    || prev.activeBrowserIdBySpace !== next.activeBrowserIdBySpace
+    || prev.splitSecondaryBySpace !== next.splitSecondaryBySpace
+    || prev.focusedBrowserIdBySpace !== next.focusedBrowserIdBySpace
+    || prev.splitAttachments !== next.splitAttachments
+    || prev.mru !== next.mru
+    || prev.dismissedMediaSessionIds !== next.dismissedMediaSessionIds
+    || prev.archive !== next.archive
+  ) {
+    return true;
+  }
+  const isRegistry = next.registryMode === "registry";
+  if (!isRegistry && (prev.spaces !== next.spaces || prev.folders !== next.folders)) {
+    return true;
+  }
+  if (prev.tabs === next.tabs) return false;
+  for (const id in next.tabs) {
+    const nextTab = next.tabs[id];
+    const prevTab = prev.tabs[id];
+    if (prevTab === nextTab) continue;
+    if (!prevTab) {
+      if (!nextTab.private) return true;
+      continue;
+    }
+    if (hasPersistedTabChange(prevTab, nextTab, isRegistry)) return true;
+  }
+  for (const id in prev.tabs) {
+    if (!(id in next.tabs) && !prev.tabs[id].private) return true;
   }
   return false;
 }
 
 /**
- * Returns false when a commit only mutated ephemeral live-session fields (stripped by
- * `withoutLiveState`), private tabs, or `agentTabs`, so `commit()` can skip full-store
- * `JSON.stringify` + synchronous `localStorage.setItem`.
+ * Drops the fields that mirror the host's live session (navigation state, load state, a failed
+ * hydration, an agent acting on the tab) before writing to disk: they describe a webview or a
+ * controller that will not exist after a restart, so persisting them would restore a tab that
+ * claims to be loading - or broken, or agent controlled - while it is not.
  */
-function hasPersistedStateChanged(prev: BrowserStoreState, next: BrowserStoreState): boolean {
-  if (
-    prev.registryMode !== next.registryMode ||
-    prev.spaces !== next.spaces ||
-    prev.folders !== next.folders ||
-    prev.archive !== next.archive ||
-    prev.mru !== next.mru ||
-    prev.activeSpaceId !== next.activeSpaceId ||
-    prev.activeBrowserIdBySpace !== next.activeBrowserIdBySpace ||
-    prev.splitSecondaryBySpace !== next.splitSecondaryBySpace ||
-    prev.focusedBrowserIdBySpace !== next.focusedBrowserIdBySpace ||
-    prev.miniBrowserId !== next.miniBrowserId ||
-    prev.splitAttachments !== next.splitAttachments ||
-    prev.dismissedMediaSessionIds !== next.dismissedMediaSessionIds
-  ) {
-    return true;
-  }
-  if (prev.tabs === next.tabs) return false;
-  let nextCount = 0;
-  for (const id in next.tabs) {
-    nextCount += 1;
-    const nextTab = next.tabs[id];
-    const prevTab = prev.tabs[id];
-    if (nextTab === prevTab) continue;
-    if (!prevTab) {
-      if (!nextTab.private) return true;
-      continue;
-    }
-    if (prevTab.private && nextTab.private) continue;
-    if (prevTab.private !== nextTab.private) return true;
-    if (persistedTabFieldsDiffer(prevTab, nextTab)) return true;
-  }
-  if (Object.keys(prev.tabs).length !== nextCount) {
-    for (const id in prev.tabs) {
-      if (!(id in next.tabs) && !prev.tabs[id].private) return true;
-    }
-  }
-  return false;
-}
-
 function withoutLiveState(tab: BrowserStoreTab): BrowserStoreTab {
   const persisted: BrowserStoreTab = { ...tab };
   delete persisted.loading;
@@ -1092,9 +1102,13 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
     return state;
   }
 
+  const persistDebounceMs = options.persistDebounceMs ?? (options.storage === undefined ? 150 : 0);
+  let pendingPersistState: BrowserStoreState | null = null;
+  let persistTimer: ReturnType<typeof setTimeout> | null = null;
+  let unloadListenersAttached = false;
   let lastPersistedJson: string | null = null;
 
-  function persist(next: BrowserStoreState): void {
+  function persistNow(next: BrowserStoreState): void {
     const storage = resolveStorage();
     if (!storage) return;
     try {
@@ -1107,12 +1121,52 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
     }
   }
 
+  function flushPersist(): void {
+    if (persistTimer !== null) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    if (pendingPersistState !== null) {
+      const toWrite = pendingPersistState;
+      pendingPersistState = null;
+      persistNow(toWrite);
+    }
+  }
+
+  function attachUnloadFlushOnce(): void {
+    if (unloadListenersAttached || typeof window === "undefined") return;
+    unloadListenersAttached = true;
+    window.addEventListener("beforeunload", flushPersist);
+    window.addEventListener("pagehide", flushPersist);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "hidden") flushPersist();
+      });
+    }
+  }
+
+  function schedulePersist(next: BrowserStoreState): void {
+    if (persistDebounceMs <= 0) {
+      pendingPersistState = null;
+      persistNow(next);
+      return;
+    }
+    pendingPersistState = next;
+    attachUnloadFlushOnce();
+    if (persistTimer === null) {
+      persistTimer = setTimeout(() => {
+        persistTimer = null;
+        flushPersist();
+      }, persistDebounceMs);
+    }
+  }
+
   function commit(next: BrowserStoreState): void {
     if (next === state) return;
     const prev = state;
     state = next;
-    if (prev === null || hasPersistedStateChanged(prev, next)) {
-      persist(next);
+    if (hasPersistedStateChange(prev, next)) {
+      schedulePersist(next);
     }
     for (const listener of listeners) listener(next);
   }
@@ -3107,6 +3161,7 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
     remapLocalIds,
     flushRegistryOps,
     clearRegistryError,
+    flushPersist,
     reset() {
       registryBridge = null;
       registryRevision = undefined;
@@ -3116,17 +3171,93 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
       locallyClosedTabIds.clear();
       restoredLocalTabMeta = {};
       commit(createDefaultBrowserState());
+      flushPersist();
     },
   };
 }
 
+export function shallowArrayEqual<T>(a: readonly T[], b: readonly T[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (!Object.is(a[i], b[i])) return false;
+  }
+  return true;
+}
+
+export function shallowObjectEqual<T extends Record<string, unknown>>(a: T, b: T): boolean {
+  if (a === b) return true;
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (let i = 0; i < aKeys.length; i += 1) {
+    const key = aKeys[i]!;
+    if (!Object.prototype.hasOwnProperty.call(b, key) || !Object.is(a[key], b[key])) return false;
+  }
+  return true;
+}
+
+const DEFAULT_PROFILE_LIST: BrowserSharedProfile[] = [
+  { id: DEFAULT_PROFILE_ID, name: DEFAULT_PROFILE_NAME, order: 0, rank: "" },
+];
+const EMPTY_FOLDERS: BrowserFolder[] = [];
+const EMPTY_TABS: BrowserStoreTab[] = [];
+const EMPTY_AGENT_TABS: readonly BrowserAgentTab[] = [];
+
+const profileListCache = new WeakMap<Record<string, BrowserSharedProfile>, BrowserSharedProfile[]>();
+const spaceListCache = new WeakMap<Record<string, BrowserSpace>, BrowserSpace[]>();
+const foldersBySpaceCache = new WeakMap<Record<string, BrowserFolder>, Map<string, BrowserFolder[]>>();
+
+type TabsSectionIndex = {
+  favorites: BrowserStoreTab[];
+  favoritesSorted: boolean;
+  byGroup: Map<string, BrowserStoreTab[]>;
+  sortedGroups: Set<string>;
+};
+
+const tabsIndexCache = new WeakMap<Record<string, BrowserStoreTab>, TabsSectionIndex>();
+const mruTabsCache = new WeakMap<Record<string, BrowserStoreTab>, WeakMap<readonly string[], BrowserStoreTab[]>>();
+
+function getTabsIndex(tabs: Record<string, BrowserStoreTab>): TabsSectionIndex {
+  let index = tabsIndexCache.get(tabs);
+  if (index) return index;
+  const favorites: BrowserStoreTab[] = [];
+  const byGroup = new Map<string, BrowserStoreTab[]>();
+  for (const id in tabs) {
+    const tab = tabs[id];
+    if (tab.section === "favorite") {
+      favorites.push(tab);
+    }
+    const key = groupKey(tab.spaceId, tab.section, tab.section === "pinned" ? tab.folderId : undefined);
+    let bucket = byGroup.get(key);
+    if (!bucket) {
+      bucket = [];
+      byGroup.set(key, bucket);
+    }
+    bucket.push(tab);
+  }
+  index = {
+    favorites,
+    favoritesSorted: false,
+    byGroup,
+    sortedGroups: new Set<string>(),
+  };
+  tabsIndexCache.set(tabs, index);
+  return index;
+}
+
 export function selectProfileList(state: BrowserStoreState): BrowserSharedProfile[] {
-  if (!state.profiles) return [{ id: DEFAULT_PROFILE_ID, name: DEFAULT_PROFILE_NAME, order: 0, rank: "" }];
-  return sortProfiles(state.profiles);
+  if (!state.profiles) return DEFAULT_PROFILE_LIST;
+  let cached = profileListCache.get(state.profiles);
+  if (!cached) {
+    cached = sortProfiles(state.profiles);
+    profileListCache.set(state.profiles, cached);
+  }
+  return cached;
 }
 
 export function selectAgentTabs(state: BrowserStoreState): readonly BrowserAgentTab[] {
-  return state.agentTabs ?? [];
+  return state.agentTabs ?? EMPTY_AGENT_TABS;
 }
 
 export function resolveTabByAnyId(state: BrowserStoreState, id: string): BrowserStoreTab | undefined {
@@ -3135,17 +3266,12 @@ export function resolveTabByAnyId(state: BrowserStoreState, id: string): Browser
 }
 
 export function selectSpaceList(state: BrowserStoreState): BrowserSpace[] {
-  return sortSpaces(state.spaces);
-}
-
-function shallowArrayEqual(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  if (!Array.isArray(a) || !Array.isArray(b)) return false;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    if (!Object.is(a[i], b[i])) return false;
+  let cached = spaceListCache.get(state.spaces);
+  if (!cached) {
+    cached = sortSpaces(state.spaces);
+    spaceListCache.set(state.spaces, cached);
   }
-  return true;
+  return cached;
 }
 
 const SELECTOR_CACHE_MAX_KEYS = 64;
@@ -3167,37 +3293,79 @@ export function selectTabsInSection(
   section: BrowserSection,
   folderId?: string,
 ): BrowserStoreTab[] {
-  return stabilizeTabArray(
-    `section:${spaceId}:${section}:${folderId ?? ""}`,
-    tabsInGroup(state, spaceId, section, folderId),
-  );
+  const index = getTabsIndex(state.tabs);
+  const key = groupKey(spaceId, section, section === "pinned" ? folderId : undefined);
+  const bucket = index.byGroup.get(key);
+  if (!bucket || bucket.length === 0) return EMPTY_TABS;
+  if (!index.sortedGroups.has(key)) {
+    const sorted = stabilizeTabArray(`section:${key}`, sortTabs(bucket));
+    index.byGroup.set(key, sorted);
+    index.sortedGroups.add(key);
+    return sorted;
+  }
+  return bucket;
 }
 
 export function selectFavoriteTabs(state: BrowserStoreState): BrowserStoreTab[] {
-  return stabilizeTabArray(
-    "favorite",
-    sortTabs(Object.values(state.tabs).filter((tab) => tab.section === "favorite")),
-  );
+  const index = getTabsIndex(state.tabs);
+  if (index.favorites.length === 0) return EMPTY_TABS;
+  if (!index.favoritesSorted) {
+    index.favorites = stabilizeTabArray("favorite", sortTabs(index.favorites));
+    index.favoritesSorted = true;
+  }
+  return index.favorites;
 }
 
 export function selectPinnedTabs(state: BrowserStoreState, spaceId: string = state.activeSpaceId): BrowserStoreTab[] {
-  return stabilizeTabArray(`pinned:${spaceId}`, tabsInGroup(state, spaceId, "pinned", undefined));
+  return selectTabsInSection(state, spaceId, "pinned", undefined);
 }
 
 export function selectTodayTabs(state: BrowserStoreState, spaceId: string = state.activeSpaceId): BrowserStoreTab[] {
-  return stabilizeTabArray(`today:${spaceId}`, tabsInGroup(state, spaceId, "today", undefined));
+  return selectTabsInSection(state, spaceId, "today", undefined);
 }
 
 export function selectFolders(state: BrowserStoreState, spaceId: string = state.activeSpaceId): BrowserFolder[] {
-  return sortFolders(state.folders).filter((folder) => folder.spaceId === spaceId);
+  let bySpace = foldersBySpaceCache.get(state.folders);
+  if (!bySpace) {
+    bySpace = new Map<string, BrowserFolder[]>();
+    for (const folder of sortFolders(state.folders)) {
+      let bucket = bySpace.get(folder.spaceId);
+      if (!bucket) {
+        bucket = [];
+        bySpace.set(folder.spaceId, bucket);
+      }
+      bucket.push(folder);
+    }
+    foldersBySpaceCache.set(state.folders, bySpace);
+  }
+  return bySpace.get(spaceId) ?? EMPTY_FOLDERS;
 }
 
 export function selectMruTabs(state: BrowserStoreState): BrowserStoreTab[] {
-  const recent = state.mru.flatMap((browserId) => (state.tabs[browserId] ? [state.tabs[browserId]] : []));
-  const used = new Set(state.mru);
-  const next = [...recent, ...Object.values(state.tabs).filter((tab) => !used.has(tab.browserId))
-    .sort((left, right) => right.lastActiveAt - left.lastActiveAt || left.order - right.order)];
-  return stabilizeTabArray("mru", next);
+  let byMru = mruTabsCache.get(state.tabs);
+  if (!byMru) {
+    byMru = new WeakMap<readonly string[], BrowserStoreTab[]>();
+    mruTabsCache.set(state.tabs, byMru);
+  }
+  let cached = byMru.get(state.mru);
+  if (cached) return cached;
+  const recent: BrowserStoreTab[] = [];
+  const used = new Set<string>();
+  for (let i = 0; i < state.mru.length; i += 1) {
+    const browserId = state.mru[i]!;
+    if (used.has(browserId)) continue;
+    used.add(browserId);
+    const tab = state.tabs[browserId];
+    if (tab) recent.push(tab);
+  }
+  const rest: BrowserStoreTab[] = [];
+  for (const id in state.tabs) {
+    if (!used.has(id)) rest.push(state.tabs[id]);
+  }
+  rest.sort((left, right) => right.lastActiveAt - left.lastActiveAt || left.order - right.order);
+  cached = recent.length === 0 ? rest : rest.length === 0 ? recent : [...recent, ...rest];
+  byMru.set(state.mru, cached);
+  return cached;
 }
 
 export function selectActiveBrowserId(state: BrowserStoreState, spaceId: string = state.activeSpaceId): string | null {
@@ -3240,20 +3408,31 @@ export const browserStore = createBrowserStore();
 export function useBrowserStore<T = BrowserStoreState>(
   selector: (state: BrowserStoreState) => T = (state) => state as unknown as T,
   store: BrowserStore = browserStore,
+  isEqual: (a: T, b: T) => boolean = Object.is,
 ): T {
   const selectorRef = useRef(selector);
   selectorRef.current = selector;
-  const cacheRef = useRef<{ state: BrowserStoreState; value: T } | null>(null);
+  const isEqualRef = useRef(isEqual);
+  isEqualRef.current = isEqual;
+  // Track render epochs so prop/state-driven re-renders re-evaluate inline selectors that
+  // close over local props/state, while repeated getSnapshot() calls within the same render
+  // (or store commits that leave the selected slice equal) return the cached reference.
+  const renderEpochRef = useRef(0);
+  renderEpochRef.current += 1;
+  const cacheRef = useRef<{ store: BrowserStore; state: BrowserStoreState; epoch: number; value: T } | null>(null);
   const getSnapshot = useCallback(() => {
     const current = store.getState();
+    const epoch = renderEpochRef.current;
     const cached = cacheRef.current;
-    if (cached && cached.state === current) return cached.value;
-    const value = selectorRef.current(current);
-    if (cached && shallowArrayEqual(cached.value, value)) {
-      cacheRef.current = { state: current, value: cached.value };
+    if (cached && cached.store === store && cached.state === current && cached.epoch === epoch) {
       return cached.value;
     }
-    cacheRef.current = { state: current, value };
+    const value = selectorRef.current(current);
+    if (cached && cached.store === store && isEqualRef.current(cached.value, value)) {
+      cacheRef.current = { store, state: current, epoch, value: cached.value };
+      return cached.value;
+    }
+    cacheRef.current = { store, state: current, epoch, value };
     return value;
   }, [store]);
   return useSyncExternalStore(store.subscribe, getSnapshot, getSnapshot);

@@ -25,6 +25,7 @@ import {
   selectPinnedTabs,
   selectSpaceList,
   selectTabsInSection,
+  shallowArrayEqual,
   useBrowserStore,
   type BrowserFolder,
   type BrowserStore,
@@ -143,14 +144,12 @@ export function MahoSpaceHeader({ store = browserStore, space }: { store?: Brows
   );
 }
 
-const EMPTY_TABS: ReturnType<typeof selectTabsInSection> = [];
-
 const FolderRow = memo(function FolderRow({
   folder,
   store,
   collapsed,
   onToggleCollapsed,
-  tabs,
+  targetSpaceId,
   selectedBrowserId,
   onActivateTab,
   onCloseTab,
@@ -165,7 +164,7 @@ const FolderRow = memo(function FolderRow({
   store: BrowserStore;
   collapsed: boolean;
   onToggleCollapsed: (folderId: string) => void;
-  tabs: ReturnType<typeof selectTabsInSection>;
+  targetSpaceId: string;
   selectedBrowserId: string | null;
   onActivateTab: (browserId: string) => void;
   onCloseTab: (browserId: string) => void;
@@ -176,6 +175,11 @@ const FolderRow = memo(function FolderRow({
   onViewLiveOnMachine?: (browserId: string, offer: LiveViewOffer) => void;
   syncedTabActions?: SyncedTabActions;
 }) {
+  const tabs = useBrowserStore(
+    (snapshot) => selectTabsInSection(snapshot, targetSpaceId, "pinned", folder.id),
+    store,
+    shallowArrayEqual,
+  );
   const [renaming, setRenaming] = useState(false);
   const [draftName, setDraftName] = useState(folder.name);
   const menuAbortRef = useRef<AbortController | null>(null);
@@ -330,39 +334,28 @@ export function MahoPinnedSection({
   onViewLiveOnMachine,
   syncedTabActions,
 }: MahoPinnedSectionProps) {
-  const state = useBrowserStore((snapshot) => snapshot, store);
-  const targetSpaceId = spaceId ?? state.activeSpaceId;
-  const spaces = useMemo(() => selectSpaceList(state), [state]);
+  const activeSpaceId = useBrowserStore((snapshot) => snapshot.activeSpaceId, store);
+  const localMachineId = useBrowserStore((snapshot) => snapshot.localMachineId, store);
+  const targetSpaceId = spaceId ?? activeSpaceId;
+  const spaces = useBrowserStore(selectSpaceList, store, shallowArrayEqual);
   const space = useMemo(
     () => spaces.find((candidate) => candidate.id === targetSpaceId) ?? spaces[0],
     [spaces, targetSpaceId],
   );
-  const folders = useMemo(
-    () => selectFolders(state, targetSpaceId).filter((folder) => folder.parentId === undefined),
-    [state, targetSpaceId],
+  const folders = useBrowserStore(
+    (snapshot) => selectFolders(snapshot, targetSpaceId).filter((folder) => folder.parentId === undefined),
+    store,
+    shallowArrayEqual,
   );
-  const pinnedTabs = useMemo(
-    () => selectPinnedTabs(state, targetSpaceId),
-    [state, targetSpaceId],
+  const pinnedTabs = useBrowserStore(
+    (snapshot) => selectPinnedTabs(snapshot, targetSpaceId),
+    store,
+    shallowArrayEqual,
   );
-  // Single O(T) pass bucketing pinned tabs by folderId instead of O(F*T) selectTabsInSection per folder.
-  const tabsByFolder = useMemo(() => {
-    const map = new Map<string, ReturnType<typeof selectTabsInSection>>();
-    for (const tab of Object.values(state.tabs)) {
-      if (tab.section !== "pinned" || tab.spaceId !== targetSpaceId || !tab.folderId) continue;
-      let bucket = map.get(tab.folderId);
-      if (!bucket) {
-        bucket = [];
-        map.set(tab.folderId, bucket);
-      }
-      bucket.push(tab);
-    }
-    for (const bucket of map.values()) {
-      if (bucket.length > 1) bucket.sort((a, b) => a.order - b.order);
-    }
-    return map;
-  }, [state.tabs, targetSpaceId]);
-  const selectedBrowserId = activeBrowserId ?? selectActiveBrowserId(state, targetSpaceId);
+  const selectedBrowserId = useBrowserStore(
+    (snapshot) => activeBrowserId ?? selectActiveBrowserId(snapshot, targetSpaceId),
+    store,
+  );
   const [collapsedFolders, setCollapsedFolders] = useState<Readonly<Record<string, boolean>>>({});
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
@@ -455,7 +448,7 @@ export function MahoPinnedSection({
               onClose={handleClose}
               onOpenBesideTerminal={onOpenBesideTerminal}
               localWorkspaceKeys={localWorkspaceKeys}
-              remoteLiveTab={findRemoteLiveTabForTab(tab, remoteLiveTabsByTabId, state.localMachineId)}
+              remoteLiveTab={findRemoteLiveTabForTab(tab, remoteLiveTabsByTabId, localMachineId)}
               onViewLiveOnMachine={onViewLiveOnMachine}
               syncedTabActions={syncedTabActions}
             />
@@ -468,12 +461,12 @@ export function MahoPinnedSection({
             store={store}
             collapsed={collapsedFolders[folder.id] === true}
             onToggleCollapsed={handleToggleCollapsed}
-            tabs={tabsByFolder.get(folder.id) ?? EMPTY_TABS}
+            targetSpaceId={targetSpaceId}
             selectedBrowserId={selectedBrowserId}
             onActivateTab={activate}
             onCloseTab={handleClose}
             onOpenBesideTerminal={onOpenBesideTerminal}
-            localMachineId={state.localMachineId}
+            localMachineId={localMachineId}
             localWorkspaceKeys={localWorkspaceKeys}
             remoteLiveTabsByTabId={remoteLiveTabsByTabId}
             onViewLiveOnMachine={onViewLiveOnMachine}

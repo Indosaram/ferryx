@@ -114,33 +114,166 @@ export function clearBrowserHistory(storage: Storage | null = historyStorage()):
   }
 }
 
+const BROWSER_SCROLL_DEBOUNCE_MS = 150;
+
+type ScrollCacheEntry = {
+  map: Map<string, BrowserScrollPosition>;
+  lastRaw: string | null;
+  dirty: boolean;
+  timer: ReturnType<typeof setTimeout> | null;
+};
+
+const scrollCaches = new WeakMap<Storage, ScrollCacheEntry>();
+const pendingScrollStorages = new Set<Storage>();
+let scrollListenersAttached = false;
+
+function isDefaultBrowserStorage(storage: Storage): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return storage === window.localStorage;
+  } catch {
+    return false;
+  }
+}
+
+function hydrateScrollMap(raw: string | null): Map<string, BrowserScrollPosition> {
+  const map = new Map<string, BrowserScrollPosition>();
+  if (!raw) return map;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return map;
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (
+        value
+        && typeof value === "object"
+        && typeof (value as BrowserScrollPosition).x === "number"
+        && typeof (value as BrowserScrollPosition).y === "number"
+      ) {
+        const pos = value as BrowserScrollPosition;
+        map.set(key, {
+          x: Math.max(0, Math.round(Number.isFinite(pos.x) ? pos.x : 0)),
+          y: Math.max(0, Math.round(Number.isFinite(pos.y) ? pos.y : 0)),
+        });
+      }
+    }
+  } catch {
+    // Ignore malformed stored payloads.
+  }
+  return map;
+}
+
+function serializeScrollMap(map: Map<string, BrowserScrollPosition>): string {
+  const out: Record<string, BrowserScrollPosition> = {};
+  for (const [key, value] of map.entries()) {
+    out[key] = value;
+  }
+  return JSON.stringify(out);
+}
+
+function getOrLoadScrollEntry(storage: Storage): ScrollCacheEntry {
+  const cached = scrollCaches.get(storage);
+  if (cached) {
+    if (cached.dirty) return cached;
+    const raw = storage.getItem(BROWSER_SCROLL_STORAGE_KEY);
+    if (raw === cached.lastRaw) return cached;
+    cached.map = hydrateScrollMap(raw);
+    cached.lastRaw = raw;
+    return cached;
+  }
+  const raw = storage.getItem(BROWSER_SCROLL_STORAGE_KEY);
+  const entry: ScrollCacheEntry = {
+    map: hydrateScrollMap(raw),
+    lastRaw: raw,
+    dirty: false,
+    timer: null,
+  };
+  scrollCaches.set(storage, entry);
+  return entry;
+}
+
+function flushAllPendingScrolls(): void {
+  for (const storage of [...pendingScrollStorages]) {
+    flushBrowserScroll(storage);
+  }
+}
+
+function attachScrollListenersOnce(): void {
+  if (scrollListenersAttached || typeof window === "undefined") return;
+  scrollListenersAttached = true;
+  window.addEventListener("pagehide", flushAllPendingScrolls);
+  window.addEventListener("beforeunload", flushAllPendingScrolls);
+  window.addEventListener("storage", (event: StorageEvent) => {
+    if (event.key !== null && event.key !== BROWSER_SCROLL_STORAGE_KEY) return;
+    const def = historyStorage();
+    if (!def) return;
+    const cached = scrollCaches.get(def);
+    if (cached?.timer !== null && cached?.timer !== undefined) {
+      clearTimeout(cached.timer);
+    }
+    pendingScrollStorages.delete(def);
+    scrollCaches.delete(def);
+  });
+}
+
+export function flushBrowserScroll(storage: Storage | null = historyStorage()): void {
+  if (!storage) return;
+  const entry = scrollCaches.get(storage);
+  if (!entry) return;
+  if (entry.timer !== null) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+  if (!entry.dirty) return;
+  entry.dirty = false;
+  pendingScrollStorages.delete(storage);
+  try {
+    const serialized = serializeScrollMap(entry.map);
+    storage.setItem(BROWSER_SCROLL_STORAGE_KEY, serialized);
+    entry.lastRaw = serialized;
+  } catch {
+    // Ignore disabled storage and quota failures.
+  }
+}
+
 export function recordBrowserScroll(
   browserId: string,
   url: string,
   position: BrowserScrollPosition,
   storage: Storage | null = historyStorage(),
+  options?: { debounceMs?: number },
 ): void {
-  if (!browserId || !url || !isSupportedHistoryUrl(url)) return;
+  if (!browserId || !url || !isSupportedHistoryUrl(url) || !storage) return;
   const cleanPos: BrowserScrollPosition = {
     x: Math.max(0, Math.round(Number.isFinite(position.x) ? position.x : 0)),
     y: Math.max(0, Math.round(Number.isFinite(position.y) ? position.y : 0)),
   };
   try {
-    const raw = storage?.getItem(BROWSER_SCROLL_STORAGE_KEY);
-    const map: Record<string, BrowserScrollPosition> = raw ? JSON.parse(raw) : {};
-    // Delete-then-set moves the written keys to the end of insertion order, so the oldest
-    // keys come first and eviction is least-recently-written.
+    const entry = getOrLoadScrollEntry(storage);
+    // Delete-then-set moves the written keys to the end of Map insertion order, so the oldest
+    // keys come first and eviction is O(1) least-recently-written.
     for (const key of [`${browserId}:${url}`, url]) {
-      delete map[key];
-      map[key] = cleanPos;
+      entry.map.delete(key);
+      entry.map.set(key, cleanPos);
     }
-    const keys = Object.keys(map);
-    let evict = 0;
-    while (keys.length - evict > BROWSER_SCROLL_LIMIT) {
-      delete map[keys[evict]];
-      evict += 1;
+    while (entry.map.size > BROWSER_SCROLL_LIMIT) {
+      const oldest = entry.map.keys().next().value;
+      if (oldest === undefined) break;
+      entry.map.delete(oldest);
     }
-    storage?.setItem(BROWSER_SCROLL_STORAGE_KEY, JSON.stringify(map));
+    const debounceMs = options?.debounceMs ?? (isDefaultBrowserStorage(storage) ? BROWSER_SCROLL_DEBOUNCE_MS : 0);
+    entry.dirty = true;
+    if (debounceMs <= 0) {
+      flushBrowserScroll(storage);
+      return;
+    }
+    pendingScrollStorages.add(storage);
+    attachScrollListenersOnce();
+    if (entry.timer === null) {
+      entry.timer = setTimeout(() => {
+        entry.timer = null;
+        flushBrowserScroll(storage);
+      }, debounceMs);
+    }
   } catch {
     // Ignore disabled storage and quota failures.
   }
@@ -151,17 +284,12 @@ export function getBrowserScroll(
   url: string,
   storage: Storage | null = historyStorage(),
 ): BrowserScrollPosition | null {
-  if (!url) return null;
+  if (!url || !storage) return null;
   try {
-    const raw = storage?.getItem(BROWSER_SCROLL_STORAGE_KEY);
-    if (!raw) return null;
-    const map: Record<string, BrowserScrollPosition> = JSON.parse(raw);
-    const found = map[`${browserId}:${url}`] ?? map[url];
-    if (found && typeof found.x === "number" && typeof found.y === "number") {
-      return {
-        x: Math.max(0, Math.round(Number.isFinite(found.x) ? found.x : 0)),
-        y: Math.max(0, Math.round(Number.isFinite(found.y) ? found.y : 0)),
-      };
+    const entry = getOrLoadScrollEntry(storage);
+    const found = entry.map.get(`${browserId}:${url}`) ?? entry.map.get(url);
+    if (found) {
+      return { x: found.x, y: found.y };
     }
   } catch {
     // Ignore disabled storage or parse failures.
@@ -170,6 +298,14 @@ export function getBrowserScroll(
 }
 
 export function clearBrowserScroll(storage: Storage | null = historyStorage()): void {
+  if (storage) {
+    const cached = scrollCaches.get(storage);
+    if (cached?.timer !== null && cached?.timer !== undefined) {
+      clearTimeout(cached.timer);
+    }
+    pendingScrollStorages.delete(storage);
+    scrollCaches.delete(storage);
+  }
   try {
     storage?.removeItem(BROWSER_SCROLL_STORAGE_KEY);
   } catch {

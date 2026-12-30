@@ -253,17 +253,34 @@ export function BrowserModeCanvas({
   onCloseRemotelyClosed,
   renderRemoteBrowserPane,
 }: BrowserModeCanvasProps) {
-  const state = useBrowserStore((snapshot) => snapshot, store);
-  const targetSpaceId = spaceId ?? state.activeSpaceId;
-  const activeBrowserId = state.activeBrowserIdBySpace[targetSpaceId] ?? null;
-  const activeTab = activeBrowserId ? state.tabs[activeBrowserId] ?? null : null;
-  const spaceTabs = useMemo(
-    () => Object.values(state.tabs).filter((tab) => tab.spaceId === targetSpaceId),
-    [state.tabs, targetSpaceId],
+  const activeSpaceId = useBrowserStore((snapshot) => snapshot.activeSpaceId, store);
+  const targetSpaceId = spaceId ?? activeSpaceId;
+  const activeTab = useBrowserStore(
+    (snapshot) => {
+      const id = snapshot.activeBrowserIdBySpace[targetSpaceId] ?? null;
+      return id ? snapshot.tabs[id] ?? null : null;
+    },
+    store,
   );
-  const mruTabs = useMemo(() => tabsInMruOrder(state, targetSpaceId), [state, targetSpaceId]);
+  const miniBrowserId = useBrowserStore((snapshot) => snapshot.miniBrowserId, store);
+  const hasLiveSpaceTab = useBrowserStore(
+    (snapshot) => {
+      const id = snapshot.activeBrowserIdBySpace[targetSpaceId] ?? null;
+      if (id && snapshot.tabs[id]) return true;
+      for (const tabId in snapshot.tabs) {
+        const tab = snapshot.tabs[tabId];
+        if (tab.spaceId === targetSpaceId && tab.browserId !== snapshot.miniBrowserId && tab.state !== "asleep") {
+          return true;
+        }
+      }
+      return false;
+    },
+    store,
+  );
   const themeBase = useMahoThemeBase(scheme);
-  const activeSpace = state.spaces[targetSpaceId];
+  const activeSpace = useBrowserStore((snapshot) => snapshot.spaces[targetSpaceId], store);
+  const localMachineId = useBrowserStore((snapshot) => snapshot.localMachineId, store);
+  const deviceNames = useBrowserStore((snapshot) => snapshot.deviceNames, store);
   const spaceColor = activeSpace?.color;
   const paletteStyle = useMemo(
     () => (spaceColor ? (spacePaletteStyle(spaceColor, scheme, themeBase) as CSSProperties) : undefined),
@@ -290,9 +307,17 @@ export function BrowserModeCanvas({
   // split and could take the pointer from the drag.
   const [dividerDragging, setDividerDragging] = useState(false);
 
-  const secondaryBrowserId = selectSplitSecondaryId(state, targetSpaceId);
-  const focusedBrowserId = selectFocusedBrowserId(state, targetSpaceId);
-  const secondaryTab = secondaryBrowserId ? state.tabs[secondaryBrowserId] ?? null : null;
+  const focusedBrowserId = useBrowserStore(
+    (snapshot) => selectFocusedBrowserId(snapshot, targetSpaceId),
+    store,
+  );
+  const secondaryTab = useBrowserStore(
+    (snapshot) => {
+      const id = selectSplitSecondaryId(snapshot, targetSpaceId);
+      return id ? snapshot.tabs[id] ?? null : null;
+    },
+    store,
+  );
   const secondaryPane = secondaryTab && secondaryTab.spaceId === targetSpaceId && secondaryTab.browserId !== activeTab?.browserId
     ? secondaryTab
     : null;
@@ -337,16 +362,18 @@ export function BrowserModeCanvas({
   // tab instead of leaving the canvas blank. Asleep synced tabs are NEVER auto-claimed (receiving
   // synced tabs must never create sessions without explicit user selection).
   useEffect(() => {
-    if (!active || activeTab) return;
+    if (!active || activeTab || !hasLiveSpaceTab) return;
     // The mini page is on its own card; it must not be mounted here as well.
-    const next = mruTabs.find((tab) => tab.browserId !== state.miniBrowserId && tab.state !== "asleep");
+    const next = tabsInMruOrder(store.getState(), targetSpaceId).find(
+      (tab) => tab.browserId !== miniBrowserId && tab.state !== "asleep",
+    );
     if (!next) return;
     store.touch(next.browserId);
-  }, [active, activeTab, mruTabs, state.miniBrowserId, store]);
+  }, [active, activeTab, hasLiveSpaceTab, miniBrowserId, store, targetSpaceId]);
 
-  const splitCandidate = useMemo(
-    () => selectSplitCandidate(state, targetSpaceId),
-    [state, targetSpaceId],
+  const splitCandidate = useBrowserStore(
+    (snapshot) => selectSplitCandidate(snapshot, targetSpaceId),
+    store,
   );
 
   const applyRatio = useCallback((next: number) => {
@@ -517,7 +544,7 @@ export function BrowserModeCanvas({
 
   // The mini page has its own card, and sleeping synced tabs wait for user selection,
   // so a Space with no active tab and only sleeping/mini tabs renders the empty state.
-  if (!activeTab && spaceTabs.every((tab) => tab.browserId === state.miniBrowserId || tab.state === "asleep")) {
+  if (!activeTab && !hasLiveSpaceTab) {
     return (
       <section
         data-testid="browser-mode-canvas"
@@ -643,7 +670,7 @@ export function BrowserModeCanvas({
             const isFocused = pane.tab.browserId === focusedBrowserId;
             const hydrationError = pane.tab.hydrationError;
             const errorDetail = hydrationError ? browserErrorText(hydrationError) : null;
-            const remoteLiveTab = findRemoteLiveTabForTab(pane.tab, remoteLiveTabsByTabId, state.localMachineId);
+            const remoteLiveTab = findRemoteLiveTabForTab(pane.tab, remoteLiveTabsByTabId, localMachineId);
             const originHost = pane.tab.originMachineId
               ? pairedHosts?.find(
                   (host) => host.machineId === pane.tab.originMachineId || host.hostId === pane.tab.originMachineId,
@@ -651,13 +678,13 @@ export function BrowserModeCanvas({
               : undefined;
             const strategy = resolveSyncedTabOpenStrategy({
               tab: pane.tab,
-              localMachineId: state.localMachineId,
+              localMachineId,
               remoteLiveTab,
               originMachineOnline: originHost ? originHost.online : undefined,
               originMachineName:
                 originHost?.displayName
                 ?? originHost?.name
-                ?? (pane.tab.originMachineId ? state.deviceNames?.[pane.tab.originMachineId] : undefined),
+                ?? (pane.tab.originMachineId ? deviceNames?.[pane.tab.originMachineId] : undefined),
               originHostId: originHost?.hostId,
             });
             const explicitLiveView = liveViewByTabId?.[pane.tab.browserId] ?? null;

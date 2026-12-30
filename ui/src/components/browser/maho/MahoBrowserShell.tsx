@@ -105,9 +105,11 @@ import {
   selectSplitSecondaryId,
   selectTabsInSection,
   selectTodayTabs,
+  shallowArrayEqual,
   useBrowserStore,
   type BrowserAgentTab,
   type BrowserStore,
+  type BrowserStoreTab,
 } from "../../../state/browserStore";
 import {
   registerPendingBrowserScrollRestore,
@@ -477,6 +479,8 @@ export type MahoBrowserShellElements = {
   overlays: ReactNode;
 };
 
+const EMPTY_SHELL_TABS: BrowserStoreTab[] = [];
+
 /**
  * One instance owns every Browser-mode surface's state and returns the pieces as elements, so
  * the shell can keep its existing row order (rail, drawer, workspace, canvas) without either
@@ -497,7 +501,19 @@ export function useMahoBrowserShell({
 }: MahoBrowserShellOptions): MahoBrowserShellElements {
   const onSessionClosedRef = useRef(onSessionClosed);
   onSessionClosedRef.current = onSessionClosed;
-  const state = useBrowserStore((snapshot) => snapshot, store);
+  const activeSpaceId = useBrowserStore((snapshot) => snapshot.activeSpaceId, store);
+  const miniBrowserId = useBrowserStore((snapshot) => snapshot.miniBrowserId, store);
+  const spaceColor = useBrowserStore((snapshot) => snapshot.spaces[snapshot.activeSpaceId]?.color, store);
+  const focusedBrowserId = useBrowserStore((snapshot) => selectFocusedBrowserId(snapshot), store);
+  const focusedTab = useBrowserStore(
+    (snapshot) => {
+      const id = selectFocusedBrowserId(snapshot);
+      return id ? snapshot.tabs[id] ?? null : null;
+    },
+    store,
+  );
+  const splitSecondaryId = useBrowserStore((snapshot) => selectSplitSecondaryId(snapshot), store);
+  const splitCandidate = useBrowserStore((snapshot) => selectSplitCandidate(snapshot), store);
   const remoteHostState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
   const pairedHosts = useMemo(() => selectHostList(remoteHostState), [remoteHostState]);
   const onlineMachineHostsKey = useMemo(
@@ -540,26 +556,26 @@ export function useMahoBrowserShell({
 
   // Drop explicit live-view overrides whose tab closed or whose remote host went offline.
   useEffect(() => {
-    setLiveViewByTabId((prev) => {
-      const entries = Object.entries(prev);
-      if (entries.length === 0) return prev;
-      let changed = false;
-      const next: Record<string, LiveViewOffer> = {};
-      for (const [browserId, offer] of entries) {
-        const host = remoteHostState.hosts[offer.hostId];
-        if (!state.tabs[browserId] || (host && !host.online)) {
-          changed = true;
-          continue;
+    const prune = (tabs: Readonly<Record<string, BrowserStoreTab>>) => {
+      setLiveViewByTabId((prev) => {
+        const entries = Object.entries(prev);
+        if (entries.length === 0) return prev;
+        let changed = false;
+        const next: Record<string, LiveViewOffer> = {};
+        for (const [browserId, offer] of entries) {
+          const host = remoteHostState.hosts[offer.hostId];
+          if (!tabs[browserId] || (host && !host.online)) {
+            changed = true;
+            continue;
+          }
+          next[browserId] = offer;
         }
-        next[browserId] = offer;
-      }
-      return changed ? next : prev;
-    });
-  }, [remoteHostState.hosts, state.tabs]);
-  const focusedBrowserId = selectFocusedBrowserId(state);
-  const focusedTab = focusedBrowserId ? state.tabs[focusedBrowserId] ?? null : null;
-  const splitSecondaryId = selectSplitSecondaryId(state);
-  const splitCandidate = useMemo(() => selectSplitCandidate(state), [state]);
+        return changed ? next : prev;
+      });
+    };
+    prune(store.getState().tabs);
+    return store.subscribe((next) => prune(next.tabs));
+  }, [remoteHostState.hosts, store]);
   const navigation = useBrowserTabNavigation(
     focusedBrowserId ?? "",
     Boolean(focusedTab?.canGoBack),
@@ -573,23 +589,18 @@ export function useMahoBrowserShell({
   }>({ open: false, mode: "navigate", initialQuery: "", targetBrowserId: null });
   // The page the Command Bar names and its commands act on: the pane or mini it was opened from.
   const commandTargetId = commandBar.open ? commandBar.targetBrowserId ?? focusedBrowserId : focusedBrowserId;
-  const commandTargetTab = commandTargetId ? state.tabs[commandTargetId] ?? null : null;
-  const commandTargetIsMini = commandTargetId !== null && commandTargetId === state.miniBrowserId;
+  const commandTargetTab = useBrowserStore(
+    (snapshot) => (commandTargetId ? snapshot.tabs[commandTargetId] ?? null : null),
+    store,
+  );
+  const commandTargetIsMini = commandTargetId !== null && commandTargetId === miniBrowserId;
   const commandNavigation = useBrowserTabNavigation(
     commandTargetId ?? "",
     Boolean(commandTargetTab?.canGoBack),
     Boolean(commandTargetTab?.canGoForward),
   );
-  const mruTabs = useMemo(() => selectMruTabs(state), [state]);
-  // The `@` picker's tabs: every open tab but the transient mini.
-  const openTabs = useMemo(
-    () => Object.values(state.tabs).filter((tab) => tab.browserId !== state.miniBrowserId),
-    [state.miniBrowserId, state.tabs],
-  );
-  const miniBrowserId = state.miniBrowserId;
   const scheme: MahoScheme = useResolvedTheme();
   const themeBase = useMahoThemeBase(scheme);
-  const spaceColor = state.spaces[state.activeSpaceId]?.color;
 
   const [width, setWidth] = useState(() => loadSidebarWidthForMode("browser"));
   const widthRef = useRef(width);
@@ -691,6 +702,20 @@ export function useMahoBrowserShell({
     direction: "forward",
     index: 0,
   });
+  const mruTabs = useBrowserStore(
+    (snapshot) => (switcher.open ? selectMruTabs(snapshot) : EMPTY_SHELL_TABS),
+    store,
+    shallowArrayEqual,
+  );
+  // The `@` picker's tabs: every open tab but the transient mini.
+  const openTabs = useBrowserStore(
+    (snapshot) =>
+      agentPanelEverOpened
+        ? Object.values(snapshot.tabs).filter((tab) => tab.browserId !== snapshot.miniBrowserId)
+        : EMPTY_SHELL_TABS,
+    store,
+    shallowArrayEqual,
+  );
 
   useLayoutEffect(() => {
     if (!active || !agentPanelOpen) {
@@ -1085,13 +1110,17 @@ export function useMahoBrowserShell({
 
   // A closed tab ends its attachment: the controller paired for it is revoked, the agent keeps running.
   useEffect(() => {
-    for (const browserId of Object.keys(browserAgentAttachments.get())) {
-      if (state.tabs[browserId]) continue;
-      void detachAgentFromBrowserTab(browserId).then((result) => {
-        if (!result.ok) toast.error(`${result.code}: ${result.message}`);
-      });
-    }
-  }, [state.tabs]);
+    const pruneAttachments = (tabs: Readonly<Record<string, BrowserStoreTab>>) => {
+      for (const browserId of Object.keys(browserAgentAttachments.get())) {
+        if (tabs[browserId]) continue;
+        void detachAgentFromBrowserTab(browserId).then((result) => {
+          if (!result.ok) toast.error(`${result.code}: ${result.message}`);
+        });
+      }
+    };
+    pruneAttachments(store.getState().tabs);
+    return store.subscribe((next) => pruneAttachments(next.tabs));
+  }, [store]);
 
   const openCommandBar = useCallback((mode: MahoCommandBarMode, targetBrowserIdOverride?: string | null) => {
     const current = store.getState();
@@ -1319,7 +1348,7 @@ export function useMahoBrowserShell({
     <aside
       data-testid="activity-drawer-browser"
       data-slot="sidebar"
-      data-maho-space={state.activeSpaceId}
+      data-maho-space={activeSpaceId}
       data-maho-scheme={scheme}
       className="maho-drawer relative flex h-full shrink-0 flex-col overflow-hidden"
       style={{
@@ -1528,11 +1557,11 @@ export function useMahoBrowserShell({
           { id: "library", title: "Open library", run: () => { setLibraryOpen(true); if (!drawerOpen) dispatchBrowserAction("sidebar-toggle"); }, movesFocus: !(libraryOpen && drawerOpen) },
           { id: "tidy", title: "Tidy tabs", run: handleTidy },
           { id: "sidebar", title: "Toggle sidebar", run: () => dispatchBrowserAction("sidebar-toggle") },
-          { id: "split-right", title: "Split right", run: () => { store.openSplit(state.activeSpaceId); }, disabled: Boolean(splitSecondaryId) || !splitCandidate },
+          { id: "split-right", title: "Split right", run: () => { store.openSplit(activeSpaceId); }, disabled: Boolean(splitSecondaryId) || !splitCandidate },
           ...(splitSecondaryId
             ? [
-                { id: "close-split", title: "Close split", run: () => { store.closeSplit(state.activeSpaceId); focusPageInFront(); }, movesFocus: true },
-                { id: "swap-split", title: "Swap split panes", run: () => { store.swapSplit(state.activeSpaceId); } },
+                { id: "close-split", title: "Close split", run: () => { store.closeSplit(activeSpaceId); focusPageInFront(); }, movesFocus: true },
+                { id: "swap-split", title: "Swap split panes", run: () => { store.swapSplit(activeSpaceId); } },
               ]
             : []),
           { id: "back", title: "Go back", run: () => { if (commandTargetId) void goBackInBrowserTab(commandTargetId).catch(reportMahoActionFailure("Back")); }, disabled: !commandNavigation.canGoBack },
