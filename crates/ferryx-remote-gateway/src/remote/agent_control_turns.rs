@@ -456,8 +456,9 @@ pub(crate) async fn rederive_busy(
     ) {
         return Rederived::Held;
     }
-    let (Some(registry), Some(conversation)) = (registry, bus.provider_session_id(session_id))
+    let (Some(registry), Some(conversation)) = (registry, pane_conversation(state, session_id))
     else {
+        tracing::info!(session_id, "a busy hold was not re-derived: no agent conversation is known");
         return Rederived::Unreadable;
     };
     let transcript =
@@ -477,7 +478,20 @@ pub(crate) async fn rederive_busy(
     if let Some((mark, _)) = mark {
         bus.settle_input(session_id, mark);
     }
+    tracing::info!(session_id, prompt, working, "a busy hold was re-derived from the pane's evidence: ready");
     Rederived::Ready
+}
+
+/// The conversation the pane's agent writes: the bus's, else the daemon's record of it (a reload
+/// of the agent's extension may leave the bus without one).
+fn pane_conversation(state: &RemoteGatewayState, session_id: &str) -> Option<String> {
+    state.agent_events.provider_session_id(session_id).or_else(|| {
+        state
+            .machine_services
+            .as_ref()
+            .and_then(|services| services.sessions.session_provider_session(session_id))
+            .map(|session| session.id)
+    })
 }
 
 /// Whether the pane's agent transcript shows a turn open: its newest work record is not a final
@@ -487,8 +501,7 @@ pub(crate) async fn turn_open(
     session_id: &str,
     registry: Option<&str>,
 ) -> bool {
-    let (Some(registry), Some(conversation)) =
-        (registry, state.agent_events.provider_session_id(session_id))
+    let (Some(registry), Some(conversation)) = (registry, pane_conversation(state, session_id))
     else {
         return false;
     };
