@@ -8,7 +8,9 @@ use super::machine_operation_store::{
     SqliteStore,
 };
 #[cfg(test)]
-use super::machine_operation_store::{RESOLVED_PENDING_INPUT_KEEP, RESOLVED_PENDING_INPUT_TTL_SECS};
+use super::machine_operation_store::{
+    RESOLVED_PENDING_INPUT_KEEP, RESOLVED_PENDING_INPUT_TTL_SECS,
+};
 use super::machine_protocol::{Operation, OperationOutcome};
 use crate::agent_control::events::{JournalBatch, ObservationHistory, SessionStamps};
 use crate::agent_control::pending_input::{PendingInput, PendingInputEntry};
@@ -180,9 +182,18 @@ fn another_pane_holds_in(
 
 impl MachineOperationJournal {
     pub fn recover_catalog(&self, receipt: &Record) -> Result<(), String> {
-        let pending = self
-            .reconcile(&receipt.device_id, &receipt.request_id)?
-            .ok_or("MACHINE_SERVICE_UNAVAILABLE")?;
+        let pending = {
+            let mut state = self.lock();
+            let store = self
+                .ensure_read(&mut state)?
+                .ok_or("MACHINE_SERVICE_UNAVAILABLE")?;
+            store.get_record(&key(&receipt.device_id, &receipt.request_id))?
+        };
+        // Only the oldest expired results are ever deleted, so a receipt the journal no longer
+        // holds was settled long ago.
+        let Some(pending) = pending else {
+            return Ok(());
+        };
         if pending.digest != receipt.digest
             || pending.kind != receipt.kind
             || pending.resource != receipt.resource
@@ -716,7 +727,10 @@ impl MachineOperationJournal {
     /// not own (including a desktop pane) is included; it changes nothing else, so no
     /// session revision moves and no machine event is owed.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn record_agent_stamps(&self, stamps: &BTreeMap<String, SessionStamps>) -> Result<(), String> {
+    pub fn record_agent_stamps(
+        &self,
+        stamps: &BTreeMap<String, SessionStamps>,
+    ) -> Result<(), String> {
         self.record_journal(JournalBatch {
             stamps: stamps.clone(),
             observations: Vec::new(),
@@ -2031,8 +2045,18 @@ mod agent_stamp_tests {
             .unwrap();
         journal.mark_unknown("dev", &unknown_id).unwrap();
 
+        // The catalog keeps the receipt of its last transaction for as long as nothing replaces it.
+        let oldest = "00000000-0000-4000-8000-000000000000";
+        journal
+            .begin("dev", oldest, "registerProject", "d", "res")
+            .unwrap();
+        let receipt = journal
+            .catalog_receipt("dev", oldest, 200, OperationOutcome::NoContent)
+            .unwrap();
+        journal.recover_catalog(&receipt).unwrap();
+
         let total_old = machine_operation_store::MAX_EXPIRED_TOMBSTONES + 25;
-        for i in 0..total_old {
+        for i in 1..total_old {
             let rid = format!("00000000-0000-4000-8000-{i:012}");
             journal
                 .begin("dev", &rid, "registerProject", "d", "res")
@@ -2054,6 +2078,15 @@ mod agent_stamp_tests {
                 .unwrap(),
             machine_operation_store::MAX_EXPIRED_TOMBSTONES,
             "expired tombstones must be capped at MAX_EXPIRED_TOMBSTONES"
+        );
+        assert!(journal.reconcile("dev", oldest).unwrap().is_none());
+        journal
+            .recover_catalog(&receipt)
+            .expect("a receipt whose record was pruned must not lock the catalog");
+        let no_journal = MachineOperationJournal::open(dir.path().join("missing.v1.json"));
+        assert!(
+            no_journal.recover_catalog(&receipt).is_err(),
+            "a missing journal proves nothing about the receipt"
         );
         assert!(
             matches!(
