@@ -42,10 +42,16 @@ pub type TerminalAlertPublisher =
 /// Output after which the screen holds nothing drawn earlier: a full reset (RIS), an erase of
 /// the whole display (ED 2), or entering the alternate screen, which starts blank.
 fn resets_whole_screen(bytes: &[u8]) -> bool {
-    const RESETS: [&[u8]; 3] = [b"\x1bc", b"\x1b[2J", b"\x1b[?1049h"];
-    RESETS
-        .iter()
-        .any(|reset| bytes.windows(reset.len()).any(|window| window == *reset))
+    let mut index = 0;
+    while let Some(offset) = memchr::memchr(0x1b, &bytes[index..]) {
+        let esc = index + offset;
+        let rest = &bytes[esc + 1..];
+        if rest.starts_with(b"c") || rest.starts_with(b"[2J") || rest.starts_with(b"[?1049h") {
+            return true;
+        }
+        index = esc + 1;
+    }
+    false
 }
 
 /// Compact wire form for the opaque byte payloads a checkpoint carries.
@@ -399,19 +405,20 @@ pub struct BoundedBuffer {
 }
 
 pub fn scan_dec_mode_2004(bytes: &[u8]) -> Option<bool> {
-    if !bytes.contains(&b'2') {
-        return None;
-    }
     let mut last_state = None;
     let mut i = 0;
     while i + 3 < bytes.len() {
-        if bytes[i] == 0x1b && bytes[i + 1] == b'[' && bytes[i + 2] == b'?' {
-            let mut j = i + 3;
+        let Some(offset) = memchr::memchr(0x1b, &bytes[i..bytes.len() - 3]) else {
+            break;
+        };
+        let esc = i + offset;
+        if bytes[esc + 1] == b'[' && bytes[esc + 2] == b'?' {
+            let mut j = esc + 3;
             while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
                 j += 1;
             }
             if j < bytes.len() && (bytes[j] == b'h' || bytes[j] == b'l') {
-                let params = &bytes[i + 3..j];
+                let params = &bytes[esc + 3..j];
                 let is_set = bytes[j] == b'h';
                 for part in params.split(|&b| b == b';') {
                     if part == b"2004" {
@@ -422,7 +429,7 @@ pub fn scan_dec_mode_2004(bytes: &[u8]) -> Option<bool> {
                 continue;
             }
         }
-        i += 1;
+        i = esc + 1;
     }
     last_state
 }
@@ -6822,6 +6829,29 @@ mod tests {
         assert_eq!(mapped[0].end, history.len());
     }
 
+    #[test]
+    fn memchr_screen_reset_and_dec_2004_edge_cases() {
+        assert!(!resets_whole_screen(b""));
+        assert!(!resets_whole_screen(b"plain text with 2004 and [2J"));
+        assert!(!resets_whole_screen(b"trailing esc \x1b"));
+        assert!(!resets_whole_screen(b"partial \x1b[2"));
+        assert!(resets_whole_screen(b"\x1bc"));
+        assert!(resets_whole_screen(b"double esc \x1b\x1bc"));
+        assert!(resets_whole_screen(b"prefix\x1b[2Jsuffix"));
+        assert!(resets_whole_screen(b"prefix\x1b[?1049hsuffix"));
+
+        assert_eq!(scan_dec_mode_2004(b""), None);
+        assert_eq!(scan_dec_mode_2004(b"2026-12-30 12:34:56 info 222"), None);
+        assert_eq!(scan_dec_mode_2004(b"trailing \x1b[?"), None);
+        assert_eq!(scan_dec_mode_2004(b"\x1b[?2004h"), Some(true));
+        assert_eq!(scan_dec_mode_2004(b"\x1b[?2004h\x1b[?2004l"), Some(false));
+        assert_eq!(scan_dec_mode_2004(b"\x1b[?1000;2004;1049h"), Some(true));
+        assert_eq!(
+            scan_dec_mode_2004(b"\x1b[?2004l\x1b[?1000h\x1b[?2004h"),
+            Some(true)
+        );
+    }
+
     struct TestGridSink {
         back: usize,
     }
@@ -6941,6 +6971,32 @@ mod tests {
         assert!(
             rebuilds_after_gap >= 3,
             "replay gap must invalidate deep-scroll cache and rebuild cleanly"
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_pty_burst_scans() {
+        let line = b"2026-12-30T14:00:00Z INFO compiling ferryx-terminal v0.1.0 (crate 12/64)\r\n";
+        let mut payload = Vec::with_capacity(100 * 1024 * 1024);
+        while payload.len() < 100 * 1024 * 1024 {
+            payload.extend_from_slice(line);
+        }
+        let start = std::time::Instant::now();
+        let mut resets = 0usize;
+        let mut modes = 0usize;
+        for chunk in payload.chunks(16 * 1024) {
+            if resets_whole_screen(chunk) {
+                resets += 1;
+            }
+            if scan_dec_mode_2004(chunk).is_some() {
+                modes += 1;
+            }
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let mib_s = (payload.len() as f64 / (1024.0 * 1024.0)) / (elapsed_ms / 1000.0);
+        println!(
+            "10WH_BENCH pty_burst_scans_100mib elapsed_ms={elapsed_ms:.2} throughput_mib_s={mib_s:.1} resets={resets} modes={modes}"
         );
     }
 
