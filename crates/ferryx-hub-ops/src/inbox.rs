@@ -1703,7 +1703,7 @@ mod tests {
         assert_eq!(overflow[0], overflow_line(40 - items.len()));
     }
 
-    async fn owner_row(
+    pub(super) async fn owner_row(
         pool: &SqlitePool,
         id: &str,
         source: &str,
@@ -3311,7 +3311,7 @@ mod urgent {
         .unwrap();
 
         // Mixed timezone offsets (+09:00 vs Z) and SQLite space-separated timestamps must settle accurately.
-        owner_row(
+        super::tests::owner_row(
             &pool,
             "tz-answered",
             "slack",
@@ -3321,7 +3321,7 @@ mod urgent {
             "open",
         )
         .await;
-        owner_row(
+        super::tests::owner_row(
             &pool,
             "tz-unanswered",
             "slack",
@@ -3359,7 +3359,7 @@ mod urgent {
         assert_eq!(status_unanswered, "open");
 
         // Reconcile tie-breaking: identical received_at keeps the lexicographically highest id.
-        owner_row(
+        super::tests::owner_row(
             &pool,
             "tie-a",
             "slack",
@@ -3369,7 +3369,7 @@ mod urgent {
             "open",
         )
         .await;
-        owner_row(
+        super::tests::owner_row(
             &pool,
             "tie-b",
             "slack",
