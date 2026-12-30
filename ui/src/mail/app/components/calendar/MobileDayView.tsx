@@ -12,22 +12,42 @@ interface MobileDayViewProps {
   onSelectEvent: (event: CalendarEvent) => void;
 }
 
+const HOURS = Array.from({ length: 24 }, (_, i) => i);
+
+function toLocalDayKey(d: Date): string {
+  const y = d.getFullYear();
+  const m = d.getMonth() + 1;
+  const day = d.getDate();
+  return `${y}-${m < 10 ? "0" : ""}${m}-${day < 10 ? "0" : ""}${day}`;
+}
+
 export function MobileDayView({ date, onNavigate, events, onSelectEvent }: MobileDayViewProps) {
   const { t } = useTranslation();
   const [touchStart, setTouchStart] = useState<number | null>(null);
 
+  const eventsByDay = useMemo(() => {
+    const map = new Map<string, CalendarEvent[]>();
+    for (const e of events) {
+      if (!e.dtstart) continue;
+      // Convert dtstart to local Date first to match local day boundaries
+      const d = new Date(e.dtstart.includes("T") ? e.dtstart : `${e.dtstart}T00:00:00`);
+      if (Number.isNaN(d.getTime())) continue;
+      const key = toLocalDayKey(d);
+      const bucket = map.get(key);
+      if (bucket) bucket.push(e);
+      else map.set(key, [e]);
+    }
+    for (const bucket of map.values()) {
+      if (bucket.length > 1) {
+        bucket.sort((a, b) => (a.dtstart < b.dtstart ? -1 : a.dtstart > b.dtstart ? 1 : 0));
+      }
+    }
+    return map;
+  }, [events]);
+
   const dayEvents = useMemo(() => {
-    const startOfDayStr = format(date, "yyyy-MM-dd");
-    return events
-      .filter((e) => {
-        if (!e.dtstart) return false;
-        // Convert dtstart to local Date first to match local day boundaries
-        const d = new Date(e.dtstart.includes("T") ? e.dtstart : `${e.dtstart}T00:00:00`);
-        if (isNaN(d.getTime())) return false;
-        return format(d, "yyyy-MM-dd") === startOfDayStr;
-      })
-      .sort((a, b) => a.dtstart.localeCompare(b.dtstart));
-  }, [events, date]);
+    return eventsByDay.get(toLocalDayKey(date)) ?? [];
+  }, [eventsByDay, date]);
 
   const handleTouchStart = (e: React.TouchEvent) => {
     setTouchStart(e.targetTouches[0].clientX);
@@ -46,8 +66,6 @@ export function MobileDayView({ date, onNavigate, events, onSelectEvent }: Mobil
     }
     setTouchStart(null);
   };
-
-  const hours = Array.from({ length: 24 }, (_, i) => i);
 
   return (
     <div
@@ -76,7 +94,7 @@ export function MobileDayView({ date, onNavigate, events, onSelectEvent }: Mobil
       </div>
 
       <div className="flex-1 overflow-y-auto relative p-2">
-        {hours.map((hour) => {
+        {HOURS.map((hour) => {
           const formattedHour = `${String(hour).padStart(2, "0")}:00`;
           return (
             <div key={hour} className="flex border-b border-border/40 h-16 relative">

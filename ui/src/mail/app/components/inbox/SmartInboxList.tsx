@@ -38,8 +38,13 @@ export interface SmartInboxListProps {
   pinnedIds?: Set<string>;
   renderRow: (email: EmailSummary, index: number) => ReactNode;
   onArchiveSection?: (sectionKey: SmartSectionKey, emailIds: string[]) => void;
+  /** Optional outer scroll container (passed by EmailList) for @tanstack/react-virtual. */
   scrollElementRef?: RefObject<HTMLDivElement | null>;
+  /** Alias for scrollElementRef. */
+  scrollParentRef?: RefObject<HTMLDivElement | null>;
   estimateRowHeight?: number;
+  density?: "compact" | "comfortable" | "spacious";
+  isMobile?: boolean;
 }
 
 /** Collect up to `limit` emails with distinct `from_address` values in O(k) time (early exit). */
@@ -112,6 +117,7 @@ type SmartInboxVirtualItem =
     };
 
 const SECTION_HEADER_ESTIMATE_PX = 36;
+const JSDOM_FALLBACK_VISIBLE_ITEMS = 30;
 
 export function SmartInboxList({
   emails,
@@ -119,7 +125,10 @@ export function SmartInboxList({
   renderRow,
   onArchiveSection,
   scrollElementRef,
-  estimateRowHeight = 82,
+  scrollParentRef,
+  estimateRowHeight,
+  density,
+  isMobile,
 }: SmartInboxListProps) {
   const { t } = useTranslation();
   const [collapsed, setCollapsed] = useState<Partial<Record<SmartSectionKey, boolean>>>({
@@ -129,13 +138,12 @@ export function SmartInboxList({
 
   const sections = useMemo<SmartSectionGroup[]>(() => {
     const grouped = groupSmartInboxEmails(emails, pinnedIds);
-    const ordered: SmartSectionGroup[] = [
+    const ordered: Array<Omit<SmartSectionGroup, "unreadCount">> = [
       {
         key: "pinned",
         label: t("smartInbox.pinned", "Pinned"),
         icon: Pin,
         emails: grouped.pinned,
-        unreadCount: countUnread(grouped.pinned),
         defaultExpanded: true,
       },
       {
@@ -143,7 +151,6 @@ export function SmartInboxList({
         label: t("smartInbox.priority", "Priority"),
         icon: User,
         emails: grouped.personal,
-        unreadCount: countUnread(grouped.personal),
         defaultExpanded: true,
       },
       {
@@ -151,7 +158,6 @@ export function SmartInboxList({
         label: t("smartInbox.notifications", "Notifications"),
         icon: Bell,
         emails: grouped.notification,
-        unreadCount: countUnread(grouped.notification),
         defaultExpanded: true,
       },
       {
@@ -159,7 +165,6 @@ export function SmartInboxList({
         label: t("smartInbox.newsletters", "Newsletters"),
         icon: Newspaper,
         emails: grouped.newsletter,
-        unreadCount: countUnread(grouped.newsletter),
         defaultExpanded: false,
       },
       {
@@ -167,11 +172,15 @@ export function SmartInboxList({
         label: t("smartInbox.promotions", "Promotions"),
         icon: Tag,
         emails: grouped.promotion,
-        unreadCount: countUnread(grouped.promotion),
         defaultExpanded: false,
       },
     ];
-    return ordered.filter((section) => section.emails.length > 0);
+    const active: SmartSectionGroup[] = [];
+    for (const section of ordered) {
+      if (section.emails.length === 0) continue;
+      active.push({ ...section, unreadCount: countUnread(section.emails) });
+    }
+    return active;
   }, [emails, pinnedIds, t]);
 
   const flatItems = useMemo<SmartInboxVirtualItem[]>(() => {
@@ -212,11 +221,18 @@ export function SmartInboxList({
     focusedRowRef.current = event.target.closest<HTMLElement>("[data-email-row-id]");
   };
 
+  const resolvedRowHeight =
+    estimateRowHeight ?? (isMobile ? 116 : density === "compact" ? 62 : 82);
+
   const virtualizer = useVirtualizer({
     count: flatItems.length,
-    getScrollElement: () => scrollElementRef?.current ?? listRef.current?.parentElement ?? null,
+    getScrollElement: () =>
+      scrollElementRef?.current ??
+      scrollParentRef?.current ??
+      listRef.current?.parentElement ??
+      listRef.current,
     estimateSize: (index) =>
-      flatItems[index]?.kind === "header" ? SECTION_HEADER_ESTIMATE_PX : estimateRowHeight,
+      flatItems[index]?.kind === "header" ? SECTION_HEADER_ESTIMATE_PX : resolvedRowHeight,
     initialRect: { width: 0, height: 600 },
     overscan: 3,
     getItemKey: (index) => flatItems[index]?.key ?? index,
@@ -232,12 +248,12 @@ export function SmartInboxList({
     rawVirtualItems.length > 0 || flatItems.length === 0
       ? rawVirtualItems
       : (() => {
-          const fallbackCount = Math.min(flatItems.length, 30);
+          const fallbackCount = Math.min(flatItems.length, JSDOM_FALLBACK_VISIBLE_ITEMS);
           const fallback = [];
           let start = 0;
           for (let i = 0; i < fallbackCount; i++) {
             const size =
-              flatItems[i]?.kind === "header" ? SECTION_HEADER_ESTIMATE_PX : estimateRowHeight;
+              flatItems[i]?.kind === "header" ? SECTION_HEADER_ESTIMATE_PX : resolvedRowHeight;
             fallback.push({
               index: i,
               start,
@@ -259,13 +275,21 @@ export function SmartInboxList({
     const emailId = focusedRow.dataset.emailRowId;
     const section = sections.find((candidate) => candidate.emails.some((email) => email.id === emailId));
     if (!section) return;
+    const targetFlatIndex = flatItems.findIndex(
+      (item) =>
+        (item.kind === "email" && item.email.id === emailId) ||
+        (item.kind === "header" && item.section.key === section.key),
+    );
+    if (targetFlatIndex >= 0 && !usedPointerRef.current) {
+      virtualizer.scrollToIndex(targetFlatIndex, { align: "auto" });
+    }
     const rows = listRef.current?.querySelectorAll<HTMLElement>("[data-email-row-id]") ?? [];
     const next =
       Array.from(rows).find((row) => row.dataset.emailRowId === emailId) ??
-      listRef.current?.querySelector<HTMLElement>(`[data-smart-section="${section.key}"] button`);
+      listRef.current?.querySelector<HTMLElement>(`[data-smart-section-header="${section.key}"] button`);
     // A click must not scroll the list away from the pointer; the keyboard needs to see its focus.
     next?.focus({ preventScroll: usedPointerRef.current });
-  }, [sections]);
+  }, [sections, flatItems, virtualizer]);
 
   const toggleSection = (key: SmartSectionKey, currentOpen: boolean) => {
     setCollapsed((prev) => ({ ...prev, [key]: currentOpen }));
@@ -300,6 +324,7 @@ export function SmartInboxList({
               key={item.key}
               data-index={virtualRow.index}
               data-smart-section={section.key}
+              data-smart-section-header={section.key}
               ref={virtualizer.measureElement}
               style={{
                 position: "absolute",

@@ -75,6 +75,7 @@ import { useTrayBadge } from "./hooks/useTrayBadge";
 import { useNetworkStatus } from "./hooks/useNetworkStatus";
 import {
   emitMailUpdated,
+  emitMailUpdatedBatch,
   useMailUpdatedListener,
   isPopout,
   getPopoutType,
@@ -960,7 +961,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     const source = pinMailApi(api);
     const commit = async () => {
       await deleteOrConfirmPermanent(source, ids, confirmNoTrashDelete);
-      for (const id of ids) void emitMailUpdated(id, "delete");
+      void emitMailUpdatedBatch(ids, "delete");
     };
     const trashFolderIds = new Set<string>();
     for (const folder of mail.folders) {
@@ -1418,7 +1419,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
         if (committed.has(targetFolderId)) continue;
         await source.batchMove({ email_ids: [...ids], target_folder_id: targetFolderId });
         committed.add(targetFolderId);
-        for (const id of ids) void emitMailUpdated(id, "move");
+        void emitMailUpdatedBatch(ids, "move");
       }
     }, "app.failedToMoveEmail", onRestore, successMessage);
   };

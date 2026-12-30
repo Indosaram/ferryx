@@ -53,7 +53,7 @@ import { deleteOrConfirmPermanent } from "../../delete_flow";
 import { usePullToRefresh } from "../../hooks/usePullToRefresh";
 import { useLongPress } from "../../hooks/useLongPress";
 import { useVirtualKeyboard } from "../../hooks/useVirtualKeyboard";
-import { emitMailUpdated } from "../../hooks/usePopoutWindow";
+import { emitMailUpdated, emitMailUpdatedBatch } from "../../hooks/usePopoutWindow";
 
 type SearchScope = "current" | "all";
 
@@ -199,12 +199,62 @@ async function archiveByTarget(idsByTarget: ReadonlyMap<string, string[]>, archi
   return failure;
 }
 
+const NOOP_RESTORE = () => {};
+
+/**
+ * Restores removed search-result rows at their original indices in a single O(N + K) merge pass
+ * without duplicating rows that are already present.
+ */
+export function restoreSearchResultRows(
+  current: SearchResult | null,
+  removedRows: ReadonlyArray<{ index: number; email: EmailSummary }>,
+): SearchResult | null {
+  if (!current || removedRows.length === 0) {
+    return current;
+  }
+
+  const existingIds = new Set(current.emails.map((email) => email.id));
+  const toInsert: Array<{ index: number; email: EmailSummary }> = [];
+  for (const row of removedRows) {
+    if (!existingIds.has(row.email.id)) {
+      existingIds.add(row.email.id);
+      toInsert.push(row);
+    }
+  }
+  if (toInsert.length === 0) {
+    return current;
+  }
+
+  toInsert.sort((a, b) => a.index - b.index);
+  const next: EmailSummary[] = [];
+  let curIdx = 0;
+  let insIdx = 0;
+  while (curIdx < current.emails.length || insIdx < toInsert.length) {
+    if (
+      insIdx < toInsert.length &&
+      (curIdx >= current.emails.length || toInsert[insIdx].index <= next.length)
+    ) {
+      next.push(toInsert[insIdx].email);
+      insIdx++;
+    } else {
+      next.push(current.emails[curIdx]);
+      curIdx++;
+    }
+  }
+
+  return {
+    ...current,
+    emails: next,
+    total_count: current.total_count + toInsert.length,
+  };
+}
+
 function removeEmailsFromSearchResult(current: SearchResult | null, emailIds: Iterable<string>) {
   if (!current) {
     return current;
   }
 
-  const idsToRemove = new Set(emailIds);
+  const idsToRemove = emailIds instanceof Set ? emailIds : new Set(emailIds);
   const nextEmails = current.emails.filter((email) => !idsToRemove.has(email.id));
   const removedCount = current.emails.length - nextEmails.length;
 
@@ -1311,25 +1361,49 @@ export function EmailList({
     }
   }
 
+  const archiveFolderIdByAccount = useMemo(() => {
+    const map = new Map<string, string>();
+    if (archiveFolders) {
+      for (const folder of archiveFolders) {
+        if (!map.has(folder.account_id)) {
+          map.set(folder.account_id, folder.id);
+        }
+      }
+    }
+    return map;
+  }, [archiveFolders]);
+
+  /**
+   * Takes a batch of rows out of the current search results in one O(N) pass and one setState call,
+   * returning a single O(N + K) restore function (no-op when no search is active).
+   */
+  const takeBatchFromSearchResults = useCallback((emailIds: readonly string[]) => {
+    if (!searchResults || emailIds.length === 0) return NOOP_RESTORE;
+    const idSet = new Set(emailIds);
+    const removedRows: Array<{ index: number; email: EmailSummary }> = [];
+    for (let i = 0; i < searchResults.emails.length; i++) {
+      const email = searchResults.emails[i];
+      if (idSet.has(email.id)) {
+        removedRows.push({ index: i, email });
+      }
+    }
+    if (removedRows.length === 0) return NOOP_RESTORE;
+    const generation = searchGeneration.current;
+    setSearchResults((current) => removeEmailsFromSearchResult(current, idSet));
+    return () => {
+      if (generation !== searchGeneration.current) return;
+      setSearchResults((current) => restoreSearchResultRows(current, removedRows));
+    };
+  }, [searchResults]);
+
   /**
    * Takes a row out of the current search results and returns how to put it back (same place),
    * unless a newer search has replaced those results by then.
    */
-  const takeFromSearchResults = useCallback((emailId: string) => {
-    const index = searchResults ? searchResults.emails.findIndex((email) => email.id === emailId) : -1;
-    const removed = index >= 0 ? searchResults?.emails[index] : undefined;
-    const generation = searchGeneration.current;
-    setSearchResults((current) => removeEmailsFromSearchResult(current, [emailId]));
-    return () => {
-      if (!removed || generation !== searchGeneration.current) return;
-      setSearchResults((current) => {
-        if (!current || current.emails.some((email) => email.id === removed.id)) return current;
-        const next = [...current.emails];
-        next.splice(Math.min(index, next.length), 0, removed);
-        return { ...current, emails: next, total_count: current.total_count + 1 };
-      });
-    };
-  }, [searchResults]);
+  const takeFromSearchResults = useCallback(
+    (emailId: string) => takeBatchFromSearchResults([emailId]),
+    [takeBatchFromSearchResults],
+  );
 
   const handleDelete = useCallback(async (emailId: string) => {
     const listed = emailById.get(emailId);
@@ -1365,7 +1439,8 @@ export function EmailList({
   }, [accountId, confirm, confirmNoTrashDelete, emailById, enqueueRetry, t, toast, onEmailsRemoved, onDeleteEmail, takeFromSearchResults]);
 
   const handleArchive = useCallback(async (emailId: string) => {
-    const targetFolderId = archiveFolders?.find(folder => folder.account_id === emailById.get(emailId)?.account_id)?.id ?? archiveFolderId;
+    const listedAccountId = emailById.get(emailId)?.account_id;
+    const targetFolderId = (listedAccountId ? archiveFolderIdByAccount.get(listedAccountId) : undefined) ?? archiveFolderId;
     if (!targetFolderId) return;
     const listed = emailById.get(emailId);
     if (onArchiveEmail && listed) {
@@ -1389,7 +1464,7 @@ export function EmailList({
 
       toast("error", t("email.list.archiveFailed", { message: mailErrorMessage(err, t("email.list.updateFailed")) }));
     }
-  }, [accountId, archiveFolderId, archiveFolders, emailById, enqueueRetry, t, toast, onEmailsRemoved, onArchiveEmail, takeFromSearchResults]);
+  }, [accountId, archiveFolderId, archiveFolderIdByAccount, emailById, enqueueRetry, t, toast, onEmailsRemoved, onArchiveEmail, takeFromSearchResults]);
 
   const handleBlockSender = useCallback(async (emailId: string) => {
     const email = emailById.get(emailId);
@@ -1412,7 +1487,7 @@ export function EmailList({
       const moved = fromSender.map((item) => item.id);
       if (moved.length > 0) {
         onEmailsRemoved?.(moved);
-        moved.forEach((id) => void emitMailUpdated(id, "move"));
+        void emitMailUpdatedBatch(moved, "move");
         setSearchResults((current) => removeEmailsFromSearchResult(current, moved));
       }
       toast("success", t("email.list.blocked", { sender }));
@@ -1492,9 +1567,7 @@ export function EmailList({
   const applyEmailPatch = useCallback((ids: string[], patch: EmailStatePatch, action: "markRead" | "markUnread" | "toggleStar") => {
     setSearchResults((current) => patchEmailsInSearchResult(current, ids, patch));
     onEmailsUpdated?.(ids, patch);
-    for (const id of ids) {
-      void emitMailUpdated(id, action);
-    }
+    void emitMailUpdatedBatch(ids, action);
   }, [onEmailsUpdated]);
 
   const handleToggleRead = useCallback(async (email: EmailSummary) => {
@@ -1614,9 +1687,9 @@ export function EmailList({
     if (onDeleteEmails && listed.length === ids.length) {
       // Like a single delete: moving to Trash is undoable, so it does not ask; the app asks only
       // when the delete would be permanent (Trash itself, or an account without one).
-      const restores = ids.map((id) => takeFromSearchResults(id));
+      const restore = takeBatchFromSearchResults(ids);
       clearSelection();
-      onDeleteEmails(listed, () => { for (const restore of restores) restore(); });
+      onDeleteEmails(listed, restore);
       return;
     }
     const ok = await confirm({
@@ -1631,9 +1704,7 @@ export function EmailList({
       await deleteOrConfirmPermanent(api, ids, confirmNoTrashDelete);
       setSearchResults((prev) => removeEmailsFromSearchResult(prev, ids));
       onEmailsRemoved?.(ids);
-      for (const id of ids) {
-        void emitMailUpdated(id, "delete");
-      }
+      void emitMailUpdatedBatch(ids, "delete");
       toast("success", t("email.batchDeleted", { count: selectedIds.size }));
       clearSelection();
     } catch (err) {
@@ -1667,14 +1738,15 @@ export function EmailList({
   const groupByArchiveFolder = useCallback((ids: Iterable<string>) => {
     const idsByTarget = new Map<string, string[]>();
     for (const id of ids) {
-      const target = archiveFolders?.find((folder) => folder.account_id === emailById.get(id)?.account_id)?.id ?? archiveFolderId;
+      const emailAccountId = emailById.get(id)?.account_id;
+      const target = (emailAccountId ? archiveFolderIdByAccount.get(emailAccountId) : undefined) ?? archiveFolderId;
       if (!target) continue;
       const group = idsByTarget.get(target);
       if (group) group.push(id);
       else idsByTarget.set(target, [id]);
     }
     return idsByTarget;
-  }, [archiveFolderId, archiveFolders, emailById]);
+  }, [archiveFolderId, archiveFolderIdByAccount, emailById]);
 
   /**
    * Hands grouped moves to the app's Undo flow. Returns false when the app has none, or when an
@@ -1689,15 +1761,15 @@ export function EmailList({
     }));
     if (groups.some((group) => group.emails.length !== group.ids.length)) return false;
     const ids = groups.flatMap((group) => group.ids);
-    const restores = ids.map((id) => takeFromSearchResults(id));
+    const restore = takeBatchFromSearchResults(ids);
     onMoveEmailsWithUndo(
       groups.flatMap((group) => group.emails),
       groups.length === 1 ? groups[0].target : idsByTarget,
       message(ids.length),
-      () => { for (const restore of restores) restore(); },
+      restore,
     );
     return true;
-  }, [emailById, onMoveEmailsWithUndo, takeFromSearchResults]);
+  }, [emailById, onMoveEmailsWithUndo, takeBatchFromSearchResults]);
 
   async function handleBatchArchive() {
     if (!archiveFolderId) return;
@@ -1720,9 +1792,7 @@ export function EmailList({
       if (archived.length > 0) {
         setSearchResults((prev) => removeEmailsFromSearchResult(prev, archived));
         onEmailsRemoved?.(archived);
-        for (const id of archived) {
-          void emitMailUpdated(id, "move");
-        }
+        void emitMailUpdatedBatch(archived, "move");
       }
     }
   }
@@ -1753,7 +1823,7 @@ export function EmailList({
       // Folders that moved leave the list even when another folder's move failed.
       if (archived.length > 0) {
         onEmailsRemoved?.(archived);
-        archived.forEach((id) => void emitMailUpdated(id, "move"));
+        void emitMailUpdatedBatch(archived, "move");
       }
     }
   }, [groupByArchiveFolder, moveWithUndo, onEmailsRemoved, t, toast]);
@@ -1776,18 +1846,6 @@ export function EmailList({
     },
     [handleArchiveSection],
   );
-
-  const archiveFolderIdByAccount = useMemo(() => {
-    const map = new Map<string, string>();
-    if (archiveFolders) {
-      for (const folder of archiveFolders) {
-        if (!map.has(folder.account_id)) {
-          map.set(folder.account_id, folder.id);
-        }
-      }
-    }
-    return map;
-  }, [archiveFolders]);
 
   const appliedSearchRequest = useRef<{query: string} | null>(null);
   useEffect(() => {

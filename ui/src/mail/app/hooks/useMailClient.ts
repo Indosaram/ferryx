@@ -291,6 +291,7 @@ export function useMailClient(onError?: (message: string) => void) {
     const generation = ++folderLoadGenerationRef.current;
     try {
       setError(null);
+      // Accounts load independently, so they run together while preserving account order and per-account error isolation.
       const results: AccountFolders[] = await Promise.all(
         accounts.map(async (account): Promise<AccountFolders> => {
           try {
