@@ -1,7 +1,7 @@
 id = "omo"
 display_name = "OmO"
 homepage = "https://github.com/code-yeongyu/oh-my-openagent"
-version = "2026.08.27.1"
+version = "2026.12.30.1"
 min_engine_version = 1
 aliases = ["herdr:pi", "pi", "omo-agent"]
 
@@ -48,6 +48,17 @@ all = [
   { line_regex = ['(?i)submit \(\d+/\d+ answered\)'] },
   { line_regex = ['^\s*(↑↓ move\s+1-9 select|enter submit\s+↑)'] },
 ]
+
+# mhc started on a session another process holds asks this before it draws its composer, under
+# the loading row it started with.
+[[rules]]
+id = "session_takeover_blocked"
+state = "blocked"
+priority = 350
+region = "bottom_non_empty_lines(2)"
+visible_blocker = true
+contains = ["take over"]
+line_regex = ['(?i)\[y/n\]\s*$']
 
 [[rules]]
 id = "spinner_working"

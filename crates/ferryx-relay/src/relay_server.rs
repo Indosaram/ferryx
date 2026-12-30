@@ -383,17 +383,204 @@ pub enum IssueRejection {
     Busy,
 }
 
-/// True when another waiting (not yet paired) session for `owner` would exceed a budget.
-fn pending_budget_exhausted(sessions: &HashMap<String, WaitingHalf>, owner: &str) -> bool {
-    let mut total = 0;
-    let mut owned = 0;
-    for waiting in sessions.values().filter(|waiting| !waiting.active) {
-        total += 1;
-        if waiting.owner == owner {
-            owned += 1;
+/// Session registry with O(1) waiting-budget and active-session counters.
+///
+/// Encapsulates all mutations so `waiting_total`, `waiting_by_owner`, and `active_count` stay
+/// strictly synchronized across inserts, pairing hand-offs, RAII `SessionGuard` drops, and
+/// expiry sweeps without scanning every live session under nested global mutexes.
+#[derive(Default)]
+struct SessionRegistry {
+    sessions: HashMap<String, WaitingHalf>,
+    waiting_total: usize,
+    waiting_by_owner: HashMap<String, usize>,
+    active_count: usize,
+}
+
+impl SessionRegistry {
+    fn account_added(
+        waiting_total: &mut usize,
+        waiting_by_owner: &mut HashMap<String, usize>,
+        active_count: &mut usize,
+        entry: &WaitingHalf,
+    ) {
+        if entry.active {
+            *active_count += 1;
+        } else {
+            *waiting_total += 1;
+            *waiting_by_owner.entry(entry.owner.clone()).or_insert(0) += 1;
         }
     }
-    total >= MAX_PENDING_SESSIONS || owned >= MAX_PENDING_SESSIONS_PER_MACHINE
+
+    fn account_removed(
+        waiting_total: &mut usize,
+        waiting_by_owner: &mut HashMap<String, usize>,
+        active_count: &mut usize,
+        entry: &WaitingHalf,
+    ) {
+        if entry.active {
+            *active_count = active_count.saturating_sub(1);
+        } else {
+            *waiting_total = waiting_total.saturating_sub(1);
+            if let Some(count) = waiting_by_owner.get_mut(&entry.owner) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    waiting_by_owner.remove(&entry.owner);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+
+    fn contains_key(&self, session_id: &str) -> bool {
+        self.sessions.contains_key(session_id)
+    }
+
+    fn get(&self, session_id: &str) -> Option<&WaitingHalf> {
+        self.sessions.get(session_id)
+    }
+
+    fn values(&self) -> std::collections::hash_map::Values<'_, String, WaitingHalf> {
+        self.sessions.values()
+    }
+
+    fn active_count(&self) -> usize {
+        self.active_count
+    }
+
+    /// True when another waiting (not yet paired) session for `owner` would exceed a budget.
+    fn budget_exhausted(&self, owner: &str) -> bool {
+        self.waiting_total >= MAX_PENDING_SESSIONS
+            || self.waiting_by_owner.get(owner).copied().unwrap_or(0)
+                >= MAX_PENDING_SESSIONS_PER_MACHINE
+    }
+
+    fn insert(&mut self, session_id: String, entry: WaitingHalf) -> Option<WaitingHalf> {
+        Self::account_added(
+            &mut self.waiting_total,
+            &mut self.waiting_by_owner,
+            &mut self.active_count,
+            &entry,
+        );
+        let replaced = self.sessions.insert(session_id, entry);
+        if let Some(ref previous) = replaced {
+            Self::account_removed(
+                &mut self.waiting_total,
+                &mut self.waiting_by_owner,
+                &mut self.active_count,
+                previous,
+            );
+        }
+        replaced
+    }
+
+    fn remove(&mut self, session_id: &str) -> Option<WaitingHalf> {
+        let removed = self.sessions.remove(session_id)?;
+        Self::account_removed(
+            &mut self.waiting_total,
+            &mut self.waiting_by_owner,
+            &mut self.active_count,
+            &removed,
+        );
+        Some(removed)
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&String, &mut WaitingHalf) -> bool) {
+        let waiting_total = &mut self.waiting_total;
+        let waiting_by_owner = &mut self.waiting_by_owner;
+        let active_count = &mut self.active_count;
+        self.sessions.retain(|session_id, entry| {
+            if keep(session_id, entry) {
+                true
+            } else {
+                Self::account_removed(waiting_total, waiting_by_owner, active_count, entry);
+                false
+            }
+        });
+    }
+
+    fn pair_or_wait(&mut self, session_id: &str, kind: HalfKind) -> Option<(u64, PairingOutcome)> {
+        let waiting = self.sessions.get_mut(session_id)?;
+        let generation = waiting.generation;
+        if let Some(tx) = waiting.notify.take() {
+            if !waiting.active {
+                Self::account_removed(
+                    &mut self.waiting_total,
+                    &mut self.waiting_by_owner,
+                    &mut self.active_count,
+                    waiting,
+                );
+                waiting.active = true;
+                Self::account_added(
+                    &mut self.waiting_total,
+                    &mut self.waiting_by_owner,
+                    &mut self.active_count,
+                    waiting,
+                );
+            }
+            Some((generation, PairingOutcome::HandOff(tx)))
+        } else {
+            let (tx, rx) = oneshot::channel();
+            waiting.kind = Some(kind);
+            waiting.notify = Some(tx);
+            Some((generation, PairingOutcome::Waiting { rx }))
+        }
+    }
+
+    fn set_account_session(&mut self, session_id: &str, account_session: Option<String>) {
+        if let Some(entry) = self.sessions.get_mut(session_id) {
+            entry.account_session = account_session;
+        }
+    }
+
+    #[cfg(test)]
+    fn mark_active(&mut self, session_id: &str) -> bool {
+        let Some(entry) = self.sessions.get_mut(session_id) else {
+            return false;
+        };
+        if entry.active {
+            return false;
+        }
+        Self::account_removed(
+            &mut self.waiting_total,
+            &mut self.waiting_by_owner,
+            &mut self.active_count,
+            entry,
+        );
+        entry.active = true;
+        Self::account_added(
+            &mut self.waiting_total,
+            &mut self.waiting_by_owner,
+            &mut self.active_count,
+            entry,
+        );
+        true
+    }
+
+    #[cfg(test)]
+    fn assert_consistent(&self) {
+        let mut expected_waiting = 0usize;
+        let mut expected_active = 0usize;
+        let mut expected_by_owner: HashMap<&str, usize> = HashMap::new();
+        for entry in self.sessions.values() {
+            if entry.active {
+                expected_active += 1;
+            } else {
+                expected_waiting += 1;
+                *expected_by_owner.entry(entry.owner.as_str()).or_insert(0) += 1;
+            }
+        }
+        assert_eq!(self.waiting_total, expected_waiting);
+        assert_eq!(self.active_count, expected_active);
+        assert_eq!(self.waiting_by_owner.len(), expected_by_owner.len());
+        for (owner, count) in &self.waiting_by_owner {
+            assert!(*count > 0, "zero-count owner entry must be pruned");
+            assert_eq!(expected_by_owner.get(owner.as_str()), Some(count));
+        }
+    }
 }
 
 /// A sealed account grant on its way to a daemon, with the slot its acknowledgement must
@@ -484,7 +671,7 @@ struct RelayInner {
     /// a stale phone never locks the daemon's control reconnects or attach out of the relay.
     device_token_admission: Mutex<HashMap<IpAddr, AttemptTracker>>,
     next_generation: AtomicU64,
-    pending_sessions: Mutex<HashMap<String, WaitingHalf>>,
+    pending_sessions: Mutex<SessionRegistry>,
     /// Suspension signals keyed by control generation, so that every alias of one control
     /// tunnel resolves to the same live registration no matter which name the sweeper matched.
     control_suspensions: Mutex<HashMap<u64, SuspensionSignal>>,
@@ -644,7 +831,7 @@ impl RelayState {
                 admission: Mutex::new(HashMap::new()),
                 device_token_admission: Mutex::new(HashMap::new()),
                 next_generation: AtomicU64::new(1),
-                pending_sessions: Mutex::new(HashMap::new()),
+                pending_sessions: Mutex::new(SessionRegistry::default()),
                 control_suspensions: Mutex::new(HashMap::new()),
                 enrollments: Mutex::new(HashMap::new()),
                 rejected_device_tokens: Mutex::new(HashMap::new()),
@@ -710,7 +897,7 @@ impl RelayState {
                 key_store_path,
                 admission: Mutex::new(HashMap::new()),
                 device_token_admission: Mutex::new(HashMap::new()),
-                pending_sessions: Mutex::new(HashMap::new()),
+                pending_sessions: Mutex::new(SessionRegistry::default()),
                 control_suspensions: Mutex::new(HashMap::new()),
                 enrollments: Mutex::new(HashMap::new()),
                 rejected_device_tokens: Mutex::new(HashMap::new()),
@@ -1849,7 +2036,7 @@ impl RelayState {
             return Err(IssueRejection::StaleGeneration);
         }
         let mut sessions = self.inner.pending_sessions.lock();
-        if pending_budget_exhausted(&sessions, machine_token) || sessions.contains_key(session_id) {
+        if sessions.budget_exhausted(machine_token) || sessions.contains_key(session_id) {
             return Err(IssueRejection::Busy);
         }
         match channel.tx.try_send(IncomingSessionNotice {
@@ -1913,8 +2100,7 @@ impl RelayState {
 
     /// Relay sessions whose two halves are connected.
     pub(crate) fn open_sessions(&self) -> u64 {
-        let sessions = self.inner.pending_sessions.lock();
-        sessions.values().filter(|session| session.active).count() as u64
+        self.inner.pending_sessions.lock().active_count() as u64
     }
 
     /// The load of every node this control relay hears, itself included, given the stored routes.
@@ -1965,7 +2151,7 @@ impl RelayState {
         // pending_sessions) so the two paths cannot deadlock against each other.
         let channels = self.inner.control_channels.lock();
         let mut sessions = self.inner.pending_sessions.lock();
-        let waiting = sessions.get_mut(session_id).ok_or(StatusCode::NOT_FOUND)?;
+        let waiting = sessions.get(session_id).ok_or(StatusCode::NOT_FOUND)?;
         // An allocation for the encrypted path is only ever taken by the opaque route, and a
         // plain allocation is never taken by it: the two carry different traffic and must not
         // be interchangeable.
@@ -1990,16 +2176,9 @@ impl RelayState {
         {
             return Err(StatusCode::GONE);
         }
-        let outcome = if let Some(tx) = waiting.notify.take() {
-            waiting.active = true;
-            PairingOutcome::HandOff(tx)
-        } else {
-            let (tx, rx) = oneshot::channel();
-            waiting.kind = Some(kind);
-            waiting.notify = Some(tx);
-            PairingOutcome::Waiting { rx }
-        };
-        Ok((waiting.generation, outcome))
+        sessions
+            .pair_or_wait(session_id, kind)
+            .ok_or(StatusCode::NOT_FOUND)
     }
 
     fn remove_pending(&self, session_id: &str, generation: u64) {
@@ -2085,7 +2264,7 @@ impl RelayState {
             }
             control_generation = channel.generation;
             let mut sessions = self.inner.pending_sessions.lock();
-            if pending_budget_exhausted(&sessions, machine) {
+            if sessions.budget_exhausted(machine) {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
             sessions.insert(
@@ -3601,9 +3780,10 @@ impl RelayState {
 
     /// Remembers which account session opened `session_id`, so that its sign-out can end it.
     fn note_account_session(&self, session_id: &str, account_session: Option<String>) {
-        if let Some(entry) = self.inner.pending_sessions.lock().get_mut(session_id) {
-            entry.account_session = account_session;
-        }
+        self.inner
+            .pending_sessions
+            .lock()
+            .set_account_session(session_id, account_session);
     }
 
     pub(crate) fn has_control_channel(&self, machine_id: &str) -> bool {
@@ -8718,13 +8898,7 @@ pub(crate) mod tests {
                 state.try_issue_session_of_kind("machine-0", &id, None, false, SessionKind::Http),
                 Ok(())
             );
-            state
-                .inner
-                .pending_sessions
-                .lock()
-                .get_mut(&id)
-                .unwrap()
-                .active = true;
+            assert!(state.inner.pending_sessions.lock().mark_active(&id));
             receivers[0].0.try_recv().unwrap();
         }
         // Waiting sessions are capped per machine with a typed reason.
@@ -14398,5 +14572,137 @@ pub(crate) mod tests {
         let _ = pump_relay_direction(&mut rx, &mut tx, &mut None, None, None).await;
         assert_eq!(tx.total, 20 * MAX_MESSAGE_SIZE);
         assert_eq!(tx.most, 256 * 1024);
+    }
+
+    #[test]
+    fn session_registry_counters_stay_exact_on_pairing_drop_and_sweep() {
+        let state = test_state(vec![]);
+        let (_gen_a, mut rx_a, _grants_a) = state.register_control_channel("m-a".into());
+        let (_gen_b, mut rx_b, _grants_b) = state.register_control_channel("m-b".into());
+
+        // Fill m-a to its per-machine waiting cap.
+        for i in 0..MAX_PENDING_SESSIONS_PER_MACHINE {
+            let id = format!("wait-a-{i}");
+            assert_eq!(
+                state.try_issue_session_of_kind("m-a", &id, None, false, SessionKind::Http),
+                Ok(())
+            );
+            rx_a.try_recv().unwrap();
+        }
+        assert_eq!(state.open_sessions(), 0);
+        assert_eq!(
+            state.try_issue_session_of_kind("m-a", "overflow", None, false, SessionKind::Http),
+            Err(IssueRejection::Busy)
+        );
+        state.inner.pending_sessions.lock().assert_consistent();
+
+        // Transitioning waiting -> active frees waiting budget and increments open_sessions.
+        assert!(state.inner.pending_sessions.lock().mark_active("wait-a-0"));
+        assert_eq!(state.open_sessions(), 1);
+        assert_eq!(
+            state.try_issue_session_of_kind("m-a", "replacement", None, false, SessionKind::Http),
+            Ok(())
+        );
+        rx_a.try_recv().unwrap();
+        state.inner.pending_sessions.lock().assert_consistent();
+
+        // Abrupt SessionGuard drop on a waiting session decrements counters and prunes owner key.
+        assert_eq!(
+            state.try_issue_session_of_kind("m-b", "drop-me", None, false, SessionKind::Http),
+            Ok(())
+        );
+        rx_b.try_recv().unwrap();
+        let drop_gen = state
+            .inner
+            .pending_sessions
+            .lock()
+            .get("drop-me")
+            .unwrap()
+            .generation;
+        {
+            let _guard = SessionGuard {
+                armed: true,
+                state: state.clone(),
+                session_id: "drop-me".into(),
+                generation: drop_gen,
+            };
+        }
+        assert!(!state.inner.pending_sessions.lock().contains_key("drop-me"));
+        state.inner.pending_sessions.lock().assert_consistent();
+
+        // Retain sweep removes waiting entries while preserving active sessions accurately.
+        state
+            .inner
+            .pending_sessions
+            .lock()
+            .retain(|_, entry| entry.active);
+        assert_eq!(state.open_sessions(), 1);
+        state.inner.pending_sessions.lock().assert_consistent();
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_pending_budget_exhausted_20k_active_sessions() {
+        const ACTIVE: usize = 20_000;
+        const WAITING: usize = 50;
+        const QUERIES: usize = 10_000;
+        let now = Instant::now();
+        let mut registry = SessionRegistry::default();
+        for i in 0..ACTIVE {
+            registry.insert(
+                format!("active-{i}"),
+                WaitingHalf {
+                    generation: i as u64,
+                    owner: format!("owner-{}", i % 1000),
+                    control_generation: 1,
+                    created_at: now,
+                    kind: None,
+                    opaque: false,
+                    session_kind: SessionKind::Http,
+                    notify: None,
+                    active: true,
+                    suspension: new_suspension_signal(),
+                    account_session: None,
+                },
+            );
+        }
+        for i in 0..WAITING {
+            registry.insert(
+                format!("waiting-{i}"),
+                WaitingHalf {
+                    generation: (ACTIVE + i) as u64,
+                    owner: format!("owner-{}", i % 10),
+                    control_generation: 1,
+                    created_at: now,
+                    kind: None,
+                    opaque: false,
+                    session_kind: SessionKind::Http,
+                    notify: None,
+                    active: false,
+                    suspension: new_suspension_signal(),
+                    account_session: None,
+                },
+            );
+        }
+        registry.assert_consistent();
+
+        let start = Instant::now();
+        let mut busy = 0usize;
+        for i in 0..QUERIES {
+            let owner = if i % 2 == 0 { "owner-0" } else { "owner-999" };
+            if registry.budget_exhausted(owner) {
+                busy += 1;
+            }
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(busy, 0);
+        assert_eq!(registry.active_count(), ACTIVE);
+        println!(
+            "10WH_BENCH relay_pending_budget_20k_active active={} waiting={} queries={} elapsed_ms={:.3}",
+            ACTIVE,
+            WAITING,
+            QUERIES,
+            elapsed.as_secs_f64() * 1000.0
+        );
     }
 }

@@ -81,11 +81,16 @@ pub fn symmetric_nat_skip(own: NatClass, peer: NatClass) -> bool {
 /// Total time [`probe_nat_mapping`] waits for answers.
 pub const NAT_PROBE_TIMEOUT: Duration = Duration::from_millis(3000);
 const NAT_PROBE_RETRANSMIT: Duration = Duration::from_millis(500);
+/// Once at least one STUN server answers, give remaining stragglers a short grace window
+/// instead of stalling the full `NAT_PROBE_TIMEOUT` on a dead/blocked server.
+const NAT_PROBE_STRAGGLER_GRACE: Duration = Duration::from_millis(200);
 
 /// Asks every server in `servers` for this socket's mapped address and returns the answers in
 /// server order (`None` = no answer within `timeout`). Unlike [`discover_public_endpoint`], which
 /// returns the first answer, this waits for each server so [`NatClass::from_mapped`] can compare
-/// them. Unanswered servers are re-asked every 500 ms; send failures (for example a firewall
+/// them. Unanswered servers are re-asked every 500 ms; once the first answer arrives, remaining
+/// unanswered servers are bounded by [`NAT_PROBE_STRAGGLER_GRACE`] so a single unreachable STUN
+/// server cannot stall NAT probing for the full timeout. Send failures (for example a firewall
 /// refusing outbound UDP) count as no answer, so the call always ends by `timeout`.
 pub async fn probe_nat_mapping(
     socket: &UdpSocket,
@@ -94,10 +99,11 @@ pub async fn probe_nat_mapping(
 ) -> Vec<Option<SocketAddrV4>> {
     let tx_ids: Vec<[u8; 12]> = servers.iter().map(|_| rand::random()).collect();
     let mut mapped: Vec<Option<SocketAddrV4>> = vec![None; servers.len()];
-    let deadline = tokio::time::Instant::now() + timeout;
+    let mut effective_deadline = tokio::time::Instant::now() + timeout;
+    let mut saw_any_answer = false;
     let mut next_send = tokio::time::Instant::now();
     let mut recv_buf = [0u8; 512];
-    while mapped.iter().any(Option::is_none) && tokio::time::Instant::now() < deadline {
+    while mapped.iter().any(Option::is_none) && tokio::time::Instant::now() < effective_deadline {
         tokio::select! {
             _ = tokio::time::sleep_until(next_send) => {
                 for (index, server) in servers.iter().enumerate() {
@@ -111,7 +117,7 @@ pub async fn probe_nat_mapping(
                 }
                 next_send += NAT_PROBE_RETRANSMIT;
             }
-            received = tokio::time::timeout_at(deadline, socket.recv_from(&mut recv_buf)) => {
+            received = tokio::time::timeout_at(effective_deadline, socket.recv_from(&mut recv_buf)) => {
                 match received {
                     Ok(Ok((len, from))) => {
                         for (index, server) in servers.iter().enumerate() {
@@ -121,6 +127,12 @@ pub async fn probe_nat_mapping(
                             if let Ok(addr) = parse_binding_response(&recv_buf[..len], &tx_ids[index]) {
                                 tracing::trace!(%from, mapped = %addr, "NAT probe answer");
                                 mapped[index] = Some(addr);
+                                if !saw_any_answer {
+                                    saw_any_answer = true;
+                                    let grace_deadline =
+                                        tokio::time::Instant::now() + NAT_PROBE_STRAGGLER_GRACE;
+                                    effective_deadline = effective_deadline.min(grace_deadline);
+                                }
                                 break;
                             }
                         }
@@ -635,5 +647,85 @@ mod tests {
         .expect("a healthy STUN responder must not stall behind a closed-port peer");
 
         assert_eq!(result.unwrap(), mapped);
+    }
+
+    #[tokio::test]
+    async fn probe_nat_mapping_returns_fast_on_straggler() {
+        let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let responder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let servers = [
+            responder.local_addr().unwrap(),
+            blackhole.local_addr().unwrap(),
+        ];
+        let mapped = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 77), 34567);
+
+        let respond = async {
+            let mut request = [0u8; 512];
+            let (len, from) = responder.recv_from(&mut request).await.unwrap();
+            assert_eq!(len, 20);
+            let mut response = [0u8; 32];
+            response[..20].copy_from_slice(&request[..20]);
+            response[..2].copy_from_slice(&STUN_BINDING_RESPONSE.to_be_bytes());
+            response[2..4].copy_from_slice(&12u16.to_be_bytes());
+            response[20..22].copy_from_slice(&STUN_ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+            response[22..24].copy_from_slice(&8u16.to_be_bytes());
+            response[25] = 1;
+            response[26..28]
+                .copy_from_slice(&(mapped.port() ^ STUN_MAGIC_COOKIE_UPPER_16).to_be_bytes());
+            response[28..32]
+                .copy_from_slice(&(u32::from(*mapped.ip()) ^ STUN_MAGIC_COOKIE).to_be_bytes());
+            responder.send_to(&response, from).await.unwrap();
+        };
+
+        let start = std::time::Instant::now();
+        let (result, ()) = tokio::join!(
+            probe_nat_mapping(&client, &servers, NAT_PROBE_TIMEOUT),
+            respond
+        );
+        let elapsed = start.elapsed();
+        assert_eq!(result, vec![Some(mapped), None]);
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "straggler STUN server must terminate via grace window, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_10wh_probe_nat_mapping_blackhole() {
+        let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let responder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let servers = [
+            responder.local_addr().unwrap(),
+            blackhole.local_addr().unwrap(),
+        ];
+        let mapped = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 88), 34568);
+        let respond = async {
+            let mut request = [0u8; 512];
+            if let Ok((_, from)) = responder.recv_from(&mut request).await {
+                let mut response = [0u8; 32];
+                response[..20].copy_from_slice(&request[..20]);
+                response[..2].copy_from_slice(&STUN_BINDING_RESPONSE.to_be_bytes());
+                response[2..4].copy_from_slice(&12u16.to_be_bytes());
+                response[20..22].copy_from_slice(&STUN_ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+                response[22..24].copy_from_slice(&8u16.to_be_bytes());
+                response[25] = 1;
+                response[26..28]
+                    .copy_from_slice(&(mapped.port() ^ STUN_MAGIC_COOKIE_UPPER_16).to_be_bytes());
+                response[28..32]
+                    .copy_from_slice(&(u32::from(*mapped.ip()) ^ STUN_MAGIC_COOKIE).to_be_bytes());
+                let _ = responder.send_to(&response, from).await;
+            }
+        };
+        let start = std::time::Instant::now();
+        let (result, ()) = tokio::join!(
+            probe_nat_mapping(&client, &servers, NAT_PROBE_TIMEOUT),
+            respond
+        );
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(result, vec![Some(mapped), None]);
+        println!("10WH_BENCH probe_nat_mapping_straggler ms={elapsed_ms:.3}");
     }
 }

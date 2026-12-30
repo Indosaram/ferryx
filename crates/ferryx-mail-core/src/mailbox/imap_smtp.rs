@@ -9,7 +9,7 @@ use super::{
 use crate::error::AppError;
 use crate::folder_normalize::FolderMetadata;
 use crate::imap_client::{
-    BodyFetchWithMdn, ImapClient, ImapEnvelope, ImapSearchCriteria, UidFlagsSnapshot,
+    BodyFetchWithMdn, FolderStatus, ImapClient, ImapEnvelope, ImapSearchCriteria, UidFlagsSnapshot,
 };
 
 pub struct ImapSmtpBackend {
@@ -114,6 +114,10 @@ impl MailboxBackend for ImapSmtpBackend {
         self.client()?.get_uid_validity(folder)
     }
 
+    fn folder_status(&mut self, folder: &str) -> Result<Option<FolderStatus>, AppError> {
+        self.client()?.folder_status(folder)
+    }
+
     fn validate_epoch(&mut self, folder: &str, expected: u32) -> Result<(), AppError> {
         self.client()?.validate_uid_validity(folder, expected)
     }
@@ -159,6 +163,21 @@ impl MailboxBackend for ImapSmtpBackend {
         uids: &[u32],
     ) -> Result<std::collections::HashMap<u32, Option<BodyFetchWithMdn>>, AppError> {
         self.client()?.fetch_bodies_by_uids(folder, uids)
+    }
+
+    fn fetch_body_hinted(
+        &mut self,
+        folder: &str,
+        message: &MessageRef,
+        size_hint: Option<u64>,
+        has_attachments: bool,
+    ) -> Result<Option<BodyFetchWithMdn>, AppError> {
+        self.client()?.fetch_body_with_mdn_by_uid_hinted(
+            folder,
+            message.uid,
+            size_hint,
+            has_attachments,
+        )
     }
 
     fn fetch_attachment(

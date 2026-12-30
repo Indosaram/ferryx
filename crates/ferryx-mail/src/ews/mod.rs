@@ -56,6 +56,16 @@ const ENVELOPE_FIELDS: [&str; 13] = [
     "item:Attachments",
     "item:Flag",
 ];
+/// Fields requested by the fast body path (avoids downloading double-base64 `MimeContent`
+/// containing multi-megabyte attachments just to display a small body).
+const BODY_FIELDS: [&str; 6] = [
+    "item:Body",
+    "item:TextBody",
+    "item:UniqueBody",
+    "item:InternetMessageHeaders",
+    "item:ItemClass",
+    "item:Attachments",
+];
 /// Errors after which a message may still have been delivered.
 const MAYBE_SENT: [&str; 4] = [
     "ErrorInternalServerError",
@@ -271,6 +281,41 @@ fn check_version(document: &roxmltree::Document<'_>) -> Result<(), AppError> {
     }
 }
 
+/// Parses the SOAP XML once, validates HTTP status, SOAP faults, and Exchange server version,
+/// and hands the parsed `Document` directly to `f` so callers avoid double-parsing large payloads.
+fn with_response_doc<R>(
+    response: &EwsResponse,
+    f: impl FnOnce(&roxmltree::Document<'_>) -> Result<R, AppError>,
+) -> Result<R, AppError> {
+    match response.status {
+        200 | 500 => {
+            let text = soap::text_of(&response.body)?;
+            let document = soap::parse(&text).map_err(|error| match response.status {
+                500 => status_error(500),
+                _ => error,
+            })?;
+            if let Some(code) = soap::fault_code(&document) {
+                return Err(soap::response_error(&code));
+            }
+            check_version(&document)?;
+            f(&document)
+        }
+        301 | 302 | 303 | 307 | 308 => Err(AppError::Validation(format!(
+            "The Exchange address redirects to {}; enter that address instead",
+            response.location.as_deref().unwrap_or("another server")
+        ))),
+        403 => Err(soap::response_error("ErrorAccessDenied")),
+        404 => Err(AppError::Validation(
+            "No Exchange Web Services at this address".into(),
+        )),
+        // Not a network failure: repeating the same request cannot succeed.
+        413 => Err(AppError::Validation(
+            "The message is larger than this Exchange server accepts".into(),
+        )),
+        status => Err(status_error(status)),
+    }
+}
+
 /// The XML of a response that carries results, or the error it stands for.
 fn read_response(response: &EwsResponse) -> Result<String, AppError> {
     match response.status {
@@ -288,20 +333,101 @@ fn read_response(response: &EwsResponse) -> Result<String, AppError> {
             }
             Ok(text)
         }
-        301 | 302 | 303 | 307 | 308 => Err(AppError::Validation(format!(
-            "The Exchange address redirects to {}; enter that address instead",
-            response.location.as_deref().unwrap_or("another server")
-        ))),
-        403 => Err(soap::response_error("ErrorAccessDenied")),
-        404 => Err(AppError::Validation(
-            "No Exchange Web Services at this address".into(),
-        )),
-        // Not a network failure: repeating the same request cannot succeed.
-        413 => Err(AppError::Validation(
-            "The message is larger than this Exchange server accepts".into(),
-        )),
-        status => Err(status_error(status)),
+        _ => with_response_doc(response, |_| Ok(String::new())),
     }
+}
+
+enum FastBodyOutcome {
+    Found(BodyFetchWithMdn),
+    NotFound,
+    FallbackToMime,
+}
+
+fn internet_header(item: Node<'_, '_>, name: &str) -> Option<String> {
+    child(item, "InternetMessageHeaders")?
+        .children()
+        .filter(|node| node.is_element() && node.tag_name().name() == "InternetMessageHeader")
+        .find(|node| {
+            node.attribute("HeaderName")
+                .is_some_and(|header| header.eq_ignore_ascii_case(name))
+        })
+        .and_then(|node| node.text())
+        .map(|val| val.trim().to_string())
+        .filter(|val| !val.is_empty())
+}
+
+fn extract_fast_body(item: Node<'_, '_>) -> FastBodyOutcome {
+    let item_class = value(item, "ItemClass");
+    if item_class
+        .trim()
+        .to_ascii_uppercase()
+        .starts_with("IPM.NOTE.SMIME")
+    {
+        return FastBodyOutcome::FallbackToMime;
+    }
+
+    let mut text_body = child(item, "TextBody")
+        .and_then(|node| node.text())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut body_text: Option<String> = None;
+    let mut body_html: Option<String> = None;
+
+    if let Some(body_node) = child(item, "Body") {
+        let content = body_node.text().unwrap_or_default();
+        if !content.is_empty() {
+            match body_node.attribute("BodyType") {
+                Some(kind) if kind.eq_ignore_ascii_case("HTML") => {
+                    body_html = Some(content.to_string());
+                    body_text = text_body.take();
+                }
+                Some(kind) if kind.eq_ignore_ascii_case("Text") => {
+                    body_text = Some(content.to_string());
+                }
+                _ => {
+                    body_text = Some(content.to_string());
+                }
+            }
+        }
+    }
+
+    if body_text.is_none() && body_html.is_none() {
+        if let Some(unique_node) = child(item, "UniqueBody") {
+            let content = unique_node.text().unwrap_or_default();
+            if !content.is_empty() {
+                match unique_node.attribute("BodyType") {
+                    Some(kind) if kind.eq_ignore_ascii_case("HTML") => {
+                        body_html = Some(content.to_string());
+                        body_text = text_body.take();
+                    }
+                    _ => {
+                        body_text = Some(content.to_string());
+                    }
+                }
+            }
+        }
+        if body_text.is_none() && body_html.is_none() {
+            body_text = text_body.take();
+        }
+    }
+
+    if body_text.is_none() && body_html.is_none() {
+        return FastBodyOutcome::FallbackToMime;
+    }
+
+    FastBodyOutcome::Found(BodyFetchWithMdn {
+        body_text,
+        body_html,
+        mdn_requested: internet_header(item, "Disposition-Notification-To"),
+    })
+}
+
+fn is_property_schema_error(code: &str) -> bool {
+    matches!(
+        code,
+        "ErrorInvalidPropertyRequest" | "ErrorSchemaValidation"
+    )
 }
 
 /// A status that says nothing about the request itself. Only a busy server keeps every other
@@ -346,26 +472,39 @@ impl<T: EwsTransport> EwsBackend<T> {
         read_response(&response)
     }
 
-    /// Runs a change whose every result must succeed, except those `ignored`.
-    fn change(&mut self, operation: &str, ignored: Option<&str>) -> Result<(), AppError> {
-        let text = self.call(operation)?;
-        let document = soap::parse(&text)?;
-        for message in soap::response_messages(&document)? {
-            if let Some(code) = soap::failure(message) {
-                if ignored != Some(code.as_str()) {
-                    return Err(soap::response_error(&code));
-                }
-            }
-        }
-        Ok(())
+    /// Runs an operation and parses the SOAP XML response once, avoiding double-parsing.
+    fn call_doc<R>(
+        &mut self,
+        operation: &str,
+        f: impl FnOnce(&roxmltree::Document<'_>) -> Result<R, AppError>,
+    ) -> Result<R, AppError> {
+        let response = self
+            .session
+            .post(&soap::envelope(operation))
+            .map_err(PostError::into_app_error)?;
+        with_response_doc(&response, f)
     }
 
-    fn get_items(
-        &mut self,
+    /// Runs a change whose every result must succeed, except those `ignored`.
+    fn change(&mut self, operation: &str, ignored: Option<&str>) -> Result<(), AppError> {
+        self.call_doc(operation, |document| {
+            for message in soap::response_messages(document)? {
+                if let Some(code) = soap::failure(message) {
+                    if ignored != Some(code.as_str()) {
+                        return Err(soap::response_error(&code));
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn get_items_operation(
         ids: &[String],
         fields: &[&str],
         mime: bool,
-    ) -> Result<String, AppError> {
+        body_type: Option<&str>,
+    ) -> String {
         let fields: String = fields
             .iter()
             .map(|field| format!("<t:FieldURI FieldURI=\"{field}\"/>"))
@@ -380,10 +519,41 @@ impl<T: EwsTransport> EwsBackend<T> {
         } else {
             ""
         };
-        self.call(&format!(
-            "<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape>{mime}{fields}</m:ItemShape><m:ItemIds>{}</m:ItemIds></m:GetItem>",
+        let body_type = body_type
+            .map(|bt| format!("<t:BodyType>{bt}</t:BodyType>"))
+            .unwrap_or_default();
+        format!(
+            "<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape>{mime}{body_type}{fields}</m:ItemShape><m:ItemIds>{}</m:ItemIds></m:GetItem>",
             item_ids(ids)
-        ))
+        )
+    }
+
+    fn get_items_doc<R>(
+        &mut self,
+        ids: &[String],
+        fields: &[&str],
+        mime: bool,
+        body_type: Option<&str>,
+        f: impl FnOnce(&roxmltree::Document<'_>) -> Result<R, AppError>,
+    ) -> Result<R, AppError> {
+        let operation = Self::get_items_operation(ids, fields, mime, body_type);
+        self.call_doc(&operation, f)
+    }
+
+    fn fetch_body_via_mime(&mut self, id: &str) -> Result<Option<BodyFetchWithMdn>, AppError> {
+        self.get_items_doc(&[id.to_string()], &[], true, None, |document| {
+            let Some(item) = result_item(soap::response_messages(document)?[0])? else {
+                return Ok(None);
+            };
+            let content = value(item, "MimeContent");
+            if content.is_empty() {
+                return Ok(None);
+            }
+            let raw = BASE64_STANDARD
+                .decode(content.trim())
+                .map_err(|_| AppError::Validation("unreadable Exchange message".into()))?;
+            ferryx_mail_core::mailbox::pop3::body(&raw).map(Some)
+        })
     }
 
     /// Envelopes of those ids the server still has, and the ids it does not.
@@ -394,20 +564,21 @@ impl<T: EwsTransport> EwsBackend<T> {
         let mut found = Vec::new();
         let mut gone = Vec::new();
         for batch in ids.chunks(BATCH) {
-            let text = self.get_items(batch, &ENVELOPE_FIELDS, false)?;
-            let document = soap::parse(&text)?;
-            let results = soap::response_messages(&document)?;
-            if results.len() != batch.len() {
-                return Err(AppError::Validation(
-                    "Exchange answered for a different number of items".into(),
-                ));
-            }
-            for (id, message) in batch.iter().zip(results) {
-                match result_item(message)? {
-                    Some(item) => found.push(envelope(item)),
-                    None => gone.push(id.clone()),
+            self.get_items_doc(batch, &ENVELOPE_FIELDS, false, None, |document| {
+                let results = soap::response_messages(document)?;
+                if results.len() != batch.len() {
+                    return Err(AppError::Validation(
+                        "Exchange answered for a different number of items".into(),
+                    ));
                 }
-            }
+                for (id, message) in batch.iter().zip(results) {
+                    match result_item(message)? {
+                        Some(item) => found.push(envelope(item)),
+                        None => gone.push(id.clone()),
+                    }
+                }
+                Ok(())
+            })?;
         }
         Ok((found, gone))
     }
@@ -763,19 +934,42 @@ impl<T: EwsTransport> MailboxBackend for EwsBackend<T> {
         _folder: &str,
         message: &MessageRef,
     ) -> Result<Option<BodyFetchWithMdn>, AppError> {
-        let text = self.get_items(&[remote_id(message)?.to_string()], &[], true)?;
-        let document = soap::parse(&text)?;
-        let Some(item) = result_item(soap::response_messages(&document)?[0])? else {
-            return Ok(None);
-        };
-        let content = value(item, "MimeContent");
-        if content.is_empty() {
-            return Ok(None);
+        let id = remote_id(message)?.to_string();
+        let fast = self.get_items_doc(
+            &[id.clone()],
+            &BODY_FIELDS,
+            false,
+            Some("Best"),
+            |document| {
+                let result = soap::response_messages(document)?[0];
+                if let Some(code) = soap::failure(result) {
+                    if code == "ErrorItemNotFound" {
+                        return Ok(FastBodyOutcome::NotFound);
+                    }
+                    if is_property_schema_error(&code) {
+                        return Ok(FastBodyOutcome::FallbackToMime);
+                    }
+                    return Err(soap::response_error(&code));
+                }
+                let Some(item) = result_item(result)? else {
+                    return Ok(FastBodyOutcome::NotFound);
+                };
+                Ok(extract_fast_body(item))
+            },
+        );
+
+        match fast {
+            Ok(FastBodyOutcome::Found(body)) => Ok(Some(body)),
+            Ok(FastBodyOutcome::NotFound) => Ok(None),
+            Ok(FastBodyOutcome::FallbackToMime) => self.fetch_body_via_mime(&id),
+            Err(err)
+                if err.to_string().contains("ErrorInvalidPropertyRequest")
+                    || err.to_string().contains("ErrorSchemaValidation") =>
+            {
+                self.fetch_body_via_mime(&id)
+            }
+            Err(err) => Err(err),
         }
-        let raw = BASE64_STANDARD
-            .decode(content.trim())
-            .map_err(|_| AppError::Validation("unreadable Exchange message".into()))?;
-        ferryx_mail_core::mailbox::pop3::body(&raw).map(Some)
     }
 
     fn fetch_attachment(
@@ -784,25 +978,26 @@ impl<T: EwsTransport> MailboxBackend for EwsBackend<T> {
         _message: &MessageRef,
         part_id: &str,
     ) -> Result<Vec<u8>, AppError> {
-        let text = self.call(&format!(
+        let operation = format!(
             "<m:GetAttachment><m:AttachmentShape><t:IncludeMimeContent>true</t:IncludeMimeContent></m:AttachmentShape><m:AttachmentIds><t:AttachmentId Id=\"{}\"/></m:AttachmentIds></m:GetAttachment>",
             escape(part_id)
-        ))?;
-        let document = soap::parse(&text)?;
-        let message = soap::response_messages(&document)?[0];
-        if let Some(code) = soap::failure(message) {
-            return Err(soap::response_error(&code));
-        }
-        // A file carries Content, empty for an empty file; an attached item carries its MIME.
-        let content = message
-            .descendants()
-            .find(|node| matches!(node.tag_name().name(), "Content" | "MimeContent"))
-            .ok_or_else(|| AppError::Validation("Exchange returned no attachment".into()))?
-            .text()
-            .unwrap_or_default();
-        BASE64_STANDARD
-            .decode(content.trim())
-            .map_err(|_| AppError::Validation("unreadable Exchange attachment".into()))
+        );
+        self.call_doc(&operation, |document| {
+            let message = soap::response_messages(document)?[0];
+            if let Some(code) = soap::failure(message) {
+                return Err(soap::response_error(&code));
+            }
+            // A file carries Content, empty for an empty file; an attached item carries its MIME.
+            let content = message
+                .descendants()
+                .find(|node| matches!(node.tag_name().name(), "Content" | "MimeContent"))
+                .ok_or_else(|| AppError::Validation("Exchange returned no attachment".into()))?
+                .text()
+                .unwrap_or_default();
+            BASE64_STANDARD
+                .decode(content.trim())
+                .map_err(|_| AppError::Validation("unreadable Exchange attachment".into()))
+        })
     }
 
     fn message_flags(
@@ -812,14 +1007,20 @@ impl<T: EwsTransport> MailboxBackend for EwsBackend<T> {
     ) -> Result<UidFlagsSnapshot, AppError> {
         let mut snapshot = Vec::new();
         for batch in messages.chunks(BATCH) {
-            let text =
-                self.get_items(&remote_ids(batch)?, &["message:IsRead", "item:Flag"], false)?;
-            let document = soap::parse(&text)?;
-            for (message, result) in batch.iter().zip(soap::response_messages(&document)?) {
-                if let Some(item) = result_item(result)? {
-                    snapshot.push((message.uid, is_read(item), is_flagged(item)));
-                }
-            }
+            self.get_items_doc(
+                &remote_ids(batch)?,
+                &["message:IsRead", "item:Flag"],
+                false,
+                None,
+                |document| {
+                    for (message, result) in batch.iter().zip(soap::response_messages(document)?) {
+                        if let Some(item) = result_item(result)? {
+                            snapshot.push((message.uid, is_read(item), is_flagged(item)));
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
         }
         Ok((snapshot, EPOCH))
     }
@@ -845,23 +1046,25 @@ impl<T: EwsTransport> MailboxBackend for EwsBackend<T> {
         };
         for batch in messages.chunks(BATCH) {
             // A change needs the item's current change key.
-            let text = self.get_items(&remote_ids(batch)?, &[], false)?;
-            let document = soap::parse(&text)?;
-            let mut changes = String::new();
-            for result in soap::response_messages(&document)? {
-                // As with an IMAP STORE, a message that is gone is nothing to change.
-                let Some(item) = result_item(result)? else {
-                    continue;
-                };
-                let id = child(item, "ItemId");
-                let attribute =
-                    |name: &str| escape(id.and_then(|id| id.attribute(name)).unwrap_or_default());
-                changes.push_str(&format!(
-                    "<t:ItemChange><t:ItemId Id=\"{}\" ChangeKey=\"{}\"/><t:Updates><t:SetItemField><t:FieldURI FieldURI=\"{field}\"/><t:Message>{update}</t:Message></t:SetItemField></t:Updates></t:ItemChange>",
-                    attribute("Id"),
-                    attribute("ChangeKey"),
-                ));
-            }
+            let changes = self.get_items_doc(&remote_ids(batch)?, &[], false, None, |document| {
+                let mut changes = String::new();
+                for result in soap::response_messages(document)? {
+                    // As with an IMAP STORE, a message that is gone is nothing to change.
+                    let Some(item) = result_item(result)? else {
+                        continue;
+                    };
+                    let id = child(item, "ItemId");
+                    let attribute = |name: &str| {
+                        escape(id.and_then(|id| id.attribute(name)).unwrap_or_default())
+                    };
+                    changes.push_str(&format!(
+                        "<t:ItemChange><t:ItemId Id=\"{}\" ChangeKey=\"{}\"/><t:Updates><t:SetItemField><t:FieldURI FieldURI=\"{field}\"/><t:Message>{update}</t:Message></t:SetItemField></t:Updates></t:ItemChange>",
+                        attribute("Id"),
+                        attribute("ChangeKey"),
+                    ));
+                }
+                Ok(changes)
+            })?;
             if changes.is_empty() {
                 continue;
             }

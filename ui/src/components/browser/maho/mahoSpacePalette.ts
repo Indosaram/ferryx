@@ -383,15 +383,44 @@ export function spacePaletteCssVars(palette: MahoSpacePalette): Record<string, s
 /** The container attribute that scopes a Space theme. */
 export const MAHO_SPACE_ATTRIBUTE = "data-maho-space";
 
+const SPACE_PALETTE_STYLE_CACHE_LIMIT = 64;
+const spacePaletteStyleCache = new Map<string, Readonly<Record<string, string>>>();
+
+function spacePaletteCacheKey(
+  hex: string,
+  scheme: MahoScheme,
+  themeBase?: MahoThemeBase,
+): string {
+  if (!themeBase) return `${hex}|${scheme}`;
+  return `${hex}|${scheme}|${themeBase.surface ?? ""}|${themeBase.foreground ?? ""}|${themeBase.mutedForeground ?? ""}|${themeBase.accent ?? ""}`;
+}
+
 /**
  * Spread onto a `[data-maho-space]` element's `style`: `<div data-maho-space="space-id" style={...}>`.
  * Returning the vars rather than mutating a node keeps this pure and testable while
  * still being a one-liner at the call site.
+ *
+ * Results are cached in a small deterministic LRU (64 entries) because WCAG contrast
+ * solving runs ~1.5k floating-point calculations per call.
  */
 export function spacePaletteStyle(
   hex: string,
   scheme: MahoScheme,
   themeBase?: MahoThemeBase,
 ): Record<string, string> {
-  return spacePaletteCssVars(deriveSpacePalette(hex, scheme, themeBase));
+  const key = spacePaletteCacheKey(hex, scheme, themeBase);
+  const cached = spacePaletteStyleCache.get(key);
+  if (cached) {
+    // Refresh LRU position.
+    spacePaletteStyleCache.delete(key);
+    spacePaletteStyleCache.set(key, cached);
+    return cached as Record<string, string>;
+  }
+  const computed = Object.freeze(spacePaletteCssVars(deriveSpacePalette(hex, scheme, themeBase)));
+  spacePaletteStyleCache.set(key, computed);
+  if (spacePaletteStyleCache.size > SPACE_PALETTE_STYLE_CACHE_LIMIT) {
+    const oldest = spacePaletteStyleCache.keys().next().value;
+    if (oldest !== undefined) spacePaletteStyleCache.delete(oldest);
+  }
+  return computed as Record<string, string>;
 }

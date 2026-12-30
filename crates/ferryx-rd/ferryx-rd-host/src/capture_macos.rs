@@ -251,85 +251,9 @@ impl CaptureConfig {
     }
 }
 
-/// Bounded count of reusable BGRA frame buffers kept by [`BgraBufferPool`]
-/// (matches `CAPTURE_QUEUE_DEPTH` plus one in-flight encoder frame).
-const BGRA_BUFFER_POOL_SLOTS: usize = 4;
-
-/// Reusable `Vec<u8>` pool for copied BGRA frames so compatibility capture does
-/// not allocate and free multi-MB buffers on every frame (~2 GB/s at 4K60).
-struct BgraBufferPool {
-    slots: Mutex<Vec<Vec<u8>>>,
-    max_slots: usize,
-}
-
-impl BgraBufferPool {
-    fn new(max_slots: usize) -> Self {
-        Self {
-            slots: Mutex::new(Vec::with_capacity(max_slots)),
-            max_slots,
-        }
-    }
-
-    #[cfg(any(target_os = "macos", test))]
-    fn checkout(&self, len: usize) -> Vec<u8> {
-        let mut buf = {
-            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(index) = slots.iter().position(|slot| slot.capacity() >= len) {
-                slots.swap_remove(index)
-            } else {
-                slots.pop().unwrap_or_default()
-            }
-        };
-        buf.clear();
-        if len > 0 && buf.capacity() > len.saturating_mul(2) {
-            // Release oversized allocations after a display downsize.
-            buf = Vec::with_capacity(len);
-        } else if buf.capacity() < len {
-            buf.reserve_exact(len);
-        }
-        buf
-    }
-
-    fn recycle(&self, mut buf: Vec<u8>) {
-        if buf.capacity() == 0 {
-            return;
-        }
-        buf.clear();
-        let evicted = {
-            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            if slots.len() < self.max_slots {
-                slots.push(buf);
-                return;
-            }
-            if let Some((min_idx, min_cap)) = slots
-                .iter()
-                .enumerate()
-                .map(|(idx, slot)| (idx, slot.capacity()))
-                .min_by_key(|&(_, cap)| cap)
-            {
-                if buf.capacity() > min_cap {
-                    std::mem::replace(&mut slots[min_idx], buf)
-                } else {
-                    buf
-                }
-            } else {
-                buf
-            }
-        };
-        drop(evicted);
-    }
-
-    #[cfg(any(target_os = "macos", test))]
-    fn clear(&self) {
-        let drained = std::mem::take(&mut *self.slots.lock().unwrap_or_else(|e| e.into_inner()));
-        drop(drained);
-    }
-}
-
-fn bgra_buffer_pool() -> &'static BgraBufferPool {
-    static POOL: std::sync::OnceLock<BgraBufferPool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| BgraBufferPool::new(BGRA_BUFFER_POOL_SLOTS))
-}
+use crate::buffer_pool::bgra_buffer_pool;
+#[cfg(test)]
+use crate::buffer_pool::{BgraBufferPool, BGRA_BUFFER_POOL_SLOTS};
 
 #[derive(Debug)]
 pub struct CaptureFrame {
@@ -1875,7 +1799,7 @@ mod tests {
         for _ in 0..(BGRA_BUFFER_POOL_SLOTS + 3) {
             pool.recycle(Vec::with_capacity(4096));
         }
-        assert_eq!(pool.slots.lock().unwrap().len(), BGRA_BUFFER_POOL_SLOTS);
+        assert_eq!(pool.len(), BGRA_BUFFER_POOL_SLOTS);
 
         // Downsizing releases oversized buffers instead of pinning stale capacity.
         let downsize_pool = BgraBufferPool::new(1);
@@ -1884,7 +1808,7 @@ mod tests {
         assert!(shrunk.capacity() <= 2048);
 
         pool.clear();
-        assert!(pool.slots.lock().unwrap().is_empty());
+        assert_eq!(pool.len(), 0);
     }
 
     #[test]

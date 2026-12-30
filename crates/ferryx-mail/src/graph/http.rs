@@ -9,8 +9,8 @@ use ferryx_mail_core::error::AppError;
 
 /// The longest pause one call takes for throttling; a longer one is returned to the
 /// caller and remembered, so later calls stay away until it has passed.
-const MAX_WAIT: Duration = Duration::from_secs(60);
-const ATTEMPTS: u32 = 4;
+pub(crate) const MAX_WAIT: Duration = Duration::from_secs(60);
+pub(crate) const ATTEMPTS: u32 = 4;
 
 static THROTTLED_UNTIL: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
 
@@ -21,6 +21,18 @@ pub(crate) enum Method {
     Patch,
     Put,
     Delete,
+}
+
+impl Method {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Method::Get => "GET",
+            Method::Post => "POST",
+            Method::Patch => "PATCH",
+            Method::Put => "PUT",
+            Method::Delete => "DELETE",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -57,19 +69,22 @@ pub(crate) trait GraphTransport: Send {
     }
 }
 
+static SHARED_CLIENT: LazyLock<Result<reqwest::blocking::Client, String>> = LazyLock::new(|| {
+    ferryx_mail_core::tls::http_blocking_client_builder()
+        .map_err(|error| error.to_string())?
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|error| format!("http client: {error}"))
+});
+
 pub(crate) struct ReqwestGraph(reqwest::blocking::Client);
 
 impl ReqwestGraph {
     pub(crate) fn new() -> Result<Self, AppError> {
-        static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
-        if let Some(client) = CLIENT.get() {
-            return Ok(Self(client.clone()));
-        }
-        let client = ferryx_mail_core::tls::http_blocking_client_builder()?
-            .timeout(Duration::from_secs(120))
-            .build()
-            .map_err(|error| AppError::Network(format!("http client: {error}")))?;
-        Ok(Self(CLIENT.get_or_init(|| client).clone()))
+        SHARED_CLIENT
+            .as_ref()
+            .map(|client| Self(client.clone()))
+            .map_err(|error| AppError::Network(error.clone()))
     }
 }
 
@@ -127,6 +142,10 @@ fn throttled() -> std::sync::MutexGuard<'static, HashMap<String, Instant>> {
     THROTTLED_UNTIL
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub(crate) fn record_throttle(mailbox: &str, wait: Duration) {
+    throttled().insert(mailbox.to_string(), Instant::now() + wait);
 }
 
 /// Sends `request`, waiting as `Retry-After` says. A 429 was not processed, so every

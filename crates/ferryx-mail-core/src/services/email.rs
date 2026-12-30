@@ -316,29 +316,67 @@ pub fn get_email_imap_info(
 }
 
 pub fn mark_read(conn: &rusqlite::Connection, email_id: &str) -> Result<(), AppError> {
-    let changed = conn.execute("UPDATE emails SET is_read = 1 WHERE id = ?1", [email_id])?;
-    if changed == 0 {
-        return Err(AppError::NotFound(format!("Email {email_id} not found")));
+    let (folder_id, was_read): (String, bool) = conn
+        .query_row(
+            "SELECT folder_id, is_read FROM emails WHERE id = ?1",
+            [email_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| AppError::NotFound(format!("Email {email_id} not found")))?;
+
+    if !was_read {
+        let changed = conn.execute(
+            "UPDATE emails SET is_read = 1 WHERE id = ?1 AND is_read = 0",
+            [email_id],
+        )?;
+        if changed > 0 {
+            conn.execute(
+                "UPDATE folders
+                 SET unread_count = MAX(0, unread_count - 1),
+                     reconciliation_version = reconciliation_version + 1
+                 WHERE id = ?1",
+                [&folder_id],
+            )?;
+            return Ok(());
+        }
     }
-    super::folder::update_folder_unread_count(conn, email_id)?;
+
     conn.execute(
-        "UPDATE folders SET reconciliation_version=reconciliation_version+1
-        WHERE id=(SELECT folder_id FROM emails WHERE id=?1)",
-        [email_id],
+        "UPDATE folders SET reconciliation_version = reconciliation_version + 1 WHERE id = ?1",
+        [&folder_id],
     )?;
     Ok(())
 }
 
 pub fn mark_unread(conn: &rusqlite::Connection, email_id: &str) -> Result<(), AppError> {
-    let changed = conn.execute("UPDATE emails SET is_read = 0 WHERE id = ?1", [email_id])?;
-    if changed == 0 {
-        return Err(AppError::NotFound(format!("Email {email_id} not found")));
+    let (folder_id, was_read): (String, bool) = conn
+        .query_row(
+            "SELECT folder_id, is_read FROM emails WHERE id = ?1",
+            [email_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| AppError::NotFound(format!("Email {email_id} not found")))?;
+
+    if was_read {
+        let changed = conn.execute(
+            "UPDATE emails SET is_read = 0 WHERE id = ?1 AND is_read = 1",
+            [email_id],
+        )?;
+        if changed > 0 {
+            conn.execute(
+                "UPDATE folders
+                 SET unread_count = unread_count + 1,
+                     reconciliation_version = reconciliation_version + 1
+                 WHERE id = ?1",
+                [&folder_id],
+            )?;
+            return Ok(());
+        }
     }
-    super::folder::update_folder_unread_count(conn, email_id)?;
+
     conn.execute(
-        "UPDATE folders SET reconciliation_version=reconciliation_version+1
-        WHERE id=(SELECT folder_id FROM emails WHERE id=?1)",
-        [email_id],
+        "UPDATE folders SET reconciliation_version = reconciliation_version + 1 WHERE id = ?1",
+        [&folder_id],
     )?;
     Ok(())
 }
@@ -926,6 +964,71 @@ mod tests {
     }
 
     #[test]
+    fn test_perf_indexes_used_by_unread_count_and_body_fetch() {
+        let conn = setup_test_db();
+        seed_test_data(&conn);
+        // Verify 'now' literal in date column is accepted with all indexes active
+        // and foreign_keys = ON.
+        conn.execute(
+            "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, date, snippet, is_read, is_starred, is_draft, has_attachments, body_text, body_html, raw_size, body_fetched_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            rusqlite::params![
+                "em_now", "acc1", "fold1", 40_i64, "<now@example.com>", "Now",
+                "sender@example.com", "now", "Snippet", false, false, false, false,
+                Option::<String>::None, Option::<String>::None, 100_i64, Option::<String>::None
+            ],
+        )
+        .unwrap();
+        conn.execute_batch("ANALYZE;").unwrap();
+
+        let unread_plan: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM emails WHERE folder_id = 'fold1' AND is_read = 0",
+                )
+                .unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let unread_plan_joined = unread_plan.join(" | ");
+        assert!(
+            unread_plan_joined.contains("idx_emails_folder_unread_count")
+                && unread_plan_joined.contains("COVERING INDEX"),
+            "expected covering index idx_emails_folder_unread_count, got: {unread_plan_joined}"
+        );
+
+        let body_fetch_plan: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT e.id, f.path, e.uid
+                     FROM emails e
+                     JOIN folders f ON e.folder_id = f.id AND e.account_id = f.account_id
+                     WHERE e.account_id = 'acc1' AND e.body_fetched_at IS NULL
+                       AND e.uid BETWEEN 1 AND 4294967295 AND e.is_draft = 0
+                     ORDER BY e.date DESC
+                     LIMIT 50",
+                )
+                .unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let body_fetch_plan_joined = body_fetch_plan.join(" | ");
+        assert!(
+            body_fetch_plan_joined.contains("idx_emails_acc_unfetched_date"),
+            "expected partial index idx_emails_acc_unfetched_date, got: {body_fetch_plan_joined}"
+        );
+        assert!(
+            !body_fetch_plan_joined.contains("TEMP B-TREE"),
+            "expected no temp B-tree sort, got: {body_fetch_plan_joined}"
+        );
+    }
+
+    #[test]
     fn move_and_delete_no_recount_update_counts_on_explicit_recount() {
         let conn = setup_test_db();
         seed_test_data(&conn);
@@ -960,6 +1063,82 @@ mod tests {
             .unwrap();
         assert_eq!(f1_total, 0);
         assert_eq!(f2_total, 1);
+    }
+
+    #[test]
+    fn test_mark_read_and_mark_unread_delta_and_idempotency() {
+        let conn = setup_test_db();
+        seed_test_data(&conn);
+        // Align folder unread_count with seeded emails (em1 is unread, em2 is read).
+        conn.execute("UPDATE folders SET unread_count = 1 WHERE id = 'fold1'", [])
+            .unwrap();
+
+        mark_read(&conn, "em1").unwrap();
+        let (unread, ver): (i64, i64) = conn
+            .query_row(
+                "SELECT unread_count, reconciliation_version FROM folders WHERE id = 'fold1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(unread, 0);
+        assert_eq!(ver, 1);
+
+        // Idempotent second mark_read must not decrement below 0 or double-decrement.
+        mark_read(&conn, "em1").unwrap();
+        let unread_after_repeat: i64 = conn
+            .query_row(
+                "SELECT unread_count FROM folders WHERE id = 'fold1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unread_after_repeat, 0);
+
+        mark_unread(&conn, "em1").unwrap();
+        let unread_after_unread: i64 = conn
+            .query_row(
+                "SELECT unread_count FROM folders WHERE id = 'fold1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unread_after_unread, 1);
+
+        // Idempotent second mark_unread must not double-increment.
+        mark_unread(&conn, "em1").unwrap();
+        let unread_after_repeat_unread: i64 = conn
+            .query_row(
+                "SELECT unread_count FROM folders WHERE id = 'fold1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unread_after_repeat_unread, 1);
+
+        // Missing email returns NotFound.
+        assert!(matches!(
+            mark_read(&conn, "nonexistent"),
+            Err(AppError::NotFound(_))
+        ));
+        assert!(matches!(
+            mark_unread(&conn, "nonexistent"),
+            Err(AppError::NotFound(_))
+        ));
+
+        // Clamping guard: even if unread_count drifted to 0 while an email is unread,
+        // mark_read clamps at 0 and never goes negative.
+        conn.execute("UPDATE folders SET unread_count = 0 WHERE id = 'fold1'", [])
+            .unwrap();
+        mark_read(&conn, "em1").unwrap();
+        let clamped: i64 = conn
+            .query_row(
+                "SELECT unread_count FROM folders WHERE id = 'fold1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(clamped, 0);
     }
 
     #[test]
@@ -1036,5 +1215,67 @@ mod tests {
         conn.execute_batch("COMMIT;").unwrap();
         let elapsed_us = start.elapsed().as_micros();
         println!("10WH_BENCH bulk_move_no_recount moved=500 elapsed_us={elapsed_us}");
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_folder_unread_and_body_fetch() {
+        let mut conn = setup_test_db();
+        seed_test_data(&conn);
+        {
+            let tx = conn.transaction().unwrap();
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, date, snippet, is_read, is_starred, is_draft, has_attachments, body_text, body_html, raw_size, body_fetched_at)
+                     VALUES (?1, 'acc1', 'fold1', ?2, ?3, 'Bench', 's@example.com', ?4, 'snip', ?5, 0, 0, 0, ?6, NULL, 1024, ?7)",
+                )
+                .unwrap();
+            let pad = "x".repeat(512);
+            for i in 100_i64..10_100_i64 {
+                let id = format!("bench_{i}");
+                let mid = format!("<bench_{i}@example.com>");
+                let date = format!("2026-01-{:02}T{:02}:00:00Z", (i % 28) + 1, i % 24);
+                let is_read = i % 2 == 0;
+                let fetched = if i % 3 == 0 {
+                    None
+                } else {
+                    Some("2026-01-01T00:00:00Z")
+                };
+                stmt.execute(rusqlite::params![id, i, mid, date, is_read, pad, fetched])
+                    .unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+        conn.execute(
+            "UPDATE folders SET unread_count = (SELECT COUNT(*) FROM emails WHERE folder_id = 'fold1' AND is_read = 0) WHERE id = 'fold1'",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("ANALYZE;").unwrap();
+
+        let t0 = std::time::Instant::now();
+        for i in 0..100_i64 {
+            let uid = 101 + i * 2;
+            mark_read(&conn, &format!("bench_{uid}")).unwrap();
+        }
+        let mark_read_100_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..50 {
+            crate::services::folder::update_folder_unread_count(&conn, "bench_100").unwrap();
+        }
+        let recount_avg_ms = t1.elapsed().as_secs_f64() * 1000.0 / 50.0;
+
+        let t2 = std::time::Instant::now();
+        for _ in 0..50 {
+            let rows = get_emails_needing_body_fetch(&conn, "acc1", 50).unwrap();
+            assert_eq!(rows.len(), 50);
+        }
+        let body_fetch_avg_ms = t2.elapsed().as_secs_f64() * 1000.0 / 50.0;
+
+        println!(
+            "10WH_BENCH mark_read_100_ms={mark_read_100_ms:.3} unread_recount_avg_ms={recount_avg_ms:.3} body_fetch_limit50_avg_ms={body_fetch_avg_ms:.3}"
+        );
     }
 }

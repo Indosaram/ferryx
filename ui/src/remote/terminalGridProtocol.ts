@@ -182,11 +182,15 @@ export function parseGridFrame(text: string): GridFrame | null {
 }
 
 export function applyGridFrame(state: TerminalGridState | null, frame: GridFrame): TerminalGridState {
-  const lines = blankLines(frame.rows);
-
-  if (frame.type === "gridDiff" && state) {
-    for (const line of state.lines) {
-      if (line.index >= 0 && line.index < frame.rows) lines[line.index] = line;
+  let lines: GridLine[];
+  if (frame.type === "gridDiff" && state && state.lines.length === frame.rows) {
+    lines = state.lines.slice();
+  } else {
+    lines = blankLines(frame.rows);
+    if (frame.type === "gridDiff" && state) {
+      for (const line of state.lines) {
+        if (line.index >= 0 && line.index < frame.rows) lines[line.index] = line;
+      }
     }
   }
 

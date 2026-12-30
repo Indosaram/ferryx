@@ -376,7 +376,7 @@ impl RetainedHistory {
                 self.seal();
             }
             UnitKind::Text => {
-                let lines = unit.bytes.iter().filter(|byte| **byte == b'\n').count();
+                let lines = memchr::memchr_iter(b'\n', &unit.bytes).count();
                 self.text_bytes += unit.bytes.len();
                 self.text_lines += lines;
                 let block_bytes = self.budget.text_block_bytes();
@@ -543,11 +543,8 @@ pub fn strip_replay_queries(bytes: &mut Vec<u8>) {
 pub fn query_spans(bytes: &[u8]) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] != 0x1b {
-            index += 1;
-            continue;
-        }
+    while let Some(offset) = memchr::memchr(0x1b, &bytes[index..]) {
+        index += offset;
         match bytes.get(index + 1) {
             Some(b'[') => {
                 let start = index + 2;
@@ -592,6 +589,16 @@ pub fn query_spans(bytes: &[u8]) -> Vec<(usize, usize)> {
                 let mut cursor = start;
                 let mut end = None;
                 while cursor < bytes.len() {
+                    let next = if introducer == b']' {
+                        memchr::memchr2(0x07, 0x1b, &bytes[cursor..])
+                    } else {
+                        memchr::memchr(0x1b, &bytes[cursor..])
+                    };
+                    let Some(offset) = next else {
+                        cursor = bytes.len();
+                        break;
+                    };
+                    cursor += offset;
                     // BEL terminates an OSC only; in DCS, APC, PM and SOS it is payload.
                     if bytes[cursor] == 0x07 && introducer == b']' {
                         end = Some(cursor + 1);
@@ -1558,5 +1565,39 @@ mod tests {
         assert!(retained.image_bytes() <= 2 * image.len());
         assert!(retained.text_bytes() > budget.text_bytes / 2);
         assert!(retained.text_bytes() + retained.image_bytes() <= total);
+    }
+
+    #[test]
+    fn memchr_query_spans_handles_bel_and_st_boundaries() {
+        assert!(query_spans(b"no escape bytes here").is_empty());
+        assert!(query_spans(b"dangling esc \x1b").is_empty());
+        assert!(query_spans(b"unterminated osc \x1b]10;?").is_empty());
+        // BEL terminates OSC, not DCS/APC.
+        let sample = b"a\x1b]10;?\x07b\x1bP$q\x07m\x1b\\c\x1b[6nd\x1b[?uc";
+        let spans = query_spans(sample);
+        assert_eq!(spans.len(), 3);
+        assert_eq!(&sample[spans[0].0..spans[0].1], b"\x1b]10;?\x07");
+        assert_eq!(&sample[spans[1].0..spans[1].1], b"\x1bP$q\x07m\x1b\\");
+        assert_eq!(&sample[spans[2].0..spans[2].1], b"\x1b[?u");
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_query_spans_8mib() {
+        let mut payload = vec![b'x'; 8 * 1024 * 1024];
+        for pos in (0..payload.len()).step_by(65_536) {
+            let seq = b"\x1b[32mOK\x1b[0m";
+            if pos + seq.len() <= payload.len() {
+                payload[pos..pos + seq.len()].copy_from_slice(seq);
+            }
+        }
+        let start = std::time::Instant::now();
+        let spans = query_spans(&payload);
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let mib_s = (payload.len() as f64 / (1024.0 * 1024.0)) / (elapsed_ms / 1000.0);
+        println!(
+            "10WH_BENCH query_spans_8mib elapsed_ms={elapsed_ms:.2} throughput_mib_s={mib_s:.1} spans={}",
+            spans.len()
+        );
     }
 }

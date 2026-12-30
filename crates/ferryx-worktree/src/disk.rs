@@ -6,10 +6,12 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
+const DISK_SCAN_WORKERS: usize = 8;
+const DETACHED_LOG_BATCH_SIZE: usize = 256;
 
 struct ProgressThrottle {
     interval: Duration,
@@ -185,16 +187,22 @@ mod platform {
     }
 }
 
-/// Iterative depth-first walk keeps directory handles proportional to depth;
-/// a visited-directory set (`(dev, ino)` on Unix, canonical path on Windows)
-/// guards against cycles during tree changes without paying `canonicalize` per directory on Unix.
-/// Cancellation is checked between every filesystem operation/entry. Individual OS
-/// calls cannot be interrupted, but no subsequent traversal proceeds after cancel.
-/// Nested worktree roots are excluded so a repository row does not count them twice.
-pub fn scan_path(
+fn check_aborted(cancelled: &AtomicBool, local_abort: &AtomicBool) -> Result<(), IpcError> {
+    if cancelled.load(Ordering::Acquire) || local_abort.load(Ordering::Acquire) {
+        Err(IpcError::new(
+            IpcErrorCode::ScanCancelled,
+            "Disk scan cancelled",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn scan_path_inner(
     root: &Path,
-    excluded_roots: &[PathBuf],
+    is_excluded: &impl Fn(&Path) -> bool,
     cancelled: &AtomicBool,
+    local_abort: &AtomicBool,
     mut progress: impl FnMut(DiskWalkProgress) -> Result<(), IpcError>,
 ) -> Result<DiskWalkProgress, IpcError> {
     let mut total = DiskWalkProgress::default();
@@ -202,7 +210,7 @@ pub fn scan_path(
     let mut seen: HashSet<platform::DirIdentity> = HashSet::new();
     let mut next = Some(root.to_path_buf());
     loop {
-        check_cancelled(cancelled)?;
+        check_aborted(cancelled, local_abort)?;
         let path = if let Some(path) = next.take() {
             path
         } else if let Some((parent, entries)) = directories.last_mut() {
@@ -216,18 +224,18 @@ pub fn scan_path(
         } else {
             break;
         };
-        check_cancelled(cancelled)?;
-        if excluded_roots.iter().any(|excluded| excluded == &path) {
+        check_aborted(cancelled, local_abort)?;
+        if is_excluded(&path) {
             continue;
         }
         let metadata = fs::symlink_metadata(&path).map_err(|error| io_error(&path, error))?;
         total.entries += 1;
         if !platform::is_link(&path, &metadata) {
             if metadata.is_dir() {
-                check_cancelled(cancelled)?;
+                check_aborted(cancelled, local_abort)?;
                 let identity = platform::dir_identity(&path, &metadata)?;
                 if seen.insert(identity) {
-                    check_cancelled(cancelled)?;
+                    check_aborted(cancelled, local_abort)?;
                     directories.push((
                         path.clone(),
                         fs::read_dir(&path).map_err(|error| io_error(&path, error))?,
@@ -243,9 +251,37 @@ pub fn scan_path(
         }
         progress(total.clone())?;
     }
-    check_cancelled(cancelled)?;
+    check_aborted(cancelled, local_abort)?;
     progress(total.clone())?;
     Ok(total)
+}
+
+/// Iterative depth-first walk keeps directory handles proportional to depth;
+/// a visited-directory set (`(dev, ino)` on Unix, canonical path on Windows)
+/// guards against cycles during tree changes without paying `canonicalize` per directory on Unix.
+/// Cancellation is checked between every filesystem operation/entry. Individual OS
+/// calls cannot be interrupted, but no subsequent traversal proceeds after cancel.
+/// Nested worktree roots are excluded in O(1) via a `HashSet` so a repository row does not count
+/// them twice.
+pub fn scan_path(
+    root: &Path,
+    excluded_roots: &[PathBuf],
+    cancelled: &AtomicBool,
+    progress: impl FnMut(DiskWalkProgress) -> Result<(), IpcError>,
+) -> Result<DiskWalkProgress, IpcError> {
+    let never_abort = AtomicBool::new(false);
+    if excluded_roots.is_empty() {
+        scan_path_inner(root, &|_| false, cancelled, &never_abort, progress)
+    } else {
+        let excluded_set: HashSet<&Path> = excluded_roots.iter().map(PathBuf::as_path).collect();
+        scan_path_inner(
+            root,
+            &|path| excluded_set.contains(path),
+            cancelled,
+            &never_abort,
+            progress,
+        )
+    }
 }
 
 /// Preserve missing/prunable Git records without weakening the registry's root jail.
@@ -311,6 +347,146 @@ fn commit_times(manager: &WorktreeManager) -> Result<HashMap<String, i64>, IpcEr
         .collect()
 }
 
+/// Batches detached-HEAD committer timestamps into at most `ceil(N / 256)` `git log --no-walk`
+/// invocations instead of one `git show` subprocess per detached worktree. Any SHA missing from
+/// the batched map (e.g. a broken commit object) falls back to per-row `git show` so individual
+/// error reporting is preserved verbatim.
+fn detached_commit_times(
+    manager: &WorktreeManager,
+    worktrees: &[Worktree],
+    branch_times: &HashMap<String, i64>,
+    cancelled: &AtomicBool,
+) -> Result<HashMap<String, i64>, IpcError> {
+    let mut shas: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for worktree in worktrees {
+        let has_branch_time = worktree
+            .branch
+            .as_ref()
+            .is_some_and(|branch| branch_times.contains_key(branch));
+        if !has_branch_time
+            && !worktree.head.is_empty()
+            && !worktree.head.chars().all(|c| c == '0')
+            && seen.insert(worktree.head.as_str())
+        {
+            shas.push(worktree.head.as_str());
+        }
+    }
+    let mut out = HashMap::with_capacity(shas.len());
+    if shas.is_empty() {
+        return Ok(out);
+    }
+    for chunk in shas.chunks(DETACHED_LOG_BATCH_SIZE) {
+        check_cancelled(cancelled)?;
+        let mut args: Vec<&str> = Vec::with_capacity(chunk.len() + 3);
+        args.push("log");
+        args.push("--no-walk");
+        args.push("--format=%H%x09%ct");
+        args.extend_from_slice(chunk);
+        if let Ok(output) = git::run_git(manager.repo_root(), &args) {
+            for line in output.lines() {
+                if let Some((sha, ts)) = line.split_once('\t') {
+                    if let Ok(timestamp) = ts.trim().parse::<i64>() {
+                        out.insert(sha.to_owned(), timestamp);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn collect_single_worktree(
+    manager: &WorktreeManager,
+    worktree: Worktree,
+    branch_times: &HashMap<String, i64>,
+    detached_times: &HashMap<String, i64>,
+    all_roots: &HashSet<PathBuf>,
+    cancelled: &AtomicBool,
+    local_abort: &AtomicBool,
+    mut on_walk_delta: impl FnMut(u64, u64, u64, u64) -> Result<(), IpcError>,
+) -> Result<WorktreeDiskRow, IpcError> {
+    check_aborted(cancelled, local_abort)?;
+    let last_commit_at = worktree
+        .branch
+        .as_ref()
+        .and_then(|branch| branch_times.get(branch))
+        .copied()
+        .or_else(|| detached_times.get(&worktree.head).copied());
+    let mut row = WorktreeDiskRow {
+        last_commit_at,
+        worktree,
+        size_bytes: None,
+        is_dirty: None,
+        dirty_files: Vec::new(),
+        error: None,
+    };
+    // Detached HEADs not resolved by the batch query fall back to single-commit `git show`.
+    if row.last_commit_at.is_none()
+        && !row.worktree.head.is_empty()
+        && !row.worktree.head.chars().all(|c| c == '0')
+    {
+        check_aborted(cancelled, local_abort)?;
+        match git::run_git(
+            manager.repo_root(),
+            &["show", "-s", "--format=%ct", &row.worktree.head, "--"],
+        )
+        .map_err(IpcError::from)
+        .and_then(|output| {
+            output
+                .trim()
+                .parse::<i64>()
+                .map_err(|error| IpcError::new(IpcErrorCode::ParseError, error.to_string()))
+        }) {
+            Ok(timestamp) => row.last_commit_at = Some(timestamp),
+            Err(error) => row.error = Some(error),
+        }
+    }
+    check_aborted(cancelled, local_abort)?;
+    let own_root = row.worktree.path.as_path();
+    let mut prev_bytes = 0u64;
+    let mut prev_files = 0u64;
+    let mut prev_entries = 0u64;
+    let size = scan_path_inner(
+        own_root,
+        &|path| path != own_root && all_roots.contains(path),
+        cancelled,
+        local_abort,
+        |walk| {
+            let db = walk.bytes.saturating_sub(prev_bytes);
+            let df = walk.files.saturating_sub(prev_files);
+            let de = walk.entries.saturating_sub(prev_entries);
+            prev_bytes = walk.bytes;
+            prev_files = walk.files;
+            prev_entries = walk.entries;
+            on_walk_delta(db, df, de, walk.entries)
+        },
+    );
+    match size {
+        Ok(size) => row.size_bytes = Some(size.bytes),
+        Err(error) if error.code == IpcErrorCode::ScanCancelled => return Err(error),
+        Err(error) => row.error = Some(error),
+    }
+    check_aborted(cancelled, local_abort)?;
+    if row.size_bytes.is_some() && !row.worktree.bare {
+        match manager.check_dirty(&row.worktree.path) {
+            Ok(dirty) => {
+                row.is_dirty = Some(dirty.is_dirty);
+                row.dirty_files = dirty.files;
+            }
+            Err(error) => row.error = Some(error.into()),
+        }
+    }
+    check_aborted(cancelled, local_abort)?;
+    Ok(row)
+}
+
+enum DiskWorkerMsg {
+    Progress(PathBuf),
+    Done(usize, WorktreeDiskRow),
+    Cancelled(IpcError),
+}
+
 pub fn collect_workspace(
     manager: &WorktreeManager,
     cancelled: &AtomicBool,
@@ -335,96 +511,175 @@ pub fn collect_workspace(
     }
     check_cancelled(cancelled)?;
     let times = commit_times(manager)?;
-    let roots: Vec<_> = worktrees
+    let detached_times = detached_commit_times(manager, &worktrees, &times, cancelled)?;
+    let all_roots: HashSet<PathBuf> = worktrees
         .iter()
         .map(|worktree| worktree.path.clone())
         .collect();
+    let total_worktrees = worktrees.len();
     let mut status = WorkspaceDiskProgress {
-        total_worktrees: worktrees.len(),
+        total_worktrees,
         ..Default::default()
     };
     let mut throttle = ProgressThrottle::new(PROGRESS_EMIT_INTERVAL);
-    let mut rows = Vec::new();
-    for worktree in worktrees {
-        check_cancelled(cancelled)?;
-        status.current_path = Some(worktree.path.clone());
-        if throttle.should_emit(Instant::now(), false) {
-            progress(status.clone())?;
-        }
-        let mut row = WorktreeDiskRow {
-            last_commit_at: worktree
-                .branch
-                .as_ref()
-                .and_then(|branch| times.get(branch))
-                .copied(),
-            worktree,
-            size_bytes: None,
-            is_dirty: None,
-            dirty_files: Vec::new(),
-            error: None,
-        };
-        // Detached HEADs have no ref; read the listed commit, including missing paths.
-        if row.last_commit_at.is_none()
-            && !row.worktree.head.is_empty()
-            && !row.worktree.head.chars().all(|c| c == '0')
-        {
+
+    if total_worktrees <= 1 {
+        let local_abort = AtomicBool::new(false);
+        let mut rows = Vec::with_capacity(total_worktrees);
+        for worktree in worktrees {
             check_cancelled(cancelled)?;
-            match git::run_git(
-                manager.repo_root(),
-                &["show", "-s", "--format=%ct", &row.worktree.head, "--"],
-            )
-            .map_err(IpcError::from)
-            .and_then(|output| {
-                output
-                    .trim()
-                    .parse::<i64>()
-                    .map_err(|error| IpcError::new(IpcErrorCode::ParseError, error.to_string()))
-            }) {
-                Ok(timestamp) => row.last_commit_at = Some(timestamp),
-                Err(error) => row.error = Some(error),
-            }
-        }
-        check_cancelled(cancelled)?;
-        let excluded: Vec<_> = roots
-            .iter()
-            .filter(|path| *path != &row.worktree.path)
-            .cloned()
-            .collect();
-        let base = status.clone();
-        let size = scan_path(&row.worktree.path, &excluded, cancelled, |walk| {
-            status.scanned_bytes = base.scanned_bytes + walk.bytes;
-            status.scanned_files = base.scanned_files + walk.files;
-            status.scanned_entries = base.scanned_entries + walk.entries;
-            if walk.entries % 256 == 0 && throttle.should_emit(Instant::now(), false) {
+            status.current_path = Some(worktree.path.clone());
+            if throttle.should_emit(Instant::now(), false) {
                 progress(status.clone())?;
             }
-            Ok(())
-        });
-        match size {
-            Ok(size) => row.size_bytes = Some(size.bytes),
-            Err(error) if error.code == IpcErrorCode::ScanCancelled => return Err(error),
-            Err(error) => row.error = Some(error),
-        }
-        check_cancelled(cancelled)?;
-        if row.size_bytes.is_some() && !row.worktree.bare {
-            match manager.check_dirty(&row.worktree.path) {
-                Ok(dirty) => {
-                    row.is_dirty = Some(dirty.is_dirty);
-                    row.dirty_files = dirty.files;
-                }
-                Err(error) => row.error = Some(error.into()),
+            let row = collect_single_worktree(
+                manager,
+                worktree,
+                &times,
+                &detached_times,
+                &all_roots,
+                cancelled,
+                &local_abort,
+                |db, df, de, walk_entries| {
+                    status.scanned_bytes = status.scanned_bytes.saturating_add(db);
+                    status.scanned_files = status.scanned_files.saturating_add(df);
+                    status.scanned_entries = status.scanned_entries.saturating_add(de);
+                    if walk_entries % 256 == 0 && throttle.should_emit(Instant::now(), false) {
+                        progress(status.clone())?;
+                    }
+                    Ok(())
+                },
+            )?;
+            rows.push(row);
+            status.completed_worktrees += 1;
+            let is_final = status.completed_worktrees == status.total_worktrees;
+            if throttle.should_emit(Instant::now(), is_final) {
+                progress(status.clone())?;
             }
         }
         check_cancelled(cancelled)?;
-        rows.push(row);
-        status.completed_worktrees += 1;
-        let is_final = status.completed_worktrees == status.total_worktrees;
-        if throttle.should_emit(Instant::now(), is_final) {
-            progress(status.clone())?;
+        return Ok(rows);
+    }
+
+    let worker_count = total_worktrees.min(DISK_SCAN_WORKERS);
+    let next_idx = AtomicUsize::new(0);
+    let local_abort = AtomicBool::new(false);
+    let scanned_bytes = AtomicU64::new(0);
+    let scanned_files = AtomicU64::new(0);
+    let scanned_entries = AtomicU64::new(0);
+    let (tx, rx) = std::sync::mpsc::channel::<DiskWorkerMsg>();
+    let mut ordered: Vec<Option<WorktreeDiskRow>> = vec![None; total_worktrees];
+    let mut first_error: Option<IpcError> = None;
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let tx = tx.clone();
+            let worktrees_ref = &worktrees;
+            let times_ref = &times;
+            let detached_ref = &detached_times;
+            let all_roots_ref = &all_roots;
+            let next_idx_ref = &next_idx;
+            let local_abort_ref = &local_abort;
+            let bytes_ref = &scanned_bytes;
+            let files_ref = &scanned_files;
+            let entries_ref = &scanned_entries;
+            scope.spawn(move || loop {
+                if cancelled.load(Ordering::Acquire) || local_abort_ref.load(Ordering::Acquire) {
+                    break;
+                }
+                let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                if idx >= worktrees_ref.len() {
+                    break;
+                }
+                let wt = worktrees_ref[idx].clone();
+                let wt_path = wt.path.clone();
+                let _ = tx.send(DiskWorkerMsg::Progress(wt_path.clone()));
+                match collect_single_worktree(
+                    manager,
+                    wt,
+                    times_ref,
+                    detached_ref,
+                    all_roots_ref,
+                    cancelled,
+                    local_abort_ref,
+                    |db, df, de, walk_entries| {
+                        if db > 0 {
+                            bytes_ref.fetch_add(db, Ordering::Relaxed);
+                        }
+                        if df > 0 {
+                            files_ref.fetch_add(df, Ordering::Relaxed);
+                        }
+                        if de > 0 {
+                            entries_ref.fetch_add(de, Ordering::Relaxed);
+                        }
+                        if walk_entries % 256 == 0 {
+                            let _ = tx.send(DiskWorkerMsg::Progress(wt_path.clone()));
+                        }
+                        Ok(())
+                    },
+                ) {
+                    Ok(row) => {
+                        let _ = tx.send(DiskWorkerMsg::Done(idx, row));
+                    }
+                    Err(error) => {
+                        local_abort_ref.store(true, Ordering::Release);
+                        let _ = tx.send(DiskWorkerMsg::Cancelled(error));
+                        break;
+                    }
+                }
+            });
         }
+        drop(tx);
+
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                DiskWorkerMsg::Progress(path) => {
+                    if first_error.is_some() {
+                        continue;
+                    }
+                    status.current_path = Some(path);
+                    status.scanned_bytes = scanned_bytes.load(Ordering::Relaxed);
+                    status.scanned_files = scanned_files.load(Ordering::Relaxed);
+                    status.scanned_entries = scanned_entries.load(Ordering::Relaxed);
+                    if throttle.should_emit(Instant::now(), false) {
+                        if let Err(error) = progress(status.clone()) {
+                            first_error = Some(error);
+                            local_abort.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                DiskWorkerMsg::Done(idx, row) => {
+                    ordered[idx] = Some(row);
+                    status.completed_worktrees += 1;
+                    if first_error.is_some() {
+                        continue;
+                    }
+                    status.scanned_bytes = scanned_bytes.load(Ordering::Relaxed);
+                    status.scanned_files = scanned_files.load(Ordering::Relaxed);
+                    status.scanned_entries = scanned_entries.load(Ordering::Relaxed);
+                    let is_final = status.completed_worktrees == status.total_worktrees;
+                    if throttle.should_emit(Instant::now(), is_final) {
+                        if let Err(error) = progress(status.clone()) {
+                            first_error = Some(error);
+                            local_abort.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                DiskWorkerMsg::Cancelled(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    local_abort.store(true, Ordering::Release);
+                }
+            }
+        }
+    });
+
+    if let Some(error) = first_error {
+        return Err(error);
     }
     check_cancelled(cancelled)?;
-    Ok(rows)
+    Ok(ordered.into_iter().flatten().collect())
 }
 
 #[cfg(test)]

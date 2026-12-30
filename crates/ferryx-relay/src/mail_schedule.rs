@@ -86,7 +86,8 @@ impl MailSchedule {
     }
 
     /// One notice per device however many of its subscriptions lapse; a failed one is retried
-    /// at the next tick.
+    /// at the next tick. Sends concurrently (bounded by `CONCURRENT_SENDS`) and records all
+    /// delivered expiries in one SQLite transaction per tick.
     async fn expiry_notices(&self, now: u64) {
         let dir = self.account.data_dir.clone();
         let expiring = match blocking(move || expiring_subscriptions(&dir, now)).await {
@@ -103,17 +104,31 @@ impl MailSchedule {
                 .or_default()
                 .push(subscription);
         }
+        let mut sends = JoinSet::new();
+        let mut delivered: Vec<ExpiringSubscription> = Vec::new();
         for (device, subscriptions) in by_device {
-            if self
-                .phones
-                .device(device, MailSignal::AttentionNotice)
-                .await
-                != Delivery::Delivered
-            {
-                continue;
+            if sends.len() >= CONCURRENT_SENDS {
+                if let Some(Ok(Some(notified))) = sends.join_next().await {
+                    delivered.extend(notified);
+                }
             }
+            let send = self.phones.device(device, MailSignal::AttentionNotice);
+            sends.spawn(async move {
+                if send.await == Delivery::Delivered {
+                    Some(subscriptions)
+                } else {
+                    None
+                }
+            });
+        }
+        while let Some(result) = sends.join_next().await {
+            if let Ok(Some(notified)) = result {
+                delivered.extend(notified);
+            }
+        }
+        if !delivered.is_empty() {
             let dir = self.account.data_dir.clone();
-            if let Err(error) = blocking(move || mark_expiry_notified(&dir, &subscriptions)).await {
+            if let Err(error) = blocking(move || mark_expiry_notified(&dir, &delivered)).await {
                 tracing::warn!(code = error.code, "mail expiry notice was not recorded");
             }
         }
@@ -128,9 +143,17 @@ impl MailSchedule {
                 return;
             }
         };
+        let mut sends = JoinSet::new();
         for (handle, number) in lost {
-            announce_host(&self.phones, handle, true, number).await;
+            if sends.len() >= CONCURRENT_SENDS {
+                sends.join_next().await;
+            }
+            let phones = Arc::clone(&self.phones);
+            sends.spawn(async move {
+                announce_host(&phones, handle, true, number).await;
+            });
         }
+        while sends.join_next().await.is_some() {}
     }
 
     /// Never start this on a read-only standby.
@@ -143,5 +166,207 @@ impl MailSchedule {
                 self.tick(now_secs()).await;
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ferryx_account::mail_alerts::auth::VerifiedSignature;
+    use ferryx_account::mail_alerts::host_watch::{register_host_watcher, HOST_LOSS_SECS};
+    use ferryx_account::mail_alerts::schedule::EXPIRY_NOTICE_SECS;
+    use ferryx_account::mail_alerts::storage::{
+        confirm_device_challenge, create_mailbox, register_device_challenge, ApnsEnvironment,
+        CreateMailboxInput, PushPlatform,
+    };
+    use ferryx_account::mail_alerts::MailAlertConfig;
+
+    use crate::mail_watch::DeliveryFuture;
+
+    const KEY: [u8; 32] = [0x33; 32];
+    const T0: u64 = 1_700_000_000;
+
+    struct LatencyPhones {
+        delay: Duration,
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        delivered: Arc<AtomicUsize>,
+        fail_device: Option<String>,
+    }
+
+    impl LatencyPhones {
+        fn new(delay: Duration, fail_device: Option<String>) -> Arc<Self> {
+            Arc::new(Self {
+                delay,
+                in_flight: Arc::new(AtomicUsize::new(0)),
+                max_in_flight: Arc::new(AtomicUsize::new(0)),
+                delivered: Arc::new(AtomicUsize::new(0)),
+                fail_device,
+            })
+        }
+
+        fn send_fut(&self, should_fail: bool) -> DeliveryFuture {
+            let delay = self.delay;
+            let in_flight = Arc::clone(&self.in_flight);
+            let max_in_flight = Arc::clone(&self.max_in_flight);
+            let delivered = Arc::clone(&self.delivered);
+            Box::pin(async move {
+                let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(current, Ordering::SeqCst);
+                tokio::time::sleep(delay).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                if should_fail {
+                    Delivery::Failed
+                } else {
+                    delivered.fetch_add(1, Ordering::SeqCst);
+                    Delivery::Delivered
+                }
+            })
+        }
+    }
+
+    impl Phones for LatencyPhones {
+        fn mailbox(&self, _mailbox_handle: String, _signal: MailSignal) -> DeliveryFuture {
+            self.send_fut(false)
+        }
+
+        fn device_of(&self, _mailbox_handle: String, _signal: MailSignal) -> DeliveryFuture {
+            self.send_fut(false)
+        }
+
+        fn device(&self, device_id: String, _signal: MailSignal) -> DeliveryFuture {
+            let should_fail = self.fail_device.as_deref() == Some(device_id.as_str());
+            self.send_fut(should_fail)
+        }
+    }
+
+    fn seed_devices(
+        dir: &std::path::Path,
+        count: usize,
+        expires_at: Option<u64>,
+        with_host_watcher: bool,
+    ) -> Arc<AccountState> {
+        let mailer = Arc::new(ferryx_account::mailer::FileMailer::with_dir(
+            dir.join("mail"),
+        ));
+        let account = Arc::new(AccountState::new(
+            dir,
+            "https://account.example.test",
+            mailer,
+        ));
+        account.mail_alerts.set_config(Some(MailAlertConfig {
+            token_encryption_key: KEY,
+            gmail_hmac_key: [0x44; 32],
+            google_allowed_audiences: Vec::new(),
+        }));
+        for i in 0..count {
+            let dev = format!("dev-{i:04}");
+            let mut pk = [0u8; 32];
+            pk[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+            let token = format!("tok-{i:04}");
+            register_device_challenge(
+                dir,
+                &KEY,
+                &dev,
+                &pk,
+                PushPlatform::Apns,
+                &token,
+                Some(ApnsEnvironment::Sandbox),
+                "nonce",
+                T0,
+            )
+            .unwrap();
+            confirm_device_challenge(dir, &dev, "nonce", T0).unwrap();
+            let mbx = create_mailbox(
+                dir,
+                &VerifiedSignature {
+                    public_key: pk,
+                    device_id: dev.clone(),
+                    timestamp: T0,
+                    nonce: format!("req-{i}"),
+                },
+                CreateMailboxInput {
+                    provider: "imap".into(),
+                    collapse_id: format!("{i:032x}"),
+                    gmail_address_hmac: None,
+                    client_state_hash: None,
+                    watcher_capability_hash: None,
+                    provider_subscription_id: None,
+                    expires_at,
+                    pulse_flag: false,
+                },
+                T0,
+            )
+            .unwrap();
+            if with_host_watcher {
+                register_host_watcher(
+                    dir,
+                    &VerifiedSignature {
+                        public_key: pk,
+                        device_id: dev,
+                        timestamp: T0,
+                        nonce: format!("watch-{i}"),
+                    },
+                    &mbx.mailbox_handle,
+                    &[7u8; 32],
+                    T0,
+                )
+                .unwrap();
+            }
+        }
+        account
+    }
+
+    #[tokio::test]
+    async fn expiry_notices_and_lost_hosts_fan_out_bounded_and_retry_failed_devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let expires = T0 + EXPIRY_NOTICE_SECS - 60;
+        let account = seed_devices(dir.path(), 80, Some(expires), true);
+        let phones = LatencyPhones::new(Duration::from_millis(10), Some("dev-0005".into()));
+        let schedule = MailSchedule::new(account.clone(), phones.clone(), T0);
+
+        schedule.expiry_notices(T0).await;
+        let peak = phones.max_in_flight.load(Ordering::SeqCst);
+        assert!(peak > 1, "expiry_notices must fan out concurrently");
+        assert!(
+            peak <= CONCURRENT_SENDS,
+            "concurrency must stay bounded by CONCURRENT_SENDS={CONCURRENT_SENDS}, got {peak}"
+        );
+        assert_eq!(phones.delivered.load(Ordering::SeqCst), 79);
+
+        // Failed device `dev-0005` must remain un-notified and still show up in expiring_subscriptions.
+        let remaining = expiring_subscriptions(dir.path(), T0).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].device_id, "dev-0005");
+
+        // Lost hosts also fan out concurrently with bounded concurrency.
+        let phones2 = LatencyPhones::new(Duration::from_millis(10), None);
+        let schedule2 = MailSchedule::new(account, phones2.clone(), T0);
+        schedule2.lost_hosts(T0 + HOST_LOSS_SECS).await;
+        let peak_lost = phones2.max_in_flight.load(Ordering::SeqCst);
+        assert!(peak_lost > 1, "lost_hosts must fan out concurrently");
+        assert!(peak_lost <= CONCURRENT_SENDS);
+        assert_eq!(phones2.delivered.load(Ordering::SeqCst), 80);
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_mail_schedule_fanout_10wh() {
+        let dir = tempfile::tempdir().unwrap();
+        let expires = T0 + EXPIRY_NOTICE_SECS - 60;
+        let account = seed_devices(dir.path(), 192, Some(expires), false);
+        let phones = LatencyPhones::new(Duration::from_millis(5), None);
+        let schedule = MailSchedule::new(account, phones.clone(), T0);
+
+        let started = std::time::Instant::now();
+        schedule.expiry_notices(T0).await;
+        let elapsed = started.elapsed();
+        println!(
+            "10WH_BENCH ferryx-relay::mail_schedule_expiry_fanout devices=192 rtt_ms=5 total_ms={:.2} peak_in_flight={}",
+            elapsed.as_secs_f64() * 1000.0,
+            phones.max_in_flight.load(Ordering::SeqCst)
+        );
     }
 }

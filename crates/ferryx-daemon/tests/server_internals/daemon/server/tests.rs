@@ -5090,3 +5090,158 @@ async fn test_legacy_peer_attach_session_receiver_drop_terminates_reader() {
 
     legacy_daemon.await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn subscribe_grid_coalesces_continuous_burst_to_60fps_budget() {
+    let server = Arc::new(DaemonServer::new_with_paths(None, None));
+    let hub = Arc::clone(server.terminal_service().output_hub());
+    hub.register_session("grid-60fps");
+    let (client_stream, server_stream) = UnixStream::pair().expect("isolated UDS pair");
+    let server_clone = Arc::clone(&server);
+    let server_task = tokio::spawn(async move {
+        server_clone.handle_client(server_stream).await;
+    });
+    let (read_half, mut write_half) = tokio::io::split(client_stream);
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    for request in [
+        DaemonRequest::Handshake {
+            version: DAEMON_PROTOCOL_VERSION,
+            token: None,
+        },
+        DaemonRequest::SubscribeGrid {
+            session_id: "grid-60fps".into(),
+            cols: 80,
+            rows: 24,
+        },
+    ] {
+        let mut json = serde_json::to_string(&request).unwrap();
+        json.push('\n');
+        write_half.write_all(json.as_bytes()).await.unwrap();
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("response within bound")
+            .unwrap();
+    }
+    // Consume initial frame.
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+        .await
+        .expect("initial frame")
+        .unwrap();
+
+    // Emit 100 chunks spaced by 1 ms (~100 ms burst). With the 16 ms coalescing window,
+    // frames must be bounded well below 100 while still delivering the final marker.
+    let hub_writer = Arc::clone(&hub);
+    let producer = tokio::spawn(async move {
+        for i in 0..100usize {
+            hub_writer.publish("grid-60fps", format!("TICK-{i:03}\r\n").into_bytes());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+
+    let mut frames = 0usize;
+    let mut saw_final = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        line.clear();
+        match tokio::time::timeout(Duration::from_millis(500), reader.read_line(&mut line)).await {
+            Ok(Ok(n)) if n > 0 => {
+                frames += 1;
+                if line.contains("TICK-099") {
+                    saw_final = true;
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    producer.await.unwrap();
+    assert!(saw_final, "final burst marker must be delivered");
+    assert!(
+        frames <= 30,
+        "16 ms coalescing window must collapse 100 rapid chunks (got {frames} frames)"
+    );
+
+    drop(reader);
+    drop(write_half);
+    tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("grid task ends")
+        .expect("grid task succeeds");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "10WH benchmark"]
+async fn bench_10wh_subscribe_grid_60fps_burst() {
+    let server = Arc::new(DaemonServer::new_with_paths(None, None));
+    let hub = Arc::clone(server.terminal_service().output_hub());
+    hub.register_session("bench-grid-60fps");
+    let (client_stream, server_stream) = UnixStream::pair().expect("isolated UDS pair");
+    let server_clone = Arc::clone(&server);
+    let server_task = tokio::spawn(async move {
+        server_clone.handle_client(server_stream).await;
+    });
+    let (read_half, mut write_half) = tokio::io::split(client_stream);
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    for request in [
+        DaemonRequest::Handshake {
+            version: DAEMON_PROTOCOL_VERSION,
+            token: None,
+        },
+        DaemonRequest::SubscribeGrid {
+            session_id: "bench-grid-60fps".into(),
+            cols: 120,
+            rows: 40,
+        },
+    ] {
+        let mut json = serde_json::to_string(&request).unwrap();
+        json.push('\n');
+        write_half.write_all(json.as_bytes()).await.unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+    }
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+
+    let t0 = std::time::Instant::now();
+    let hub_writer = Arc::clone(&hub);
+    let producer = tokio::spawn(async move {
+        for i in 0..300usize {
+            hub_writer.publish(
+                "bench-grid-60fps",
+                format!("BENCH-LINE-{i:04}\r\n").into_bytes(),
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+
+    let mut frames = 0usize;
+    let mut wire_bytes = 0usize;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        frames += 1;
+        wire_bytes += n;
+        if line.contains("BENCH-LINE-0299") {
+            break;
+        }
+    }
+    producer.await.unwrap();
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "10WH_BENCH subscribe_grid_burst chunks=300 frames={} wire_bytes={} elapsed_ms={:.2}",
+        frames, wire_bytes, elapsed_ms
+    );
+
+    drop(reader);
+    drop(write_half);
+    let _ = server_task.await;
+}
