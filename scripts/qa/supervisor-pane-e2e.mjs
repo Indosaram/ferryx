@@ -483,7 +483,7 @@ const checks = [
   }],
   ['IS-12', 'work advances without an owner message', async () => {
     const before = await goals();
-    await a.converse('is12-task', 'Submit a task for project ALPHA with your work tools: create done.txt containing DONE, with an automated check that done.txt contains DONE.');
+    await a.converse('is12-task', 'Submit a task for project ALPHA with your work tools: create report.txt containing REPORT-OK, with an automated check that report.txt contains REPORT-OK.');
     const goal = await newGoal(before);
     const owner = async () => (await a.sql("SELECT COUNT(*) FROM supervisor_messages WHERE sender_kind = 'owner'"))[0][0];
     const said = await owner();

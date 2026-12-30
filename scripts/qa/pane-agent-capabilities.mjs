@@ -384,10 +384,21 @@ class Ferryx {
     }
   }
 
-  /** Sends one message. An agent still starting up can keep the text in its composer; Enter again. */
+  /** Sends one message. Waits for the agent to finish booting if the send gate says AGENT_BOOTING. */
   async send(pane, text) {
-    const reply = await this.agents("send", pane, text);
-    if (!reply.ok) throw new Error(`send refused: ${reply.message}`);
+    const deadline = Date.now() + 60_000;
+    let after = 0;
+    for (;;) {
+      const reply = await this.agents("send", pane, text);
+      if (reply.ok) break;
+      const code = reply.code ?? reply.details?.refusalCode;
+      const left = deadline - Date.now();
+      if ((code !== "AGENT_BOOTING" && !/still starting/i.test(reply.message ?? "")) || left <= 0) {
+        throw new Error(`send refused: ${reply.message}`);
+      }
+      const event = await this.agents("wait", pane, "--until", "any", "--after", String(after), "--timeout-ms", String(Math.min(left, 5_000)));
+      for (const item of event.snapshot ?? []) if (item.sessionId === pane) after = Math.max(after, item.sequence);
+    }
     const submitted = (view) => view.state === "working" || view.state === "blocked";
     try {
       await this.until(pane, "the message to be submitted", submitted, 15_000);

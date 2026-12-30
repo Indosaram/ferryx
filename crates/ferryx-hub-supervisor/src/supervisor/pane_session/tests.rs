@@ -548,3 +548,31 @@ fn an_agent_that_is_not_installed_fails_the_message_at_once() {
     );
     assert!(!missing.is_transient(), "{missing}");
 }
+
+#[tokio::test]
+async fn a_moved_owner_session_with_cleared_cwd_uses_local_home_and_seeds() {
+    let rig = rig(true).await;
+    let mut row = new_session("default", SessionKind::Owner);
+    row.cwd = String::new();
+    rig.sessions.open(row).await.unwrap();
+    settled_exchange(&rig.pool, "default").await;
+    sqlx::query(
+        "UPDATE supervisor_pane_sessions
+            SET pane = 'pane-from-source', conversation = NULL, guard = NULL, cwd = '', state = 'live'
+          WHERE session = 'default'",
+    )
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+
+    let live = rig.sessions.ensure("default", wanted()).await.unwrap();
+
+    assert!(live.started);
+    assert_ne!(live.pane, "pane-from-source");
+    let launch = rig.host.state().launches.last().unwrap().clone();
+    assert!(launch.resume.is_none());
+    let expected_home = crate::hub_env::home_dir().expect("home dir");
+    assert_eq!(launch.cwd, expected_home.to_string_lossy());
+    let seed = std::fs::read_to_string(launch.instructions_file.expect("seeded file")).unwrap();
+    assert!(seed.contains("look at the build"), "{seed}");
+}

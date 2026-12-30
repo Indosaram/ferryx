@@ -1311,8 +1311,10 @@ impl PaneSessions {
         let shared = self.launcher.channel_folder();
         let home = crate::hub_env::home_dir();
         let folder = if row.kind == SessionKind::Owner {
-            // The owner's sessions never work in the folder channel sessions once shared.
-            match home.filter(|_| cwd == shared) {
+            // The owner's sessions never work in the folder channel sessions once shared, and a
+            // session moved from another computer (cwd cleared on import) starts in this
+            // computer's home folder.
+            match home.filter(|_| row.cwd.is_empty() || cwd == shared) {
                 Some(home) => home,
                 None => return Ok(row.cwd.clone()),
             }
