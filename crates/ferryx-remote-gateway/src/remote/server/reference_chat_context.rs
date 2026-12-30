@@ -784,6 +784,95 @@ pub async fn reference_chat_siblings(
         .await
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RemoteSessionsStoreStamp {
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl RemoteSessionsStoreStamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: meta.len(),
+            mtime: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+        }
+    }
+}
+
+struct CachedRemoteSessionsStore {
+    stamp: Option<RemoteSessionsStoreStamp>,
+    session_ids: Arc<std::collections::HashSet<String>>,
+}
+
+const REMOTE_SESSIONS_STORE_CACHE_MAX_PATHS: usize = 64;
+
+fn parse_remote_session_ids(store_json: &str) -> std::collections::HashSet<String> {
+    serde_json::from_str::<serde_json::Value>(store_json)
+        .ok()
+        .and_then(|parsed| {
+            parsed.get("remoteSessions")?.as_array().map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        row.pointer("/descriptor/backendSessionId")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn remote_sessions_store_ids_cached(
+    store: &Path,
+) -> Arc<std::collections::HashSet<String>> {
+    static CACHE: std::sync::OnceLock<
+        parking_lot::Mutex<std::collections::HashMap<PathBuf, CachedRemoteSessionsStore>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+    let stamp = std::fs::metadata(store)
+        .ok()
+        .map(|meta| RemoteSessionsStoreStamp::of(&meta));
+    {
+        let guard = cache.lock();
+        if let Some(entry) = guard.get(store) {
+            if entry.stamp == stamp {
+                return Arc::clone(&entry.session_ids);
+            }
+        }
+    }
+    let ids = if stamp.is_some() {
+        match std::fs::read_to_string(store) {
+            Ok(raw) => Arc::new(parse_remote_session_ids(&raw)),
+            Err(_) => Arc::new(std::collections::HashSet::new()),
+        }
+    } else {
+        Arc::new(std::collections::HashSet::new())
+    };
+    let mut guard = cache.lock();
+    if guard.len() >= REMOTE_SESSIONS_STORE_CACHE_MAX_PATHS && !guard.contains_key(store) {
+        guard.clear();
+    }
+    guard.insert(
+        store.to_path_buf(),
+        CachedRemoteSessionsStore {
+            stamp,
+            session_ids: Arc::clone(&ids),
+        },
+    );
+    ids
+}
+
 /// Does this session run on another host?
 ///
 /// A remote session's store entry carries its own host; this gateway must not read, guess or
@@ -798,15 +887,14 @@ pub async fn reference_chat_session_is_remote(
         return false;
     };
     let store = services.sessions.remote_sessions_store_path().to_path_buf();
-    let Ok(raw) = ferryx_foundation::blocking::run_blocking(move || {
-        std::fs::read_to_string(store)
-            .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
+    let Ok(ids) = ferryx_foundation::blocking::run_blocking(move || {
+        Ok::<_, ferryx_foundation::ipc_error::IpcError>(remote_sessions_store_ids_cached(&store))
     })
     .await
     else {
         return false;
     };
-    crate::agent_transcript::store_holds_remote_session(&raw, session_id)
+    ids.contains(session_id)
 }
 
 /// The cursor a read names, or the refusal that keeps a cursor from being re-anchored.
@@ -1263,4 +1351,49 @@ pub async fn reference_chat_note_history_watch(
         .history_watch
         .note_read(admit, target.clone(), paths)
         .await;
+}
+
+#[cfg(test)]
+mod remote_sessions_store_cache_tests {
+    use super::*;
+
+    #[test]
+    fn remote_sessions_store_ids_cached_tracks_missing_create_update_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("remote-sessions.json");
+
+        // Missing store returns an empty set and caches the missing stamp.
+        let missing = remote_sessions_store_ids_cached(&store);
+        assert!(missing.is_empty());
+
+        // Creating the store invalidates the missing stamp and parses session IDs.
+        std::fs::write(
+            &store,
+            r#"{"remoteSessions":[{"descriptor":{"backendSessionId":"rem-1"}}]}"#,
+        )
+        .unwrap();
+        let first = remote_sessions_store_ids_cached(&store);
+        assert!(first.contains("rem-1"));
+        assert!(!first.contains("rem-2"));
+
+        // Second read with unchanged file returns the exact same cached Arc.
+        let cached = remote_sessions_store_ids_cached(&store);
+        assert!(Arc::ptr_eq(&first, &cached));
+
+        // Updating the file invalidates the cache (length and/or mtime changes).
+        std::fs::write(
+            &store,
+            r#"{"remoteSessions":[{"descriptor":{"backendSessionId":"rem-1"}},{"descriptor":{"backendSessionId":"rem-2"}}]}"#,
+        )
+        .unwrap();
+        let updated = remote_sessions_store_ids_cached(&store);
+        assert!(!Arc::ptr_eq(&first, &updated));
+        assert!(updated.contains("rem-1"));
+        assert!(updated.contains("rem-2"));
+
+        // Deleting the file invalidates the cache back to empty.
+        std::fs::remove_file(&store).unwrap();
+        let deleted = remote_sessions_store_ids_cached(&store);
+        assert!(deleted.is_empty());
+    }
 }
