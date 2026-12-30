@@ -74,7 +74,7 @@ const TRACKING_PATH_PATTERNS = [
 /**
  * Check if a domain matches any known tracker domain via O(labels) Set suffix lookup.
  */
-function isKnownTrackerDomain(domain: string): boolean {
+export function isKnownTrackerDomain(domain: string): boolean {
   const lowerDomain = domain.toLowerCase();
   if (KNOWN_TRACKER_DOMAIN_SET.has(lowerDomain)) return true;
   let dot = lowerDomain.indexOf(".");

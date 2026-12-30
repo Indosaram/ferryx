@@ -34,7 +34,8 @@ import type { UseSettingsReturn } from "./hooks/useSettings";
 
 type Density = "comfortable" | "compact";
 
-import { lazy, Suspense, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import { listen } from "./events";
 import { clearStashedDraft, hasStashedDraft, returnDraft, subscribeReturnedDrafts, takeStashedDraft } from "./source_drafts";
 import { useTranslation } from "react-i18next";
 import "./theme/app.css";
@@ -60,7 +61,7 @@ import { UNDO_WINDOW_MS, useDeferredCommits } from "./hooks/useDeferredCommits";
 import { useConfirm, ConfirmProvider } from "./components/ui/ConfirmDialog";
 import { TooltipProvider } from "./components/ui/Tooltip";
 import { ErrorBoundary } from "./components/ui/ErrorBoundary";
-import { useAutoSync } from "./hooks/useAutoSync";
+import { useAutoSync, type BackfillProgressEvent } from "./hooks/useAutoSync";
 import { useOwnsMailAlerts, useOwnsMailSurface } from "./hooks/surfaceOwnership";
 import { createArrivalBatcher, hasUnmutedArrival, type ArrivalBatch } from "./hooks/arrivalBatcher";
 import { formatHotkeyLabel, mailHotkeyCheatsheet, useHotkeys, type MailHotkey } from "./hooks/useHotkeys";
@@ -135,6 +136,71 @@ import { paneWidthStep, useMailPaneWidth } from "./pane_width";
 import { MailSourceContext, MailToasterIdContext, useMailHost, useMailPaneVisible } from "./pane_scope";
 
 const COLLAPSED_SIDEBAR_WIDTH = 72;
+
+/**
+ * Self-subscribing leaf banner for `backfill-*` events so high-frequency body-indexing
+ * progress ticks never re-render `MailClientShell` or the Sidebar/EmailList/EmailContent tree.
+ */
+export const BackfillProgressBanner = memo(function BackfillProgressBanner({
+  belowMd,
+}: {
+  belowMd: boolean;
+}) {
+  const { t } = useTranslation();
+  const [status, setStatus] = useState<{ completed: number; total: number } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const unlisteners: Array<() => void> = [];
+    const setup = async () => {
+      for (const state of ["started", "progress", "completed", "error"] as const) {
+        try {
+          const unlisten = await listen<BackfillProgressEvent>(`backfill-${state}`, (event) => {
+            if (!active) return;
+            const ev = event.payload;
+            if (state === "completed" || state === "error") {
+              setStatus(null);
+            } else if (ev && ev.total > 0) {
+              setStatus({ completed: ev.completed, total: ev.total });
+            }
+          });
+          if (!active) {
+            unlisten();
+            return;
+          }
+          unlisteners.push(unlisten);
+        } catch {
+          // Ignore event subscription errors in partial test mocks.
+        }
+      }
+    };
+    void setup();
+    return () => {
+      active = false;
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
+    };
+  }, []);
+
+  if (!status || status.total <= 0) return null;
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className={cn(
+        "flex items-center justify-between gap-2 border-b border-border bg-secondary/40 px-3 py-1 text-muted-foreground",
+        belowMd ? "text-xs" : "text-[11px]",
+      )}
+    >
+      <span>{t("app.indexingBodies")}</span>
+      <span className="tabular-nums">
+        {status.completed}/{status.total}
+      </span>
+    </div>
+  );
+});
 
 function setReactInputValue(input: HTMLInputElement, value: string): void {
   const setter = Object.getOwnPropertyDescriptor(
@@ -453,7 +519,6 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   const syncingAccountsRef = useRef<Set<string>>(new Set());
   // Bumped on scheduler/outbox events so the outgoing panel reloads its queues.
   const [outgoingRefresh, setOutgoingRefresh] = useState(0);
-  const [backfillStatus, setBackfillStatus] = useState<{ completed: number; total: number } | null>(null);
   const scheduledToast = (kind: "success" | "error" | "warning" | "info", message: string) => {
     // Every mounted surface hears the same daemon event; one of them reports it.
     if (ownsSurface()) toast(kind, message);
@@ -521,13 +586,6 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
       scheduledToast("error", t("app.mutationFailed", { count: data.email_ids.length, error: data.error }));
       void mail.loadAllFolders();
       void mail.syncCurrentFolder();
-    },
-    onBackfillEvent: (ev) => {
-      if (ev.state === "completed" || ev.state === "error") {
-        setBackfillStatus(null);
-      } else if (ev.total > 0) {
-        setBackfillStatus({ completed: ev.completed, total: ev.total });
-      }
     },
     onOutboxEvent: (kind, data) => {
       setOutgoingRefresh((n) => n + 1);
@@ -2033,8 +2091,16 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
       <div className="flex min-h-0 min-w-0 flex-1">
       {/* A plain container: the sidebar inside carries the one navigation landmark. */}
       <div
-        style={{ width: desktopSidebarWidth }}
-        className="mail-navigation mail-wide-only flex-shrink-0 transition-[width] duration-200 ease-out"
+        data-mail-sidebar-pane
+        style={{
+          width: settings.sidebarCollapsed
+            ? desktopSidebarWidth
+            : `var(--mail-sidebar-width, ${desktopSidebarWidth}px)`,
+        }}
+        className={cn(
+          "mail-navigation mail-wide-only flex-shrink-0",
+          !settings.isResizing && "transition-[width] duration-200 ease-out",
+        )}
       >
         {sidebarContent}
       </div>
@@ -2084,21 +2150,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
           accountLabel={(accountId) => mail.accounts.find((account) => account.id === accountId)?.email}
         />
         <ScheduleHandoffPanel refreshKey={outgoingRefresh} />
-        {backfillStatus && backfillStatus.total > 0 && (
-          <div
-            role="status"
-            aria-live="polite"
-            className={cn(
-              "flex items-center justify-between gap-2 border-b border-border bg-secondary/40 px-3 py-1 text-muted-foreground",
-              belowMd ? "text-xs" : "text-[11px]",
-            )}
-          >
-            <span>{t("app.indexingBodies")}</span>
-            <span className="tabular-nums">
-              {backfillStatus.completed}/{backfillStatus.total}
-            </span>
-          </div>
-        )}
+        <BackfillProgressBanner belowMd={belowMd} />
 
         <div className="mail-workspace flex min-h-0 flex-1">
           {syntheticView === "calendar" ? null : (
@@ -2106,7 +2158,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
               data-email-list-pane
               aria-label={t("a11y.emailList")}
               className={cn("mail-list-pane w-full flex-shrink-0", mail.selectedEmail || mail.emailLoading || mail.authRecoveryError ? "mail-list-pane--reading" : "mail-list-pane--listing")}
-              style={{ width: `min(100%, ${settings.emailListWidth}px)` }}
+              style={{ width: `min(100%, var(--mail-email-list-width, ${settings.emailListWidth}px))` }}
             >
               <EmailList
                 emails={syntheticView ? syntheticEmails : mail.emails}

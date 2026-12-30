@@ -91,12 +91,13 @@ export function applyUnreadDeltas(accountFolders: AccountFolders[], deltas: Read
  */
 export function sortEmailsByDateDesc(emails: readonly EmailSummary[]): EmailSummary[] {
   if (emails.length <= 1) return emails.length === 0 ? [] : [emails[0]];
-  const keyed = new Array<{ email: EmailSummary; ts: number }>(emails.length);
+  const keyed = new Array<{ email: EmailSummary; ts: number; index: number }>(emails.length);
   for (let i = 0; i < emails.length; i++) {
     const email = emails[i];
-    keyed[i] = { email, ts: Date.parse(email.date) || 0 };
+    const ts = Date.parse(email.date);
+    keyed[i] = { email, ts: Number.isNaN(ts) ? 0 : ts, index: i };
   }
-  keyed.sort((a, b) => b.ts - a.ts);
+  keyed.sort((a, b) => (b.ts - a.ts) || (a.index - b.index));
   const out = new Array<EmailSummary>(keyed.length);
   for (let i = 0; i < keyed.length; i++) {
     out[i] = keyed[i].email;
@@ -195,7 +196,7 @@ export function useMailClient(onError?: (message: string) => void) {
   useEffect(() => {
     ++listGenerationRef.current;
     return () => { ++listGenerationRef.current; };
-  }, [selection, accounts, accountFolders]);
+  }, [selection, accounts, folderReloadVersion]);
   const emailsRef = useRef(emails);
   emailsRef.current = emails;
   const markReadTimerRef = useRef<any>(null);
@@ -267,6 +268,7 @@ export function useMailClient(onError?: (message: string) => void) {
       if (result.length === 0) {
         revalidateFoldersRef.current = false;
         setSelection(null);
+        accountFoldersRef.current = [];
         setAccountFolders([]);
         setEmails([]);
         setSelectedEmail(null);
@@ -512,7 +514,7 @@ export function useMailClient(onError?: (message: string) => void) {
     return () => {
       cancelled = true;
     };
-  }, [selection, loadAggregateEmails, reportError]);
+  }, [selection, folderReloadVersion, loadAggregateEmails, reportError]);
 
   const loadMoreEmails = useCallback(async () => {
     if (!selection || loading) return;
@@ -657,7 +659,7 @@ export function useMailClient(onError?: (message: string) => void) {
       if (selection.type === "aggregate") {
         // For aggregate, sync all matching folders and reload
         const targets: { accountId: string; folderId: string }[] = [];
-        for (const af of accountFolders) {
+        for (const af of accountFoldersRef.current) {
           const folder = af.folders.find((f) => f.folder_type === selection.folderType);
           if (folder) {
             targets.push({ accountId: af.account.id, folderId: folder.id });
@@ -704,7 +706,7 @@ export function useMailClient(onError?: (message: string) => void) {
     } finally {
       if (isCurrent()) setLoading(false);
     }
-  }, [selection, accountFolders, reportError]);
+  }, [selection, reportError]);
 
   const deleteEmailMutation = useOptimisticMutation<string, void>({
     mutate: async (emailId) => {
@@ -850,7 +852,7 @@ export function useMailClient(onError?: (message: string) => void) {
   // Backward compatibility: changeAccount clears to aggregate Inbox for that account's context
   const changeAccount = useCallback(
     (accountId: string) => {
-      const af = accountFolders.find((a) => a.account.id === accountId);
+      const af = accountFoldersRef.current.find((a) => a.account.id === accountId);
       const inbox = af?.folders.find((f) => f.folder_type === "Inbox");
       if (inbox) {
         setSelection({ type: "child", accountId, folderId: inbox.id });
@@ -859,14 +861,14 @@ export function useMailClient(onError?: (message: string) => void) {
       }
       setSelectedEmail(null);
     },
-    [accountFolders],
+    [],
   );
 
   // Backward compatibility: changeFolder tries to find in current context
   const changeFolder = useCallback(
     (folderId: string) => {
       // Find which account has this folder
-      for (const af of accountFolders) {
+      for (const af of accountFoldersRef.current) {
         const folder = af.folders.find((f) => f.id === folderId);
         if (folder) {
           setSelection({ type: "child", accountId: af.account.id, folderId });
@@ -875,7 +877,7 @@ export function useMailClient(onError?: (message: string) => void) {
         }
       }
     },
-    [accountFolders],
+    [],
   );
 
   // Initial load
