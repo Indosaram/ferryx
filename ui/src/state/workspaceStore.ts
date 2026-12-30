@@ -12,7 +12,7 @@ import {
   type TerminalActivityState,
 } from "../lib/activity";
 import { resolveAgentLogo } from "../lib/agentIcon";
-import { attentionBySessionIdOf, backendSessionIdOf, isPairedSessionStale, LOCAL_HOST_ID, withAttention, type AttentionBySessionId } from "../lib/supervisorPanel/sessionAttention";
+import { backendSessionIdOf, isPairedSessionStale, LOCAL_HOST_ID, sessionAttentionOf, withAttention, type AttentionBySessionId, type SessionAttention } from "../lib/supervisorPanel/sessionAttention";
 import { effectiveSessionAttentionGroup, getSessionStatusSnapshot, startSessionStatusStore, subscribeSessionStatusStore, type SessionStatusSnapshot } from "../lib/sessionStatusStore";
 import { classifyTerminalTitleActivity, formatTabLabelFromTitle, isBareAgentTitle, normalizeTerminalTitle, parseAgentTitle } from "../lib/agentTitle";
 import { onPairedBrowserTitle } from "../lib/pairedBrowserTabs";
@@ -52,6 +52,7 @@ import {
   selectAttentionByBackendSessionId,
   subscribeAttentionSnapshot,
 } from "../lib/attentionStore";
+import type { AttentionItem, AttentionSnapshot } from "../lib/attentionTypes";
 import { owningBackendSessionId, pairedSessionOwnersVersion, subscribePairedSessionOwners } from "../lib/pairedSessionOwners";
 import { worktreeActivityKey } from "../components/sidebar/sidebarModel";
 import type { AttentionGroup, FleetSession } from "../lib/supervisorPanel/contract";
@@ -1371,27 +1372,139 @@ function createMemo<R>(): (deps: readonly unknown[], compute: () => R) => R {
   };
 }
 
+type ParkedWorkspaceSummaryCacheEntry = {
+  readonly ownerId: string;
+  readonly attention: AttentionBySessionId;
+  readonly attentionSnapshot: AttentionSnapshot;
+  readonly ownersVersion: number;
+  readonly unscoped: Record<string, ActivitySummary>;
+  readonly scoped: Record<string, ActivitySummary>;
+};
+
+const parkedWorkspaceSummaryCache = new WeakMap<WorkspaceState, ParkedWorkspaceSummaryCacheEntry>();
+
+type SnapshotBoundKeysCacheEntry = {
+  readonly layout: LayoutState;
+  readonly worktreeLayouts: WorkspaceState["worktreeLayouts"];
+  readonly sessions: WorkspaceState["sessions"];
+  readonly hostId: string;
+  readonly ownersVersion: number;
+  readonly keys: readonly string[];
+};
+
+const snapshotBoundKeysCache = new WeakMap<WorkspaceState, SnapshotBoundKeysCacheEntry>();
+
+function getBoundBackendKeysForSnapshot(
+  snapshot: WorkspaceState,
+  hostId: string,
+  ownersVersion: number,
+): readonly string[] {
+  const cached = snapshotBoundKeysCache.get(snapshot);
+  if (
+    cached &&
+    cached.layout === snapshot.layout &&
+    cached.worktreeLayouts === snapshot.worktreeLayouts &&
+    cached.sessions === snapshot.sessions &&
+    cached.hostId === hostId &&
+    cached.ownersVersion === ownersVersion
+  ) {
+    return cached.keys;
+  }
+  const keys: string[] = [];
+  const tabSessionIdsIndex = getTabSessionIdsIndex(snapshot);
+  for (const sessionIds of tabSessionIdsIndex.values()) {
+    for (const sessionId of sessionIds) {
+      const backendId = snapshot.sessions[sessionId]?.backendSessionId;
+      // The daemon reports a paired session by its owner's id; its pane holds a proxy id.
+      if (backendId) keys.push(`${hostId}\0${owningBackendSessionId(sessionId, backendId)}`);
+    }
+  }
+  snapshotBoundKeysCache.set(snapshot, {
+    layout: snapshot.layout,
+    worktreeLayouts: snapshot.worktreeLayouts,
+    sessions: snapshot.sessions,
+    hostId,
+    ownersVersion,
+    keys,
+  });
+  return keys;
+}
+
+function getCachedParkedWorkspaceSummaries(
+  ownerId: string,
+  snapshot: WorkspaceState,
+  attention: AttentionBySessionId,
+  attentionSnapshot: AttentionSnapshot,
+  ownersVersion: number,
+  attentionByBackendId: ReadonlyMap<string, AttentionItem>,
+): { readonly unscoped: Record<string, ActivitySummary>; readonly scoped: Record<string, ActivitySummary> } {
+  const cached = parkedWorkspaceSummaryCache.get(snapshot);
+  if (
+    cached &&
+    cached.ownerId === ownerId &&
+    cached.attention === attention &&
+    cached.attentionSnapshot === attentionSnapshot &&
+    cached.ownersVersion === ownersVersion
+  ) {
+    return cached;
+  }
+  const unscoped = selectWorktreeActivitySummaries(snapshot, attention, attentionByBackendId);
+  const scopedOwnerId = snapshot.workspaceId ?? ownerId;
+  let scoped: Record<string, ActivitySummary>;
+  if (!scopedOwnerId) {
+    scoped = {};
+  } else {
+    const byPathForScoped =
+      snapshot.workspaceId === scopedOwnerId
+        ? unscoped
+        : selectWorktreeActivitySummaries({ ...snapshot, workspaceId: scopedOwnerId }, attention, attentionByBackendId);
+    scoped = {};
+    for (const [path, summary] of Object.entries(byPathForScoped)) {
+      scoped[worktreeActivityKey(scopedOwnerId, path)] = summary;
+    }
+  }
+  const entry: ParkedWorkspaceSummaryCacheEntry = {
+    ownerId,
+    attention,
+    attentionSnapshot,
+    ownersVersion,
+    unscoped,
+    scoped,
+  };
+  parkedWorkspaceSummaryCache.set(snapshot, entry);
+  return entry;
+}
+
 export function attentionBySessionIdFor(
   sessionStatus: SessionStatusSnapshot,
   registeredProjects: readonly RegisteredProject[],
 ): AttentionBySessionId {
-  const entries = { ...attentionBySessionIdOf(sessionStatus.sessions) };
+  const entries: Record<string, SessionAttention> = {};
+  const byHost = new Map<string, Array<readonly [string, SessionAttention]>>();
   // Keep backend-id entries for callers, but all workspace selectors use scoped entries.
   // The store's rows are already derived; their group is not judged again here.
   for (const session of sessionStatus.sessions) {
-    const backendId = backendSessionIdOf(session.sessionRef);
-    const entry = attentionBySessionIdOf([session])[backendId];
+    const entry = sessionAttentionOf(session);
     if (!entry) continue;
+    const backendId = backendSessionIdOf(session.sessionRef);
     entries[backendId] = entry;
     entries[`${session.hostId}\0${backendId}`] = entry;
+    let hostList = byHost.get(session.hostId);
+    if (!hostList) {
+      hostList = [];
+      byHost.set(session.hostId, hostList);
+    }
+    hostList.push([backendId, entry]);
   }
-  for (const project of registeredProjects) {
-    const hostId = workspaceHostId(project.workspaceId, registeredProjects);
-    for (const session of sessionStatus.sessions) {
-      if (session.hostId !== hostId) continue;
-      const backendId = backendSessionIdOf(session.sessionRef);
-      const entry = entries[`${hostId}\0${backendId}`];
-      if (entry) entries[`${project.workspaceId}\0${backendId}`] = entry;
+  if (byHost.size > 0 && registeredProjects.length > 0) {
+    const hostIdMap = getWorkspaceHostIdMap(registeredProjects);
+    for (const project of registeredProjects) {
+      const hostId = resolveWorkspaceHostId(project.workspaceId, hostIdMap);
+      const hostList = byHost.get(hostId);
+      if (!hostList) continue;
+      for (const [backendId, entry] of hostList) {
+        entries[`${project.workspaceId}\0${backendId}`] = entry;
+      }
     }
   }
   return entries;
@@ -1419,10 +1532,19 @@ export function createWorkspaceActivitySource(
     return parked;
   };
   const attentionMemo = createMemo<AttentionBySessionId>();
+  const attentionByBackendMemo = createMemo<Map<string, AttentionItem>>();
   const agentsMemo = createMemo<ActiveAgent[]>();
   const tabActivityMemo = createMemo<WorkspaceActivityViews["tabActivity"]>();
-  const mountedSummariesMemo = createMemo<WorkspaceActivityViews["worktreeActivity"]>();
-  const scopedSummariesMemo = createMemo<WorkspaceActivityViews["worktreeActivity"]>();
+  const parkedDataMemo = createMemo<{
+    readonly parkedUnscoped: Record<string, ActivitySummary>;
+    readonly parkedScoped: Record<string, ActivitySummary>;
+    readonly parkedBoundBackendKeys: ReadonlySet<string>;
+  }>();
+  const mountedBoundKeysMemo = createMemo<ReadonlySet<string>>();
+  const mountedWorktreeMemo = createMemo<{
+    readonly mountedSummaries: Record<string, ActivitySummary>;
+    readonly scopedSummaries: Record<string, ActivitySummary>;
+  }>();
   const worktreeActivityMemo = createMemo<WorktreeActivityViews>();
   const paneActivityMemo = createMemo<WorkspaceActivityViews["paneActivityBySessionId"]>();
   const listeners = new Set<() => void>();
@@ -1445,34 +1567,84 @@ export function createWorkspaceActivitySource(
     const workspaceId = inputs.workspaceId;
     const mountedId = state.workspaceId ?? workspaceId;
     const attention = attentionMemo([sessionStatus, registeredProjects], () => attentionBySessionIdFor(sessionStatus, registeredProjects));
-    const summaryDeps = [state.layout, state.worktreeLayouts, state.sessions, state.worktrees, state.activityBySessionId,
-      state.workspaceId, workspaceId, parkedSnapshots, attention, attentionSnapshot, ownersVersion];
-    const mountedSummaries = mountedSummariesMemo(summaryDeps, () => ({
-      ...selectWorktreeActivitySummariesAcrossWorkspaces(mountedId, attention),
-      ...selectWorktreeActivitySummaries(state, attention),
-    }));
-    const scopedSummaries = scopedSummariesMemo(summaryDeps, () => ({
-      ...selectScopedWorktreeActivitySummariesAcrossWorkspaces(mountedId, attention),
-      ...selectScopedWorktreeActivitySummaries(state, attention, mountedId),
-    }));
-    const { worktreeActivity, worktreeActivityByKey } = worktreeActivityMemo(
-      [state, workspaceId, mountedSummaries, scopedSummaries, sessionStatus, registeredProjects, inactiveProjectWorktrees, parkedSnapshots],
+    const attentionByBackendId = attentionByBackendMemo(
+      [attentionSnapshot, ownersVersion],
+      () => selectAttentionByBackendSessionId(attentionSnapshot),
+    );
+    const parkedData = parkedDataMemo(
+      [mountedId, parkedSnapshots, attention, attentionSnapshot, ownersVersion, registeredProjects],
       () => {
-        const boundBackendKeys = new Set<string>();
-        for (const [ownerId, snapshot] of [[mountedId, state] as const, ...parkedSnapshots]) {
-          if (ownerId === mountedId && snapshot !== state) continue;
-          const hostId = workspaceHostId(ownerId, registeredProjects);
-          for (const tab of getAllTabs(snapshot)) {
-            for (const sessionId of getTabSessionIds(snapshot, tab.id)) {
-              const backendId = snapshot.sessions[sessionId]?.backendSessionId;
-              // The daemon reports a paired session by its owner's id; its pane holds a proxy id.
-              if (backendId) boundBackendKeys.add(`${hostId}\0${owningBackendSessionId(sessionId, backendId)}`);
-            }
+        const parkedUnscoped: Record<string, ActivitySummary> = {};
+        const parkedScoped: Record<string, ActivitySummary> = {};
+        const parkedBoundBackendKeys = new Set<string>();
+        const hostIdMap = getWorkspaceHostIdMap(registeredProjects);
+        for (const [ownerId, snapshot] of parkedSnapshots) {
+          if (ownerId === mountedId) continue;
+          const summary = getCachedParkedWorkspaceSummaries(
+            ownerId,
+            snapshot,
+            attention,
+            attentionSnapshot,
+            ownersVersion,
+            attentionByBackendId,
+          );
+          Object.assign(parkedUnscoped, summary.unscoped);
+          Object.assign(parkedScoped, summary.scoped);
+          const hostId = resolveWorkspaceHostId(ownerId, hostIdMap);
+          for (const boundKey of getBoundBackendKeysForSnapshot(snapshot, hostId, ownersVersion)) {
+            parkedBoundBackendKeys.add(boundKey);
           }
         }
-        return mergeUnmountedDaemonWorktreeActivities({ mountedSummaries, scopedSummaries,
-          daemonSessions: sessionStatus.sessions, registeredProjects, inactiveProjectWorktrees, boundBackendKeys });
+        return { parkedUnscoped, parkedScoped, parkedBoundBackendKeys };
       },
+    );
+    const mountedBoundBackendKeys = mountedBoundKeysMemo(
+      [state.layout, state.worktreeLayouts, state.sessions, mountedId, registeredProjects, ownersVersion],
+      () => {
+        const hostId = resolveWorkspaceHostId(mountedId, getWorkspaceHostIdMap(registeredProjects));
+        const keys = new Set<string>();
+        const tabSessionIdsIndex = getTabSessionIdsIndex(state);
+        for (const sessionIds of tabSessionIdsIndex.values()) {
+          for (const sessionId of sessionIds) {
+            const backendId = state.sessions[sessionId]?.backendSessionId;
+            if (backendId) keys.add(`${hostId}\0${owningBackendSessionId(sessionId, backendId)}`);
+          }
+        }
+        return keys;
+      },
+    );
+    const { mountedSummaries, scopedSummaries } = mountedWorktreeMemo(
+      [state.layout, state.worktreeLayouts, state.sessions, state.worktrees, state.activityBySessionId,
+        state.workspaceId, mountedId, parkedData, attention, attentionSnapshot, ownersVersion],
+      () => {
+        const liveUnscoped = selectWorktreeActivitySummaries(state, attention, attentionByBackendId);
+        const liveForScoped =
+          state.workspaceId === mountedId
+            ? liveUnscoped
+            : selectWorktreeActivitySummaries({ ...state, workspaceId: mountedId }, attention, attentionByBackendId);
+        const mergedUnscoped: Record<string, ActivitySummary> = { ...parkedData.parkedUnscoped, ...liveUnscoped };
+        const mergedScoped: Record<string, ActivitySummary> = { ...parkedData.parkedScoped };
+        if (mountedId) {
+          for (const [path, summary] of Object.entries(liveForScoped)) {
+            mergedScoped[worktreeActivityKey(mountedId, path)] = summary;
+          }
+        }
+        return { mountedSummaries: mergedUnscoped, scopedSummaries: mergedScoped };
+      },
+    );
+    const { worktreeActivity, worktreeActivityByKey } = worktreeActivityMemo(
+      [mountedSummaries, scopedSummaries, sessionStatus, registeredProjects, inactiveProjectWorktrees,
+        parkedData.parkedBoundBackendKeys, mountedBoundBackendKeys, attentionSnapshot, ownersVersion],
+      () => mergeUnmountedDaemonWorktreeActivities({
+        mountedSummaries,
+        scopedSummaries,
+        daemonSessions: sessionStatus.sessions,
+        registeredProjects,
+        inactiveProjectWorktrees,
+        boundBackendKeys: parkedData.parkedBoundBackendKeys,
+        extraBoundBackendKeys: mountedBoundBackendKeys,
+        attentionByBackendId,
+      }),
     );
     let previousPaneActivity = views?.paneActivityBySessionId;
     views = {
@@ -1482,12 +1654,12 @@ export function createWorkspaceActivitySource(
       attentionBySessionId: attention,
       agents: agentsMemo([state.layout, state.worktreeLayouts, state.sessions, state.worktrees, state.activityBySessionId],
         () => selectAgents(state)),
-      tabActivity: tabActivityMemo([state.layout, state.sessions, state.activityBySessionId, attention, attentionSnapshot, ownersVersion],
-        () => selectTabActivitySummaries(state, attention)),
+      tabActivity: tabActivityMemo([state.layout, state.worktreeLayouts, state.sessions, state.activityBySessionId, attention, attentionSnapshot, ownersVersion],
+        () => selectTabActivitySummaries(state, attention, attentionByBackendId)),
       worktreeActivity,
       worktreeActivityByKey,
       paneActivityBySessionId: paneActivityMemo([state.sessions, state.activityBySessionId, attention, attentionSnapshot, ownersVersion], () => {
-        const next = selectPaneActivityBySessionId(state, attention, previousPaneActivity);
+        const next = selectPaneActivityBySessionId(state, attention, previousPaneActivity, attentionByBackendId);
         previousPaneActivity = next;
         return next;
       }),
@@ -4839,6 +5011,7 @@ export function selectPaneActivityBySessionId(
   state: WorkspaceState,
   attentionBySessionId: AttentionBySessionId,
   previous: Readonly<Record<string, TerminalActivity>> | undefined,
+  precomputedAttentionByBackendId?: ReadonlyMap<string, AttentionItem>,
 ): Record<string, TerminalActivity> | undefined {
   const attentionSnapshot = getAttentionSnapshot();
   const hasRustAttention = attentionSnapshot.revision > 0 || attentionSnapshot.items.length > 0;
@@ -4851,7 +5024,7 @@ export function selectPaneActivityBySessionId(
     if (activity) baseBySessionId[sessionId] = activity;
   }
   const overlaid = hasRustAttention
-    ? overlayAttentionOnPaneActivity(attentionSnapshot, state.sessions, baseBySessionId)
+    ? overlayAttentionOnPaneActivity(attentionSnapshot, state.sessions, baseBySessionId, precomputedAttentionByBackendId)
     : baseBySessionId;
   const next: Record<string, TerminalActivity> = {};
   for (const [sessionId, activity] of Object.entries(overlaid)) {
@@ -4878,17 +5051,19 @@ function sameFields<T extends object>(a: T, b: T, nested?: keyof T): boolean {
 export function selectTabActivitySummaries(
   state: WorkspaceState,
   attentionBySessionId: AttentionBySessionId = {},
+  precomputedAttentionByBackendId?: ReadonlyMap<string, AttentionItem>,
 ): Record<string, ActivitySummary> {
   const result: Record<string, ActivitySummary> = {};
-  const allTabs = getAllTabs(state);
+  const tabSessionIdsIndex = getTabSessionIdsIndex(state);
 
-  for (const tab of allTabs) {
-    const sessionIds = getTabSessionIds(state, tab.id);
-    if (sessionIds.size === 0) continue;
-    const activities = [...sessionIds]
-      .map((sessionId) => selectSessionActivity(state, sessionId, attentionBySessionId))
-      .filter((activity): activity is TerminalActivity => Boolean(activity));
-    result[tab.id] = summarizeActivities(activities, false);
+  for (const [tabId, sessionIds] of tabSessionIdsIndex) {
+    if (sessionIds.length === 0) continue;
+    const activities: TerminalActivity[] = [];
+    for (const sessionId of sessionIds) {
+      const activity = selectSessionActivity(state, sessionId, attentionBySessionId);
+      if (activity) activities.push(activity);
+    }
+    result[tabId] = summarizeActivities(activities, false);
   }
 
   const attentionSnapshot = getAttentionSnapshot();
@@ -4899,44 +5074,89 @@ export function selectTabActivitySummaries(
       state.sessions,
       result,
       state.worktreeLayouts,
+      precomputedAttentionByBackendId,
     ) as Record<string, ActivitySummary>;
   }
   return result;
 }
 
-export function selectWorktreeActivitySummaries(
-  state: WorkspaceState,
-  attentionBySessionId: AttentionBySessionId = {},
-): Record<string, ActivitySummary> {
-  const result: Record<string, ActivitySummary> = {};
-  const sessionIdsByWorktree = new Map<string, Set<string>>();
-  const allTabs = getAllTabs(state);
+type SessionIdsByWorktreeCacheEntry = {
+  readonly worktreeLayouts: WorkspaceState["worktreeLayouts"];
+  readonly sessions: WorkspaceState["sessions"];
+  readonly byWorktree: Map<string, readonly string[]>;
+};
 
-  for (const tab of allTabs) {
-    const sessionIds = getTabSessionIds(state, tab.id);
-    if (sessionIds.size === 0) continue;
+const sessionIdsByWorktreeCache = new WeakMap<LayoutState, SessionIdsByWorktreeCacheEntry>();
+
+function getSessionIdsByWorktree(state: WorkspaceState): Map<string, readonly string[]> {
+  const cached = sessionIdsByWorktreeCache.get(state.layout);
+  if (
+    cached &&
+    cached.worktreeLayouts === state.worktreeLayouts &&
+    cached.sessions === state.sessions
+  ) {
+    return cached.byWorktree;
+  }
+  const sets = new Map<string, Set<string>>();
+  const tabSessionIdsIndex = getTabSessionIdsIndex(state);
+  for (const sessionIds of tabSessionIdsIndex.values()) {
+    if (sessionIds.length === 0) continue;
     for (const sessionId of sessionIds) {
       const session = state.sessions[sessionId];
       if (!session) continue;
       const worktreePath = canonicalWorktreeKey(sessionWorktreePath(session));
-      const bucket = sessionIdsByWorktree.get(worktreePath) ?? new Set<string>();
+      let bucket = sets.get(worktreePath);
+      if (!bucket) {
+        bucket = new Set<string>();
+        sets.set(worktreePath, bucket);
+      }
       bucket.add(sessionId);
-      sessionIdsByWorktree.set(worktreePath, bucket);
     }
   }
+  const byWorktree = new Map<string, readonly string[]>();
+  for (const [key, bucket] of sets) {
+    byWorktree.set(key, [...bucket]);
+  }
+  sessionIdsByWorktreeCache.set(state.layout, {
+    worktreeLayouts: state.worktreeLayouts,
+    sessions: state.sessions,
+    byWorktree,
+  });
+  return byWorktree;
+}
+
+export function selectWorktreeActivitySummaries(
+  state: WorkspaceState,
+  attentionBySessionId: AttentionBySessionId = {},
+  precomputedAttentionByBackendId?: ReadonlyMap<string, AttentionItem>,
+): Record<string, ActivitySummary> {
+  const result: Record<string, ActivitySummary> = {};
+  const sessionIdsByWorktree = getSessionIdsByWorktree(state);
 
   for (const worktree of state.worktrees) {
     const key = canonicalWorktreeKey(worktree.path);
-    const sessionIds = sessionIdsByWorktree.get(key) ?? new Set<string>();
-    const activities = [...sessionIds]
-      .map((sessionId) => selectSessionActivity(state, sessionId, attentionBySessionId))
-      .filter((activity): activity is TerminalActivity => Boolean(activity));
+    const sessionIds = sessionIdsByWorktree.get(key);
+    if (!sessionIds || sessionIds.length === 0) {
+      result[worktree.path] = summarizeActivities([], false);
+      continue;
+    }
+    const activities: TerminalActivity[] = [];
+    for (const sessionId of sessionIds) {
+      const activity = selectSessionActivity(state, sessionId, attentionBySessionId);
+      if (activity) activities.push(activity);
+    }
     result[worktree.path] = summarizeActivities(activities, false);
   }
 
   const attentionSnapshot = getAttentionSnapshot();
   if (attentionSnapshot.revision > 0 || attentionSnapshot.items.length > 0) {
-    return overlayAttentionOnWorktreeSummaries(attentionSnapshot, state.worktrees, state.sessions, result) as Record<string, ActivitySummary>;
+    return overlayAttentionOnWorktreeSummaries(
+      attentionSnapshot,
+      state.worktrees,
+      state.sessions,
+      result,
+      precomputedAttentionByBackendId,
+    ) as Record<string, ActivitySummary>;
   }
   return result;
 }
@@ -4957,12 +5177,21 @@ export function selectWorktreeActivitySummariesAcrossWorkspaces(
   attentionBySessionId: AttentionBySessionId = {},
 ): Record<string, ActivitySummary> {
   const merged: Record<string, ActivitySummary> = {};
+  const attentionSnapshot = getAttentionSnapshot();
+  const ownersVersion = pairedSessionOwnersVersion();
+  const attentionByBackendId = selectAttentionByBackendSessionId(attentionSnapshot);
 
   for (const [workspaceId, snapshot] of listWorkspaceSnapshots()) {
     if (workspaceId === mountedWorkspaceId) continue;
-    for (const [path, summary] of Object.entries(selectWorktreeActivitySummaries(snapshot, attentionBySessionId))) {
-      merged[path] = summary;
-    }
+    const summary = getCachedParkedWorkspaceSummaries(
+      workspaceId,
+      snapshot,
+      attentionBySessionId,
+      attentionSnapshot,
+      ownersVersion,
+      attentionByBackendId,
+    );
+    Object.assign(merged, summary.unscoped);
   }
 
   return merged;
@@ -4973,10 +5202,15 @@ export function selectScopedWorktreeActivitySummaries(
   state: WorkspaceState,
   attentionBySessionId: AttentionBySessionId = {},
   fallbackWorkspaceId?: string,
+  precomputedAttentionByBackendId?: ReadonlyMap<string, AttentionItem>,
 ): Record<string, ActivitySummary> {
   const ownerId = state.workspaceId ?? fallbackWorkspaceId;
   if (!ownerId) return {};
-  const byPath = selectWorktreeActivitySummaries({ ...state, workspaceId: ownerId }, attentionBySessionId);
+  const byPath = selectWorktreeActivitySummaries(
+    state.workspaceId === ownerId ? state : { ...state, workspaceId: ownerId },
+    attentionBySessionId,
+    precomputedAttentionByBackendId,
+  );
   const scoped: Record<string, ActivitySummary> = {};
   for (const [path, summary] of Object.entries(byPath)) {
     scoped[worktreeActivityKey(ownerId, path)] = summary;
@@ -4990,20 +5224,61 @@ export function selectScopedWorktreeActivitySummariesAcrossWorkspaces(
   attentionBySessionId: AttentionBySessionId = {},
 ): Record<string, ActivitySummary> {
   const merged: Record<string, ActivitySummary> = {};
+  const attentionSnapshot = getAttentionSnapshot();
+  const ownersVersion = pairedSessionOwnersVersion();
+  const attentionByBackendId = selectAttentionByBackendSessionId(attentionSnapshot);
   for (const [workspaceId, snapshot] of listWorkspaceSnapshots()) {
     if (workspaceId === mountedWorkspaceId) continue;
-    Object.assign(merged, selectScopedWorktreeActivitySummaries(snapshot, attentionBySessionId, workspaceId));
+    const summary = getCachedParkedWorkspaceSummaries(
+      workspaceId,
+      snapshot,
+      attentionBySessionId,
+      attentionSnapshot,
+      ownersVersion,
+      attentionByBackendId,
+    );
+    Object.assign(merged, summary.scoped);
   }
   return merged;
 }
 
-/** Backend bindings are host-scoped: backend ids may repeat on different machines. */
-function workspaceHostId(workspaceId: string, projects: readonly RegisteredProject[] = []): string {
-  const target = projects.find((project) => project.workspaceId === workspaceId)?.target;
-  if (target && target.kind !== "local") return target.hostId;
+const workspaceHostIdMapCache = new WeakMap<readonly RegisteredProject[], Map<string, string>>();
+
+function getWorkspaceHostIdMap(projects: readonly RegisteredProject[]): Map<string, string> {
+  let map = workspaceHostIdMapCache.get(projects);
+  if (map) return map;
+  map = new Map<string, string>();
+  for (const project of projects) {
+    if (map.has(project.workspaceId)) continue;
+    const target = project.target;
+    if (target && target.kind !== "local") {
+      map.set(project.workspaceId, target.hostId);
+    } else if (isPairedWorkspaceId(project.workspaceId)) {
+      map.set(project.workspaceId, project.workspaceId.slice("daemon:".length));
+    } else if (isRemoteWorkspaceId(project.workspaceId)) {
+      map.set(project.workspaceId, project.workspaceId.slice("ssh:".length));
+    } else {
+      map.set(project.workspaceId, LOCAL_HOST_ID);
+    }
+  }
+  workspaceHostIdMapCache.set(projects, map);
+  return map;
+}
+
+function resolveWorkspaceHostId(workspaceId: string, hostIdMap?: ReadonlyMap<string, string>): string {
+  const mapped = hostIdMap?.get(workspaceId);
+  if (mapped !== undefined) return mapped;
   if (isPairedWorkspaceId(workspaceId)) return workspaceId.slice("daemon:".length);
   if (isRemoteWorkspaceId(workspaceId)) return workspaceId.slice("ssh:".length);
   return LOCAL_HOST_ID;
+}
+
+/** Backend bindings are host-scoped: backend ids may repeat on different machines. */
+function workspaceHostId(workspaceId: string, projects: readonly RegisteredProject[] = []): string {
+  if (projects.length > 0) {
+    return resolveWorkspaceHostId(workspaceId, getWorkspaceHostIdMap(projects));
+  }
+  return resolveWorkspaceHostId(workspaceId);
 }
 
 const scopedAttentionMaps = new WeakMap<AttentionBySessionId, boolean>();
@@ -5027,6 +5302,7 @@ function workspaceSessionAttention(entries: AttentionBySessionId, workspaceId: s
 /** Add live sessions with no mounted or parked tab to both sidebar activity projections. */
 export function mergeUnmountedDaemonWorktreeActivities({
   mountedSummaries, scopedSummaries, daemonSessions, registeredProjects, inactiveProjectWorktrees, boundBackendKeys,
+  extraBoundBackendKeys, attentionByBackendId: precomputedAttentionByBackendId,
 }: {
   mountedSummaries: Readonly<Record<string, ActivitySummary>>;
   scopedSummaries: Readonly<Record<string, ActivitySummary>>;
@@ -5034,27 +5310,64 @@ export function mergeUnmountedDaemonWorktreeActivities({
   registeredProjects: readonly RegisteredProject[];
   inactiveProjectWorktrees: Readonly<Record<string, readonly Worktree[]>>;
   boundBackendKeys: ReadonlySet<string>;
+  extraBoundBackendKeys?: ReadonlySet<string>;
+  attentionByBackendId?: ReadonlyMap<string, AttentionItem>;
 }): { worktreeActivity: Record<string, ActivitySummary>; worktreeActivityByKey: Record<string, ActivitySummary> } {
   const worktreeActivity = { ...mountedSummaries };
   const worktreeActivityByKey = { ...scopedSummaries };
+  if (daemonSessions.length === 0) {
+    return { worktreeActivity, worktreeActivityByKey };
+  }
   const projected = new Set<string>();
   const attentionSnapshot = getAttentionSnapshot();
-  const attentionByBackendId = selectAttentionByBackendSessionId(attentionSnapshot);
+  const attentionByBackendId = precomputedAttentionByBackendId ?? selectAttentionByBackendSessionId(attentionSnapshot);
+  const hostIdMap = getWorkspaceHostIdMap(registeredProjects);
+  const candidatesByHostAndCwd = new Map<string, Array<{ readonly project: RegisteredProject; readonly path: string }>>();
+  for (const project of registeredProjects) {
+    const hostId = resolveWorkspaceHostId(project.workspaceId, hostIdMap);
+    const seenCwds = new Set<string>();
+    const inactive = inactiveProjectWorktrees[project.workspaceId];
+    if (inactive) {
+      for (const worktree of inactive) {
+        const cwd = canonicalWorktreeKey(worktree.path);
+        if (seenCwds.has(cwd)) continue;
+        seenCwds.add(cwd);
+        const lookupKey = `${hostId}\0${cwd}`;
+        let list = candidatesByHostAndCwd.get(lookupKey);
+        if (!list) {
+          list = [];
+          candidatesByHostAndCwd.set(lookupKey, list);
+        }
+        list.push({ project, path: worktree.path });
+      }
+    }
+    const repoCwd = canonicalWorktreeKey(project.repoRoot);
+    if (!seenCwds.has(repoCwd)) {
+      const lookupKey = `${hostId}\0${repoCwd}`;
+      let list = candidatesByHostAndCwd.get(lookupKey);
+      if (!list) {
+        list = [];
+        candidatesByHostAndCwd.set(lookupKey, list);
+      }
+      list.push({ project, path: project.repoRoot });
+    }
+  }
   for (const session of daemonSessions) {
     const backendId = backendSessionIdOf(session.sessionRef);
     const binding = `${session.hostId}\0${backendId}`;
-    if (boundBackendKeys.has(binding) || projected.has(binding)) continue;
+    if (boundBackendKeys.has(binding) || extraBoundBackendKeys?.has(binding) || projected.has(binding)) continue;
     const group = effectiveSessionAttentionGroup(session);
     if (group === "seen" && !attentionByBackendId.has(backendId)) continue;
-    const project = registeredProjects.find((candidate) => {
-      if (workspaceHostId(candidate.workspaceId, registeredProjects) !== session.hostId) return false;
-      if (session.workspaceId && session.workspaceId !== candidate.workspaceId && session.workspaceId !== candidate.remoteWorkspaceId) return false;
-      const cwd = canonicalWorktreeKey(session.cwd);
-      return canonicalWorktreeKey(candidate.repoRoot) === cwd
-        || inactiveProjectWorktrees[candidate.workspaceId]?.some((worktree) => canonicalWorktreeKey(worktree.path) === cwd);
-    });
-    if (!project) continue;
-    const path = inactiveProjectWorktrees[project.workspaceId]?.find((worktree) => canonicalWorktreeKey(worktree.path) === canonicalWorktreeKey(session.cwd))?.path ?? project.repoRoot;
+    const candidates = candidatesByHostAndCwd.get(`${session.hostId}\0${canonicalWorktreeKey(session.cwd)}`);
+    if (!candidates) continue;
+    const match = candidates.find(
+      ({ project }) =>
+        !session.workspaceId ||
+        session.workspaceId === project.workspaceId ||
+        session.workspaceId === project.remoteWorkspaceId,
+    );
+    if (!match) continue;
+    const { project, path } = match;
     const stale = isPairedSessionStale(session);
     const activity: TerminalActivity = {
       state: activityStateForGroup(group, "done"), title: session.title, isAgent: true,
@@ -7114,14 +7427,47 @@ function getTabSessionIdsForLayout(layout: LayoutState, tabId: string): Set<stri
   return sessionIds;
 }
 
-export function getTabSessionIds(state: WorkspaceState, tabId: string): Set<string> {
-  const inActive = getTabSessionIdsForLayout(state.layout, tabId);
-  if (inActive.size > 0 || state.layout.tabs.some((t) => t.id === tabId)) return inActive;
-  for (const layout of Object.values(state.worktreeLayouts ?? {})) {
-    const inParked = getTabSessionIdsForLayout(layout, tabId);
-    if (inParked.size > 0 || layout.tabs.some((t) => t.id === tabId)) return inParked;
+type TabSessionIdsIndexCacheEntry = {
+  readonly worktreeLayouts: WorkspaceState["worktreeLayouts"];
+  readonly index: Map<string, readonly string[]>;
+};
+
+const tabSessionIdsIndexCache = new WeakMap<LayoutState, TabSessionIdsIndexCacheEntry>();
+
+function getTabSessionIdsIndex(state: WorkspaceState): Map<string, readonly string[]> {
+  const cached = tabSessionIdsIndexCache.get(state.layout);
+  if (cached && cached.worktreeLayouts === state.worktreeLayouts) {
+    return cached.index;
   }
-  return new Set<string>();
+  const index = new Map<string, readonly string[]>();
+  const addLayout = (layout: LayoutState | undefined) => {
+    if (!layout) return;
+    for (const tab of layout.tabs) {
+      if (index.has(tab.id)) continue;
+      const tabLayout = layout.layoutsByTabId?.[tab.id];
+      const sessionIds = new Set<string>(Object.values(tabLayout?.sessionIdsByLeafId ?? {}));
+      // A terminal pane can live inside a browser/file/changes/remoteDesktop tab after a mixed split;
+      // those tabs have no primary session, so only the pane tree names their sessions.
+      if (isTerminalTab(tab)) sessionIds.add(tab.sessionId);
+      sessionIds.delete("");
+      index.set(tab.id, [...sessionIds]);
+    }
+  };
+  addLayout(state.layout);
+  if (state.worktreeLayouts) {
+    for (const layout of Object.values(state.worktreeLayouts)) {
+      if (layout !== state.layout) addLayout(layout);
+    }
+  }
+  tabSessionIdsIndexCache.set(state.layout, {
+    worktreeLayouts: state.worktreeLayouts,
+    index,
+  });
+  return index;
+}
+
+export function getTabSessionIds(state: WorkspaceState, tabId: string): Set<string> {
+  return new Set<string>(getTabSessionIdsIndex(state).get(tabId) ?? []);
 }
 
 function isSessionReferencedOutsideTab(state: WorkspaceState, sessionId: string, tabId: string): boolean {

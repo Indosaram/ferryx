@@ -21,17 +21,26 @@ import { AddProjectDialog, AddWorktreeDialog, RemoveProjectDialog, type Worktree
 import { ExternalWorktreeImportDialog } from "./components/ExternalWorktreeImportDialog";
 import { useExternalWorktreePrompt } from "./state/useExternalWorktreePrompt";
 import { Sidebar, type SidebarShortcutViewState } from "./components/Sidebar";
-import { SupervisorBotHost } from "./components/supervisorBots/SupervisorBotHost";
+const SupervisorBotHost = lazy(() =>
+  import("./components/supervisorBots/SupervisorBotHost").then((m) => ({
+    default: m.SupervisorBotHost,
+  })),
+);
 import { ShortcutHints } from "./components/ShortcutHints";
 import { TerminalSplitView, type RenderChatPane } from "./components/TerminalSplitView";
-import { LocalChatPane } from "./components/LocalChatPane";
+const LocalChatPane = lazy(() =>
+  import("./components/LocalChatPane").then((m) => ({ default: m.LocalChatPane })),
+);
 import { MailPane } from "./components/MailPane";
 import { RemoteBrowserPickerDialog } from "./components/RemoteBrowserPickerDialog";
 import { RestartPaneDialog } from "./components/RestartPaneDialog";
 import { agentDisplayNameForType } from "./lib/agentTitle";
 import { TERMINAL_COPY_MODE_EVENT, type TerminalCopyModeEventDetail } from "./components/TerminalCopyMode";
-import { RemoteHostConnection } from "./remote/RemoteApp";
 import { RemoteBrowserSharingIndicator } from "./components/RemoteBrowserSharingIndicator";
+
+const RemoteHostConnection = lazy(() =>
+  import("./remote/RemoteApp").then((m) => ({ default: m.RemoteHostConnection })),
+);
 import { remoteHostStore, selectActiveHost, selectHostList } from "./state/remoteHostStore";
 import { pairedHostInventory } from "./lib/pairedHostInventory";
 import { WorktreeDeleteDialog } from "./components/WorktreeDeleteDialog";
@@ -1338,7 +1347,11 @@ export function deriveFocusedTerminal(
 
 /** No daemon judgment yet (or a store double without one): every pane uses groupOf's state mapping. */
 // Module-level so the split view's memoized panes see one identity across App renders.
-const renderLocalChatPane: RenderChatPane = (args) => <LocalChatPane {...args} />;
+const renderLocalChatPane: RenderChatPane = (args) => (
+  <Suspense fallback={null}>
+    <LocalChatPane {...args} />
+  </Suspense>
+);
 
 /*
  * WorkspaceApp subscribes to the workspace's structure only. Everything a title, activity or
@@ -8781,14 +8794,16 @@ function WorkspaceApp({
         isMac={isMacPlatform}
       />
       {activityMode === "supervisor" ? (
-        <SupervisorBotHost
-          layout="workspace"
-          visible={true}
-          onFocusSession={handleFocusSupervisorSession}
-          workspaceId={activeProject.workspaceId}
-          registeredWorkspaceId={registeredProjectId}
-          trafficLightClearancePx={isMacPlatform ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
-        />
+        <Suspense fallback={null}>
+          <SupervisorBotHost
+            layout="workspace"
+            visible={true}
+            onFocusSession={handleFocusSupervisorSession}
+            workspaceId={activeProject.workspaceId}
+            registeredWorkspaceId={registeredProjectId}
+            trafficLightClearancePx={isMacPlatform ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
+          />
+        </Suspense>
       ) : null}
       {isSidebarOpen && worktreeDrawerMode ? (
         <ActivitySidebar
@@ -8904,12 +8919,14 @@ function WorkspaceApp({
         {!activeRemoteHost ? <DesktopSupervisorSetupBanner projects={setupProjects} className="mx-3 mt-2" /> : null}
         {activeRemoteHost ? (
           <div className="flex-1 flex flex-col min-h-0 bg-background overflow-hidden">
-            <RemoteHostConnection
-              key={activeRemoteHost.hostId}
-              hostId={activeRemoteHost.hostId}
-              relayUrl={activeRemoteHost.relayOrigin || activeRemoteHost.address}
-              readUrlHints={false}
-            />
+            <Suspense fallback={null}>
+              <RemoteHostConnection
+                key={activeRemoteHost.hostId}
+                hostId={activeRemoteHost.hostId}
+                relayUrl={activeRemoteHost.relayOrigin || activeRemoteHost.address}
+                readUrlHints={false}
+              />
+            </Suspense>
           </div>
         ) : projects.length === 0 ? (
           <GettingStartedChecklist
