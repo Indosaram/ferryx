@@ -3564,6 +3564,11 @@ impl DaemonServer {
                         let mut control = String::new();
                         // The output stream closed after output this subscriber has not seen yet.
                         let mut closed = false;
+                        // Interactive-first + ~60 FPS coalescing window: the first chunk after an
+                        // idle gap sends immediately (0 ms added latency), while continuous PTY
+                        // bursts coalesce to one JSON grid frame per 16 ms instead of 500-3,000+ FPS.
+                        const GRID_FRAME_INTERVAL: std::time::Duration =
+                            std::time::Duration::from_millis(16);
                         loop {
                             let frame = match hub.grid_frame(&session_id, &mut subscriber) {
                                 Ok(frame) => frame,
@@ -3572,13 +3577,16 @@ impl DaemonServer {
                             let Ok(mut json) = serde_json::to_vec(&frame) else { return; };
                             json.push(b'\n');
                             if write_half.write_all(&json).await.is_err() || write_half.flush().await.is_err() { return; }
+                            let last_frame_sent = tokio::time::Instant::now();
                             if closed { return; }
                             control.clear();
+                            let mut resized = false;
                             tokio::select! {
                                 read = reader.read_line(&mut control) => {
                                     if !matches!(read, Ok(n) if n > 0) { return; }
                                     let Ok(size) = serde_json::from_str::<crate::daemon::protocol::GridResize>(&control) else { return; };
                                     subscriber.resize(size.cols, size.rows);
+                                    resized = true;
                                 }
                                 chunk = output.recv() => {
                                     match chunk {
@@ -3597,6 +3605,34 @@ impl DaemonServer {
                                         },
                                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => subscriber.invalidate(),
                                         Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                                    }
+                                }
+                            }
+                            if !resized && !closed {
+                                let deadline = last_frame_sent + GRID_FRAME_INTERVAL;
+                                if tokio::time::Instant::now() < deadline {
+                                    loop {
+                                        control.clear();
+                                        tokio::select! {
+                                            biased;
+                                            read = reader.read_line(&mut control) => {
+                                                if !matches!(read, Ok(n) if n > 0) { return; }
+                                                let Ok(size) = serde_json::from_str::<crate::daemon::protocol::GridResize>(&control) else { return; };
+                                                subscriber.resize(size.cols, size.rows);
+                                                break;
+                                            }
+                                            chunk = output.recv() => {
+                                                match chunk {
+                                                    Ok(_) => {}
+                                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => subscriber.invalidate(),
+                                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                                        closed = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            _ = tokio::time::sleep_until(deadline) => break,
+                                        }
                                     }
                                 }
                             }

@@ -25,8 +25,8 @@ import {
   selectPinnedTabs,
   selectSpaceList,
   selectTabsInSection,
+  shallowArrayEqual,
   useBrowserStore,
-  useBrowserStoreArray,
   type BrowserFolder,
   type BrowserStore,
   type BrowserSpace,
@@ -191,10 +191,10 @@ const FolderRow = memo(function FolderRow({
   onViewLiveOnMachine?: (browserId: string, offer: LiveViewOffer) => void;
   syncedTabActions?: SyncedTabActions;
 }) {
-  const tabs = useBrowserStoreArray(
-    (state) => selectTabsInSection(state, spaceId, "pinned", folder.id),
+  const tabs = useBrowserStore(
+    (snapshot) => selectTabsInSection(snapshot, spaceId, "pinned", folder.id),
     store,
-    `${spaceId}|${folder.id}`,
+    shallowArrayEqual,
   );
   const dragIds = useStableTabDragIds(tabs);
   const [renaming, setRenaming] = useState(false);
@@ -354,27 +354,24 @@ export function MahoPinnedSection({
   const activeSpaceId = useBrowserStore((snapshot) => snapshot.activeSpaceId, store);
   const targetSpaceId = spaceId ?? activeSpaceId;
   const space = useBrowserStore(
-    (snapshot) => snapshot.spaces[spaceId ?? snapshot.activeSpaceId] ?? selectSpaceList(snapshot)[0],
+    (snapshot) => snapshot.spaces[targetSpaceId] ?? selectSpaceList(snapshot)[0],
     store,
-    spaceId,
   );
   const localMachineId = useBrowserStore((snapshot) => snapshot.localMachineId, store);
-  const folders = useBrowserStoreArray(
-    (snapshot) => selectFolders(snapshot, spaceId ?? snapshot.activeSpaceId).filter((folder) => folder.parentId === undefined),
+  const folders = useBrowserStore(
+    (snapshot) => selectFolders(snapshot, targetSpaceId).filter((folder) => folder.parentId === undefined),
     store,
-    spaceId,
+    shallowArrayEqual,
   );
-  const pinnedTabs = useBrowserStoreArray(
-    (snapshot) => selectPinnedTabs(snapshot, spaceId ?? snapshot.activeSpaceId),
+  const pinnedTabs = useBrowserStore(
+    (snapshot) => selectPinnedTabs(snapshot, targetSpaceId),
     store,
-    spaceId,
+    shallowArrayEqual,
   );
-  const storeActiveBrowserId = useBrowserStore(
-    (snapshot) => selectActiveBrowserId(snapshot, spaceId ?? snapshot.activeSpaceId),
+  const selectedBrowserId = useBrowserStore(
+    (snapshot) => activeBrowserId ?? selectActiveBrowserId(snapshot, targetSpaceId),
     store,
-    spaceId,
   );
-  const selectedBrowserId = activeBrowserId ?? storeActiveBrowserId;
   const pinnedDragIds = useStableTabDragIds(pinnedTabs);
   const [collapsedFolders, setCollapsedFolders] = useState<Readonly<Record<string, boolean>>>({});
   const [creatingFolder, setCreatingFolder] = useState(false);

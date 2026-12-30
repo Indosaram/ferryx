@@ -20,6 +20,7 @@ import {
   selectAgentTabs,
   selectFocusedBrowserId,
   selectSpaceList,
+  shallowArrayEqual,
   useBrowserStore,
   type BrowserAgentTab,
   type BrowserStore,
@@ -137,25 +138,21 @@ export function MahoBrowserSidebar({
   const space = useBrowserStore(
     (snapshot) => snapshot.spaces[spaceId ?? snapshot.activeSpaceId] ?? selectSpaceList(snapshot)[0],
     store,
-    spaceId,
   );
-  const agentTabs = useBrowserStore(selectAgentTabs, store);
+  const agentTabs = useBrowserStore(selectAgentTabs, store, shallowArrayEqual);
   const lastRegistryError = useBrowserStore((snapshot) => snapshot.lastRegistryError, store);
-  const focusedBrowserId = useBrowserStore((snapshot) => {
-    const resolvedSpace = snapshot.spaces[spaceId ?? snapshot.activeSpaceId] ?? selectSpaceList(snapshot)[0];
-    return selectFocusedBrowserId(snapshot, resolvedSpace?.id);
-  }, store, spaceId);
-  const selectedBrowserId = activeBrowserId ?? focusedBrowserId;
-  const selectedCanGoBack = useBrowserStore((snapshot) => {
-    const resolvedSpace = snapshot.spaces[spaceId ?? snapshot.activeSpaceId] ?? selectSpaceList(snapshot)[0];
-    const resolvedId = activeBrowserId ?? selectFocusedBrowserId(snapshot, resolvedSpace?.id);
-    return Boolean(resolvedId && snapshot.tabs[resolvedId]?.canGoBack);
-  }, store, `${spaceId ?? ""}|${activeBrowserId ?? ""}`);
-  const selectedCanGoForward = useBrowserStore((snapshot) => {
-    const resolvedSpace = snapshot.spaces[spaceId ?? snapshot.activeSpaceId] ?? selectSpaceList(snapshot)[0];
-    const resolvedId = activeBrowserId ?? selectFocusedBrowserId(snapshot, resolvedSpace?.id);
-    return Boolean(resolvedId && snapshot.tabs[resolvedId]?.canGoForward);
-  }, store, `${spaceId ?? ""}|${activeBrowserId ?? ""}`);
+  const selectedBrowserId = useBrowserStore(
+    (snapshot) => activeBrowserId ?? selectFocusedBrowserId(snapshot, space?.id),
+    store,
+  );
+  const selectedCanGoBack = useBrowserStore(
+    (snapshot) => Boolean(selectedBrowserId ? snapshot.tabs[selectedBrowserId]?.canGoBack : false),
+    store,
+  );
+  const selectedCanGoForward = useBrowserStore(
+    (snapshot) => Boolean(selectedBrowserId ? snapshot.tabs[selectedBrowserId]?.canGoForward : false),
+    store,
+  );
   const navigation = useBrowserTabNavigation(
     selectedBrowserId ?? "",
     selectedCanGoBack,

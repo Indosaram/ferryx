@@ -299,9 +299,20 @@ fn ingest_passwords(text: &str, vault: &dyn PasswordVault) -> TypeIngest {
     }
     let (mut stored, mut duplicates, mut conflicts, mut skipped) = (0, 0, 0, 0);
     let saved = vault.with_vault(&mut |store: &VaultStore| {
+        let to_classify: Vec<(&CredentialOrigin, &str, &str)> = logins
+            .iter()
+            .map(|login| {
+                (
+                    &login.origin,
+                    login.username.as_str(),
+                    login.password.as_str(),
+                )
+            })
+            .collect();
+        let kinds = store.classify_batch(&to_classify)?;
         let mut new_logins = Vec::new();
-        for login in &logins {
-            match store.classify(&login.origin, &login.username, &login.password)? {
+        for (login, kind) in logins.iter().zip(kinds) {
+            match kind {
                 SaveKind::New => {}
                 SaveKind::Unchanged => {
                     duplicates += 1;

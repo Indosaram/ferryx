@@ -15,7 +15,8 @@
 // surface underneath and releases it again when this node unmounts. Inside the
 // sidebar drawer the pane is in flow, so it must not claim a dialog role.
 
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertTriangle,
   Archive,
@@ -65,8 +66,8 @@ import {
   browserStore,
   isSpaceIdentityIcon,
   selectSpaceList,
+  shallowArrayEqual,
   useBrowserStore,
-  useBrowserStoreArray,
   type BrowserStore,
   type BrowserStoreTab,
 } from "../../../state/browserStore";
@@ -79,6 +80,12 @@ const HISTORY_LIMIT = 100;
 /** Initial row window mounted for large Library lists (bookmarks, archive, spaces). */
 export const LIBRARY_WINDOW_INITIAL = 100;
 export const LIBRARY_WINDOW_STEP = 100;
+const VIRTUALIZE_THRESHOLD = 60;
+const VIRTUAL_FALLBACK_LIMIT = 60;
+const HISTORY_SEARCH_DEBOUNCE_MS = 150;
+const DOWNLOAD_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const DOWNLOAD_DATE_FMT = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+const HISTORY_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
 
 export type MahoLibraryCategory = "archive" | "downloads" | "spaces" | "media" | "bookmarks" | "history";
 
@@ -288,31 +295,31 @@ function LibraryFrame({ overlay, children }: { overlay: boolean; children: React
 }
 
 function LibrarySpaces({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (id: string) => void }) {
+  const spaces = useBrowserStore(selectSpaceList, store, shallowArrayEqual);
   const activeSpaceId = useBrowserStore((snapshot) => snapshot.activeSpaceId, store);
   const miniBrowserId = useBrowserStore((snapshot) => snapshot.miniBrowserId, store);
-  const spaces = useBrowserStoreArray(selectSpaceList, store);
-  const tabsMap = useBrowserStore((snapshot) => snapshot.tabs, store);
+  const tabs = useBrowserStore((snapshot) => snapshot.tabs, store);
   const [expandedLimits, setExpandedLimits] = useState<Readonly<Record<string, number>>>({});
-
-  const tabsBySpaceId = useMemo(() => {
-    const grouped = new Map<string, BrowserStoreTab[]>();
-    for (const tab of Object.values(tabsMap)) {
+  const tabsBySpace = useMemo(() => {
+    const map = new Map<string, BrowserStoreTab[]>();
+    for (const id in tabs) {
+      const tab = tabs[id];
       if (tab.browserId === miniBrowserId) continue;
-      let list = grouped.get(tab.spaceId);
-      if (!list) {
-        list = [];
-        grouped.set(tab.spaceId, list);
+      let bucket = map.get(tab.spaceId);
+      if (!bucket) {
+        bucket = [];
+        map.set(tab.spaceId, bucket);
       }
-      list.push(tab);
+      bucket.push(tab);
     }
-    return grouped;
-  }, [tabsMap, miniBrowserId]);
+    return map;
+  }, [miniBrowserId, tabs]);
 
   return (
     <div className="maho-library-spaces" data-testid="maho-library-spaces">
       {spaces.map((space) => {
         const isActive = space.id === activeSpaceId;
-        const spaceTabs = tabsBySpaceId.get(space.id) ?? [];
+        const spaceTabs = tabsBySpace.get(space.id) ?? [];
         const limit = expandedLimits[space.id] ?? LIBRARY_WINDOW_INITIAL;
         const visibleTabs = spaceTabs.length > limit ? spaceTabs.slice(0, limit) : spaceTabs;
         const remaining = spaceTabs.length - visibleTabs.length;
@@ -413,12 +420,16 @@ function LibraryMedia({
   onOpenTab?: (id: string) => void;
   thumbnails?: Readonly<Record<string, string>>;
 }) {
-  const state = useBrowserStore((snapshot) => snapshot, store);
-  const media = Object.values(state.tabs).filter(
-    (tab) =>
-      !tab.private
-      && tab.browserId !== state.miniBrowserId
-      && /\.(?:mp4|webm|mp3|ogg|wav|png|jpe?g|gif|webp)(?:[?#]|$)/i.test(tab.url),
+  const media = useBrowserStore(
+    (snapshot) =>
+      Object.values(snapshot.tabs).filter(
+        (tab) =>
+          !tab.private
+          && tab.browserId !== snapshot.miniBrowserId
+          && /\.(?:mp4|webm|mp3|ogg|wav|png|jpe?g|gif|webp)(?:[?#]|$)/i.test(tab.url),
+      ),
+    store,
+    shallowArrayEqual,
   );
   if (media.length === 0) {
     return (
@@ -535,7 +546,8 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
   const remainingCount = rows.length - visibleRows.length;
 
   // Maho groups the archive into date sections and shows each section's own count; the
-  // sections are built once per visible window instead of being recomputed per row.
+  // sections are built once per visible window (and full rows for virtualizer).
+  const allSections = useMemo(() => groupArchiveRows(rows), [rows]);
   const sections = useMemo(() => groupArchiveRows(visibleRows), [visibleRows]);
 
   const restore = (browserId: string) => {
@@ -579,6 +591,64 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
     ).catch(() => undefined);
   };
 
+  const listRef = useRef<HTMLUListElement>(null);
+  const flatArchiveItems = useMemo(() => {
+    const out: Array<
+      | { kind: "header"; key: string; title: string; count: number }
+      | { kind: "entry"; key: string; entry: (typeof rows)[number] }
+    > = [];
+    for (const section of allSections) {
+      out.push({ kind: "header", key: `h:${section.title}`, title: section.title, count: section.entries.length });
+      for (const entry of section.entries) {
+        out.push({ kind: "entry", key: entry.tab.browserId, entry });
+      }
+    }
+    return out;
+  }, [allSections]);
+  const virtualize = rows.length > VIRTUALIZE_THRESHOLD;
+  const archiveVirtualizer = useVirtualizer({
+    count: flatArchiveItems.length,
+    getScrollElement: () => listRef.current,
+    estimateSize: (index) => (flatArchiveItems[index]?.kind === "header" ? 30 : 52),
+    overscan: 8,
+    enabled: virtualize,
+  });
+  const virtualItems = virtualize ? archiveVirtualizer.getVirtualItems() : [];
+  const useFallbackWindow = virtualize && virtualItems.length === 0;
+
+  const renderArchiveEntry = (entry: (typeof rows)[number]) => {
+    const location = compactLocation(entry.tab.url);
+    const label = entry.tab.title.trim() || location;
+    return (
+      <div
+        className="maho-library-row"
+        onKeyDown={(event) => {
+          handleContextMenuKeyDown(event, (position) => openArchiveMenu(entry.tab.browserId, entry.tab.url, position));
+        }}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          openArchiveMenu(entry.tab.browserId, entry.tab.url, { x: event.clientX, y: event.clientY });
+        }}
+      >
+        <button type="button" aria-label={`Restore archived tab ${label}`} onClick={() => restore(entry.tab.browserId)} className="maho-library-row__open">
+          <span className="maho-library-tile" aria-hidden="true">{entry.tab.faviconUrl ? <img src={entry.tab.faviconUrl} alt="" /> : label.charAt(0).toUpperCase()}</span>
+          <span className="min-w-0 flex-1">
+            <span className="maho-library-row__title">{label}</span>
+            <span className="maho-library-row__subtitle">
+              {entry.closedOnMachine
+                ? `${location} · Closed on ${entry.closedOnMachine}`
+                : location}
+            </span>
+          </span>
+        </button>
+        <button type="button" className="maho-library-row__delete" aria-label={`Delete archived tab ${label}`} onClick={() => deleteEntry(entry.tab.browserId)}>
+          <Trash2 aria-hidden="true" />
+        </button>
+      </div>
+    );
+  };
+
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="maho-library-archive">
       <SearchField label="Search Archive" placeholder="Search archived tabs..." value={query} onChange={setQuery} autoFocus />
@@ -594,9 +664,11 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
         </div>
       ) : null}
       <ul
+        ref={listRef}
         aria-label="Archived tabs"
         className="maho-library-list"
         onScroll={(event) => {
+          if (virtualize && !useFallbackWindow) return;
           if (remainingCount <= 0) return;
           const el = event.currentTarget;
           if (el.scrollTop + el.clientHeight >= el.scrollHeight - 200) {
@@ -610,72 +682,77 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
             <strong>{archive.length === 0 ? "Nothing archived yet" : "No matching tabs"}</strong>
             <span>{archive.length === 0 ? "Tabs you archive will stay here until you bring them back." : "Clear the search or adjust the filter to see archived tabs."}</span>
           </li>
-        ) : null}
-        {sections.map((section) => (
-          <li key={section.title} className="maho-library-section">
-            <div className="maho-library-date" role="group" aria-label={`${section.title}, ${archiveCountText(section.entries.length, section.entries.length)}`}>
-              <span>{section.title}</span>
-              <span className="maho-library-date__count" data-testid={`archive-group-count-${section.title}`}>{section.entries.length}</span>
-            </div>
-            <ul aria-label={section.title} className="maho-library-section__list">
-              {section.entries.map((entry) => {
-                const location = compactLocation(entry.tab.url);
-                const label = entry.tab.title.trim() || location;
+        ) : virtualize && !useFallbackWindow ? (
+          <li role="presentation" className="relative w-full list-none" style={{ height: `${archiveVirtualizer.getTotalSize()}px` }}>
+            <ul className="m-0 list-none p-0">
+              {virtualItems.map((virtualItem) => {
+                const item = flatArchiveItems[virtualItem.index];
                 return (
-                  <li key={entry.tab.browserId}>
-                    <div
-                      className="maho-library-row"
-                      onKeyDown={(event) => {
-                        handleContextMenuKeyDown(event, (position) => openArchiveMenu(entry.tab.browserId, entry.tab.url, position));
-                      }}
-                      onContextMenu={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        openArchiveMenu(entry.tab.browserId, entry.tab.url, { x: event.clientX, y: event.clientY });
-                      }}
-                    >
-                      <button type="button" aria-label={`Restore archived tab ${label}`} onClick={() => restore(entry.tab.browserId)} className="maho-library-row__open">
-                        <span className="maho-library-tile" aria-hidden="true">{entry.tab.faviconUrl ? <img src={entry.tab.faviconUrl} alt="" /> : label.charAt(0).toUpperCase()}</span>
-                        <span className="min-w-0 flex-1">
-                          <span className="maho-library-row__title">{label}</span>
-                          <span className="maho-library-row__subtitle">
-                            {entry.closedOnMachine
-                              ? `${location} · Closed on ${entry.closedOnMachine}`
-                              : location}
-                          </span>
-                        </span>
-                      </button>
-                      <button type="button" className="maho-library-row__delete" aria-label={`Delete archived tab ${label}`} onClick={() => deleteEntry(entry.tab.browserId)}>
-                        <Trash2 aria-hidden="true" />
-                      </button>
-                    </div>
+                  <li
+                    key={item.key}
+                    data-index={virtualItem.index}
+                    ref={archiveVirtualizer.measureElement}
+                    className="absolute left-0 top-0 w-full"
+                    style={{ transform: `translateY(${virtualItem.start}px)` }}
+                  >
+                    {item.kind === "header" ? (
+                      <div className="maho-library-date" role="group" aria-label={`${item.title}, ${archiveCountText(item.count, item.count)}`}>
+                        <span>{item.title}</span>
+                        <span className="maho-library-date__count" data-testid={`archive-group-count-${item.title}`}>{item.count}</span>
+                      </div>
+                    ) : (
+                      renderArchiveEntry(item.entry)
+                    )}
                   </li>
                 );
               })}
             </ul>
           </li>
-        ))}
-        {remainingCount > 0 ? (
-          <li className="px-2 py-2">
-            <button
-              type="button"
-              className="maho-library-btn maho-library-btn--ghost w-full"
-              data-testid="maho-library-archive-more"
-              onClick={() => setVisibleCount((current) => Math.min(rows.length, current + LIBRARY_WINDOW_STEP))}
-            >
-              {`Show more archived tabs (${remainingCount} remaining)`}
-            </button>
-          </li>
-        ) : null}
+        ) : (
+          <>
+            {sections.map((section) => (
+              <li key={section.title} className="maho-library-section">
+                <div className="maho-library-date" role="group" aria-label={`${section.title}, ${archiveCountText(section.entries.length, section.entries.length)}`}>
+                  <span>{section.title}</span>
+                  <span className="maho-library-date__count" data-testid={`archive-group-count-${section.title}`}>{section.entries.length}</span>
+                </div>
+                <ul aria-label={section.title} className="maho-library-section__list">
+                  {section.entries.map((entry) => (
+                    <li key={entry.tab.browserId}>
+                      {renderArchiveEntry(entry)}
+                    </li>
+                  ))}
+                </ul>
+              </li>
+            ))}
+            {remainingCount > 0 ? (
+              <li className="px-2 py-2">
+                <button
+                  type="button"
+                  className="maho-library-btn maho-library-btn--ghost w-full"
+                  data-testid="maho-library-archive-more"
+                  onClick={() => setVisibleCount((current) => Math.min(rows.length, current + LIBRARY_WINDOW_STEP))}
+                >
+                  {`Show more archived tabs (${remainingCount} remaining)`}
+                </button>
+              </li>
+            ) : null}
+          </>
+        )}
       </ul>
     </div>
   );
 }
 
-function archiveDateGroupFromTodayUtc(timestamp: number, todayUtc: number): string {
+/** Maho's archive section label for one archived-at stamp. */
+export function archiveDateGroup(timestamp: number, now = Date.now(), todayUtc?: number): string {
   if (!timestamp) return "Earlier";
   const date = new Date(timestamp);
-  const days = Math.max(0, Math.round((todayUtc - Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())) / 86_400_000));
+  const resolvedTodayUtc = todayUtc ?? (() => {
+    const today = new Date(now);
+    return Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
+  })();
+  const days = Math.max(0, Math.round((resolvedTodayUtc - Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())) / 86_400_000));
   if (days === 0) return "Today";
   if (days === 1) return "Yesterday";
   if (days <= 7) return `${days} days ago`;
@@ -683,14 +760,6 @@ function archiveDateGroupFromTodayUtc(timestamp: number, todayUtc: number): stri
   if (days <= 21) return "3 weeks ago";
   if (days <= 28) return "4 weeks ago";
   return "Earlier";
-}
-
-/** Maho's archive section label for one archived-at stamp. */
-export function archiveDateGroup(timestamp: number, now = Date.now()): string {
-  if (!timestamp) return "Earlier";
-  const today = new Date(now);
-  const todayUtc = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
-  return archiveDateGroupFromTodayUtc(timestamp, todayUtc);
 }
 
 /** `N tabs` / `1 tab`, and `N of M` when the list is filtered. */
@@ -710,7 +779,7 @@ export function groupArchiveRows<T extends { archivedAt: number }>(
   const todayUtc = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
   const sections: Array<{ title: string; entries: T[] }> = [];
   for (const row of rows) {
-    const title = archiveDateGroupFromTodayUtc(row.archivedAt, todayUtc);
+    const title = archiveDateGroup(row.archivedAt, now, todayUtc);
     const last = sections[sections.length - 1];
     if (last && last.title === title) last.entries.push(row);
     else sections.push({ title, entries: [row] });
@@ -731,9 +800,9 @@ function compactLocation(url: string): string {
 const IN_PROGRESS_STATUSES: ReadonlySet<string> = new Set(["pending", "inProgress", "paused"]);
 
 /** Maho's download sections: unfinished work first, then the dated history. */
-export function downloadDateGroup(status: string, timestamp: number, now = Date.now()): string {
+export function downloadDateGroup(status: string, timestamp: number, now = Date.now(), todayStart?: number): string {
   if (IN_PROGRESS_STATUSES.has(status)) return "In Progress";
-  const today = new Date(now).setHours(0, 0, 0, 0);
+  const today = todayStart ?? new Date(now).setHours(0, 0, 0, 0);
   if (timestamp >= today) return "Today";
   if (timestamp >= today - 86_400_000) return "Yesterday";
   if (timestamp >= today - 7 * 86_400_000) return "Last Week";
@@ -780,12 +849,68 @@ export function downloadFileIcon(fileName: string): LucideIcon {
 }
 
 /** Maho's download timestamp: the time of day for today and yesterday, else the date. */
-export function downloadTimestampText(timestamp: number, now = Date.now()): string {
+export function downloadTimestampText(timestamp: number, now = Date.now(), todayStart?: number): string {
   if (!Number.isFinite(timestamp) || timestamp <= 0) return "";
-  const date = new Date(timestamp);
-  const days = Math.max(0, Math.round((new Date(now).setHours(0, 0, 0, 0) - new Date(timestamp).setHours(0, 0, 0, 0)) / 86_400_000));
-  if (days <= 1) return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-  return date.toLocaleDateString([], { month: "short", day: "numeric" });
+  const resolvedTodayStart = todayStart ?? new Date(now).setHours(0, 0, 0, 0);
+  if (timestamp >= resolvedTodayStart - 86_400_000) {
+    return DOWNLOAD_TIME_FMT.format(timestamp);
+  }
+  return DOWNLOAD_DATE_FMT.format(timestamp);
+}
+
+/**
+ * Single-pass download filter, date-group bucketing, and per-bucket newest-first sort.
+ * Hoists `searchTerms(query)` and the local day-start boundaries once per pass instead of
+ * re-allocating them per row and per sort comparison.
+ */
+export function groupAndSortDownloads<
+  T extends { status: string; createdAtMs: number; filePath: string | null; url: string },
+>(
+  downloads: readonly T[],
+  query: string,
+  now = Date.now(),
+): { totalMatched: number; sections: Array<{ title: string; records: T[] }> } {
+  const terms = searchTerms(query);
+  const hasTerms = terms.length > 0;
+  const todayStart = new Date(now).setHours(0, 0, 0, 0);
+  const yesterdayStart = todayStart - 86_400_000;
+  const lastWeekStart = todayStart - 7 * 86_400_000;
+
+  const buckets: [T[], T[], T[], T[], T[]] = [[], [], [], [], []];
+  let totalMatched = 0;
+
+  for (let i = 0; i < downloads.length; i += 1) {
+    const record = downloads[i]!;
+    if (hasTerms) {
+      const haystack = `${extractDownloadName(record.filePath ?? "", record.url)} ${record.url}`;
+      if (!matchesTerms(terms, haystack)) continue;
+    }
+    totalMatched += 1;
+    let bucketIndex: number;
+    if (IN_PROGRESS_STATUSES.has(record.status)) {
+      bucketIndex = 0;
+    } else if (record.createdAtMs >= todayStart) {
+      bucketIndex = 1;
+    } else if (record.createdAtMs >= yesterdayStart) {
+      bucketIndex = 2;
+    } else if (record.createdAtMs >= lastWeekStart) {
+      bucketIndex = 3;
+    } else {
+      bucketIndex = 4;
+    }
+    buckets[bucketIndex]!.push(record);
+  }
+
+  const sections: Array<{ title: string; records: T[] }> = [];
+  for (let b = 0; b < DOWNLOAD_GROUP_ORDER.length; b += 1) {
+    const records = buckets[b]!;
+    if (records.length === 0) continue;
+    if (records.length > 1) {
+      records.sort((left, right) => right.createdAtMs - left.createdAtMs);
+    }
+    sections.push({ title: DOWNLOAD_GROUP_ORDER[b]!, records });
+  }
+  return { totalMatched, sections };
 }
 
 function DownloadsPanel() {
@@ -795,28 +920,39 @@ function DownloadsPanel() {
   const { downloads, loadErrorCode, loading } = useBrowserDownloads();
   const { missingFileIds, actionErrors, handleCancel, handlePause, handleOpen, handleReveal } =
     useBrowserDownloadActions();
-  const sorted = useMemo(() => [...downloads]
-    .filter((record) => matchesTerms(searchTerms(query), `${extractDownloadName(record.filePath, record.url)} ${record.url}`))
-    .sort((left, right) => {
-      // In Progress first, then newest first inside each dated section.
-      const leftGroup = downloadDateGroup(left.status, left.createdAtMs);
-      const rightGroup = downloadDateGroup(right.status, right.createdAtMs);
-      const rank = DOWNLOAD_GROUP_ORDER.indexOf(leftGroup) - DOWNLOAD_GROUP_ORDER.indexOf(rightGroup);
-      return rank !== 0 ? rank : right.createdAtMs - left.createdAtMs;
-    }), [downloads, query]);
+  const listRef = useRef<HTMLDivElement>(null);
+  const { totalMatched, sections } = useMemo(
+    () => groupAndSortDownloads(downloads, query),
+    [downloads, query],
+  );
+  const todayStart = useMemo(() => new Date().setHours(0, 0, 0, 0), [downloads]);
 
-  const sections = useMemo(() => {
-    const grouped: Array<{ title: string; records: typeof sorted }> = [];
-    for (const record of sorted) {
-      const title = downloadDateGroup(record.status, record.createdAtMs);
-      const last = grouped[grouped.length - 1];
-      if (last && last.title === title) last.records.push(record);
-      else grouped.push({ title, records: [record] });
+  const flatDownloadItems = useMemo(() => {
+    const out: Array<
+      | { kind: "header"; key: string; title: string; count: number }
+      | { kind: "record"; key: string; record: (typeof downloads)[number] }
+    > = [];
+    for (const section of sections) {
+      out.push({ kind: "header", key: `h:${section.title}`, title: section.title, count: section.records.length });
+      for (const record of section.records) {
+        out.push({ kind: "record", key: record.id, record });
+      }
     }
-    return grouped;
-  }, [sorted]);
+    return out;
+  }, [sections]);
 
-  const openDownloadMenu = (record: (typeof sorted)[number], position: NativeMenuPoint) => {
+  const virtualize = totalMatched > VIRTUALIZE_THRESHOLD;
+  const downloadVirtualizer = useVirtualizer({
+    count: flatDownloadItems.length,
+    getScrollElement: () => listRef.current,
+    estimateSize: (index) => (flatDownloadItems[index]?.kind === "header" ? 30 : 68),
+    overscan: 8,
+    enabled: virtualize,
+  });
+  const virtualItems = virtualize ? downloadVirtualizer.getVirtualItems() : [];
+  const useFallbackWindow = virtualize && virtualItems.length === 0;
+
+  const openDownloadMenu = (record: (typeof downloads)[number], position: NativeMenuPoint) => {
     menuAbortRef.current?.abort();
     const controller = new AbortController();
     menuAbortRef.current = controller;
@@ -855,6 +991,107 @@ function DownloadsPanel() {
     ).catch(() => undefined);
   };
 
+  const renderDownloadRecord = (record: (typeof downloads)[number]) => {
+    const name = extractDownloadName(record.filePath, record.url);
+    const FileIcon = downloadFileIcon(name);
+    const timestamp = downloadTimestampText(record.createdAtMs, undefined, todayStart);
+    const isInProgress = IN_PROGRESS_STATUSES.has(record.status);
+    const isCompleted = record.status === "completed" && !missingFileIds.has(record.id);
+    const isFailed = record.status === "failed";
+    return (
+      <div
+        className="maho-library-download-row"
+        data-testid={`download-row-${record.id}`}
+        data-file-kind={downloadFileKind(name)}
+        data-status={record.status}
+        onKeyDown={(event) => {
+          handleContextMenuKeyDown(event, (position) => openDownloadMenu(record, position));
+        }}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          openDownloadMenu(record, { x: event.clientX, y: event.clientY });
+        }}
+      >
+        <span className="maho-library-tile" aria-hidden="true"><FileIcon /></span>
+        <div className="min-w-0 flex-1">
+          <div className="maho-library-download-head">
+            <span className="maho-library-row__title">{name}</span>
+            {timestamp ? (
+              <span className="maho-library-row__timestamp" data-testid={`download-time-${record.id}`}>
+                {timestamp}
+              </span>
+            ) : null}
+          </div>
+          <span
+            className={`maho-library-row__subtitle${isFailed ? " maho-library-row__subtitle--error" : ""}`}
+          >
+            {isFailed
+              ? downloadFailureLabel(record.failure, record.error)
+              : missingFileIds.has(record.id)
+                ? "Deleted on disk"
+                : record.status === "cancelled"
+                  ? "Cancelled"
+                  : `${record.status === "paused" ? "Paused - " : ""}${formatBytes(record.receivedBytes)}${record.totalBytes && record.status !== "completed" ? ` of ${formatBytes(record.totalBytes)}` : ""} from ${compactLocation(record.url).split(" / ")[0]}`}
+          </span>
+          {actionErrors[record.id] ? (
+            <span role="alert" className="mt-1 block text-xs text-destructive">
+              {browserErrorText(actionErrors[record.id])}
+            </span>
+          ) : null}
+          {isInProgress || isCompleted ? (
+            <div className="maho-library-download-actions">
+              {isInProgress ? (
+                <>
+                  <progress
+                    aria-label="Download progress"
+                    max={record.totalBytes || undefined}
+                    value={record.totalBytes ? record.receivedBytes : undefined}
+                  />
+                  {record.canPause ? (
+                    <button
+                      type="button"
+                      aria-label={record.status === "paused" ? "Resume download" : "Pause download"}
+                      onClick={() => void handlePause(record.id, record.status !== "paused")}
+                    >
+                      {record.status === "paused" ? "Resume" : "Pause"}
+                    </button>
+                  ) : null}
+                  {record.canCancel !== false ? (
+                    <button
+                      type="button"
+                      aria-label="Cancel download"
+                      onClick={() => void handleCancel(record.id)}
+                    >
+                      Cancel
+                    </button>
+                  ) : null}
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    aria-label="Open download"
+                    onClick={() => void handleOpen(record)}
+                  >
+                    Open
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Reveal in folder"
+                    onClick={() => void handleReveal(record)}
+                  >
+                    Show in folder
+                  </button>
+                </>
+              )}
+            </div>
+          ) : null}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="maho-library-downloads">
       <SearchField label="Search downloads" placeholder="Search downloads..." value={query} onChange={setQuery} />
@@ -863,156 +1100,94 @@ function DownloadsPanel() {
           Could not read the download list: {browserErrorText(loadErrorCode)}
         </div>
       ) : null}
-      {sorted.length === 0 && !loading && !loadErrorCode ? (
+      {totalMatched === 0 && !loading && !loadErrorCode ? (
         <div className="maho-library-empty">
           <ArrowDownToLine aria-hidden="true" />
           <strong>{downloads.length ? "No matching downloads" : "No downloads yet"}</strong>
           <span>{downloads.length ? "Clear the search to see all downloads." : "Files you download will show up here."}</span>
         </div>
       ) : null}
-      <div role="list" aria-label="Downloads" className="maho-library-list maho-library-download-list">
-        {sections.map((section) => (
-          <div role="group" key={section.title} aria-label={`${section.title}, ${section.records.length}`} className="maho-library-section">
-            <div className="maho-library-date">
-              <span>{section.title}</span>
-              <span className="maho-library-date__count" data-testid={`download-group-count-${section.title}`}>{section.records.length}</span>
-            </div>
-            {section.records.map((record) => {
-              const name = extractDownloadName(record.filePath, record.url);
-              const FileIcon = downloadFileIcon(name);
-              const timestamp = downloadTimestampText(record.createdAtMs);
-              const isInProgress = IN_PROGRESS_STATUSES.has(record.status);
-              const isCompleted = record.status === "completed" && !missingFileIds.has(record.id);
-              const isFailed = record.status === "failed";
+      <div ref={listRef} role="list" aria-label="Downloads" className="maho-library-list maho-library-download-list">
+        {virtualize && !useFallbackWindow ? (
+          <div role="presentation" className="relative w-full" style={{ height: `${downloadVirtualizer.getTotalSize()}px` }}>
+            {virtualItems.map((virtualItem) => {
+              const item = flatDownloadItems[virtualItem.index];
               return (
-                <div role="listitem" key={record.id}>
-                  <div
-                    className="maho-library-download-row"
-                    data-testid={`download-row-${record.id}`}
-                    data-file-kind={downloadFileKind(name)}
-                    data-status={record.status}
-                    onKeyDown={(event) => {
-                      handleContextMenuKeyDown(event, (position) => openDownloadMenu(record, position));
-                    }}
-                    onContextMenu={(event) => {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      openDownloadMenu(record, { x: event.clientX, y: event.clientY });
-                    }}
-                  >
-                    <span className="maho-library-tile" aria-hidden="true"><FileIcon /></span>
-                    <div className="min-w-0 flex-1">
-                      <div className="maho-library-download-head">
-                        <span className="maho-library-row__title">{name}</span>
-                        {timestamp ? (
-                          <span className="maho-library-row__timestamp" data-testid={`download-time-${record.id}`}>
-                            {timestamp}
-                          </span>
-                        ) : null}
-                      </div>
-                      <span
-                        className={`maho-library-row__subtitle${isFailed ? " maho-library-row__subtitle--error" : ""}`}
-                      >
-                        {isFailed
-                          ? downloadFailureLabel(record.failure, record.error)
-                          : missingFileIds.has(record.id)
-                            ? "Deleted on disk"
-                            : record.status === "cancelled"
-                              ? "Cancelled"
-                              : `${record.status === "paused" ? "Paused - " : ""}${formatBytes(record.receivedBytes)}${record.totalBytes && record.status !== "completed" ? ` of ${formatBytes(record.totalBytes)}` : ""} from ${compactLocation(record.url).split(" / ")[0]}`}
-                      </span>
-                      {actionErrors[record.id] ? (
-                        <span role="alert" className="mt-1 block text-xs text-destructive">
-                          {browserErrorText(actionErrors[record.id])}
-                        </span>
-                      ) : null}
-                      {isInProgress || isCompleted ? (
-                        <div className="maho-library-download-actions">
-                          {isInProgress ? (
-                            <>
-                              <progress
-                                aria-label="Download progress"
-                                max={record.totalBytes || undefined}
-                                value={record.totalBytes ? record.receivedBytes : undefined}
-                              />
-                              {record.canPause ? (
-                                <button
-                                  type="button"
-                                  aria-label={record.status === "paused" ? "Resume download" : "Pause download"}
-                                  onClick={() => void handlePause(record.id, record.status !== "paused")}
-                                >
-                                  {record.status === "paused" ? "Resume" : "Pause"}
-                                </button>
-                              ) : null}
-                              {record.canCancel !== false ? (
-                                <button
-                                  type="button"
-                                  aria-label="Cancel download"
-                                  onClick={() => void handleCancel(record.id)}
-                                >
-                                  Cancel
-                                </button>
-                              ) : null}
-                            </>
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                aria-label="Open download"
-                                onClick={() => void handleOpen(record)}
-                              >
-                                Open
-                              </button>
-                              <button
-                                type="button"
-                                aria-label="Reveal in folder"
-                                onClick={() => void handleReveal(record)}
-                              >
-                                Show in folder
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      ) : null}
+                <div
+                  key={item.key}
+                  data-index={virtualItem.index}
+                  ref={downloadVirtualizer.measureElement}
+                  role={item.kind === "record" ? "listitem" : undefined}
+                  className="absolute left-0 top-0 w-full"
+                  style={{ transform: `translateY(${virtualItem.start}px)` }}
+                >
+                  {item.kind === "header" ? (
+                    <div className="maho-library-date">
+                      <span>{item.title}</span>
+                      <span className="maho-library-date__count" data-testid={`download-group-count-${item.title}`}>{item.count}</span>
                     </div>
-                  </div>
+                  ) : (
+                    renderDownloadRecord(item.record)
+                  )}
                 </div>
               );
             })}
           </div>
-        ))}
+        ) : useFallbackWindow ? (
+          flatDownloadItems.slice(0, VIRTUAL_FALLBACK_LIMIT).map((item) => (
+            <div key={item.key} role={item.kind === "record" ? "listitem" : undefined}>
+              {item.kind === "header" ? (
+                <div className="maho-library-date">
+                  <span>{item.title}</span>
+                  <span className="maho-library-date__count" data-testid={`download-group-count-${item.title}`}>{item.count}</span>
+                </div>
+              ) : (
+                renderDownloadRecord(item.record)
+              )}
+            </div>
+          ))
+        ) : (
+          sections.map((section) => (
+            <div role="group" key={section.title} aria-label={`${section.title}, ${section.records.length}`} className="maho-library-section">
+              <div className="maho-library-date">
+                <span>{section.title}</span>
+                <span className="maho-library-date__count" data-testid={`download-group-count-${section.title}`}>{section.records.length}</span>
+              </div>
+              {section.records.map((record) => (
+                <div role="listitem" key={record.id}>
+                  {renderDownloadRecord(record)}
+                </div>
+              ))}
+            </div>
+          ))
+        )}
       </div>
     </div>
   );
 }
 
-function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
-  const { tree, error: bookmarkError, refresh } = useBookmarks();
-  const [query, setQuery] = useState("");
+const BookmarkCreateForms = memo(function BookmarkCreateForms({
+  onAdded,
+  onError,
+}: {
+  onAdded: () => void;
+  onError: (message: string) => void;
+}) {
   const [title, setTitle] = useState("");
   const [url, setUrl] = useState("");
-  const [editing, setEditing] = useState<{ id: string; title: string; url: string } | null>(null);
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [folderName, setFolderName] = useState("");
   const [savingBookmark, setSavingBookmark] = useState(false);
   const [savingFolder, setSavingFolder] = useState(false);
-  const [savingEdit, setSavingEdit] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const menuAbortRef = useRef<AbortController | null>(null);
-  useEffect(() => () => menuAbortRef.current?.abort(), []);
-
   const mountedRef = useRef(true);
   const savingBookmarkRef = useRef(false);
   const savingFolderRef = useRef(false);
-  const savingEditRef = useRef(false);
   const titleRef = useRef(title);
   const urlRef = useRef(url);
   const folderNameRef = useRef(folderName);
-  const editingRef = useRef(editing);
   titleRef.current = title;
   urlRef.current = url;
   folderNameRef.current = folderName;
-  editingRef.current = editing;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1020,26 +1195,6 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
       mountedRef.current = false;
     };
   }, []);
-
-  // `useBookmarks` reports the host's recovery marker through the same channel as a
-  // load failure; the two are different states and must never share a message.
-  const recovery = bookmarkError === "recoveredFromBackup" || bookmarkError === "resetCorrupt"
-    ? bookmarkError
-    : null;
-  const loadError = recovery ? null : bookmarkError;
-
-  const run = (action: () => Promise<unknown>, label: string) => {
-    void action()
-      .then(() => {
-        if (!mountedRef.current) return;
-        setError(null);
-        refresh();
-      })
-      .catch((err: unknown) => {
-        if (!mountedRef.current) return;
-        setError(`${label} failed: ${describeBrowserError(err)}`);
-      });
-  };
 
   const submitBookmark = () => {
     if (savingBookmarkRef.current) return;
@@ -1053,14 +1208,13 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
     void addBookmark(nextTitle, nextUrl)
       .then(() => {
         if (!mountedRef.current) return;
-        setError(null);
         if (titleRef.current === submittedTitle) setTitle("");
         if (urlRef.current === submittedUrl) setUrl("");
-        refresh();
+        onAdded();
       })
       .catch((err: unknown) => {
         if (!mountedRef.current) return;
-        setError(`Add bookmark failed: ${describeBrowserError(err)}`);
+        onError(`Add bookmark failed: ${describeBrowserError(err)}`);
       })
       .finally(() => {
         savingBookmarkRef.current = false;
@@ -1078,16 +1232,15 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
     void createBookmarkFolder(name)
       .then(() => {
         if (!mountedRef.current) return;
-        setError(null);
         if (folderNameRef.current === submittedName) {
           setCreatingFolder(false);
           setFolderName("");
         }
-        refresh();
+        onAdded();
       })
       .catch((err: unknown) => {
         if (!mountedRef.current) return;
-        setError(`New folder failed: ${describeBrowserError(err)}`);
+        onError(`New folder failed: ${describeBrowserError(err)}`);
       })
       .finally(() => {
         savingFolderRef.current = false;
@@ -1095,55 +1248,8 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
       });
   };
 
-  const submitEdit = () => {
-    const submittedEdit = editing;
-    if (savingEditRef.current || !submittedEdit) return;
-    if (!submittedEdit.title.trim() || !submittedEdit.url.trim()) return;
-    savingEditRef.current = true;
-    setSavingEdit(true);
-    void updateBookmark(submittedEdit.id, { title: submittedEdit.title, url: submittedEdit.url })
-      .then(() => {
-        if (!mountedRef.current) return;
-        setError(null);
-        const current = editingRef.current;
-        if (
-          current
-          && current.id === submittedEdit.id
-          && current.title === submittedEdit.title
-          && current.url === submittedEdit.url
-        ) {
-          setEditing(null);
-        }
-        refresh();
-      })
-      .catch((err: unknown) => {
-        if (!mountedRef.current) return;
-        setError(`Save bookmark failed: ${describeBrowserError(err)}`);
-      })
-      .finally(() => {
-        savingEditRef.current = false;
-        if (mountedRef.current) setSavingEdit(false);
-      });
-  };
-
-  const [visibleCount, setVisibleCount] = useState(LIBRARY_WINDOW_INITIAL);
-  useEffect(() => {
-    setVisibleCount(LIBRARY_WINDOW_INITIAL);
-  }, [query]);
-  const terms = useMemo(() => searchTerms(query), [query]);
-  const rows = useMemo(
-    () => tree.bookmarks.filter((mark) => matchesTerms(terms, `${mark.title} ${mark.url}`)),
-    [terms, tree.bookmarks],
-  );
-  const visibleRows = useMemo(
-    () => (rows.length > visibleCount ? rows.slice(0, visibleCount) : rows),
-    [rows, visibleCount],
-  );
-  const remainingCount = rows.length - visibleRows.length;
-
   return (
-    <div className="flex min-h-0 flex-1 flex-col" data-testid="maho-library-bookmarks">
-      <SearchField label="Search bookmarks" placeholder="Search bookmarks..." value={query} onChange={setQuery} />
+    <>
       <form
         className="maho-library-bookmark-form"
         onSubmit={(event) => {
@@ -1219,6 +1325,246 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
           </button>
         </form>
       ) : null}
+    </>
+  );
+});
+
+function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
+  const { tree, error: bookmarkError, refresh } = useBookmarks();
+  const [query, setQuery] = useState("");
+  const [editing, setEditing] = useState<{ id: string; title: string; url: string } | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const menuAbortRef = useRef<AbortController | null>(null);
+  const listRef = useRef<HTMLUListElement>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
+
+  const mountedRef = useRef(true);
+  const savingEditRef = useRef(false);
+  const editingRef = useRef(editing);
+  editingRef.current = editing;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // `useBookmarks` reports the host's recovery marker through the same channel as a
+  // load failure; the two are different states and must never share a message.
+  const recovery = bookmarkError === "recoveredFromBackup" || bookmarkError === "resetCorrupt"
+    ? bookmarkError
+    : null;
+  const loadError = recovery ? null : bookmarkError;
+
+  const handleAdded = useCallback(() => {
+    if (!mountedRef.current) return;
+    setError(null);
+    refresh();
+  }, [refresh]);
+
+  const handleFormError = useCallback((message: string) => {
+    if (!mountedRef.current) return;
+    setError(message);
+  }, []);
+
+  const run = useCallback((action: () => Promise<unknown>, label: string) => {
+    void action()
+      .then(() => {
+        if (!mountedRef.current) return;
+        setError(null);
+        refresh();
+      })
+      .catch((err: unknown) => {
+        if (!mountedRef.current) return;
+        setError(`${label} failed: ${describeBrowserError(err)}`);
+      });
+  }, [refresh]);
+
+  const submitEdit = () => {
+    const submittedEdit = editing;
+    if (savingEditRef.current || !submittedEdit) return;
+    if (!submittedEdit.title.trim() || !submittedEdit.url.trim()) return;
+    savingEditRef.current = true;
+    setSavingEdit(true);
+    void updateBookmark(submittedEdit.id, { title: submittedEdit.title, url: submittedEdit.url })
+      .then(() => {
+        if (!mountedRef.current) return;
+        setError(null);
+        const current = editingRef.current;
+        if (
+          current
+          && current.id === submittedEdit.id
+          && current.title === submittedEdit.title
+          && current.url === submittedEdit.url
+        ) {
+          setEditing(null);
+        }
+        refresh();
+      })
+      .catch((err: unknown) => {
+        if (!mountedRef.current) return;
+        setError(`Save bookmark failed: ${describeBrowserError(err)}`);
+      })
+      .finally(() => {
+        savingEditRef.current = false;
+        if (mountedRef.current) setSavingEdit(false);
+      });
+  };
+
+  const [visibleCount, setVisibleCount] = useState(LIBRARY_WINDOW_INITIAL);
+  useEffect(() => {
+    setVisibleCount(LIBRARY_WINDOW_INITIAL);
+  }, [query]);
+  const terms = useMemo(() => searchTerms(query), [query]);
+  const rows = useMemo(
+    () => tree.bookmarks.filter((mark) => matchesTerms(terms, `${mark.title} ${mark.url}`)),
+    [terms, tree.bookmarks],
+  );
+  const visibleRows = useMemo(
+    () => (rows.length > visibleCount ? rows.slice(0, visibleCount) : rows),
+    [rows, visibleCount],
+  );
+  const remainingCount = rows.length - visibleRows.length;
+
+  const virtualize = rows.length > VIRTUALIZE_THRESHOLD;
+  const bookmarkVirtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => listRef.current,
+    estimateSize: () => 52,
+    overscan: 8,
+    enabled: virtualize,
+  });
+  const virtualItems = virtualize ? bookmarkVirtualizer.getVirtualItems() : [];
+  const useFallbackWindow = virtualize && virtualItems.length === 0;
+
+  const renderBookmarkRow = (mark: (typeof rows)[number], style?: CSSProperties, dataIndex?: number) => {
+    if (editing?.id === mark.id) {
+      return (
+        <li
+          key={mark.id}
+          data-index={dataIndex}
+          ref={dataIndex !== undefined ? bookmarkVirtualizer.measureElement : undefined}
+          style={style}
+        >
+          <div className="maho-library-bookmark-edit">
+            <input
+              aria-label="Bookmark name"
+              value={editing.title}
+              onChange={(event) => setEditing({ ...editing, title: event.target.value })}
+              className="maho-library-input"
+            />
+            <input
+              aria-label="Bookmark URL"
+              value={editing.url}
+              onChange={(event) => setEditing({ ...editing, url: event.target.value })}
+              className="maho-library-input"
+            />
+            <button
+              type="button"
+              disabled={savingEdit || !editing.title.trim() || !editing.url.trim()}
+              onClick={submitEdit}
+              className="maho-library-btn"
+            >
+              Save
+            </button>
+            <button
+              type="button"
+              disabled={savingEdit}
+              onClick={() => setEditing(null)}
+              className="maho-library-btn maho-library-btn--ghost"
+            >
+              Cancel
+            </button>
+          </div>
+        </li>
+      );
+    }
+    const openBookmarkMenu = (position: NativeMenuPoint) => {
+      menuAbortRef.current?.abort();
+      const controller = new AbortController();
+      menuAbortRef.current = controller;
+      const items: NativeMenuEntry[] = [
+        ...(onOpenUrl ? [{ kind: "item" as const, id: "open", label: "Open" }] : []),
+        { kind: "item", id: "copy-url", label: "Copy URL" },
+        { kind: "separator" },
+        { kind: "item", id: "edit", label: "Edit" },
+        { kind: "item", id: "delete", label: "Delete", destructive: true },
+      ];
+      void openContextMenu(
+        "cmd_native_sidebar_context_menu",
+        items,
+        position,
+        (id) => {
+          if (id === "open") onOpenUrl?.(mark.url);
+          else if (id === "copy-url") void copyTextToClipboard(mark.url);
+          else if (id === "edit") setEditing({ id: mark.id, title: mark.title, url: mark.url });
+          else if (id === "delete") run(() => deleteBookmark(mark.id), "Delete bookmark");
+        },
+        { signal: controller.signal, ariaLabel: "Bookmark actions" },
+      ).catch(() => undefined);
+    };
+    const location = compactLocation(mark.url);
+    const monogram = historyTileMonogram(mark.title, mark.url);
+    return (
+      <li
+        key={mark.id}
+        data-index={dataIndex}
+        ref={dataIndex !== undefined ? bookmarkVirtualizer.measureElement : undefined}
+        style={style}
+        onKeyDown={(event) => {
+          handleContextMenuKeyDown(event, openBookmarkMenu);
+        }}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          openBookmarkMenu({ x: event.clientX, y: event.clientY });
+        }}
+      >
+        <div className="maho-library-row">
+          <button
+            type="button"
+            onClick={() => onOpenUrl?.(mark.url)}
+            className="maho-library-row__open"
+          >
+            <span className="maho-library-tile" aria-hidden="true">
+              {monogram ?? <Globe aria-hidden="true" />}
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="maho-library-row__title">{mark.title}</span>
+              <span className="maho-library-row__subtitle">{location}</span>
+            </span>
+          </button>
+          <div className="maho-library-row__actions">
+            <button
+              type="button"
+              aria-label={`Edit ${mark.title}`}
+              title={`Edit ${mark.title}`}
+              onClick={() => setEditing({ id: mark.id, title: mark.title, url: mark.url })}
+              className="maho-library-row__action"
+            >
+              <Pencil aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              aria-label={`Delete ${mark.title}`}
+              title={`Delete ${mark.title}`}
+              onClick={() => run(() => deleteBookmark(mark.id), "Delete bookmark")}
+              className="maho-library-row__action maho-library-row__action--danger"
+            >
+              <Trash2 aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      </li>
+    );
+  };
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col" data-testid="maho-library-bookmarks">
+      <SearchField label="Search bookmarks" placeholder="Search bookmarks..." value={query} onChange={setQuery} />
+      <BookmarkCreateForms onAdded={handleAdded} onError={handleFormError} />
       {recovery ? (
         <div
           role="status"
@@ -1240,9 +1586,11 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
         </div>
       ) : null}
       <ul
+        ref={listRef}
         aria-label="Bookmarks"
         className="maho-library-manager-list min-h-0 flex-1 overflow-y-auto"
         onScroll={(event) => {
+          if (virtualize && !useFallbackWindow) return;
           if (remainingCount <= 0) return;
           const el = event.currentTarget;
           if (el.scrollTop + el.clientHeight >= el.scrollHeight - 200) {
@@ -1260,144 +1608,51 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
                 : "Clear the search to see all saved bookmarks."}
             </span>
           </li>
-        ) : null}
-        {visibleRows.map((mark) => {
-          if (editing?.id === mark.id) {
-            return (
-              <li key={mark.id}>
-                <div className="maho-library-bookmark-edit">
-                  <input
-                    aria-label="Bookmark name"
-                    value={editing.title}
-                    onChange={(event) => setEditing({ ...editing, title: event.target.value })}
-                    className="maho-library-input"
-                  />
-                  <input
-                    aria-label="Bookmark URL"
-                    value={editing.url}
-                    onChange={(event) => setEditing({ ...editing, url: event.target.value })}
-                    className="maho-library-input"
-                  />
-                  <button
-                    type="button"
-                    disabled={savingEdit || !editing.title.trim() || !editing.url.trim()}
-                    onClick={submitEdit}
-                    className="maho-library-btn"
-                  >
-                    Save
-                  </button>
-                  <button
-                    type="button"
-                    disabled={savingEdit}
-                    onClick={() => setEditing(null)}
-                    className="maho-library-btn maho-library-btn--ghost"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </li>
-            );
-          }
-          const openBookmarkMenu = (position: NativeMenuPoint) => {
-            menuAbortRef.current?.abort();
-            const controller = new AbortController();
-            menuAbortRef.current = controller;
-            const items: NativeMenuEntry[] = [
-              ...(onOpenUrl ? [{ kind: "item" as const, id: "open", label: "Open" }] : []),
-              { kind: "item", id: "copy-url", label: "Copy URL" },
-              { kind: "separator" },
-              { kind: "item", id: "edit", label: "Edit" },
-              { kind: "item", id: "delete", label: "Delete", destructive: true },
-            ];
-            void openContextMenu(
-              "cmd_native_sidebar_context_menu",
-              items,
-              position,
-              (id) => {
-                if (id === "open") onOpenUrl?.(mark.url);
-                else if (id === "copy-url") void copyTextToClipboard(mark.url);
-                else if (id === "edit") setEditing({ id: mark.id, title: mark.title, url: mark.url });
-                else if (id === "delete") run(() => deleteBookmark(mark.id), "Delete bookmark");
-              },
-              { signal: controller.signal, ariaLabel: "Bookmark actions" },
-            ).catch(() => undefined);
-          };
-          const monogram = historyTileMonogram(mark.title, mark.url);
-          return (
-            <li
-              key={mark.id}
-              onKeyDown={(event) => {
-                handleContextMenuKeyDown(event, openBookmarkMenu);
-              }}
-              onContextMenu={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                openBookmarkMenu({ x: event.clientX, y: event.clientY });
-              }}
-            >
-              <div className="maho-library-row">
+        ) : virtualize && !useFallbackWindow ? (
+          <li role="presentation" className="relative w-full list-none" style={{ height: `${bookmarkVirtualizer.getTotalSize()}px` }}>
+            <ul className="m-0 list-none p-0">
+              {virtualItems.map((virtualItem) => renderBookmarkRow(
+                rows[virtualItem.index],
+                {
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  width: "100%",
+                  transform: `translateY(${virtualItem.start}px)`,
+                },
+                virtualItem.index,
+              ))}
+            </ul>
+          </li>
+        ) : (
+          <>
+            {visibleRows.map((mark) => renderBookmarkRow(mark))}
+            {remainingCount > 0 ? (
+              <li className="px-2 py-2">
                 <button
                   type="button"
-                  onClick={() => onOpenUrl?.(mark.url)}
-                  className="maho-library-row__open"
+                  className="maho-library-btn maho-library-btn--ghost w-full"
+                  data-testid="maho-library-bookmarks-more"
+                  onClick={() => setVisibleCount((current) => Math.min(rows.length, current + LIBRARY_WINDOW_STEP))}
                 >
-                  <span className="maho-library-tile" aria-hidden="true">
-                    {monogram ?? <Globe aria-hidden="true" />}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="maho-library-row__title">{mark.title}</span>
-                    <span className="maho-library-row__subtitle">{compactLocation(mark.url)}</span>
-                  </span>
+                  {`Show more bookmarks (${remainingCount} remaining)`}
                 </button>
-                <div className="maho-library-row__actions">
-                  <button
-                    type="button"
-                    aria-label={`Edit ${mark.title}`}
-                    title={`Edit ${mark.title}`}
-                    onClick={() => setEditing({ id: mark.id, title: mark.title, url: mark.url })}
-                    className="maho-library-row__action"
-                  >
-                    <Pencil aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Delete ${mark.title}`}
-                    title={`Delete ${mark.title}`}
-                    onClick={() => run(() => deleteBookmark(mark.id), "Delete bookmark")}
-                    className="maho-library-row__action maho-library-row__action--danger"
-                  >
-                    <Trash2 aria-hidden="true" />
-                  </button>
-                </div>
-              </div>
-            </li>
-          );
-        })}
-        {remainingCount > 0 ? (
-          <li className="px-2 py-2">
-            <button
-              type="button"
-              className="maho-library-btn maho-library-btn--ghost w-full"
-              data-testid="maho-library-bookmarks-more"
-              onClick={() => setVisibleCount((current) => Math.min(rows.length, current + LIBRARY_WINDOW_STEP))}
-            >
-              {`Show more bookmarks (${remainingCount} remaining)`}
-            </button>
-          </li>
-        ) : null}
+              </li>
+            ) : null}
+          </>
+        )}
       </ul>
     </div>
   );
 }
 
-function formatHistoryTime(timestamp: number, now = Date.now()): string {
+function formatHistoryTime(timestamp: number, now = Date.now(), todayStart?: number): string {
   if (!Number.isFinite(timestamp) || timestamp <= 0) return "";
-  const date = new Date(timestamp);
-  const todayStart = new Date(now).setHours(0, 0, 0, 0);
-  if (timestamp >= todayStart) {
-    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  const resolvedTodayStart = todayStart ?? new Date(now).setHours(0, 0, 0, 0);
+  if (timestamp >= resolvedTodayStart) {
+    return HISTORY_TIME_FMT.format(timestamp);
   }
-  return date.toLocaleDateString([], { month: "short", day: "numeric" });
+  return DOWNLOAD_DATE_FMT.format(timestamp);
 }
 
 function historyTileMonogram(title: string | undefined, url: string): string | null {
@@ -1417,21 +1672,31 @@ function HistoryPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
   const menuAbortRef = useRef<AbortController | null>(null);
   useEffect(() => () => menuAbortRef.current?.abort(), []);
 
+  const didInitialHistoryLoadRef = useRef(false);
   useEffect(() => {
     const seq = ++requestSeqRef.current;
-    void Promise.resolve()
-      .then(() => listHostHistory(query, undefined, HISTORY_LIMIT))
-      .then((page) => {
-        if (seq !== requestSeqRef.current) return;
-        setEntries(page ?? []);
-        setLoaded(true);
-        setError(null);
-      })
-      .catch((err: unknown) => {
-        if (seq !== requestSeqRef.current) return;
-        setLoaded(true);
-        setError(`History failed: ${describeBrowserError(err)}`);
-      });
+    const run = () => {
+      void Promise.resolve()
+        .then(() => listHostHistory(query, undefined, HISTORY_LIMIT))
+        .then((page) => {
+          if (seq !== requestSeqRef.current) return;
+          setEntries(page ?? []);
+          setLoaded(true);
+          setError(null);
+        })
+        .catch((err: unknown) => {
+          if (seq !== requestSeqRef.current) return;
+          setLoaded(true);
+          setError(`History failed: ${describeBrowserError(err)}`);
+        });
+    };
+    if (!didInitialHistoryLoadRef.current || query.trim().length === 0) {
+      didInitialHistoryLoadRef.current = true;
+      run();
+      return;
+    }
+    const timer = window.setTimeout(run, HISTORY_SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
   }, [query]);
 
   const terms = useMemo(() => searchTerms(query), [query]);
@@ -1441,6 +1706,7 @@ function HistoryPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
     () => entries.filter((entry) => matchesTerms(terms, `${entry.title ?? ""} ${entry.url}`)),
     [entries, terms],
   );
+  const todayStart = useMemo(() => new Date().setHours(0, 0, 0, 0), [entries]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="maho-library-history">
@@ -1484,7 +1750,7 @@ function HistoryPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
             ).catch(() => undefined);
           };
           const monogram = historyTileMonogram(entry.title ?? undefined, entry.url);
-          const visitedAt = formatHistoryTime(entry.lastVisitedAt);
+          const visitedAt = formatHistoryTime(entry.lastVisitedAt, undefined, todayStart);
           return (
             <li
               key={entry.url}

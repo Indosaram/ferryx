@@ -248,6 +248,18 @@ impl VaultStore {
         }
     }
 
+    /// Classifies many `(origin, username, password)` tuples against one vault snapshot so bulk
+    /// imports avoid per-login broker IPCs or repeated linear scans.
+    pub fn classify_batch(
+        &self,
+        items: &[(&CredentialOrigin, &str, &str)],
+    ) -> Result<Vec<SaveKind>, VaultError> {
+        match &self.backend {
+            VaultBackend::Unified(store) => store.classify_batch(items),
+            VaultBackend::Legacy(store) => store.lock().classify_batch(items),
+        }
+    }
+
     /// Saves a login, replacing the password of the same username on the same origin.
     pub fn save(
         &self,
@@ -315,16 +327,7 @@ impl VaultStore {
         }
         match &self.backend {
             VaultBackend::Unified(store) => store.import(logins),
-            VaultBackend::Legacy(store) => {
-                let mut store = store.lock();
-                for login in logins {
-                    store.save(login.origin.as_str(), login.username, login.password)?;
-                }
-                Ok(ImportCounts {
-                    imported: logins.len(),
-                    skipped_duplicates: 0,
-                })
-            }
+            VaultBackend::Legacy(store) => store.lock().save_new_batch(logins),
         }
     }
 }

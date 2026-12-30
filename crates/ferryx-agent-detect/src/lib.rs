@@ -16,7 +16,7 @@ pub use manifest::{
     RuleState,
 };
 pub use matcher::{CompiledMatcherNode, MatcherError, MatcherNode};
-pub use owner::{classify_agent_process, owner_proof, Classified, OwnerProof};
+pub use owner::{classify_agent_process, owner_proof, Classified, OwnerProof, ProcessTreeIndex};
 pub use region::{Region, RegionError, RegionView, ScreenInput};
 
 /// Identities a shared runtime reports for itself rather than for the agent running on top of it.
@@ -857,6 +857,7 @@ mod parity_screens {
     // (owning manifest id, fixture) for every captured screen in fixtures/screens/.
     fn all_fixtures() -> Vec<(&'static str, Fixture)> {
         vec![
+            ("omo", fixture!("omo", "session-takeover")),
             ("cline", fixture!("cline", "idle")),
             ("cline", fixture!("cline", "working")),
             ("cline", fixture!("cline", "approval")),
@@ -1002,6 +1003,23 @@ mod parity_screens {
                 (fixture!("pi", "approval"), Blocked),
             ],
         );
+    }
+
+    #[test]
+    fn omo_session_takeover_question_ends_the_loading_state() {
+        let (_, text) = fixture!("omo", "session-takeover");
+        let loading = text.lines().next().expect("loading line");
+        assert_eq!(
+            winner(loading, ""),
+            Some(("omo".to_string(), AgentActivity::Working))
+        );
+        let wide = "This session is open in another process (pid 80326).\nTake over (stop it there)? [y/N]";
+        for question in [text, wide] {
+            assert_eq!(
+                winner(question, ""),
+                Some(("omo".to_string(), AgentActivity::Blocked))
+            );
+        }
     }
 
     // pi and omo draw the same senpi chrome; only omo adds the "(😺 OmO Native by Q Kim)"

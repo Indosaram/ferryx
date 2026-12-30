@@ -18,8 +18,8 @@ import {
   browserStore,
   selectActiveBrowserId,
   selectTodayTabs,
+  shallowArrayEqual,
   useBrowserStore,
-  useBrowserStoreArray,
   type BrowserStore,
   type BrowserStoreTab,
 } from "../../../state/browserStore";
@@ -70,15 +70,14 @@ export function MahoTodayList({
   syncedTabActions,
 }: MahoTodayListProps) {
   const localMachineId = useBrowserStore((state) => state.localMachineId, store);
-  const tabs = useBrowserStoreArray(
+  const tabs = useBrowserStore(
     (state) => selectTodayTabs(state, spaceId ?? state.activeSpaceId),
     store,
-    spaceId,
+    shallowArrayEqual,
   );
   const storeActiveBrowserId = useBrowserStore(
     (state) => selectActiveBrowserId(state, spaceId ?? state.activeSpaceId),
     store,
-    spaceId,
   );
   const selectedBrowserId = activeBrowserId ?? storeActiveBrowserId;
   const { setNodeRef, isOver } = useDroppable({ id: mahoDragId({ kind: "section", section: "today" }) });

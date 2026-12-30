@@ -240,6 +240,17 @@ impl SlotRegistry {
         off_runtime(move || holder_of(&root, &name)).await
     }
 
+    /// Snapshot of every currently leased slot, keyed by holder machine name.
+    ///
+    /// Scans the pool directory once (`O(S)`) so multi-name lookups (such as releasing leaked
+    /// slots across many historical tombstones) avoid repeating a full directory scan per name.
+    pub async fn list_leases(
+        &self,
+    ) -> Result<std::collections::HashMap<String, SlotLease>, SlotError> {
+        let root = self.root.clone();
+        off_runtime(move || all_holders(&root)).await
+    }
+
     /// Return a slot to the pool. Releasing a slot nobody holds is already true.
     pub async fn release(&self, lease: &SlotLease) -> Result<(), SlotError> {
         let root = self.root.clone();
@@ -369,6 +380,18 @@ fn holder_of(root: &Path, name: &str) -> Result<Option<SlotLease>, SlotError> {
         }
     }
     Ok(None)
+}
+
+fn all_holders(root: &Path) -> Result<std::collections::HashMap<String, SlotLease>, SlotError> {
+    let mut holders = std::collections::HashMap::new();
+    for slot in slot_names(root)? {
+        let dir = root.join(slot.as_str());
+        if let Some(record) = read_lease(&dir, &slot)? {
+            let lease = build_lease(root, &slot, &record)?;
+            holders.entry(record.name).or_insert(lease);
+        }
+    }
+    Ok(holders)
 }
 
 fn release_at(root: &Path, slot: &str, name: &str) -> Result<(), SlotError> {
@@ -1142,6 +1165,53 @@ mod tests {
                 .map(|lease| lease.slot().to_string()),
             Some("record-1".to_string()),
             "the child's lease is the one the parent reads"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_leases_returns_all_active_holders_and_surfaces_corrupt_slot() {
+        let (_dir, registry) = pool(&["slot-01", "slot-02", "slot-03"]);
+        assert!(registry.list_leases().await.unwrap().is_empty());
+
+        let first = registry.lease("fx-alpha").await.unwrap();
+        let second = registry.lease("fx-beta").await.unwrap();
+        let snapshot = registry.list_leases().await.unwrap();
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot.get("fx-alpha"), Some(&first));
+        assert_eq!(snapshot.get("fx-beta"), Some(&second));
+
+        // Corrupt lease on slot-03 must fail loudly rather than silently returning partial state.
+        std::fs::write(
+            registry.root().join("slot-03").join(LEASE_FILE),
+            b"{bad json",
+        )
+        .unwrap();
+        let err = registry.list_leases().await.unwrap_err();
+        assert_eq!(err.code(), "SLOT_CORRUPT");
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_list_leases_vs_tombstone_sweep() {
+        let slot_ids: Vec<String> = (0..64).map(|i| format!("slot-{i:03}")).collect();
+        let slot_refs: Vec<&str> = slot_ids.iter().map(String::as_str).collect();
+        let (_dir, registry) = pool(&slot_refs);
+        let leased = registry.lease("fx-tombstone-42").await.unwrap();
+        let tombstones: Vec<String> = (0..500).map(|i| format!("fx-tombstone-{i}")).collect();
+
+        let started = std::time::Instant::now();
+        let mut leases = registry.list_leases().await.unwrap();
+        let mut hits = 0usize;
+        for name in &tombstones {
+            if let Some(found) = leases.remove(name) {
+                assert_eq!(found.slot(), leased.slot());
+                hits += 1;
+            }
+        }
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(hits, 1);
+        println!(
+            "10WH_BENCH slots::list_leases slots=64 tombstones=500 hits={hits} elapsed_ms={elapsed_ms:.3}"
         );
     }
 }

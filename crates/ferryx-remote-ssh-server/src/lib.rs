@@ -50,6 +50,10 @@ const PTY_READ_CHUNK: usize = 32 * 1024;
 const SFTP_READ_MAX: u32 = 256 * 1024;
 const SFTP_READDIR_BATCH: usize = 128;
 const SFTP_PIPE_BYTES: usize = 512 * 1024;
+/// Buffer size for piped exec and TCP-forward copies (matches typical OS pipe buffers).
+const IO_COPY_BUF_BYTES: usize = 64 * 1024;
+/// Buffer size for SFTP outbound copies so a full `SFTP_READ_MAX` read isn't sliced into 8 KiB frames.
+const SFTP_COPY_BUF_BYTES: usize = SFTP_READ_MAX as usize;
 const DIRECT_TCPIP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Gateway authentication and revocation seam consumed by the built-in SSHv2 WebSocket route.
@@ -545,7 +549,13 @@ impl russh::server::Handler for SshSession {
                     let _ = tcp.set_nodelay(true);
                     reply.accept().await;
                     let mut stream = channel.into_stream();
-                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut tcp).await;
+                    let _ = tokio::io::copy_bidirectional_with_sizes(
+                        &mut stream,
+                        &mut tcp,
+                        IO_COPY_BUF_BYTES,
+                        IO_COPY_BUF_BYTES,
+                    )
+                    .await;
                 }
                 _ => reply.reject(ChannelOpenFailure::ConnectFailed).await,
             }
@@ -598,7 +608,13 @@ impl russh::server::Handler for SshSession {
                         return;
                     };
                     let mut stream = channel.into_stream();
-                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut tcp).await;
+                    let _ = tokio::io::copy_bidirectional_with_sizes(
+                        &mut stream,
+                        &mut tcp,
+                        IO_COPY_BUF_BYTES,
+                        IO_COPY_BUF_BYTES,
+                    )
+                    .await;
                 });
             }
         });
@@ -811,15 +827,17 @@ async fn drive_piped(channel: Channel<Msg>, mut child: tokio::process::Child) {
     };
     let finished = async {
         let out = async {
-            if let Some(mut pipe) = stdout {
+            if let Some(pipe) = stdout {
+                let mut pipe = tokio::io::BufReader::with_capacity(IO_COPY_BUF_BYTES, pipe);
                 let mut sink = writer.make_writer();
-                let _ = tokio::io::copy(&mut pipe, &mut sink).await;
+                let _ = tokio::io::copy_buf(&mut pipe, &mut sink).await;
             }
         };
         let err = async {
-            if let Some(mut pipe) = stderr {
+            if let Some(pipe) = stderr {
+                let mut pipe = tokio::io::BufReader::with_capacity(IO_COPY_BUF_BYTES, pipe);
                 let mut sink = writer.make_writer_ext(Some(1));
-                let _ = tokio::io::copy(&mut pipe, &mut sink).await;
+                let _ = tokio::io::copy_buf(&mut pipe, &mut sink).await;
             }
         };
         tokio::join!(out, err);
@@ -962,8 +980,9 @@ async fn drive_sftp(channel: Channel<Msg>, home: PathBuf) {
         let _ = to_sftp.shutdown().await;
     };
     let output = async {
+        let mut from_sftp = tokio::io::BufReader::with_capacity(SFTP_COPY_BUF_BYTES, from_sftp);
         let mut sink = writer.make_writer();
-        let _ = tokio::io::copy(&mut from_sftp, &mut sink).await;
+        let _ = tokio::io::copy_buf(&mut from_sftp, &mut sink).await;
         let _ = sink.flush().await;
     };
     tokio::pin!(input, output);
@@ -1139,6 +1158,31 @@ async fn apply_attrs(path: PathBuf, attrs: FileAttributes) -> Result<(), SftpSta
     .map_err(sftp_io)
 }
 
+/// Reads a directory and stats every entry inside one blocking task instead of issuing 2*N
+/// sequential `tokio::fs` threadpool round-trips. Returned in reverse order so `readdir` can
+/// pop batches from the tail in O(1).
+fn read_dir_entries(path: &Path) -> std::io::Result<Vec<File>> {
+    let dir = std::fs::read_dir(path)?;
+    let mut entries = Vec::new();
+    for name in [".", ".."] {
+        if let Ok(meta) = std::fs::metadata(path.join(name)) {
+            entries.push(File::new(name, FileAttributes::from(&meta)));
+        }
+    }
+    for entry in dir {
+        let entry = entry?;
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        entries.push(File::new(
+            entry.file_name().to_string_lossy().into_owned(),
+            FileAttributes::from(&meta),
+        ));
+    }
+    entries.reverse();
+    Ok(entries)
+}
+
 impl russh_sftp::server::Handler for SftpFs {
     type Error = SftpStatus;
 
@@ -1288,23 +1332,10 @@ impl russh_sftp::server::Handler for SftpFs {
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         let path = self.path(&path);
-        let mut dir = tokio::fs::read_dir(&path).await.map_err(sftp_io)?;
-        let mut entries = Vec::new();
-        for name in [".", ".."] {
-            if let Ok(meta) = tokio::fs::metadata(path.join(name)).await {
-                entries.push(File::new(name, FileAttributes::from(&meta)));
-            }
-        }
-        while let Some(entry) = dir.next_entry().await.map_err(sftp_io)? {
-            let Ok(meta) = tokio::fs::symlink_metadata(entry.path()).await else {
-                continue;
-            };
-            entries.push(File::new(
-                entry.file_name().to_string_lossy().into_owned(),
-                FileAttributes::from(&meta),
-            ));
-        }
-        entries.reverse();
+        let entries = ferryx_foundation::task::spawn_blocking(move || read_dir_entries(&path))
+            .await
+            .map_err(|_| SftpStatus::Failure)?
+            .map_err(sftp_io)?;
         let handle = self.insert(SftpOpen::Dir { entries });
         Ok(Handle { id, handle })
     }

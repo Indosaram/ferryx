@@ -62,26 +62,27 @@ pub fn passthrough_image_extension(path: &std::path::Path) -> Option<&'static st
 }
 
 #[cfg(target_os = "macos")]
-pub fn read_clipboard_image() -> Option<ClipboardImage> {
-    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard};
-    use objc2_foundation::{NSData, NSDictionary, NSString};
+enum MacosRawPasteboard {
+    /// Already in an agent-accepted format (PNG, JPEG, GIF, WebP); no transcoding needed.
+    Direct(ClipboardImage),
+    /// Raw non-passthrough pasteboard payloads (TIFF, HEIC, BMP, etc.) to transcode off-thread.
+    TranscodeBytes(Vec<Vec<u8>>),
+    /// A copied file URL (e.g. from Finder); file I/O and optional PNG transcoding run off-thread.
+    FilePath(std::path::PathBuf),
+}
+
+/// Reads only raw pasteboard bytes / file URLs from `NSPasteboard` (sub-millisecond on the
+/// AppKit main thread), deferring multi-megabyte `std::fs::read` and TIFF/HEIC->PNG transcoding
+/// to a background worker via [`decode_macos_raw_pasteboard`].
+#[cfg(target_os = "macos")]
+fn read_macos_pasteboard_raw() -> Option<MacosRawPasteboard> {
+    use objc2_app_kit::NSPasteboard;
+    use objc2_foundation::NSString;
 
     let pasteboard = NSPasteboard::generalPasteboard();
     let data_for = |uti: &str| -> Option<Vec<u8>> {
         let ty = NSString::from_str(uti);
         pasteboard.dataForType(&ty).map(|data| data.to_vec())
-    };
-    // ImageIO decodes every still format AppKit apps publish (TIFF, HEIC, BMP, JPEG 2000...);
-    // agents only accept a few, so the rest are re-encoded as PNG.
-    let to_png = |bytes: &[u8]| -> Option<ClipboardImage> {
-        let rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(bytes))?;
-        // SAFETY: UB category: FFI boundary UB.
-        // Runtime invariant: `rep` is a live NSBitmapImageRep decoded from pasteboard image data and
-        // the property dictionary is a valid empty NSDictionary, which is what PNG encoding accepts.
-        let png = unsafe {
-            rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
-        }?;
-        ClipboardImage::new(png.to_vec(), "png")
     };
 
     // Screenshots and browser copies already carry a format agents accept; pass those through
@@ -93,13 +94,13 @@ pub fn read_clipboard_image() -> Option<ClipboardImage> {
         ("org.webmproject.webp", "webp"),
     ] {
         if let Some(image) = data_for(uti).and_then(|bytes| ClipboardImage::new(bytes, extension)) {
-            return Some(image);
+            return Some(MacosRawPasteboard::Direct(image));
         }
     }
 
     // AppKit apps (Preview, Keynote) leave only TIFF behind, Photos leaves HEIC and Windows-origin
-    // copies leave BMP; agents reject all of them. Any other image flavour the pasteboard
-    // advertises is tried last, so the classifier's "image" never meets an unreadable payload.
+    // copies leave BMP; agents reject all of them. Collect raw payloads here so ImageIO decoding
+    // and PNG re-encoding run off the main thread.
     let mut image_types: Vec<String> = [
         "public.tiff",
         "public.heic",
@@ -121,18 +122,68 @@ pub fn read_clipboard_image() -> Option<ClipboardImage> {
             }
         }
     }
+    let mut raw_candidates = Vec::new();
     for uti in &image_types {
-        if let Some(image) = data_for(uti).and_then(|bytes| to_png(&bytes)) {
-            return Some(image);
+        if let Some(bytes) = data_for(uti) {
+            if !bytes.is_empty() {
+                raw_candidates.push(bytes);
+            }
         }
     }
+    if !raw_candidates.is_empty() {
+        return Some(MacosRawPasteboard::TranscodeBytes(raw_candidates));
+    }
 
-    // Check if a file URL pointing to an image was copied (e.g. from Finder).
+    // Check if a file URL pointing to an image was copied (e.g. from Finder). Only extract the
+    // path on the main thread; reading the file off disk runs on a background worker.
     let file_url_type = NSString::from_str("public.file-url");
     if let Some(text) = pasteboard.stringForType(&file_url_type) {
         if let Some(url) = objc2_foundation::NSURL::URLWithString(&text) {
             if let Some(path_str) = url.path() {
-                let path_buf = std::path::PathBuf::from(path_str.to_string());
+                return Some(MacosRawPasteboard::FilePath(std::path::PathBuf::from(
+                    path_str.to_string(),
+                )));
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn decode_macos_raw_pasteboard(raw: MacosRawPasteboard) -> Option<ClipboardImage> {
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
+    use objc2_foundation::{NSData, NSDictionary};
+
+    objc2::rc::autoreleasepool(|_| {
+        // ImageIO decodes every still format AppKit apps publish (TIFF, HEIC, BMP, JPEG 2000...);
+        // agents only accept a few, so the rest are re-encoded as PNG.
+        let to_png = |bytes: &[u8]| -> Option<ClipboardImage> {
+            let rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(bytes))?;
+            // SAFETY: UB category: FFI boundary UB.
+            // Runtime invariant: `rep` is a live NSBitmapImageRep decoded from pasteboard image
+            // data and the property dictionary is a valid empty NSDictionary, which is what PNG
+            // encoding accepts.
+            let png = unsafe {
+                rep.representationUsingType_properties(
+                    NSBitmapImageFileType::PNG,
+                    &NSDictionary::new(),
+                )
+            }?;
+            ClipboardImage::new(png.to_vec(), "png")
+        };
+
+        match raw {
+            MacosRawPasteboard::Direct(image) => Some(image),
+            MacosRawPasteboard::TranscodeBytes(candidates) => {
+                for bytes in candidates {
+                    if let Some(image) = to_png(&bytes) {
+                        return Some(image);
+                    }
+                }
+                None
+            }
+            MacosRawPasteboard::FilePath(path_buf) => {
                 let is_image_file =
                     path_buf
                         .extension()
@@ -157,11 +208,15 @@ pub fn read_clipboard_image() -> Option<ClipboardImage> {
                         return Some(image);
                     }
                 }
+                None
             }
         }
-    }
+    })
+}
 
-    None
+#[cfg(target_os = "macos")]
+pub fn read_clipboard_image() -> Option<ClipboardImage> {
+    read_macos_pasteboard_raw().and_then(decode_macos_raw_pasteboard)
 }
 
 #[cfg(target_os = "windows")]
@@ -433,14 +488,25 @@ pub async fn read_clipboard_image_for_app<R: tauri::Runtime>(
     {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         app.run_on_main_thread(move || {
-            let _ = sender.send(read_clipboard_image());
+            let _ = sender.send(read_macos_pasteboard_raw());
         })
         .map_err(|error| {
             IpcError::internal(format!("Could not dispatch native clipboard read: {error}"))
         })?;
-        receiver.await.map_err(|_| {
+        let raw = receiver.await.map_err(|_| {
             IpcError::internal("Main thread stopped before native clipboard read completed")
-        })
+        })?;
+        match raw {
+            None => Ok(None),
+            Some(MacosRawPasteboard::Direct(image)) => Ok(Some(image)),
+            Some(other) => {
+                ferryx_foundation::task::spawn_blocking(move || decode_macos_raw_pasteboard(other))
+                    .await
+                    .map_err(|error| {
+                        IpcError::internal(format!("blocking clipboard decode failed: {error}"))
+                    })
+            }
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {

@@ -181,7 +181,7 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
       data-testid="decision-shelf"
       data-decision-kind={current.kind ?? "custom"}
       aria-label="Decisions waiting"
-      className={cn(tray, className)}
+      className={cn(tray, "flex min-h-0 flex-col", className)}
       onKeyDown={(event) => {
         if (event.key === "Escape" && !event.defaultPrevented) {
           event.preventDefault();
@@ -195,7 +195,7 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
         if (event.key === "ArrowRight") setIndex((value) => (value + 1) % count);
       }}
     >
-      <header className={cn("flex items-center gap-2 border-b border-chat-border", dc.decisionShelfHeader)}>
+      <header className={cn("flex shrink-0 items-center gap-2 border-b border-chat-border", dc.decisionShelfHeader)}>
         {dot}
         <span data-testid="decision-shelf-label" className="min-w-0 flex-1 truncate font-medium text-chat-foreground-secondary">
           {current.label}
@@ -246,7 +246,7 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
           Later
         </button>
       </header>
-      <div ref={bodyRef} key={current.id} data-testid="decision-shelf-body" className="max-h-[50vh] overflow-y-auto scrollbar-sleek">
+      <div ref={bodyRef} key={current.id} data-testid="decision-shelf-body" className="max-h-[50vh] min-h-0 overflow-y-auto scrollbar-sleek">
         <InDecisionShelf.Provider value={true}>{current.content}</InDecisionShelf.Provider>
       </div>
     </section>

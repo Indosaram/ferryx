@@ -32,11 +32,16 @@ import {
 import "./surfaces/overlays.css";
 
 import {
-  fuzzyMatchPreNormalized,
-  isStrongUrlMatch,
+  fuzzyMatchPrepared,
+  matchesStrongUrlParts,
   normalizeFuzzyText,
+  normalizeNfcFast,
   prepareFuzzyQuery,
+  prepareStrongUrlQuery,
+  splitUrlParts,
   type PreparedFuzzyQuery,
+  type PreparedStrongUrlQuery,
+  type SplitUrlParts,
 } from "../../../lib/browserHistory";
 import { activeMentionQuery, applyMention, filterMentionCandidates, resolveMentions } from "../../../lib/browserAgentAttach";
 import { focusAppWebview, focusBrowser } from "../../../lib/browserTauri";
@@ -201,6 +206,7 @@ const ENGINE_LABELS: Readonly<Record<BrowserSearchEngine, string>> = {
 };
 
 function decodeUriSafe(value: string): string {
+  if (!value.includes("%")) return value;
   try {
     return decodeURI(value);
   } catch {
@@ -239,72 +245,76 @@ function compactUrl(url: string): string {
   return stripUrlSchemeAndSlash(decodeUriSafe(url));
 }
 
-type NormalizedCommandItem = {
+type PreparedCommandBarCandidate = {
   url: string;
   rawTitle: string;
   title: string;
-  compact: string;
+  subtitle: string;
   urlNorm: string;
-  decodedNorm: string | null;
-  compactNorm: string | null;
+  decodedUrlNorm: string | null;
+  compactNorm: string;
   titleNorm: string;
+  rawParts: SplitUrlParts;
+  decodedParts: SplitUrlParts | null;
+  normalizedUrl: string | null;
 };
 
-const normalizedItemCache = new WeakMap<object, NormalizedCommandItem>();
+const preparedCommandBarCache = new WeakMap<object, PreparedCommandBarCandidate>();
 
-function getNormalizedCommandItem(item: object, url: string, rawTitle: string): NormalizedCommandItem {
-  const cached = normalizedItemCache.get(item);
+function getPreparedCandidate(item: object, url: string, rawTitle: string): PreparedCommandBarCandidate {
+  const cached = preparedCommandBarCache.get(item);
   if (cached && cached.url === url && cached.rawTitle === rawTitle) return cached;
   const decodedUrl = decodeUriSafe(url);
-  const compact = stripUrlSchemeAndSlash(decodedUrl);
-  const title = rawTitle.trim() || compact;
+  const subtitle = stripUrlSchemeAndSlash(decodedUrl);
+  const title = rawTitle.trim() || subtitle;
   const urlNorm = normalizeFuzzyText(url);
-  const decodedNormRaw = decodedUrl === url ? null : normalizeFuzzyText(decodedUrl);
-  const decodedNorm = decodedNormRaw && decodedNormRaw !== urlNorm ? decodedNormRaw : null;
-  const compactNormRaw = compact === decodedUrl
-    ? (decodedNorm ?? urlNorm)
-    : normalizeFuzzyText(compact);
-  const compactNorm = compactNormRaw !== urlNorm && compactNormRaw !== decodedNorm ? compactNormRaw : null;
+  const decodedUrlNorm = decodedUrl === url ? null : normalizeFuzzyText(decodedUrl);
+  const compactNorm = normalizeFuzzyText(subtitle);
   const titleNorm = title ? normalizeFuzzyText(title) : "";
-  const entry: NormalizedCommandItem = {
+  const rawNfc = normalizeNfcFast(url.trim());
+  const rawParts = splitUrlParts(rawNfc);
+  const decodedNfc = decodedUrl === url ? rawNfc : normalizeNfcFast(decodedUrl.trim());
+  const decodedParts = decodedNfc === rawNfc ? null : splitUrlParts(decodedNfc);
+  const prepared: PreparedCommandBarCandidate = {
     url,
     rawTitle,
     title,
-    compact,
+    subtitle,
     urlNorm,
-    decodedNorm,
+    decodedUrlNorm,
     compactNorm,
     titleNorm,
+    rawParts,
+    decodedParts,
+    normalizedUrl: null,
   };
-  normalizedItemCache.set(item, entry);
-  return entry;
+  preparedCommandBarCache.set(item, prepared);
+  return prepared;
 }
 
-/**
- * Best fuzzy score over the page title, the full URL and the compact URL - the same
- * three ways `rankOmniboxSuggestions` reads a page, so both launchers agree.
- */
-function candidateScorePrepared(prepared: PreparedFuzzyQuery, item: NormalizedCommandItem): number {
-  const { qNorm, qHasBoundary } = prepared;
-  let best = fuzzyMatchPreNormalized(qNorm, qHasBoundary, item.urlNorm);
-  if (best === 100) return 100;
-  if (item.decodedNorm !== null) {
-    const score = fuzzyMatchPreNormalized(qNorm, qHasBoundary, item.decodedNorm);
-    if (score > best) {
-      best = score;
-      if (best === 100) return 100;
-    }
+function isStrongCandidateMatch(preparedStrongQuery: PreparedStrongUrlQuery, candidate: PreparedCommandBarCandidate): boolean {
+  if (!preparedStrongQuery) return false;
+  if (matchesStrongUrlParts(preparedStrongQuery, candidate.rawParts)) return true;
+  return candidate.decodedParts !== null && matchesStrongUrlParts(preparedStrongQuery, candidate.decodedParts);
+}
+
+function getNormalizedUrl(prepared: PreparedCommandBarCandidate): string {
+  if (prepared.normalizedUrl === null) {
+    prepared.normalizedUrl = normalizeSuggestionUrl(prepared.url);
   }
-  if (item.compactNorm !== null) {
-    const score = fuzzyMatchPreNormalized(qNorm, qHasBoundary, item.compactNorm);
-    if (score > best) {
-      best = score;
-      if (best === 100) return 100;
-    }
+  return prepared.normalizedUrl;
+}
+
+function candidateScorePrepared(preparedQuery: PreparedFuzzyQuery, candidate: PreparedCommandBarCandidate): number {
+  let best = fuzzyMatchPrepared(preparedQuery, candidate.urlNorm);
+  if (best < 100 && candidate.decodedUrlNorm !== null) {
+    best = Math.max(best, fuzzyMatchPrepared(preparedQuery, candidate.decodedUrlNorm));
   }
-  if (item.titleNorm) {
-    const score = fuzzyMatchPreNormalized(qNorm, qHasBoundary, item.titleNorm);
-    if (score > best) best = score;
+  if (best < 100) {
+    best = Math.max(best, fuzzyMatchPrepared(preparedQuery, candidate.compactNorm));
+  }
+  if (best < 100 && candidate.titleNorm) {
+    best = Math.max(best, fuzzyMatchPrepared(preparedQuery, candidate.titleNorm));
   }
   return best;
 }
@@ -346,30 +356,80 @@ function actionRow(query: string, settings: BrowserSettingsState): MahoCommandBa
 export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoCommandBarResult[] {
   const query = input.query.trim();
   const preparedQuery = query ? prepareFuzzyQuery(query) : null;
+  const preparedStrongQuery = query && input.mode !== "all-tabs" ? prepareStrongUrlQuery(query) : null;
   const allTabs = input.mode === "all-tabs";
   const newTabMode = input.mode === "new-tab";
+  const action = allTabs ? null : actionRow(query, input.settings);
+  const actionParts = action && !action.isSearch ? splitUrlParts(normalizeNfcFast(action.url.trim())) : null;
+  const isPotentialActionDuplicate = (parts: SplitUrlParts): boolean => {
+    if (!actionParts) return false;
+    if (parts.auth !== actionParts.auth) return false;
+    if (parts.rest === actionParts.rest) return true;
+    return (actionParts.rest === "/" && parts.rest === "") || (actionParts.rest === "" && parts.rest === "/");
+  };
+
   const byUrl = new Map<string, MahoCommandBarResult>();
-  const consider = (candidate: MahoCommandBarResult) => {
-    const key = allTabs ? candidate.id : normalizeSuggestionUrl(candidate.url);
+  const compareRows = (left: MahoCommandBarResult, right: MahoCommandBarResult) =>
+    right.score - left.score || right.recency - left.recency || left.title.localeCompare(right.title);
+
+  let cutoffScore = -Infinity;
+  let cutoffRecency = -Infinity;
+  let cutoffTitle = "";
+  const actionDuplicate: { entry: { key: string; row: MahoCommandBarResult } | null } = { entry: null };
+  const compactTopK = () => {
+    if (byUrl.size <= MAX_RESULTS) return;
+    const sorted = [...byUrl.entries()].sort((a, b) => compareRows(a[1], b[1]));
+    byUrl.clear();
+    for (let i = 0; i < MAX_RESULTS; i += 1) {
+      byUrl.set(sorted[i][0], sorted[i][1]);
+    }
+    const nth = sorted[MAX_RESULTS - 1][1];
+    cutoffScore = nth.score;
+    cutoffRecency = nth.recency;
+    cutoffTitle = nth.title;
+  };
+  const canSkipCandidate = (score: number, recency: number, prepared: PreparedCommandBarCandidate): boolean => {
+    if (allTabs || cutoffScore === -Infinity) return false;
+    if (isPotentialActionDuplicate(prepared.rawParts)) return false;
+    if (score > cutoffScore) return false;
+    if (score < cutoffScore) return true;
+    if (recency > cutoffRecency) return false;
+    if (recency < cutoffRecency) return true;
+    return prepared.title.localeCompare(cutoffTitle) >= 0;
+  };
+  const consider = (candidate: MahoCommandBarResult, prepared: PreparedCommandBarCandidate) => {
+    const key = allTabs ? candidate.id : getNormalizedUrl(prepared);
     const existing = byUrl.get(key);
-    if (!existing || candidate.score > existing.score) byUrl.set(key, candidate);
+    if (!existing || candidate.score > existing.score) {
+      byUrl.set(key, candidate);
+      if (!allTabs && isPotentialActionDuplicate(prepared.rawParts)) {
+        if (!actionDuplicate.entry || compareRows(candidate, actionDuplicate.entry.row) < 0) {
+          actionDuplicate.entry = { key, row: candidate };
+        }
+      }
+      if (!allTabs && byUrl.size >= MAX_RESULTS * 4) {
+        compactTopK();
+      }
+    }
   };
 
   for (const tab of input.tabs) {
     // "Show all tabs" lists every tab of the window, as the Ctrl+Tab switcher it is opened from does.
     if (tab.private && !input.privateContext && !allTabs) continue;
-    const normalized = getNormalizedCommandItem(tab, tab.url, tab.title);
-    const match = preparedQuery ? candidateScorePrepared(preparedQuery, normalized) : 1;
+    const prepared = getPreparedCandidate(tab, tab.url, tab.title);
+    const match = preparedQuery ? candidateScorePrepared(preparedQuery, prepared) : 1;
     if (match <= 0) continue;
-    const strong = Boolean(query) && !allTabs && !newTabMode && isStrongUrlMatch(query, tab.url);
-    const space = input.spaces[tab.spaceId];
+    const strong = preparedStrongQuery !== null && !newTabMode && isStrongCandidateMatch(preparedStrongQuery, prepared);
     const favorite = tab.section === "favorite";
+    const score = SOURCE_WEIGHT.tab + match + (favorite ? FAVORITE_BONUS : 0) + (strong ? STRONG_MATCH_BONUS : 0);
+    if (canSkipCandidate(score, tab.lastActiveAt, prepared)) continue;
+    const space = input.spaces[tab.spaceId];
     consider({
       id: `tab:${tab.browserId}`,
       source: "tab",
-      title: normalized.title,
+      title: prepared.title,
       url: tab.url,
-      subtitle: normalized.compact,
+      subtitle: prepared.subtitle,
       browserId: tab.browserId,
       ...(tab.private ? { profileId: PRIVATE_BROWSER_PROFILE.id } : {}),
       spaceName: space?.name ?? DEFAULT_SPACE_NAME,
@@ -378,56 +438,62 @@ export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoComm
       faviconUrl: tab.faviconUrl,
       isSearch: false,
       strong,
-      score: SOURCE_WEIGHT.tab + match + (favorite ? FAVORITE_BONUS : 0) + (strong ? STRONG_MATCH_BONUS : 0),
+      score,
       recency: tab.lastActiveAt,
-    });
+    }, prepared);
   }
 
   if (preparedQuery && !allTabs) {
+    if (byUrl.size >= MAX_RESULTS) compactTopK();
     for (const bookmark of input.bookmarks) {
-      const normalized = getNormalizedCommandItem(bookmark, bookmark.url, bookmark.title);
-      const match = candidateScorePrepared(preparedQuery, normalized);
+      const prepared = getPreparedCandidate(bookmark, bookmark.url, bookmark.title);
+      const match = candidateScorePrepared(preparedQuery, prepared);
       if (match <= 0) continue;
-      const strong = isStrongUrlMatch(query, bookmark.url);
+      const strong = isStrongCandidateMatch(preparedStrongQuery, prepared);
+      const score = SOURCE_WEIGHT.bookmark + match + (strong ? STRONG_MATCH_BONUS : 0);
+      if (canSkipCandidate(score, bookmark.createdAt, prepared)) continue;
       consider({
         id: `bookmark:${bookmark.id}`,
         source: "bookmark",
-        title: normalized.title,
+        title: prepared.title,
         url: bookmark.url,
-        subtitle: normalized.compact,
+        subtitle: prepared.subtitle,
         favorite: false,
         isSearch: false,
         strong,
-        score: SOURCE_WEIGHT.bookmark + match + (strong ? STRONG_MATCH_BONUS : 0),
+        score,
         recency: bookmark.createdAt,
-      });
+      }, prepared);
     }
+    if (byUrl.size >= MAX_RESULTS) compactTopK();
     for (const entry of input.history) {
-      const normalized = getNormalizedCommandItem(entry, entry.url, entry.title ?? "");
-      const match = candidateScorePrepared(preparedQuery, normalized);
+      const prepared = getPreparedCandidate(entry, entry.url, entry.title ?? "");
+      const match = candidateScorePrepared(preparedQuery, prepared);
       if (match <= 0) continue;
-      const strong = isStrongUrlMatch(query, entry.url);
+      const strong = isStrongCandidateMatch(preparedStrongQuery, prepared);
+      const score = SOURCE_WEIGHT.history + match + (strong ? STRONG_MATCH_BONUS : 0);
+      if (canSkipCandidate(score, entry.lastVisitedAt, prepared)) continue;
       consider({
         id: `history:${entry.url}`,
         source: "history",
-        title: normalized.title,
+        title: prepared.title,
         url: entry.url,
-        subtitle: normalized.compact,
+        subtitle: prepared.subtitle,
         favorite: false,
         isSearch: false,
         strong,
-        score: SOURCE_WEIGHT.history + match + (strong ? STRONG_MATCH_BONUS : 0),
+        score,
         recency: entry.lastVisitedAt,
-      });
+      }, prepared);
     }
   }
 
-  const ranked = [...byUrl.values()].sort((left, right) => right.score - left.score
-    || right.recency - left.recency
-    || left.title.localeCompare(right.title));
+  if (actionDuplicate.entry && !byUrl.has(actionDuplicate.entry.key)) {
+    byUrl.set(actionDuplicate.entry.key, actionDuplicate.entry.row);
+  }
+  const ranked = [...byUrl.values()].sort(compareRows);
 
   if (allTabs) return ranked;
-  const action = actionRow(query, input.settings);
   if (!action) return ranked.slice(0, MAX_RESULTS);
   // Only drop the literal action row when an existing candidate opens the exact same URL (preserving
   // hash, non-root trailing slash, scheme, www, query, and path case). In new-tab mode, never let an
@@ -462,6 +528,7 @@ type SelectionState = {
   actionHref: string | null;
 };
 
+const EMPTY_RESULTS: MahoCommandBarResult[] = [];
 const EMPTY_SELECTION: SelectionState = { scope: "", id: null, actionHref: null };
 
 function selectionFromRow(scope: string, row: MahoCommandBarResult | undefined): SelectionState {
@@ -577,6 +644,7 @@ export function MahoCommandBar({
 
   const results = useMemo(
     (): MahoCommandBarResult[] => {
+      if (!open) return EMPTY_RESULTS;
       if (askMode) {
         const prompt = query.replace(/^\?\s*/, "").trim();
         if (!prompt) return [];
@@ -619,8 +687,8 @@ export function MahoCommandBar({
           .map((command) => {
             if (!preparedFilter) return { command, strong: true, score: 1 };
             const strong = isStrongCommandTitleMatch(filter, command.title);
-            const normalized = getNormalizedCommandItem(command, command.id, command.title);
-            const fuzzy = candidateScorePrepared(preparedFilter, normalized);
+            const prepared = getPreparedCandidate(command, command.id, command.title);
+            const fuzzy = candidateScorePrepared(preparedFilter, prepared);
             const score = fuzzy + (strong ? STRONG_MATCH_BONUS : 0);
             return { command, strong, score };
           })
@@ -654,7 +722,7 @@ export function MahoCommandBar({
         privateContext,
       });
     },
-    [activeBrowserId, activePageTitle, activePageUrl, activeSite, askMode, commands, commandsMode, history, matchedSite?.query, mode, privateContext, query, settings, siteSearch, siteUrl, spaces, store, tabs, tree.bookmarks],
+    [activeBrowserId, activePageTitle, activePageUrl, activeSite, askMode, commands, commandsMode, history, matchedSite?.query, mode, open, privateContext, query, settings, siteSearch, siteUrl, spaces, store, tabs, tree.bookmarks],
   );
 
   // Opening remembers who had focus and takes it. Kept on `open` alone so a second face

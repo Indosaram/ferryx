@@ -107,7 +107,27 @@ pub fn restrict_to_owner(path: &Path) {
     }
 }
 
-/// The store, its sidecars and the attachment cache (and every cached file) made private.
+#[cfg(unix)]
+const ATTACHMENT_CACHE_PERM_MARKER: &str = ".attachment_cache_perms_v1";
+
+#[cfg(unix)]
+fn restrict_attachment_cache_entries(cache: &Path, marker: &Path) {
+    if let Ok(entries) = std::fs::read_dir(cache) {
+        for entry in entries.flatten() {
+            restrict_to_owner(&entry.path());
+        }
+    }
+    if std::fs::write(marker, b"1").is_ok() {
+        restrict_to_owner(marker);
+    }
+}
+
+/// The store, its sidecars and the attachment cache directory made private.
+///
+/// The attachment cache directory is restricted to `0o700` synchronously before
+/// `ready`, and newly cached files are restricted to `0o600` on write. Legacy
+/// pre-existing cache files are swept once off the startup path and tracked by
+/// a marker file in the mail directory so cold startup stays O(1).
 fn restrict_store(data_dir: &Path, db_path: &Path) {
     if let Some(mail_dir) = db_path.parent() {
         restrict_to_owner(mail_dir);
@@ -121,9 +141,16 @@ fn restrict_store(data_dir: &Path, db_path: &Path) {
     let cache = attachment_cache_dir(data_dir);
     if std::fs::create_dir_all(&cache).is_ok() {
         restrict_to_owner(&cache);
-        if let Ok(entries) = std::fs::read_dir(&cache) {
-            for entry in entries.flatten() {
-                restrict_to_owner(&entry.path());
+        #[cfg(unix)]
+        if let Some(mail_dir) = cache.parent() {
+            let marker = mail_dir.join(ATTACHMENT_CACHE_PERM_MARKER);
+            if !marker.exists() {
+                let cache_bg = cache.clone();
+                let _ = std::thread::Builder::new()
+                    .name("mail-cache-perms".into())
+                    .spawn(move || {
+                        restrict_attachment_cache_entries(&cache_bg, &marker);
+                    });
             }
         }
     }
@@ -823,6 +850,94 @@ mod tests {
             0o600
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restrict_store_sweeps_legacy_cache_off_startup_and_writes_marker() {
+        use std::os::unix::fs::PermissionsExt;
+        let data_dir = std::env::temp_dir().join(format!(
+            "ferryx-mail-store-perm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        let db = db_path(&data_dir);
+        let mail_dir = db.parent().unwrap();
+        let cache = attachment_cache_dir(&data_dir);
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(&db, b"db").unwrap();
+        let legacy_file = cache.join("legacy.pdf");
+        std::fs::write(&legacy_file, b"pdf").unwrap();
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&legacy_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        restrict_store(&data_dir, &db);
+
+        // Directory is restricted synchronously before returning.
+        assert_eq!(
+            std::fs::metadata(&cache).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Background one-time sweep restricts legacy files and writes the marker in mail/.
+        let marker = mail_dir.join(ATTACHMENT_CACHE_PERM_MARKER);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(marker.exists(), "expected marker file in mail dir");
+        assert!(
+            !cache.join(ATTACHMENT_CACHE_PERM_MARKER).exists(),
+            "marker must not live inside AttachmentCache"
+        );
+        assert_eq!(
+            std::fs::metadata(&legacy_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&marker).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_restrict_store_warm_cache() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "ferryx-mail-store-bench-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        let db = db_path(&data_dir);
+        let mail_dir = db.parent().unwrap();
+        let cache = attachment_cache_dir(&data_dir);
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(&db, b"db").unwrap();
+        for i in 0..1000 {
+            std::fs::write(cache.join(format!("att_{i}.bin")), b"x").unwrap();
+        }
+        std::fs::write(mail_dir.join(ATTACHMENT_CACHE_PERM_MARKER), b"1").unwrap();
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..50 {
+            restrict_store(&data_dir, &db);
+        }
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 50.0;
+        println!("10WH_BENCH restrict_store_1000_cached_files_avg_ms={avg_ms:.4}");
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }
 

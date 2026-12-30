@@ -111,14 +111,16 @@ impl LatencyRecorder {
     /// Filtering on every read expires idle data without mutating the ring, so
     /// earlier or wider queries can still inspect retained observations.
     pub fn stats_at(&self, now: Instant, window: Duration) -> Option<LatencyStats> {
-        let samples: Vec<u64> = self
-            .samples
-            .iter()
-            .filter_map(|&(latency_us, observed_at)| {
-                let age = now.checked_duration_since(observed_at?)?;
-                (age <= window).then_some(latency_us)
-            })
-            .collect();
+        let mut samples = Vec::with_capacity(self.samples.len());
+        for &(latency_us, observed_at) in &self.samples {
+            if let Some(observed_at) = observed_at {
+                if let Some(age) = now.checked_duration_since(observed_at) {
+                    if age <= window {
+                        samples.push(latency_us);
+                    }
+                }
+            }
+        }
         let frames = samples.len() as u64;
         (!samples.is_empty()).then(|| Self::stats_from_samples(samples, frames))
     }
@@ -140,8 +142,8 @@ impl LatencyRecorder {
         Self::stats_from_samples(samples, self.count)
     }
 
-    fn stats_from_samples(mut sorted: Vec<u64>, frames: u64) -> LatencyStats {
-        if sorted.is_empty() {
+    fn stats_from_samples(mut samples: Vec<u64>, frames: u64) -> LatencyStats {
+        if samples.is_empty() {
             return LatencyStats {
                 frames: 0,
                 p50_us: 0,
@@ -151,13 +153,37 @@ impl LatencyRecorder {
             };
         }
 
-        sorted.sort_unstable();
+        let len = samples.len();
+        if len == 1 {
+            let value = samples[0];
+            return LatencyStats {
+                frames,
+                p50_us: value,
+                p95_us: value,
+                p99_us: value,
+                max_us: value,
+            };
+        }
 
-        let len = sorted.len();
-        let p50_us = percentile_sorted(&sorted, 0.50);
-        let p95_us = percentile_sorted(&sorted, 0.95);
-        let p99_us = percentile_sorted(&sorted, 0.99);
-        let max_us = sorted[len - 1];
+        let r50 = percentile_rank(len, 0.50);
+        let r95 = percentile_rank(len, 0.95);
+        let r99 = percentile_rank(len, 0.99);
+        debug_assert!(r50 <= r95 && r95 <= r99 && r99 < len);
+
+        // O(N) average exact selection from highest rank down so each partition
+        // narrows the slice for the remaining lower percentiles.
+        let (_, &mut p99_us, tail) = samples.select_nth_unstable(r99);
+        let max_us = tail.iter().copied().max().unwrap_or(p99_us);
+        let p95_us = if r95 == r99 {
+            p99_us
+        } else {
+            *samples[..r99].select_nth_unstable(r95).1
+        };
+        let p50_us = if r50 == r95 {
+            p95_us
+        } else {
+            *samples[..r95].select_nth_unstable(r50).1
+        };
 
         LatencyStats {
             frames,
@@ -175,16 +201,11 @@ impl LatencyRecorder {
     }
 }
 
-fn percentile_sorted(sorted: &[u64], percentile: f64) -> u64 {
-    let len = sorted.len();
-    if len == 0 {
+fn percentile_rank(len: usize, percentile: f64) -> usize {
+    if len <= 1 {
         return 0;
     }
-    if len == 1 {
-        return sorted[0];
-    }
-    let rank = ((len - 1) as f64 * percentile.clamp(0.0, 1.0)).round() as usize;
-    sorted[rank.min(len - 1)]
+    (((len - 1) as f64 * percentile.clamp(0.0, 1.0)).round() as usize).min(len - 1)
 }
 
 #[cfg(test)]
@@ -612,5 +633,60 @@ mod tests {
         // The buffer contains 11..=20
         assert_eq!(stats.max_us, 20);
         assert!(stats.p50_us >= 15);
+    }
+
+    #[test]
+    fn select_nth_unstable_matches_full_sort_bit_for_bit() {
+        let mut seed = 0x1234_5678_9abc_def0_u64;
+        for len in 1..=256 {
+            let mut raw = Vec::with_capacity(len);
+            let mut recorder = LatencyRecorder::with_capacity(len);
+            for _ in 0..len {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let value = seed >> 16;
+                raw.push(value);
+                recorder.record_us(value);
+            }
+            raw.sort_unstable();
+            let rank = |p: f64| (((len - 1) as f64 * p).round() as usize).min(len - 1);
+            let expected = LatencyStats {
+                frames: len as u64,
+                p50_us: raw[rank(0.50)],
+                p95_us: raw[rank(0.95)],
+                p99_us: raw[rank(0.99)],
+                max_us: raw[len - 1],
+            };
+            assert_eq!(recorder.stats(), expected, "mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_latency_recorder_snapshot_9x() {
+        let now = Instant::now();
+        let mut recorders: Vec<LatencyRecorder> = (0..9)
+            .map(|r| {
+                let mut rec = LatencyRecorder::new();
+                for i in 0..LatencyRecorder::DEFAULT_CAPACITY {
+                    let v = ((i * 2654435761 + r * 97) % 100_000) as u64;
+                    rec.record_us_at(v, now);
+                }
+                rec
+            })
+            .collect();
+        let started = Instant::now();
+        let mut sum = 0_u64;
+        for _ in 0..200 {
+            for rec in &recorders {
+                let s = rec.stats_at(now, Duration::from_secs(10)).unwrap();
+                sum = sum.wrapping_add(s.p50_us + s.p95_us + s.p99_us + s.max_us);
+            }
+        }
+        let elapsed = started.elapsed();
+        recorders.clear();
+        println!(
+            "10WH_BENCH ferryx-rd-app latency_9x4096x200={:.3}ms sum={sum}",
+            elapsed.as_secs_f64() * 1000.0
+        );
     }
 }

@@ -2,9 +2,11 @@
 
 #[cfg(target_os = "macos")]
 pub mod macos {
+    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, OnceLock};
 
     use objc2_core_foundation::{
         kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFAttributedString,
@@ -18,6 +20,15 @@ pub mod macos {
         _private: [u8; 0],
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct RasterRect {
+        x: CGFloat,
+        y: CGFloat,
+        width: CGFloat,
+        height: CGFloat,
+    }
+
     extern "C" {
         fn CGBitmapContextCreate(
             data: *mut c_void,
@@ -29,6 +40,7 @@ pub mod macos {
             bitmap_info: u32,
         ) -> *mut CGContext;
 
+        fn CGContextClearRect(context: *mut CGContext, rect: RasterRect);
         fn CGContextRelease(context: *mut CGContext);
         fn CGContextSetTextPosition(context: *mut CGContext, x: CGFloat, y: CGFloat);
         fn CTLineDraw(line: &CTLine, context: *mut CGContext);
@@ -38,6 +50,108 @@ pub mod macos {
     const K_CG_BITMAP_BYTE_ORDER_32_BIG: u32 = 4 << 12; // 0x4000
     const BITMAP_INFO_RGBA: u32 =
         K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST | K_CG_BITMAP_BYTE_ORDER_32_BIG;
+    const EMOJI_FONT_CACHE_MAX_ENTRIES: usize = 32;
+
+    struct SendColorSpace(CFRetained<CGColorSpace>);
+    // SAFETY: CGColorSpace is immutable and thread-safe in CoreGraphics.
+    unsafe impl Send for SendColorSpace {}
+    unsafe impl Sync for SendColorSpace {}
+
+    fn cached_rgb_color_space() -> Option<&'static CGColorSpace> {
+        static COLOR_SPACE: OnceLock<Option<SendColorSpace>> = OnceLock::new();
+        COLOR_SPACE
+            .get_or_init(|| CGColorSpace::new_device_rgb().map(SendColorSpace))
+            .as_ref()
+            .map(|cs| &*cs.0)
+    }
+
+    struct SendEmojiFont(CFRetained<CTFont>);
+    // SAFETY: CTFont is immutable and thread-safe once constructed.
+    unsafe impl Send for SendEmojiFont {}
+
+    fn cached_emoji_font(size: f64) -> CFRetained<CTFont> {
+        static FONTS: OnceLock<Mutex<HashMap<u32, SendEmojiFont>>> = OnceLock::new();
+        let cache = FONTS.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = (size * 10.0).round().clamp(1.0, u32::MAX as f64) as u32;
+        let mut guard = match cache.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(entry) = guard.get(&key) {
+            return entry.0.clone();
+        }
+        let font_name = CFString::from_str("Apple Color Emoji");
+        let font = unsafe { CTFont::with_name(&font_name, size, ptr::null()) };
+        if guard.len() >= EMOJI_FONT_CACHE_MAX_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(key, SendEmojiFont(font.clone()));
+        font
+    }
+
+    struct ScratchColorBitmapContext {
+        context: *mut CGContext,
+        buffer: Box<[u8]>,
+        width: u32,
+        height: u32,
+    }
+
+    // SAFETY: Accessed exclusively through `SCRATCH_COLOR_CONTEXT`.
+    unsafe impl Send for ScratchColorBitmapContext {}
+
+    impl Drop for ScratchColorBitmapContext {
+        fn drop(&mut self) {
+            if !self.context.is_null() {
+                unsafe { CGContextRelease(self.context) };
+                self.context = ptr::null_mut();
+            }
+        }
+    }
+
+    impl ScratchColorBitmapContext {
+        fn new(width: u32, height: u32) -> Option<Self> {
+            let color_space = cached_rgb_color_space()?;
+            let bytes_per_row = (width as usize).checked_mul(4)?;
+            let total_bytes = bytes_per_row.checked_mul(height as usize)?;
+            let mut buffer = vec![0u8; total_bytes].into_boxed_slice();
+            let context = unsafe {
+                CGBitmapContextCreate(
+                    buffer.as_mut_ptr() as *mut c_void,
+                    width as usize,
+                    height as usize,
+                    8,
+                    bytes_per_row,
+                    color_space as *const CGColorSpace,
+                    BITMAP_INFO_RGBA,
+                )
+            };
+            if context.is_null() {
+                return None;
+            }
+            Some(Self {
+                context,
+                buffer,
+                width,
+                height,
+            })
+        }
+
+        fn clear(&mut self) {
+            unsafe {
+                CGContextClearRect(
+                    self.context,
+                    RasterRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: self.width as CGFloat,
+                        height: self.height as CGFloat,
+                    },
+                );
+            }
+        }
+    }
+
+    static SCRATCH_COLOR_CONTEXT: Mutex<Option<ScratchColorBitmapContext>> = Mutex::new(None);
 
     static LOGGED_ERROR: AtomicBool = AtomicBool::new(false);
 
@@ -61,8 +175,7 @@ pub mod macos {
 
         let result = std::panic::catch_unwind(|| {
             let cf_str = CFString::from_str(text);
-            let font_name = CFString::from_str("Apple Color Emoji");
-            let mut font = unsafe { CTFont::with_name(&font_name, font_size as f64, ptr::null()) };
+            let mut font = cached_emoji_font(font_size as f64);
 
             let create_line = |font_ref: &CFRetained<CTFont>| -> Option<(CFRetained<CTLine>, CGFloat, CGFloat, CGFloat)> {
                 let font_attr_ptr = unsafe { kCTFontAttributeName as *const CFString as *const c_void };
@@ -119,34 +232,13 @@ pub mod macos {
 
             if scale_ratio < 0.99 {
                 let scaled_size = (font_size as f64) * scale_ratio;
-                font = unsafe { CTFont::with_name(&font_name, scaled_size, ptr::null()) };
+                font = cached_emoji_font(scaled_size);
                 if let Some((l, tw, a, d)) = create_line(&font) {
                     line = l;
                     typographic_width = tw;
                     ascent = a;
                     descent = d;
                 }
-            }
-
-            let color_space = CGColorSpace::new_device_rgb()?;
-            let bytes_per_row = (width as usize) * 4;
-            let total_bytes = bytes_per_row * (height as usize);
-            let mut raw_buffer = vec![0u8; total_bytes];
-
-            let context_raw = unsafe {
-                CGBitmapContextCreate(
-                    raw_buffer.as_mut_ptr() as *mut c_void,
-                    width as usize,
-                    height as usize,
-                    8,
-                    bytes_per_row,
-                    CFRetained::as_ptr(&color_space).as_ptr(),
-                    BITMAP_INFO_RGBA,
-                )
-            };
-
-            if context_raw.is_null() {
-                return None;
             }
 
             let font_height = ascent + descent;
@@ -161,19 +253,32 @@ pub mod macos {
                 0.0
             };
 
+            let mut guard = match SCRATCH_COLOR_CONTEXT.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let needs_recreate = guard
+                .as_ref()
+                .is_none_or(|ctx| ctx.width != width || ctx.height != height);
+            if needs_recreate {
+                *guard = ScratchColorBitmapContext::new(width, height);
+            }
+            let scratch = guard.as_mut()?;
+            scratch.clear();
+
             unsafe {
-                CGContextSetTextPosition(context_raw, pos_x, baseline_cg_y);
-                CTLineDraw(&line, context_raw);
-                CGContextRelease(context_raw);
+                CGContextSetTextPosition(scratch.context, pos_x, baseline_cg_y);
+                CTLineDraw(&line, scratch.context);
             }
 
             // Check if any pixels were actually drawn
-            let has_non_zero_pixel = raw_buffer.iter().any(|&b| b != 0);
+            let has_non_zero_pixel = scratch.buffer.iter().any(|&b| b != 0);
             if !has_non_zero_pixel {
                 return None;
             }
 
-            Some(raw_buffer)
+            let out = scratch.buffer.to_vec();
+            Some(out)
         });
 
         match result {

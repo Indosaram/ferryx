@@ -421,13 +421,39 @@ export function mergeSessionInventory(
   }
   // Every id a row is known to have replaced, carried across restores. A replaced row never
   // stays beside its replacement, even when a partial answer omits it.
+  const prevReplacedIndex = new Map<string, string[]>();
+  for (const before of previous.entries) {
+    const hasReplaced = before.replacedIds !== undefined && before.replacedIds.length > 0;
+    const recoveredFrom = before.continuity?.recoveredFrom;
+    if (!hasReplaced && !recoveredFrom) continue;
+    let bucket = prevReplacedIndex.get(before.sessionId);
+    if (!bucket) {
+      bucket = [];
+      prevReplacedIndex.set(before.sessionId, bucket);
+    }
+    if (hasReplaced) {
+      for (const id of before.replacedIds!) bucket.push(id);
+    }
+    if (recoveredFrom) bucket.push(recoveredFrom);
+  }
   const replacedBy = (entry: RemoteSessionInventoryEntry): string[] => {
     const from = entry.continuity?.recoveredFrom;
-    const known = previous.entries
-      .filter((before) => before.sessionId === entry.sessionId || before.sessionId === from)
-      .flatMap((before) => [...(before.replacedIds ?? []),
-        ...(before.continuity?.recoveredFrom ? [before.continuity.recoveredFrom] : [])]);
-    return [...new Set([...(from ? [from] : []), ...known])].filter((id) => id !== entry.sessionId);
+    const ownKnown = prevReplacedIndex.get(entry.sessionId);
+    const fromKnown = from && from !== entry.sessionId ? prevReplacedIndex.get(from) : undefined;
+    if (!from && !ownKnown && !fromKnown) return [];
+    const seen = new Set<string>();
+    if (from && from !== entry.sessionId) seen.add(from);
+    if (ownKnown) {
+      for (const id of ownKnown) {
+        if (id !== entry.sessionId) seen.add(id);
+      }
+    }
+    if (fromKnown) {
+      for (const id of fromKnown) {
+        if (id !== entry.sessionId) seen.add(id);
+      }
+    }
+    return seen.size > 0 ? [...seen] : [];
   };
   const named = [...bySession.values()].map((entry) => {
     const replacedIds = replacedBy(entry);

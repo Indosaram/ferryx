@@ -4,7 +4,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import {
   clearBrowserHistory,
-  fuzzyMatchPreNormalized,
+  fuzzyMatchPrepared,
   isSupportedHistoryUrl,
   loadBrowserHistory,
   normalizeFuzzyText,
@@ -197,9 +197,84 @@ export function normalizeSuggestionUrl(raw: string): string {
   }
 }
 
+type BookmarkUrlIndex = {
+  length: number;
+  first: Bookmark | undefined;
+  last: Bookmark | undefined;
+  byUrl: Map<string, Bookmark>;
+  rawUrlByBookmark: WeakMap<Bookmark, string>;
+  keyByBookmark: WeakMap<Bookmark, string>;
+};
+
+const bookmarkListIndexCache = new WeakMap<readonly Bookmark[], BookmarkUrlIndex>();
+const bookmarkTreeIndexCache = new WeakMap<BookmarkTree, { bookmarksRef: readonly Bookmark[]; index: BookmarkUrlIndex }>();
+
+function buildBookmarkUrlIndex(bookmarks: readonly Bookmark[]): BookmarkUrlIndex {
+  const byUrl = new Map<string, Bookmark>();
+  const rawUrlByBookmark = new WeakMap<Bookmark, string>();
+  const keyByBookmark = new WeakMap<Bookmark, string>();
+  for (const bookmark of bookmarks) {
+    const key = normalizeSuggestionUrl(bookmark.url);
+    rawUrlByBookmark.set(bookmark, bookmark.url);
+    keyByBookmark.set(bookmark, key);
+    if (!byUrl.has(key)) {
+      byUrl.set(key, bookmark);
+    }
+  }
+  return {
+    length: bookmarks.length,
+    first: bookmarks[0],
+    last: bookmarks[bookmarks.length - 1],
+    byUrl,
+    rawUrlByBookmark,
+    keyByBookmark,
+  };
+}
+
+function getBookmarkUrlIndexForList(bookmarks: readonly Bookmark[]): BookmarkUrlIndex {
+  const cached = bookmarkListIndexCache.get(bookmarks);
+  if (
+    cached &&
+    cached.length === bookmarks.length &&
+    cached.first === bookmarks[0] &&
+    cached.last === bookmarks[bookmarks.length - 1]
+  ) {
+    return cached;
+  }
+  const index = buildBookmarkUrlIndex(bookmarks);
+  bookmarkListIndexCache.set(bookmarks, index);
+  return index;
+}
+
+function getBookmarkUrlIndexForTree(tree: BookmarkTree): BookmarkUrlIndex {
+  const cached = bookmarkTreeIndexCache.get(tree);
+  if (
+    cached &&
+    cached.bookmarksRef === tree.bookmarks &&
+    cached.index.length === tree.bookmarks.length &&
+    cached.index.first === tree.bookmarks[0] &&
+    cached.index.last === tree.bookmarks[tree.bookmarks.length - 1]
+  ) {
+    return cached.index;
+  }
+  const index = getBookmarkUrlIndexForList(tree.bookmarks);
+  bookmarkTreeIndexCache.set(tree, { bookmarksRef: tree.bookmarks, index });
+  return index;
+}
+
 export function findBookmarkByUrl(tree: BookmarkTree, url: string): Bookmark | null {
   const key = normalizeSuggestionUrl(url);
-  return tree.bookmarks.find((b) => normalizeSuggestionUrl(b.url) === key) ?? null;
+  const index = getBookmarkUrlIndexForTree(tree);
+  const hit = index.byUrl.get(key);
+  if (hit) {
+    // Guard against in-place `bookmark.url` mutation on an existing array element.
+    if (index.rawUrlByBookmark.get(hit) === hit.url) return hit;
+    const rebuilt = buildBookmarkUrlIndex(tree.bookmarks);
+    bookmarkListIndexCache.set(tree.bookmarks, rebuilt);
+    bookmarkTreeIndexCache.set(tree, { bookmarksRef: tree.bookmarks, index: rebuilt });
+    return rebuilt.byUrl.get(key) ?? null;
+  }
+  return null;
 }
 
 export type OmniboxSuggestion = {
@@ -223,30 +298,49 @@ export type OmniboxSources = {
   currentBrowserId?: string;
 };
 
-const bookmarkedUrlsCache = new WeakMap<Bookmark[], { length: number; urls: Set<string> }>();
+type PreparedOmniboxItem = {
+  url: string;
+  title: string | null;
+  supported: boolean;
+  normalizedUrl: string | null;
+  urlNorm: string;
+  compactNorm: string;
+  titleNorm: string;
+};
 
-function getBookmarkedUrlSet(bookmarks: Bookmark[]): Set<string> {
-  const cached = bookmarkedUrlsCache.get(bookmarks);
-  if (cached && cached.length === bookmarks.length) return cached.urls;
-  const urls = new Set<string>();
-  for (const bookmark of bookmarks) {
-    urls.add(normalizeSuggestionUrl(bookmark.url));
-  }
-  bookmarkedUrlsCache.set(bookmarks, { length: bookmarks.length, urls });
-  return urls;
+const preparedOmniboxCache = new WeakMap<object, PreparedOmniboxItem>();
+
+function getPreparedOmniboxItem(item: object, url: string, title: string | null): PreparedOmniboxItem {
+  const cached = preparedOmniboxCache.get(item);
+  if (cached && cached.url === url && cached.title === title) return cached;
+  const compact = url.replace(/^https?:\/\/(www\.)?/i, "").replace(/^file:\/\/\/?/i, "");
+  const prepared: PreparedOmniboxItem = {
+    url,
+    title,
+    supported: isSupportedHistoryUrl(url),
+    normalizedUrl: null,
+    urlNorm: normalizeFuzzyText(url),
+    compactNorm: normalizeFuzzyText(compact),
+    titleNorm: title ? normalizeFuzzyText(title) : "",
+  };
+  preparedOmniboxCache.set(item, prepared);
+  return prepared;
 }
 
-function matchScorePrepared(prepared: PreparedFuzzyQuery, url: string, title: string | null): number {
-  if (!prepared.qNorm) return 1;
-  const compact = url.replace(/^https?:\/\/(www\.)?/i, "").replace(/^file:\/\/\/?/i, "");
-  const urlScore = fuzzyMatchPreNormalized(prepared.qNorm, prepared.qHasBoundary, normalizeFuzzyText(url));
-  const compactScore = compact === url
-    ? urlScore
-    : fuzzyMatchPreNormalized(prepared.qNorm, prepared.qHasBoundary, normalizeFuzzyText(compact));
-  const titleScore = title
-    ? fuzzyMatchPreNormalized(prepared.qNorm, prepared.qHasBoundary, normalizeFuzzyText(title))
-    : 0;
-  return Math.max(urlScore, compactScore, titleScore);
+function getOmniboxNormalizedUrl(prepared: PreparedOmniboxItem): string {
+  if (prepared.normalizedUrl === null) {
+    prepared.normalizedUrl = normalizeSuggestionUrl(prepared.url);
+  }
+  return prepared.normalizedUrl;
+}
+
+function matchScorePrepared(preparedQuery: PreparedFuzzyQuery, item: PreparedOmniboxItem): number {
+  if (!preparedQuery.q) return 1;
+  return Math.max(
+    fuzzyMatchPrepared(preparedQuery, item.urlNorm),
+    fuzzyMatchPrepared(preparedQuery, item.compactNorm),
+    item.titleNorm ? fuzzyMatchPrepared(preparedQuery, item.titleNorm) : 0,
+  );
 }
 
 /**
@@ -255,17 +349,29 @@ function matchScorePrepared(prepared: PreparedFuzzyQuery, url: string, title: st
  * suggestions trail the local results.
  */
 export function rankOmniboxSuggestions(query: string, sources: OmniboxSources, limit = 8): OmniboxSuggestion[] {
-  const byUrl = new Map<string, OmniboxSuggestion>();
-  const bookmarkedUrls = getBookmarkedUrlSet(sources.bookmarks);
   const trimmedQuery = query.trim();
-  const prepared = prepareFuzzyQuery(trimmedQuery);
-  const put = (candidate: Omit<OmniboxSuggestion, "id" | "bookmarked">) => {
-    if (!isSupportedHistoryUrl(candidate.url)) return;
-    const key = normalizeSuggestionUrl(candidate.url);
+  const preparedQuery = prepareFuzzyQuery(trimmedQuery);
+  const byUrl = new Map<string, OmniboxSuggestion>();
+  const bookmarkIndex = getBookmarkUrlIndexForList(sources.bookmarks);
+  const bookmarkedUrls = bookmarkIndex.byUrl;
+  let cutoffScore = -Infinity;
+  const compactTopK = () => {
+    if (limit <= 0 || byUrl.size <= limit) return;
+    const sorted = [...byUrl.entries()].sort((a, b) => b[1].score - a[1].score);
+    byUrl.clear();
+    for (let i = 0; i < limit; i += 1) {
+      byUrl.set(sorted[i][0], sorted[i][1]);
+    }
+    cutoffScore = sorted[limit - 1][1].score;
+  };
+  const put = (candidate: Omit<OmniboxSuggestion, "id" | "bookmarked">, key: string) => {
     const bookmarked = bookmarkedUrls.has(key);
     const existing = byUrl.get(key);
     if (!existing) {
       byUrl.set(key, { ...candidate, id: `${candidate.kind}:${key}`, bookmarked });
+      if (limit > 0 && byUrl.size >= limit * 4) {
+        compactTopK();
+      }
       return;
     }
     // Keep one row; an open tab wins the action (switch), and the best title and score stay.
@@ -280,21 +386,36 @@ export function rankOmniboxSuggestions(query: string, sources: OmniboxSources, l
     });
   };
   for (const entry of sources.history) {
-    const match = matchScorePrepared(prepared, entry.url, entry.title);
+    const prepared = getPreparedOmniboxItem(entry, entry.url, entry.title);
+    if (!prepared.supported) continue;
+    const match = matchScorePrepared(preparedQuery, prepared);
     if (match <= 0) continue;
-    put({ kind: "history", url: entry.url, title: entry.title, score: match * 10 + Math.log10(1 + Math.max(0, entry.frecency)) * 10 });
+    put({ kind: "history", url: entry.url, title: entry.title, score: match * 10 + Math.log10(1 + Math.max(0, entry.frecency)) * 10 }, getOmniboxNormalizedUrl(prepared));
   }
   if (trimmedQuery) {
+    if (limit > 0 && byUrl.size >= limit) compactTopK();
     for (const mark of sources.bookmarks) {
-      const match = matchScorePrepared(prepared, mark.url, mark.title);
+      const prepared = getPreparedOmniboxItem(mark, mark.url, mark.title);
+      if (!prepared.supported) continue;
+      const match = matchScorePrepared(preparedQuery, prepared);
       if (match <= 0) continue;
-      put({ kind: "bookmark", url: mark.url, title: mark.title, score: match * 10 + 25 });
+      const score = match * 10 + 25;
+      const key = bookmarkIndex.keyByBookmark.get(mark) ?? getOmniboxNormalizedUrl(prepared);
+      // Skip bookmarks that cannot enter top-`limit` even with a later +5 tab merge bonus.
+      if (cutoffScore !== -Infinity && score + 5 <= cutoffScore && !byUrl.has(key)) continue;
+      put({ kind: "bookmark", url: mark.url, title: mark.title, score }, key);
     }
+    if (limit > 0 && byUrl.size >= limit) compactTopK();
     for (const tab of sources.tabs) {
       if (tab.browserId === sources.currentBrowserId) continue;
-      const match = matchScorePrepared(prepared, tab.url, tab.title);
+      const prepared = getPreparedOmniboxItem(tab, tab.url, tab.title);
+      if (!prepared.supported) continue;
+      const match = matchScorePrepared(preparedQuery, prepared);
       if (match <= 0) continue;
-      put({ kind: "tab", browserId: tab.browserId, url: tab.url, title: tab.title, score: match * 10 + 15 });
+      const score = match * 10 + 15;
+      const key = getOmniboxNormalizedUrl(prepared);
+      if (cutoffScore !== -Infinity && score <= cutoffScore && !byUrl.has(key)) continue;
+      put({ kind: "tab", browserId: tab.browserId, url: tab.url, title: tab.title, score }, key);
     }
   }
   const local = [...byUrl.values()].sort((a, b) => b.score - a.score);

@@ -1141,6 +1141,31 @@ struct VerifyEmailPgpRequest {
     signature: String,
 }
 
+fn parse_public_key_cached(armor: &str) -> Result<SignedPublicKey, MailFfiError> {
+    use sha2::{Digest, Sha256};
+    const MAX_CACHED_KEYS: usize = 64;
+    static KEY_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<[u8; 32], SignedPublicKey>>,
+    > = std::sync::OnceLock::new();
+
+    let key_hash: [u8; 32] = Sha256::digest(armor.as_bytes()).into();
+    let cache = KEY_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(pk) = guard.get(&key_hash) {
+            return Ok(pk.clone());
+        }
+    }
+    let (pk, _) = SignedPublicKey::from_string(armor)
+        .map_err(|e| internal_err(format!("Failed to parse public key: {}", e)))?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_CACHED_KEYS {
+            guard.clear();
+        }
+        guard.insert(key_hash, pk.clone());
+    }
+    Ok(pk)
+}
+
 #[no_mangle]
 pub extern "C" fn MahoMailVerifyEmailPgp(
     request_json: *const c_char,
@@ -1181,8 +1206,7 @@ pub extern "C" fn MahoMailVerifyEmailPgp(
                 let armor = String::from_utf8(key_data)
                     .map_err(|e| internal_err(format!("Key data not valid UTF-8: {}", e)))?;
 
-                let (pk, _) = SignedPublicKey::from_string(&armor)
-                    .map_err(|e| internal_err(format!("Failed to parse public key: {}", e)))?;
+                let pk = parse_public_key_cached(&armor)?;
 
                 let fingerprint = format_fingerprint(pk.fingerprint().as_bytes());
 

@@ -5,12 +5,12 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use ferryx_account::mail_alerts::storage::{
-    decrypt_device_push_token_for_delivery, delete_gone_push_token, mailbox_delivery_target,
-    ApnsEnvironment, PushPlatform,
+    decrypt_device_push_token_for_delivery, decrypt_mailbox_delivery_target,
+    delete_gone_push_token, ApnsEnvironment, PushPlatform,
 };
 use ferryx_account::mail_alerts::{MailAlertChallengeSender, MailAlertSendError};
 use ferryx_account::service::{AccountState, ApiError};
@@ -25,13 +25,27 @@ const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// Names the alert disable switch: while that file exists this relay sends no mail signal and no
 /// registration challenge.
 const DISABLE_FILE_ENV: &str = "FERRYX_MAIL_ALERTS_DISABLE_FILE";
+/// How long an absent disable-switch file stays cached so fan-out ticks avoid per-send `stat()`.
+const ALERT_SWITCH_CACHE_TTL_MS: u64 = 1_000;
 
-/// The alert disable switch. It is read before every send, so it works without a restart.
+static SWITCH_MONOTONIC_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn switch_now_ms() -> u64 {
+    // Start well above 0 so 0 is strictly reserved for "uncached" and backdating past
+    // ALERT_SWITCH_CACHE_TTL_MS in fresh test processes never clamps to 1.
+    (SWITCH_MONOTONIC_EPOCH.elapsed().as_millis() as u64).saturating_add(1_000_000)
+}
+
+/// The alert disable switch. It is read without a restart, caching the absent (`false`) state for
+/// 1 s so high-fan-out ticks avoid per-send filesystem `stat()` calls while removing an active
+/// switch takes effect immediately.
 #[derive(Clone, Default)]
 struct AlertSwitch {
     file: Option<PathBuf>,
     /// What the last read saw, for the metrics.
     seen_off: Arc<AtomicBool>,
+    /// Monotonic ms timestamp (+1) when `file` was last confirmed absent (`0` = uncached).
+    last_false_ms: Arc<AtomicU64>,
 }
 
 impl AlertSwitch {
@@ -39,9 +53,19 @@ impl AlertSwitch {
         let Some(file) = &self.file else {
             return false;
         };
+        let now_ms = switch_now_ms();
+        let cached = self.last_false_ms.load(Ordering::Acquire);
+        if cached != 0 && now_ms.saturating_sub(cached) < ALERT_SWITCH_CACHE_TTL_MS {
+            return false;
+        }
         // A switch that cannot be read counts as set: it is only ever used to stop.
         let off = tokio::fs::try_exists(file).await.unwrap_or(true);
         self.seen_off.store(off, Ordering::Relaxed);
+        if off {
+            self.last_false_ms.store(0, Ordering::Release);
+        } else {
+            self.last_false_ms.store(now_ms, Ordering::Release);
+        }
         off
     }
 }
@@ -158,6 +182,7 @@ impl MailSignals {
     }
 
     /// Signals the device that owns `mailbox_handle`, under that mailbox's collapse ID.
+    /// Resolves mailbox target + decrypted push token in a single SQLite read.
     /// Retries until the signal expires or `deadline` (Unix seconds).
     pub async fn send_to_mailbox(
         &self,
@@ -165,12 +190,15 @@ impl MailSignals {
         signal: &MailSignal,
         deadline: Option<u64>,
     ) -> Result<(), MailSignalError> {
-        let dir = self.account.data_dir.clone();
-        let handle = mailbox_handle.to_string();
-        let (device_id, collapse_id) =
-            registry(move || mailbox_delivery_target(&dir, &handle)).await?;
-        self.send(&device_id, signal, collapse_id.as_deref(), deadline)
-            .await
+        let started = Instant::now();
+        let result = if self.switch.is_off().await {
+            Err(MailSignalError::Unavailable)
+        } else {
+            self.deliver_to_mailbox(mailbox_handle, signal, deadline)
+                .await
+        };
+        self.record_outcome(started, &result);
+        result
     }
 
     /// Signals one device with a kind that belongs to no mailbox (pulse, attention, sealed).
@@ -180,23 +208,19 @@ impl MailSignals {
         signal: &MailSignal,
         deadline: Option<u64>,
     ) -> Result<(), MailSignalError> {
-        self.send(device_id, signal, None, deadline).await
-    }
-
-    async fn send(
-        &self,
-        device_id: &str,
-        signal: &MailSignal,
-        collapse_id: Option<&str>,
-        deadline: Option<u64>,
-    ) -> Result<(), MailSignalError> {
         let started = Instant::now();
         let result = if self.switch.is_off().await {
             Err(MailSignalError::Unavailable)
         } else {
-            self.deliver(device_id, signal, collapse_id, deadline).await
+            self.deliver_to_device(device_id, signal, None, deadline)
+                .await
         };
-        let counter = match &result {
+        self.record_outcome(started, &result);
+        result
+    }
+
+    fn record_outcome(&self, started: Instant, result: &Result<(), MailSignalError>) {
+        let counter = match result {
             Ok(()) => {
                 let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                 self.stats
@@ -209,28 +233,76 @@ impl MailSignals {
             Err(MailSignalError::Failed(_) | MailSignalError::Registry(_)) => &self.stats.failed,
         };
         counter.fetch_add(1, Ordering::Relaxed);
-        result
     }
 
-    async fn deliver(
+    fn token_encryption_key(&self) -> Result<[u8; 32], MailSignalError> {
+        self.account
+            .mail_alerts
+            .config
+            .lock()
+            .as_ref()
+            .map(|config| config.token_encryption_key)
+            .ok_or(MailSignalError::Unavailable)
+    }
+
+    async fn deliver_to_mailbox(
+        &self,
+        mailbox_handle: &str,
+        signal: &MailSignal,
+        deadline: Option<u64>,
+    ) -> Result<(), MailSignalError> {
+        let token_key = self.token_encryption_key()?;
+        let dir = self.account.data_dir.clone();
+        let handle = mailbox_handle.to_string();
+        let (platform, apns_env, token, collapse_id) =
+            registry(move || decrypt_mailbox_delivery_target(&dir, &token_key, &handle)).await?;
+        self.deliver_resolved(
+            token_key,
+            platform,
+            apns_env,
+            token,
+            signal,
+            collapse_id.as_deref(),
+            deadline,
+        )
+        .await
+    }
+
+    async fn deliver_to_device(
         &self,
         device_id: &str,
         signal: &MailSignal,
         collapse_id: Option<&str>,
         deadline: Option<u64>,
     ) -> Result<(), MailSignalError> {
-        let token_key = self
-            .account
-            .mail_alerts
-            .config
-            .lock()
-            .as_ref()
-            .map(|config| config.token_encryption_key)
-            .ok_or(MailSignalError::Unavailable)?;
+        let token_key = self.token_encryption_key()?;
         let dir = self.account.data_dir.clone();
         let id = device_id.to_string();
         let (platform, apns_env, token) =
             registry(move || decrypt_device_push_token_for_delivery(&dir, &token_key, &id)).await?;
+        self.deliver_resolved(
+            token_key,
+            platform,
+            apns_env,
+            token,
+            signal,
+            collapse_id,
+            deadline,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver_resolved(
+        &self,
+        token_key: [u8; 32],
+        platform: PushPlatform,
+        apns_env: Option<ApnsEnvironment>,
+        token: String,
+        signal: &MailSignal,
+        collapse_id: Option<&str>,
+        deadline: Option<u64>,
+    ) -> Result<(), MailSignalError> {
         let outcome = self
             .push
             .deliver(
@@ -549,5 +621,34 @@ mod tests {
             matches!(again, Err(MailSignalError::Registry(_))),
             "{again:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn alert_switch_caches_absent_state_for_ttl_then_observes_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let switch_path = dir.path().join("alerts-off");
+        let switch = AlertSwitch {
+            file: Some(switch_path.clone()),
+            ..AlertSwitch::default()
+        };
+
+        assert!(!switch.is_off().await);
+        assert_ne!(switch.last_false_ms.load(Ordering::Acquire), 0);
+
+        // Creating the disable file inside the 1s TTL is served from the absent cache.
+        std::fs::write(&switch_path, b"").unwrap();
+        assert!(!switch.is_off().await);
+
+        // Once the TTL expires, the disable file is observed immediately.
+        let expired = switch_now_ms().saturating_sub(ALERT_SWITCH_CACHE_TTL_MS + 10);
+        switch
+            .last_false_ms
+            .store(expired.max(1), Ordering::Release);
+        assert!(switch.is_off().await);
+        assert_eq!(switch.last_false_ms.load(Ordering::Acquire), 0);
+
+        // Removing the disable file takes effect immediately without waiting for TTL.
+        std::fs::remove_file(&switch_path).unwrap();
+        assert!(!switch.is_off().await);
     }
 }

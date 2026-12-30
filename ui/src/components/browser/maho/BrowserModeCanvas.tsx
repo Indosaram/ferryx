@@ -255,34 +255,41 @@ export function BrowserModeCanvas({
 }: BrowserModeCanvasProps) {
   const activeSpaceId = useBrowserStore((snapshot) => snapshot.activeSpaceId, store);
   const targetSpaceId = spaceId ?? activeSpaceId;
-  const activeTab = useBrowserStore((snapshot) => {
-    const sid = spaceId ?? snapshot.activeSpaceId;
-    const id = snapshot.activeBrowserIdBySpace[sid];
-    return id ? snapshot.tabs[id] ?? null : null;
-  }, store, spaceId);
-  const hasLiveSpaceTab = useBrowserStore((snapshot) => {
-    const sid = spaceId ?? snapshot.activeSpaceId;
-    const currentActiveId = snapshot.activeBrowserIdBySpace[sid];
-    if (currentActiveId && snapshot.tabs[currentActiveId]) return true;
-    for (const tab of Object.values(snapshot.tabs)) {
-      if (tab.spaceId === sid && tab.browserId !== snapshot.miniBrowserId && tab.state !== "asleep") {
-        return true;
+  const activeTab = useBrowserStore(
+    (snapshot) => {
+      const id = snapshot.activeBrowserIdBySpace[targetSpaceId] ?? null;
+      return id ? snapshot.tabs[id] ?? null : null;
+    },
+    store,
+  );
+  const hasLiveSpaceTab = useBrowserStore(
+    (snapshot) => {
+      const id = snapshot.activeBrowserIdBySpace[targetSpaceId] ?? null;
+      if (id && snapshot.tabs[id]) return true;
+      for (const tabId in snapshot.tabs) {
+        const tab = snapshot.tabs[tabId];
+        if (tab.spaceId === targetSpaceId && tab.browserId !== snapshot.miniBrowserId && tab.state !== "asleep") {
+          return true;
+        }
       }
-    }
-    return false;
-  }, store, spaceId);
-  const nextAutoClaimBrowserId = useBrowserStore((snapshot) => {
-    if (!active) return null;
-    const sid = spaceId ?? snapshot.activeSpaceId;
-    const currentActiveId = snapshot.activeBrowserIdBySpace[sid];
-    if (currentActiveId && snapshot.tabs[currentActiveId]) return null;
-    const next = tabsInMruOrder(snapshot, sid).find(
-      (tab) => tab.browserId !== snapshot.miniBrowserId && tab.state !== "asleep",
-    );
-    return next?.browserId ?? null;
-  }, store, `${spaceId ?? ""}|${active ? 1 : 0}`);
+      return false;
+    },
+    store,
+  );
+  const nextAutoClaimBrowserId = useBrowserStore(
+    (snapshot) => {
+      if (!active) return null;
+      const currentActiveId = snapshot.activeBrowserIdBySpace[targetSpaceId];
+      if (currentActiveId && snapshot.tabs[currentActiveId]) return null;
+      const next = tabsInMruOrder(snapshot, targetSpaceId).find(
+        (tab) => tab.browserId !== snapshot.miniBrowserId && tab.state !== "asleep",
+      );
+      return next?.browserId ?? null;
+    },
+    store,
+  );
   const themeBase = useMahoThemeBase(scheme);
-  const activeSpace = useBrowserStore((snapshot) => snapshot.spaces[spaceId ?? snapshot.activeSpaceId], store, spaceId);
+  const activeSpace = useBrowserStore((snapshot) => snapshot.spaces[targetSpaceId], store);
   const spaceColor = activeSpace?.color;
   const localMachineId = useBrowserStore((snapshot) => snapshot.localMachineId, store);
   const deviceNames = useBrowserStore((snapshot) => snapshot.deviceNames, store);
@@ -302,6 +309,8 @@ export function BrowserModeCanvas({
   ].filter((hint) => hint.keys !== "");
 
   const [ratio, setRatio] = useState<number>(() => readStoredSplitRatio());
+  const ratioRef = useRef(ratio);
+  ratioRef.current = ratio;
   const splitRowRef = useRef<HTMLDivElement | null>(null);
   const draggingRef = useRef(false);
   // A divider drag masks both pages, as a pane divider drag in the split view does: a native
@@ -310,15 +319,16 @@ export function BrowserModeCanvas({
   const [dividerDragging, setDividerDragging] = useState(false);
 
   const focusedBrowserId = useBrowserStore(
-    (snapshot) => selectFocusedBrowserId(snapshot, spaceId ?? snapshot.activeSpaceId),
+    (snapshot) => selectFocusedBrowserId(snapshot, targetSpaceId),
     store,
-    spaceId,
   );
-  const secondaryTab = useBrowserStore((snapshot) => {
-    const sid = spaceId ?? snapshot.activeSpaceId;
-    const secondaryId = selectSplitSecondaryId(snapshot, sid);
-    return secondaryId ? snapshot.tabs[secondaryId] ?? null : null;
-  }, store, spaceId);
+  const secondaryTab = useBrowserStore(
+    (snapshot) => {
+      const id = selectSplitSecondaryId(snapshot, targetSpaceId);
+      return id ? snapshot.tabs[id] ?? null : null;
+    },
+    store,
+  );
   const secondaryPane = secondaryTab && secondaryTab.spaceId === targetSpaceId && secondaryTab.browserId !== activeTab?.browserId
     ? secondaryTab
     : null;
@@ -373,7 +383,15 @@ export function BrowserModeCanvas({
   );
 
   const applyRatio = useCallback((next: number) => {
-    setRatio(storeSplitRatio(next));
+    const clamped = Math.min(MAX_SPLIT_RATIO, Math.max(MIN_SPLIT_RATIO, next));
+    ratioRef.current = clamped;
+    setRatio(clamped);
+  }, []);
+
+  const persistRatio = useCallback((next: number) => {
+    const stored = storeSplitRatio(next);
+    ratioRef.current = stored;
+    setRatio(stored);
   }, []);
 
   const handleDividerPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -391,8 +409,12 @@ export function BrowserModeCanvas({
   };
 
   const endDividerDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const wasDragging = draggingRef.current;
     draggingRef.current = false;
     setDividerDragging(false);
+    if (wasDragging) {
+      persistRatio(ratioRef.current);
+    }
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
@@ -401,16 +423,16 @@ export function BrowserModeCanvas({
   const handleDividerKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key === "ArrowLeft" || event.key === "ArrowDown") {
       event.preventDefault();
-      applyRatio(ratio - SPLIT_RATIO_STEP);
+      persistRatio(ratio - SPLIT_RATIO_STEP);
     } else if (event.key === "ArrowRight" || event.key === "ArrowUp") {
       event.preventDefault();
-      applyRatio(ratio + SPLIT_RATIO_STEP);
+      persistRatio(ratio + SPLIT_RATIO_STEP);
     } else if (event.key === "Home") {
       event.preventDefault();
-      applyRatio(MIN_SPLIT_RATIO);
+      persistRatio(MIN_SPLIT_RATIO);
     } else if (event.key === "End") {
       event.preventDefault();
-      applyRatio(MAX_SPLIT_RATIO);
+      persistRatio(MAX_SPLIT_RATIO);
     }
   };
 

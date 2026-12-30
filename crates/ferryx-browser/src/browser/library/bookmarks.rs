@@ -12,6 +12,7 @@
 //! Import lane contract: [`BookmarkStore::import`] takes plain [`ImportedBookmark`] values (title,
 //! url, folder path) and creates the folders by name under the chosen root.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -140,6 +141,10 @@ pub enum LoadOutcome {
 pub struct BookmarkStore {
     path: PathBuf,
     tree: BookmarkTree,
+    /// Tracks whether `self.path` on disk is known to contain a valid bookmark tree written or
+    /// verified by this store, so `save()` can rotate it to `.bak` via atomic `rename` without
+    /// re-reading and re-parsing the entire file on every mutation.
+    on_disk_good: bool,
 }
 
 fn now_ms() -> i64 {
@@ -209,7 +214,15 @@ impl BookmarkStore {
         };
         let mut tree = tree;
         tree.migrate();
-        (Self { path, tree }, outcome)
+        let on_disk_good = outcome == LoadOutcome::Loaded;
+        (
+            Self {
+                path,
+                tree,
+                on_disk_good,
+            },
+            outcome,
+        )
     }
 
     /// Replaces the whole tree (sync applies a merged tree this way). Call [`Self::save`] after.
@@ -221,7 +234,9 @@ impl BookmarkStore {
         &self.tree
     }
 
-    /// Atomic save: temp file + rename, with the previous good file kept as the backup.
+    /// Atomic save: temp file + rename, with the previous good file rotated into the backup via
+    /// atomic rename (avoiding re-reading, re-parsing, and copying the existing file on every
+    /// mutation).
     pub fn save(&mut self) -> Result<(), BookmarkError> {
         self.tree.version = STORE_VERSION;
         let cutoff = now_ms().saturating_sub(TOMBSTONE_RETENTION_MS);
@@ -234,15 +249,20 @@ impl BookmarkStore {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
         std::fs::create_dir_all(&parent)?;
-        let bytes = serde_json::to_vec_pretty(&self.tree)?;
+        let bytes = serde_json::to_vec(&self.tree)?;
         let mut temp = tempfile::NamedTempFile::new_in(&parent)?;
         std::io::Write::write_all(&mut temp, &bytes)?;
         temp.as_file().sync_all()?;
-        if read_tree(&self.path).is_some() {
-            std::fs::copy(&self.path, backup_path(&self.path))?;
+        if self.on_disk_good {
+            match std::fs::rename(&self.path, backup_path(&self.path)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(BookmarkError::Io(error)),
+            }
         }
         temp.persist(&self.path)
             .map_err(|error| BookmarkError::Io(error.error))?;
+        self.on_disk_good = true;
         Ok(())
     }
 
@@ -558,6 +578,32 @@ impl BookmarkStore {
                 "unknown bookmark root: {root}"
             )));
         }
+        let mut folder_by_parent_name: HashMap<(String, String), String> =
+            HashMap::with_capacity(self.tree.folders.len());
+        let mut next_pos: HashMap<String, u32> =
+            HashMap::with_capacity(self.tree.folders.len() + 2);
+        for folder in &self.tree.folders {
+            folder_by_parent_name
+                .entry((folder.parent_id.clone(), folder.name.clone()))
+                .or_insert_with(|| folder.id.clone());
+            let next = folder.position.saturating_add(1);
+            next_pos
+                .entry(folder.parent_id.clone())
+                .and_modify(|pos| *pos = (*pos).max(next))
+                .or_insert(next);
+        }
+        let mut seen_urls: HashSet<(String, String)> =
+            HashSet::with_capacity(self.tree.bookmarks.len() + entries.len());
+        for mark in &self.tree.bookmarks {
+            seen_urls.insert((mark.parent_id.clone(), mark.url.clone()));
+            let next = mark.position.saturating_add(1);
+            next_pos
+                .entry(mark.parent_id.clone())
+                .and_modify(|pos| *pos = (*pos).max(next))
+                .or_insert(next);
+        }
+        self.tree.bookmarks.reserve(entries.len());
+
         let mut added = 0;
         for entry in entries {
             let mut parent = root.to_string();
@@ -567,29 +613,53 @@ impl BookmarkStore {
                 .map(|name| name.trim())
                 .filter(|name| !name.is_empty())
             {
-                let existing = self
-                    .tree
-                    .folders
-                    .iter()
-                    .find(|f| f.parent_id == parent && f.name == name)
-                    .map(|f| f.id.clone());
-                parent = match existing {
-                    Some(id) => id,
-                    None => self.create_folder(name, &parent)?.id,
-                };
+                let key = (parent.clone(), name.to_string());
+                if let Some(existing_id) = folder_by_parent_name.get(&key) {
+                    parent = existing_id.clone();
+                } else {
+                    let now = now_ms();
+                    let pos_entry = next_pos.entry(parent.clone()).or_insert(0);
+                    let position = *pos_entry;
+                    *pos_entry = pos_entry.saturating_add(1);
+                    let id = uuid::Uuid::new_v4().to_string();
+                    self.tree.folders.push(BookmarkFolder {
+                        id: id.clone(),
+                        name: name.to_string(),
+                        parent_id: parent,
+                        position,
+                        created_at: now,
+                        updated_at: now,
+                        device_id: String::new(),
+                    });
+                    folder_by_parent_name.insert(key, id.clone());
+                    parent = id;
+                }
             }
             let Ok(url) = validate_url(&entry.url) else {
                 continue;
             };
-            if self
-                .tree
-                .bookmarks
-                .iter()
-                .any(|b| b.parent_id == parent && b.url == url)
-            {
+            if !seen_urls.insert((parent.clone(), url.clone())) {
                 continue;
             }
-            self.add_bookmark(&entry.title, &url, &parent)?;
+            let title = entry.title.trim();
+            let now = now_ms();
+            let pos_entry = next_pos.entry(parent.clone()).or_insert(0);
+            let position = *pos_entry;
+            *pos_entry = pos_entry.saturating_add(1);
+            self.tree.bookmarks.push(Bookmark {
+                id: uuid::Uuid::new_v4().to_string(),
+                title: if title.is_empty() {
+                    url.clone()
+                } else {
+                    title.to_string()
+                },
+                url,
+                parent_id: parent,
+                position,
+                created_at: now,
+                updated_at: now,
+                device_id: String::new(),
+            });
             added += 1;
         }
         Ok(added)

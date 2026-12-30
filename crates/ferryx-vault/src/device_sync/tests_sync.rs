@@ -1549,3 +1549,207 @@ fn merging_more_than_sixteen_concurrent_heads_audits_item_heads_capped() {
     );
     audit_a.verify().unwrap();
 }
+
+#[test]
+fn rekey_clears_all_relayed_signatures_atomically_and_preserves_other_meta() {
+    let owner = fixture("rekey-sig-owner");
+    let peer = fixture("rekey-sig-peer");
+    let home_owner = owner.root.path().join("home");
+    let home_peer = peer.root.path().join("home");
+    let recipients = [owner.identity.recipient(), peer.identity.recipient()];
+
+    let mut store_owner = Store::open(&home_owner, &owner.identity, &recipients).unwrap();
+    let mut store_peer = Store::open(&home_peer, &peer.identity, &recipients).unwrap();
+    enroll_peer(&mut store_owner, &owner, "owner");
+    enroll_peer(&mut store_owner, &peer, "peer");
+    enroll_peer(&mut store_peer, &owner, "owner");
+    enroll_peer(&mut store_peer, &peer, "peer");
+
+    let live_id = ItemId::new();
+    let del_id = ItemId::new();
+    store_peer
+        .add(&new_item_with_id(live_id.clone(), "live", "s1"))
+        .unwrap();
+    store_peer
+        .add(&new_item_with_id(del_id.clone(), "deleted", "s2"))
+        .unwrap();
+    store_peer.delete(&del_id).unwrap();
+
+    let batches = build_sync_batches(&home_peer, &mut store_peer, &peer.identity).unwrap();
+    for batch in &batches {
+        apply_sync_batch(&home_owner, &mut store_owner, &owner.device_id(), batch).unwrap();
+    }
+
+    assert!(store_owner
+        .get_meta(&record_signature_key(&live_id.to_string()))
+        .unwrap()
+        .is_some());
+    assert!(store_owner
+        .get_meta(&record_signature_key(&del_id.to_string()))
+        .unwrap()
+        .is_some());
+
+    {
+        let lock = crate::store_lock::acquire(&home_owner).unwrap();
+        rekey_store_to_active_devices_with_lock(&mut store_owner, &owner.identity, &lock).unwrap();
+    }
+
+    assert!(
+        store_owner
+            .get_meta(&record_signature_key(&live_id.to_string()))
+            .unwrap()
+            .is_none(),
+        "live item relayed signature must be removed atomically on rekey"
+    );
+    assert!(
+        store_owner
+            .get_meta(&record_signature_key(&del_id.to_string()))
+            .unwrap()
+            .is_none(),
+        "tombstone relayed signature must be removed atomically on rekey"
+    );
+    assert!(
+        store_owner
+            .get_meta("vault.sync_item_ids")
+            .unwrap()
+            .is_some(),
+        "unrelated sync meta keys must be preserved across signature wipe"
+    );
+
+    let re_exported = build_sync_batches(&home_owner, &mut store_owner, &owner.identity).unwrap();
+    let exported_items: Vec<&SyncItemRecord> =
+        re_exported.iter().flat_map(|b| b.items.iter()).collect();
+    assert_eq!(exported_items.len(), 2);
+    for rec in exported_items {
+        assert_eq!(
+            rec.writer_device_id,
+            owner.device_id(),
+            "post-rekey export must re-sign under owner"
+        );
+    }
+}
+
+#[test]
+fn apply_sync_batch_with_preloaded_parked_ids_handles_empty_and_mixed_parked_live() {
+    let owner = fixture("parked-preload-owner");
+    let peer = fixture("parked-preload-peer");
+    let home_owner = owner.root.path().join("home");
+    let home_peer = peer.root.path().join("home");
+    let shared_recipients = [owner.identity.recipient(), peer.identity.recipient()];
+
+    let mut store_owner = Store::open(&home_owner, &owner.identity, &shared_recipients).unwrap();
+    enroll_peer(&mut store_owner, &owner, "owner");
+    enroll_peer(&mut store_owner, &peer, "peer");
+
+    // 1) Empty parked_ids fast path: apply 25 live records from peer.
+    let mut store_peer_shared =
+        Store::open(&home_peer, &peer.identity, &shared_recipients).unwrap();
+    enroll_peer(&mut store_peer_shared, &owner, "owner");
+    enroll_peer(&mut store_peer_shared, &peer, "peer");
+    for idx in 0..25_usize {
+        store_peer_shared
+            .add(&new_item(&format!("item-{idx}"), &format!("secret-{idx}")))
+            .unwrap();
+    }
+    let live_batches =
+        build_sync_batches(&home_peer, &mut store_peer_shared, &peer.identity).unwrap();
+    let mut total_written = 0;
+    for batch in &live_batches {
+        total_written += apply_sync_batch(&home_owner, &mut store_owner, &owner.device_id(), batch)
+            .unwrap()
+            .written;
+    }
+    assert_eq!(total_written, 25);
+    assert!(parked_item_ids(&store_owner).unwrap().is_empty());
+
+    // 2) Inject an undecryptable parked record (sealed only to peer).
+    let home_peer_only = peer.root.path().join("home-peer-only");
+    let mut store_peer_only = Store::open(
+        &home_peer_only,
+        &peer.identity,
+        &[peer.identity.recipient()],
+    )
+    .unwrap();
+    enroll_peer(&mut store_peer_only, &peer, "peer");
+    let parked_id = ItemId::new();
+    store_peer_only
+        .add(&new_item_with_id(parked_id.clone(), "pre-join", "hidden"))
+        .unwrap();
+    let parked_batches =
+        build_sync_batches(&home_peer_only, &mut store_peer_only, &peer.identity).unwrap();
+    for batch in &parked_batches {
+        apply_sync_batch(&home_owner, &mut store_owner, &owner.device_id(), batch).unwrap();
+    }
+    assert!(parked_item_ids(&store_owner)
+        .unwrap()
+        .contains(&parked_id.to_string()));
+
+    // 3) Re-seal that item to both devices at a higher version and apply alongside a new item.
+    store_peer_shared
+        .add(&new_item_with_id(parked_id.clone(), "re-sealed", "visible"))
+        .unwrap();
+    store_peer_shared
+        .update(&new_item_with_id(
+            parked_id.clone(),
+            "re-sealed-v2",
+            "visible-v2",
+        ))
+        .unwrap();
+    let mixed_batches =
+        build_sync_batches(&home_peer, &mut store_peer_shared, &peer.identity).unwrap();
+    for batch in &mixed_batches {
+        apply_sync_batch(&home_owner, &mut store_owner, &owner.device_id(), batch).unwrap();
+    }
+    assert!(
+        !parked_item_ids(&store_owner)
+            .unwrap()
+            .contains(&parked_id.to_string()),
+        "superseded parked item must be cleared when a decryptable update arrives"
+    );
+    assert_eq!(
+        store_owner
+            .get(&parked_id)
+            .unwrap()
+            .item
+            .secret
+            .expose_secret(),
+        "visible-v2"
+    );
+}
+
+#[test]
+#[ignore = "10WH benchmark"]
+fn bench_rekey_clear_signatures_and_batch_apply() {
+    let owner = fixture("bench-owner");
+    let peer = fixture("bench-peer");
+    let home_owner = owner.root.path().join("home");
+    let home_peer = peer.root.path().join("home");
+    let recipients = [owner.identity.recipient(), peer.identity.recipient()];
+
+    let mut store_owner = Store::open(&home_owner, &owner.identity, &recipients).unwrap();
+    let mut store_peer = Store::open(&home_peer, &peer.identity, &recipients).unwrap();
+    enroll_peer(&mut store_owner, &owner, "owner");
+    enroll_peer(&mut store_owner, &peer, "peer");
+    enroll_peer(&mut store_peer, &owner, "owner");
+    enroll_peer(&mut store_peer, &peer, "peer");
+
+    for idx in 0..200_usize {
+        store_peer
+            .add(&new_item(&format!("bench-{idx}"), &format!("val-{idx}")))
+            .unwrap();
+    }
+    let batches = build_sync_batches(&home_peer, &mut store_peer, &peer.identity).unwrap();
+
+    let t_apply = std::time::Instant::now();
+    for batch in &batches {
+        apply_sync_batch(&home_owner, &mut store_owner, &owner.device_id(), batch).unwrap();
+    }
+    let apply_ms = t_apply.elapsed().as_secs_f64() * 1000.0;
+    println!("10WH_BENCH vault.win4.apply_sync_batch_200 total_ms={apply_ms:.2}");
+
+    let lock = crate::store_lock::acquire(&home_owner).unwrap();
+    let t_clear = std::time::Instant::now();
+    clear_all_record_signatures(&mut store_owner, &lock).unwrap();
+    let clear_ms = t_clear.elapsed().as_secs_f64() * 1000.0;
+    println!("10WH_BENCH vault.win2.clear_all_record_signatures_200 total_ms={clear_ms:.2}");
+}
