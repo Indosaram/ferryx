@@ -1573,14 +1573,15 @@ async fn settle_abandoned_runs(pool: &SqlitePool, run_ids: &[String]) -> Result<
     let mut tx = pool.begin_write().await?;
     let now = Utc::now();
     let mut settled = Vec::new();
+    let mut interrupted_jobs = Vec::new();
     for run_id in run_ids {
-        let row: Option<(String, Option<i64>)> = sqlx::query_as(
-            "SELECT job_id, owner_pid FROM cron_runs WHERE id = ? AND status = 'running'",
+        let row: Option<(String, Option<i64>, Option<String>)> = sqlx::query_as(
+            "SELECT job_id, owner_pid, unstarted_occurrence FROM cron_runs WHERE id = ? AND status = 'running'",
         )
         .bind(run_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((job_id, owner_pid)) = row else {
+        let Some((job_id, owner_pid, unstarted_occurrence)) = row else {
             continue;
         };
         let owner = owner_pid.and_then(|pid| u32::try_from(pid).ok());
@@ -1590,10 +1591,22 @@ async fn settle_abandoned_runs(pool: &SqlitePool, run_ids: &[String]) -> Result<
         if fail_run_and_reschedule(&mut tx, run_id, &job_id, None, INTERRUPTED_ERROR, now).await? {
             tracing::warn!(%job_id, %run_id, "cron run was abandoned; settled and rescheduled");
             settled.push(run_id.clone());
+            // Only notify the owner for jobs that had actually started running; an unstarted
+            // claim is rolled back and due again immediately (restore_unstarted_claims).
+            if unstarted_occurrence.is_none() {
+                interrupted_jobs.push(job_id);
+            }
         }
     }
     tx.commit().await?;
     stop_recovered_panes(pool, &settled).await?;
+    for job_id in interrupted_jobs {
+        if let Err(error) =
+            escalate_incident(pool, &job_id, "interrupted", INTERRUPTED_ERROR, now).await
+        {
+            tracing::warn!(%job_id, %error, "could not notify owner of interrupted cron run");
+        }
+    }
     // The scheduler may be asleep until these rows' leases end.
     poke_scheduler();
     Ok(())
@@ -5146,6 +5159,25 @@ mod tests {
         assert_eq!(run_row(&pool, &second).await.0, "rolled_back");
         assert_eq!(run_row(&pool, "live").await.0, "failed");
         assert_eq!(job_row(&pool, "job").await, (1, Some(now.to_rfc3339())));
+
+        // Started runs cut off by shutdown/upgrade notify the owner; unstarted claims do not.
+        let started_notice: Option<(String, String)> =
+            sqlx::query_as("SELECT status, reason FROM inbox_decisions WHERE item_id = ?")
+                .bind(cron_owner_item_id("running"))
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            started_notice,
+            Some(("open".to_string(), "interrupted".to_string()))
+        );
+        let unstarted_notice: Option<String> =
+            sqlx::query_scalar("SELECT status FROM inbox_decisions WHERE item_id = ?")
+                .bind(cron_owner_item_id("job"))
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert_eq!(unstarted_notice, None);
     }
 
     /// A job that another scheduler claimed again is not made due beside that run.

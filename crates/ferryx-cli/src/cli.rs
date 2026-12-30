@@ -4957,9 +4957,26 @@ pub fn restart_service(runtime: &tokio::runtime::Runtime) -> Result<ServiceRepor
                     )
                     .is_some() =>
                 {
-                    runtime.block_on(tokio::time::sleep(HANDOVER_BUSY_RETRY_DELAYS[retries]));
+                    let delay = HANDOVER_BUSY_RETRY_DELAYS[retries];
+                    eprintln!(
+                        "Update deferred ({code}): active daemon work is still finishing; retrying in {}s (attempt {}/{})...",
+                        delay.as_secs(),
+                        retries + 1,
+                        HANDOVER_BUSY_RETRY_DELAYS.len()
+                    );
+                    runtime.block_on(tokio::time::sleep(delay));
                     retries += 1;
                     continue;
+                }
+                Err(HandoverResult::Aborted(code))
+                    if code == crate::daemon::handover::HANDOVER_BUSY =>
+                {
+                    Err(UpCliError::other(
+                        SERVICE_RESTART_ABORTED,
+                        format!(
+                            "daemon handover deferred ({code}): active work is still finishing; previous daemon (pid {previous_pid}) kept serving"
+                        ),
+                    ))
                 }
                 Err(HandoverResult::Aborted(code)) => Err(UpCliError::other(
                     SERVICE_RESTART_ABORTED,

@@ -1154,6 +1154,7 @@ pub mod backend {
     fn register_unit_for_login(base: &str, name: &str, path: &Path, staged: &Path) -> Result<bool> {
         let rewritten = supervisor_linux::register_for_login(base, name, path, staged)?;
         if let Some(unit_dir) = path.parent() {
+            supervisor_linux::retire_older_generations(base, name, unit_dir);
             collect_runtime_garbage(unit_dir);
             prune_stale_generations(base, name, unit_dir);
         }
