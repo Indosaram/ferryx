@@ -1013,7 +1013,6 @@ pub fn read_conversation(
                                 .front()
                                 .is_some_and(|first| keep_from >= first.ordinal);
                         if covers_page {
-                            cached.last_used = next_seq;
                             let page: Vec<ConversationMessage> = if limit == 0 {
                                 Vec::new()
                             } else {
@@ -1023,6 +1022,7 @@ pub fn read_conversation(
                                     .cloned()
                                     .collect()
                             };
+                            cached.last_used = next_seq;
                             return Ok((page, 0));
                         }
                     }
