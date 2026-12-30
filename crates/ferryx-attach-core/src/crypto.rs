@@ -209,12 +209,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SecureStream<S> {
         if plaintext.len() > MAX_ATTACH_PLAINTEXT {
             return Err(AttachError::FrameTooLarge(plaintext.len()));
         }
-        let mut buffer = vec![0u8; plaintext.len() + 16];
+        let mut framed = vec![0u8; 4 + plaintext.len() + 16];
         let written = self
             .transport
-            .write_message(plaintext, &mut buffer)
+            .write_message(plaintext, &mut framed[4..])
             .map_err(|error| AttachError::DecryptFailed(error.to_string()))?;
-        write_frame(&mut self.inner, &buffer[..written]).await
+        if written > MAX_ATTACH_FRAME {
+            return Err(AttachError::FrameTooLarge(written));
+        }
+        framed[..4].copy_from_slice(&(written as u32).to_be_bytes());
+        self.inner
+            .write_all(&framed[..4 + written])
+            .await
+            .map_err(|_| AttachError::StreamClosed)?;
+        self.inner
+            .flush()
+            .await
+            .map_err(|_| AttachError::StreamClosed)?;
+        Ok(())
     }
 
     pub async fn recv_frame(&mut self) -> Result<Vec<u8>, AttachError> {
@@ -345,20 +357,33 @@ pub async fn write_frame<S: AsyncWrite + Unpin>(
     stream: &mut S,
     bytes: &[u8],
 ) -> Result<(), AttachError> {
+    let mut framed = Vec::with_capacity(4 + bytes.len());
+    write_frame_buffered(stream, bytes, &mut framed).await?;
+    stream
+        .flush()
+        .await
+        .map_err(|_| AttachError::StreamClosed)?;
+    Ok(())
+}
+
+/// Writes one length-prefixed frame using a caller-owned scratch buffer without flushing,
+/// allowing multiplexed writers to coalesce flushes across back-to-back queued frames.
+pub async fn write_frame_buffered<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    bytes: &[u8],
+    scratch: &mut Vec<u8>,
+) -> Result<(), AttachError> {
     if bytes.len() > MAX_ATTACH_FRAME {
         return Err(AttachError::FrameTooLarge(bytes.len()));
     }
     // One buffer -> one WebSocket message on the byte-stream adapters; 4 + MAX_ATTACH_FRAME
     // stays under the relay's 64 KiB per-message cap. Readers reassemble the byte stream.
-    let mut framed = Vec::with_capacity(4 + bytes.len());
-    framed.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-    framed.extend_from_slice(bytes);
+    scratch.clear();
+    scratch.reserve(4 + bytes.len());
+    scratch.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    scratch.extend_from_slice(bytes);
     stream
-        .write_all(&framed)
-        .await
-        .map_err(|_| AttachError::StreamClosed)?;
-    stream
-        .flush()
+        .write_all(scratch)
         .await
         .map_err(|_| AttachError::StreamClosed)?;
     Ok(())

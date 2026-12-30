@@ -71,6 +71,19 @@ const EXPIRED_TOKEN_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
 /// Budget key for in-process callers that have no network peer.
 const LOCAL_PAIRING_SOURCE: &str = "local";
 const LAST_SEEN_PERSIST_INTERVAL: Duration = Duration::from_secs(60);
+/// TTL for skipping `spawn_blocking` + `stat()` on `AuthManager::validate_token_async`.
+const FINGERPRINT_CHECK_TTL_MS: u64 = 250;
+
+static AUTH_MONOTONIC_EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+/// Bumped whenever any `AuthManager` in this process writes the auth store or revocation
+/// journal, so sibling instances sharing a path observe in-process revocations immediately.
+static AUTH_STORE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn monotonic_now_ms() -> u64 {
+    // Start well above 0 so 0 is strictly reserved for "never checked / invalidated" and
+    // backdating past FINGERPRINT_CHECK_TTL_MS in freshly spawned test processes never clamps.
+    (AUTH_MONOTONIC_EPOCH.elapsed().as_millis() as u64).saturating_add(1_000_000)
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(from = "PersistedPairingCode")]
@@ -449,6 +462,10 @@ pub struct AuthManager {
     persistence_path: Option<PathBuf>,
     loaded_fingerprint: Arc<RwLock<Option<FileFingerprint>>>,
     last_persisted_at: Arc<RwLock<Instant>>,
+    /// Monotonic ms timestamp (+1) of the last verified on-disk fingerprint (`0` = invalidated).
+    last_fingerprint_check_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// `AUTH_STORE_GENERATION` observed at `last_fingerprint_check_ms`.
+    last_fingerprint_gen: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(test)]
     reload_count: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
@@ -511,6 +528,8 @@ impl AuthManager {
             persistence_path,
             loaded_fingerprint: Arc::new(RwLock::new(loaded_fingerprint)),
             last_persisted_at: Arc::new(RwLock::new(Instant::now())),
+            last_fingerprint_check_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_fingerprint_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             reload_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
@@ -536,6 +555,19 @@ impl AuthManager {
     pub fn set_test_clock(&self, unix_secs: u64) {
         self.clock
             .store(unix_secs, std::sync::atomic::Ordering::SeqCst);
+        self.invalidate_fingerprint_ttl();
+    }
+
+    fn invalidate_fingerprint_ttl(&self) {
+        self.last_fingerprint_check_ms
+            .store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    fn record_fingerprint_checked(&self, gen: u64) {
+        self.last_fingerprint_gen
+            .store(gen, std::sync::atomic::Ordering::Release);
+        self.last_fingerprint_check_ms
+            .store(monotonic_now_ms(), std::sync::atomic::Ordering::Release);
     }
 
     /// Generates a new Machine Token authenticating this daemon's reverse
@@ -875,10 +907,48 @@ impl AuthManager {
         Ok((token, info))
     }
 
+    fn validate_token_in_memory(&self, token: &str) -> Option<Result<DeviceInfo, AuthError>> {
+        let tokens = self.tokens.read();
+        let Some(device_id) = tokens.get(token) else {
+            return Some(Err(AuthError::Unauthorized));
+        };
+        let issued_at = self
+            .token_meta
+            .read()
+            .get(token)
+            .map(|meta| meta.issued_at)?;
+        let now = self.now();
+        if token_expired(issued_at, now) {
+            return Some(Err(AuthError::TokenExpired));
+        }
+        let devices = self.devices.read();
+        let Some(device) = devices.get(device_id) else {
+            return Some(Err(AuthError::Unauthorized));
+        };
+        if device.revoked || now.saturating_sub(device.last_seen_at) > DEVICE_IDLE_EXPIRY_SECS {
+            return Some(Err(AuthError::Unauthorized));
+        }
+        if now <= device.last_seen_at {
+            return Some(Ok(device.clone()));
+        }
+        let device_id = device_id.clone();
+        drop(devices);
+        drop(tokens);
+        let mut devices = self.devices.write();
+        let Some(device) = devices.get_mut(&device_id) else {
+            return Some(Err(AuthError::Unauthorized));
+        };
+        if now > device.last_seen_at {
+            device.last_seen_at = now;
+        }
+        Some(Ok(device.clone()))
+    }
+
     pub fn validate_token(&self, token: &str) -> Result<DeviceInfo, AuthError> {
         // Keep transactions from changing the maps during a fast validation.
         let validation = self.validation.read();
         let loaded = self.loaded_fingerprint.read();
+        let gen_before = AUTH_STORE_GENERATION.load(std::sync::atomic::Ordering::Acquire);
         let unchanged = match self.persistence_path.as_deref() {
             None => true,
             Some(path) => loaded.as_ref().is_some_and(|fingerprint| {
@@ -891,31 +961,13 @@ impl AuthManager {
             }),
         };
         if unchanged && self.last_persisted_at.read().elapsed() < LAST_SEEN_PERSIST_INTERVAL {
-            let tokens = self.tokens.read();
-            let device_id = tokens.get(token).ok_or(AuthError::Unauthorized)?;
-            let issued_at = self.token_meta.read().get(token).map(|meta| meta.issued_at);
-            if let Some(issued_at) = issued_at {
-                let now = self.now();
-                if token_expired(issued_at, now) {
-                    return Err(AuthError::TokenExpired);
-                }
-                let devices = self.devices.read();
-                let device = devices.get(device_id).ok_or(AuthError::Unauthorized)?;
-                if device.revoked
-                    || now.saturating_sub(device.last_seen_at) > DEVICE_IDLE_EXPIRY_SECS
-                {
-                    return Err(AuthError::Unauthorized);
-                }
-                if now <= device.last_seen_at {
-                    return Ok(device.clone());
-                }
-                drop(devices);
-                let mut devices = self.devices.write();
-                let device = devices.get_mut(device_id).ok_or(AuthError::Unauthorized)?;
-                if now > device.last_seen_at {
-                    device.last_seen_at = now;
-                }
-                return Ok(device.clone());
+            if self.persistence_path.is_some()
+                && gen_before == AUTH_STORE_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+            {
+                self.record_fingerprint_checked(gen_before);
+            }
+            if let Some(result) = self.validate_token_in_memory(token) {
+                return result;
             }
         }
         drop(loaded);
@@ -965,13 +1017,39 @@ impl AuthManager {
         Ok(result)
     }
 
-    /// Persistent validation includes filesystem metadata even on the fast path.
+    /// Validates a device bearer token asynchronously. Within the 250 ms fingerprint TTL (and
+    /// when no local/sibling store mutation occurred), validates directly in memory with zero
+    /// `spawn_blocking` hop and zero `stat()` syscalls.
     pub async fn validate_token_async(
         self: &Arc<Self>,
         token: &str,
     ) -> Result<DeviceInfo, AuthError> {
         if self.persistence_path.is_none() {
             return self.validate_token(token);
+        }
+        let checked_ms = self
+            .last_fingerprint_check_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        if checked_ms != 0
+            && monotonic_now_ms().saturating_sub(checked_ms) < FINGERPRINT_CHECK_TTL_MS
+            && self
+                .last_fingerprint_gen
+                .load(std::sync::atomic::Ordering::Acquire)
+                == AUTH_STORE_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+        {
+            let _validation = self.validation.read();
+            let fingerprint_valid = self
+                .loaded_fingerprint
+                .read()
+                .as_ref()
+                .is_some_and(FileFingerprint::reusable);
+            if fingerprint_valid
+                && self.last_persisted_at.read().elapsed() < LAST_SEEN_PERSIST_INTERVAL
+            {
+                if let Some(result) = self.validate_token_in_memory(token) {
+                    return result;
+                }
+            }
         }
         let manager = Arc::clone(self);
         let token = token.to_owned();
@@ -1226,6 +1304,8 @@ impl AuthManager {
             if let Some(path) = self.persistence_path.as_deref() {
                 // Fail-closed durable write: append to revocation journal first
                 append_revocation_journal(path, device_id)?;
+                AUTH_STORE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                self.invalidate_fingerprint_ttl();
                 // Atomically persist snapshot; if this fails, error is propagated and journal record remains
                 self.persist_durable()?;
                 // Once snapshot is durable, clear journal entry
@@ -1297,6 +1377,7 @@ impl AuthManager {
     #[cfg(test)]
     pub(crate) fn set_last_persisted_at(&self, instant: Instant) {
         *self.last_persisted_at.write() = instant;
+        self.invalidate_fingerprint_ttl();
     }
 
     /// Test-only hook: sets a device's permission without the machine-grant rule, modelling a
@@ -1333,6 +1414,7 @@ impl AuthManager {
         let guard = self.transaction.lock();
         let validation = self.validation.write();
         *self.loaded_fingerprint.write() = None;
+        self.invalidate_fingerprint_ttl();
         let (file, reloaded_fingerprint) = if let Some(path) = self.persistence_path.as_deref() {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| {
@@ -1419,6 +1501,8 @@ impl AuthManager {
         })?;
         *self.loaded_fingerprint.write() = FileFingerprint::read(path).ok();
         *self.last_persisted_at.write() = Instant::now();
+        AUTH_STORE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.invalidate_fingerprint_ttl();
         Ok(())
     }
 
@@ -3195,6 +3279,110 @@ mod persistence_tests {
         assert_eq!(
             reopened.validate_token(&token).unwrap().permission,
             DevicePermission::View
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_token_async_uses_ttl_fast_path_and_invalidates_immediately_on_local_revoke() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-auth.json");
+        let manager = Arc::new(AuthManager::with_persistence(Some(path.clone())));
+        let code = manager.issue_mirror_test_grant(DevicePermission::Control);
+        let (token, device) = manager.exchange_pairing_code(&code, "Phone").unwrap();
+
+        // Warm the fingerprint TTL with the first async validation.
+        assert_eq!(
+            manager.validate_token_async(&token).await.unwrap().id,
+            device.id
+        );
+        let reloads_after_warm = manager
+            .reload_count
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let checked_before = manager
+            .last_fingerprint_check_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        assert_ne!(checked_before, 0, "first async check must arm the TTL");
+
+        // Subsequent calls within 250 ms hit the in-memory fast path (no reload, timestamp unchanged).
+        for _ in 0..32 {
+            assert_eq!(
+                manager.validate_token_async(&token).await.unwrap().id,
+                device.id
+            );
+        }
+        assert_eq!(
+            manager
+                .reload_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            reloads_after_warm
+        );
+        assert_eq!(
+            manager
+                .last_fingerprint_check_ms
+                .load(std::sync::atomic::Ordering::Acquire),
+            checked_before
+        );
+
+        // Local revocation must invalidate the TTL immediately (0 ms wait).
+        assert!(manager.revoke_device(&device.id).unwrap());
+        assert_eq!(
+            manager
+                .last_fingerprint_check_ms
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+        assert!(matches!(
+            manager.validate_token_async(&token).await,
+            Err(AuthError::Unauthorized)
+        ));
+    }
+
+    #[tokio::test]
+    async fn validate_token_async_observes_external_disk_change_after_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-auth.json");
+        let manager = Arc::new(AuthManager::with_persistence(Some(path.clone())));
+        let code = manager.issue_mirror_test_grant(DevicePermission::Control);
+        let (token, _device) = manager.exchange_pairing_code(&code, "Phone").unwrap();
+
+        assert!(manager.validate_token_async(&token).await.is_ok());
+
+        // Simulate an out-of-process overwrite that wipes all devices without bumping our
+        // in-process generation counter, then backdate the TTL stamp past 250 ms.
+        std::fs::write(&path, br#"{"devices":{},"tokens":{}}"#).unwrap();
+        let expired = monotonic_now_ms().saturating_sub(FINGERPRINT_CHECK_TTL_MS + 10);
+        manager
+            .last_fingerprint_check_ms
+            .store(expired.max(1), std::sync::atomic::Ordering::Release);
+
+        assert!(matches!(
+            manager.validate_token_async(&token).await,
+            Err(AuthError::Unauthorized)
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_validate_token_async_10wh() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-auth.json");
+        let manager = Arc::new(AuthManager::with_persistence(Some(path)));
+        let code = manager.issue_mirror_test_grant(DevicePermission::Control);
+        let (token, _device) = manager.exchange_pairing_code(&code, "Phone").unwrap();
+
+        // Warm TTL.
+        assert!(manager.validate_token_async(&token).await.is_ok());
+
+        let iters = 10_000u32;
+        let started = Instant::now();
+        for _ in 0..iters {
+            let _ = manager.validate_token_async(&token).await.unwrap();
+        }
+        let elapsed = started.elapsed();
+        println!(
+            "10WH_BENCH ferryx-remote-core::validate_token_async iters={iters} total_ms={:.2} ns_per_call={:.1}",
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1_000_000_000.0 / f64::from(iters)
         );
     }
 }

@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -180,8 +181,22 @@ pub fn visit_archive(
     limit: u64,
     mut visit: impl FnMut(&str, &mut dyn Read) -> std::result::Result<(), CheckpointError>,
 ) -> std::result::Result<(), CheckpointError> {
+    visit_archive_reader(bytes, limit, |name, entry| {
+        visit(name, entry)?;
+        Ok(ControlFlow::Continue(()))
+    })
+}
+
+/// Streams a zstd-compressed tar archive from `reader` with a decompressed byte bound of `limit`.
+/// Returning `ControlFlow::Break(())` from `visit` stops reading immediately without decompressing
+/// the remaining entries.
+pub fn visit_archive_reader<R: Read>(
+    reader: R,
+    limit: u64,
+    mut visit: impl FnMut(&str, &mut dyn Read) -> std::result::Result<ControlFlow<()>, CheckpointError>,
+) -> std::result::Result<(), CheckpointError> {
     let exceeded = Rc::new(Cell::new(false));
-    let result = visit_entries(bytes, limit, &exceeded, &mut visit);
+    let result = visit_entries_reader(reader, limit, &exceeded, &mut visit);
     if exceeded.get() {
         return Err(CheckpointError::TooLarge {
             bytes: limit.saturating_add(1),
@@ -191,13 +206,16 @@ pub fn visit_archive(
     result
 }
 
-fn visit_entries(
-    bytes: &[u8],
+fn visit_entries_reader<R: Read>(
+    reader: R,
     limit: u64,
     exceeded: &Rc<Cell<bool>>,
-    visit: &mut dyn FnMut(&str, &mut dyn Read) -> std::result::Result<(), CheckpointError>,
+    visit: &mut dyn FnMut(
+        &str,
+        &mut dyn Read,
+    ) -> std::result::Result<ControlFlow<()>, CheckpointError>,
 ) -> std::result::Result<(), CheckpointError> {
-    let decoder = zstd::stream::read::Decoder::new(bytes)?;
+    let decoder = zstd::stream::read::Decoder::new(reader)?;
     let mut archive = tar::Archive::new(BoundedReader {
         inner: decoder,
         left: limit,
@@ -206,7 +224,9 @@ fn visit_entries(
     for entry in archive.entries()? {
         let mut entry = entry?;
         let name = entry.path()?.to_string_lossy().into_owned();
-        visit(&name, &mut entry)?;
+        if visit(&name, &mut entry)?.is_break() {
+            break;
+        }
     }
     Ok(())
 }

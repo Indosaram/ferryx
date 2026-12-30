@@ -106,6 +106,13 @@ pub struct CapturedFrame {
     pub presentation_time_ns: u128,
 }
 
+impl Drop for CapturedFrame {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.bgra);
+        crate::buffer_pool::bgra_buffer_pool().recycle(buf);
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum CaptureError {
     #[error("capture cancelled")]
@@ -219,6 +226,16 @@ struct CaptureState {
     active: Option<ActiveCapture>,
     result: Option<Result<CapturedFrame, CaptureError>>,
     cached_buffer: Option<CachedBuffer>,
+    /// When enabled, uses `copy_with_damage` on v2+ compositors after the first
+    /// frame so static desktops avoid redundant captures.
+    use_damage: bool,
+    /// Forces the next capture request to use immediate `copy` (first frame,
+    /// keepalive refresh, or keyframe wakeup).
+    force_immediate: bool,
+    has_completed_frame: bool,
+    /// Monotonic tag attached to each `ZwlrScreencopyFrameV1` proxy so events
+    /// from a cancelled `copy_with_damage` frame are ignored cleanly.
+    current_request_id: u64,
 }
 
 impl CaptureState {
@@ -304,9 +321,17 @@ impl CaptureState {
         }
 
         let cached = self.cached_buffer.as_ref().unwrap();
-        // Use `copy` to guarantee immediate frame presentation at target cadence
-        // without blocking indefinitely on compositor damage events.
-        frame.copy(&cached.buffer);
+        let use_damage = self.use_damage
+            && !self.force_immediate
+            && self.has_completed_frame
+            && is_cached_valid
+            && frame.version() >= 2;
+        self.force_immediate = false;
+        if use_damage {
+            frame.copy_with_damage(&cached.buffer);
+        } else {
+            frame.copy(&cached.buffer);
+        }
         self.active = Some(ActiveCapture {
             description,
             damage: Vec::new(),
@@ -325,6 +350,7 @@ impl CaptureState {
             .active
             .take()
             .ok_or(CaptureError::InvalidBuffer("ready arrived before copy"))?;
+        self.has_completed_frame = true;
         let cached = self
             .cached_buffer
             .as_ref()
@@ -340,7 +366,7 @@ impl CaptureState {
             .ok_or(CaptureError::InvalidBuffer(
                 "shm mapping is smaller than frame",
             ))?;
-        let mut bgra = Vec::with_capacity(total_bytes);
+        let mut bgra = crate::buffer_pool::bgra_buffer_pool().checkout(total_bytes);
 
         if !active.y_inverted && stride == row_bytes {
             bgra.extend_from_slice(source);
@@ -354,13 +380,6 @@ impl CaptureState {
                 let source_start = source_y * stride;
                 bgra.extend_from_slice(&source[source_start..source_start + row_bytes]);
             }
-        }
-
-        // XRGB8888 has an unused high byte. Making it opaque also gives callers
-        // one stable BGRA contract for both ARGB8888 and XRGB8888.
-        let (_, u32_slice, _) = unsafe { bgra.align_to_mut::<u32>() };
-        for pixel in u32_slice {
-            *pixel |= 0xFF00_0000;
         }
 
         if active.y_inverted {
@@ -391,6 +410,7 @@ pub struct LinuxCapture {
     config: CaptureConfig,
     selected_output: OutputInfo,
     request_pending: bool,
+    pending_frame: Option<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1>,
 }
 
 impl LinuxCapture {
@@ -450,6 +470,10 @@ impl LinuxCapture {
             active: None,
             result: None,
             cached_buffer: None,
+            use_damage: false,
+            force_immediate: true,
+            has_completed_frame: false,
+            current_request_id: 0,
         };
         // First roundtrip discovers globals; the second receives wl_output
         // metadata, including the connector name on wl_output v4.
@@ -484,11 +508,34 @@ impl LinuxCapture {
             config,
             selected_output,
             request_pending: false,
+            pending_frame: None,
         })
     }
 
     pub fn output_info(&self) -> &OutputInfo {
         &self.selected_output
+    }
+
+    /// Enables or disables `copy_with_damage` on compositors supporting
+    /// `zwlr_screencopy_frame_v1` v2+. Disabled by default so one-shot callers
+    /// (`capture_frame`) always receive immediate frames.
+    pub fn set_use_damage(&mut self, enabled: bool) {
+        self.state.use_damage = enabled;
+    }
+
+    /// Cancels any waiting `copy_with_damage` request and forces the next
+    /// `capture_frame_cancellable` call to issue an immediate `copy` (used for
+    /// 2 Hz static-desktop keepalive and keyframe wakeups).
+    pub fn request_immediate_frame(&mut self) {
+        if let Some(frame) = self.pending_frame.take() {
+            frame.destroy();
+        }
+        self.request_pending = false;
+        self.state.active = None;
+        self.state.offered_buffer = None;
+        self.state.result = None;
+        self.state.current_request_id = self.state.current_request_id.wrapping_add(1);
+        self.state.force_immediate = true;
     }
 
     pub fn capture_frame(&mut self) -> Result<CapturedFrame, CaptureError> {
@@ -530,7 +577,9 @@ impl LinuxCapture {
                 .ok_or_else(|| CaptureError::OutputNotFound(self.config.output_name.clone()))?;
             let qh = self.event_queue.handle();
             let overlay_cursor = i32::from(self.config.overlay_cursor);
-            if let Some(region) = self.config.region {
+            self.state.current_request_id = self.state.current_request_id.wrapping_add(1);
+            let request_id = self.state.current_request_id;
+            let frame = if let Some(region) = self.config.region {
                 if region.width <= 0 || region.height <= 0 {
                     return Err(CaptureError::InvalidBuffer("capture region is empty"));
                 }
@@ -542,12 +591,13 @@ impl LinuxCapture {
                     region.width,
                     region.height,
                     &qh,
-                    (),
-                );
+                    request_id,
+                )
             } else {
-                manager.capture_output(overlay_cursor, &output, &qh, ());
-            }
+                manager.capture_output(overlay_cursor, &output, &qh, request_id)
+            };
 
+            self.pending_frame = Some(frame);
             self.request_pending = true;
         }
         dispatch_slice(&mut self.event_queue, &mut self.state, stop, poll_timeout)?;
@@ -555,6 +605,7 @@ impl LinuxCapture {
             return Ok(None);
         }
         if let Some(result) = self.state.result.take() {
+            self.pending_frame = None;
             self.request_pending = false;
             return result.map(Some);
         }
@@ -746,15 +797,25 @@ impl Dispatch<wl_output::WlOutput, OutputData> for CaptureState {
     }
 }
 
-impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for CaptureState {
+impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, u64> for CaptureState {
     fn event(
         state: &mut Self,
         frame: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
         event: zwlr_screencopy_frame_v1::Event,
-        _: &(),
+        request_id: &u64,
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        if *request_id != state.current_request_id {
+            if matches!(
+                event,
+                zwlr_screencopy_frame_v1::Event::Ready { .. }
+                    | zwlr_screencopy_frame_v1::Event::Failed
+            ) {
+                frame.destroy();
+            }
+            return;
+        }
         match event {
             zwlr_screencopy_frame_v1::Event::Buffer {
                 format,
@@ -941,6 +1002,10 @@ mod tests {
                 active: None,
                 result: None,
                 cached_buffer: None,
+                use_damage: false,
+                force_immediate: true,
+                has_completed_frame: false,
+                current_request_id: 0,
             },
             config: CaptureConfig::default(),
             selected_output: OutputInfo {
@@ -951,6 +1016,7 @@ mod tests {
                 scale: 1,
             },
             request_pending: true,
+            pending_frame: None,
         };
         let stop = AtomicBool::new(false);
         assert!(capture

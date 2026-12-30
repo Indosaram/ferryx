@@ -813,8 +813,9 @@ export function BrowserPane({
   }, [tab.browserId]);
 
   // Open tabs for the omnibox "switch to tab" rows; private tabs are never offered elsewhere.
+  // Skipped in `maho-minimal` mode where BrowserToolbar is unmounted and MahoCommandBar reads browserStore directly.
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || !showBrandedChrome) return;
     let disposed = false;
     void Promise.resolve()
       .then(() => listBrowsers())
@@ -828,7 +829,7 @@ export function BrowserPane({
     return () => {
       disposed = true;
     };
-  }, [isPrivatePane, liveTab.url, visible]);
+  }, [isPrivatePane, liveTab.url, showBrandedChrome, visible]);
 
   // A file dropped from the OS lands on the window, not on this page: Windows and Linux
   // consume the drop at app level, so the browser tab never hears about it and the files are

@@ -284,6 +284,9 @@ pub struct AttentionKernel {
     delivered_mobile_push_keys: BTreeMap<String, Vec<String>>,
     /// Bounded LRU tracking episode alert counts per `(key_id, episode_id)`.
     episode_alert_counts: BoundedLru<(String, String), u32>,
+    /// Dirty flag set whenever any state visible in [`AttentionSnapshot`] changes during `apply()`.
+    /// Eliminates O(N log N) double-snapshot cloning and sorting on no-op events.
+    snapshot_dirty: bool,
 }
 
 impl Default for AttentionKernel {
@@ -312,6 +315,44 @@ impl AttentionKernel {
             last_scheduled_wake: None,
             delivered_mobile_push_keys: BTreeMap::new(),
             episode_alert_counts: BoundedLru::new(EPISODE_ALERT_CAPACITY),
+            snapshot_dirty: false,
+        }
+    }
+
+    #[inline]
+    fn is_snapshot_visible(status: &AttentionStatus) -> bool {
+        matches!(
+            status,
+            AttentionStatus::Active | AttentionStatus::Snoozed { .. }
+        )
+    }
+
+    fn insert_item(&mut self, key: AttentionKey, item: AttentionItem) {
+        let new_visible = Self::is_snapshot_visible(&item.status);
+        let prev = self.items.insert(key.clone(), item);
+        let prev_visible = prev
+            .as_ref()
+            .is_some_and(|p| Self::is_snapshot_visible(&p.status));
+        if new_visible != prev_visible || (new_visible && prev.as_ref() != self.items.get(&key)) {
+            self.snapshot_dirty = true;
+        }
+    }
+
+    fn remove_item_entry(&mut self, key: &AttentionKey) -> Option<AttentionItem> {
+        let removed = self.items.remove(key);
+        if removed
+            .as_ref()
+            .is_some_and(|item| Self::is_snapshot_visible(&item.status))
+        {
+            self.snapshot_dirty = true;
+        }
+        removed
+    }
+
+    fn set_chatty_prompt(&mut self, prompt: ChattyPrompt) {
+        if self.last_chatty_prompt.as_ref() != Some(&prompt) {
+            self.last_chatty_prompt = Some(prompt);
+            self.snapshot_dirty = true;
         }
     }
 
@@ -392,7 +433,7 @@ impl AttentionKernel {
         let excess = ephemeral.len() - MAX_EPHEMERAL_SYSTEM_ITEMS;
         for (_, _, evict_key) in ephemeral.into_iter().take(excess) {
             self.prune_key_state(&evict_key);
-            if let Some(evicted) = self.items.remove(&evict_key) {
+            if let Some(evicted) = self.remove_item_entry(&evict_key) {
                 if evicted.banner_shown {
                     effects.push(KernelEffect::WithdrawDesktopBanner { key: evict_key });
                 }
@@ -515,7 +556,6 @@ impl AttentionKernel {
     pub fn apply(&mut self, input: AttentionInput, now_ms: u64) -> Vec<KernelEffect> {
         tracing::trace!(now_ms, "AttentionKernel::apply");
         let mut effects = Vec::new();
-        let prev_snapshot = self.snapshot();
 
         match input {
             AttentionInput::SessionState {
@@ -646,20 +686,29 @@ impl AttentionKernel {
             }
             AttentionInput::UpdateSettings(next) => {
                 let was_silenced = self.settings.privacy_silence;
+                let prev_terminal_bell = self.settings.terminal_bell;
+                let prev_include_mail = self.settings.include_mail_in_dock_badge;
                 self.settings = next.normalized();
                 if !was_silenced && self.settings.privacy_silence {
+                    let mut withdrew_visible = false;
                     let keys_to_withdraw: Vec<AttentionKey> = self
                         .items
                         .iter_mut()
                         .filter_map(|(key, item)| {
                             if item.banner_shown && !Self::is_test_probe(key) {
                                 item.banner_shown = false;
+                                if Self::is_snapshot_visible(&item.status) {
+                                    withdrew_visible = true;
+                                }
                                 Some(key.clone())
                             } else {
                                 None
                             }
                         })
                         .collect();
+                    if withdrew_visible {
+                        self.snapshot_dirty = true;
+                    }
                     for key in keys_to_withdraw {
                         effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
                         self.push_diag(
@@ -671,6 +720,23 @@ impl AttentionKernel {
                         );
                     }
                 }
+                if self.settings.terminal_bell != prev_terminal_bell
+                    && self.items.values().any(|item| {
+                        item.status.is_active()
+                            && matches!(item.key, AttentionKey::Session { .. })
+                            && item.kind == AttentionKind::Bell
+                            && !self.osc_keys.contains(&item.key)
+                    })
+                {
+                    self.snapshot_dirty = true;
+                }
+                if self.settings.include_mail_in_dock_badge != prev_include_mail
+                    && self.items.values().any(|item| {
+                        item.status.is_active() && matches!(item.key, AttentionKey::Mail { .. })
+                    })
+                {
+                    self.snapshot_dirty = true;
+                }
                 self.push_diag(now_ms, "settings_updated", None, "applied", None);
             }
             AttentionInput::Tick => {
@@ -679,7 +745,7 @@ impl AttentionKernel {
         }
 
         self.maybe_emit_presence_sync(now_ms, &mut effects);
-        self.maybe_emit_snapshot_and_badge(&prev_snapshot, &mut effects);
+        self.maybe_emit_snapshot_and_badge(&mut effects);
         self.maybe_emit_next_timer(now_ms, &mut effects);
         effects
     }
@@ -707,7 +773,7 @@ impl AttentionKernel {
             self.prune_key_state(&key);
             // Returning to working/idle with no unread attention cancels PendingSettle without residue
             // and withdraws any live banner for the session.
-            if let Some(existing) = self.items.remove(&key) {
+            if let Some(existing) = self.remove_item_entry(&key) {
                 if existing.banner_shown {
                     effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
                 }
@@ -769,7 +835,15 @@ impl AttentionKernel {
                 && now_ms.saturating_sub(existing.created_at_ms) < BELL_COALESCE_WINDOW_MS
         });
 
-        self.osc_keys.remove(&key);
+        if self.osc_keys.remove(&key)
+            && !self.settings.terminal_bell
+            && self
+                .items
+                .get(&key)
+                .is_some_and(|i| i.status.is_active() && i.kind == AttentionKind::Bell)
+        {
+            self.snapshot_dirty = true;
+        }
 
         if let Some(status) = target_triage_status {
             let prev_banner = self.items.get(&key).is_some_and(|i| i.banner_shown);
@@ -805,7 +879,7 @@ impl AttentionKernel {
                 banner_shown: false,
                 muted,
             };
-            self.items.insert(key.clone(), item);
+            self.insert_item(key.clone(), item);
             self.push_diag(now_ms, "session_state", Some(key), outcome, None);
             return;
         }
@@ -838,7 +912,7 @@ impl AttentionKernel {
                 banner_shown: false,
                 muted,
             };
-            self.items.insert(key.clone(), item);
+            self.insert_item(key.clone(), item);
             self.push_diag(
                 now_ms,
                 "session_state",
@@ -879,7 +953,7 @@ impl AttentionKernel {
                 banner_shown: false,
                 muted,
             };
-            self.items.insert(key.clone(), item);
+            self.insert_item(key.clone(), item);
             self.push_diag(now_ms, "session_state", Some(key), "observed_acked", None);
             return;
         }
@@ -935,7 +1009,7 @@ impl AttentionKernel {
             } else {
                 "upgraded_recent_bell_silently"
             };
-            self.items.insert(key.clone(), item);
+            self.insert_item(key.clone(), item);
             self.push_diag(now_ms, "session_state", Some(key), outcome, episode_id);
             return;
         }
@@ -966,7 +1040,7 @@ impl AttentionKernel {
                 banner_shown: false,
                 muted,
             };
-            self.items.insert(key.clone(), item);
+            self.insert_item(key.clone(), item);
             self.push_diag(now_ms, "session_state", Some(key), "pending_settle", None);
             return;
         }
@@ -993,7 +1067,7 @@ impl AttentionKernel {
             banner_shown = true;
             if let Some(sr) = session_ref.as_deref() {
                 if let Some(prompt) = self.mutes.record_background_alert(sr, now_ms) {
-                    self.last_chatty_prompt = Some(prompt);
+                    self.set_chatty_prompt(prompt);
                 }
             }
         } else if prev_banner {
@@ -1018,7 +1092,7 @@ impl AttentionKernel {
             banner_shown,
             muted,
         };
-        self.items.insert(key.clone(), item);
+        self.insert_item(key.clone(), item);
         self.push_diag(
             now_ms,
             "session_state",
@@ -1092,7 +1166,15 @@ impl AttentionKernel {
         }
 
         self.last_bell_ms.insert(key.clone(), now_ms);
-        self.osc_keys.remove(&key);
+        if self.osc_keys.remove(&key)
+            && !self.settings.terminal_bell
+            && self
+                .items
+                .get(&key)
+                .is_some_and(|i| i.status.is_active() && i.kind == AttentionKind::Bell)
+        {
+            self.snapshot_dirty = true;
+        }
         let session_ref = key.session_ref();
         let muted = session_ref
             .as_deref()
@@ -1114,7 +1196,7 @@ impl AttentionKernel {
             banner_shown = true;
             if let Some(sr) = session_ref.as_deref() {
                 if let Some(prompt) = self.mutes.record_background_alert(sr, now_ms) {
-                    self.last_chatty_prompt = Some(prompt);
+                    self.set_chatty_prompt(prompt);
                 }
             }
         } else if prev_banner {
@@ -1140,7 +1222,7 @@ impl AttentionKernel {
             banner_shown,
             muted,
         };
-        self.items.insert(key.clone(), item);
+        self.insert_item(key.clone(), item);
         self.push_diag(
             now_ms,
             "terminal_bell",
@@ -1199,13 +1281,15 @@ impl AttentionKernel {
             banner_shown = true;
             if let Some(sr) = session_ref.as_deref() {
                 if let Some(prompt) = self.mutes.record_background_alert(sr, now_ms) {
-                    self.last_chatty_prompt = Some(prompt);
+                    self.set_chatty_prompt(prompt);
                 }
             }
         } else if prev_banner {
             effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
         }
-        self.osc_keys.insert(key.clone());
+        if self.osc_keys.insert(key.clone()) && !self.settings.terminal_bell {
+            self.snapshot_dirty = true;
+        }
         let item = AttentionItem {
             key: key.clone(),
             kind: AttentionKind::Bell,
@@ -1225,7 +1309,7 @@ impl AttentionKernel {
             banner_shown,
             muted,
         };
-        self.items.insert(key.clone(), item);
+        self.insert_item(key.clone(), item);
         self.push_diag(
             now_ms,
             "osc_notification",
@@ -1292,7 +1376,7 @@ impl AttentionKernel {
                 banner_shown: false,
                 muted: false,
             };
-            self.items.insert(key.clone(), item);
+            self.insert_item(key.clone(), item);
             self.push_diag(now_ms, "local_submit", Some(key), "observed_acked", None);
             return;
         }
@@ -1335,7 +1419,7 @@ impl AttentionKernel {
             banner_shown,
             muted: false,
         };
-        self.items.insert(key.clone(), item);
+        self.insert_item(key.clone(), item);
         if Self::is_ephemeral_system_key(&key) {
             self.evict_excess_ephemeral_system_items(effects);
         }
@@ -1356,7 +1440,7 @@ impl AttentionKernel {
 
     fn remove_item(&mut self, key: &AttentionKey, now_ms: u64, effects: &mut Vec<KernelEffect>) {
         self.prune_key_state(key);
-        if let Some(removed) = self.items.remove(key) {
+        if let Some(removed) = self.remove_item_entry(key) {
             if removed.banner_shown {
                 effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
             }
@@ -1379,14 +1463,15 @@ impl AttentionKernel {
         effects: &mut Vec<KernelEffect>,
     ) {
         if let (Some(old_ref), Some(new_ref)) = (from.session_ref(), to.session_ref()) {
-            if self.mutes.is_muted(&old_ref) {
+            if old_ref != new_ref && self.mutes.is_muted(&old_ref) {
                 self.mutes.set_muted(&old_ref, false);
                 self.mutes.set_muted(&new_ref, true);
+                self.snapshot_dirty = true;
             }
         }
         let is_osc = self.osc_keys.contains(from);
         self.prune_key_state(from);
-        let Some(mut item) = self.items.remove(from) else {
+        let Some(mut item) = self.remove_item_entry(from) else {
             return;
         };
         if item.banner_shown {
@@ -1466,13 +1551,20 @@ impl AttentionKernel {
                 sound: false,
             });
         }
-        if is_osc {
-            self.osc_keys.insert(to.clone());
+        let osc_changed = if is_osc {
+            self.osc_keys.insert(to.clone())
         } else {
-            self.osc_keys.remove(&to);
+            self.osc_keys.remove(&to)
+        };
+        if osc_changed
+            && !self.settings.terminal_bell
+            && item.status.is_active()
+            && item.kind == AttentionKind::Bell
+        {
+            self.snapshot_dirty = true;
         }
         let is_unread = item.status.is_pending_or_active();
-        self.items.insert(to.clone(), item);
+        self.insert_item(to.clone(), item);
         self.push_diag(
             now_ms,
             "move_item",
@@ -1543,9 +1635,16 @@ impl AttentionKernel {
             AttentionAction::Snooze { key, until_ms } => {
                 if let Some(item) = self.items.get_mut(&key) {
                     let had_banner = item.banner_shown;
-                    item.status = AttentionStatus::Snoozed { until_ms };
-                    item.banner_shown = false;
-                    item.updated_at_ms = now_ms;
+                    let next_status = AttentionStatus::Snoozed { until_ms };
+                    if item.status != next_status
+                        || item.banner_shown
+                        || item.updated_at_ms != now_ms
+                    {
+                        item.status = next_status;
+                        item.banner_shown = false;
+                        item.updated_at_ms = now_ms;
+                        self.snapshot_dirty = true;
+                    }
                     if had_banner {
                         effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
                     }
@@ -1554,7 +1653,7 @@ impl AttentionKernel {
             }
             AttentionAction::Settle { key } => {
                 if Self::is_ephemeral_system_key(&key) {
-                    if let Some(removed) = self.items.remove(&key) {
+                    if let Some(removed) = self.remove_item_entry(&key) {
                         self.prune_key_state(&key);
                         if removed.banner_shown {
                             effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
@@ -1562,10 +1661,14 @@ impl AttentionKernel {
                         self.push_diag(now_ms, "action_settle", Some(key), "settled", None);
                     }
                 } else if let Some(item) = self.items.get_mut(&key) {
+                    let was_visible = Self::is_snapshot_visible(&item.status);
                     let had_banner = item.banner_shown;
                     item.status = AttentionStatus::Settled;
                     item.banner_shown = false;
                     item.updated_at_ms = now_ms;
+                    if was_visible {
+                        self.snapshot_dirty = true;
+                    }
                     if had_banner {
                         effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
                     }
@@ -1573,26 +1676,42 @@ impl AttentionKernel {
                 }
             }
             AttentionAction::MuteSession { session_ref, muted } => {
-                self.mutes.set_muted(&session_ref, muted);
+                if self.mutes.set_muted(&session_ref, muted) {
+                    self.snapshot_dirty = true;
+                }
                 if let Some(prompt) = &mut self.last_chatty_prompt {
-                    if prompt.session_ref == session_ref {
+                    if prompt.session_ref == session_ref && prompt.muted != muted {
                         prompt.muted = muted;
+                        self.snapshot_dirty = true;
                     }
                 }
+                let mut items_dirty = false;
                 let keys_to_withdraw: Vec<AttentionKey> = self
                     .items
                     .iter_mut()
                     .filter_map(|(key, item)| {
                         if key.session_ref().as_deref() == Some(session_ref.as_str()) {
-                            item.muted = muted;
+                            let visible = Self::is_snapshot_visible(&item.status);
+                            if item.muted != muted {
+                                item.muted = muted;
+                                if visible {
+                                    items_dirty = true;
+                                }
+                            }
                             if muted && item.banner_shown {
                                 item.banner_shown = false;
+                                if visible {
+                                    items_dirty = true;
+                                }
                                 return Some(key.clone());
                             }
                         }
                         None
                     })
                     .collect();
+                if items_dirty {
+                    self.snapshot_dirty = true;
+                }
                 for key in keys_to_withdraw {
                     effects.push(KernelEffect::WithdrawDesktopBanner { key });
                 }
@@ -1638,7 +1757,7 @@ impl AttentionKernel {
         effects: &mut Vec<KernelEffect>,
     ) {
         if Self::is_ephemeral_system_key(key) {
-            let Some(removed) = self.items.remove(key) else {
+            let Some(removed) = self.remove_item_entry(key) else {
                 return;
             };
             let had_banner = removed.banner_shown;
@@ -1674,11 +1793,15 @@ impl AttentionKernel {
         {
             return;
         }
+        let was_visible = Self::is_snapshot_visible(&item.status);
         let had_banner = item.banner_shown;
         let episode_id = item.episode_id.clone();
         item.status = AttentionStatus::Acknowledged;
         item.banner_shown = false;
         item.updated_at_ms = now_ms;
+        if was_visible {
+            self.snapshot_dirty = true;
+        }
 
         if had_banner {
             effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
@@ -1778,7 +1901,7 @@ impl AttentionKernel {
                 banner_shown = true;
                 if let Some(sr) = session_ref.as_deref() {
                     if let Some(prompt) = self.mutes.record_background_alert(sr, now_ms) {
-                        self.last_chatty_prompt = Some(prompt);
+                        self.set_chatty_prompt(prompt);
                     }
                 }
             }
@@ -1787,6 +1910,7 @@ impl AttentionKernel {
                 item.banner_shown = banner_shown;
                 item.muted = muted;
                 item.updated_at_ms = now_ms;
+                self.snapshot_dirty = true;
             }
             self.push_diag(
                 now_ms,
@@ -1822,6 +1946,7 @@ impl AttentionKernel {
                     item.status = AttentionStatus::Acknowledged;
                     item.banner_shown = false;
                     item.updated_at_ms = now_ms;
+                    self.snapshot_dirty = true;
                 }
                 if matches!(key, AttentionKey::Session { .. }) {
                     effects.push(KernelEffect::ForwardAckToDaemon {
@@ -1867,6 +1992,7 @@ impl AttentionKernel {
                 item.banner_shown = banner_shown;
                 item.muted = muted;
                 item.updated_at_ms = now_ms;
+                self.snapshot_dirty = true;
             }
             self.push_diag(
                 now_ms,
@@ -1954,25 +2080,18 @@ impl AttentionKernel {
         }
     }
 
-    fn maybe_emit_snapshot_and_badge(
-        &mut self,
-        prev_snapshot: &AttentionSnapshot,
-        effects: &mut Vec<KernelEffect>,
-    ) {
-        let mut next = self.snapshot();
-        let changed = next.items != prev_snapshot.items
-            || next.counts != prev_snapshot.counts
-            || next.chatty_prompt != prev_snapshot.chatty_prompt
-            || next.muted_sessions != prev_snapshot.muted_sessions;
-        if changed {
-            self.revision += 1;
-            next.revision = self.revision;
-            let badge = next.counts.dock_badge;
-            effects.push(KernelEffect::PublishSnapshot(next));
-            if self.last_published_badge != Some(badge) {
-                self.last_published_badge = Some(badge);
-                effects.push(KernelEffect::SetBadgeAndTray { count: badge });
-            }
+    fn maybe_emit_snapshot_and_badge(&mut self, effects: &mut Vec<KernelEffect>) {
+        if !self.snapshot_dirty {
+            return;
+        }
+        self.snapshot_dirty = false;
+        self.revision += 1;
+        let next = self.snapshot();
+        let badge = next.counts.dock_badge;
+        effects.push(KernelEffect::PublishSnapshot(next));
+        if self.last_published_badge != Some(badge) {
+            self.last_published_badge = Some(badge);
+            effects.push(KernelEffect::SetBadgeAndTray { count: badge });
         }
     }
 
@@ -4631,5 +4750,283 @@ mod tests {
             },
             id: format!("ephemeral-{:03}", total - 1),
         }));
+    }
+
+    #[test]
+    fn snapshot_dirty_matches_full_before_after_diff_across_all_transitions() {
+        let mut settings = NotificationSettings::default();
+        settings.terminal_bell = true;
+        settings.include_mail_in_dock_badge = false;
+        let mut kernel = AttentionKernel::new(settings.clone());
+
+        let step = |kernel: &mut AttentionKernel,
+                    input: AttentionInput,
+                    now_ms: u64,
+                    label: &str| {
+            let before = kernel.snapshot();
+            let effects = kernel.apply(input, now_ms);
+            let after = kernel.snapshot();
+            let actually_changed = after.items != before.items
+                || after.counts != before.counts
+                || after.chatty_prompt != before.chatty_prompt
+                || after.muted_sessions != before.muted_sessions;
+            let published = effects
+                .iter()
+                .any(|e| matches!(e, KernelEffect::PublishSnapshot(_)));
+            assert_eq!(
+                published, actually_changed,
+                "snapshot_dirty mismatch on step '{label}': published={published} actually_changed={actually_changed}"
+            );
+            assert!(
+                !kernel.snapshot_dirty,
+                "snapshot_dirty must be cleared after apply on step '{label}'"
+            );
+        };
+
+        // No-op focus/observe/tick on empty kernel.
+        step(
+            &mut kernel,
+            AttentionInput::WindowFocus {
+                window_label: "main".into(),
+                focused: true,
+            },
+            1_000,
+            "focus_empty",
+        );
+        step(
+            &mut kernel,
+            AttentionInput::Observe {
+                window_label: "main".into(),
+                activity_mode: "terminal".into(),
+                active_session_ref: Some("local:other".into()),
+                interacted_at_ms: Some(1_050),
+            },
+            1_050,
+            "observe_empty",
+        );
+        step(&mut kernel, AttentionInput::Tick, 1_100, "tick_empty");
+
+        // Completed enters PendingSettle (not snapshot-visible yet!).
+        step(
+            &mut kernel,
+            AttentionInput::SessionState {
+                key: sess("s1"),
+                episode_id: Some("ep-1".into()),
+                kind: Some(AttentionKind::Completed),
+                title: "Done".into(),
+                body: "Finished".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: Some(sess_target("s1")),
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+                initial_triage: None,
+            },
+            2_000,
+            "completed_pending_settle",
+        );
+        // Idempotent repeat of same episode -> no-op.
+        step(
+            &mut kernel,
+            AttentionInput::SessionState {
+                key: sess("s1"),
+                episode_id: Some("ep-1".into()),
+                kind: Some(AttentionKind::Completed),
+                title: "Done".into(),
+                body: "Finished".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: Some(sess_target("s1")),
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+                initial_triage: None,
+            },
+            2_100,
+            "completed_idempotent",
+        );
+        // Tick past settle -> becomes Active (snapshot-visible!).
+        step(
+            &mut kernel,
+            AttentionInput::Tick,
+            2_000 + DONE_SETTLE_MS,
+            "tick_settle_fires",
+        );
+        // Bell on s2 -> Active; second bell within throttle -> no-op.
+        step(
+            &mut kernel,
+            AttentionInput::TerminalBell {
+                key: sess("s2"),
+                title: "Bell".into(),
+                body: "Ding".into(),
+                workspace_label: None,
+                worktree_label: None,
+                target: Some(sess_target("s2")),
+            },
+            5_000,
+            "bell_active",
+        );
+        step(
+            &mut kernel,
+            AttentionInput::TerminalBell {
+                key: sess("s2"),
+                title: "Bell".into(),
+                body: "Ding".into(),
+                workspace_label: None,
+                worktree_label: None,
+                target: Some(sess_target("s2")),
+            },
+            5_100,
+            "bell_throttled_noop",
+        );
+        // Mail item + toggle include_mail_in_dock_badge -> counts change!
+        let mail_key = AttentionKey::Mail {
+            account_id: "a1".into(),
+            email_id: "m1".into(),
+        };
+        step(
+            &mut kernel,
+            AttentionInput::LocalSubmit {
+                key: mail_key.clone(),
+                kind: AttentionKind::Mail,
+                title: "Mail".into(),
+                body: "Hello".into(),
+                episode_id: Some("mail-1".into()),
+                target: None,
+            },
+            6_000,
+            "mail_submit",
+        );
+        let mut with_mail_badge = settings.clone();
+        with_mail_badge.include_mail_in_dock_badge = true;
+        step(
+            &mut kernel,
+            AttentionInput::UpdateSettings(with_mail_badge.clone()),
+            6_100,
+            "settings_include_mail_on",
+        );
+        // Repeating same settings -> no-op!
+        step(
+            &mut kernel,
+            AttentionInput::UpdateSettings(with_mail_badge.clone()),
+            6_200,
+            "settings_noop",
+        );
+        // Toggle terminal_bell off while s2 Bell is active -> counts change!
+        let mut bell_off = with_mail_badge.clone();
+        bell_off.terminal_bell = false;
+        step(
+            &mut kernel,
+            AttentionInput::UpdateSettings(bell_off.clone()),
+            6_300,
+            "settings_bell_off",
+        );
+        // Snooze, idempotent unmute, mute, move, settle, window close.
+        step(
+            &mut kernel,
+            AttentionInput::Action(AttentionAction::Snooze {
+                key: sess("s1"),
+                until_ms: 20_000,
+            }),
+            7_000,
+            "snooze_s1",
+        );
+        step(
+            &mut kernel,
+            AttentionInput::Action(AttentionAction::MuteSession {
+                session_ref: "local:s2".into(),
+                muted: false,
+            }),
+            7_100,
+            "unmute_noop",
+        );
+        step(
+            &mut kernel,
+            AttentionInput::Action(AttentionAction::MuteSession {
+                session_ref: "local:s2".into(),
+                muted: true,
+            }),
+            7_200,
+            "mute_s2",
+        );
+        step(
+            &mut kernel,
+            AttentionInput::MoveItem {
+                from: sess("s2"),
+                to: sess("s2-moved"),
+                seen_at_ms: None,
+            },
+            7_300,
+            "move_s2",
+        );
+        step(
+            &mut kernel,
+            AttentionInput::Action(AttentionAction::Settle {
+                key: mail_key.clone(),
+            }),
+            7_400,
+            "settle_mail",
+        );
+        step(
+            &mut kernel,
+            AttentionInput::WindowClosed {
+                window_label: "main".into(),
+            },
+            7_500,
+            "window_closed_noop",
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_attention_kernel_apply_noop_burst() {
+        let mut kernel = AttentionKernel::default();
+        for i in 0..1_000usize {
+            let key = AttentionKey::Mail {
+                account_id: "acct-bench".into(),
+                email_id: format!("msg-{i:04}"),
+            };
+            kernel.apply(
+                AttentionInput::LocalSubmit {
+                    key,
+                    kind: AttentionKind::Mail,
+                    title: format!("Attention Subject Line #{i} for Benchmark Payload"),
+                    body: format!(
+                        "Detailed attention body payload #{i} with enough text to reflect real alerts."
+                    ),
+                    episode_id: Some(format!("ep-{i:04}")),
+                    target: None,
+                },
+                1_000 + i as u64,
+            );
+        }
+
+        let iterations = 100usize;
+        let t0 = std::time::Instant::now();
+        for i in 0..iterations {
+            let effects = kernel.apply(
+                AttentionInput::WindowFocus {
+                    window_label: "main".into(),
+                    focused: i % 2 == 0,
+                },
+                100_000 + i as u64 * 10,
+            );
+            assert!(
+                !effects
+                    .iter()
+                    .any(|e| matches!(e, KernelEffect::PublishSnapshot(_))),
+                "no-op WindowFocus must not publish snapshot"
+            );
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "10WH_BENCH attention_kernel_apply_noop items=1000 events={} elapsed_ms={:.4} per_event_us={:.2}",
+            iterations,
+            elapsed_ms,
+            (elapsed_ms * 1000.0) / iterations as f64
+        );
     }
 }

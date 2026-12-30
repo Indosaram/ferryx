@@ -931,3 +931,151 @@ fn memory_exchange_request_and_response_reject_null_non_string_malformed_and_ove
         !manual_overlong.matches_supervisor_id(&crate::supervisor_home::SupervisorId::default())
     );
 }
+
+#[tokio::test]
+async fn fts_rowid_stays_aligned_across_put_update_forget_and_merge() {
+    let store = MemoryStore::in_memory().await.unwrap();
+    let created = put_memory(
+        &store,
+        MemoryWriteInput {
+            memory_id: Some("mem-align-1".into()),
+            scope: MemoryScope::AllProjects,
+            project_binding: None,
+            thread_id: None,
+            content: "initial cobalt nebula note".into(),
+            origin_host_id: "host-a".into(),
+            edited_by_user: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Verify FTS rowid matches synced_memories.rowid and DELETE WHERE rowid = ? uses INDEX 0:=.
+    let (mem_rowid, fts_rowid): (i64, i64) = sqlx::query_as(
+        "SELECT m.rowid, f.rowid FROM synced_memories m
+           JOIN synced_memories_fts f ON f.memory_id = m.memory_id
+          WHERE m.memory_id = ?",
+    )
+    .bind(&created.memory_id)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(mem_rowid, fts_rowid);
+
+    let eqp: Vec<String> = sqlx::query_as::<_, (i64, i64, i64, String)>(
+        "EXPLAIN QUERY PLAN DELETE FROM synced_memories_fts WHERE rowid = 1",
+    )
+    .fetch_all(store.pool())
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|(_, _, _, detail)| detail)
+    .collect();
+    assert!(
+        eqp.iter().any(|line| line.contains("INDEX 0:=")),
+        "expected FTS5 rowid seek (INDEX 0:=), got: {eqp:?}"
+    );
+
+    // Update the same memory and confirm old token disappears and new token is searchable.
+    put_memory(
+        &store,
+        MemoryWriteInput {
+            memory_id: Some(created.memory_id.clone()),
+            scope: MemoryScope::AllProjects,
+            project_binding: None,
+            thread_id: None,
+            content: "updated crimson comet note".into(),
+            origin_host_id: "host-a".into(),
+            edited_by_user: false,
+        },
+    )
+    .await
+    .unwrap();
+    let old_hits = query_memories(
+        &store,
+        &MemoryQuery {
+            q: Some("cobalt".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(old_hits.is_empty());
+    let new_hits = query_memories(
+        &store,
+        &MemoryQuery {
+            q: Some("crimson".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(new_hits.len(), 1);
+
+    // Forget removes the FTS row cleanly.
+    assert!(forget_memory(&store, &created.memory_id, "host-a")
+        .await
+        .unwrap());
+    let fts_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM synced_memories_fts")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(fts_count, 0);
+}
+
+#[tokio::test]
+#[ignore = "10WH benchmark"]
+#[allow(clippy::print_stdout)]
+async fn bench_10wh_synced_memories_fts_merge() {
+    let store = MemoryStore::in_memory().await.unwrap();
+    let stamp = now_rfc3339();
+    let mut initial = Vec::with_capacity(5_000);
+    for i in 0..5_000_usize {
+        initial.push(SyncedMemory {
+            memory_id: format!("mem-{i:05}"),
+            scope: MemoryScope::AllProjects,
+            project_binding: None,
+            thread_id: None,
+            content: format!("project guideline entry {i} alpha beta gamma"),
+            origin_host_id: "host-a".into(),
+            edited_by_user: false,
+            deleted: false,
+            revision: (i + 1) as i64,
+            content_sha256: String::new(),
+            updated_at: stamp.clone(),
+        });
+    }
+    let mut tx = store.pool().begin_write().await.unwrap();
+    let _ = exchange::merge_in(&mut tx, Some("host-a"), &initial)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let later = (chrono::Utc::now() + chrono::Duration::seconds(60)).to_rfc3339();
+    let updates: Vec<SyncedMemory> = (0..200_usize)
+        .map(|i| SyncedMemory {
+            memory_id: format!("mem-{i:05}"),
+            scope: MemoryScope::AllProjects,
+            project_binding: None,
+            thread_id: None,
+            content: format!("updated guideline entry {i} delta epsilon"),
+            origin_host_id: "host-b".into(),
+            edited_by_user: false,
+            deleted: false,
+            revision: 10_000 + i as i64,
+            content_sha256: String::new(),
+            updated_at: later.clone(),
+        })
+        .collect();
+
+    let t0 = std::time::Instant::now();
+    let mut tx = store.pool().begin_write().await.unwrap();
+    let counts = exchange::merge_in(&mut tx, Some("host-b"), &updates)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let merge_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    assert_eq!(counts.applied, 200);
+    println!("10WH_BENCH hub_sync fts_merge_200_at_5k_ms={merge_ms:.2}");
+}

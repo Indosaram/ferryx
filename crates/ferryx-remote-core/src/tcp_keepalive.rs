@@ -23,6 +23,30 @@ pub const RELAY_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
 pub type RelayWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// Target OS UDP socket receive/send buffer sizes (4 MiB -> 1 MiB -> 512 KiB fallback)
+/// for high-throughput direct QUIC / media sockets.
+pub const UDP_BUFFER_SIZE_TIERS: [usize; 3] = [4 * 1024 * 1024, 1024 * 1024, 512 * 1024];
+
+/// Best-effort tuning of OS `SO_RCVBUF` and `SO_SNDBUF` on a UDP socket (both
+/// `std::net::UdpSocket` and `tokio::net::UdpSocket` via `socket2::SockRef`).
+/// Tries 4 MiB, then 1 MiB, then 512 KiB independently for receive and send buffers so
+/// platform sysctl caps degrade gracefully. Returns the `(recv, send)` tier that succeeded.
+pub fn configure_udp_socket_buffers<'a, S>(socket: &'a S) -> (Option<usize>, Option<usize>)
+where
+    socket2::SockRef<'a>: From<&'a S>,
+{
+    let sock_ref = socket2::SockRef::from(socket);
+    let recv = UDP_BUFFER_SIZE_TIERS
+        .iter()
+        .copied()
+        .find(|&size| sock_ref.set_recv_buffer_size(size).is_ok());
+    let send = UDP_BUFFER_SIZE_TIERS
+        .iter()
+        .copied()
+        .find(|&size| sock_ref.set_send_buffer_size(size).is_ok());
+    (recv, send)
+}
+
 /// Enables `TCP_NODELAY` and cross-platform TCP keepalive on `stream` (best-effort).
 pub fn configure_relay_tcp(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);

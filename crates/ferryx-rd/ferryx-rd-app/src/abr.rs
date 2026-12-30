@@ -26,14 +26,15 @@ const RECEIVE_RATE_DECREASE_FACTOR: f64 = 0.85;
 const MAX_SINGLE_DECREASE: f64 = 0.5;
 /// The last-known-good ceiling sits this far below the rate that congested.
 const LAST_KNOWN_GOOD_FACTOR: f64 = 0.9;
-/// Additive-ish recovery: ~5% per second of uncongested signals on direct paths.
-const RECOVERY_FACTOR: f64 = 1.05;
-/// Relayed recovery climbs slightly faster once transient tunnel jitter clears.
-const RELAY_RECOVERY_FACTOR: f64 = 1.10;
+/// Recovery ramp: +25% per second of uncongested signals on direct paths,
+/// still bounded by `last_known_good` until [`PROBE_AFTER`] and by receive-rate headroom.
+const RECOVERY_FACTOR: f64 = 1.25;
+/// Relayed recovery climbs at the same +25%/sec pace once transient tunnel jitter clears.
+const RELAY_RECOVERY_FACTOR: f64 = 1.25;
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(1);
 /// A previously congested rate is only a temporary ceiling. Probe beyond it
-/// after ten seconds of continuously clean signals, still receive-rate bounded.
-const PROBE_AFTER: Duration = Duration::from_secs(10);
+/// after three seconds of continuously clean signals, still receive-rate bounded.
+const PROBE_AFTER: Duration = Duration::from_secs(3);
 /// Increases never outrun what the network demonstrably delivers by more than this.
 const RECEIVE_RATE_INCREASE_HEADROOM: f64 = 1.5;
 /// Minimum spacing between two fast decreases, so one congestion episode seen
@@ -281,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_climbs_five_percent_per_second_to_last_known_good() {
+    fn recovery_climbs_twenty_five_percent_per_second_to_last_known_good_then_probes() {
         let start = Instant::now();
         let mut abr = AbrController::new(8 * M, M, 20 * M);
         assert_eq!(
@@ -291,17 +292,12 @@ mod tests {
         assert_eq!(abr.last_known_good(), 7_200_000);
         let at = |s| start + Duration::from_secs(s);
         assert_eq!(abr.evaluate_signals(0.0, 0.0, None, at(1)), None);
-        assert_eq!(abr.evaluate_signals(0.0, 0.0, None, at(2)), Some(6_300_000));
-        assert_eq!(abr.evaluate_signals(0.0, 0.0, None, at(3)), Some(6_615_000));
-        assert_eq!(abr.evaluate_signals(0.0, 0.0, None, at(4)), Some(6_945_750));
-        assert_eq!(abr.evaluate_signals(0.0, 0.0, None, at(5)), Some(7_200_000));
-        assert_eq!(abr.evaluate_signals(0.0, 0.0, None, at(6)), None);
-        assert_eq!(abr.evaluate_signals(0.0, 0.0, None, at(10)), None);
-        assert_eq!(
-            abr.evaluate_signals(0.0, 0.0, None, at(11)),
-            Some(7_560_000)
-        );
-        for second in 12..60 {
+        // 6M * 1.25 = 7.5M, capped at last_known_good (7.2M) until PROBE_AFTER (3s).
+        assert_eq!(abr.evaluate_signals(0.0, 0.0, None, at(2)), Some(7_200_000));
+        assert_eq!(abr.evaluate_signals(0.0, 0.0, None, at(3)), None);
+        // At 3s of continuous stability (at(4) - at(1) == 3s), probe beyond last_known_good.
+        assert_eq!(abr.evaluate_signals(0.0, 0.0, None, at(4)), Some(9_000_000));
+        for second in 5..12 {
             abr.evaluate_signals(0.0, 0.0, None, at(second));
         }
         assert_eq!(abr.current_bitrate(), 20 * M);
@@ -378,22 +374,19 @@ mod tests {
         // Mild relay jitter (3 ms/s <= 5 ms/s) and a quiet 1 Mbps desktop still allow recovery.
         let clean_start = start + Duration::from_secs(1);
         assert_eq!(abr.evaluate_signals(0.0, 3.0, idle_rate, clean_start), None);
+        // 15M * 1.25 = 18.75M, capped at last_known_good (18M) until PROBE_AFTER (3s).
         assert_eq!(
             abr.evaluate_signals(0.0, 3.0, idle_rate, clean_start + Duration::from_secs(1)),
-            Some(16_500_000)
+            Some(18 * M)
         );
         assert_eq!(
             abr.evaluate_signals(0.0, 3.0, idle_rate, clean_start + Duration::from_secs(2)),
-            Some(18 * M)
+            None
         );
-        for second in 3..=13 {
-            abr.evaluate_signals(
-                0.0,
-                3.0,
-                idle_rate,
-                clean_start + Duration::from_secs(second),
-            );
-        }
+        assert_eq!(
+            abr.evaluate_signals(0.0, 3.0, idle_rate, clean_start + Duration::from_secs(3)),
+            Some(20 * M)
+        );
         assert_eq!(abr.current_bitrate(), 20 * M);
     }
 
@@ -406,5 +399,74 @@ mod tests {
             Some(4_250_000)
         );
         assert_eq!(abr.last_known_good(), 4_500_000);
+    }
+
+    #[test]
+    fn transient_wan_loss_recovers_within_ten_seconds_and_backs_off_immediately_on_relapse() {
+        let start = Instant::now();
+        let mut abr = AbrController::new(20 * M, 1_500_000, 20 * M);
+        // Simulated Wi-Fi roam drops bitrate sharply from 20 Mbps down to ~3.4 Mbps.
+        for step in 0..3 {
+            let now = start + Duration::from_secs(step);
+            abr.evaluate_signals(0.25, 0.0, Some(4_000_000.0), now);
+        }
+        assert!(abr.current_bitrate() <= 4_000_000);
+
+        // Clean network at 200 ms ABR tick recovers to 20 Mbps in <= 11 s (vs ~34 s previously).
+        let clean_origin = start + Duration::from_secs(3);
+        let mut recovered_at = None;
+        for tick in 0..100 {
+            let now = clean_origin + Duration::from_millis(tick * 200);
+            abr.evaluate_signals(0.0, 0.0, None, now);
+            if abr.current_bitrate() == 20 * M {
+                recovered_at = Some(Duration::from_millis(tick * 200));
+                break;
+            }
+        }
+        let recovered_at = recovered_at.expect("must recover to 20 Mbps");
+        assert!(
+            recovered_at <= Duration::from_secs(11),
+            "WAN recovery took too long: {recovered_at:?}"
+        );
+
+        // A renewed loss spike immediately cuts bitrate by REDUCTION_FACTOR (0.75).
+        let relapse = clean_origin + recovered_at + Duration::from_secs(2);
+        assert_eq!(abr.evaluate_signals(0.2, 0.0, None, relapse), Some(15 * M));
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_abr_wan_recovery_after_transient_loss() {
+        let start = Instant::now();
+        let mut abr = AbrController::new(20 * M, 1_500_000, 20 * M);
+        for step in 0..10 {
+            abr.evaluate_signals(
+                0.3,
+                0.0,
+                Some(1_500_000.0),
+                start + Duration::from_secs(step),
+            );
+        }
+        let floor = abr.current_bitrate();
+        let clean_origin = start + Duration::from_secs(10);
+        let wall = Instant::now();
+        let mut recovery_sim_ms = 0u64;
+        for tick in 0..500_u64 {
+            let now = clean_origin + Duration::from_millis(tick * 200);
+            abr.evaluate_signals(0.0, 0.0, None, now);
+            if abr.current_bitrate() == 20 * M {
+                recovery_sim_ms = tick * 200;
+                break;
+            }
+        }
+        let elapsed = wall.elapsed();
+        assert_eq!(abr.current_bitrate(), 20 * M);
+        println!(
+            "10WH_BENCH abr_wan_recovery floor_bps={} target_bps={} sim_recovery_ms={} wall_us={:.3}",
+            floor,
+            20 * M,
+            recovery_sim_ms,
+            elapsed.as_secs_f64() * 1_000_000.0
+        );
     }
 }

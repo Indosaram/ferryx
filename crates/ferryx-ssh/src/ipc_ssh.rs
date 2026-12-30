@@ -292,6 +292,52 @@ pub fn persist_discovered_ssh_os(
     Ok(Some(updated))
 }
 
+/// Fence a batch of discovered OS results against concurrent deletion or routing changes in a
+/// single lock + load + atomic save pass.
+///
+/// Returns `(current_hosts, updates)` where `updates` aligns 1:1 with `entries` and holds
+/// `Some(updated_host)` for each entry whose host still exists with the same endpoint, or `None`
+/// if it was concurrently deleted or re-routed.
+pub fn persist_discovered_ssh_os_batch(
+    store_path: &Path,
+    entries: &[(SshHost, Option<Platform>)],
+) -> Result<(Vec<SshHost>, Vec<Option<SshHost>>), IpcError> {
+    let _guard = lock_ssh_store();
+    let mut store = load_store(store_path)?;
+    let index_by_id: std::collections::HashMap<String, usize> = store
+        .hosts
+        .iter()
+        .enumerate()
+        .map(|(idx, host)| (host.id.clone(), idx))
+        .collect();
+    let mut any_changed = false;
+    for (probed_host, discovered_os) in entries {
+        let Some(&idx) = index_by_id.get(probed_host.id.as_str()) else {
+            continue;
+        };
+        let stored = &mut store.hosts[idx];
+        if !same_ssh_endpoint(stored, probed_host) {
+            continue;
+        }
+        if discovered_os.is_some() && stored.os != *discovered_os {
+            stored.os = *discovered_os;
+            any_changed = true;
+        }
+    }
+    if any_changed {
+        save_store(store_path, &store)?;
+    }
+    let updated = entries
+        .iter()
+        .map(|(probed_host, _)| {
+            let &idx = index_by_id.get(probed_host.id.as_str())?;
+            let stored = &store.hosts[idx];
+            same_ssh_endpoint(stored, probed_host).then(|| stored.clone())
+        })
+        .collect();
+    Ok((store.hosts, updated))
+}
+
 pub fn update_host_in_store(path: &Path, mut host: SshHost) -> Result<Vec<SshHost>, IpcError> {
     let _guard = lock_ssh_store();
     let mut store = load_store(path)?;
@@ -995,6 +1041,85 @@ mod credential_transaction_lock_tests {
         assert!(
             !entries.contains_key(&ssh_credential_transaction_key(&host_a)),
             "expired Weak lock entry must be pruned to prevent unbounded map growth"
+        );
+    }
+
+    #[test]
+    fn persist_discovered_ssh_os_batch_fences_deleted_and_rerouted_hosts_in_one_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ssh-hosts.json");
+        let h1 = test_host("ts-1", "100.64.0.1", None);
+        let h2 = test_host("ts-2", "100.64.0.2", None);
+        let h3_deleted = test_host("ts-3", "100.64.0.3", None);
+        let mut h2_rerouted = h2.clone();
+        h2_rerouted.hostname = "100.64.0.99".into();
+
+        save_store(
+            &path,
+            &SshHostStore {
+                hosts: vec![h1.clone(), h2_rerouted.clone()],
+                tombstones: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let (hosts, updates) = persist_discovered_ssh_os_batch(
+            &path,
+            &[
+                (h1.clone(), Some(Platform::Linux)),
+                (h2.clone(), Some(Platform::Macos)),
+                (h3_deleted.clone(), Some(Platform::Windows)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(updates.len(), 3);
+        assert_eq!(
+            updates[0].as_ref().and_then(|h| h.os),
+            Some(Platform::Linux)
+        );
+        assert!(updates[1].is_none(), "rerouted endpoint must be fenced");
+        assert!(updates[2].is_none(), "deleted host must be fenced");
+
+        let reloaded = load_store(&path).unwrap();
+        assert_eq!(reloaded.hosts[0].os, Some(Platform::Linux));
+        assert_eq!(reloaded.hosts[1].os, None);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_persist_discovered_ssh_os_batch_100_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ssh-hosts.json");
+        let hosts: Vec<SshHost> = (0..100usize)
+            .map(|idx| {
+                test_host(
+                    &format!("tailscale:n{idx:03}"),
+                    &format!("100.64.0.{idx}"),
+                    None,
+                )
+            })
+            .collect();
+        save_store(
+            &path,
+            &SshHostStore {
+                hosts: hosts.clone(),
+                tombstones: Vec::new(),
+            },
+        )
+        .unwrap();
+        let entries: Vec<(SshHost, Option<Platform>)> = hosts
+            .into_iter()
+            .map(|host| (host, Some(Platform::Linux)))
+            .collect();
+
+        let started = std::time::Instant::now();
+        let (saved_hosts, updates) = persist_discovered_ssh_os_batch(&path, &entries).unwrap();
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(saved_hosts.len(), 100);
+        assert!(updates.iter().all(Option::is_some));
+        println!(
+            "10WH_BENCH ipc_ssh::persist_discovered_ssh_os_batch peers=100 elapsed_ms={elapsed_ms:.3}"
         );
     }
 }

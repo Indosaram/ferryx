@@ -69,6 +69,79 @@ export function formatMessageTime(date: string, now: Date = new Date()): string 
     : formatters.otherYear.format(d);
 }
 
+/** Maximum number of recent unread messages auto-expanded when opening a thread. */
+export const MAX_INITIAL_UNREAD_EXPAND = MAX_AUTO_EXPAND_UNREAD;
+
+/** Maximum number of full `EmailDetail` payloads retained in memory at once. */
+export const MAX_CACHED_DETAILS = 20;
+
+/**
+ * Computes the initial set of expanded message IDs for a thread:
+ * always includes `selectedEmailId` and `latestId`, plus up to
+ * `MAX_INITIAL_UNREAD_EXPAND` most-recent unread messages so huge unread
+ * threads do not trigger dozens of synchronous iframe renders on open.
+ */
+export function selectInitialExpandedIds(
+  ordered: readonly EmailSummary[],
+  selectedEmailId: string,
+  latestId: string | null,
+  maxUnread = MAX_INITIAL_UNREAD_EXPAND,
+): Set<string> {
+  const next = new Set<string>();
+  for (const m of ordered) {
+    if (m.id === selectedEmailId || m.id === latestId) {
+      next.add(m.id);
+    }
+  }
+  let unreadAdded = 0;
+  for (let i = ordered.length - 1; i >= 0 && unreadAdded < maxUnread; i--) {
+    const m = ordered[i];
+    if (!m.is_read && !next.has(m.id)) {
+      next.add(m.id);
+      unreadAdded++;
+    }
+  }
+  if (next.size === 0 && latestId) next.add(latestId);
+  return next;
+}
+
+/**
+ * Prunes a `details` cache to keep only entries belonging to `activeIds`,
+ * bounded to `maxEntries` (preferring `priorityIds` such as selected/expanded).
+ */
+export function pruneDetailsCache(
+  prev: Record<string, EmailDetail>,
+  activeIds: ReadonlySet<string>,
+  priorityIds: ReadonlySet<string>,
+  maxEntries = MAX_CACHED_DETAILS,
+): Record<string, EmailDetail> {
+  const keys = Object.keys(prev);
+  let changed = false;
+  const keptPriority: string[] = [];
+  const keptOther: string[] = [];
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (!activeIds.has(k)) {
+      changed = true;
+      continue;
+    }
+    if (priorityIds.has(k)) keptPriority.push(k);
+    else keptOther.push(k);
+  }
+  const totalKept = keptPriority.length + keptOther.length;
+  if (!changed && totalKept <= maxEntries) return prev;
+  const next: Record<string, EmailDetail> = {};
+  const orderedKeys =
+    totalKept <= maxEntries
+      ? [...keptPriority, ...keptOther]
+      : [...keptPriority, ...keptOther].slice(0, maxEntries);
+  for (let i = 0; i < orderedKeys.length; i++) {
+    const k = orderedKeys[i];
+    next[k] = prev[k];
+  }
+  return next;
+}
+
 interface ThreadMessageItemProps {
   message: EmailSummary;
   isExpanded: boolean;
@@ -272,36 +345,27 @@ export function ConversationThread({
     [threadEmails],
   );
   const latestId = ordered.length ? ordered[ordered.length - 1].id : null;
+  const threadIdSet = useMemo(() => new Set(ordered.map((m) => m.id)), [ordered]);
 
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [collapsedUnreadCount, setCollapsedUnreadCount] = useState(0);
 
   useEffect(() => {
-    const next = new Set<string>();
-    if (selectedEmailId) next.add(selectedEmailId);
-    if (latestId) next.add(latestId);
-
-    // Cap auto-expanded unread messages to the most recent MAX_AUTO_EXPAND_UNREAD
-    // so huge unread threads (e.g. 200 messages) never freeze the main thread.
-    let unreadAdded = 0;
+    const next = selectInitialExpandedIds(ordered, selectedEmailId, latestId);
     let unreadSkipped = 0;
-    for (let i = ordered.length - 1; i >= 0; i -= 1) {
+    for (let i = 0; i < ordered.length; i += 1) {
       const m = ordered[i];
       if (!m.is_read && !next.has(m.id)) {
-        if (unreadAdded < MAX_AUTO_EXPAND_UNREAD) {
-          next.add(m.id);
-          unreadAdded += 1;
-        } else {
-          unreadSkipped += 1;
-        }
+        unreadSkipped += 1;
       }
     }
-    if (next.size === 0 && latestId) next.add(latestId);
     setExpanded(next);
     setCollapsedUnreadCount(unreadSkipped);
   }, [ordered, selectedEmailId, latestId]);
 
-  const [details, setDetails] = useState<Record<string, EmailDetail>>({});
+  const [details, setDetails] = useState<Record<string, EmailDetail>>(() =>
+    selectedDetail?.email?.id ? { [selectedDetail.email.id]: selectedDetail } : {},
+  );
   // A message whose detail failed to load shows the reason and a retry in place, instead of
   // a loading line that never ends.
   const [loadErrors, setLoadErrors] = useState<Record<string, string>>({});
@@ -309,6 +373,10 @@ export function ConversationThread({
   const pendingDetailsRef = useRef<Record<string, EmailDetail>>({});
   const flushTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
+  const threadIdSetRef = useRef(threadIdSet);
+  const expandedRef = useRef(expanded);
+  threadIdSetRef.current = threadIdSet;
+  expandedRef.current = expanded;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -334,7 +402,9 @@ export function ConversationThread({
       const keys = Object.keys(batch);
       if (keys.length === 0) return;
       pendingDetailsRef.current = {};
-      setDetails((prev) => ({ ...prev, ...batch }));
+      setDetails((prev) =>
+        pruneDetailsCache({ ...prev, ...batch }, threadIdSetRef.current, expandedRef.current),
+      );
     };
     if (typeof requestAnimationFrame === "function") {
       flushTimerRef.current = requestAnimationFrame(flush);
@@ -343,11 +413,30 @@ export function ConversationThread({
     }
   }, []);
 
+  // Evict stale EmailDetail payloads from previously viewed threads (prevents unbounded
+  // multi-hundred-MB retention when switching across threads) and cap total cached entries.
+  useEffect(() => {
+    setDetails((prev) => pruneDetailsCache(prev, threadIdSet, expanded));
+    setLoadErrors((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((k) => threadIdSet.has(k))) return prev;
+      const next: Record<string, string> = {};
+      for (const k of keys) {
+        if (threadIdSet.has(k)) next[k] = prev[k];
+      }
+      return next;
+    });
+  }, [threadIdSet, expanded]);
+
   useEffect(() => {
     const id = selectedDetail?.email?.id;
     if (!id) return;
-    setDetails((prev) => (prev[id] ? prev : { ...prev, [id]: selectedDetail }));
-  }, [selectedDetail]);
+    setDetails((prev) =>
+      prev[id]
+        ? prev
+        : pruneDetailsCache({ ...prev, [id]: selectedDetail }, threadIdSet, expanded),
+    );
+  }, [selectedDetail, threadIdSet, expanded]);
 
   useEffect(() => {
     for (const id of expanded) {

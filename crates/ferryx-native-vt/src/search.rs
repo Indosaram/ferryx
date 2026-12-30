@@ -8,7 +8,7 @@ mod matching;
 
 use super::error::NativeTerminalError;
 use super::queries::query_cols;
-use super::selection::{screen_ref, screen_row_wraps};
+use super::selection::screen_row_wraps;
 use super::snapshot::CellWide;
 use super::sys::ffi::{
     ghostty_cell_get, ghostty_grid_ref_cell, ghostty_grid_ref_graphemes, ghostty_terminal_grid_ref,
@@ -47,14 +47,11 @@ pub fn cell_wide(grid_ref: &GhosttyGridRef) -> Result<CellWide, NativeTerminalEr
     CellWide::try_from(wide)
 }
 
-/// Read the grapheme cluster rendered by a single screen-coordinate cell.
-/// Blank cells read as a single space so a row reads as contiguous text; a wide glyph's
-/// spacer reads as an empty string, because it is part of the glyph.
-pub fn screen_cell_text(
+fn read_cell_text_and_wide(
     handle: NonNull<GhosttyTerminalImpl>,
     col: u16,
     row: u32,
-) -> Result<String, NativeTerminalError> {
+) -> Result<(String, CellWide), NativeTerminalError> {
     let point = GhosttyPoint {
         tag: GHOSTTY_POINT_TAG_SCREEN,
         value: GhosttyPointValue {
@@ -67,49 +64,72 @@ pub fn screen_cell_text(
     let result = unsafe { ghostty_terminal_grid_ref(handle.as_ptr(), point, &mut grid_ref) };
     NativeTerminalError::from_c_result(result, "ghostty_terminal_grid_ref(Search)")?;
 
-    let mut required = 0usize;
-    // SAFETY: Category: Foreign Buffer Size Query.
-    // Invariant: grid_ref is fresh and valid until the next mutation; null buffer intentionally queries codepoint count.
-    let query =
-        unsafe { ghostty_grid_ref_graphemes(&grid_ref, std::ptr::null_mut(), 0, &mut required) };
-    match NativeTerminalError::from_c_result(query, "ghostty_grid_ref_graphemes(size)") {
-        Err(NativeTerminalError::OutOfSpace) => {}
-        other => other?,
-    }
-    if required == 0 {
-        if matches!(
-            cell_wide(&grid_ref)?,
-            CellWide::SpacerTail | CellWide::SpacerHead
-        ) {
-            return Ok(String::new());
-        }
-        return Ok(" ".to_string());
-    }
-
-    let mut codepoints = vec![0u32; required];
+    // Fast path: try an 8-codepoint stack buffer in a single FFI call before falling back to heap.
+    let mut stack_buf = [0u32; 8];
     let mut written = 0usize;
     // SAFETY: Category: Foreign Buffer Extraction.
-    // Invariant: grid_ref remains fresh and codepoints is writable for its declared element count.
-    let result = unsafe {
+    // Invariant: grid_ref is fresh and valid until the next mutation; stack_buf has 8 elements.
+    let query = unsafe {
         ghostty_grid_ref_graphemes(
             &grid_ref,
-            codepoints.as_mut_ptr(),
-            codepoints.len(),
+            stack_buf.as_mut_ptr(),
+            stack_buf.len(),
             &mut written,
         )
     };
-    NativeTerminalError::from_c_result(result, "ghostty_grid_ref_graphemes")?;
-    codepoints.truncate(written);
-    codepoints
-        .into_iter()
-        .map(|codepoint| {
-            char::from_u32(codepoint).ok_or_else(|| {
-                NativeTerminalError::InvalidValue(format!(
-                    "invalid Unicode scalar returned for grid cell: {codepoint:#x}"
-                ))
-            })
-        })
-        .collect()
+    let mut heap_buf: Vec<u32>;
+    let codepoints: &[u32] =
+        match NativeTerminalError::from_c_result(query, "ghostty_grid_ref_graphemes") {
+            Ok(()) => &stack_buf[..written],
+            Err(NativeTerminalError::OutOfSpace) => {
+                heap_buf = vec![0u32; written];
+                let mut heap_written = 0usize;
+                // SAFETY: Category: Foreign Buffer Extraction.
+                // Invariant: grid_ref remains fresh and heap_buf is writable for its declared length.
+                let result = unsafe {
+                    ghostty_grid_ref_graphemes(
+                        &grid_ref,
+                        heap_buf.as_mut_ptr(),
+                        heap_buf.len(),
+                        &mut heap_written,
+                    )
+                };
+                NativeTerminalError::from_c_result(result, "ghostty_grid_ref_graphemes(heap)")?;
+                heap_buf.truncate(heap_written);
+                heap_buf.as_slice()
+            }
+            Err(err) => return Err(err),
+        };
+
+    if codepoints.is_empty() {
+        let wide = cell_wide(&grid_ref)?;
+        if matches!(wide, CellWide::SpacerTail | CellWide::SpacerHead) {
+            return Ok((String::new(), wide));
+        }
+        return Ok((" ".to_string(), wide));
+    }
+
+    let mut text = String::with_capacity(codepoints.len());
+    for &codepoint in codepoints {
+        let ch = char::from_u32(codepoint).ok_or_else(|| {
+            NativeTerminalError::InvalidValue(format!(
+                "invalid Unicode scalar returned for grid cell: {codepoint:#x}"
+            ))
+        })?;
+        text.push(ch);
+    }
+    Ok((text, CellWide::Narrow))
+}
+
+/// Read the grapheme cluster rendered by a single screen-coordinate cell.
+/// Blank cells read as a single space so a row reads as contiguous text; a wide glyph's
+/// spacer reads as an empty string, because it is part of the glyph.
+pub fn screen_cell_text(
+    handle: NonNull<GhosttyTerminalImpl>,
+    col: u16,
+    row: u32,
+) -> Result<String, NativeTerminalError> {
+    Ok(read_cell_text_and_wide(handle, col, row)?.0)
 }
 
 /// Find every match as `(screen row, first column, last column)`, both columns inclusive and
@@ -141,11 +161,11 @@ pub fn search_grid(
     let mut spans: Vec<(u16, u16, u16)> = Vec::with_capacity(cols as usize);
     for row in 0..row_count {
         for col in 0..cols {
-            let text = screen_cell_text(handle, col, row as u32)?;
+            let (text, wide) = read_cell_text_and_wide(handle, col, row as u32)?;
             if text.is_empty() {
                 // A spacer is no glyph of its own: a tail widens the glyph before it, and a
                 // head only fills the row before a wide glyph that wrapped.
-                if cell_wide(&screen_ref(handle, col, row as u32)?)? == CellWide::SpacerTail {
+                if wide == CellWide::SpacerTail {
                     if let Some(span) = spans.last_mut() {
                         span.2 = col;
                     }

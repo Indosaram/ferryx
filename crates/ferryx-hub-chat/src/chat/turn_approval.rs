@@ -55,8 +55,9 @@ async fn click_allowed(payload: &Value, user: &str, allowed_users: &[String]) ->
         .and_then(Value::as_str)
         .filter(|_| crate::holder::is_holder_now());
     if let Some(url) = url {
-        let _ = reqwest::Client::new()
+        let _ = super::slack::http_client(url)
             .post(url)
+            .timeout(std::time::Duration::from_secs(15))
             .json(&json!({"response_type": "ephemeral", "replace_original": false, "text": NOT_AUTHORIZED}))
             .send()
             .await;

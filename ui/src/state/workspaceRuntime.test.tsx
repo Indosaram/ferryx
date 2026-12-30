@@ -479,4 +479,103 @@ describe("useWorkspaceRuntime", () => {
 
     expect(services.listWorktrees).toHaveBeenCalledTimes(1);
   });
+
+  it("fires onRefreshSuccess only after CAPACITY_EXCEEDED retries settle without firing premature onRefreshError", async () => {
+    vi.useFakeTimers();
+    try {
+      const { services } = createServices();
+      let calls = 0;
+      services.listWorktrees = vi.fn(async () => {
+        calls += 1;
+        if (calls === 1) throw { code: "CAPACITY_EXCEEDED", message: "busy" };
+        return [worktree];
+      });
+      const onRefreshSuccess = vi.fn();
+      const onRefreshError = vi.fn();
+      renderHook(() =>
+        useWorkspaceRuntime({
+          workspaceId: "ws-retry",
+          activeWorktreePath: null,
+          syncWorktrees: vi.fn(async () => undefined),
+          ensureTabForWorktree: vi.fn(async () => "tab-1"),
+          onRefreshSuccess,
+          onRefreshError,
+          services,
+        }),
+      );
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+
+      expect(calls).toBe(2);
+      expect(onRefreshError).not.toHaveBeenCalled();
+      expect(onRefreshSuccess).toHaveBeenCalledWith("ws-retry", { authoritative: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores stale completion after ensureTabForWorktree when workspace switched", async () => {
+    let resolveEnsure!: (tabId: string | null) => void;
+    const ensureGate = new Promise<string | null>((resolve) => {
+      resolveEnsure = resolve;
+    });
+    const servicesA = createServices().services;
+    const servicesB = createServices().services;
+    servicesB.listWorktrees = vi.fn(async () => {
+      throw { code: "PAIRED_HOST_UNAVAILABLE", message: "offline" };
+    });
+    const onRefreshSuccess = vi.fn();
+    const onRefreshError = vi.fn();
+
+    const { rerender } = renderHook(
+      ({ workspaceId, services }: { workspaceId: string; services: WorkspaceRuntimeServices }) =>
+        useWorkspaceRuntime({
+          workspaceId,
+          activeWorktreePath: null,
+          syncWorktrees: vi.fn(async () => undefined),
+          ensureTabForWorktree: vi.fn(() => ensureGate),
+          onRefreshSuccess,
+          onRefreshError,
+          services,
+        }),
+      { initialProps: { workspaceId: "ws-a", services: servicesA } },
+    );
+
+    await waitFor(() => expect(servicesA.listWorktrees).toHaveBeenCalledTimes(1));
+    rerender({ workspaceId: "ws-b", services: servicesB });
+    await waitFor(() => expect(onRefreshError).toHaveBeenCalledWith("ws-b", expect.anything()));
+
+    await act(async () => {
+      resolveEnsure("tab-a");
+      await ensureGate;
+    });
+    expect(onRefreshSuccess).not.toHaveBeenCalled();
+  });
+
+  it("skips the duplicate back-to-back refresh only when registrationHandoff is signaled", async () => {
+    const { services } = createServices();
+    const { result, rerender } = renderHook(
+      ({ registeredWorkspaceId }: { registeredWorkspaceId: string | null }) =>
+        useWorkspaceRuntime({
+          workspaceId: "ws-handoff",
+          activeWorktreePath: null,
+          syncWorktrees: vi.fn(async () => undefined),
+          ensureTabForWorktree: vi.fn(async () => "tab-1"),
+          registeredWorkspaceId,
+          services,
+        }),
+      { initialProps: { registeredWorkspaceId: null as string | null } },
+    );
+
+    await act(async () => {
+      await result.current.refreshWorktrees({ allowCreate: false, registrationHandoff: true });
+    });
+    expect(services.listWorktrees).toHaveBeenCalledTimes(1);
+
+    rerender({ registeredWorkspaceId: "ws-handoff" });
+    await waitFor(() => expect(services.onWorktreeChanged).toHaveBeenCalledTimes(1));
+    expect(services.listWorktrees).toHaveBeenCalledTimes(1);
+  });
 });

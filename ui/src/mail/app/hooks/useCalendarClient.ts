@@ -6,16 +6,17 @@ import type { CalendarEvent, GoogleCalendarEntry, CalendarCategory, AccountSumma
 import { useToast } from "../components/ui/Toast";
 import { useMailToasterId } from "../pane_scope";
 import { useTranslation } from "react-i18next";
-type ChronoModule = typeof import("chrono-node");
-let chronoPromise: Promise<ChronoModule> | null = null;
-function loadChrono(): Promise<ChronoModule> {
-  if (!chronoPromise) {
-    chronoPromise = import("chrono-node");
-  }
-  return chronoPromise;
-}
 import { listen } from "../events";
 import { mailIntlLocale } from "../components/ui/utils";
+
+type ChronoModule = typeof import("chrono-node");
+let chronoModulePromise: Promise<ChronoModule> | null = null;
+function loadChrono(): Promise<ChronoModule> {
+  if (!chronoModulePromise) {
+    chronoModulePromise = import("chrono-node");
+  }
+  return chronoModulePromise;
+}
 
 interface UseCalendarClientProps {
   accountId: string;

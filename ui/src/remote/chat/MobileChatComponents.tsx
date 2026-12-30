@@ -16,6 +16,7 @@ import {
   FileText,
 } from "lucide-react";
 import { cn } from "../../lib/cn";
+import { HarnessLogo } from "../../components/supervisorChat/SupervisorModelPicker";
 import { MarkdownDocument } from "../../components/markdown/MarkdownDocument";
 import { haptic } from "../haptics";
 import { CrossfadeSlot } from "../motionPrimitives";
@@ -69,6 +70,10 @@ export type ActivityState = "thinking" | "running_tool" | "waiting_for_input" | 
 export interface ActivityIndicatorProps {
   state: ActivityState;
   label?: string;
+  /** The working agent: its logo leads the label. */
+  agentType?: string | null;
+  /** When the working stretch began, epoch ms; without it the clock starts when this is first drawn. */
+  startedAt?: number | null;
   /** Look-delay in ms before visually revealing the shimmer (default 700; 0 shows immediately). */
   delayMs?: number;
   className?: string;
@@ -77,12 +82,14 @@ export interface ActivityIndicatorProps {
 export const ActivityIndicator: React.FC<ActivityIndicatorProps> = ({
   state,
   label,
+  agentType = null,
+  startedAt = null,
   delayMs = DEFAULT_THINKING_DELAY_MS,
   className,
 }) => {
   // One clock for the whole working stretch: thinking -> tool -> thinking keeps counting, and the
   // indicator unmounts (so the clock restarts) only when the turn goes idle.
-  const [startedAt] = useState(() => Date.now());
+  const [drawnAt] = useState(() => Date.now());
   if (state === "idle") return null;
 
   const config = {
@@ -98,7 +105,12 @@ export const ActivityIndicator: React.FC<ActivityIndicatorProps> = ({
     <div className={cn("inline-flex items-center text-sm", config.textColor, className)}>
       <CrossfadeSlot swapKey={`${state}:${config.text}`}>
         {config.working ? (
-          <ThinkingLoader label={config.text} startedAt={startedAt} delayMs={delayMs} />
+          <ThinkingLoader
+            label={config.text}
+            startedAt={startedAt ?? drawnAt}
+            delayMs={delayMs}
+            mark={agentType ? <HarnessLogo logo={agentType} className="size-5 shrink-0" /> : undefined}
+          />
         ) : (
           <span className="inline-flex items-center gap-2">
             <AlertCircle aria-hidden="true" className="size-3.5 shrink-0" />
@@ -1387,6 +1399,7 @@ export const ReferencePartView: React.FC<{
             className={cn(
               "whitespace-pre-wrap text-chat-foreground break-words select-text",
               dc.proseHighlight,
+              mathInProse && dc.assistantBubble,
               className,
             )}
           >
@@ -1400,7 +1413,7 @@ export const ReferencePartView: React.FC<{
         <ReferenceProse
           text={part.text}
           assistant={mathInProse}
-          className={cn(dc.prose, "text-chat-foreground", className)}
+          className={cn(dc.prose, "text-chat-foreground", mathInProse && dc.assistantBubble, className)}
         />
       );
     case "thinking":

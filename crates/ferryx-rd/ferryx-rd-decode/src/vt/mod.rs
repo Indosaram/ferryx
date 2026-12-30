@@ -128,17 +128,30 @@ fn copy_cv_pixel_buffer_to_nv12(
         }
 
         let uv_rows = height.div_ceil(2);
-        let mut y_plane = vec![0_u8; width * height];
-        let mut uv_plane = vec![0_u8; width * uv_rows];
+        let y_len = width * height;
+        let uv_len = width * uv_rows;
+        let pool = crate::nv12_plane_pool();
+        let mut y_plane = pool.checkout(y_len);
+        let mut uv_plane = pool.checkout(uv_len);
 
-        for row in 0..height {
-            let src_row = std::slice::from_raw_parts(y_base.add(row * y_stride), width);
-            y_plane[row * width..(row + 1) * width].copy_from_slice(src_row);
+        if y_stride == width {
+            let src = std::slice::from_raw_parts(y_base, y_len);
+            y_plane.extend_from_slice(src);
+        } else {
+            for row in 0..height {
+                let src_row = std::slice::from_raw_parts(y_base.add(row * y_stride), width);
+                y_plane.extend_from_slice(src_row);
+            }
         }
 
-        for row in 0..uv_rows {
-            let src_row = std::slice::from_raw_parts(uv_base.add(row * uv_stride), width);
-            uv_plane[row * width..(row + 1) * width].copy_from_slice(src_row);
+        if uv_stride == width {
+            let src = std::slice::from_raw_parts(uv_base, uv_len);
+            uv_plane.extend_from_slice(src);
+        } else {
+            for row in 0..uv_rows {
+                let src_row = std::slice::from_raw_parts(uv_base.add(row * uv_stride), width);
+                uv_plane.extend_from_slice(src_row);
+            }
         }
 
         Ok(Nv12Frame {
@@ -193,6 +206,10 @@ impl HevcDecoder {
 
     pub fn acceleration(&self) -> HardwareAcceleration {
         HardwareAcceleration::VideoToolbox
+    }
+
+    pub fn recycle_frame(&self, frame: Nv12Frame) {
+        crate::recycle_nv12_frame(frame);
     }
 
     fn create_session(format_desc: ffi::CMVideoFormatDescriptionRef) -> Result<Self, DecodeError> {
