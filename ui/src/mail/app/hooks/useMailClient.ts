@@ -85,10 +85,90 @@ export function applyUnreadDeltas(accountFolders: AccountFolders[], deltas: Read
   });
 }
 
+/**
+ * Sorts emails by `date` descending using a single-pass Schwartzian transform
+ * (`Date.parse` once per email instead of `2 * N log N` `new Date()` allocations).
+ */
+export function sortEmailsByDateDesc(emails: readonly EmailSummary[]): EmailSummary[] {
+  if (emails.length <= 1) return emails.length === 0 ? [] : [emails[0]];
+  const keyed = new Array<{ email: EmailSummary; ts: number }>(emails.length);
+  for (let i = 0; i < emails.length; i++) {
+    const email = emails[i];
+    keyed[i] = { email, ts: Date.parse(email.date) || 0 };
+  }
+  keyed.sort((a, b) => b.ts - a.ts);
+  const out = new Array<EmailSummary>(keyed.length);
+  for (let i = 0; i < keyed.length; i++) {
+    out[i] = keyed[i].email;
+  }
+  return out;
+}
+
+/** Removes all emails whose `id` is in `ids` in O(N + K) time. */
+export function removeEmailsFromList(
+  prev: EmailSummary[],
+  ids: readonly string[],
+): EmailSummary[] {
+  if (ids.length === 0 || prev.length === 0) return prev;
+  const idSet = new Set(ids);
+  const next = prev.filter((email) => !idSet.has(email.id));
+  return next.length === prev.length ? prev : next;
+}
+
+/**
+ * Restores previously removed rows back to their original indices in O(N + K log K) time
+ * (exact order & dedup parity with sequential `splice(Math.min(row.index, next.length), 0, row.email)`).
+ */
+export function restoreEmailsIntoList(
+  prev: EmailSummary[],
+  rows: readonly { email: EmailSummary; index: number }[],
+): EmailSummary[] {
+  if (rows.length === 0) return prev;
+  const seen = new Set<string>();
+  for (let i = 0; i < prev.length; i++) {
+    seen.add(prev[i].id);
+  }
+  const sorted = [...rows].sort((a, b) => a.index - b.index);
+  const out: EmailSummary[] = [];
+  let p = 0;
+  for (let i = 0; i < sorted.length; i++) {
+    const row = sorted[i];
+    if (seen.has(row.email.id)) continue;
+    seen.add(row.email.id);
+    const targetIdx = Math.max(0, row.index);
+    while (out.length < targetIdx && p < prev.length) {
+      out.push(prev[p++]);
+    }
+    if (targetIdx < out.length) {
+      out.splice(targetIdx, 0, row.email);
+    } else {
+      out.push(row.email);
+    }
+  }
+  while (p < prev.length) {
+    out.push(prev[p++]);
+  }
+  return out;
+}
+
+/** Patches matching emails in O(N + K) time, preserving untouched row references. */
+export function patchEmailsInList(
+  prev: EmailSummary[],
+  ids: readonly string[],
+  patch: Partial<Pick<EmailSummary, "is_read" | "is_starred">>,
+): EmailSummary[] {
+  if (ids.length === 0 || prev.length === 0) return prev;
+  const idSet = new Set(ids);
+  return prev.map((email) => (idSet.has(email.id) ? { ...email, ...patch } : email));
+}
+
 export function useMailClient(onError?: (message: string) => void) {
   const [snapshot] = useState(readMailListSnapshot);
   const [accounts, setAccounts] = useState<AccountSummary[]>(snapshot?.accounts ?? []);
   const [accountFolders, setAccountFolders] = useState<AccountFolders[]>(snapshot?.accountFolders ?? []);
+  const accountFoldersRef = useRef(accountFolders);
+  accountFoldersRef.current = accountFolders;
+  const [folderReloadVersion, setFolderReloadVersion] = useState(0);
   const [selection, setSelection] = useState<MailboxSelection>(snapshot ? LANDING_SELECTION : null);
   const [emails, setEmails] = useState<EmailSummary[]>(snapshot?.emails ?? []);
   const [selectedEmail, setSelectedEmail] = useState<EmailDetail | null>(null);
@@ -209,23 +289,25 @@ export function useMailClient(onError?: (message: string) => void) {
     const generation = ++folderLoadGenerationRef.current;
     try {
       setError(null);
-      const results: AccountFolders[] = [];
-
-      for (const account of accounts) {
-        try {
-          const listResult = await api.listFolders(account.id);
-          const folders = Array.isArray(listResult) ? listResult : [];
-          results.push({ account, folders });
-        } catch (err) {
-          if (generation === folderLoadGenerationRef.current) {
-            reportError(i18next.t("app.errors.loadFoldersFor", { email: account.email }), err);
+      const results: AccountFolders[] = await Promise.all(
+        accounts.map(async (account): Promise<AccountFolders> => {
+          try {
+            const listResult = await api.listFolders(account.id);
+            const folders = Array.isArray(listResult) ? listResult : [];
+            return { account, folders };
+          } catch (err) {
+            if (generation === folderLoadGenerationRef.current) {
+              reportError(i18next.t("app.errors.loadFoldersFor", { email: account.email }), err);
+            }
+            return { account, folders: [] };
           }
-          results.push({ account, folders: [] });
-        }
-      }
+        }),
+      );
 
       if (generation !== folderLoadGenerationRef.current) return;
+      accountFoldersRef.current = results;
       setAccountFolders(results);
+      setFolderReloadVersion((v) => v + 1);
 
       // Auto-select aggregate Inbox if nothing selected
       setSelection((prev) => {
@@ -265,7 +347,9 @@ export function useMailClient(onError?: (message: string) => void) {
         }
       }));
 
+      accountFoldersRef.current = results;
       setAccountFolders(results);
+      setFolderReloadVersion((v) => v + 1);
 
       setSelection((prev) => {
         if (prev) return prev;
@@ -289,7 +373,7 @@ export function useMailClient(onError?: (message: string) => void) {
     ): Promise<{ results: AggregateAccountResult[]; hasMore: boolean }> => {
       const targets: { accountId: string; folderId: string }[] = [];
 
-      for (const af of accountFolders) {
+      for (const af of accountFoldersRef.current) {
         const folder = af.folders.find((f) => f.folder_type === folderType);
         if (folder) {
           targets.push({ accountId: af.account.id, folderId: folder.id });
@@ -339,7 +423,10 @@ export function useMailClient(onError?: (message: string) => void) {
 
       return { results: accountResults, hasMore: hasMoreResults };
     },
-    [accountFolders, reportError],
+    // Re-create only on explicit folder reloads (loadAllFolders/syncAllFolders),
+    // not on local unread-delta patches (applyUnreadDeltas).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [folderReloadVersion, reportError],
   );
 
   // Reset aggregate offsets when selection changes or accountFolders change materially
@@ -390,12 +477,7 @@ export function useMailClient(onError?: (message: string) => void) {
           if (cancelled) return;
 
           // Merge and sort all emails by date descending
-          const allEmails = results.flatMap((r) => r.emails);
-          allEmails.sort((a, b) => {
-            const ta = new Date(b.date).getTime() || 0;
-            const tb = new Date(a.date).getTime() || 0;
-            return ta - tb;
-          });
+          const allEmails = sortEmailsByDateDesc(results.flatMap((r) => r.emails));
 
           // Initialize offsets based on actual emails returned per account
           const initialOffsets: AggregateOffsets = {};
@@ -456,13 +538,7 @@ export function useMailClient(onError?: (message: string) => void) {
           const newEmails = results.flatMap((r) =>
             r.emails.filter((e) => !existingIds.has(e.id)),
           );
-          const merged = [...prev, ...newEmails];
-          merged.sort((a, b) => {
-            const ta = new Date(b.date).getTime() || 0;
-            const tb = new Date(a.date).getTime() || 0;
-            return ta - tb;
-          });
-          return merged;
+          return sortEmailsByDateDesc([...prev, ...newEmails]);
         });
 
         // Advance offsets for each account based on actual emails returned
@@ -489,11 +565,7 @@ export function useMailClient(onError?: (message: string) => void) {
         setEmails((prev) => {
           const existingIds = new Set(prev.map((e) => e.id));
           const fresh = result.filter((e) => !existingIds.has(e.id));
-          return [...prev, ...fresh].sort((a, b) => {
-            const ta = new Date(b.date).getTime() || 0;
-            const tb = new Date(a.date).getTime() || 0;
-            return ta - tb;
-          });
+          return sortEmailsByDateDesc([...prev, ...fresh]);
         });
         setHasMore(result.length === 50);
       }
@@ -620,13 +692,7 @@ export function useMailClient(onError?: (message: string) => void) {
           }
         }
 
-        allEmails.sort((a, b) => {
-          const ta = new Date(b.date).getTime() || 0;
-          const tb = new Date(a.date).getTime() || 0;
-          return ta - tb;
-        });
-
-        setEmails(allEmails);
+        setEmails(sortEmailsByDateDesc(allEmails));
         setAggregateOffsets(syncedOffsets);
       } else {
         const result = await api.syncFolder(selection.accountId, selection.folderId);
@@ -741,27 +807,24 @@ export function useMailClient(onError?: (message: string) => void) {
   }, []);
 
   const removeEmails = useCallback((ids: string[]) => {
-    setEmails(prev => prev.filter(email => !ids.includes(email.id)));
-    setSelectedEmail(prev => prev && ids.includes(prev.email.id) ? null : prev);
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    setEmails((prev) => prev.filter((email) => !idSet.has(email.id)));
+    setSelectedEmail((prev) => (prev && idSet.has(prev.email.id) ? null : prev));
   }, []);
 
   /** Puts back rows taken out by `removeEmails` (an undone archive/delete), at their old places. */
   const restoreEmails = useCallback((rows: readonly { email: EmailSummary; index: number }[]) => {
-    setEmails(prev => {
-      const next = [...prev];
-      for (const row of [...rows].sort((a, b) => a.index - b.index)) {
-        if (next.some(email => email.id === row.email.id)) continue;
-        next.splice(Math.min(row.index, next.length), 0, row.email);
-      }
-      return next;
-    });
+    setEmails((prev) => restoreEmailsIntoList(prev, rows));
   }, []);
 
   // Applies a server-confirmed read/star change to the loaded list and the
   // open email. An explicit read-state change supersedes the pending
   // auto-mark-read timer so "mark unread" is not reverted two seconds later.
   const patchEmails = useCallback((ids: string[], patch: Partial<Pick<EmailSummary, "is_read" | "is_starred">>) => {
-    if (patch.is_read !== undefined && selectingRef.current && ids.includes(selectingRef.current) && markReadTimerRef.current) {
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    if (patch.is_read !== undefined && selectingRef.current && idSet.has(selectingRef.current) && markReadTimerRef.current) {
       clearTimeout(markReadTimerRef.current);
       markReadTimerRef.current = null;
     }
@@ -769,8 +832,8 @@ export function useMailClient(onError?: (message: string) => void) {
       const deltas = unreadDeltas(emailsRef.current, ids, patch.is_read);
       setAccountFolders((prev) => applyUnreadDeltas(prev, deltas));
     }
-    setEmails(prev => prev.map(email => ids.includes(email.id) ? { ...email, ...patch } : email));
-    setSelectedEmail(prev => prev && ids.includes(prev.email.id) ? { ...prev, email: { ...prev.email, ...patch } } : prev);
+    setEmails((prev) => prev.map((email) => (idSet.has(email.id) ? { ...email, ...patch } : email)));
+    setSelectedEmail((prev) => (prev && idSet.has(prev.email.id) ? { ...prev, email: { ...prev.email, ...patch } } : prev));
   }, []);
 
   // Selection change handlers
