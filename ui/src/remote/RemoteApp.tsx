@@ -1759,19 +1759,57 @@ function mapReferenceTurns(page: ReferenceHistoryPage): MobileChatMessageProps[]
   });
 }
 
+const chatNewestTurnsStampCache = new WeakMap<ReferenceHistoryPage, string>();
+const chatComposerStampCache = new WeakMap<ReferenceHistoryPage, string>();
+
 /** Turn text and meta, so a replacement or a meta-only update does not keep the previous page. */
-function chatNewestTurnsStamp(page: ReferenceHistoryPage): string {
-  return page.turns.map((turn) => `${turn.id ?? ""}\0${JSON.stringify(turn.parts)}\0${JSON.stringify(turn.meta ?? null)}`).join("\n");
+export function chatNewestTurnsStamp(page: ReferenceHistoryPage): string {
+  const cached = chatNewestTurnsStampCache.get(page);
+  if (cached !== undefined) return cached;
+  const stamp = page.turns
+    .map(
+      (turn) =>
+        `${turn.id ?? ""}\0${turn.role}\0${turn.startedAt ?? ""}\0${turn.endedAt ?? ""}\0${turn.source ?? ""}\0${turn.abandoned ?? ""}\0${JSON.stringify(turn.parts)}\0${JSON.stringify(turn.meta ?? null)}`,
+    )
+    .join("\n");
+  chatNewestTurnsStampCache.set(page, stamp);
+  return stamp;
 }
 
 /** What the composer controls offer and stand at, so a model change alone replaces the page. */
-function chatComposerStamp({ composer }: ReferenceHistoryPage): string {
-  if (!composer) return "";
-  return JSON.stringify([
-    composer.models?.current ?? null,
-    composer.models?.choices.length ?? 0,
-    composer.options.map((option) => [option.id, option.current]),
-  ]);
+function chatComposerStamp(page: ReferenceHistoryPage): string {
+  const cached = chatComposerStampCache.get(page);
+  if (cached !== undefined) return cached;
+  const { composer } = page;
+  const stamp = !composer
+    ? ""
+    : JSON.stringify([
+        composer.models?.current ?? null,
+        composer.models?.choices.length ?? 0,
+        composer.options.map((option) => [option.id, option.current]),
+      ]);
+  chatComposerStampCache.set(page, stamp);
+  return stamp;
+}
+
+export function isSameChatHistoryPage(
+  prev: ReferenceHistoryPage | null,
+  next: ReferenceHistoryPage,
+): boolean {
+  if (prev === next) return true;
+  if (prev === null) return false;
+  return (
+    prev.generation === next.generation &&
+    prev.source === next.source &&
+    prev.availability === next.availability &&
+    prev.hasMore === next.hasMore &&
+    (prev.unavailableReason ?? null) === (next.unavailableReason ?? null) &&
+    prev.turns.length === next.turns.length &&
+    (prev.cursor?.streamId ?? null) === (next.cursor?.streamId ?? null) &&
+    (prev.cursor?.offset ?? null) === (next.cursor?.offset ?? null) &&
+    chatComposerStamp(prev) === chatComposerStamp(next) &&
+    chatNewestTurnsStamp(prev) === chatNewestTurnsStamp(next)
+  );
 }
 
 /** A typed refusal from the prompt lane; the card reads `code` to tell a moved screen apart. */
@@ -2360,6 +2398,8 @@ export const RemoteHostConnection: React.FC<{
   const viewModeRef = useRef(viewMode);
   viewModeRef.current = viewMode;
   const [chatMessages, setChatMessages] = useState<MobileChatMessageProps[]>([]);
+  const chatMessagesRef = useRef<MobileChatMessageProps[]>(chatMessages);
+  chatMessagesRef.current = chatMessages;
   const [chatWarnings, setChatWarnings] = useState<readonly string[]>([]);
   // The lane the chat speaks to: the owning target of the session in focus.
 
@@ -6728,6 +6768,7 @@ export const RemoteHostConnection: React.FC<{
     let activeTicket: HistoryReadTicket | null = null;
     const controller = new AbortController();
     let openingRefused = false;
+    let lastAppliedPage: ReferenceHistoryPage | null = null;
 
     const readNewest = async (reason: HistoryReadReason, preset?: HistoryReadTicket): Promise<void> => {
       if (cancelled) return;
@@ -6778,105 +6819,107 @@ export const RemoteHostConnection: React.FC<{
         pendingFollowUp = settled.followUp;
         chatFenceRef.current = read.fence;
         chatPageRegistryRef.current = registryId;
-        // An unchanged page keeps its object, so the disclosure derived from it is not recomputed.
-        setChatPage((prev) =>
-          prev !== null &&
-          prev.generation === read.page.generation &&
-          prev.source === read.page.source &&
-          prev.availability === read.page.availability &&
-          prev.hasMore === read.page.hasMore &&
-          (prev.unavailableReason ?? null) === (read.page.unavailableReason ?? null) &&
-          prev.turns.length === read.page.turns.length &&
-          (prev.cursor?.streamId ?? null) === (read.page.cursor?.streamId ?? null) &&
-          (prev.cursor?.offset ?? null) === (read.page.cursor?.offset ?? null) &&
-          chatComposerStamp(prev) === chatComposerStamp(read.page) &&
-          chatNewestTurnsStamp(prev) === chatNewestTurnsStamp(read.page)
-            ? prev
-            : read.page,
-        );
+
         const start = read.page.cursor ?? null;
         const anchor = chatNewestStartRef.current;
-        const mapped = mapReferenceTurns(read.page);
-        const previousTurns = chatNewestTurnsRef.current;
-        chatNewestTurnsRef.current = mapped;
-        // The window slid forward on the same stream: the turns it slid past join the end of the
-        // older block, so the older pages stay and nothing goes missing between them. That holds
-        // only while the new window still starts inside the old one; past that the gap is unknown.
-        let slidOut: MobileChatMessageProps[] | null = null;
-        if (
-          chatLoadedOlderRef.current &&
-          start !== null &&
-          anchor !== null &&
-          start.streamId === anchor.streamId &&
-          start.offset > anchor.offset &&
-          mapped.length > 0
-        ) {
-          const joinAt = chatSlideJoin(previousTurns, mapped);
-          if (joinAt >= 0) slidOut = previousTurns.slice(0, joinAt);
-        }
-        if (slidOut !== null) {
-          chatNewestStartRef.current = start;
-          const absorbed = slidOut;
-          if (absorbed.length > 0) setChatOlderMessages((prev) => [...prev, ...absorbed]);
-        }
-        const moved =
-          slidOut === null &&
-          (start === null || anchor === null || start.streamId !== anchor.streamId || start.offset !== anchor.offset);
-        if (moved) {
-          // an older read still out started from the old anchor: its page no longer joins this one
-          chatOlderGenerationRef.current += 1;
-          setChatOlderLoading(false);
-        }
-        if (chatLoadedOlderRef.current && moved) {
-          chatLoadedOlderRef.current = false;
-          setChatLoadedOlder(false);
-          setChatOlderMessages([]);
-          setChatOlderFailed(false);
-        }
-        if (!chatLoadedOlderRef.current) {
-          chatNewestStartRef.current = start;
-          setChatOlderCursor(read.page.cursor ?? null);
-          setChatHasOlder(read.page.hasMore && read.page.cursor != null);
-        }
-        setChatMessages((prev) => {
-          const pending = prev.filter((message) => message.id.startsWith("pending-"));
-          // An echo retires only against a turn that is new since it was sent: an earlier turn with
-          // the same words is not its delivery. A turn is new when its id was not on screen at send
-          // time (the window may have slid the earlier one out) or when the count grew past the
-          // baseline. Each new matching turn retires at most one echo.
-          const spent = new Map<string, number>();
-          const kept = pending.filter((echo) => {
-            const words = referenceSentWords(echo.content);
-            const key = `${echo.role}\u0000${words}`;
-            const matching = mapped.filter((turn) => turn.role === echo.role && referenceSentWords(turn.content) === words);
-            const baseline = chatEchoBaselineRef.current.get(echo.id) ?? { ids: new Set<string>(), count: 0 };
-            const fresh = Math.max(
-              matching.filter((turn) => !baseline.ids.has(turn.id)).length,
-              matching.length - baseline.count,
-            );
-            const used = spent.get(key) ?? 0;
-            if (fresh > used) {
-              spent.set(key, used + 1);
-              chatEchoBaselineRef.current.delete(echo.id);
-              return false;
-            }
-            return true;
+        const cursorUnchanged =
+          (start?.streamId ?? null) === (anchor?.streamId ?? null) &&
+          (start?.offset ?? null) === (anchor?.offset ?? null);
+        const hasPendingEcho =
+          chatEchoBaselineRef.current.size > 0 ||
+          chatMessagesRef.current.some((message) => message.id.startsWith("pending-"));
+        const pageUnchanged =
+          lastAppliedPage !== null &&
+          cursorUnchanged &&
+          !hasPendingEcho &&
+          isSameChatHistoryPage(lastAppliedPage, read.page);
+
+        if (!pageUnchanged) {
+          lastAppliedPage = read.page;
+          // An unchanged page keeps its object, so the disclosure derived from it is not recomputed.
+          setChatPage((prev) => (isSameChatHistoryPage(prev, read.page) ? prev : read.page));
+          const mapped = mapReferenceTurns(read.page);
+          const previousTurns = chatNewestTurnsRef.current;
+          chatNewestTurnsRef.current = mapped;
+          // The window slid forward on the same stream: the turns it slid past join the end of the
+          // older block, so the older pages stay and nothing goes missing between them. That holds
+          // only while the new window still starts inside the old one; past that the gap is unknown.
+          let slidOut: MobileChatMessageProps[] | null = null;
+          if (
+            chatLoadedOlderRef.current &&
+            start !== null &&
+            anchor !== null &&
+            start.streamId === anchor.streamId &&
+            start.offset > anchor.offset &&
+            mapped.length > 0
+          ) {
+            const joinAt = chatSlideJoin(previousTurns, mapped);
+            if (joinAt >= 0) slidOut = previousTurns.slice(0, joinAt);
+          }
+          if (slidOut !== null) {
+            chatNewestStartRef.current = start;
+            const absorbed = slidOut;
+            if (absorbed.length > 0) setChatOlderMessages((prev) => [...prev, ...absorbed]);
+          }
+          const moved =
+            slidOut === null &&
+            (start === null || anchor === null || start.streamId !== anchor.streamId || start.offset !== anchor.offset);
+          if (moved) {
+            // an older read still out started from the old anchor: its page no longer joins this one
+            chatOlderGenerationRef.current += 1;
+            setChatOlderLoading(false);
+          }
+          if (chatLoadedOlderRef.current && moved) {
+            chatLoadedOlderRef.current = false;
+            setChatLoadedOlder(false);
+            setChatOlderMessages([]);
+            setChatOlderFailed(false);
+          }
+          if (!chatLoadedOlderRef.current) {
+            chatNewestStartRef.current = start;
+            setChatOlderCursor(read.page.cursor ?? null);
+            setChatHasOlder(read.page.hasMore && read.page.cursor != null);
+          }
+          setChatMessages((prev) => {
+            const pending = prev.filter((message) => message.id.startsWith("pending-"));
+            // An echo retires only against a turn that is new since it was sent: an earlier turn with
+            // the same words is not its delivery. A turn is new when its id was not on screen at send
+            // time (the window may have slid the earlier one out) or when the count grew past the
+            // baseline. Each new matching turn retires at most one echo.
+            const spent = new Map<string, number>();
+            const kept = pending.filter((echo) => {
+              const words = referenceSentWords(echo.content);
+              const key = `${echo.role}\u0000${words}`;
+              const matching = mapped.filter((turn) => turn.role === echo.role && referenceSentWords(turn.content) === words);
+              const baseline = chatEchoBaselineRef.current.get(echo.id) ?? { ids: new Set<string>(), count: 0 };
+              const fresh = Math.max(
+                matching.filter((turn) => !baseline.ids.has(turn.id)).length,
+                matching.length - baseline.count,
+              );
+              const used = spent.get(key) ?? 0;
+              if (fresh > used) {
+                spent.set(key, used + 1);
+                chatEchoBaselineRef.current.delete(echo.id);
+                return false;
+              }
+              return true;
+            });
+            // A turn that reads the same as the one on screen keeps its object, so it is not redrawn.
+            const previousById = new Map<string, MobileChatMessageProps>();
+            for (const message of prev) previousById.set(message.id, message);
+            const reused = mapped.map((turn) => {
+              const previous = previousById.get(turn.id);
+              return previous !== undefined && chatTurnSignature(previous) === chatTurnSignature(turn)
+                ? previous
+                : turn;
+            });
+            const { messages: capped, truncated } = capRetainedMessages([...reused, ...kept]);
+            if (truncated) chatRetentionTruncatedRef.current = true;
+            return capped.length === prev.length && capped.every((message, index) => message === prev[index])
+              ? prev
+              : capped;
           });
-          // A turn that reads the same as the one on screen keeps its object, so it is not redrawn.
-          const previousById = new Map<string, MobileChatMessageProps>();
-          for (const message of prev) previousById.set(message.id, message);
-          const reused = mapped.map((turn) => {
-            const previous = previousById.get(turn.id);
-            return previous !== undefined && chatTurnSignature(previous) === chatTurnSignature(turn)
-              ? previous
-              : turn;
-          });
-          const { messages: capped, truncated } = capRetainedMessages([...reused, ...kept]);
-          if (truncated) chatRetentionTruncatedRef.current = true;
-          return capped.length === prev.length && capped.every((message, index) => message === prev[index])
-            ? prev
-            : capped;
-        });
+        }
         setChatWarnings((prev) => {
           // The page's own disclosure is drawn by the page banner from `chatPage`, which follows
           // every read; repeating it here would draw it twice and outlive the page that said it.
