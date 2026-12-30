@@ -114,10 +114,25 @@ fn format_uid_set(uids: &[u32]) -> String {
         .join(",")
 }
 
+/// Lightweight folder state returned by IMAP `STATUS (UIDVALIDITY UIDNEXT MESSAGES HIGHESTMODSEQ)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FolderStatus {
+    pub uid_validity: u32,
+    pub uid_next: u32,
+    pub messages: u32,
+    pub highest_modseq: Option<u64>,
+}
+
+/// Minimum RFC822.SIZE (bytes) above which `fetch_body_with_mdn_by_uid` fetches only
+/// `text/plain` and `text/html` MIME parts instead of the full raw `BODY.PEEK[]`.
+const BODY_PARTS_ONLY_SIZE_THRESHOLD: u32 = 64 * 1024;
+
 pub struct ImapClient {
     session: Option<Session<ImapTlsStream>>,
     /// Track the currently selected folder to avoid redundant SELECT calls
     selected_folder: Option<String>,
+    /// Cached `(folder, uid_validity)` updated on SELECT/EXAMINE and cleared on close/error.
+    selected_folder_uid_validity: Option<(String, u32)>,
     /// Per-session cached `(has_uidplus, has_move)` from `CAPABILITY`, cleared on logout/drop.
     cached_capabilities: Option<(bool, bool)>,
     /// Set when the underlying stream hits an I/O or EOF drop (`imap::Error::Io` / `ConnectionLost`).
@@ -492,6 +507,7 @@ impl ImapClient {
         if matches!(error, imap::Error::Io(_) | imap::Error::ConnectionLost) {
             self.connection_broken = true;
             self.selected_folder = None;
+            self.selected_folder_uid_validity = None;
             self.cached_capabilities = None;
         }
         AppError::Network(error.to_string())
@@ -501,6 +517,7 @@ impl ImapClient {
         if matches!(error, imap::Error::Io(_) | imap::Error::ConnectionLost) {
             self.connection_broken = true;
             self.selected_folder = None;
+            self.selected_folder_uid_validity = None;
             self.cached_capabilities = None;
         }
         AppError::Network(format!("{prefix}: {error}"))
@@ -526,8 +543,10 @@ impl ImapClient {
     fn select_folder_if_needed(&mut self, folder: &str) -> Result<(), AppError> {
         if self.selected_folder.as_deref() != Some(folder) {
             let res = self.session().select(folder);
-            res.map_err(|e| self.map_imap_err(e))?;
+            let mailbox = res.map_err(|e| self.map_imap_err(e))?;
+            let uid_validity = mailbox.uid_validity.unwrap_or(0);
             self.selected_folder = Some(folder.to_string());
+            self.selected_folder_uid_validity = Some((folder.to_string(), uid_validity));
         }
         Ok(())
     }
@@ -599,6 +618,7 @@ impl ImapClient {
         Ok(Self {
             session: Some(session),
             selected_folder: None,
+            selected_folder_uid_validity: None,
             cached_capabilities: None,
             connection_broken: false,
             pooled: false,
@@ -624,6 +644,7 @@ impl ImapClient {
         Ok(Self {
             session: Some(session),
             selected_folder: None,
+            selected_folder_uid_validity: None,
             cached_capabilities: None,
             connection_broken: false,
             pooled: false,
@@ -680,6 +701,7 @@ impl ImapClient {
         Ok(Self {
             session: Some(session),
             selected_folder: None,
+            selected_folder_uid_validity: None,
             cached_capabilities: None,
             connection_broken: false,
             pooled: false,
@@ -721,7 +743,9 @@ impl ImapClient {
             .session()
             .select(folder)
             .map_err(|e| AppError::Network(e.to_string()))?;
+        let uid_validity = mailbox.uid_validity.unwrap_or(0);
         self.selected_folder = Some(folder.to_string());
+        self.selected_folder_uid_validity = Some((folder.to_string(), uid_validity));
         let total = mailbox.exists;
 
         if total == 0 {
@@ -773,6 +797,7 @@ impl ImapClient {
         // EXAMINE opens read-only; force subsequent write paths to re-SELECT.
         self.selected_folder = None;
         let uid_validity = mailbox.uid_validity.unwrap_or(0);
+        self.selected_folder_uid_validity = Some((folder.to_string(), uid_validity));
         if mailbox.exists == 0 {
             return Ok((Vec::new(), uid_validity));
         }
@@ -818,10 +843,13 @@ impl ImapClient {
         if uids.is_empty() {
             return Ok(Vec::new());
         }
-        self.session()
+        let mailbox = self
+            .session()
             .examine(folder)
             .map_err(|e| AppError::Network(format!("Failed to examine folder {folder}: {e}")))?;
         self.selected_folder = None;
+        self.selected_folder_uid_validity =
+            Some((folder.to_string(), mailbox.uid_validity.unwrap_or(0)));
 
         let mut envelopes = Vec::with_capacity(uids.len());
         for chunk in uids.chunks(100) {
@@ -859,8 +887,9 @@ impl ImapClient {
             .session()
             .select(folder)
             .map_err(|e| AppError::Network(format!("Failed to select folder: {}", e)))?;
-        self.selected_folder = Some(folder.to_string());
         let uid_validity = mailbox.uid_validity.unwrap_or(0);
+        self.selected_folder = Some(folder.to_string());
+        self.selected_folder_uid_validity = Some((folder.to_string(), uid_validity));
 
         if mailbox.exists == 0 {
             return Ok((vec![], uid_validity));
@@ -907,8 +936,9 @@ impl ImapClient {
             .session()
             .select(folder)
             .map_err(|e| AppError::Network(format!("Failed to select folder: {}", e)))?;
-        self.selected_folder = Some(folder.to_string());
         let uid_validity = mailbox.uid_validity.unwrap_or(0);
+        self.selected_folder = Some(folder.to_string());
+        self.selected_folder_uid_validity = Some((folder.to_string(), uid_validity));
         let exists = mailbox.exists;
         if exists == 0 {
             return Ok((vec![], uid_validity, 0));
@@ -926,16 +956,37 @@ impl ImapClient {
             .session()
             .select(folder)
             .map_err(|error| AppError::Network(format!("Failed to select folder: {error}")))?;
-        self.selected_folder = Some(folder.to_string());
         let epoch = mailbox.uid_validity.unwrap_or(0);
+        self.selected_folder = Some(folder.to_string());
+        self.selected_folder_uid_validity = Some((folder.to_string(), epoch));
         if mailbox.exists == 0 || before_uid <= 1 {
             return Ok((Vec::new(), epoch));
         }
-        let matches = self
-            .session()
-            .search(format!("UID 1:{}", before_uid - 1))
-            .map_err(|error| AppError::Network(error.to_string()))?;
-        let Some(last_sequence) = matches.into_iter().max() else {
+        // Bound the initial UID search window to avoid downloading tens of thousands of
+        // sequence numbers on large mailboxes, expanding exponentially only when empty.
+        const BEFORE_UID_WINDOW: u32 = 2000;
+        let mut window_end = before_uid - 1;
+        let mut window_size = BEFORE_UID_WINDOW;
+        let mut last_sequence = None;
+        while window_end >= 1 {
+            let window_start = window_end
+                .saturating_sub(window_size.saturating_sub(1))
+                .max(1);
+            let matches = self
+                .session()
+                .search(format!("UID {window_start}:{window_end}"))
+                .map_err(|error| AppError::Network(error.to_string()))?;
+            if let Some(max_seq) = matches.into_iter().max() {
+                last_sequence = Some(max_seq);
+                break;
+            }
+            if window_start == 1 {
+                break;
+            }
+            window_end = window_start - 1;
+            window_size = window_size.saturating_mul(4);
+        }
+        let Some(last_sequence) = last_sequence else {
             return Ok((Vec::new(), epoch));
         };
         let mut envelopes = self.fetch_envelopes_from_selected(last_sequence, 0, 500)?;
@@ -1023,11 +1074,33 @@ impl ImapClient {
 
     #[allow(dead_code)]
     pub fn get_uid_validity(&mut self, folder: &str) -> Result<u32, AppError> {
+        if let Some((ref selected, uid_validity)) = self.selected_folder_uid_validity {
+            if selected == folder && uid_validity != 0 {
+                return Ok(uid_validity);
+            }
+        }
         let res = self.session().select(folder);
         let mailbox =
             res.map_err(|e| self.map_imap_err_with_prefix("Failed to select folder", e))?;
+        let uid_validity = mailbox.uid_validity.unwrap_or(0);
         self.selected_folder = Some(folder.to_string());
-        Ok(mailbox.uid_validity.unwrap_or(0))
+        self.selected_folder_uid_validity = Some((folder.to_string(), uid_validity));
+        Ok(uid_validity)
+    }
+
+    /// Queries lightweight folder status (`UIDVALIDITY`, `UIDNEXT`, `MESSAGES`, `HIGHESTMODSEQ`)
+    /// via IMAP `STATUS`. Returns `Ok(None)` when the server does not support `STATUS` /
+    /// `HIGHESTMODSEQ` or omits the untagged `* STATUS` response.
+    pub fn folder_status(&mut self, folder: &str) -> Result<Option<FolderStatus>, AppError> {
+        let cmd = format!(
+            "STATUS {} (UIDVALIDITY UIDNEXT MESSAGES HIGHESTMODSEQ)",
+            quote_imap_mailbox(folder)
+        );
+        match self.session().run_command_and_read_response(&cmd) {
+            Ok(raw) => Ok(parse_status_response(&raw)),
+            Err(imap::Error::No(_)) | Err(imap::Error::Bad(_)) => Ok(None),
+            Err(err) => Err(self.map_imap_err(err)),
+        }
     }
 
     /// Select and verify the mailbox epoch before any UID mutation.
@@ -1278,12 +1351,118 @@ impl ImapClient {
         folder: &str,
         uid: u32,
     ) -> Result<Option<BodyFetchWithMdn>, AppError> {
+        self.fetch_body_with_mdn_by_uid_hinted(folder, uid, None, false)
+    }
+
+    /// Like [`Self::fetch_body_with_mdn_by_uid`], with optional size and attachment hints from
+    /// the local envelope cache. Small attachment-free messages go straight to `BODY.PEEK[]` in
+    /// one RTT; large messages (`>= 64 KiB`) probe `(BODYSTRUCTURE RFC822.SIZE)` and fetch only
+    /// `text/plain` / `text/html` parts + `Disposition-Notification-To` header so multi-MB
+    /// attachments are never downloaded during body display or backfill.
+    pub fn fetch_body_with_mdn_by_uid_hinted(
+        &mut self,
+        folder: &str,
+        uid: u32,
+        size_hint: Option<u64>,
+        has_attachments_hint: bool,
+    ) -> Result<Option<BodyFetchWithMdn>, AppError> {
         self.select_folder_if_needed(folder)?;
 
-        let messages = self
+        if size_hint.is_some_and(|s| s < u64::from(BODY_PARTS_ONLY_SIZE_THRESHOLD))
+            && !has_attachments_hint
+        {
+            return self.fetch_full_body_with_mdn_by_uid_selected(uid);
+        }
+
+        let probe_res = self
             .session()
-            .uid_fetch(uid.to_string(), "BODY.PEEK[]")
-            .map_err(|e| AppError::Network(e.to_string()))?;
+            .uid_fetch(uid.to_string(), "(BODYSTRUCTURE RFC822.SIZE)");
+        let probe = probe_res.map_err(|e| self.map_imap_err(e))?;
+        let Some(meta) = probe.iter().next() else {
+            return Ok(None);
+        };
+
+        let rfc822_size = meta.size.unwrap_or(0);
+        if rfc822_size >= BODY_PARTS_ONLY_SIZE_THRESHOLD {
+            if let Some(structure) = meta.bodystructure() {
+                let plan = plan_body_parts(structure);
+                if !plan.requires_full_rfc822
+                    && (plan.text_plain.is_some() || plan.text_html.is_some())
+                {
+                    if let Some(body) = self.fetch_planned_body_parts(uid, &plan)? {
+                        return Ok(Some(body));
+                    }
+                }
+            }
+        }
+
+        self.fetch_full_body_with_mdn_by_uid_selected(uid)
+    }
+
+    fn fetch_planned_body_parts(
+        &mut self,
+        uid: u32,
+        plan: &BodyFetchPlan,
+    ) -> Result<Option<BodyFetchWithMdn>, AppError> {
+        let mut items = Vec::with_capacity(3);
+        if let Some(ref plain) = plan.text_plain {
+            items.push(format!("BODY.PEEK[{}]", plain.part_id));
+        }
+        if let Some(ref html) = plan.text_html {
+            items.push(format!("BODY.PEEK[{}]", html.part_id));
+        }
+        items.push("BODY.PEEK[HEADER.FIELDS (Disposition-Notification-To)]".to_string());
+
+        let query = format!("({})", items.join(" "));
+        let res = self.session().uid_fetch(uid.to_string(), &query);
+        let messages = res.map_err(|e| self.map_imap_err(e))?;
+        let Some(message) = messages.iter().next() else {
+            return Ok(None);
+        };
+
+        let mut body_text = None;
+        if let Some(ref plain) = plan.text_plain {
+            let section_path = SectionPath::Part(plain.section_path.clone(), None);
+            if let Some(raw) = message.section(&section_path) {
+                body_text = Some(decode_body_part_text(
+                    raw,
+                    plain.transfer_encoding,
+                    plain.charset.as_deref(),
+                )?);
+            }
+        }
+
+        let mut body_html = None;
+        if let Some(ref html) = plan.text_html {
+            let section_path = SectionPath::Part(html.section_path.clone(), None);
+            if let Some(raw) = message.section(&section_path) {
+                body_html = Some(decode_body_part_text(
+                    raw,
+                    html.transfer_encoding,
+                    html.charset.as_deref(),
+                )?);
+            }
+        }
+
+        if body_text.is_none() && body_html.is_none() {
+            return Ok(None);
+        }
+
+        let mdn_requested = message.header().and_then(parse_mdn_header);
+
+        Ok(Some(BodyFetchWithMdn {
+            body_text,
+            body_html,
+            mdn_requested,
+        }))
+    }
+
+    fn fetch_full_body_with_mdn_by_uid_selected(
+        &mut self,
+        uid: u32,
+    ) -> Result<Option<BodyFetchWithMdn>, AppError> {
+        let res = self.session().uid_fetch(uid.to_string(), "BODY.PEEK[]");
+        let messages = res.map_err(|e| self.map_imap_err(e))?;
 
         let message = match messages.iter().next() {
             Some(m) => m,
@@ -1349,6 +1528,7 @@ impl ImapClient {
 
     pub fn logout(&mut self) -> Result<(), AppError> {
         self.selected_folder = None;
+        self.selected_folder_uid_validity = None;
         self.cached_capabilities = None;
         if let Some(mut session) = self.session.take() {
             if self.connection_broken {
@@ -1373,6 +1553,7 @@ impl ImapClient {
 
     pub fn clear_selected_folder(&mut self) {
         self.selected_folder = None;
+        self.selected_folder_uid_validity = None;
     }
 
     /// Take ownership of the underlying IMAP session.
@@ -1380,6 +1561,7 @@ impl ImapClient {
     pub fn take_session(mut self) -> Option<Session<ImapTlsStream>> {
         self.pooled = true; // prevent Drop from logging out
         self.selected_folder = None;
+        self.selected_folder_uid_validity = None;
         self.cached_capabilities = None;
         self.session.take()
     }
@@ -1741,6 +1923,191 @@ fn decode_attachment_bytes(bytes: &[u8], encoding: &'static str) -> Result<Vec<u
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BodyPartPlan {
+    part_id: String,
+    section_path: Vec<u32>,
+    transfer_encoding: &'static str,
+    charset: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct BodyFetchPlan {
+    text_plain: Option<BodyPartPlan>,
+    text_html: Option<BodyPartPlan>,
+    has_non_body_parts: bool,
+    requires_full_rfc822: bool,
+}
+
+fn plan_body_parts(structure: &BodyStructure<'_>) -> BodyFetchPlan {
+    let mut plan = BodyFetchPlan::default();
+    collect_body_parts(structure, &[], &mut plan);
+    plan
+}
+
+fn collect_body_parts(body: &BodyStructure<'_>, prefix: &[u32], plan: &mut BodyFetchPlan) {
+    if plan.requires_full_rfc822 {
+        return;
+    }
+    match body {
+        BodyStructure::Multipart { common, bodies, .. } => {
+            if common.ty.subtype.eq_ignore_ascii_case("signed")
+                || common.ty.subtype.eq_ignore_ascii_case("encrypted")
+            {
+                plan.requires_full_rfc822 = true;
+                return;
+            }
+            for (idx, part) in bodies.iter().enumerate() {
+                let mut next_prefix = prefix.to_vec();
+                next_prefix.push((idx + 1) as u32);
+                collect_body_parts(part, &next_prefix, plan);
+                if plan.requires_full_rfc822 {
+                    return;
+                }
+            }
+        }
+        BodyStructure::Message { .. } => {
+            // Embedded message/rfc822 is a forwarded attachment; do not extract its body
+            // as the outer message's body.
+            plan.has_non_body_parts = true;
+        }
+        BodyStructure::Basic { common, .. } | BodyStructure::Text { common, .. } => {
+            if common.ty.ty.eq_ignore_ascii_case("application")
+                && (common.ty.subtype.eq_ignore_ascii_case("pkcs7-mime")
+                    || common.ty.subtype.eq_ignore_ascii_case("pkcs7-signature")
+                    || common.ty.subtype.eq_ignore_ascii_case("pgp-encrypted")
+                    || common.ty.subtype.eq_ignore_ascii_case("pgp-signature"))
+            {
+                plan.requires_full_rfc822 = true;
+                return;
+            }
+            if is_attachment(common.disposition.as_ref()) {
+                plan.has_non_body_parts = true;
+                return;
+            }
+            let section_path = if prefix.is_empty() {
+                vec![1]
+            } else {
+                prefix.to_vec()
+            };
+            let part_plan = || BodyPartPlan {
+                part_id: part_path_string(&section_path),
+                section_path: section_path.clone(),
+                transfer_encoding: part_transfer_encoding_name(body),
+                charset: extract_charset(common.ty.params.as_ref()),
+            };
+            if common.ty.ty.eq_ignore_ascii_case("text")
+                && common.ty.subtype.eq_ignore_ascii_case("plain")
+            {
+                if plan.text_plain.is_none() {
+                    plan.text_plain = Some(part_plan());
+                }
+            } else if common.ty.ty.eq_ignore_ascii_case("text")
+                && common.ty.subtype.eq_ignore_ascii_case("html")
+            {
+                if plan.text_html.is_none() {
+                    plan.text_html = Some(part_plan());
+                }
+            } else {
+                plan.has_non_body_parts = true;
+            }
+        }
+    }
+}
+
+fn extract_charset(params: Option<&Vec<(&str, &str)>>) -> Option<String> {
+    params.and_then(|pairs| {
+        pairs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("charset"))
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    })
+}
+
+fn decode_body_part_text(
+    raw: &[u8],
+    encoding: &'static str,
+    charset: Option<&str>,
+) -> Result<String, AppError> {
+    let decoded = decode_attachment_bytes(raw, encoding)?;
+    if let Some(cs) = charset.filter(|c| {
+        !c.is_empty()
+            && !c.eq_ignore_ascii_case("utf-8")
+            && !c.eq_ignore_ascii_case("utf8")
+            && !c.eq_ignore_ascii_case("us-ascii")
+            && !c.eq_ignore_ascii_case("ascii")
+    }) {
+        if let Some(decoder) = mail_parser::decoders::charsets::map::charset_decoder(cs.as_bytes())
+        {
+            return Ok(decoder(&decoded));
+        }
+    }
+    Ok(String::from_utf8_lossy(&decoded).into_owned())
+}
+
+fn parse_mdn_header(header_bytes: &[u8]) -> Option<String> {
+    if header_bytes.is_empty() {
+        return None;
+    }
+    let mut raw = header_bytes.to_vec();
+    if !raw.ends_with(b"\r\n\r\n") && !raw.ends_with(b"\n\n") {
+        raw.extend_from_slice(b"\r\n\r\n");
+    }
+    mail_parser::MessageParser::default()
+        .parse(&raw)?
+        .header_raw("Disposition-Notification-To")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn quote_imap_mailbox(folder: &str) -> String {
+    let escaped = folder.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+fn parse_status_response(raw: &[u8]) -> Option<FolderStatus> {
+    let text = String::from_utf8_lossy(raw);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.len() < 9 || !trimmed[..9].eq_ignore_ascii_case("* STATUS ") {
+            continue;
+        }
+        let open = trimmed.rfind('(')?;
+        let close = trimmed.rfind(')')?;
+        if close <= open {
+            continue;
+        }
+        let inner = &trimmed[open + 1..close];
+        let mut tokens = inner.split_ascii_whitespace();
+        let mut uid_validity = None;
+        let mut uid_next = None;
+        let mut messages = None;
+        let mut highest_modseq = None;
+        while let (Some(key), Some(val)) = (tokens.next(), tokens.next()) {
+            if key.eq_ignore_ascii_case("UIDVALIDITY") {
+                uid_validity = val.parse::<u32>().ok();
+            } else if key.eq_ignore_ascii_case("UIDNEXT") {
+                uid_next = val.parse::<u32>().ok();
+            } else if key.eq_ignore_ascii_case("MESSAGES") {
+                messages = val.parse::<u32>().ok();
+            } else if key.eq_ignore_ascii_case("HIGHESTMODSEQ") {
+                highest_modseq = val.parse::<u64>().ok().filter(|&v| v > 0);
+            }
+        }
+        let uid_validity = uid_validity.filter(|&v| v > 0)?;
+        let uid_next = uid_next?;
+        let messages = messages?;
+        return Some(FolderStatus {
+            uid_validity,
+            uid_next,
+            messages,
+            highest_modseq,
+        });
+    }
+    None
+}
+
 /// IMAP wire form of a LIST attribute (e.g. `\Drafts`). Special-use attributes
 /// arrive as `Custom`; `Debug` would render them as `Custom("\\Drafts")`, which
 /// `classify_folder` cannot match.
@@ -2074,6 +2441,307 @@ mod tests {
         assert_eq!(
             q,
             "FROM \"alice@example.com\" TO \"team@example.com\" SUBJECT \"Q4\\\\Summary\" SINCE 15-Jan-2026 BEFORE 31-Dec-2026 UNSEEN FLAGGED TEXT \"quarterly \\\"report\\\"\""
+        );
+    }
+
+    #[test]
+    fn decode_body_part_text_handles_base64_qp_and_iso8859_1() {
+        // Base64 UTF-8
+        let b64 = decode_body_part_text(b"SGVsbG8g8J+MjQ==", "base64", Some("utf-8")).unwrap();
+        assert_eq!(b64, "Hello \u{1f30d}");
+
+        // Quoted-printable UTF-8
+        let qp = decode_body_part_text(b"Caf=C3=A9 =\r\nmenu", "quoted-printable", Some("utf-8"))
+            .unwrap();
+        assert_eq!(qp, "Caf\u{00e9} menu");
+
+        // ISO-8859-1 (Latin-1) 0xE9 == 'é'
+        let latin1 = decode_body_part_text(b"Caf\xe9", "8bit", Some("iso-8859-1")).unwrap();
+        assert_eq!(latin1, "Caf\u{00e9}");
+    }
+
+    #[test]
+    fn parse_status_response_parses_modseq_and_ignores_missing() {
+        let with_modseq = b"* STATUS \"INBOX\" (MESSAGES 42 UIDNEXT 100 UIDVALIDITY 1234 HIGHESTMODSEQ 987654321)\r\nA1 OK STATUS completed\r\n";
+        assert_eq!(
+            parse_status_response(with_modseq),
+            Some(FolderStatus {
+                uid_validity: 1234,
+                uid_next: 100,
+                messages: 42,
+                highest_modseq: Some(987_654_321),
+            })
+        );
+
+        let without_modseq =
+            b"* STATUS \"INBOX\" (MESSAGES 5 UIDNEXT 10 UIDVALIDITY 99)\r\nA1 OK\r\n";
+        assert_eq!(
+            parse_status_response(without_modseq),
+            Some(FolderStatus {
+                uid_validity: 99,
+                uid_next: 10,
+                messages: 5,
+                highest_modseq: None,
+            })
+        );
+
+        assert_eq!(parse_status_response(b"A1 OK complete\r\n"), None);
+    }
+
+    #[test]
+    fn cached_selected_folder_uid_validity_skips_redundant_selects() {
+        let (mut client, commands, server) = loopback_tls_client(|tag, command| {
+            let upper = command.to_uppercase();
+            if upper.starts_with("SELECT \"INBOX\"") {
+                Some(format!(
+                    "* 10 EXISTS\r\n* OK [UIDVALIDITY 1111] epoch\r\n{tag} OK [READ-WRITE] complete\r\n"
+                ))
+            } else if upper.starts_with("SELECT \"ARCHIVE\"") {
+                Some(format!(
+                    "* 5 EXISTS\r\n* OK [UIDVALIDITY 2222] epoch\r\n{tag} OK [READ-WRITE] complete\r\n"
+                ))
+            } else if upper == "LOGOUT" {
+                Some(format!("* BYE done\r\n{tag} OK complete\r\n"))
+            } else {
+                Some(format!("{tag} OK complete\r\n"))
+            }
+        });
+
+        for _ in 0..5 {
+            assert_eq!(client.get_uid_validity("INBOX").unwrap(), 1111);
+        }
+        assert_eq!(client.get_uid_validity("Archive").unwrap(), 2222);
+        assert_eq!(client.get_uid_validity("Archive").unwrap(), 2222);
+        client.logout().unwrap();
+        server.join().unwrap();
+
+        let cmds = commands.lock().unwrap();
+        let inbox_selects = cmds
+            .iter()
+            .filter(|c| c.eq_ignore_ascii_case("SELECT \"INBOX\""))
+            .count();
+        let archive_selects = cmds
+            .iter()
+            .filter(|c| c.eq_ignore_ascii_case("SELECT \"Archive\""))
+            .count();
+        assert_eq!(
+            inbox_selects, 1,
+            "5 calls on INBOX must issue 1 SELECT: {cmds:?}"
+        );
+        assert_eq!(
+            archive_selects, 1,
+            "2 calls on Archive must issue 1 SELECT: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn fetch_envelopes_before_uid_uses_bounded_window_and_expands_when_sparse() {
+        let (mut client, commands, server) = loopback_tls_client(|tag, command| {
+            let upper = command.to_uppercase();
+            if upper.starts_with("SELECT ") {
+                Some(format!(
+                    "* 100000 EXISTS\r\n* OK [UIDVALIDITY 777] epoch\r\n{tag} OK [READ-WRITE] complete\r\n"
+                ))
+            } else if upper == "SEARCH UID 98000:99999" {
+                // First bounded window is empty (sparse mailbox).
+                Some(format!("* SEARCH\r\n{tag} OK complete\r\n"))
+            } else if upper == "SEARCH UID 90000:97999" {
+                // Expanded window finds a message at sequence 50.
+                Some(format!("* SEARCH 50\r\n{tag} OK complete\r\n"))
+            } else if upper.starts_with("FETCH 50 ") {
+                Some(format!(
+                    "* 50 FETCH (UID 91234 FLAGS (\\Seen) ENVELOPE (\"Fri, 04 Sep 2026 23:30:00 -0700\" \"Sparse Mail\" ((NIL NIL \"sender\" \"example.invalid\")) NIL NIL NIL NIL NIL NIL \"<91234@example.invalid>\") RFC822.SIZE 128)\r\n{tag} OK complete\r\n"
+                ))
+            } else if upper == "LOGOUT" {
+                Some(format!("* BYE done\r\n{tag} OK complete\r\n"))
+            } else {
+                Some(format!("{tag} OK complete\r\n"))
+            }
+        });
+
+        let (envs, epoch) = client.fetch_envelopes_before_uid("INBOX", 100_000).unwrap();
+        client.logout().unwrap();
+        server.join().unwrap();
+
+        assert_eq!(epoch, 777);
+        assert_eq!(envs.len(), 1);
+        assert_eq!(envs[0].uid, 91234);
+
+        let cmds = commands.lock().unwrap();
+        assert!(
+            cmds.iter().any(|c| c == "SEARCH UID 98000:99999"),
+            "must search bounded 2000-UID window first: {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| c == "SEARCH UID 90000:97999"),
+            "must expand window when sparse: {cmds:?}"
+        );
+        assert!(
+            !cmds.iter().any(|c| c == "SEARCH UID 1:99999"),
+            "must never download all 99,999 sequence numbers when bounded window succeeds: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn fetch_body_parts_only_skips_2mb_pdf_attachment_on_wire() {
+        let plain_b64 = "SGVsbG8gZnJvbSBwbGFpbiBwYXJ0"; // "Hello from plain part"
+        let html_qp = "<p>Caf=C3=A9 <b>HTML</b></p>";
+        let mdn_hdr = "Disposition-Notification-To: boss@example.invalid\r\n\r\n";
+        let bytes_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bytes_sent_srv = Arc::clone(&bytes_sent);
+
+        let (mut client, commands, server) = loopback_tls_client(move |tag, command| {
+            let upper = command.to_uppercase();
+            let reply = if upper.starts_with("SELECT ") {
+                format!(
+                    "* 10 EXISTS\r\n* OK [UIDVALIDITY 1234] epoch\r\n{tag} OK [READ-WRITE] complete\r\n"
+                )
+            } else if upper == "UID FETCH 42 (BODYSTRUCTURE RFC822.SIZE)" {
+                // multipart/mixed: part 1 = multipart/alternative (1.1 text/plain base64, 1.2 text/html qp),
+                // part 2 = application/pdf 2 MiB attachment.
+                format!(
+                    "* 1 FETCH (UID 42 RFC822.SIZE 2150000 BODYSTRUCTURE (((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"BASE64\" 28 1)(\"TEXT\" \"HTML\" (\"CHARSET\" \"UTF-8\") NIL NIL \"QUOTED-PRINTABLE\" 28 1) \"ALTERNATIVE\")(\"APPLICATION\" \"PDF\" (\"NAME\" \"report.pdf\") NIL NIL \"BASE64\" 2140000 NIL (\"ATTACHMENT\" (\"FILENAME\" \"report.pdf\"))) \"MIXED\"))\r\n{tag} OK complete\r\n"
+                )
+            } else if upper.starts_with("UID FETCH 42 (BODY.PEEK[1.1]") {
+                format!(
+                    "* 1 FETCH (UID 42 BODY[1.1] {{{}}}\r\n{} BODY[1.2] {{{}}}\r\n{} BODY[HEADER.FIELDS (DISPOSITION-NOTIFICATION-TO)] {{{}}}\r\n{})\r\n{tag} OK complete\r\n",
+                    plain_b64.len(),
+                    plain_b64,
+                    html_qp.len(),
+                    html_qp,
+                    mdn_hdr.len(),
+                    mdn_hdr
+                )
+            } else if upper == "LOGOUT" {
+                format!("* BYE done\r\n{tag} OK complete\r\n")
+            } else {
+                format!("{tag} OK complete\r\n")
+            };
+            bytes_sent_srv.fetch_add(reply.len(), std::sync::atomic::Ordering::Relaxed);
+            Some(reply)
+        });
+
+        let (text, html, mdn) = client
+            .fetch_body_with_mdn_by_uid_hinted("INBOX", 42, Some(2_150_000), true)
+            .unwrap()
+            .unwrap();
+        client.logout().unwrap();
+        server.join().unwrap();
+
+        assert_eq!(text.as_deref(), Some("Hello from plain part"));
+        assert_eq!(html.as_deref(), Some("<p>Caf\u{00e9} <b>HTML</b></p>"));
+        assert_eq!(mdn.as_deref(), Some("boss@example.invalid"));
+
+        let cmds = commands.lock().unwrap();
+        assert!(
+            !cmds.iter().any(|c| c.contains("BODY.PEEK[]")),
+            "must NOT download full 2 MiB RFC822 message: {cmds:?}"
+        );
+        assert!(
+            !cmds.iter().any(|c| c.contains("BODY.PEEK[2]")),
+            "must NOT download 2 MiB PDF attachment part 2: {cmds:?}"
+        );
+        let wire_bytes = bytes_sent.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            wire_bytes < 2048,
+            "wire transfer must stay tiny (<2 KiB instead of 2 MiB), got {wire_bytes} bytes"
+        );
+    }
+
+    #[test]
+    fn fetch_body_parts_only_falls_back_to_full_rfc822_for_multipart_signed() {
+        let raw_msg =
+            "From: alice@example.invalid\r\nContent-Type: text/plain\r\n\r\nSigned body\r\n";
+        let (mut client, commands, server) = loopback_tls_client(move |tag, command| {
+            let upper = command.to_uppercase();
+            if upper.starts_with("SELECT ") {
+                Some(format!(
+                    "* 1 EXISTS\r\n* OK [UIDVALIDITY 1234] epoch\r\n{tag} OK [READ-WRITE] complete\r\n"
+                ))
+            } else if upper == "UID FETCH 42 (BODYSTRUCTURE RFC822.SIZE)" {
+                Some(format!(
+                    "* 1 FETCH (UID 42 RFC822.SIZE 200000 BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" 11 1)(\"APPLICATION\" \"PKCS7-SIGNATURE\" NIL NIL NIL \"BASE64\" 1024) \"SIGNED\"))\r\n{tag} OK complete\r\n"
+                ))
+            } else if upper == "UID FETCH 42 BODY.PEEK[]" {
+                Some(format!(
+                    "* 1 FETCH (UID 42 BODY[] {{{}}}\r\n{raw_msg})\r\n{tag} OK complete\r\n",
+                    raw_msg.len()
+                ))
+            } else if upper == "LOGOUT" {
+                Some(format!("* BYE done\r\n{tag} OK complete\r\n"))
+            } else {
+                Some(format!("{tag} OK complete\r\n"))
+            }
+        });
+
+        let (text, _html, _mdn) = client
+            .fetch_body_with_mdn_by_uid_hinted("INBOX", 42, Some(200_000), true)
+            .unwrap()
+            .unwrap();
+        client.logout().unwrap();
+        server.join().unwrap();
+
+        assert_eq!(text.as_deref(), Some("Signed body\r\n"));
+        let cmds = commands.lock().unwrap();
+        assert!(
+            cmds.iter().any(|c| c == "UID FETCH 42 BODY.PEEK[]"),
+            "multipart/signed must fall back to full BODY.PEEK[]: {cmds:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_mime_parse_full_rfc822_vs_body_parts_only() {
+        use base64::Engine as _;
+        use std::time::Instant;
+
+        const COUNT: usize = 100;
+        let pdf_raw = vec![0x25u8; 2 * 1024 * 1024]; // 2 MiB PDF payload
+        let pdf_b64 = base64::engine::general_purpose::STANDARD.encode(&pdf_raw);
+        let plain_body = "Hello team,\r\nPlease find the Q4 report attached.\r\n";
+        let html_body = "<html><body><p>Hello team,</p><p>Please find the Q4 report attached.</p></body></html>";
+        let plain_b64 = base64::engine::general_purpose::STANDARD.encode(plain_body);
+        let html_b64 = base64::engine::general_purpose::STANDARD.encode(html_body);
+
+        let full_rfc822 = format!(
+            "From: alice@example.com\r\nTo: bob@example.com\r\nSubject: Q4 Report\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"mix\"\r\n\r\n\
+--mix\r\nContent-Type: multipart/alternative; boundary=\"alt\"\r\n\r\n\
+--alt\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{plain_b64}\r\n\
+--alt\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{html_b64}\r\n\
+--alt--\r\n\
+--mix\r\nContent-Type: application/pdf; name=\"q4.pdf\"\r\nContent-Disposition: attachment; filename=\"q4.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{pdf_b64}\r\n\
+--mix--\r\n"
+        );
+        let full_bytes = full_rfc822.as_bytes();
+
+        let t0 = Instant::now();
+        let mut baseline_parsed_len = 0usize;
+        for _ in 0..COUNT {
+            let parsed = mail_parser::MessageParser::default()
+                .parse(full_bytes)
+                .unwrap();
+            baseline_parsed_len += parsed.body_text(0).map(|s| s.len()).unwrap_or(0);
+            baseline_parsed_len += parsed.body_html(0).map(|s| s.len()).unwrap_or(0);
+        }
+        let baseline_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let mut optimized_parsed_len = 0usize;
+        for _ in 0..COUNT {
+            let plain =
+                decode_body_part_text(plain_b64.as_bytes(), "base64", Some("utf-8")).unwrap();
+            let html = decode_body_part_text(html_b64.as_bytes(), "base64", Some("utf-8")).unwrap();
+            optimized_parsed_len += plain.len() + html.len();
+        }
+        let optimized_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(baseline_parsed_len, optimized_parsed_len);
+        let baseline_wire = full_bytes.len() * COUNT;
+        let optimized_wire = (plain_b64.len() + html_b64.len()) * COUNT;
+        let speedup = baseline_ms / optimized_ms.max(0.001);
+        let wire_reduction = baseline_wire as f64 / optimized_wire.max(1) as f64;
+        eprintln!(
+            "10WH_BENCH imap_100x_2mb_body_parse baseline_ms={baseline_ms:.2} optimized_ms={optimized_ms:.2} speedup={speedup:.1}x baseline_bytes={baseline_wire} optimized_bytes={optimized_wire} wire_reduction={wire_reduction:.1}x"
         );
     }
 }

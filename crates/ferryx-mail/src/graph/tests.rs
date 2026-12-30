@@ -494,3 +494,316 @@ fn only_a_busy_service_counts_as_unreachable() {
         assert!(matches!(error(status), AppError::Server(_)), "{status}");
     }
 }
+
+#[test]
+fn batch_set_flag_chunks_over_20_and_handles_out_of_order_404_and_429() {
+    let messages: Vec<MessageRef> = (0..25).map(|i| message(&format!("m{i}"))).collect();
+    // Chunk 1 (20 items): item "0" returns 404 (gone), item "1" returns 429 with Retry-After: 2,
+    // remaining 18 return 200 (returned in reverse order to verify ID mapping).
+    let mut chunk1_responses: Vec<Value> = (2..20)
+        .rev()
+        .map(|i| json!({"id": i.to_string(), "status": 200, "body": {}}))
+        .collect();
+    chunk1_responses.push(json!({
+        "id": "1",
+        "status": 429,
+        "headers": {"Retry-After": "2"},
+        "body": {}
+    }));
+    chunk1_responses.push(json!({"id": "0", "status": 404, "body": {}}));
+
+    // Retry for item "1" is sent in a follow-up $batch containing only id "1".
+    let retry_item1 = ok(json!({"responses": [{"id": "1", "status": 200, "body": {}}]}));
+
+    // Chunk 2 (5 items): all 200.
+    let chunk2_responses: Vec<Value> = (0..5)
+        .map(|i| json!({"id": i.to_string(), "status": 200, "body": {}}))
+        .collect();
+
+    let mut backend = backend(
+        "batch-chunk-429",
+        vec![
+            ok(json!({"responses": chunk1_responses})),
+            retry_item1,
+            ok(json!({"responses": chunk2_responses})),
+        ],
+    );
+
+    backend
+        .set_flag("INBOX", &messages, MessageFlag::Seen, true)
+        .unwrap();
+
+    let sent = requests(&backend);
+    assert_eq!(
+        sent.len(),
+        3,
+        "2 batch chunks + 1 retry batch for throttled item"
+    );
+    assert_eq!(sent[0].url, format!("{BASE}/$batch"));
+    assert_eq!(sent[1].url, format!("{BASE}/$batch"));
+    assert_eq!(sent[2].url, format!("{BASE}/$batch"));
+    assert_eq!(
+        *backend.transport.pauses.lock().unwrap(),
+        vec![Duration::from_secs(2)]
+    );
+}
+
+#[test]
+fn batch_falls_back_to_single_requests_on_404() {
+    let messages = vec![message("m1"), message("m2")];
+    let mut backend = backend(
+        "batch-fallback",
+        vec![
+            status(404, json!({"error": {"code": "NotFound"}})),
+            ok(json!({})),
+            ok(json!({})),
+        ],
+    );
+
+    backend
+        .set_flag("INBOX", &messages, MessageFlag::Flagged, true)
+        .unwrap();
+
+    let sent = requests(&backend);
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0].url, format!("{BASE}/$batch"));
+    assert_eq!(sent[1].url, format!("{BASE}/me/messages/m1"));
+    assert_eq!(sent[2].url, format!("{BASE}/me/messages/m2"));
+}
+
+#[test]
+fn partial_delta_flag_update_for_known_message_avoids_refetch() {
+    let known: Vec<String> = (0..50).map(|i| format!("known-{i}")).collect();
+    let mut delta_entries: Vec<Value> = (0..50)
+        .map(|i| {
+            json!({
+                "id": format!("known-{i}"),
+                "isRead": i % 2 == 0,
+                "flag": {"flagStatus": if i % 3 == 0 { "flagged" } else { "notFlagged" }},
+            })
+        })
+        .collect();
+    // Add one unknown partial entry that must still be refetched in full.
+    delta_entries.push(json!({"id": "unknown-1", "isRead": true}));
+
+    let mut backend = backend(
+        "partial-delta-fast",
+        vec![
+            ok(json!({
+                "value": delta_entries,
+                "@odata.deltaLink": delta_link("after-flags"),
+            })),
+            // Only 1 refetch for "unknown-1" (direct fast path since len == 1).
+            ok(entry("unknown-1", "2026-01-05T10:00:00Z")),
+        ],
+    );
+
+    let list = backend
+        .list_messages(
+            "INBOX",
+            ListRequest {
+                range: ListRange::After(0),
+                sync_state: Some(&delta_link("before-flags")),
+                known_remote_ids: &known,
+            },
+        )
+        .unwrap();
+
+    assert_eq!(list.messages.len(), 51);
+    assert_eq!(
+        requests(&backend).len(),
+        2,
+        "50 known partial flag updates must require 0 extra GETs; only 1 GET for unknown-1"
+    );
+    let known0 = list
+        .messages
+        .iter()
+        .find(|m| m.remote_id.as_deref() == Some("known-0"))
+        .unwrap();
+    assert!(known0.flags.iter().any(|f| f == "\\Seen"));
+    assert!(known0.flags.iter().any(|f| f == "\\Flagged"));
+    let known1 = list
+        .messages
+        .iter()
+        .find(|m| m.remote_id.as_deref() == Some("known-1"))
+        .unwrap();
+    assert!(!known1.flags.iter().any(|f| f == "\\Seen"));
+    assert!(!known1.flags.iter().any(|f| f == "\\Flagged"));
+}
+
+#[test]
+fn folder_ids_cache_reuses_across_instances_and_invalidates_on_create() {
+    let mailbox = "folder-cache-test-account";
+    invalidate_folder_cache(mailbox);
+
+    let wk_responses: Vec<Value> = WELL_KNOWN
+        .iter()
+        .enumerate()
+        .map(|(i, (wk, _))| {
+            json!({
+                "id": i.to_string(),
+                "status": 200,
+                "body": {"id": format!("id-{wk}")}
+            })
+        })
+        .collect();
+    let folders_page = json!({
+        "value": [
+            {"id": "id-inbox", "displayName": "Inbox"},
+            {"id": "id-archive", "displayName": "Archive"},
+        ]
+    });
+
+    let fake1 = FakeGraph {
+        answers: Mutex::new(vec![ok(json!({"responses": wk_responses})), ok(folders_page)].into()),
+        ..FakeGraph::default()
+    };
+    let mut b1 = GraphBackend::new(fake1, "token".into(), mailbox.into());
+    let listed = b1.list_folders().unwrap();
+    assert!(listed.iter().any(|f| f.path == "INBOX"));
+    assert_eq!(
+        requests(&b1).len(),
+        2,
+        "1 batch for WELL_KNOWN + 1 folder list"
+    );
+
+    // Second backend instance for same account must resolve folder_id from process cache (0 HTTP).
+    let fake2 = FakeGraph::default();
+    let mut b2 = GraphBackend::new(fake2, "token".into(), mailbox.into());
+    assert_eq!(b2.folder_id("INBOX").unwrap(), "id-inbox");
+    assert!(requests(&b2).is_empty(), "folder_id should hit TTL cache");
+
+    // Creating a folder invalidates the cache.
+    let fake3 = FakeGraph {
+        answers: Mutex::new(vec![ok(json!({"id": "id-new", "displayName": "Projects"}))].into()),
+        ..FakeGraph::default()
+    };
+    let mut b3 = GraphBackend::new(fake3, "token".into(), mailbox.into());
+    b3.create_folder("Projects").unwrap();
+
+    // After invalidation, cache entry is gone.
+    let cached = FOLDER_ID_CACHE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_key(mailbox);
+    assert!(!cached, "create_folder must invalidate folder_ids cache");
+}
+
+#[test]
+#[ignore = "10WH benchmark"]
+fn bench_graph_500_msg_sync_and_bulk_flag_roundtrips() {
+    use std::time::Instant;
+
+    // 1) 500-msg initial sync with 30% (150) messages having attachments.
+    let mut answers = Vec::new();
+    for page in 0..5 {
+        let mut items = Vec::with_capacity(100);
+        for i in 0..100 {
+            let idx = page * 100 + i;
+            let has_att = idx % 10 < 3; // 30%
+            items.push(json!({
+                "id": format!("msg-{idx}"),
+                "subject": format!("Subject {idx}"),
+                "receivedDateTime": "2026-06-01T12:00:00Z",
+                "internetMessageId": format!("<msg-{idx}@example.com>"),
+                "isRead": false,
+                "hasAttachments": has_att,
+            }));
+        }
+        let mut page_body = json!({"value": items});
+        if page < 4 {
+            page_body["@odata.nextLink"] = json!(delta_link(&format!("p{}", page + 1)));
+        } else {
+            page_body["@odata.deltaLink"] = json!(delta_link("done-500"));
+        }
+        answers.push(ok(page_body));
+    }
+    // 150 attachment fetches -> ceil(150 / 20) = 8 $batch requests.
+    for chunk in 0..8 {
+        let count = if chunk == 7 { 10 } else { 20 };
+        let responses: Vec<Value> = (0..count)
+            .map(|i| {
+                json!({
+                    "id": i.to_string(),
+                    "status": 200,
+                    "body": {"value": [{"id": "a1", "name": "doc.pdf", "contentType": "application/pdf", "size": 2048, "isInline": false}]}
+                })
+            })
+            .collect();
+        answers.push(ok(json!({"responses": responses})));
+    }
+
+    let t0 = Instant::now();
+    let mut b_init = backend("bench-graph-init-500", answers);
+    let init_list = b_init
+        .list_messages("INBOX", ListRequest::range(ListRange::After(0)))
+        .unwrap();
+    let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let init_rtts = requests(&b_init).len();
+    assert_eq!(init_list.messages.len(), 500);
+    assert!(init_rtts <= 13, "expected <= 13 RTTs, got {init_rtts}");
+
+    // 2) 500 partial-delta flag updates for known IDs -> 5 page RTTs, 0 message/attachment RTTs.
+    let known: Vec<String> = (0..500).map(|i| format!("msg-{i}")).collect();
+    let mut delta_answers = Vec::new();
+    for page in 0..5 {
+        let items: Vec<Value> = (0..100)
+            .map(|i| {
+                let idx = page * 100 + i;
+                json!({"id": format!("msg-{idx}"), "isRead": true})
+            })
+            .collect();
+        let mut page_body = json!({"value": items});
+        if page < 4 {
+            page_body["@odata.nextLink"] = json!(delta_link(&format!("dp{}", page + 1)));
+        } else {
+            page_body["@odata.deltaLink"] = json!(delta_link("done-delta"));
+        }
+        delta_answers.push(ok(page_body));
+    }
+    let t1 = Instant::now();
+    let mut b_delta = backend("bench-graph-delta-500", delta_answers);
+    let delta_list = b_delta
+        .list_messages(
+            "INBOX",
+            ListRequest {
+                range: ListRange::After(0),
+                sync_state: Some(&delta_link("done-500")),
+                known_remote_ids: &known,
+            },
+        )
+        .unwrap();
+    let delta_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let delta_rtts = requests(&b_delta).len();
+    assert_eq!(delta_list.messages.len(), 500);
+    assert_eq!(delta_rtts, 5);
+
+    // 3) 500 bulk set_flag -> 25 $batch RTTs (vs 500 single RTTs).
+    let refs: Vec<MessageRef> = (0..500).map(|i| message(&format!("msg-{i}"))).collect();
+    let flag_answers: Vec<_> = (0..25)
+        .map(|_| {
+            let responses: Vec<Value> = (0..20)
+                .map(|i| json!({"id": i.to_string(), "status": 200, "body": {}}))
+                .collect();
+            ok(json!({"responses": responses}))
+        })
+        .collect();
+    let t2 = Instant::now();
+    let mut b_flag = backend("bench-graph-flag-500", flag_answers);
+    b_flag
+        .set_flag("INBOX", &refs, MessageFlag::Seen, true)
+        .unwrap();
+    let flag_ms = t2.elapsed().as_secs_f64() * 1000.0;
+    let flag_rtts = requests(&b_flag).len();
+    assert_eq!(flag_rtts, 25);
+
+    eprintln!(
+        "10WH_BENCH graph_500_initial_sync rtts={init_rtts} (baseline=163) elapsed_ms={init_ms:.2}"
+    );
+    eprintln!(
+        "10WH_BENCH graph_500_partial_delta rtts={delta_rtts} (baseline=663) elapsed_ms={delta_ms:.2}"
+    );
+    eprintln!(
+        "10WH_BENCH graph_500_bulk_flag rtts={flag_rtts} (baseline=500) elapsed_ms={flag_ms:.2}"
+    );
+}
