@@ -66,13 +66,13 @@ function makeBookmarkTree(folderCount: number, bookmarksPerFolder: number): Book
         id: `b-${i}-${j}`,
         title: `Bookmark ${i}-${j}`,
         url: `https://example.test/${i}/${j}`,
-        folderId,
+        parentId: folderId,
         position: j,
         createdAt: 1700000000000 + i * 1000 + j,
-      } as BookmarkTree["bookmarks"][number]);
+      });
     }
   }
-  return { folders, bookmarks };
+  return { version: 1, folders, bookmarks };
 }
 
 describe("Wave 2 Browser UI performance regressions", () => {
@@ -228,15 +228,9 @@ describe("Wave 2 Browser UI performance regressions", () => {
     vi.useFakeTimers();
     render(
       <MahoLibraryMode
-        open
-        tabs={[]}
-        spaces={[]}
-        bookmarks={null}
-        downloads={[]}
         thumbnails={{}}
         onClose={vi.fn()}
-        onActivateTab={vi.fn()}
-        onRestoreTab={vi.fn()}
+        onOpenTab={vi.fn()}
         onOpenUrl={vi.fn()}
       />,
     );
