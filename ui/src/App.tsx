@@ -280,7 +280,7 @@ import {
 } from "./lib/tauri";
 import * as tauriApi from "./lib/tauri";
 import { dagRemoteWatchTargets, useDagWatchLifecycle } from "./lib/useDagWatchLifecycle";
-import { getCachedSshHosts, useSshHosts } from "./lib/sshHosts";
+import { extractIpcErrorMessage, getCachedSshHosts, useSshHosts } from "./lib/sshHosts";
 import { useTailscaleTargetsByHost } from "./lib/tailscaleDiscovery";
 import { createPairedDaemonProjectAdapter } from "./lib/pairedDaemonProject";
 import { isUnadoptedPane, retryUnadoptedPane, settleExitedPairedPane, settleLostPairedPane } from "./lib/pairedPaneRebind";
@@ -603,7 +603,7 @@ function formatIpcErrorSummary(error: { code: string; message: string }): string
 // the failure is shown with its reason and a retry instead of only reaching the console.
 export function reportLocalRegistrationFailure(project: RegisteredProject, error: unknown): void {
   const name = project.repoRoot.split(/[\\/]/).filter(Boolean).pop() ?? project.workspaceId;
-  const reason = error instanceof Error ? error.message : String(error);
+  const reason = extractIpcErrorMessage(error, "UNKNOWN");
   toast.error(`Couldn't open project "${name}"`, {
     id: `local-registration:${project.workspaceId}`,
     description: `New terminals in this project will fail until it registers. ${reason}`,
@@ -2138,16 +2138,31 @@ function WorkspaceApp({
     const { code, message, details } = toIpcError(error);
     suppressedRegistrationRuntimeErrorRef.current = { workspaceId, code, message };
     failedListingRef.current = workspaceId;
-    // Opening a project lists it twice; only the listing of the open project counts.
+    const previous = registrationRetryStateRef.current;
+    const dismissed = previous?.workspaceId === workspaceId && previous.dismissed;
+    // Opening a project lists it twice for SSH; only the listing of the open project counts.
     if (sshContactKey && registeredProjectIdRef.current === workspaceId) {
-      const previous = registrationRetryStateRef.current;
       registrationRetryStateRef.current = {
         ...afterFailedAttempt(previous, workspaceId),
-        dismissed: previous?.workspaceId === workspaceId && previous.dismissed,
+        dismissed,
         successCount: machineSuccessCount(sshContactKey),
       };
+    } else if (activeProjectRef.current.target?.kind === "pairedDaemon") {
+      registrationRetryStateRef.current = {
+        ...afterFailedAttempt(previous, workspaceId),
+        dismissed,
+      };
     }
-    setRegistrationError({ workspaceId, code, message, details });
+    if (!dismissed) {
+      setRegistrationError((current) =>
+        current &&
+        current.workspaceId === workspaceId &&
+        current.code === code &&
+        current.message === message
+          ? current
+          : { workspaceId, code, message, details },
+      );
+    }
   };
   /** Whatever asked again, an answer ends the failure. */
   const endListingFailure = (workspaceId: string) => {
@@ -2172,6 +2187,19 @@ function WorkspaceApp({
       : null,
     // `retryRegistration` asks again after a failed listing, and pauses between failures.
     isFocusRefreshHeld: () => failedListingRef.current === activeProject.workspaceId,
+    onRefreshSuccess: activeProject.target?.kind === "pairedDaemon"
+      ? (workspaceId, { authoritative }) => {
+          if (activeProjectRef.current.workspaceId === workspaceId && authoritative) {
+            noteMachineAnswered(workspaceId);
+            endListingFailure(workspaceId);
+          }
+        }
+      : undefined,
+    onRefreshError: activeProject.target?.kind === "pairedDaemon"
+      ? (workspaceId, error) => {
+          keepListingFailure(workspaceId, error);
+        }
+      : undefined,
     services: activeProject.target?.kind === "pairedDaemon"
       ? {
           ensureTerminalEvents,
@@ -2179,16 +2207,7 @@ function WorkspaceApp({
             const listing = { workspaceId: activeProject.workspaceId };
             // The project can already be open with its saved tabs, so a long wait is explained here.
             const slow = setTimeout(() => setSlowPairedListings((current) => [...current, listing]), SLOW_CONNECT_NOTICE_MS);
-            return listPairedProjectWorktrees(activeProject).then((listed) => {
-              if (listed) {
-                noteMachineAnswered(activeProject.workspaceId);
-                endListingFailure(activeProject.workspaceId);
-              }
-              return listed;
-            }).catch((error: unknown) => {
-              keepListingFailure(activeProject.workspaceId, error);
-              throw error;
-            }).finally(() => {
+            return listPairedProjectWorktrees(activeProject).finally(() => {
               clearTimeout(slow);
               setSlowPairedListings((current) => current.includes(listing) ? current.filter((other) => other !== listing) : current);
             });
@@ -2361,7 +2380,6 @@ function WorkspaceApp({
     const suppressed = suppressedRegistrationRuntimeErrorRef.current;
     suppressedRegistrationRuntimeErrorRef.current = null;
     if (
-      !activeRemoteHostRef.current &&
       suppressed &&
       suppressed.workspaceId === activeProjectRef.current.workspaceId &&
       suppressed.code === runtimeError.code &&
@@ -2525,7 +2543,10 @@ function WorkspaceApp({
         switchDebug("project.register.refresh.start", {
           workspaceId: activeProject.workspaceId,
         });
-        await refreshWorktreesRef.current({ allowCreate: false });
+        await refreshWorktreesRef.current({
+          allowCreate: false,
+          registrationHandoff: activeProject.target?.kind === "pairedDaemon",
+        });
         if (cancelled) {
           switchDebug("project.register.refresh.ignored", {
             workspaceId: activeProject.workspaceId,
@@ -2536,7 +2557,9 @@ function WorkspaceApp({
           workspaceId: activeProject.workspaceId,
         });
         registrationInFlightRef.current = false;
-        registrationRetryStateRef.current = null;
+        if (activeProject.target?.kind !== "pairedDaemon") {
+          registrationRetryStateRef.current = null;
+        }
         setRegisteredProjectId(activeProject.workspaceId);
         // A retry got through.
         if (registrationAttempt > 0 && activeProject.target?.kind === "ssh") void askSshMachineAgain(activeProject.target.hostId);
@@ -2587,6 +2610,7 @@ function WorkspaceApp({
     if (registeredProjectIdRef.current !== null) {
       // The project is open and only its listing failed.
       if (failedListingRef.current !== workspaceId) return;
+      if (target?.kind === "pairedDaemon" && retryState?.dismissed && !isMachineBack) return;
       // A machine that has done something else since is worth asking at once.
       const hasSucceededSince = target?.kind === "ssh" &&
         machineSuccessCount(sshMachineKey(target.hostId)) !== retryState?.successCount;

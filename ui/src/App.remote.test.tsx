@@ -935,6 +935,58 @@ describe("App SSH project lifecycle", () => {
     }
   });
 
+  it("auto-clears paired registration error toast only on authoritative focus recovery (not null)", async () => {
+    const paired: RegisteredProject = { workspaceId: `daemon:${"a".repeat(64)}`, repoRoot: "/srv/paired", gitRoot: null,
+      target: { kind: "pairedDaemon", hostId: "https://relay.example/host/paired" }, remoteWorkspaceId: "paired-root" };
+    remoteHostStore.setState(state => ({ ...state, nativeStatus: "ready", machineFeaturesEnabled: true }));
+    seed([paired]);
+    native.listPairedProjectWorktrees.mockRejectedValue({ code: "PAIRED_HOST_UNAVAILABLE", message: "Machine offline" });
+    await mount();
+    expect(await screen.findByTestId("remote-registration-error")).toHaveTextContent("https://relay.example/host/paired isn't answering");
+
+    // Non-authoritative null must NOT clear the error toast.
+    native.listPairedProjectWorktrees.mockResolvedValue(null);
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(screen.getByTestId("remote-registration-error")).toHaveTextContent("https://relay.example/host/paired isn't answering");
+
+    // Authoritative list clears the toast cleanly.
+    native.listPairedProjectWorktrees.mockResolvedValue([]);
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await waitFor(() => expect(screen.queryByTestId("remote-registration-error")).not.toBeInTheDocument());
+  });
+
+  it("honors Dismiss on paired registration error across focus refreshes until workspace re-entry", async () => {
+    const paired: RegisteredProject = { workspaceId: `daemon:${"a".repeat(64)}`, repoRoot: "/srv/paired", gitRoot: null,
+      target: { kind: "pairedDaemon", hostId: "https://relay.example/host/paired" }, remoteWorkspaceId: "paired-root" };
+    remoteHostStore.setState(state => ({ ...state, nativeStatus: "ready", machineFeaturesEnabled: true }));
+    seed([paired, { workspaceId: "local", repoRoot: "/local", gitRoot: null }]);
+    native.listPairedProjectWorktrees.mockRejectedValue({ code: "PAIRED_HOST_UNAVAILABLE", message: "Machine offline" });
+    await mount();
+    const banner = await screen.findByTestId("remote-registration-error");
+
+    await act(async () => {
+      fireEvent.click(within(banner).getByRole("button", { name: "Dismiss" }));
+    });
+    await waitFor(() => expect(screen.queryByTestId("remote-registration-error")).not.toBeInTheDocument());
+
+    const callsBeforeFocus = native.listPairedProjectWorktrees.mock.calls.length;
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(native.listPairedProjectWorktrees.mock.calls.length).toBe(callsBeforeFocus);
+    expect(screen.queryByTestId("remote-registration-error")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Copy" })).not.toBeInTheDocument();
+
+    // Switching away and back resets dismissed state so the error can surface again.
+    await act(async () => { native.remoteSelection?.({ workspaceId: "local" }); });
+    await act(async () => { native.remoteSelection?.({ workspaceId: paired.workspaceId }); });
+    expect(await screen.findByTestId("remote-registration-error")).toHaveTextContent("https://relay.example/host/paired isn't answering");
+  });
+
   it("opens the SSH machine settings from the full-pane registration error", async () => {
     // Given: SSH registration failed before any tab was created.
     seed([remote]);

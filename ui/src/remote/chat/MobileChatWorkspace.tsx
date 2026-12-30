@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowDown, ChevronLeft, GitBranch, GitPullRequest } from "lucide-react";
+import { ChevronDown, ChevronLeft, GitBranch, GitPullRequest } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { handleExternalLinkClick, safeExternalUrl } from "../../lib/externalLinks";
 import {
@@ -19,6 +19,7 @@ import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { latestReferenceTokenUsage } from "./referenceWorkGroup";
 import type { VoiceConversationProps } from "../../components/supervisor/VoiceConversationButton";
 import type { ComposerControlChange, ComposerControlNotice } from "./MobileChatComposer";
+import type { ComposerSettings } from "./composer/ComposerSettingPills";
 import type { ComposerHarnessChoices } from "./composer/composerTypes";
 import type { HeldMessage } from "./referenceQueue";
 import type { FollowUpMessage } from "./referenceFollowUp";
@@ -284,7 +285,7 @@ export interface MobileChatWorkspaceProps {
   readonly backTestId?: string;
   readonly backLabel?: string;
   readonly attachmentPreviewUrl?: (receipt: ReferenceFileReceipt) => string | null;
-  readonly composerLeftControls?: React.ReactNode;
+  readonly composerSettings?: ComposerSettings;
   readonly composerCardHeader?: React.ReactNode;
   readonly composerCardNotice?: React.ReactNode;
   readonly composerCardOverlay?: React.ReactNode;
@@ -634,7 +635,7 @@ const MobileChatWorkspaceBody: React.FC<
   backTestId = "thread-header-back",
   backLabel = "Back",
   attachmentPreviewUrl,
-  composerLeftControls,
+  composerSettings,
   composerCardHeader,
   composerCardNotice,
   composerCardOverlay,
@@ -1059,6 +1060,12 @@ const MobileChatWorkspaceBody: React.FC<
     }
     return -1;
   })();
+  // The turn is as old as the message that opened it, however late this view was opened.
+  const liveTurnStartedAt = (() => {
+    const opened = isRunning ? [...messages].reverse().find((message) => message.role === "user")?.timestamp : undefined;
+    const at = opened === undefined ? Number.NaN : new Date(opened).getTime();
+    return Number.isFinite(at) ? at : null;
+  })();
   const liveTurnState: ActivityState | undefined = isRunning
     ? activityState === "idle"
       ? undefined
@@ -1068,16 +1075,18 @@ const MobileChatWorkspaceBody: React.FC<
       : undefined;
 
   // The header's branch and pull-request chips; the phone, whose top bar replaces the header, draws them in a row.
+  // The header already names the checkout, so a branch of the same name says nothing new.
+  const branchChip = headerBranch && headerBranch !== worktreeLabel?.trim() ? headerBranch : null;
   const checkoutChips = (
     <>
-    {headerBranch ? (
+    {branchChip ? (
       <span
         data-testid="chat-header-branch"
-        title={headerBranch}
+        title={branchChip}
         className="inline-flex h-6 max-w-[10rem] shrink-0 items-center gap-1 rounded-md border border-chat-border bg-chat-surface px-1.5 font-mono text-[11px] text-chat-foreground-secondary"
       >
         <GitBranch aria-hidden="true" className="size-3 shrink-0" />
-        <span className="truncate">{headerBranch}</span>
+        <span className="truncate">{branchChip}</span>
       </span>
     ) : null}
 
@@ -1226,7 +1235,8 @@ const MobileChatWorkspaceBody: React.FC<
 
         {/* In a narrow column the activity gives way first: the actions stay inside the header. */}
         <div className="flex min-w-0 items-center gap-1.5">
-          {activityState !== "idle" && (
+          {/* The conversation already says it at its end while a turn runs. */}
+          {activityState !== "idle" && !isRunning && (
             <div className="min-w-0 overflow-hidden">
               <ActivityIndicator state={activityState} label={activityLabel} />
             </div>
@@ -1253,7 +1263,7 @@ const MobileChatWorkspaceBody: React.FC<
       </header>
       )}
 
-      {!showHeader && !desktop && (headerBranch || headerPr) ? (
+      {!showHeader && !desktop && (branchChip || headerPr) ? (
         <div data-testid="chat-checkout-row" className="flex shrink-0 items-center gap-1.5 border-b border-chat-border px-3 py-1">
           {checkoutChips}
         </div>
@@ -1430,6 +1440,8 @@ const MobileChatWorkspaceBody: React.FC<
                           (index === lastAssistantIndex ? liveTurnState : undefined)
                         }
                         activityLabel={msg.activityLabel}
+                        activityStartedAt={index === lastAssistantIndex ? liveTurnStartedAt : null}
+                        agentType={agentType}
                         isStreaming={msg.isStreaming}
                         durationLabel={msg.durationLabel}
                         durationStartedAt={msg.durationStartedAt}
@@ -1471,6 +1483,8 @@ const MobileChatWorkspaceBody: React.FC<
                       (index === lastAssistantIndex ? liveTurnState : undefined)
                     }
                     activityLabel={msg.activityLabel}
+                    activityStartedAt={index === lastAssistantIndex ? liveTurnStartedAt : null}
+                    agentType={agentType}
                     isStreaming={msg.isStreaming}
                     durationLabel={msg.durationLabel}
                     durationStartedAt={msg.durationStartedAt}
@@ -1492,7 +1506,7 @@ const MobileChatWorkspaceBody: React.FC<
             )}
             {unanswered && liveTurnState ? (
               <div data-testid="chat-unanswered-activity" className="py-2">
-                <ActivityIndicator state={liveTurnState} label={activityLabel} />
+                <ActivityIndicator state={liveTurnState} label={activityLabel} agentType={agentType} startedAt={liveTurnStartedAt} />
               </div>
             ) : null}
           </>
@@ -1510,11 +1524,11 @@ const MobileChatWorkspaceBody: React.FC<
       />
 
       {/* With the keyboard up a phone leaves about 340px here: 60% holds the message box at its full
-          height there, buttons included. */}
-      <footer className="relative z-20 flex max-h-[60%] shrink-0 flex-col">
+          height there, buttons included. A waiting decision takes more, so its answers show too. */}
+      <footer className={cn("relative z-20 flex shrink-0 flex-col", decisionItems.length > 0 ? "max-h-[75%]" : "max-h-[60%]")}>
         <div className="relative flex min-h-0 flex-col">
           {showScrollPill && (
-            <div className="absolute -top-14 right-3 z-20">
+            <div className={cn("absolute z-20", desktop ? "-top-10 left-1/2 -translate-x-1/2" : "-top-14 right-3")}>
               <button
                 type="button"
                 data-testid="scroll-to-latest-pill"
@@ -1528,13 +1542,13 @@ const MobileChatWorkspaceBody: React.FC<
                   dc.scrollPill,
                 )}
               >
-                <ArrowDown aria-hidden="true" className="size-4" />
-                <span>Scroll to latest</span>
+                <ChevronDown aria-hidden="true" className="size-4" />
+                <span>Scroll to end</span>
               </button>
             </div>
           )}
           {/* Scrolls on its own when the keyboard and large text leave less room than the composer needs. */}
-          <div className={cn("min-h-0 flex-1 overflow-y-auto overscroll-contain", dc.footerGutter)}>
+          <div className={cn("flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain", dc.footerGutter)}>
           <ContinuationStrip
             offers={continuationOffers}
             modes={continuationOffers ? undefined : continuationModes}
@@ -1542,7 +1556,8 @@ const MobileChatWorkspaceBody: React.FC<
             onContinue={onContinueInNewPane}
           />
           {decisionItems.length > 0 ? (
-            <div data-testid="chat-decision-dock" className={dc.decisionDock}>
+            // The card gives up height and scrolls inside, so the message box under it stays whole.
+            <div data-testid="chat-decision-dock" className={cn("flex min-h-36 flex-col has-[[data-folded]]:min-h-0 has-[[data-folded]]:shrink-0", dc.decisionDock)}>
               <DockedDecisionShelf items={decisionItems} />
             </div>
           ) : null}
@@ -1589,7 +1604,7 @@ const MobileChatWorkspaceBody: React.FC<
             dictationSuspended={dictationSuspended}
             hostStt={hostStt}
             keyboardOpen={keyboardOpen}
-            leftControls={composerLeftControls}
+            settings={composerSettings}
             cardHeader={composerCardHeader}
             cardNotice={composerCardNotice}
             cardOverlay={composerCardOverlay}
