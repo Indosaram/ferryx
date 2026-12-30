@@ -1,9 +1,11 @@
 pub use ferryx_daemon_client::agent_transcript::is_valid_session_id;
 use serde::Deserialize;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,10 +100,211 @@ fn tool_call_input(arguments: &serde_json::Value) -> Option<String> {
     Some(truncate_chars(&raw, TOOL_INPUT_LIMIT))
 }
 
+const TRANSCRIPT_PATH_INDEX_CAPACITY: usize = 2048;
+const TRANSCRIPT_PATH_NEGATIVE_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug)]
+enum CachedTranscriptPath {
+    Found(PathBuf),
+    Missing {
+        cached_at: Instant,
+        root_mtime: Option<SystemTime>,
+        cwd_dir_mtime: Option<Option<SystemTime>>,
+    },
+}
+
+struct TranscriptPathIndexEntry {
+    value: CachedTranscriptPath,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct TranscriptPathIndexInner {
+    entries: HashMap<(PathBuf, String), TranscriptPathIndexEntry>,
+    clock: u64,
+}
+
+#[derive(Default)]
+struct TranscriptPathIndex {
+    inner: Mutex<TranscriptPathIndexInner>,
+}
+
+static TRANSCRIPT_PATH_INDEX: OnceLock<TranscriptPathIndex> = OnceLock::new();
+
+fn global_transcript_path_index() -> &'static TranscriptPathIndex {
+    TRANSCRIPT_PATH_INDEX.get_or_init(TranscriptPathIndex::default)
+}
+
+fn dir_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+fn find_transcript_in_dir(dir: &Path, exact: &str, suffix1: &str) -> Option<PathBuf> {
+    let sub_entries = std::fs::read_dir(dir).ok()?;
+    for sub in sub_entries.flatten() {
+        let file_name = sub.file_name();
+        if let Some(name) = file_name.to_str() {
+            if name == exact || name.ends_with(suffix1) {
+                return Some(sub.path());
+            }
+        }
+    }
+    None
+}
+
+fn scan_transcript_path_in(
+    sessions_root: &Path,
+    session_id: &str,
+    preferred_cwd_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let suffix1 = format!("_{session_id}.jsonl");
+    let exact = format!("{session_id}.jsonl");
+
+    if let Some(cwd_dir) = preferred_cwd_dir {
+        if let Some(found) = find_transcript_in_dir(cwd_dir, &exact, &suffix1) {
+            return Some(found);
+        }
+    }
+
+    let entries = std::fs::read_dir(sessions_root).ok()?;
+    for entry in entries.flatten() {
+        let is_dir = match entry.file_type() {
+            Ok(ft) if ft.is_dir() => true,
+            Ok(ft) if ft.is_symlink() => entry.path().is_dir(),
+            Ok(_) => false,
+            Err(_) => entry.path().is_dir(),
+        };
+        if !is_dir {
+            continue;
+        }
+        let path = entry.path();
+        if preferred_cwd_dir.is_some_and(|cwd_dir| cwd_dir == path.as_path()) {
+            continue;
+        }
+        if let Some(found) = find_transcript_in_dir(&path, &exact, &suffix1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+impl TranscriptPathIndex {
+    fn lookup_at(
+        &self,
+        sessions_root: &Path,
+        session_id: &str,
+        cwd: Option<&str>,
+        now: Instant,
+    ) -> Option<PathBuf> {
+        if !is_valid_session_id(session_id) {
+            return None;
+        }
+        let cwd_dir = cwd
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(|c| sessions_root.join(slug_for_cwd(c)));
+        let key = (sessions_root.to_path_buf(), session_id.to_owned());
+
+        let cached = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.clock = inner.clock.wrapping_add(1);
+            let tick = inner.clock;
+            inner.entries.get_mut(&key).map(|entry| {
+                entry.last_used = tick;
+                entry.value.clone()
+            })
+        };
+
+        if let Some(entry) = cached {
+            match entry {
+                CachedTranscriptPath::Found(path) => {
+                    if path.is_file() {
+                        return Some(path);
+                    }
+                    let mut inner = self
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    inner.entries.remove(&key);
+                }
+                CachedTranscriptPath::Missing {
+                    cached_at,
+                    root_mtime,
+                    cwd_dir_mtime,
+                } => {
+                    if now.saturating_duration_since(cached_at) < TRANSCRIPT_PATH_NEGATIVE_TTL
+                        && dir_mtime(sessions_root) == root_mtime
+                        && cwd_dir.as_deref().map(dir_mtime) == cwd_dir_mtime
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        let root_mtime = dir_mtime(sessions_root);
+        let cwd_dir_mtime = cwd_dir.as_deref().map(dir_mtime);
+
+        let found = scan_transcript_path_in(sessions_root, session_id, cwd_dir.as_deref());
+        let entry_value = match &found {
+            Some(path) => CachedTranscriptPath::Found(path.clone()),
+            None => CachedTranscriptPath::Missing {
+                cached_at: now,
+                root_mtime,
+                cwd_dir_mtime,
+            },
+        };
+        self.insert(key, entry_value);
+        found
+    }
+
+    fn insert(&self, key: (PathBuf, String), value: CachedTranscriptPath) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.clock = inner.clock.wrapping_add(1);
+        let tick = inner.clock;
+        if !inner.entries.contains_key(&key)
+            && inner.entries.len() >= TRANSCRIPT_PATH_INDEX_CAPACITY
+        {
+            if let Some(lru_key) = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                inner.entries.remove(&lru_key);
+            }
+        }
+        inner.entries.insert(
+            key,
+            TranscriptPathIndexEntry {
+                value,
+                last_used: tick,
+            },
+        );
+    }
+}
+
 pub fn transcript_path_for_session(home: &Path, session_id: &str) -> Option<PathBuf> {
-    transcript_path_in(
+    transcript_path_for_session_with_cwd(home, session_id, None)
+}
+
+/// [`transcript_path_for_session`] with an optional pane `cwd` hint so the matching slug
+/// directory is probed first before walking sibling workspace folders.
+pub fn transcript_path_for_session_with_cwd(
+    home: &Path,
+    session_id: &str,
+    cwd: Option<&str>,
+) -> Option<PathBuf> {
+    transcript_path_in_with_cwd(
         &home.join(".omo").join("agent").join("sessions"),
         session_id,
+        cwd,
     )
 }
 
@@ -111,29 +314,16 @@ pub fn transcript_path_for_session(home: &Path, session_id: &str) -> Option<Path
 /// root (a `maho` pane launched from `mhc`, which may write to either root) can name the roots
 /// itself instead of re-deriving the layout.
 pub fn transcript_path_in(sessions_root: &Path, session_id: &str) -> Option<PathBuf> {
-    if !is_valid_session_id(session_id) {
-        return None;
-    }
-    let entries = std::fs::read_dir(sessions_root).ok()?;
-    let suffix1 = format!("_{session_id}.jsonl");
-    let exact = format!("{session_id}.jsonl");
+    transcript_path_in_with_cwd(sessions_root, session_id, None)
+}
 
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if let Ok(sub_entries) = std::fs::read_dir(&path) {
-                for sub in sub_entries.flatten() {
-                    let sub_path = sub.path();
-                    if let Some(file_name) = sub_path.file_name().and_then(|f| f.to_str()) {
-                        if file_name == exact || file_name.ends_with(&suffix1) {
-                            return Some(sub_path);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
+/// [`transcript_path_in`] with an optional `cwd` hint that probes `slug_for_cwd(cwd)` first.
+pub fn transcript_path_in_with_cwd(
+    sessions_root: &Path,
+    session_id: &str,
+    cwd: Option<&str>,
+) -> Option<PathBuf> {
+    global_transcript_path_index().lookup_at(sessions_root, session_id, cwd, Instant::now())
 }
 
 pub fn slug_for_cwd(cwd: &str) -> String {
@@ -1066,5 +1256,206 @@ mod tests {
         let input = tool_call_input(&args).unwrap();
         assert_eq!(input.chars().count(), TOOL_INPUT_LIMIT + 2);
         assert!(input.ends_with("\n…"));
+    }
+
+    #[test]
+    fn test_transcript_path_index_positive_hit_deletion_invalidation_and_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slug_dir = tmp.path().join("--work-repo--");
+        fs::create_dir_all(&slug_dir).unwrap();
+        let session_id = "11111111-2222-4333-8444-555555555555";
+        let file = slug_dir.join(format!("2026-12-30T00-00-00-000Z_{session_id}.jsonl"));
+        fs::write(&file, b"{}\n").unwrap();
+
+        let index = TranscriptPathIndex::default();
+        let t0 = Instant::now();
+
+        // 1. Positive hit populates cache.
+        assert_eq!(
+            index.lookup_at(tmp.path(), session_id, None, t0),
+            Some(file.clone())
+        );
+        {
+            let inner = index.inner.lock().unwrap();
+            assert!(matches!(
+                inner.entries.get(&(tmp.path().to_path_buf(), session_id.to_owned())),
+                Some(entry) if matches!(&entry.value, CachedTranscriptPath::Found(p) if p == &file)
+            ));
+        }
+
+        // 2. Second lookup hits cached positive path (verified via stat).
+        assert_eq!(
+            index.lookup_at(tmp.path(), session_id, None, t0),
+            Some(file.clone())
+        );
+
+        // 3. Deleting the file invalidates the stale positive entry immediately.
+        fs::remove_file(&file).unwrap();
+        assert_eq!(index.lookup_at(tmp.path(), session_id, None, t0), None);
+        {
+            let inner = index.inner.lock().unwrap();
+            assert!(matches!(
+                inner.entries.get(&(tmp.path().to_path_buf(), session_id.to_owned())),
+                Some(entry) if matches!(entry.value, CachedTranscriptPath::Missing { .. })
+            ));
+        }
+
+        // 4. Recreating the file inside the same existing slug_dir:
+        //    - Without cwd hint and within TTL (and unchanged root_mtime), negative cache stays hit.
+        //    - Once TTL expires, lookup re-scans and recovers the newly created transcript.
+        fs::write(&file, b"{}\n").unwrap();
+        assert_eq!(
+            index.lookup_at(
+                tmp.path(),
+                session_id,
+                None,
+                t0 + TRANSCRIPT_PATH_NEGATIVE_TTL + Duration::from_secs(1)
+            ),
+            Some(file.clone())
+        );
+
+        // 5. Creating a brand-new slug dir updates sessions_root mtime -> immediate recovery even within TTL.
+        let other_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        assert_eq!(index.lookup_at(tmp.path(), other_id, None, t0), None);
+        let new_slug_dir = tmp.path().join("--brand-new-project--");
+        fs::create_dir_all(&new_slug_dir).unwrap();
+        let other_file = new_slug_dir.join(format!("2026-12-30T00-00-01-000Z_{other_id}.jsonl"));
+        fs::write(&other_file, b"{}\n").unwrap();
+        // Force a strictly newer mtime on sessions_root for filesystems with coarse mtime granularity.
+        let later = SystemTime::now() + Duration::from_secs(10);
+        let mtime_bumped = fs::File::open(tmp.path())
+            .and_then(|f| f.set_times(fs::FileTimes::new().set_modified(later)))
+            .is_ok();
+        if mtime_bumped {
+            assert_eq!(
+                index.lookup_at(tmp.path(), other_id, None, t0),
+                Some(other_file)
+            );
+        } else {
+            assert_eq!(
+                index.lookup_at(
+                    tmp.path(),
+                    other_id,
+                    None,
+                    t0 + TRANSCRIPT_PATH_NEGATIVE_TTL + Duration::from_secs(1)
+                ),
+                Some(other_file)
+            );
+        }
+    }
+
+    #[test]
+    fn test_transcript_path_index_cwd_first_fast_path_and_bounded_eviction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = "/Volumes/Work/my-app";
+        let cwd_dir = tmp.path().join(slug_for_cwd(cwd));
+        let other_dir = tmp.path().join("--other-workspace--");
+        fs::create_dir_all(&cwd_dir).unwrap();
+        fs::create_dir_all(&other_dir).unwrap();
+
+        let session_id = "22222222-3333-4444-8555-666666666666";
+        let in_cwd = cwd_dir.join(format!("2026-12-30T00-00-00-000Z_{session_id}.jsonl"));
+        let in_other = other_dir.join(format!("2026-12-30T00-00-00-000Z_{session_id}.jsonl"));
+        fs::write(&in_cwd, b"{}\n").unwrap();
+        fs::write(&in_other, b"{}\n").unwrap();
+
+        // With cwd hint, the cwd slug directory is probed first and returned deterministically.
+        let index = TranscriptPathIndex::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            index.lookup_at(tmp.path(), session_id, Some(cwd), t0),
+            Some(in_cwd.clone())
+        );
+
+        // If the file is absent in cwd_dir but exists in a sibling dir, fallback scan still finds it.
+        fs::remove_file(&in_cwd).unwrap();
+        assert_eq!(
+            index.lookup_at(tmp.path(), session_id, Some(cwd), t0),
+            Some(in_other)
+        );
+
+        // Bounded LRU eviction under bad condition (>2048 distinct sessions).
+        let bounded = TranscriptPathIndex::default();
+        for i in 0..(TRANSCRIPT_PATH_INDEX_CAPACITY + 64) {
+            bounded.insert(
+                (tmp.path().to_path_buf(), format!("sess-{i:06}")),
+                CachedTranscriptPath::Missing {
+                    cached_at: t0,
+                    root_mtime: None,
+                    cwd_dir_mtime: None,
+                },
+            );
+        }
+        assert_eq!(
+            bounded.inner.lock().unwrap().entries.len(),
+            TRANSCRIPT_PATH_INDEX_CAPACITY
+        );
+        assert!(
+            !bounded
+                .inner
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&(tmp.path().to_path_buf(), "sess-000000".to_owned())),
+            "oldest LRU entry must be evicted when capacity is exceeded"
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_transcript_path_in_50_dirs_2500_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        for d in 0..50 {
+            let sub = tmp.path().join(format!("--workspace-{d}--"));
+            fs::create_dir(&sub).unwrap();
+            for f in 0..50 {
+                fs::write(
+                    sub.join(format!(
+                        "2026-12-30T00-00-00-000Z_00000000-0000-0000-0000-{d:04}{f:08}.jsonl"
+                    )),
+                    b"{}\n",
+                )
+                .unwrap();
+            }
+        }
+        let miss_ids: Vec<String> = (0..33)
+            .map(|i| format!("ffffffff-ffff-ffff-ffff-{i:012}"))
+            .collect();
+        let hit_ids: Vec<String> = (0..33)
+            .map(|i| format!("00000000-0000-0000-0000-{:04}{:08}", i % 50, i))
+            .collect();
+
+        let t0 = Instant::now();
+        for id in &miss_ids {
+            assert!(transcript_path_in(tmp.path(), id).is_none());
+        }
+        let cold_miss = t0.elapsed();
+
+        let t1 = Instant::now();
+        for _ in 0..3 {
+            for id in &miss_ids {
+                assert!(transcript_path_in(tmp.path(), id).is_none());
+            }
+        }
+        let warm_miss_3x = t1.elapsed();
+
+        let t2 = Instant::now();
+        for id in &hit_ids {
+            assert!(transcript_path_in(tmp.path(), id).is_some());
+        }
+        let cold_hit = t2.elapsed();
+
+        let t3 = Instant::now();
+        for _ in 0..3 {
+            for id in &hit_ids {
+                assert!(transcript_path_in(tmp.path(), id).is_some());
+            }
+        }
+        let warm_hit_3x = t3.elapsed();
+
+        eprintln!(
+            "10WH_BENCH transcript_path_in_50x50 cold_miss_33={:?} warm_miss_3x33={:?} cold_hit_33={:?} warm_hit_3x33={:?}",
+            cold_miss, warm_miss_3x, cold_hit, warm_hit_3x
+        );
     }
 }

@@ -14,11 +14,16 @@ use axum::{Json, Router};
 use parking_lot::RwLock;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+
+fn cached_tools_list() -> &'static Value {
+    static TOOLS_LIST: OnceLock<Value> = OnceLock::new();
+    TOOLS_LIST.get_or_init(|| json!({ "tools": tool_definitions() }))
+}
 
 #[derive(Clone)]
 struct HttpState {
@@ -289,7 +294,7 @@ async fn handle_mcp_post(
         }
         "ping" => (StatusCode::OK, Json(JsonRpcResponse::ok(req_id, json!({})))).into_response(),
         "tools/list" => {
-            let result = json!({ "tools": tool_definitions() });
+            let result = cached_tools_list().clone();
             (StatusCode::OK, Json(JsonRpcResponse::ok(req_id, result))).into_response()
         }
         "tools/call" => {
@@ -420,5 +425,52 @@ mod tests {
             .await
             .expect("body bytes");
         assert!(bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tools_list_returns_cached_static_schema_identically() {
+        let state = HttpState {
+            bearer_token: Arc::new(RwLock::new("secret-token".to_string())),
+            backend: Arc::new(UnavailableMcpBackend),
+            audit: McpAuditLog::new(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "127.0.0.1:3847".parse().unwrap());
+        headers.insert(
+            header::AUTHORIZATION,
+            "Bearer secret-token".parse().unwrap(),
+        );
+        let body = Bytes::from_static(br#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#);
+        let resp1 = handle_mcp_post(State(state.clone()), headers.clone(), body.clone()).await;
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let bytes1 = axum::body::to_bytes(resp1.into_body(), 1024 * 1024)
+            .await
+            .expect("body1");
+        let resp2 = handle_mcp_post(State(state), headers, body).await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let bytes2 = axum::body::to_bytes(resp2.into_body(), 1024 * 1024)
+            .await
+            .expect("body2");
+        assert_eq!(bytes1, bytes2);
+        let parsed: Value = serde_json::from_slice(&bytes1).expect("valid json");
+        assert_eq!(parsed["result"], *cached_tools_list());
+        assert_eq!(parsed["result"], json!({ "tools": tool_definitions() }));
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_mcp_server_cached_tools_list() {
+        let _ = cached_tools_list();
+        let started = Instant::now();
+        let mut count = 0usize;
+        for _ in 0..5_000usize {
+            let v = cached_tools_list();
+            count += v["tools"].as_array().map_or(0, Vec::len);
+        }
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "10WH_BENCH mcp_server_tools_list_5000_calls elapsed_ms={elapsed_ms:.3} total_tools={count}"
+        );
+        assert!(count > 0);
     }
 }

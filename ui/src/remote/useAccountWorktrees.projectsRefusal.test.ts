@@ -8,6 +8,7 @@ describe("projects read refusals", () => {
   it("retries only a refusal the computer marks as transient", () => {
     expect(isRetryableProjectsRefusal(refusal(503, { code: "CAPACITY_EXCEEDED", message: "busy" }))).toBe(true);
     expect(isRetryableProjectsRefusal(refusal(504, { error: { code: "TIMEOUT", message: "slow" } }))).toBe(true);
+    expect(isRetryableProjectsRefusal(refusal(409, { error: { code: "STALE_REVISION", message: "STALE_REVISION", retryable: false } }))).toBe(true);
     expect(isRetryableProjectsRefusal(refusal(503, { code: "OTHER", retryable: true }))).toBe(true);
     expect(isRetryableProjectsRefusal(refusal(503, { code: "OTHER", retryable: false }))).toBe(false);
     expect(isRetryableProjectsRefusal(refusal(401, { code: "UNAUTHORIZED" }))).toBe(false);

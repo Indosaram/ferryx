@@ -145,12 +145,17 @@ describe("FilePreviewText review fixes", () => {
     expect(screen.getByTestId("file-preview-md-width-toggle")).toHaveAttribute("aria-pressed");
   });
 
-  it("renders highlighted markup-looking source as inert text", () => {
+  it("renders highlighted markup-looking source as inert text", async () => {
     const source = '<img src=x onerror=alert(1)>\n';
     const { container } = render(
       <FilePreviewText {...propsOf({ payload: payloadOf({ text: source, displayName: "page.html" }) })} />,
     );
-    expect(container.querySelector(".hljs-line")).not.toBeNull();
+    await waitFor(
+      () => {
+        expect(container.querySelector(".hljs-line")).not.toBeNull();
+      },
+      { timeout: 5000 },
+    );
     expect(container.querySelectorAll("img")).toHaveLength(0);
     expect(screen.getByTestId("file-preview-line-1")).toHaveTextContent("<img src=x onerror=alert(1)>");
   });

@@ -11,6 +11,7 @@
 //! Every call does blocking I/O; open one handle per operation from a blocking thread. SQLite's
 //! WAL lets the background sync and an IPC call use separate handles at once.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -182,6 +183,33 @@ impl SyncState {
         Ok(())
     }
 
+    /// Loads every mirrored `(id -> (version, hash))` entry for `collection` in a single scan.
+    ///
+    /// # Errors
+    /// [`SyncError::Local`] on a database failure.
+    pub fn load_mirror_map(
+        &self,
+        collection: &str,
+    ) -> Result<HashMap<String, (i64, String)>, SyncError> {
+        let mut statement = self
+            .conn
+            .prepare_cached("SELECT id, version, hash FROM mirror WHERE collection = ?1")
+            .map_err(SyncError::local)?;
+        let rows = statement
+            .query_map([collection], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (row.get::<_, i64>(1)?, row.get::<_, String>(2)?),
+                ))
+            })
+            .map_err(SyncError::local)?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (id, entry) = row.map_err(SyncError::local)?;
+            map.insert(id, entry);
+        }
+        Ok(map)
+    }
     /// Persists a batch of `(collection, id, version, hash)` mirror updates and optionally
     /// advances `config.cursor` (when `cursor > config.cursor`) atomically in one `IMMEDIATE`
     /// transaction.

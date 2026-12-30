@@ -149,22 +149,62 @@ export function pruneCollapseOverrides(
 export function applyWorktreeOrder(grouped: Map<string, Worktree[]>, order: WorktreeOrder) {
   const ordered = new Map<string, Worktree[]>();
   for (const [workspaceId, rows] of grouped) {
-    const rowKey = (r: Worktree) => worktreeSortableId(workspaceId, r.path, r.workspaceId);
-    const byKey = new Map(rows.map((row) => [rowKey(row), row]));
+    type RowEntry = { row: Worktree; key: string };
+    const rowEntries: RowEntry[] = new Array(rows.length);
+    const byKey = new Map<string, RowEntry>();
+    const byFallback = new Map<string, RowEntry[]>();
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const key = worktreeSortableId(workspaceId, row.path, row.workspaceId);
+      const entry: RowEntry = { row, key };
+      rowEntries[i] = entry;
+      byKey.set(key, entry);
+      let pathBucket = byFallback.get(row.path);
+      if (!pathBucket) {
+        pathBucket = [];
+        byFallback.set(row.path, pathBucket);
+      }
+      pathBucket.push(entry);
+      if (row.workspaceId) {
+        const memberKey = `${row.workspaceId}:${row.path}`;
+        if (memberKey !== row.path) {
+          let memberBucket = byFallback.get(memberKey);
+          if (!memberBucket) {
+            memberBucket = [];
+            byFallback.set(memberKey, memberBucket);
+          }
+          memberBucket.push(entry);
+        }
+      }
+    }
+
     const seen = new Set<string>();
     const next: Worktree[] = [];
     for (const path of order[workspaceId] ?? []) {
       // Prefer the qualified ID, then accept previously stored member keys or paths.
-      const row = byKey.get(path) ?? rows.find((r) =>
-        (r.path === path || (r.workspaceId && `${r.workspaceId}:${r.path}` === path)) && !seen.has(rowKey(r)));
-      if (!row || seen.has(rowKey(row))) continue;
-      seen.add(rowKey(row));
-      next.push(row);
+      let matched: RowEntry | undefined = byKey.get(path);
+      if (!matched) {
+        const candidates = byFallback.get(path);
+        if (candidates) {
+          for (let i = 0; i < candidates.length; i++) {
+            if (!seen.has(candidates[i].key)) {
+              matched = candidates[i];
+              break;
+            }
+          }
+        }
+      }
+      if (!matched || seen.has(matched.key)) continue;
+      seen.add(matched.key);
+      next.push(matched.row);
     }
     // Rows the user never dragged follow in a stable order of their own. Git, the inactive-project
     // cache and each refresh return them in different orders, so appending them in arrival order
     // made every select-triggered refresh look like the list had re-sorted itself.
-    const rest = rows.filter((row) => !seen.has(rowKey(row)));
+    const rest: Worktree[] = [];
+    for (let i = 0; i < rowEntries.length; i++) {
+      if (!seen.has(rowEntries[i].key)) rest.push(rowEntries[i].row);
+    }
     rest.sort((left, right) => {
       const leftId = left.workspaceId ?? "";
       const rightId = right.workspaceId ?? "";
@@ -191,59 +231,113 @@ const sameRoot = (a: string, b: string) =>
 export function groupWorktreesByProject(input: SidebarRowsInput) {
   const { worktrees, activeProjectId, inactiveProjectWorktrees, hosts, remoteState } = input;
   const projects = deduplicateSidebarProjects(input.projects, hosts, remoteState, input.protectedWorkspaceIds);
-  const rowSummary = (hostId: string) => pairedSlotStatus(hostId, remoteState, input.reachability(hostId), input.route?.(hostId)).label;
+  const rowSummaryCache = new Map<string, string>();
+  const rowSummary = (hostId: string) => {
+    let label = rowSummaryCache.get(hostId);
+    if (label === undefined) {
+      label = pairedSlotStatus(hostId, remoteState, input.reachability(hostId), input.route?.(hostId)).label;
+      rowSummaryCache.set(hostId, label);
+    }
+    return label;
+  };
   const groups = groupProjects(projects);
-  const grouped = new Map<string, Worktree[]>();
+
+  const projectById = new Map<string, RegisteredProject>();
+  for (const project of projects) {
+    if (!projectById.has(project.workspaceId)) projectById.set(project.workspaceId, project);
+  }
+  const groupByWorkspaceId = new Map<string, ProjectGroup>();
+  const memberByWorkspaceId = new Map<string, RegisteredProject>();
   for (const group of groups) {
-    const primaryId = group.primaryProject.workspaceId;
-    const listed = group.memberProjects.flatMap((member) => {
-      const hasActiveWorktrees = worktrees.some(
-        (w) => resolveWorktreeOwnerId(w, projects, activeProjectId) === member.workspaceId,
-      );
-      if (member.workspaceId === activeProjectId && hasActiveWorktrees) return [];
-      return (inactiveProjectWorktrees?.[member.workspaceId] ?? []).map((row) =>
-        (member.workspaceId === primaryId && member.target?.kind !== "pairedDaemon") || row.workspaceId
-          ? row
-          : { ...row, workspaceId: member.workspaceId });
-    });
-    grouped.set(primaryId, listed);
+    for (const member of group.memberProjects) {
+      if (!groupByWorkspaceId.has(member.workspaceId)) groupByWorkspaceId.set(member.workspaceId, group);
+      if (!memberByWorkspaceId.has(member.workspaceId)) memberByWorkspaceId.set(member.workspaceId, member);
+    }
+  }
+  const hostById = new Map<string, SidebarLabelContext["hosts"][number]>();
+  for (const host of hosts) {
+    if (!hostById.has(host.id)) hostById.set(host.id, host);
   }
 
-  for (const worktree of worktrees) {
-    const owner = resolveWorktreeOwnerId(worktree, projects, activeProjectId);
+  const fallbackIsPairedDaemon = Boolean(
+    activeProjectId && projectById.get(activeProjectId)?.target?.kind === "pairedDaemon",
+  );
+  const worktreeOwners: (string | undefined)[] = new Array(worktrees.length);
+  const activeOwnerIds = new Set<string>();
+  for (let i = 0; i < worktrees.length; i++) {
+    const worktree = worktrees[i];
+    let owner: string | undefined;
+    if (worktree.workspaceId && projectById.has(worktree.workspaceId)) {
+      owner = worktree.workspaceId;
+    } else if (worktree.workspaceId?.startsWith("daemon:")) {
+      owner = undefined;
+    } else if (fallbackIsPairedDaemon) {
+      owner = activeProjectId;
+    } else {
+      owner = resolveWorktreeOwnerId(worktree, projects, activeProjectId);
+    }
+    worktreeOwners[i] = owner;
+    if (owner) activeOwnerIds.add(owner);
+  }
+
+  const grouped = new Map<string, Worktree[]>();
+  const indexByKeyByPrimary = new Map<string, Map<string, number>>();
+  for (const group of groups) {
+    const primaryId = group.primaryProject.workspaceId;
+    const listed: Worktree[] = [];
+    const indexByKey = new Map<string, number>();
+    for (const member of group.memberProjects) {
+      if (member.workspaceId === activeProjectId && activeOwnerIds.has(member.workspaceId)) continue;
+      const cachedRows = inactiveProjectWorktrees?.[member.workspaceId];
+      if (!cachedRows) continue;
+      const keepBarePrimary = member.workspaceId === primaryId && member.target?.kind !== "pairedDaemon";
+      for (let i = 0; i < cachedRows.length; i++) {
+        const raw = cachedRows[i];
+        const row = keepBarePrimary || raw.workspaceId ? raw : { ...raw, workspaceId: member.workspaceId };
+        const key = `${row.workspaceId ?? primaryId}\0${row.path}`;
+        if (!indexByKey.has(key)) indexByKey.set(key, listed.length);
+        listed.push(row);
+      }
+    }
+    grouped.set(primaryId, listed);
+    indexByKeyByPrimary.set(primaryId, indexByKey);
+  }
+
+  for (let i = 0; i < worktrees.length; i++) {
+    const worktree = worktrees[i];
+    const owner = worktreeOwners[i];
     if (!owner) continue;
-    const targetGroup = groups.find((g) => g.memberProjects.some((m) => m.workspaceId === owner));
+    const targetGroup = groupByWorkspaceId.get(owner);
     const targetId = targetGroup ? targetGroup.primaryProject.workspaceId : owner;
     const bucket = grouped.get(targetId);
+    const indexByKey = indexByKeyByPrimary.get(targetId);
     const resolvedWorkspaceId = worktree.workspaceId ?? owner;
-    if (
-      !bucket ||
-      bucket.some(
-        (candidate) =>
-          candidate.path === worktree.path &&
-          (candidate.workspaceId ?? targetId) === resolvedWorkspaceId,
-      )
-    ) {
+    const key = `${resolvedWorkspaceId}\0${worktree.path}`;
+    if (!bucket || !indexByKey || indexByKey.has(key)) {
       continue;
     }
-    const member = targetGroup?.memberProjects.find((m) => m.workspaceId === resolvedWorkspaceId);
+    const member = targetGroup && groupByWorkspaceId.get(resolvedWorkspaceId) === targetGroup
+      ? memberByWorkspaceId.get(resolvedWorkspaceId)
+      : undefined;
     let resolvedWorktree = owner !== targetId && !worktree.workspaceId
       ? { ...worktree, workspaceId: owner }
       : worktree;
     const memberTarget = member?.target;
     if (!resolvedWorktree.hostLabel && memberTarget?.kind === "ssh") {
-      const hostLabel = hosts.find((h) => h.id === memberTarget.hostId)?.label ?? memberTarget.hostId;
+      const hostLabel = hostById.get(memberTarget.hostId)?.label ?? memberTarget.hostId;
       resolvedWorktree = { ...resolvedWorktree, hostLabel, ...(worktree.workspaceId ? {} : { workspaceId: owner }) };
     }
+    indexByKey.set(key, bucket.length);
     bucket.push(resolvedWorktree);
   }
 
   if (activeProjectId) {
-    const activeGroup = groups.find((g) => g.memberProjects.some((m) => m.workspaceId === activeProjectId));
+    const activeGroup = groupByWorkspaceId.get(activeProjectId);
     const activePrimaryId = activeGroup ? activeGroup.primaryProject.workspaceId : activeProjectId;
     const activeBucket = grouped.get(activePrimaryId);
-    if (activeBucket) {
-      const activeProj = projects.find((p) => p.workspaceId === activeProjectId);
+    const activeIndexByKey = indexByKeyByPrimary.get(activePrimaryId);
+    if (activeBucket && activeIndexByKey) {
+      const activeProj = projectById.get(activeProjectId);
       const isLocalActive = activeProj?.target?.kind !== "ssh";
       const hasLocalActiveWorktree = activeBucket.some(
         (candidate) => (candidate.workspaceId ?? activePrimaryId) === activeProjectId && !candidate.hostLabel,
@@ -251,13 +345,9 @@ export function groupWorktreesByProject(input: SidebarRowsInput) {
       if (isLocalActive && !hasLocalActiveWorktree) {
         const cached = inactiveProjectWorktrees?.[activeProjectId] ?? inactiveProjectWorktrees?.[activePrimaryId];
         for (const row of cached ?? []) {
-          if (
-            !activeBucket.some(
-              (candidate) =>
-                candidate.path === row.path &&
-                (candidate.workspaceId ?? activePrimaryId) === (row.workspaceId ?? activePrimaryId),
-            )
-          ) {
+          const key = `${row.workspaceId ?? activePrimaryId}\0${row.path}`;
+          if (!activeIndexByKey.has(key)) {
+            activeIndexByKey.set(key, activeBucket.length);
             activeBucket.push(row);
           }
         }
@@ -271,32 +361,66 @@ export function groupWorktreesByProject(input: SidebarRowsInput) {
   for (const group of groups) {
     const project = group.primaryProject;
     const bucket = grouped.get(project.workspaceId);
-    if (!bucket) continue;
+    const indexByKey = indexByKeyByPrimary.get(project.workspaceId);
+    if (!bucket || !indexByKey) continue;
     if (project.gitRoot === null && project.target?.kind !== "ssh" && bucket.length === 0) {
-      bucket.push(projectRootWorktree(project));
+      const rootRow = projectRootWorktree(project);
+      const key = `${rootRow.workspaceId ?? project.workspaceId}\0${rootRow.path}`;
+      if (!indexByKey.has(key)) indexByKey.set(key, bucket.length);
+      bucket.push(rootRow);
     }
 
+    let indicesByMember: Map<string, number[]> | null = null;
     for (const member of group.memberProjects) {
       const target = member.target;
       if (target?.kind !== "ssh" && target?.kind !== "pairedDaemon") continue;
-      const existingIndex = bucket.findIndex(
-        (candidate) =>
-          candidate.path === member.repoRoot &&
-          (candidate.workspaceId ?? project.workspaceId) === member.workspaceId,
-      );
-      const hostLabel = (target.kind === "pairedDaemon" ? remoteState.hosts[target.hostId]?.name : hosts.find((h) => h.id === target.hostId)?.label) ?? member.hostLabel ?? target.hostId;
+      const existingIndex = indexByKey.get(`${member.workspaceId}\0${member.repoRoot}`) ?? -1;
+      const hostLabel = (target.kind === "pairedDaemon"
+        ? remoteState.hosts[target.hostId]?.name
+        : hostById.get(target.hostId)?.label) ?? member.hostLabel ?? target.hostId;
       if (target.kind === "pairedDaemon") {
-        for (let i = 0; i < bucket.length; i++) {
-          if ((bucket[i].workspaceId ?? project.workspaceId) === member.workspaceId) {
-            const row = bucket[i];
+        if (!indicesByMember) {
+          indicesByMember = new Map<string, number[]>();
+          for (let i = 0; i < bucket.length; i++) {
+            const wsId = bucket[i].workspaceId ?? project.workspaceId;
+            let list = indicesByMember.get(wsId);
+            if (!list) {
+              list = [];
+              indicesByMember.set(wsId, list);
+            }
+            list.push(i);
+          }
+        }
+        const memberIndices = indicesByMember.get(member.workspaceId);
+        if (memberIndices) {
+          const summaryForHost = rowSummary(target.hostId);
+          for (let k = 0; k < memberIndices.length; k++) {
+            const idx = memberIndices[k];
+            const row = bucket[idx];
             const isStale = Boolean(row.stale || row.freshness?.stale);
-            const summary = isStale && row.hostSummary ? row.hostSummary : rowSummary(target.hostId);
-            bucket[i] = { ...row, workspaceId: member.workspaceId, hostLabel, hostSummary: summary };
+            const summary = isStale && row.hostSummary ? row.hostSummary : summaryForHost;
+            bucket[idx] = { ...row, workspaceId: member.workspaceId, hostLabel, hostSummary: summary };
           }
         }
       }
       if (existingIndex === -1) {
-        bucket.push({ ...projectRootWorktree(member, hostLabel), ...(target.kind === "pairedDaemon" ? { hostSummary: rowSummary(target.hostId) } : {}) });
+        const added = {
+          ...projectRootWorktree(member, hostLabel),
+          ...(target.kind === "pairedDaemon" ? { hostSummary: rowSummary(target.hostId) } : {}),
+        };
+        const addedIndex = bucket.length;
+        const addedKey = `${added.workspaceId ?? project.workspaceId}\0${added.path}`;
+        if (!indexByKey.has(addedKey)) indexByKey.set(addedKey, addedIndex);
+        if (indicesByMember) {
+          const wsId = added.workspaceId ?? project.workspaceId;
+          let list = indicesByMember.get(wsId);
+          if (!list) {
+            list = [];
+            indicesByMember.set(wsId, list);
+          }
+          list.push(addedIndex);
+        }
+        bucket.push(added);
       } else {
         const row = bucket[existingIndex];
         const remoteFolder = target.kind === "ssh" && member.gitRoot !== null && member.gitRoot !== undefined &&
@@ -316,11 +440,15 @@ export function groupWorktreesByProject(input: SidebarRowsInput) {
 
   // Resolve each row's member, not the primary target of a mixed-machine repository.
   for (const group of groups) {
-    const bucket = grouped.get(group.primaryProject.workspaceId);
+    const primaryId = group.primaryProject.workspaceId;
+    const bucket = grouped.get(primaryId);
     if (!bucket) continue;
     for (let i = 0; i < bucket.length; i++) {
       const row = bucket[i];
-      const member = group.memberProjects.find((member) => member.workspaceId === (row.workspaceId ?? group.primaryProject.workspaceId));
+      const rowWorkspaceId = row.workspaceId ?? primaryId;
+      const member = groupByWorkspaceId.get(rowWorkspaceId) === group
+        ? memberByWorkspaceId.get(rowWorkspaceId)
+        : undefined;
       const target = member?.target;
       const isStale = Boolean(row.stale || row.freshness?.stale);
       if (target?.kind === "pairedDaemon") {

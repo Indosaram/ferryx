@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
+use std::sync::OnceLock;
 
 use ferryx_daemon_protocol::protocol::{
     RdAgentCropRect, RdAgentInputAction, RdAgentMouseButton, RdAgentOp, RdAgentScreenshotFormat,
@@ -30,6 +31,11 @@ impl From<String> for ToolTranslateError {
     fn from(message: String) -> Self {
         Self::InvalidParams(message)
     }
+}
+
+fn cached_rd_tools_list() -> &'static Value {
+    static TOOLS_LIST: OnceLock<Value> = OnceLock::new();
+    TOOLS_LIST.get_or_init(|| json!({ "tools": rd_mcp_tool_definitions() }))
 }
 
 enum BoundedLine {
@@ -668,7 +674,7 @@ pub fn run_rd_mcp_stdio(default_host: Option<String>) -> i32 {
             "tools/list" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": { "tools": rd_mcp_tool_definitions() }
+                "result": cached_rd_tools_list().clone()
             }),
             "tools/call" => {
                 let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
@@ -857,5 +863,12 @@ mod tests {
             read_bounded_line(&mut input, 5).unwrap(),
             BoundedLine::Ok(ref line) if line == "ok\n"
         ));
+    }
+
+    #[test]
+    fn cached_rd_tools_list_matches_fresh_definitions() {
+        let cached = cached_rd_tools_list();
+        assert_eq!(*cached, json!({ "tools": rd_mcp_tool_definitions() }));
+        assert_eq!(cached["tools"].as_array().unwrap().len(), 24);
     }
 }

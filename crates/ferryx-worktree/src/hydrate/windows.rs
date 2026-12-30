@@ -8,6 +8,14 @@ use std::path::Path;
 use super::HydrationMethod;
 
 pub(super) const COW_METHOD: Option<HydrationMethod> = None;
+pub(super) const SUPPORTS_DIR_CLONE: bool = false;
+
+pub(super) fn clone_dir(_source: &Path, _target: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "directory cloning is not supported on this platform",
+    ))
+}
 
 pub(super) fn clone_file(_source: &Path, _target: &Path) -> io::Result<()> {
     Err(io::Error::new(

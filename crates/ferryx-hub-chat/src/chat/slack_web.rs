@@ -4,18 +4,10 @@ use serde_json::Value;
 
 use crate::error::{HubError, Result};
 
-fn client(base: &str) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15));
-    let host = base
-        .strip_prefix("http://")
-        .or_else(|| base.strip_prefix("https://"))
-        .unwrap_or(base);
-    if host.starts_with("127.0.0.1") || host.starts_with("localhost") || host.starts_with("[::1]") {
-        builder = builder.no_proxy();
-    }
-    builder
-        .build()
-        .map_err(|error| HubError::message(error.to_string()))
+const WEB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn client(base: &str) -> &'static reqwest::Client {
+    super::slack::http_client(base)
 }
 
 fn checked(method: &str, value: Value) -> Result<Value> {
@@ -49,8 +41,9 @@ pub async fn post_json(method: &str, body: &Value) -> Result<Value> {
     }
     let base = super::slack::api_base();
     super::slack::refuse_live_endpoint(&base)?;
-    let value: Value = client(&base)?
+    let value: Value = client(&base)
         .post(format!("{base}/{method}"))
+        .timeout(WEB_TIMEOUT)
         .bearer_auth(token)
         .json(&body)
         .send()
@@ -69,8 +62,9 @@ pub async fn post_form(method: &str, fields: &[(&str, &str)]) -> Result<Value> {
     let token = token()?;
     let base = super::slack::api_base();
     super::slack::refuse_live_endpoint(&base)?;
-    let value: Value = client(&base)?
+    let value: Value = client(&base)
         .post(format!("{base}/{method}"))
+        .timeout(WEB_TIMEOUT)
         .bearer_auth(token)
         .form(fields)
         .send()

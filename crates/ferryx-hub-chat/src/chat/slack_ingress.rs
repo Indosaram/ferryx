@@ -663,6 +663,32 @@ impl From<reqwest::Error> for DownloadError {
     }
 }
 
+fn download_client(url: &str) -> &'static reqwest::Client {
+    static LOOPBACK: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    static DEFAULT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let build = |no_proxy: bool| {
+        let mut builder =
+            reqwest::Client::builder().redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    attempt.error(DownloadError::Transport("too many redirects".into()))
+                } else if super::slack::file_host_allowed(attempt.url().as_str()) {
+                    attempt.follow()
+                } else {
+                    attempt.error(DownloadError::HostNotAllowed)
+                }
+            }));
+        if no_proxy {
+            builder = builder.no_proxy();
+        }
+        builder.build().unwrap_or_else(|_| reqwest::Client::new())
+    };
+    if super::slack::is_loopback_api(url) {
+        LOOPBACK.get_or_init(|| build(true))
+    } else {
+        DEFAULT.get_or_init(|| build(false))
+    }
+}
+
 /// Downloads one attachment with the bot token: only from a Slack file host
 /// ([`super::slack::file_host_allowed`]), following redirects only to such hosts, and at most
 /// [`MAX_DOWNLOAD_BYTES`] whatever the response claims.
@@ -673,22 +699,12 @@ async fn download(url: &str, dest: &Path) -> Result<(), DownloadError> {
     super::slack::refuse_live_endpoint(url)
         .map_err(|error| DownloadError::Transport(error.to_string()))?;
     let token = super::slack::bot_token().ok_or(DownloadError::MissingToken)?;
-    let mut builder = reqwest::Client::builder()
+    let mut response = download_client(url)
+        .get(url)
         .timeout(std::time::Duration::from_secs(120))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 5 {
-                attempt.error(DownloadError::Transport("too many redirects".into()))
-            } else if super::slack::file_host_allowed(attempt.url().as_str()) {
-                attempt.follow()
-            } else {
-                attempt.error(DownloadError::HostNotAllowed)
-            }
-        }));
-    if super::slack::is_loopback_api(url) {
-        builder = builder.no_proxy();
-    }
-    let client = builder.build()?;
-    let mut response = client.get(url).bearer_auth(token).send().await?;
+        .bearer_auth(token)
+        .send()
+        .await?;
     if !response.status().is_success() {
         return Err(DownloadError::Status(response.status().as_u16()));
     }
