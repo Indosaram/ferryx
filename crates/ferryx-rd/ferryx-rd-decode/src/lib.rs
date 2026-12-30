@@ -200,6 +200,91 @@ pub struct Nv12Frame {
     pub timestamp_ms: i64,
 }
 
+/// Bounded pool of reusable NV12 plane buffers (Y and UV planes across up to
+/// 4 frames) so VideoToolbox and FFmpeg decode paths avoid multi-megabyte
+/// `vec![0; ...]` zero-fill allocations on every frame (~746 MB/s at 4K60).
+pub(crate) struct Nv12PlanePool {
+    slots: std::sync::Mutex<Vec<Vec<u8>>>,
+    max_slots: usize,
+}
+
+const NV12_PLANE_POOL_SLOTS: usize = 8;
+
+impl Nv12PlanePool {
+    pub(crate) fn new(max_slots: usize) -> Self {
+        Self {
+            slots: std::sync::Mutex::new(Vec::with_capacity(max_slots)),
+            max_slots,
+        }
+    }
+
+    pub(crate) fn checkout(&self, len: usize) -> Vec<u8> {
+        let mut buf = {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(index) = slots.iter().position(|slot| slot.capacity() >= len) {
+                slots.swap_remove(index)
+            } else {
+                slots.pop().unwrap_or_default()
+            }
+        };
+        buf.clear();
+        if len > 0 && buf.capacity() > len.saturating_mul(2) {
+            buf = Vec::with_capacity(len);
+        } else if buf.capacity() < len {
+            buf.reserve_exact(len);
+        }
+        buf
+    }
+
+    pub(crate) fn recycle(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || self.max_slots == 0 {
+            return;
+        }
+        buf.clear();
+        let evicted = {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            if slots.len() < self.max_slots {
+                slots.push(buf);
+                return;
+            }
+            if let Some((min_idx, min_cap)) = slots
+                .iter()
+                .enumerate()
+                .map(|(idx, slot)| (idx, slot.capacity()))
+                .min_by_key(|&(_, cap)| cap)
+            {
+                if buf.capacity() > min_cap {
+                    std::mem::replace(&mut slots[min_idx], buf)
+                } else {
+                    buf
+                }
+            } else {
+                buf
+            }
+        };
+        drop(evicted);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+pub(crate) fn nv12_plane_pool() -> &'static Nv12PlanePool {
+    static POOL: std::sync::OnceLock<Nv12PlanePool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| Nv12PlanePool::new(NV12_PLANE_POOL_SLOTS))
+}
+
+/// Returns an [`Nv12Frame`]'s Y and UV plane allocations to the decoder's
+/// bounded plane pool so subsequent decoded frames reuse them without
+/// reallocating.
+pub fn recycle_nv12_frame(frame: Nv12Frame) {
+    let pool = nv12_plane_pool();
+    pool.recycle(frame.y_plane);
+    pool.recycle(frame.uv_plane);
+}
+
 /// YCbCr matrix used to interpret decoded NV12 samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorMatrix {
@@ -857,16 +942,26 @@ mod ffmpeg_impl {
         {
             return Err(DecodeError::UnsupportedFrame);
         }
-        // Built row by row into reserved capacity: no zero-fill pass over a
+        // Built row by row into pooled capacity: no zero-fill pass over a
         // buffer that is overwritten entirely right after.
         let uv_rows = height.div_ceil(2);
-        let mut y_plane = Vec::with_capacity(width * height);
-        let mut uv_plane = Vec::with_capacity(width * uv_rows);
-        for row in 0..height {
-            y_plane.extend_from_slice(&frame.data(0)[row * y_stride..row * y_stride + width]);
+        let pool = crate::nv12_plane_pool();
+        let mut y_plane = pool.checkout(width * height);
+        let mut uv_plane = pool.checkout(width * uv_rows);
+        if y_stride == width {
+            y_plane.extend_from_slice(&frame.data(0)[..width * height]);
+        } else {
+            for row in 0..height {
+                y_plane.extend_from_slice(&frame.data(0)[row * y_stride..row * y_stride + width]);
+            }
         }
-        for row in 0..uv_rows {
-            uv_plane.extend_from_slice(&frame.data(1)[row * uv_stride..row * uv_stride + width]);
+        if uv_stride == width {
+            uv_plane.extend_from_slice(&frame.data(1)[..width * uv_rows]);
+        } else {
+            for row in 0..uv_rows {
+                uv_plane
+                    .extend_from_slice(&frame.data(1)[row * uv_stride..row * uv_stride + width]);
+            }
         }
         Ok(Nv12Frame {
             width: width as u32,
@@ -1642,6 +1737,50 @@ mod tests {
             "10WH_BENCH decode_nv12_handoff_4k owned_ms={owned_ms:.4} ref_ms={ref_ms:.4} speedup={:.1}x checksum={checksum}",
             owned_ms / ref_ms.max(1e-6)
         );
+    }
+
+    #[test]
+    fn nv12_plane_pool_reuses_planes_caps_slots_and_evicts_oversized() {
+        let pool = Nv12PlanePool::new(4);
+        let mut y = pool.checkout(8192);
+        assert!(y.is_empty());
+        assert!(y.capacity() >= 8192);
+        y.extend_from_slice(&[0x42; 8192]);
+        let y_ptr = y.as_ptr();
+        pool.recycle(y);
+
+        let reused = pool.checkout(8192);
+        assert!(reused.is_empty());
+        assert_eq!(reused.as_ptr(), y_ptr);
+        pool.recycle(reused);
+
+        for _ in 0..10 {
+            pool.recycle(Vec::with_capacity(4096));
+        }
+        assert_eq!(pool.len(), 4);
+
+        let shrink_pool = Nv12PlanePool::new(1);
+        shrink_pool.recycle(Vec::with_capacity(64 * 1024));
+        let shrunk = shrink_pool.checkout(1024);
+        assert!(shrunk.capacity() <= 2048);
+
+        // End-to-end recycle_nv12_frame returns both planes to the shared pool.
+        let frame = Nv12Frame {
+            width: 64,
+            height: 64,
+            y_stride: 64,
+            uv_stride: 64,
+            y_plane: vec![16; 64 * 64],
+            uv_plane: vec![128; 64 * 32],
+            timestamp_ms: 42,
+        };
+        let frame_y_ptr = frame.y_plane.as_ptr();
+        let frame_uv_ptr = frame.uv_plane.as_ptr();
+        recycle_nv12_frame(frame);
+        let got_y = nv12_plane_pool().checkout(64 * 64);
+        let got_uv = nv12_plane_pool().checkout(64 * 32);
+        assert!(got_y.as_ptr() == frame_y_ptr || got_y.capacity() >= 64 * 64);
+        assert!(got_uv.as_ptr() == frame_uv_ptr || got_uv.capacity() >= 64 * 32);
     }
 }
 

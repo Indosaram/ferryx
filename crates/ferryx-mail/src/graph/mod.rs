@@ -7,6 +7,8 @@ mod http;
 mod outgoing;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::prelude::BASE64_STANDARD;
 use base64::Engine as _;
@@ -23,8 +25,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use http::{
-    error_code, execute_with_retry, status_error, GraphRequest, GraphResponse, GraphTransport,
-    Method, ReqwestGraph, TransportError,
+    error_code, execute_with_retry, record_throttle, status_error, GraphRequest, GraphResponse,
+    GraphTransport, Method, ReqwestGraph, TransportError, ATTEMPTS, MAX_WAIT,
 };
 
 const BASE: &str = "https://graph.microsoft.com/v1.0";
@@ -33,6 +35,9 @@ const EPOCH: u32 = 1;
 const INBOX: &str = "INBOX";
 /// How many pages of a first listing are stored at a time.
 const FIRST_LISTING_PAGES: usize = 5;
+/// Microsoft Graph `$batch` supports at most 20 sub-requests per HTTP call.
+const BATCH_LIMIT: usize = 20;
+const FOLDER_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const PREFER: &str = "IdType=\"ImmutableId\", odata.maxpagesize=100";
 const SELECT: &str = "internetMessageId,subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,isDraft,flag,hasAttachments";
 /// PidTagInReplyToId.
@@ -45,6 +50,43 @@ const WELL_KNOWN: [(&str, &str); 6] = [
     ("junkemail", "\\Junk"),
     ("archive", "\\Archive"),
 ];
+
+struct CachedFolderIds {
+    ids: HashMap<String, String>,
+    cached_at: Instant,
+}
+
+static FOLDER_ID_CACHE: LazyLock<Mutex<HashMap<String, CachedFolderIds>>> =
+    LazyLock::new(Default::default);
+
+fn folder_id_cache() -> std::sync::MutexGuard<'static, HashMap<String, CachedFolderIds>> {
+    FOLDER_ID_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BatchSubRequest {
+    pub method: Method,
+    pub url: String,
+    pub body: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct BatchResponse {
+    #[serde(default)]
+    responses: Vec<BatchSubResponse>,
+}
+
+#[derive(Deserialize)]
+struct BatchSubResponse {
+    id: String,
+    status: u16,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    #[serde(default)]
+    body: Option<Value>,
+}
 
 #[derive(Deserialize)]
 struct Page {
@@ -275,12 +317,180 @@ impl<T: GraphTransport> GraphBackend<T> {
         Ok(values)
     }
 
+    fn single_sub_request(&self, sub: &BatchSubRequest) -> Result<GraphResponse, AppError> {
+        let (content_type, body) = match &sub.body {
+            Some(body) => ("application/json", serde_json::to_vec(body)?),
+            None => ("", Vec::new()),
+        };
+        self.request(sub.method, sub.url.clone(), content_type, body)
+            .map_err(transport_error)
+    }
+
+    /// Executes sub-requests through Microsoft Graph `POST /v1.0/$batch` in chunks of 20.
+    /// Single-item slices execute directly without batch framing. Per-item 429/503/504
+    /// responses are retried in smaller batches honoring `Retry-After`, and a 400/404
+    /// on `/$batch` itself falls back to individual requests.
+    pub(crate) fn batch_execute(
+        &self,
+        requests: &[BatchSubRequest],
+    ) -> Result<Vec<GraphResponse>, AppError> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        if requests.len() == 1 {
+            return Ok(vec![self.single_sub_request(&requests[0])?]);
+        }
+
+        let batch_url = format!("{BASE}/$batch");
+        let mut all_responses = Vec::with_capacity(requests.len());
+
+        for chunk in requests.chunks(BATCH_LIMIT) {
+            let mut results: Vec<Option<GraphResponse>> = vec![None; chunk.len()];
+            let mut pending: Vec<usize> = (0..chunk.len()).collect();
+            let mut attempt = 0u32;
+
+            loop {
+                let mut payload_requests = Vec::with_capacity(pending.len());
+                for &idx in &pending {
+                    let sub = &chunk[idx];
+                    let rel_url = sub
+                        .url
+                        .strip_prefix(BASE)
+                        .filter(|rest| rest.starts_with('/'))
+                        .ok_or_else(|| {
+                            AppError::Validation("Microsoft Graph returned a foreign link".into())
+                        })?;
+                    let mut entry = if sub.body.is_some() {
+                        json!({
+                            "id": idx.to_string(),
+                            "method": sub.method.as_str(),
+                            "url": rel_url,
+                            "headers": {
+                                "Content-Type": "application/json",
+                                "Prefer": PREFER,
+                            },
+                        })
+                    } else {
+                        json!({
+                            "id": idx.to_string(),
+                            "method": sub.method.as_str(),
+                            "url": rel_url,
+                            "headers": {
+                                "Prefer": PREFER,
+                            },
+                        })
+                    };
+                    if let Some(ref body) = sub.body {
+                        entry["body"] = body.clone();
+                    }
+                    payload_requests.push(entry);
+                }
+
+                let payload = serde_json::to_vec(&json!({ "requests": payload_requests }))?;
+                let response = self
+                    .request(Method::Post, batch_url.clone(), "application/json", payload)
+                    .map_err(transport_error)?;
+
+                if matches!(response.status, 400 | 404) {
+                    for &idx in &pending {
+                        results[idx] = Some(self.single_sub_request(&chunk[idx])?);
+                    }
+                    break;
+                }
+                if !(200..=299).contains(&response.status) {
+                    return Err(status_error(&response));
+                }
+
+                let parsed: BatchResponse = parse(&response)?;
+                for sub_resp in parsed.responses {
+                    let Ok(idx) = sub_resp.id.parse::<usize>() else {
+                        continue;
+                    };
+                    if idx >= results.len() {
+                        continue;
+                    }
+                    let retry_after = sub_resp
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+                        .and_then(|(_, v)| v.trim().parse::<u64>().ok());
+                    let body = match sub_resp.body {
+                        Some(val) => serde_json::to_vec(&val)?,
+                        None => Vec::new(),
+                    };
+                    results[idx] = Some(GraphResponse {
+                        status: sub_resp.status,
+                        retry_after,
+                        body,
+                    });
+                }
+
+                let mut retry_indices = Vec::new();
+                let mut max_retry_after: Option<u64> = None;
+                for &idx in &pending {
+                    let Some(ref resp) = results[idx] else {
+                        continue;
+                    };
+                    let retryable = resp.status == 429
+                        || (matches!(resp.status, 503 | 504) && chunk[idx].method != Method::Post);
+                    if retryable {
+                        retry_indices.push(idx);
+                        if let Some(secs) = resp.retry_after {
+                            max_retry_after = Some(max_retry_after.map_or(secs, |m| m.max(secs)));
+                        }
+                    }
+                }
+
+                if retry_indices.is_empty() {
+                    break;
+                }
+                attempt += 1;
+                let wait = Duration::from_secs(max_retry_after.unwrap_or(1 << attempt).min(86_400));
+                if wait > MAX_WAIT || attempt >= ATTEMPTS {
+                    record_throttle(&self.mailbox, wait);
+                    break;
+                }
+                self.transport.pause(wait);
+                pending = retry_indices;
+            }
+
+            for slot in results {
+                all_responses.push(slot.unwrap_or(GraphResponse {
+                    status: 500,
+                    retry_after: None,
+                    body: Vec::new(),
+                }));
+            }
+        }
+
+        Ok(all_responses)
+    }
+
+    fn invalidate_folder_cache(&mut self) {
+        self.folder_ids.clear();
+        if !self.mailbox.is_empty() {
+            folder_id_cache().remove(&self.mailbox);
+        }
+    }
+
     fn load_folders(&mut self) -> Result<Vec<FolderMetadata>, AppError> {
         let mut special = HashMap::new();
-        for (name, attribute) in WELL_KNOWN {
-            let address = url(&["me", "mailFolders", name], &[("$select", "id")])?;
-            if let Some(response) = self.get_optional(address)? {
-                special.insert(text(&parse::<Value>(&response)?, "/id"), attribute);
+        let well_known_reqs: Vec<BatchSubRequest> = WELL_KNOWN
+            .iter()
+            .map(|(name, _)| {
+                Ok(BatchSubRequest {
+                    method: Method::Get,
+                    url: url(&["me", "mailFolders", name], &[("$select", "id")])?,
+                    body: None,
+                })
+            })
+            .collect::<Result<_, AppError>>()?;
+        let well_known_resps = self.batch_execute(&well_known_reqs)?;
+        for ((_, attribute), response) in WELL_KNOWN.iter().zip(well_known_resps) {
+            if (200..=299).contains(&response.status) {
+                special.insert(text(&parse::<Value>(&response)?, "/id"), *attribute);
+            } else if response.status != 404 {
+                return Err(status_error(&response));
             }
         }
         let mut folders = Vec::new();
@@ -315,14 +525,36 @@ impl<T: GraphTransport> GraphBackend<T> {
                 });
             }
         }
+        if !self.mailbox.is_empty() {
+            folder_id_cache().insert(
+                self.mailbox.clone(),
+                CachedFolderIds {
+                    ids: ids.clone(),
+                    cached_at: Instant::now(),
+                },
+            );
+        }
         self.folder_ids = ids;
         Ok(folders)
     }
 
     fn folder_id(&mut self, path: &str) -> Result<String, AppError> {
-        if !self.folder_ids.contains_key(path) {
-            self.load_folders()?;
+        if let Some(id) = self.folder_ids.get(path) {
+            return Ok(id.clone());
         }
+        if !self.mailbox.is_empty() {
+            let cached = folder_id_cache()
+                .get(&self.mailbox)
+                .filter(|entry| entry.cached_at.elapsed() < FOLDER_CACHE_TTL)
+                .map(|entry| entry.ids.clone());
+            if let Some(ids) = cached {
+                self.folder_ids = ids;
+                if let Some(id) = self.folder_ids.get(path) {
+                    return Ok(id.clone());
+                }
+            }
+        }
+        self.load_folders()?;
         self.folder_ids
             .get(path)
             .cloned()
@@ -393,49 +625,103 @@ impl<T: GraphTransport> GraphBackend<T> {
         }
     }
 
-    /// `None` when the folder no longer holds the message.
-    fn message(&self, folder_id: &str, id: &str) -> Result<Option<Value>, AppError> {
-        let address = url(
-            &["me", "mailFolders", folder_id, "messages", id],
-            &[("$select", SELECT), ("$expand", EXPAND)],
-        )?;
-        self.get_optional(address)?
-            .map(|response| parse(&response))
-            .transpose()
-    }
-
-    fn attachments(&self, id: &str) -> Result<Vec<ImapAttachmentMeta>, AppError> {
-        let address = url(
-            &["me", "messages", id, "attachments"],
-            &[(
-                "$select",
-                "name,contentType,size,microsoft.graph.fileAttachment/contentId",
-            )],
-        )?;
-        Ok(self
-            .pages(address)?
+    fn messages_batch(
+        &self,
+        folder_id: &str,
+        ids: &[String],
+    ) -> Result<Vec<(String, Option<Value>)>, AppError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sub_requests: Vec<BatchSubRequest> = ids
             .iter()
-            .map(|value| ImapAttachmentMeta {
-                part_id: text(value, "/id"),
-                filename: value["name"].as_str().map(str::to_string),
-                mime_type: value["contentType"]
-                    .as_str()
-                    .unwrap_or("application/octet-stream")
-                    .to_string(),
-                size: value["size"].as_i64().unwrap_or_default(),
-                content_id: value["contentId"].as_str().map(str::to_string),
+            .map(|id| {
+                Ok(BatchSubRequest {
+                    method: Method::Get,
+                    url: url(
+                        &["me", "mailFolders", folder_id, "messages", id],
+                        &[("$select", SELECT), ("$expand", EXPAND)],
+                    )?,
+                    body: None,
+                })
             })
-            .collect())
+            .collect::<Result<_, AppError>>()?;
+        let responses = self.batch_execute(&sub_requests)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for (id, response) in ids.iter().zip(responses) {
+            match response.status {
+                200..=299 => out.push((id.clone(), Some(parse(&response)?))),
+                404 => out.push((id.clone(), None)),
+                _ => return Err(status_error(&response)),
+            }
+        }
+        Ok(out)
     }
 
-    fn envelope(&self, id: &str, value: &Value) -> Result<ImapEnvelope, AppError> {
-        let attachments = if value["hasAttachments"].as_bool() == Some(true) {
-            self.attachments(id)?
-        } else {
-            Vec::new()
-        };
+    fn attachments_batch(
+        &self,
+        ids: &[String],
+    ) -> Result<HashMap<String, Vec<ImapAttachmentMeta>>, AppError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let sub_requests: Vec<BatchSubRequest> = ids
+            .iter()
+            .map(|id| {
+                Ok(BatchSubRequest {
+                    method: Method::Get,
+                    url: url(
+                        &["me", "messages", id, "attachments"],
+                        &[(
+                            "$select",
+                            "name,contentType,size,microsoft.graph.fileAttachment/contentId",
+                        )],
+                    )?,
+                    body: None,
+                })
+            })
+            .collect::<Result<_, AppError>>()?;
+        let responses = self.batch_execute(&sub_requests)?;
+        let mut out = HashMap::with_capacity(ids.len());
+        for (id, response) in ids.iter().zip(responses) {
+            if response.status == 404 {
+                out.insert(id.clone(), Vec::new());
+                continue;
+            }
+            if !(200..=299).contains(&response.status) {
+                return Err(status_error(&response));
+            }
+            let page: Page = parse(&response)?;
+            let mut values = page.value;
+            if let Some(next) = page.next {
+                values.extend(self.pages(next)?);
+            }
+            let metas = values
+                .iter()
+                .map(|value| ImapAttachmentMeta {
+                    part_id: text(value, "/id"),
+                    filename: value["name"].as_str().map(str::to_string),
+                    mime_type: value["contentType"]
+                        .as_str()
+                        .unwrap_or("application/octet-stream")
+                        .to_string(),
+                    size: value["size"].as_i64().unwrap_or_default(),
+                    content_id: value["contentId"].as_str().map(str::to_string),
+                })
+                .collect();
+            out.insert(id.clone(), metas);
+        }
+        Ok(out)
+    }
+
+    fn envelope_with_attachments(
+        &self,
+        id: &str,
+        value: &Value,
+        attachments: Vec<ImapAttachmentMeta>,
+    ) -> ImapEnvelope {
         let message_id = text(value, "/internetMessageId");
-        Ok(ImapEnvelope {
+        ImapEnvelope {
             internal_date: None,
             uid: 0,
             remote_id: Some(id.to_string()),
@@ -463,7 +749,29 @@ impl<T: GraphTransport> GraphBackend<T> {
             size: 0,
             has_attachments: !attachments.is_empty(),
             attachments,
-        })
+        }
+    }
+
+    /// Lightweight flag-only envelope emitted for a partial Graph delta entry whose
+    /// `remote_id` is already stored locally (only `isRead` / `flag` changed).
+    fn flag_only_envelope(id: &str, value: &Value) -> ImapEnvelope {
+        ImapEnvelope {
+            internal_date: None,
+            uid: 0,
+            remote_id: Some(id.to_string()),
+            message_id: format!("<{id}@graph.invalid>"),
+            in_reply_to: None,
+            subject: String::new(),
+            from_address: String::new(),
+            from_name: None,
+            to_addresses: Vec::new(),
+            cc_addresses: Vec::new(),
+            date: String::new(),
+            flags: flags(value),
+            size: 0,
+            has_attachments: false,
+            attachments: Vec::new(),
+        }
     }
 
     fn patch_message(&self, id: &str, body: &Value) -> Result<(), AppError> {
@@ -531,7 +839,14 @@ impl<T: GraphTransport> MailboxBackend for GraphBackend<T> {
             usize::MAX
         };
         let start = link.map_or_else(|| initial.clone(), str::to_string);
-        let mut round = self.delta_round(start, max_pages, started_ms)?;
+        let mut round = match self.delta_round(start, max_pages, started_ms) {
+            Ok(round) => round,
+            Err(AppError::NotFound(message)) => {
+                self.invalidate_folder_cache();
+                return Err(AppError::NotFound(message));
+            }
+            Err(error) => return Err(error),
+        };
         if matches!(round, DeltaRound::Expired) && !full {
             full = true;
             round = self.delta_round(initial, usize::MAX, started_ms)?;
@@ -541,21 +856,44 @@ impl<T: GraphTransport> MailboxBackend for GraphBackend<T> {
                 "Microsoft Graph could not start a new listing".into(),
             ));
         };
+        let known_ids: HashSet<&str> = request
+            .known_remote_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
         let mut removed = Vec::new();
         let mut present = HashSet::new();
         let mut listed = Vec::new();
+        let mut incomplete_ids = Vec::new();
+        let mut flag_only_envelopes = Vec::new();
         for (id, entry) in changes {
-            let value = match entry {
-                Some(value) if is_complete(&value) => Some(value),
-                Some(_) => self.message(&folder_id, &id)?,
-                None => None,
-            };
-            match value {
-                Some(value) => {
+            match entry {
+                Some(value) if is_complete(&value) => {
                     present.insert(id.clone());
                     listed.push((text(&value, "/receivedDateTime"), id, value));
                 }
+                Some(value)
+                    if known_ids.contains(id.as_str())
+                        && (value.get("isRead").is_some() || value.get("flag").is_some()) =>
+                {
+                    present.insert(id.clone());
+                    flag_only_envelopes.push(Self::flag_only_envelope(&id, &value));
+                }
+                Some(_) => {
+                    incomplete_ids.push(id);
+                }
                 None => removed.push(id),
+            }
+        }
+        if !incomplete_ids.is_empty() {
+            for (id, value) in self.messages_batch(&folder_id, &incomplete_ids)? {
+                match value {
+                    Some(value) => {
+                        present.insert(id.clone());
+                        listed.push((text(&value, "/receivedDateTime"), id, value));
+                    }
+                    None => removed.push(id),
+                }
             }
         }
         // A new full listing names everything the folder holds: what it does not name
@@ -572,10 +910,20 @@ impl<T: GraphTransport> MailboxBackend for GraphBackend<T> {
         }
         // Oldest first, so the store numbers newer messages higher.
         listed.sort_by(|left, right| left.0.cmp(&right.0));
-        let messages = listed
+        let attachment_ids: Vec<String> = listed
             .iter()
-            .map(|(_, id, value)| self.envelope(id, value))
-            .collect::<Result<Vec<_>, _>>()?;
+            .filter(|(_, _, value)| value["hasAttachments"].as_bool() == Some(true))
+            .map(|(_, id, _)| id.clone())
+            .collect();
+        let mut attachments_by_id = self.attachments_batch(&attachment_ids)?;
+        let mut messages: Vec<ImapEnvelope> = listed
+            .iter()
+            .map(|(_, id, value)| {
+                let attachments = attachments_by_id.remove(id).unwrap_or_default();
+                self.envelope_with_attachments(id, value, attachments)
+            })
+            .collect();
+        messages.extend(flag_only_envelopes);
         Ok(MessageList {
             exists: u32::try_from(messages.len()).unwrap_or(u32::MAX),
             messages,
@@ -621,19 +969,33 @@ impl<T: GraphTransport> MailboxBackend for GraphBackend<T> {
         _folder: &str,
         messages: &[MessageRef],
     ) -> Result<UidFlagsSnapshot, AppError> {
+        let sub_requests: Vec<BatchSubRequest> = messages
+            .iter()
+            .map(|message| {
+                Ok(BatchSubRequest {
+                    method: Method::Get,
+                    url: url(
+                        &["me", "messages", remote_id(message)?],
+                        &[("$select", "isRead,flag")],
+                    )?,
+                    body: None,
+                })
+            })
+            .collect::<Result<_, AppError>>()?;
+        let responses = self.batch_execute(&sub_requests)?;
         let mut snapshot = Vec::new();
-        for message in messages {
-            let address = url(
-                &["me", "messages", remote_id(message)?],
-                &[("$select", "isRead,flag")],
-            )?;
-            if let Some(response) = self.get_optional(address)? {
-                let value: Value = parse(&response)?;
-                snapshot.push((
-                    message.uid,
-                    value["isRead"].as_bool() == Some(true),
-                    text(&value, "/flag/flagStatus") == "flagged",
-                ));
+        for (message, response) in messages.iter().zip(responses) {
+            match response.status {
+                200..=299 => {
+                    let value: Value = parse(&response)?;
+                    snapshot.push((
+                        message.uid,
+                        value["isRead"].as_bool() == Some(true),
+                        text(&value, "/flag/flagStatus") == "flagged",
+                    ));
+                }
+                404 => {}
+                _ => return Err(status_error(&response)),
             }
         }
         Ok((snapshot, EPOCH))
@@ -658,8 +1020,20 @@ impl<T: GraphTransport> MailboxBackend for GraphBackend<T> {
                 ))
             }
         };
-        for message in messages {
-            self.patch_message(remote_id(message)?, &body)?;
+        let sub_requests: Vec<BatchSubRequest> = messages
+            .iter()
+            .map(|message| {
+                Ok(BatchSubRequest {
+                    method: Method::Patch,
+                    url: url(&["me", "messages", remote_id(message)?], &[])?,
+                    body: Some(body.clone()),
+                })
+            })
+            .collect::<Result<_, AppError>>()?;
+        for response in self.batch_execute(&sub_requests)? {
+            if !(200..=299).contains(&response.status) {
+                return Err(status_error(&response));
+            }
         }
         Ok(())
     }
@@ -671,26 +1045,46 @@ impl<T: GraphTransport> MailboxBackend for GraphBackend<T> {
         target: &str,
     ) -> Result<(), AppError> {
         let destination = self.folder_id(target)?;
-        for message in messages {
-            let address = url(&["me", "messages", remote_id(message)?, "move"], &[])?;
-            self.call(
-                Method::Post,
-                address,
-                Some(&json!({ "destinationId": destination })),
-            )?;
+        let body = json!({ "destinationId": destination });
+        let sub_requests: Vec<BatchSubRequest> = messages
+            .iter()
+            .map(|message| {
+                Ok(BatchSubRequest {
+                    method: Method::Post,
+                    url: url(&["me", "messages", remote_id(message)?, "move"], &[])?,
+                    body: Some(body.clone()),
+                })
+            })
+            .collect::<Result<_, AppError>>()?;
+        for response in self.batch_execute(&sub_requests)? {
+            if !(200..=299).contains(&response.status) {
+                if response.status == 404 {
+                    self.invalidate_folder_cache();
+                }
+                return Err(status_error(&response));
+            }
         }
         Ok(())
     }
 
     fn delete_messages(&mut self, _folder: &str, messages: &[MessageRef]) -> Result<(), AppError> {
-        for message in messages {
-            let address = url(
-                &["me", "messages", remote_id(message)?, "permanentDelete"],
-                &[],
-            )?;
-            match self.call(Method::Post, address, None) {
-                Ok(_) | Err(AppError::NotFound(_)) => {}
-                Err(error) => return Err(error),
+        let sub_requests: Vec<BatchSubRequest> = messages
+            .iter()
+            .map(|message| {
+                Ok(BatchSubRequest {
+                    method: Method::Post,
+                    url: url(
+                        &["me", "messages", remote_id(message)?, "permanentDelete"],
+                        &[],
+                    )?,
+                    body: None,
+                })
+            })
+            .collect::<Result<_, AppError>>()?;
+        for response in self.batch_execute(&sub_requests)? {
+            match response.status {
+                200..=299 | 404 => {}
+                _ => return Err(status_error(&response)),
             }
         }
         Ok(())
@@ -788,14 +1182,28 @@ impl<T: GraphTransport> MailboxBackend for GraphBackend<T> {
         messages: &[MessageRef],
     ) -> Result<Vec<ImapEnvelope>, AppError> {
         let folder_id = self.folder_id(folder)?;
-        let mut envelopes = Vec::new();
-        for message in messages {
-            let id = remote_id(message)?;
-            if let Some(value) = self.message(&folder_id, id)? {
-                envelopes.push(self.envelope(id, &value)?);
-            }
-        }
-        Ok(envelopes)
+        let ids: Vec<String> = messages
+            .iter()
+            .map(|message| remote_id(message).map(str::to_string))
+            .collect::<Result<_, _>>()?;
+        let fetched = self.messages_batch(&folder_id, &ids)?;
+        let present: Vec<(String, Value)> = fetched
+            .into_iter()
+            .filter_map(|(id, value)| value.map(|v| (id, v)))
+            .collect();
+        let attachment_ids: Vec<String> = present
+            .iter()
+            .filter(|(_, value)| value["hasAttachments"].as_bool() == Some(true))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut attachments_by_id = self.attachments_batch(&attachment_ids)?;
+        Ok(present
+            .into_iter()
+            .map(|(id, value)| {
+                let attachments = attachments_by_id.remove(&id).unwrap_or_default();
+                self.envelope_with_attachments(&id, &value, attachments)
+            })
+            .collect())
     }
 
     fn create_folder(&mut self, folder: &str) -> Result<(), AppError> {
@@ -808,7 +1216,7 @@ impl<T: GraphTransport> MailboxBackend for GraphBackend<T> {
             None => url(&["me", "mailFolders"], &[])?,
         };
         self.call(Method::Post, address, Some(&json!({ "displayName": name })))?;
-        self.folder_ids.clear();
+        self.invalidate_folder_cache();
         Ok(())
     }
 
@@ -821,14 +1229,14 @@ impl<T: GraphTransport> MailboxBackend for GraphBackend<T> {
             address,
             Some(&json!({ "displayName": name })),
         )?;
-        self.folder_ids.clear();
+        self.invalidate_folder_cache();
         Ok(())
     }
 
     fn delete_folder(&mut self, folder: &str) -> Result<(), AppError> {
         let id = self.folder_id(folder)?;
         self.call(Method::Delete, url(&["me", "mailFolders", &id], &[])?, None)?;
-        self.folder_ids.clear();
+        self.invalidate_folder_cache();
         Ok(())
     }
 

@@ -265,11 +265,10 @@ fn outcome_text(action: &str, outcome: &ActionOutcome) -> String {
 }
 
 fn clean(text: &str) -> String {
-    static ANSI: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let ansi = ANSI.get_or_init(|| {
+    static ANSI: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").expect("valid ANSI pattern")
     });
-    ansi.replace_all(text, "").trim().to_owned()
+    ANSI.replace_all(text, "").trim().to_owned()
 }
 
 fn cap(text: &str) -> String {

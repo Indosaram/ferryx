@@ -15,6 +15,12 @@ pub(super) fn for_each_match(
     // lowercase individual cells or the entire row. Only ASCII has a bytewise fast path.
     let bytewise =
         case_sensitive || (normalized_query.is_ascii() && cells.iter().all(|cell| cell.is_ascii()));
+    let query_first_ascii = normalized_query
+        .as_bytes()
+        .first()
+        .copied()
+        .filter(u8::is_ascii);
+    let mut candidate = String::new();
     for start in 0..starts {
         if bytewise {
             let mut offset = 0;
@@ -41,7 +47,17 @@ pub(super) fn for_each_match(
                 }
             }
         } else {
-            let mut candidate = String::new();
+            // Exact ASCII-first-byte prefilter: ASCII bytes lowercase identically regardless
+            // of following context, so a mismatch here can never match normalized_query.
+            if let (Some(qf), Some(first)) = (query_first_ascii, cells.get(start)) {
+                if first.is_ascii()
+                    && !first.is_empty()
+                    && first.as_bytes()[0].to_ascii_lowercase() != qf
+                {
+                    continue;
+                }
+            }
+            candidate.clear();
             for (end, cell) in cells.iter().enumerate().skip(start) {
                 candidate.push_str(cell);
                 let normalized_candidate = candidate.to_lowercase();
@@ -201,5 +217,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ascii_first_byte_prefilter_preserves_unicode_and_cjk() {
+        assert_eq!(
+            find(&["한", "글", "T", "o", "k", "e", "n", "🚀"], "token", false),
+            vec![(7, 2, 6)]
+        );
+        assert_eq!(
+            find(&["한", "글", "T", "o", "k", "e", "n"], "한글", false),
+            vec![(7, 0, 1)]
+        );
+        assert_eq!(find(&["K", "e", "y"], "key", false), vec![(7, 0, 2)]);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_search_matching_20k_unicode_rows() {
+        let mut cells: Vec<String> = (0..195)
+            .map(|i| ((b'a' + (i % 26) as u8) as char).to_string())
+            .collect();
+        cells.push("한".to_string());
+        cells.extend(["t", "o", "k", "e"].into_iter().map(str::to_string));
+        let query = "token";
+        let start = std::time::Instant::now();
+        let mut hits = 0usize;
+        for _ in 0..20_000 {
+            for_each_match(&cells, cells.len(), query, false, |_, _| hits += 1);
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!("10WH_BENCH search_matching_20k_unicode elapsed_ms={elapsed_ms:.2} hits={hits}");
     }
 }

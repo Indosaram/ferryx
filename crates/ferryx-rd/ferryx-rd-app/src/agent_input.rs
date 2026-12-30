@@ -321,54 +321,16 @@ pub fn nv12_crop_scale_to_rgb(
 
 pub fn nv12_to_rgb(width: u32, height: u32, nv12_buf: &[u8]) -> Option<Vec<u8>> {
     let (w, h) = validate_packed_nv12(width, height, nv12_buf)?;
-    let uv_plane_start = w * h;
-    let rgb_len = (w.checked_mul(h)?).checked_mul(3)?;
-    let mut rgb = vec![0u8; rgb_len];
-
-    let row_bytes = w * 3;
-    let pair_w = w / 2;
-    let mut y = 0usize;
-    while y < h {
-        let y_row0 = &nv12_buf[y * w..y * w + w];
-        let y_row1 = &nv12_buf[(y + 1) * w..(y + 1) * w + w];
-        let uv_row = &nv12_buf[uv_plane_start + (y / 2) * w..uv_plane_start + (y / 2 + 1) * w];
-        let (dst0, rest) = rgb[y * row_bytes..(y + 2) * row_bytes].split_at_mut(row_bytes);
-        let dst1 = &mut rest[..row_bytes];
-
-        for cx in 0..pair_w {
-            let u = i32::from(uv_row[cx * 2]) - 128;
-            let v = i32::from(uv_row[cx * 2 + 1]) - 128;
-            let r_off = 25802 * v + 8192;
-            let g_off = -3069 * u - 7669 * v + 8192;
-            let b_off = 30402 * u + 8192;
-
-            let px = cx * 2;
-            let di = px * 3;
-
-            let y00 = i32::from(y_row0[px]) << 14;
-            dst0[di] = ((y00 + r_off) >> 14).clamp(0, 255) as u8;
-            dst0[di + 1] = ((y00 + g_off) >> 14).clamp(0, 255) as u8;
-            dst0[di + 2] = ((y00 + b_off) >> 14).clamp(0, 255) as u8;
-
-            let y01 = i32::from(y_row0[px + 1]) << 14;
-            dst0[di + 3] = ((y01 + r_off) >> 14).clamp(0, 255) as u8;
-            dst0[di + 4] = ((y01 + g_off) >> 14).clamp(0, 255) as u8;
-            dst0[di + 5] = ((y01 + b_off) >> 14).clamp(0, 255) as u8;
-
-            let y10 = i32::from(y_row1[px]) << 14;
-            dst1[di] = ((y10 + r_off) >> 14).clamp(0, 255) as u8;
-            dst1[di + 1] = ((y10 + g_off) >> 14).clamp(0, 255) as u8;
-            dst1[di + 2] = ((y10 + b_off) >> 14).clamp(0, 255) as u8;
-
-            let y11 = i32::from(y_row1[px + 1]) << 14;
-            dst1[di + 3] = ((y11 + r_off) >> 14).clamp(0, 255) as u8;
-            dst1[di + 4] = ((y11 + g_off) >> 14).clamp(0, 255) as u8;
-            dst1[di + 5] = ((y11 + b_off) >> 14).clamp(0, 255) as u8;
-        }
-        y += 2;
-    }
-
-    Some(rgb)
+    let luma = w * h;
+    let expected_len = luma * 3 / 2;
+    crate::frame_jpeg::nv12_planes_to_rgb(
+        width,
+        height,
+        &nv12_buf[..luma],
+        w,
+        &nv12_buf[luma..expected_len],
+        w,
+    )
 }
 
 pub fn encode_nv12_screenshot(

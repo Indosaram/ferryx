@@ -572,6 +572,21 @@ fn hub_cron_base_url_for(bot: &ferryx_hub::supervisor_home::SupervisorId) -> Str
     normalize_hub_base_url(&addr)
 }
 
+fn hub_cron_http_client() -> Result<&'static reqwest::Client, IpcError> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(15))
+                .build()
+                .map_err(|error| format!("failed to build hub cron HTTP client: {error}"))
+        })
+        .as_ref()
+        .map_err(|error| IpcError::internal(error.clone()))
+}
+
 async fn proxy_hub_cron_to(
     base_url: &str,
     method: &str,
@@ -580,13 +595,7 @@ async fn proxy_hub_cron_to(
 ) -> Result<serde_json::Value, IpcError> {
     let (http_method, validated_path) = validate_hub_cron_route(method, path)?;
     let url = format!("{}{}", base_url.trim_end_matches('/'), validated_path);
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|error| {
-            IpcError::internal(format!("failed to build hub cron HTTP client: {error}"))
-        })?;
+    let client = hub_cron_http_client()?;
     let mut request = client.request(http_method, &url);
     if let Some(payload) = body {
         if !payload.is_null() {

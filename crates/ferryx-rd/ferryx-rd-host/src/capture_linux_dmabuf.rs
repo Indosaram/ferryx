@@ -13,7 +13,7 @@ use thiserror::Error;
 use wayland_client::{
     delegate_noop,
     protocol::{wl_buffer, wl_callback, wl_output, wl_registry},
-    Connection, Dispatch, QueueHandle,
+    Connection, Dispatch, Proxy, QueueHandle,
 };
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1,
@@ -207,6 +207,7 @@ struct CaptureState {
     ready: bool,
     failed: bool,
     flags: u32,
+    current_request_id: u64,
 }
 
 impl CaptureState {
@@ -220,6 +221,7 @@ impl CaptureState {
             ready: false,
             failed: false,
             flags: 0,
+            current_request_id: 0,
         }
     }
 }
@@ -322,15 +324,25 @@ impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, ()> for Captur
     }
 }
 
-impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for CaptureState {
+impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, u64> for CaptureState {
     fn event(
         state: &mut Self,
-        _: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
+        frame: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
         event: zwlr_screencopy_frame_v1::Event,
-        _: &(),
+        request_id: &u64,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if *request_id != state.current_request_id {
+            if matches!(
+                event,
+                zwlr_screencopy_frame_v1::Event::Ready { .. }
+                    | zwlr_screencopy_frame_v1::Event::Failed
+            ) {
+                frame.destroy();
+            }
+            return;
+        }
         match event {
             zwlr_screencopy_frame_v1::Event::LinuxDmabuf {
                 format,
@@ -376,6 +388,8 @@ pub struct LinuxDmabufCapture {
     pub ring: Vec<DmabufRingSlot>,
     pub offer: DmabufOffer,
     current_slot: usize,
+    use_damage: bool,
+    has_captured_first_frame: bool,
 }
 
 impl LinuxDmabufCapture {
@@ -433,7 +447,9 @@ impl LinuxDmabufCapture {
 
         state.sync_done = false;
         state.failed = false;
-        let probe_frame = manager.capture_output(1, &selected_output, &qh, ());
+        state.current_request_id = state.current_request_id.wrapping_add(1);
+        let probe_frame =
+            manager.capture_output(1, &selected_output, &qh, state.current_request_id);
         while !state.sync_done && !state.failed {
             if stop.load(Ordering::Acquire) {
                 probe_frame.destroy();
@@ -489,7 +505,15 @@ impl LinuxDmabufCapture {
             ring,
             offer,
             current_slot: 0,
+            use_damage: false,
+            has_captured_first_frame: false,
         })
+    }
+
+    /// Enables or disables `copy_with_damage` with a 500 ms (2 Hz) static
+    /// keepalive fallback on compositors supporting `zwlr_screencopy_frame_v1` v2+.
+    pub fn set_use_damage(&mut self, enabled: bool) {
+        self.use_damage = enabled;
     }
 
     fn allocate_ring(
@@ -588,90 +612,133 @@ impl LinuxDmabufCapture {
         timeout: Duration,
         wake: BorrowedFd<'_>,
     ) -> Result<DmabufCapturedFrame, DmabufCaptureError> {
-        let deadline = Instant::now() + timeout;
-        let qh = self.queue.handle();
-        let manager = self
-            .state
-            .manager
-            .clone()
-            .ok_or(DmabufCaptureError::MissingInterface(
-                "zwlr_screencopy_manager_v1",
-            ))?;
+        const STATIC_KEEPALIVE_TIMEOUT: Duration = Duration::from_millis(500);
+        let mut try_damage = self.use_damage && self.has_captured_first_frame;
 
-        self.state.dmabuf_offer = None;
-        self.state.flags = 0;
-        self.state.sync_done = false;
-        self.state.ready = false;
-        self.state.failed = false;
+        loop {
+            let deadline = Instant::now() + timeout;
+            let qh = self.queue.handle();
+            let manager =
+                self.state
+                    .manager
+                    .clone()
+                    .ok_or(DmabufCaptureError::MissingInterface(
+                        "zwlr_screencopy_manager_v1",
+                    ))?;
 
-        let frame = manager.capture_output(1, &self.selected_output, &qh, ());
-        while !self.state.sync_done && !self.state.failed {
-            if stop.load(Ordering::Acquire) {
-                frame.destroy();
-                return Err(DmabufCaptureError::Cancelled);
+            self.state.dmabuf_offer = None;
+            self.state.flags = 0;
+            self.state.sync_done = false;
+            self.state.ready = false;
+            self.state.failed = false;
+            self.state.current_request_id = self.state.current_request_id.wrapping_add(1);
+            let request_id = self.state.current_request_id;
+
+            let frame = manager.capture_output(1, &self.selected_output, &qh, request_id);
+            while !self.state.sync_done && !self.state.failed {
+                if stop.load(Ordering::Acquire) {
+                    frame.destroy();
+                    return Err(DmabufCaptureError::Cancelled);
+                }
+                if Instant::now() >= deadline {
+                    frame.destroy();
+                    return Err(DmabufCaptureError::Timeout);
+                }
+                dispatch_slice(&mut self.queue, &mut self.state, stop, deadline, wake)?;
             }
-            if Instant::now() >= deadline {
-                frame.destroy();
-                return Err(DmabufCaptureError::Timeout);
-            }
-            dispatch_slice(&mut self.queue, &mut self.state, stop, deadline, wake)?;
-        }
 
-        if self.state.failed {
+            if self.state.failed {
+                frame.destroy();
+                return Err(DmabufCaptureError::CaptureFailed);
+            }
+
+            let offer = self
+                .state
+                .dmabuf_offer
+                .ok_or(DmabufCaptureError::NoDmabufOffer)?;
+            let offer_changed = offer != self.offer;
+            if offer_changed {
+                self.ring = Self::allocate_ring(
+                    &self.device,
+                    self.state.dmabuf.as_ref().unwrap(),
+                    &qh,
+                    offer,
+                )?;
+                self.offer = offer;
+                self.generation += 1;
+            }
+            let wl_buf = &self.ring[slot_index].gbm.wl_buffer;
+            let using_damage = try_damage && !offer_changed && frame.version() >= 2;
+            if using_damage {
+                frame.copy_with_damage(wl_buf.as_ref().expect("allocated capture buffer"));
+            } else {
+                frame.copy(wl_buf.as_ref().expect("allocated capture buffer"));
+            }
+
+            let ready_deadline = if using_damage {
+                Instant::now() + STATIC_KEEPALIVE_TIMEOUT
+            } else {
+                deadline
+            };
+
+            let mut damage_timed_out = false;
+            while !self.state.ready && !self.state.failed {
+                if stop.load(Ordering::Acquire) {
+                    frame.destroy();
+                    return Err(DmabufCaptureError::Cancelled);
+                }
+                if Instant::now() >= ready_deadline {
+                    frame.destroy();
+                    if using_damage {
+                        // Static desktop keepalive: cancel the waiting damage frame
+                        // and immediately issue a 2 Hz full copy.
+                        damage_timed_out = true;
+                        break;
+                    }
+                    return Err(DmabufCaptureError::Timeout);
+                }
+                match dispatch_slice(&mut self.queue, &mut self.state, stop, ready_deadline, wake) {
+                    Ok(()) => {}
+                    Err(DmabufCaptureError::Timeout) if using_damage => {
+                        frame.destroy();
+                        damage_timed_out = true;
+                        break;
+                    }
+                    Err(e) => {
+                        frame.destroy();
+                        return Err(e);
+                    }
+                }
+            }
+
+            if damage_timed_out {
+                try_damage = false;
+                continue;
+            }
+
             frame.destroy();
-            return Err(DmabufCaptureError::CaptureFailed);
-        }
 
-        let offer = self
-            .state
-            .dmabuf_offer
-            .ok_or(DmabufCaptureError::NoDmabufOffer)?;
-        if offer != self.offer {
-            self.ring = Self::allocate_ring(
-                &self.device,
-                self.state.dmabuf.as_ref().unwrap(),
-                &qh,
-                offer,
-            )?;
-            self.offer = offer;
-            self.generation += 1;
-        }
-        let wl_buf = &self.ring[slot_index].gbm.wl_buffer;
-        frame.copy(wl_buf.as_ref().expect("allocated capture buffer"));
-
-        while !self.state.ready && !self.state.failed {
-            if stop.load(Ordering::Acquire) {
-                frame.destroy();
-                return Err(DmabufCaptureError::Cancelled);
+            if self.state.failed {
+                return Err(DmabufCaptureError::CaptureFailed);
             }
-            if Instant::now() >= deadline {
-                frame.destroy();
-                return Err(DmabufCaptureError::Timeout);
-            }
-            dispatch_slice(&mut self.queue, &mut self.state, stop, deadline, wake)?;
-        }
 
-        frame.destroy();
+            self.has_captured_first_frame = true;
+            self.ring[slot_index].busy = true;
 
-        if self.state.failed {
-            return Err(DmabufCaptureError::CaptureFailed);
-        }
-
-        self.ring[slot_index].busy = true;
-
-        Ok(DmabufCapturedFrame {
-            ring_index: slot_index,
-            captured_at: Instant::now(),
-            offer: self.offer,
-            y_inverted: self.state.flags & 1 != 0,
-            generation: self.generation,
-            buffer: Arc::clone(&self.ring[slot_index].gbm),
-            _lease: SlotLease {
+            return Ok(DmabufCapturedFrame {
+                ring_index: slot_index,
+                captured_at: Instant::now(),
+                offer: self.offer,
+                y_inverted: self.state.flags & 1 != 0,
                 generation: self.generation,
-                index: slot_index,
-                release: self.release_tx.clone(),
-            },
-        })
+                buffer: Arc::clone(&self.ring[slot_index].gbm),
+                _lease: SlotLease {
+                    generation: self.generation,
+                    index: slot_index,
+                    release: self.release_tx.clone(),
+                },
+            });
+        }
     }
 
     pub fn release_slot(&mut self, slot_index: usize) {

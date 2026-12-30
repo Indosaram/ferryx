@@ -713,7 +713,7 @@ fn v12_to_v13_migration_skips_standby_and_older_binaries_refuse() {
     assert_eq!(version(&conn), 12);
     init_schema(&mut conn, false).unwrap();
     assert_eq!(version(&conn), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 15);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 16);
     assert!(refuse_newer_schema(CURRENT_SCHEMA_VERSION + 1).is_err());
 }
 

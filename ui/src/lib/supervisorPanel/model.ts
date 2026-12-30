@@ -173,9 +173,31 @@ export interface PanelViewOptions {
 // ---------------------------------------------------------------------------
 // Reducer
 
-/** Sorted newest first, the order the hub lists them in. */
-function sortedActions(list: ActionEntry[]): ActionEntry[] {
-  return [...list].sort(newestFirst);
+/**
+ * Inserts `action` into an already newest-first sorted list without O(L log L) re-sorting.
+ * In streaming order (`panel.action`), new entries prepend in O(1) comparison + single copy.
+ */
+function insertSortedAction(list: readonly ActionEntry[], action: ActionEntry): ActionEntry[] {
+  const len = list.length;
+  if (len === 0) return [action];
+  if (newestFirst(action, list[0]!) <= 0) {
+    return [action, ...list];
+  }
+  if (newestFirst(action, list[len - 1]!) >= 0) {
+    return [...list, action];
+  }
+  let lo = 0;
+  let hi = len;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (newestFirst(list[mid]!, action) <= 0) lo = mid + 1;
+    else hi = mid;
+  }
+  const next = new Array<ActionEntry>(len + 1);
+  for (let i = 0; i < lo; i++) next[i] = list[i]!;
+  next[lo] = action;
+  for (let i = lo; i < len; i++) next[i + 1] = list[i]!;
+  return next;
 }
 
 /**
@@ -237,13 +259,41 @@ export function applyPanelEvent(
     }
     case "panel.action": {
       const { action } = event;
-      const known = [...snapshot.handling, ...snapshot.log].filter((entry) => entry.id === action.id);
-      if (!known.every((entry) => supersedes(action, entry))) return snapshot;
-      const handling = snapshot.handling.filter((entry) => entry.id !== action.id);
-      const log = snapshot.log.filter((entry) => entry.id !== action.id);
+      let supersedesAll = true;
+      let inHandling = false;
+      let inLog = false;
+      for (let i = 0; i < snapshot.handling.length; i++) {
+        const entry = snapshot.handling[i]!;
+        if (entry.id === action.id) {
+          inHandling = true;
+          if (!supersedes(action, entry)) {
+            supersedesAll = false;
+            break;
+          }
+        }
+      }
+      if (supersedesAll) {
+        for (let i = 0; i < snapshot.log.length; i++) {
+          const entry = snapshot.log[i]!;
+          if (entry.id === action.id) {
+            inLog = true;
+            if (!supersedes(action, entry)) {
+              supersedesAll = false;
+              break;
+            }
+          }
+        }
+      }
+      if (!supersedesAll) return snapshot;
+      const handling = inHandling
+        ? snapshot.handling.filter((entry) => entry.id !== action.id)
+        : snapshot.handling;
+      const log = inLog
+        ? snapshot.log.filter((entry) => entry.id !== action.id)
+        : snapshot.log;
       return action.live
-        ? { ...snapshot, handling: sortedActions([...handling, action]), log }
-        : { ...snapshot, handling, log: sortedActions([...log, action]) };
+        ? { ...snapshot, handling: insertSortedAction(handling, action), log }
+        : { ...snapshot, handling, log: insertSortedAction(log, action) };
     }
     case "panel.session": {
       const { session } = event;

@@ -17,7 +17,7 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import {
   DEFAULT_AGENT_COMMANDS,
@@ -62,7 +62,9 @@ import {
 import type { TerminalSession } from "../../../lib/types";
 import { referenceDrafts } from "../../../remote/chat/referenceDraft";
 import type { BrowserStoreTab } from "../../../state/browserStore";
-import { LocalChatPane } from "../../LocalChatPane";
+const LocalChatPane = lazy(() =>
+  import("../../LocalChatPane").then((m) => ({ default: m.LocalChatPane })),
+);
 import { TerminalPane } from "../../TerminalPane";
 import type { RenderChatPaneArgs } from "../../TerminalSplitView";
 import type { BrowserAgentActivity } from "./MahoAgentControl";
@@ -168,9 +170,12 @@ function writePersistedSessionAgentTypes(map: Record<string, string>): void {
   }
 }
 
-function getKnownSessionAgentType(sessionId: string): string | undefined {
-  const persisted = readPersistedSessionAgentTypes();
-  return persisted?.[sessionId] ?? knownSessionAgentTypes.get(sessionId);
+function getKnownSessionAgentType(
+  sessionId: string,
+  persisted?: Record<string, string> | null,
+): string | undefined {
+  const map = persisted !== undefined ? persisted : readPersistedSessionAgentTypes();
+  return map?.[sessionId] ?? knownSessionAgentTypes.get(sessionId);
 }
 
 function recordKnownSessionAgentType(sessionId: string, agentType: string): void {
@@ -190,12 +195,26 @@ type BootResult = {
   agentOptions: BrowserChatAgentOption[] | null;
 };
 
+const DETECT_AGENTS_TTL_MS = 60_000;
+let cachedDefaultDetections: {
+  at: number;
+  settingsKey: string;
+  options: BrowserChatAgentOption[];
+  zeroAgents: boolean;
+} | null = null;
+
+/** @internal Test helper to reset cached agent detections between test runs. */
+export function __resetBrowserChatAgentCacheForTests(): void {
+  cachedDefaultDetections = null;
+}
+
 /** Deduplicates concurrent initial boots (React StrictMode double-mount, rapid open/close/open). */
 const inFlightBoots = new WeakMap<object, Promise<BootResult>>();
 
 function summaryToTerminalSession(
   summary: TerminalSessionSummary,
   workspace: BrowserWorkspaceInfo,
+  persistedAgentTypes?: Record<string, string> | null,
 ): TerminalSession {
   return {
     id: `browser-chat:${summary.sessionId}`,
@@ -205,7 +224,7 @@ function summaryToTerminalSession(
     backendSessionId: summary.sessionId,
     lifecycle: summary.running === false ? "exited" : "working",
     daemonEpoch: summary.daemonEpoch ?? summary.targetEpoch ?? undefined,
-    agentType: getKnownSessionAgentType(summary.sessionId),
+    agentType: getKnownSessionAgentType(summary.sessionId, persistedAgentTypes),
   };
 }
 
@@ -391,35 +410,59 @@ export function MahoBrowserChatPanel({
     setError(null);
 
     const runBoot = async (): Promise<BootResult> => {
-      let detectedOptions = defaultFallbackAgents(resolvedDefaultAgentId);
-      let resolvedAgentOptions: BrowserChatAgentOption[] | null = null;
-      let detectedZeroAgents = false;
       const shouldDetect = detectInstalledAgentsProp !== undefined || isTauri();
-      if (shouldDetect) {
+      const useCache = detectInstalledAgentsProp === undefined && bootAttempt === 0;
+      const detectPromise = (async (): Promise<{
+        options: BrowserChatAgentOption[];
+        resolvedAgentOptions: BrowserChatAgentOption[] | null;
+        zeroAgents: boolean;
+      }> => {
+        const fallback = defaultFallbackAgents(resolvedDefaultAgentId);
+        if (!shouldDetect) {
+          return { options: fallback, resolvedAgentOptions: null, zeroAgents: false };
+        }
         try {
           const settings = loadAgentSettings();
-          const detections = await (detectInstalledAgentsProp ?? detectAgents)(
-            detectionTargets(settings),
-          );
+          const targets = detectionTargets(settings);
+          const settingsKey = `${resolvedDefaultAgentId ?? settings.defaultAgentId ?? ""}|${targets.join(",")}`;
+          if (
+            useCache
+            && cachedDefaultDetections
+            && cachedDefaultDetections.settingsKey === settingsKey
+            && Date.now() - cachedDefaultDetections.at < DETECT_AGENTS_TTL_MS
+          ) {
+            return {
+              options: cachedDefaultDetections.options,
+              resolvedAgentOptions: cachedDefaultDetections.options,
+              zeroAgents: cachedDefaultDetections.zeroAgents,
+            };
+          }
+          const detections = await (detectInstalledAgentsProp ?? detectAgents)(targets);
           const resolved = mergeDetections(settings, detections);
           const launchableOptions = launchableOptionsFromResolved(
             resolved,
             resolvedDefaultAgentId ?? settings.defaultAgentId,
           );
-          if (launchableOptions.length === 0) {
-            detectedZeroAgents = true;
-            detectedOptions = [];
-          } else {
-            detectedOptions = launchableOptions;
+          const zeroAgents = launchableOptions.length === 0;
+          const options = zeroAgents ? [] : launchableOptions;
+          if (detectInstalledAgentsProp === undefined) {
+            cachedDefaultDetections = { at: Date.now(), settingsKey, options, zeroAgents };
           }
-          resolvedAgentOptions = detectedOptions;
+          return { options, resolvedAgentOptions: options, zeroAgents };
         } catch {
           // Keep fallback options when detection is unavailable.
+          return { options: fallback, resolvedAgentOptions: null, zeroAgents: false };
         }
-      }
+      })();
 
-      const ws = await ensureWorkspace();
-      const listed = await listSessions();
+      // Launch all three independent boot IPCs concurrently instead of serially.
+      const [detected, ws, listed] = await Promise.all([
+        detectPromise,
+        ensureWorkspace(),
+        listSessions(),
+      ]);
+      const { options: detectedOptions, resolvedAgentOptions, zeroAgents: detectedZeroAgents } = detected;
+
       const targetCwd = normalizeDirPath(ws.cwd);
       const existing = listed.filter(
         (item) =>
@@ -429,9 +472,10 @@ export function MahoBrowserChatPanel({
       );
 
       if (existing.length > 0) {
+        const persistedAgentTypes = readPersistedSessionAgentTypes();
         return {
           workspace: ws,
-          sessions: existing.map((summary) => summaryToTerminalSession(summary, ws)),
+          sessions: existing.map((summary) => summaryToTerminalSession(summary, ws, persistedAgentTypes)),
           noInstalledAgents: detectedZeroAgents,
           agentOptions: resolvedAgentOptions,
         };
@@ -826,7 +870,11 @@ export function MahoBrowserChatPanel({
               className={viewMode === "terminal" ? "hidden" : "flex h-full min-h-0 flex-1 flex-col"}
               aria-hidden={viewMode === "terminal" || undefined}
             >
-              {renderChatPane ? renderChatPane(chatArgs) : <LocalChatPane {...chatArgs} />}
+              {renderChatPane ? renderChatPane(chatArgs) : (
+                <Suspense fallback={null}>
+                  <LocalChatPane {...chatArgs} />
+                </Suspense>
+              )}
             </div>
             {viewMode === "terminal" ? (
               <div className="flex h-full min-h-0 flex-1 flex-col">

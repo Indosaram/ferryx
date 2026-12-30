@@ -15,6 +15,9 @@
 //!   `command_names` is exhaustive *before* any `launch_variants` list is consulted. `mhc` is both
 //!   maho's command name and omo's launcher variant; a variant-first scan would answer omo.
 
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::OnceLock;
+
 use crate::registry;
 
 /// What a single process's argv identifies it as.
@@ -120,6 +123,39 @@ fn tokenize(args: &str) -> Vec<String> {
     tokens
 }
 
+struct CompiledOwnerRegistry {
+    command_names: HashMap<&'static str, &'static str>,
+    launch_variants: HashMap<String, &'static str>,
+    argv_markers: Vec<(String, &'static str)>,
+}
+
+fn owner_registry() -> &'static CompiledOwnerRegistry {
+    static REGISTRY: OnceLock<CompiledOwnerRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut command_names = HashMap::new();
+        let mut launch_variants = HashMap::new();
+        let mut argv_markers = Vec::new();
+        for spec in registry::AGENTS {
+            for &cmd in spec.command_names {
+                command_names.entry(cmd).or_insert(spec.id);
+            }
+            for &(_, binary) in spec.launch_variants {
+                let norm = normalize(binary);
+                let base = basename(&norm).to_string();
+                launch_variants.entry(base).or_insert(spec.id);
+            }
+            for &marker in spec.argv_markers {
+                argv_markers.push((normalize(marker), spec.id));
+            }
+        }
+        CompiledOwnerRegistry {
+            command_names,
+            launch_variants,
+            argv_markers,
+        }
+    })
+}
+
 /// Rule 3: classify one program name, by the registry alone. `command_names` is exhausted before
 /// any `launch_variants` list is read, so a program's own name always wins over a compatibility
 /// alias.
@@ -129,19 +165,12 @@ fn classify_name(name: &str) -> Option<Classified> {
     if name.is_empty() || is_shell(name) {
         return None;
     }
-    for spec in registry::AGENTS {
-        if spec.command_names.contains(&name) {
-            return Some(Classified::Primary(spec.id));
-        }
+    let reg = owner_registry();
+    if let Some(&id) = reg.command_names.get(name) {
+        return Some(Classified::Primary(id));
     }
-    for spec in registry::AGENTS {
-        if spec
-            .launch_variants
-            .iter()
-            .any(|(_, binary)| basename(&normalize(binary)) == name)
-        {
-            return Some(Classified::LauncherVariant(spec.id));
-        }
+    if let Some(&id) = reg.launch_variants.get(name) {
+        return Some(Classified::LauncherVariant(id));
     }
     None
 }
@@ -154,13 +183,10 @@ fn classify_entry(token: &str) -> Option<Classified> {
     if let Some(classified) = classify_name(&normalized) {
         return Some(classified);
     }
-    for spec in registry::AGENTS {
-        if spec
-            .argv_markers
-            .iter()
-            .any(|marker| normalized.ends_with(&normalize(marker)))
-        {
-            return Some(Classified::Primary(spec.id));
+    let reg = owner_registry();
+    for (marker, id) in &reg.argv_markers {
+        if normalized.ends_with(marker.as_str()) {
+            return Some(Classified::Primary(*id));
         }
     }
     None
@@ -187,22 +213,55 @@ pub fn classify_agent_process(args: &str) -> Option<Classified> {
     classify_entry(entry)
 }
 
-/// Classify a pane's owner from a process table, breadth-first from the PTY root.
-///
-/// The first level that yields any classification decides: a single primary wins, a launcher
-/// variant is remembered but not decisive (a launcher can host the real agent below it), and two
-/// distinct primaries at the same level mean no proof at all. Deeper levels never override a
-/// primary found above them, so an `mhc` child can never relabel a genuine `omo` parent.
-pub fn owner_proof(entries: &[(u32, u32, String)], pty_pid: u32) -> OwnerProof {
-    use std::collections::{HashMap, HashSet, VecDeque};
+/// Pre-indexed process table for repeated [`ProcessTreeIndex::owner_proof`] queries across many
+/// panes without rebuilding `children` and `pid -> args` maps on every pane call.
+#[derive(Debug, Clone)]
+pub struct ProcessTreeIndex {
+    entries: Vec<(u32, u32, String)>,
+    children: HashMap<u32, Vec<u32>>,
+    index_by_pid: HashMap<u32, usize>,
+}
 
-    let mut children = HashMap::<u32, Vec<u32>>::new();
-    let mut args_by_pid = HashMap::<u32, &str>::new();
-    for (pid, ppid, args) in entries {
-        children.entry(*ppid).or_default().push(*pid);
-        args_by_pid.insert(*pid, args.as_str());
+impl ProcessTreeIndex {
+    /// Builds an index taking ownership of the sampled `(pid, ppid, args)` table without cloning
+    /// command-line strings.
+    pub fn from_entries(entries: Vec<(u32, u32, String)>) -> Self {
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut index_by_pid: HashMap<u32, usize> = HashMap::with_capacity(entries.len());
+        for (idx, (pid, ppid, _)) in entries.iter().enumerate() {
+            children.entry(*ppid).or_default().push(*pid);
+            index_by_pid.insert(*pid, idx);
+        }
+        Self {
+            entries,
+            children,
+            index_by_pid,
+        }
     }
 
+    /// The underlying `(pid, ppid, args)` process table slice.
+    pub fn entries(&self) -> &[(u32, u32, String)] {
+        &self.entries
+    }
+
+    /// O(1) lookup of the command-line string for `pid`, if present in this snapshot.
+    pub fn args_of(&self, pid: u32) -> Option<&str> {
+        self.index_by_pid
+            .get(&pid)
+            .map(|&idx| self.entries[idx].2.as_str())
+    }
+
+    /// Classify a pane's owner from this pre-indexed process table, breadth-first from `pty_pid`.
+    pub fn owner_proof(&self, pty_pid: u32) -> OwnerProof {
+        owner_proof_with_lookup(&self.children, |pid| self.args_of(pid), pty_pid)
+    }
+}
+
+fn owner_proof_with_lookup<'a>(
+    children: &HashMap<u32, Vec<u32>>,
+    args_of: impl Fn(u32) -> Option<&'a str>,
+    pty_pid: u32,
+) -> OwnerProof {
     // The PTY root is level 0. A root that is itself the agent counts: a pane can run `mhc`
     // directly, with no shell in between.
     let mut level = VecDeque::from([pty_pid]);
@@ -212,7 +271,7 @@ pub fn owner_proof(entries: &[(u32, u32, String)], pty_pid: u32) -> OwnerProof {
         let mut primaries: Vec<&'static str> = Vec::new();
         let mut next = VecDeque::new();
         for pid in level {
-            if let Some(args) = args_by_pid.get(&pid) {
+            if let Some(args) = args_of(pid) {
                 match classify_agent_process(args) {
                     Some(Classified::Primary(id)) if !primaries.contains(&id) => primaries.push(id),
                     Some(Classified::Primary(_)) => {}
@@ -255,6 +314,22 @@ pub fn owner_proof(entries: &[(u32, u32, String)], pty_pid: u32) -> OwnerProof {
         }
         None => OwnerProof::None,
     }
+}
+
+/// Classify a pane's owner from a process table, breadth-first from the PTY root.
+///
+/// The first level that yields any classification decides: a single primary wins, a launcher
+/// variant is remembered but not decisive (a launcher can host the real agent below it), and two
+/// distinct primaries at the same level mean no proof at all. Deeper levels never override a
+/// primary found above them, so an `mhc` child can never relabel a genuine `omo` parent.
+pub fn owner_proof(entries: &[(u32, u32, String)], pty_pid: u32) -> OwnerProof {
+    let mut children = HashMap::<u32, Vec<u32>>::new();
+    let mut args_by_pid = HashMap::<u32, &str>::with_capacity(entries.len());
+    for (pid, ppid, args) in entries {
+        children.entry(*ppid).or_default().push(*pid);
+        args_by_pid.insert(*pid, args.as_str());
+    }
+    owner_proof_with_lookup(&children, |pid| args_by_pid.get(&pid).copied(), pty_pid)
 }
 
 #[cfg(test)]
@@ -386,5 +461,72 @@ mod tests {
             owner_proof(&table(&[(200, 100, "mhc")]), 999),
             OwnerProof::None
         );
+    }
+
+    #[test]
+    fn process_tree_index_matches_owner_proof_and_handles_cycles_and_duplicate_pids() {
+        let rows = table(&[
+            (100, 1, "zsh"),
+            (200, 100, "mhc --session abc"),
+            (300, 1, "bash"),
+            (301, 300, "node /x/omo.js"),
+            (302, 301, "mhc"),
+            // Cyclic PIDs (bad-condition OS snapshot anomaly) must terminate cleanly.
+            (400, 401, "zsh"),
+            (401, 400, "sh"),
+            // Duplicate PID: last entry wins just like owner_proof().
+            (500, 1, "zsh"),
+            (500, 1, "claude --resume abc"),
+        ]);
+        let index = ProcessTreeIndex::from_entries(rows.clone());
+        for pid in [100, 200, 300, 301, 400, 500, 999] {
+            assert_eq!(index.owner_proof(pid), owner_proof(&rows, pid));
+        }
+        assert_eq!(index.owner_proof(100), OwnerProof::Mhc);
+        assert_eq!(index.owner_proof(300), OwnerProof::Other("omo"));
+        assert_eq!(index.owner_proof(400), OwnerProof::None);
+        assert_eq!(index.owner_proof(500), OwnerProof::Other("claude"));
+        assert_eq!(index.args_of(500), Some("claude --resume abc"));
+        assert_eq!(index.args_of(999), None);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_process_tree_index_owner_proof_64_panes_x_2000_procs() {
+        let mut rows: Vec<(u32, u32, String)> = Vec::with_capacity(2_000);
+        // 64 panes, each with a shell + agent child.
+        let mut pane_pids = Vec::with_capacity(64);
+        for p in 0..64u32 {
+            let shell_pid = 10_000 + p * 2;
+            let agent_pid = shell_pid + 1;
+            pane_pids.push(shell_pid);
+            rows.push((shell_pid, 1, "/bin/zsh -l".into()));
+            let cmd = match p % 3 {
+                0 => "mhc --session s1",
+                1 => "node /opt/omo/dist/omo.js",
+                _ => "/usr/local/bin/claude --resume r1",
+            };
+            rows.push((agent_pid, shell_pid, cmd.into()));
+        }
+        // Fill remaining OS processes to 2,000.
+        for pid in 20_000..20_000 + (2_000 - rows.len() as u32) {
+            rows.push((pid, 1, "/usr/libexec/background-daemon --flag".into()));
+        }
+
+        let started = std::time::Instant::now();
+        let mut proved = 0usize;
+        for _ in 0..10 {
+            let index = ProcessTreeIndex::from_entries(rows.clone());
+            for &pty_pid in &pane_pids {
+                if index.owner_proof(pty_pid) != OwnerProof::None {
+                    proved += 1;
+                }
+            }
+        }
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "10WH_BENCH owner_proof_indexed_64panes_x_10ticks elapsed_ms={elapsed_ms:.3} proved={proved}"
+        );
+        assert_eq!(proved, 640);
     }
 }
