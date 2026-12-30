@@ -50,6 +50,11 @@ pub async fn eval(browser_id: &str, script: &str) -> Result<String, BrowserError
 static WORLDS: LazyLock<Mutex<HashMap<String, i64>>> = LazyLock::new(Default::default);
 const WORLD_NAME: &str = "ferryx-agent";
 
+/// Last `Emulation.setDefaultBackgroundColorOverride` RGB applied per tab, so direct JPEG
+/// screenshots composite transparent pages inside Chromium's compositor without re-sending
+/// the override on every frame.
+static BG_OVERRIDE: LazyLock<Mutex<HashMap<String, [u8; 3]>>> = LazyLock::new(Default::default);
+
 async fn isolated_context(browser_id: &str) -> Result<i64, BrowserError> {
     if let Some(context) = WORLDS.lock().get(browser_id).copied() {
         return Ok(context);
@@ -168,6 +173,7 @@ pub fn on_devtools_event(browser_id: &str, session: Option<&str>, method: &str, 
 pub fn forget(browser_id: &str) {
     super::cdp_automation::forget(browser_id);
     WORLDS.lock().remove(browser_id);
+    BG_OVERRIDE.lock().remove(browser_id);
     ARMED.lock().retain(|(tab, _)| tab != browser_id);
     ARM_BACKOFF.lock().remove(browser_id);
     POLICY_SCRIPTS.lock().remove(browser_id);
@@ -764,6 +770,35 @@ pub async fn native_input(
     }
 }
 
+/// Sets Chromium's compositor default background color once per tab (and updates it if the
+/// app theme changes) so direct JPEG captures composite transparent pages cleanly without
+/// falling back to PNG decode + alpha-blend in Rust.
+async fn ensure_background_override(
+    browser_id: &str,
+    background: [u8; 3],
+) -> Result<(), BrowserError> {
+    if BG_OVERRIDE.lock().get(browser_id).copied() == Some(background) {
+        return Ok(());
+    }
+    call(
+        browser_id,
+        "Emulation.setDefaultBackgroundColorOverride",
+        json!({
+            "color": {
+                "r": background[0],
+                "g": background[1],
+                "b": background[2],
+                "a": 1,
+            }
+        }),
+    )
+    .await?;
+    BG_OVERRIDE
+        .lock()
+        .insert(browser_id.to_string(), background);
+    Ok(())
+}
+
 /// One frame of the page for a remote viewer, in the format and within the bounds it asked for.
 async fn capture_frame(
     browser_id: &str,
@@ -777,23 +812,61 @@ async fn capture_frame(
             BrowserError::AutomationUnsupported(super::limits::AutomationLimit::TabHidden).into(),
         );
     }
-    // PNG, because the page is transparent where it sets no background and JPEG turns that black.
+    let background = cef_engine::page_background();
+    ensure_background_override(browser_id, background).await?;
     let result = cef_engine::devtools(
         browser_id,
         "Page.captureScreenshot",
-        json!({ "format": "png", "fromSurface": true, "optimizeForSpeed": true }),
+        cdp::screenshot_jpeg_params(quality),
         CAPTURE_TIMEOUT,
     )
     .await?;
-    let background = cef_engine::page_background();
-    ferryx_foundation::blocking::run_blocking(move || {
-        Ok(page_jpeg(&result, background, quality, options)?)
-    })
-    .await
+    let (bytes, width, height) = cdp::screenshot_jpeg(&result)?;
+    let max_width = options.max_width.unwrap_or(width);
+    let max_height = options.max_height.unwrap_or(height);
+    if width <= max_width && height <= max_height {
+        return Ok(BrowserSnapshot::new(bytes, options.format, width, height));
+    }
+    ferryx_foundation::blocking::run_blocking(move || Ok(resize_jpeg(&bytes, quality, options)?))
+        .await
+}
+
+/// Downscales an oversized direct JPEG capture (e.g., high-DPI backing scale > 1x) to fit
+/// within the viewer's requested bounds without PNG decoding or alpha compositing.
+fn resize_jpeg(
+    bytes: &[u8],
+    quality: u8,
+    options: SnapshotOptions,
+) -> Result<BrowserSnapshot, BrowserError> {
+    let failed =
+        |error: image::ImageError| BrowserError::AutomationFailed(format!("page frame: {error}"));
+    let page =
+        image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).map_err(failed)?;
+    let max_width = options.max_width.unwrap_or(page.width());
+    let max_height = options.max_height.unwrap_or(page.height());
+    let page = if page.width() > max_width || page.height() > max_height {
+        page.resize(max_width, max_height, image::imageops::FilterType::Triangle)
+    } else {
+        page
+    };
+    let rgb = page.into_rgb8();
+    let mut out = Vec::new();
+    rgb.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+        &mut out,
+        quality.clamp(1, 100),
+    ))
+    .map_err(failed)?;
+    Ok(BrowserSnapshot::new(
+        out,
+        options.format,
+        rgb.width(),
+        rgb.height(),
+    ))
 }
 
 /// The captured page over `background`, within the viewer's bounds: a screen above 1x captures
 /// more pixels than those allow.
+#[cfg(test)]
 fn page_jpeg(
     result: &Value,
     background: [u8; 3],
@@ -1589,28 +1662,83 @@ mod tests {
     #[tokio::test]
     async fn a_viewer_frame_is_a_jpeg_within_its_bounds() {
         use base64::Engine as _;
-        let mut page = Vec::new();
-        image::RgbaImage::new(800, 600)
-            .write_with_encoder(image::codecs::png::PngEncoder::new(&mut page))
+        let mut jpeg_bytes = Vec::new();
+        image::RgbImage::new(800, 600)
+            .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+                &mut jpeg_bytes,
+                80,
+            ))
             .unwrap();
-        let data = base64::engine::general_purpose::STANDARD.encode(&page);
-        let cdp = FakeCdp::start("capture-frame", move |_, params| {
-            assert_eq!(params["format"], "png");
-            Reply::Ok(json!({ "data": data }))
+        let data = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
+        let bg = cef_engine::page_background();
+        let cdp = FakeCdp::start("capture-frame", move |method, params| match method {
+            "Emulation.setDefaultBackgroundColorOverride" => {
+                assert_eq!(
+                    params,
+                    &json!({
+                        "color": { "r": bg[0], "g": bg[1], "b": bg[2], "a": 1 }
+                    })
+                );
+                Reply::Ok(json!({}))
+            }
+            "Page.captureScreenshot" => {
+                assert_eq!(params["format"], "jpeg");
+                assert_eq!(params["quality"], 80);
+                assert_eq!(params["fromSurface"], true);
+                assert_eq!(params["optimizeForSpeed"], true);
+                Reply::Ok(json!({ "data": data }))
+            }
+            other => panic!("unexpected CDP method: {other}"),
         });
         assert!(cef_engine::set_visible(&cdp.tab, true));
         let source = EngineSnapshotSource {
             browser_id: &cdp.tab,
         };
-        for (bounds, size) in [((800, 600), (800, 600)), ((400, 400), (400, 300))] {
-            let options = SnapshotOptions::jpeg(80).with_bounds(bounds.0, bounds.1);
-            let frame = source.capture_snapshot("", options).await.unwrap();
-            assert_eq!((frame.width, frame.height), size);
-            let decoded =
-                image::load_from_memory_with_format(&frame.bytes, image::ImageFormat::Jpeg)
-                    .unwrap();
-            assert_eq!((decoded.width(), decoded.height()), size);
-        }
+
+        // Within bounds: direct JPEG passthrough (exact bytes, no re-encode).
+        let exact = source
+            .capture_snapshot("", SnapshotOptions::jpeg(80).with_bounds(800, 600))
+            .await
+            .unwrap();
+        assert_eq!((exact.width, exact.height), (800, 600));
+        assert_eq!(exact.bytes, jpeg_bytes);
+
+        // Oversized capture: fallback resize fits requested bounds.
+        let resized = source
+            .capture_snapshot("", SnapshotOptions::jpeg(80).with_bounds(400, 400))
+            .await
+            .unwrap();
+        assert_eq!((resized.width, resized.height), (400, 300));
+        let decoded =
+            image::load_from_memory_with_format(&resized.bytes, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (400, 300));
+
+        // Background color override was sent only once for this tab across both captures.
+        assert_eq!(
+            cdp.methods(),
+            [
+                "Emulation.setDefaultBackgroundColorOverride",
+                "Page.captureScreenshot",
+                "Page.captureScreenshot",
+            ]
+        );
+
+        // After forget(), a subsequent capture re-applies the background override once.
+        forget(&cdp.tab);
+        let _ = source
+            .capture_snapshot("", SnapshotOptions::jpeg(80).with_bounds(800, 600))
+            .await
+            .unwrap();
+        assert_eq!(
+            cdp.methods(),
+            [
+                "Emulation.setDefaultBackgroundColorOverride",
+                "Page.captureScreenshot",
+                "Page.captureScreenshot",
+                "Emulation.setDefaultBackgroundColorOverride",
+                "Page.captureScreenshot",
+            ]
+        );
     }
 
     #[test]
