@@ -52,7 +52,10 @@ import {
   type ThreadVisitState,
 } from "./workspace/timelineWatermark";
 import type { HostSttOption } from "./useMultiDictation";
-import { deriveTimelineMinimapItems, resolveTimelineMinimapCurrentIndex } from "./workspace/timelineMinimapItems";
+import {
+  deriveTimelineMinimapItems,
+  resolveTimelineMinimapIndexBinarySearch,
+} from "./workspace/timelineMinimapItems";
 import {
   animatePageScroll,
   timelinePageScrollKey,
@@ -675,12 +678,16 @@ const MobileChatWorkspaceBody: React.FC<
   const [liveTurnEnded, setLiveTurnEnded] = useState(false);
   // the viewport as it was before this commit, so an older page can be anchored
   const viewportRef = useRef<TimelineViewportSnapshot>(EMPTY_VIEWPORT);
-  // Where the stream is right now, for the minimap's current marker.
-  const [minimapViewport, setMinimapViewport] = useState({
-    scrollTop: 0,
-    viewportHeight: 0,
-    topById: new Map<string, number>(),
-  });
+  // Current marker index for the timeline minimap; updated only when the active index actually changes.
+  const [minimapCurrentIndex, setMinimapCurrentIndex] = useState<number | null>(null);
+  // Cached message element vertical offsets (invalidated on message list or layout resize) so scroll is O(log N) with zero DOM queries.
+  const minimapOffsetsRef = useRef<{
+    itemIndices: number[];
+    tops: number[];
+    monotonic: boolean;
+    dirty: boolean;
+  }>({ itemIndices: [], tops: [], monotonic: true, dirty: true });
+  const minimapItemsRef = useRef<readonly { readonly id: string }[]>([]);
   // t3code's visit model: messages that arrived while the reader was scrolled away stay
   // unread, and one divider marks where they begin.
   const [visit, setVisit] = useState<ThreadVisitState>(EMPTY_VISIT);
@@ -718,13 +725,50 @@ const MobileChatWorkspaceBody: React.FC<
         minimapRafRef.current = null;
         const container = scrollContainerRef.current;
         if (!container || !minimapVisible()) return;
-        const topById = new Map<string, number>();
-        const containerRect = container.getBoundingClientRect();
-        for (const node of Array.from(container.querySelectorAll<HTMLElement>("[data-message-id]"))) {
-          const id = node.dataset.messageId;
-          if (id) topById.set(id, node.getBoundingClientRect().top - containerRect.top + container.scrollTop);
+        const cache = minimapOffsetsRef.current;
+        if (cache.dirty) {
+          const items = minimapItemsRef.current;
+          const indexById = new Map<string, number>();
+          for (let i = 0; i < items.length; i += 1) {
+            indexById.set(items[i]!.id, i);
+          }
+          const itemIndices: number[] = [];
+          const tops: number[] = [];
+          let monotonic = true;
+          let prevTop = -Infinity;
+          if (indexById.size > 0) {
+            const containerRect = container.getBoundingClientRect();
+            const scrollTop = container.scrollTop;
+            const nodes = container.querySelectorAll<HTMLElement>("[data-message-id]");
+            for (let i = 0; i < nodes.length; i += 1) {
+              const node = nodes[i]!;
+              const id = node.dataset.messageId;
+              if (!id) continue;
+              const itemIndex = indexById.get(id);
+              if (itemIndex === undefined) continue;
+              const top = node.getBoundingClientRect().top - containerRect.top + scrollTop;
+              if (!Number.isFinite(top)) continue;
+              if (top < prevTop) monotonic = false;
+              prevTop = top;
+              itemIndices.push(itemIndex);
+              tops.push(top);
+            }
+          }
+          cache.itemIndices = itemIndices;
+          cache.tops = tops;
+          cache.monotonic = monotonic;
+          cache.dirty = false;
         }
-        setMinimapViewport({ scrollTop: container.scrollTop, viewportHeight: container.clientHeight, topById });
+        const line = container.scrollTop + container.clientHeight / 2;
+        let nextIndex: number | null = null;
+        if (cache.monotonic) {
+          nextIndex = resolveTimelineMinimapIndexBinarySearch(cache.tops, cache.itemIndices, line);
+        } else {
+          for (let i = 0; i < cache.tops.length; i += 1) {
+            if (cache.tops[i]! <= line) nextIndex = cache.itemIndices[i]!;
+          }
+        }
+        setMinimapCurrentIndex((prev) => (prev === nextIndex ? prev : nextIndex));
       });
     }
     setIsAtBottom(atBottom);
@@ -787,6 +831,7 @@ const MobileChatWorkspaceBody: React.FC<
     const stream = scrollContainerRef.current;
     if (!stream) return;
     const observer = new ResizeObserver(() => {
+      minimapOffsetsRef.current.dirty = true;
       if (isAtBottomRef.current) scrollToBottom(false);
     });
     observer.observe(stream);
@@ -902,6 +947,10 @@ const MobileChatWorkspaceBody: React.FC<
     [messages],
   );
   const minimapItems = useMemo(() => deriveTimelineMinimapItems(minimapMessages), [minimapMessages]);
+  minimapItemsRef.current = minimapItems;
+  useEffect(() => {
+    minimapOffsetsRef.current.dirty = true;
+  }, [minimapItems, messages.length]);
   const tokenUsage = useMemo(() => (desktop ? latestReferenceTokenUsage(messages) : null), [desktop, messages]);
   const resolvedHeaderSubtitle = headerSubtitle
     ? headerSubtitle
@@ -1301,12 +1350,11 @@ const MobileChatWorkspaceBody: React.FC<
 
       <TimelineMinimap
         messages={minimapMessages}
-        currentIndex={resolveTimelineMinimapCurrentIndex({
-          items: minimapItems,
-          topById: minimapViewport.topById,
-          scrollTop: minimapViewport.scrollTop,
-          viewportHeight: minimapViewport.viewportHeight,
-        })}
+        currentIndex={
+          minimapCurrentIndex !== null && minimapCurrentIndex < minimapItems.length
+            ? minimapCurrentIndex
+            : null
+        }
         onNavigate={navigateToMessage}
       />
 
