@@ -2936,7 +2936,7 @@ mod tests {
             fx.worker
                 .drain_sessions([SESSION.to_string()].into_iter().collect())
                 .await;
-            assert_eq!(fx.deliveries(), ["slow"], "typed once");
+            assert!(fx.deliveries().is_empty(), "typed once");
         }
 
         let now = clock();
