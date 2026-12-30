@@ -191,6 +191,9 @@ export function usePinnedBrowserExtensions(
 
     return () => {
       entry.subscribers.delete(cb);
+      if (entry.subscribers.size === 0) {
+        pinnedByProfile.delete(profileKey);
+      }
       pinnedSubscriberCount = Math.max(0, pinnedSubscriberCount - 1);
       maybeReleasePinnedListeners();
     };

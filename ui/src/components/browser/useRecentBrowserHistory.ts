@@ -25,6 +25,7 @@ function fetchSharedHistory(force = false): Promise<HostHistoryEntry[]> {
   const request = Promise.resolve()
     .then(() => listHostHistory("", undefined, 50))
     .then((loaded) => {
+      if (inFlight !== request) return EMPTY_ENTRIES;
       const next = loaded ?? EMPTY_ENTRIES;
       cachedEntries = next;
       hasLoaded = true;
@@ -32,6 +33,7 @@ function fetchSharedHistory(force = false): Promise<HostHistoryEntry[]> {
       return next;
     })
     .catch((error: unknown) => {
+      if (inFlight !== request) return EMPTY_ENTRIES;
       console.warn("Loading recent browser history failed", error);
       cachedEntries = EMPTY_ENTRIES;
       hasLoaded = true;
@@ -75,6 +77,9 @@ function maybeReleaseSharedListener(): void {
   sharedUnlisten?.();
   sharedUnlisten = undefined;
   listenerSetupStarted = false;
+  cachedEntries = EMPTY_ENTRIES;
+  hasLoaded = false;
+  inFlight = null;
 }
 
 /** @internal Test helper to reset module-level shared state between test cases. */

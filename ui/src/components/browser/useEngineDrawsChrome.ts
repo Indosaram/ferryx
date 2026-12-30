@@ -16,6 +16,7 @@ const drawsChromeByKey = new Map<string, DrawsChromeEntry>();
 let totalDrawsChromeSubscribers = 0;
 let featuresUnlisten: (() => void) | undefined;
 let featuresListenerStarted = false;
+let featuresListenerEpoch = 0;
 
 function getOrCreateEntry(key: string): DrawsChromeEntry {
   let entry = drawsChromeByKey.get(key);
@@ -52,32 +53,38 @@ function queryDrawsChrome(key: string, browserId: string | undefined): Promise<b
 function ensureFeaturesListener(): void {
   if (featuresListenerStarted) return;
   featuresListenerStarted = true;
+  const epoch = ++featuresListenerEpoch;
   void Promise.resolve(
     listen("browser_engine_features_changed", () => {
       for (const [key, entry] of drawsChromeByKey.entries()) {
         if (entry.subscribers.size > 0) {
           void queryDrawsChrome(key, key === "__global__" ? undefined : key);
         } else {
-          entry.loaded = false;
+          drawsChromeByKey.delete(key);
         }
       }
     }),
   )
     .then((unlisten) => {
-      if (totalDrawsChromeSubscribers === 0) {
+      if (totalDrawsChromeSubscribers === 0 || epoch !== featuresListenerEpoch) {
         unlisten();
-        featuresListenerStarted = false;
+        if (epoch === featuresListenerEpoch) {
+          featuresListenerStarted = false;
+        }
       } else {
         featuresUnlisten = unlisten;
       }
     })
     .catch(() => {
-      featuresListenerStarted = false;
+      if (epoch === featuresListenerEpoch) {
+        featuresListenerStarted = false;
+      }
     });
 }
 
 function maybeReleaseFeaturesListener(): void {
   if (totalDrawsChromeSubscribers > 0) return;
+  featuresListenerEpoch += 1;
   featuresUnlisten?.();
   featuresUnlisten = undefined;
   featuresListenerStarted = false;
@@ -87,6 +94,7 @@ function maybeReleaseFeaturesListener(): void {
 export function __resetEngineDrawsChromeCacheForTests(): void {
   drawsChromeByKey.clear();
   totalDrawsChromeSubscribers = 0;
+  featuresListenerEpoch += 1;
   featuresUnlisten?.();
   featuresUnlisten = undefined;
   featuresListenerStarted = false;
@@ -162,6 +170,9 @@ export function useEngineDrawsChrome(
 
     return () => {
       entry.subscribers.delete(cb);
+      if (entry.subscribers.size === 0) {
+        drawsChromeByKey.delete(cacheKey);
+      }
       totalDrawsChromeSubscribers = Math.max(0, totalDrawsChromeSubscribers - 1);
       maybeReleaseFeaturesListener();
     };

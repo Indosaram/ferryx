@@ -206,22 +206,35 @@ describe("Wave 2 Browser UI performance regressions", () => {
   });
 
   it("deduplicates concurrent useEngineDrawsChrome IPCs and listeners across panes", async () => {
-    function Consumer() {
-      useEngineDrawsChrome("chromium");
+    let latest = false;
+    function Consumer({ browserId }: { browserId?: string }) {
+      latest = useEngineDrawsChrome("chromium", browserId);
       return null;
     }
     const { unmount } = render(
       <>
-        <Consumer />
-        <Consumer />
-        <Consumer />
-        <Consumer />
+        <Consumer browserId="b-1" />
+        <Consumer browserId="b-1" />
+        <Consumer browserId="b-1" />
+        <Consumer browserId="b-1" />
       </>,
     );
     await act(async () => {});
     const featureCalls = mocks.invoke.mock.calls.filter(([cmd]) => cmd === "cmd_browser_engine_draws_chrome");
     expect(featureCalls).toHaveLength(1);
+    expect(latest).toBe(true);
     unmount();
+
+    // After all subscribers for a browserId unmount, the entry must be evicted so a later
+    // mount re-queries fresh capability state instead of serving stale cached data.
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_browser_engine_draws_chrome") return false;
+      return null;
+    });
+    const second = render(<Consumer browserId="b-1" />);
+    await act(async () => {});
+    expect(latest).toBe(false);
+    second.unmount();
   });
 
   it("debounces non-empty history search IPCs by 150ms in MahoLibraryMode", async () => {
