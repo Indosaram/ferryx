@@ -215,6 +215,7 @@ pub fn sync_once(ctx: &SyncContext) -> Result<SyncReport, SyncError> {
             Err(WriteFailure::Conflict(conflicts)) if attempt < MAX_ATTEMPTS => {
                 report.conflicts_retried += 1;
                 let now = now_ms();
+                let mut legacy_conflicts = Vec::new();
                 for (collection, id, version) in conflicts {
                     if is_daemon_collection(&collection) {
                         if let Some(shared) = &ctx.shared {
@@ -222,8 +223,9 @@ pub fn sync_once(ctx: &SyncContext) -> Result<SyncReport, SyncError> {
                             continue;
                         }
                     }
-                    state.set_mirror(&collection, &id, version, "")?;
+                    legacy_conflicts.push((collection, id, version, String::new()));
                 }
+                state.set_mirrors_batch(&legacy_conflicts, None)?;
             }
             Err(WriteFailure::Conflict(_)) => return Err(SyncError::Conflict),
             Err(WriteFailure::Other(error)) => return Err(error),
@@ -367,16 +369,11 @@ fn commit_pulled(
     mirrors: Vec<MirrorEntry>,
     cursor: i64,
 ) -> Result<(), SyncError> {
-    for entry in mirrors {
-        state.set_mirror(&entry.collection, &entry.id, entry.version, &entry.hash)?;
-    }
-    let mut config = state.config()?;
-    let next_cursor = cursor.max(config.cursor);
-    if next_cursor != config.cursor {
-        config.cursor = next_cursor;
-        state.set_config(&config)?;
-    }
-    Ok(())
+    let batch: Vec<(String, String, i64, String)> = mirrors
+        .into_iter()
+        .map(|entry| (entry.collection, entry.id, entry.version, entry.hash))
+        .collect();
+    state.set_mirrors_batch(&batch, Some(cursor))
 }
 
 /// Decrypts and parses one change, queuing it for the merge and its mirror entry for commit.
@@ -968,6 +965,7 @@ fn write_all(
         };
         let result = ctx.server.write(key_id, &request)?;
         let now = now_ms();
+        let mut legacy_mirrors = Vec::new();
         for written in result.written {
             let digest = digests
                 .get(&(written.collection.clone(), written.id.clone()))
@@ -986,9 +984,10 @@ fn write_all(
                     continue;
                 }
             }
-            state.set_mirror(&written.collection, &written.id, written.version, &digest)?;
+            legacy_mirrors.push((written.collection, written.id, written.version, digest));
             report.uploaded += 1;
         }
+        state.set_mirrors_batch(&legacy_mirrors, None)?;
     }
     Ok(())
 }
@@ -1058,9 +1057,11 @@ fn share_key(
     match write_all(ctx, state, &config.key_id, pending, report) {
         Ok(()) => report.keys_shared = report.uploaded - before,
         Err(WriteFailure::Conflict(conflicts)) => {
-            for (collection, id, version) in conflicts {
-                let _ = state.set_mirror(&collection, &id, version, "");
-            }
+            let batch: Vec<(String, String, i64, String)> = conflicts
+                .into_iter()
+                .map(|(collection, id, version)| (collection, id, version, String::new()))
+                .collect();
+            let _ = state.set_mirrors_batch(&batch, None);
             report.key_share_error =
                 Some("a sealed key changed on the server; retrying next cycle".into());
         }

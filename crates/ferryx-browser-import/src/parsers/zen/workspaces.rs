@@ -4,6 +4,7 @@
 //! Reads `<profile_dir>/zen-sessions.jsonlz4` (mozLz4 compressed) and extracts
 //! workspaces, folders, and tabs into the shared types.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use serde_json::Value;
@@ -113,8 +114,13 @@ pub fn parse_zen_workspaces(profile_dir: &Path) -> ImportResult<ZenParseResult> 
         });
     }
 
+    let mut ws_index: HashMap<String, usize> = HashMap::with_capacity(result.workspaces.len());
+    for (idx, ws) in result.workspaces.iter().enumerate() {
+        ws_index.entry(ws.uuid.clone()).or_insert(idx);
+    }
+
     if let Some(folders) = folders_list {
-        let mut raw_folders: Vec<ParsedFolder> = Vec::new();
+        let mut folders_by_ws: HashMap<String, Vec<ParsedFolder>> = HashMap::new();
         for folder_val in folders {
             let Some(folder_dict) = folder_val.as_object() else {
                 continue;
@@ -134,40 +140,47 @@ pub fn parse_zen_workspaces(profile_dir: &Path) -> ImportResult<ZenParseResult> 
                 .unwrap_or("")
                 .to_string();
 
-            raw_folders.push(ParsedFolder {
-                id: id.to_string(),
-                name: name.to_string(),
-                parent_id,
-                workspace_id: ws_id.to_string(),
-                tabs: Vec::new(),
-            });
+            folders_by_ws
+                .entry(ws_id.to_string())
+                .or_default()
+                .push(ParsedFolder {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    parent_id,
+                    workspace_id: ws_id.to_string(),
+                    tabs: Vec::new(),
+                });
         }
 
         for ws in &mut result.workspaces {
-            let ws_folders: Vec<ParsedFolder> = raw_folders
-                .iter()
-                .filter(|f| f.workspace_id == ws.uuid)
-                .cloned()
-                .collect();
+            let Some(ws_folders) = folders_by_ws.remove(&ws.uuid) else {
+                continue;
+            };
 
-            // Validate folder depth (max 5) and detect cycles.
+            let mut parent_by_id: HashMap<&str, &str> = HashMap::with_capacity(ws_folders.len());
+            for f in &ws_folders {
+                parent_by_id
+                    .entry(f.id.as_str())
+                    .or_insert(f.parent_id.as_str());
+            }
+
+            // Validate folder depth (max 5) and detect cycles in O(1) per hop.
             let valid: Vec<bool> = ws_folders
                 .iter()
                 .map(|folder| {
                     let mut depth = 0;
-                    let mut current_parent = folder.parent_id.clone();
+                    let mut current_parent = folder.parent_id.as_str();
                     while !current_parent.is_empty() {
                         depth += 1;
                         if depth >= 5 {
                             return false;
                         }
-                        let found = ws_folders.iter().find(|p| p.id == current_parent);
-                        match found {
-                            Some(parent) => {
-                                if parent.id == folder.id {
+                        match parent_by_id.get(current_parent) {
+                            Some(&next_parent) => {
+                                if current_parent == folder.id.as_str() {
                                     return false;
                                 }
-                                current_parent = parent.parent_id.clone();
+                                current_parent = next_parent;
                             }
                             None => break,
                         }
@@ -184,6 +197,18 @@ pub fn parse_zen_workspaces(profile_dir: &Path) -> ImportResult<ZenParseResult> 
         }
     }
 
+    let folder_indices: Vec<HashMap<String, usize>> = result
+        .workspaces
+        .iter()
+        .map(|ws| {
+            let mut map = HashMap::with_capacity(ws.folders.len());
+            for (idx, f) in ws.folders.iter().enumerate() {
+                map.entry(f.id.clone()).or_insert(idx);
+            }
+            map
+        })
+        .collect();
+
     for tab_val in tabs_list {
         let Some(tab_dict) = tab_val.as_object() else {
             continue;
@@ -195,6 +220,10 @@ pub fn parse_zen_workspaces(profile_dir: &Path) -> ImportResult<ZenParseResult> 
         if workspace_id.is_empty() {
             continue;
         }
+
+        let Some(&ws_idx) = ws_index.get(workspace_id) else {
+            continue;
+        };
 
         let url = extract_url_from_tab(tab_dict);
         if url.is_empty() || url == "about:blank" || url == "about:newtab" {
@@ -224,35 +253,19 @@ pub fn parse_zen_workspaces(profile_dir: &Path) -> ImportResult<ZenParseResult> 
             .unwrap_or("");
 
         if !folder_id.is_empty() {
-            let mut found_folder = false;
-            for ws in &mut result.workspaces {
-                if ws.uuid == workspace_id {
-                    for folder in &mut ws.folders {
-                        if folder.id == folder_id {
-                            folder.tabs.push(tab.clone());
-                            found_folder = true;
-                            break;
-                        }
-                    }
-                    break;
-                }
-            }
-            if found_folder {
+            if let Some(&folder_idx) = folder_indices[ws_idx].get(folder_id) {
+                result.workspaces[ws_idx].folders[folder_idx].tabs.push(tab);
                 continue;
             }
         }
 
-        for ws in &mut result.workspaces {
-            if ws.uuid == workspace_id {
-                if tab.is_essential {
-                    ws.favorites.push(tab);
-                } else if tab.is_pinned {
-                    ws.pinned_tabs.push(tab);
-                } else {
-                    ws.regular_tabs.push(tab);
-                }
-                break;
-            }
+        let ws = &mut result.workspaces[ws_idx];
+        if tab.is_essential {
+            ws.favorites.push(tab);
+        } else if tab.is_pinned {
+            ws.pinned_tabs.push(tab);
+        } else {
+            ws.regular_tabs.push(tab);
         }
     }
 
@@ -571,5 +584,63 @@ mod tests {
             names
         );
         assert_eq!(result.workspaces[0].folders.len(), 5);
+    }
+
+    #[test]
+    fn parses_large_zen_workspace_with_many_folders_and_tabs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let num_ws = 10usize;
+        let folders_per_ws = 50usize;
+        let tabs_per_ws = 200usize;
+
+        let spaces: Vec<Value> = (0..num_ws)
+            .map(|w| serde_json::json!({"uuid": format!("ws-{w}"), "name": format!("Space {w}"), "userContextId": w}))
+            .collect();
+        let mut folders = Vec::with_capacity(num_ws * folders_per_ws);
+        let mut tabs = Vec::with_capacity(num_ws * tabs_per_ws);
+        for w in 0..num_ws {
+            for f in 0..folders_per_ws {
+                let parent = if f > 0 && f % 4 != 0 {
+                    format!("f-{w}-{}", f - 1)
+                } else {
+                    String::new()
+                };
+                folders.push(serde_json::json!({
+                    "id": format!("f-{w}-{f}"),
+                    "name": format!("Folder {f}"),
+                    "workspaceId": format!("ws-{w}"),
+                    "parentId": parent
+                }));
+            }
+            for t in 0..tabs_per_ws {
+                let fid = format!("f-{w}-{}", t % folders_per_ws);
+                tabs.push(serde_json::json!({
+                    "zenWorkspace": format!("ws-{w}"),
+                    "folderId": fid,
+                    "pinned": true,
+                    "entries": [{"url": format!("https://zen.example/{w}/{t}"), "title": format!("Tab {t}")}]
+                }));
+            }
+        }
+
+        let json = serde_json::json!({
+            "spaces": spaces,
+            "folders": folders,
+            "tabs": tabs
+        });
+        let data = make_mozlz4(&serde_json::to_string(&json).unwrap());
+        std::fs::write(tmp.path().join("zen-sessions.jsonlz4"), &data).unwrap();
+
+        let result = parse_zen_workspaces(tmp.path()).unwrap();
+        assert_eq!(result.workspaces.len(), num_ws);
+        let total_folders: usize = result.workspaces.iter().map(|w| w.folders.len()).sum();
+        let total_folder_tabs: usize = result
+            .workspaces
+            .iter()
+            .flat_map(|w| w.folders.iter())
+            .map(|f| f.tabs.len())
+            .sum();
+        assert_eq!(total_folders, num_ws * folders_per_ws);
+        assert_eq!(total_folder_tabs, num_ws * tabs_per_ws);
     }
 }
