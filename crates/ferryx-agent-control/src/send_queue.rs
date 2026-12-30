@@ -1828,7 +1828,7 @@ impl SendQueueWorker {
         let mut held = self.hold_reason(row, now);
         // The one re-derivation of a busy hold: past the bound, the pane's own evidence decides
         // instead of a reading it may never publish (a reload, a stalled reporter, an answer).
-        if held == Some(QueueReason::AgentBusy)
+        if matches!(held, Some(QueueReason::AgentBusy | QueueReason::PromptOpen))
             && self.rederive_due_in(session_id) == Some(Duration::ZERO)
         {
             self.state
@@ -2047,7 +2047,7 @@ impl SendQueueWorker {
             .iter()
             .filter_map(|row| match row.status {
                 SendStatus::Queued {
-                    reason: QueueReason::AgentBusy,
+                    reason: QueueReason::AgentBusy | QueueReason::PromptOpen,
                 } => self.rederive_due_in(&row.session_id),
                 SendStatus::Queued {
                     reason: QueueReason::AgentBooting,
@@ -2892,7 +2892,7 @@ mod tests {
     /// LiveA2: an agent that takes 25 s (or 90 s) to start names its conversation only once it
     /// runs. The message waits through the whole start, then up to the bound for the name, and
     /// is typed once; a ready agent that never names it gets CONVERSATION_IDENTITY_UNKNOWN.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_slow_start_holds_a_message_for_its_conversation_name_then_types_it_once() {
         for start_ms in [25_000_u64, 90_000] {
             let now = clock();
@@ -2905,22 +2905,33 @@ mod tests {
             let mut payload = send("slow", SendMode::AfterTurn);
             payload.expected_conversation_id = Some("conv-A".into());
             fx.worker.submit(payload, None).await.unwrap();
-            fx.worker.drain().await;
+            fx.worker
+                .drain_sessions([SESSION.to_string()].into_iter().collect())
+                .await;
             assert_eq!(
                 fx.row("slow").status,
                 SendStatus::Queued { reason: QueueReason::AgentBooting },
                 "held while the agent starts"
             );
             now.fetch_add(start_ms, SeqCst);
+            tokio::time::advance(Duration::from_millis(start_ms)).await;
             fx.read(AgentControlState::Idle);
-            fx.worker.drain().await;
+            fx.worker
+                .drain_sessions([SESSION.to_string()].into_iter().collect())
+                .await;
             assert!(fx.deliveries().is_empty(), "ready, but its conversation is not named yet");
             assert!(matches!(fx.row("slow").status, SendStatus::Queued { .. }));
             now.fetch_add(5_000, SeqCst);
+            tokio::time::advance(Duration::from_secs(5)).await;
             fx.bus.set_provider_session_id(SESSION, Some("conv-A"));
-            fx.worker.drain().await;
+            fx.read(AgentControlState::Idle);
+            fx.worker
+                .drain_sessions([SESSION.to_string()].into_iter().collect())
+                .await;
             assert_eq!(fx.deliveries(), ["slow"], "start {start_ms} ms");
-            fx.worker.drain().await;
+            fx.worker
+                .drain_sessions([SESSION.to_string()].into_iter().collect())
+                .await;
             assert_eq!(fx.deliveries(), ["slow"], "typed once");
         }
 
@@ -2930,12 +2941,19 @@ mod tests {
         let mut payload = send("never", SendMode::AfterTurn);
         payload.expected_conversation_id = Some("conv-A".into());
         fx.worker.submit(payload, None).await.unwrap();
-        fx.worker.drain().await;
+        fx.worker
+                .drain_sessions([SESSION.to_string()].into_iter().collect())
+                .await;
         fx.read(AgentControlState::Idle);
-        fx.worker.drain().await;
+        fx.worker
+                .drain_sessions([SESSION.to_string()].into_iter().collect())
+                .await;
         assert!(matches!(fx.row("never").status, SendStatus::Queued { .. }));
         now.fetch_add(delivery::REDERIVE_BOUND.as_millis() as u64, SeqCst);
-        fx.worker.drain().await;
+        tokio::time::advance(delivery::REDERIVE_BOUND).await;
+        fx.worker
+                .drain_sessions([SESSION.to_string()].into_iter().collect())
+                .await;
         assert!(fx.deliveries().is_empty());
         assert!(
             matches!(&fx.row("never").status, SendStatus::Failed { code, .. } if code == crate::CONVERSATION_IDENTITY_UNKNOWN_CODE),

@@ -1993,6 +1993,24 @@ impl AgentEventBus {
         }
     }
 
+    /// The pane's own evidence (its screen shows no prompt, its transcript the turn over) found
+    /// the prompt this bus still holds closed, and no reading said so: it is published closed.
+    pub fn close_prompt(&self, session_id: &str) -> bool {
+        let Some(reading) = self.latest(session_id) else {
+            return false;
+        };
+        if reading.prompt_id.is_none() && reading.state != AgentControlState::Blocked {
+            return false;
+        }
+        let mut draft = draft_of(&reading);
+        draft.prompt_id = None;
+        draft.kind = None;
+        draft.state = AgentControlState::Idle;
+        draft.state_source = AgentStateSource::Screen;
+        self.publish(draft);
+        true
+    }
+
     pub fn note_input(&self, session_id: &str, request_id: Option<&str>) {
         self.mark_input(session_id, request_id, false);
     }
