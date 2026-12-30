@@ -504,6 +504,7 @@ enum Case {
     SlashCommandByHandConversationLost,
     LongTurnTranscriptUnreadable { screen_busy: bool },
     StaticBusyScreen,
+    KeepsReportingWorkingUnknownScreen,
     AnswerThenReporterSilent,
     IdentityNamedLate,
     IdentityNeverNamed,
@@ -775,6 +776,27 @@ async fn play(rig: &Rig, case: Case) -> Want {
             pane.show(Screen::Idle);
             Want::Typed
         }
+        // A turn on an unknown screen with no transcript whose agent keeps reporting working: a
+        // report newer than the bound is a proven running turn and holds the row; its idle report
+        // then types it once.
+        Case::KeepsReportingWorkingUnknownScreen => {
+            rig.typed_and_taken("before").await;
+            *pane.transcript.lock() = Transcript::Unreadable;
+            pane.show(Screen::Unknown);
+            rig.submit("next").await;
+            for tick in 1..=18 {
+                pane.provider(AgentControlState::Working);
+                pass(Duration::from_secs(10)).await;
+                let status = rig.status("next");
+                rig.expect(
+                    rig.typed("next").is_empty()
+                        && matches!(status, SendStatus::Queued { reason: QueueReason::AgentBusy }),
+                    &format!("{} s into a turn that keeps reporting: row {status:?}", tick * 10),
+                );
+            }
+            pane.provider(AgentControlState::Idle);
+            Want::Typed
+        }
         // The question was answered with keys (the hub's "<row>-answer"), the turn went on and
         // ended, and the extension reported nothing after the answer.
         Case::AnswerThenReporterSilent => {
@@ -890,6 +912,7 @@ const TABLE: &[Case] = &[
     Case::LongTurnTranscriptUnreadable { screen_busy: true },
     Case::LongTurnTranscriptUnreadable { screen_busy: false },
     Case::StaticBusyScreen,
+    Case::KeepsReportingWorkingUnknownScreen,
     Case::AnswerThenReporterSilent,
     Case::IdentityNamedLate,
     Case::IdentityNeverNamed,
