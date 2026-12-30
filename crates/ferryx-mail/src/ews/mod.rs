@@ -366,7 +366,7 @@ fn extract_fast_body(item: Node<'_, '_>) -> FastBodyOutcome {
         return FastBodyOutcome::FallbackToMime;
     }
 
-    let text_body = child(item, "TextBody")
+    let mut text_body = child(item, "TextBody")
         .and_then(|node| node.text())
         .filter(|s| !s.is_empty())
         .map(str::to_string);
@@ -380,7 +380,7 @@ fn extract_fast_body(item: Node<'_, '_>) -> FastBodyOutcome {
             match body_node.attribute("BodyType") {
                 Some(kind) if kind.eq_ignore_ascii_case("HTML") => {
                     body_html = Some(content.to_string());
-                    body_text = text_body;
+                    body_text = text_body.take();
                 }
                 Some(kind) if kind.eq_ignore_ascii_case("Text") => {
                     body_text = Some(content.to_string());
@@ -399,15 +399,16 @@ fn extract_fast_body(item: Node<'_, '_>) -> FastBodyOutcome {
                 match unique_node.attribute("BodyType") {
                     Some(kind) if kind.eq_ignore_ascii_case("HTML") => {
                         body_html = Some(content.to_string());
-                        body_text = text_body;
+                        body_text = text_body.take();
                     }
                     _ => {
                         body_text = Some(content.to_string());
                     }
                 }
             }
-        } else if let Some(text) = text_body {
-            body_text = Some(text);
+        }
+        if body_text.is_none() && body_html.is_none() {
+            body_text = text_body.take();
         }
     }
 
