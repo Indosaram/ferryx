@@ -430,29 +430,44 @@ pub(crate) fn hydrate_remote_search_envelopes(
     folder_id: &str,
     envelopes: &[ferryx_mail_core::imap_client::ImapEnvelope],
 ) -> Result<usize> {
+    if envelopes.is_empty() {
+        return Ok(0);
+    }
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let mut hydrated = 0usize;
     let mut envelopes = envelopes.to_vec();
-    ferryx_mail_core::mailbox::store::assign_uids(conn, folder_id, &mut envelopes)?;
-    for env in &envelopes {
-        let email_id = uuid::Uuid::new_v4().to_string();
-        let smart_category =
-            crate::ffi::organize_api::heuristic_classify(&env.from_address, &env.subject);
-        let normalized_date = chrono::DateTime::parse_from_rfc2822(&env.date)
-            .or_else(|_| chrono::DateTime::parse_from_rfc3339(&env.date))
-            .map(|dt| {
-                dt.with_timezone(&chrono::Utc)
-                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-            })
-            .unwrap_or_else(|_| env.date.clone());
-        let inserted = conn.execute(
+    let tx = if conn.is_autocommit() {
+        Some(conn.unchecked_transaction()?)
+    } else {
+        None
+    };
+    let hydrated = {
+        let db: &rusqlite::Connection = tx.as_deref().unwrap_or(conn);
+        ferryx_mail_core::mailbox::store::assign_uids(db, folder_id, &mut envelopes)?;
+        let mut email_stmt = db.prepare_cached(
             "INSERT OR IGNORE INTO emails
              (id, account_id, folder_id, uid, message_id, in_reply_to, subject,
               from_address, from_name, to_addresses, cc_addresses, date, snippet,
               is_read, is_starred, is_draft, has_attachments, raw_size, created_at, smart_category,
               remote_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20)",
-            rusqlite::params![
+        )?;
+        let mut att_stmt = db.prepare_cached(
+            "INSERT OR IGNORE INTO attachments (id, email_id, part_id, filename, mime_type, size, content_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        let mut hydrated = 0usize;
+        for env in &envelopes {
+            let email_id = uuid::Uuid::new_v4().to_string();
+            let smart_category =
+                crate::ffi::organize_api::heuristic_classify(&env.from_address, &env.subject);
+            let normalized_date = chrono::DateTime::parse_from_rfc2822(&env.date)
+                .or_else(|_| chrono::DateTime::parse_from_rfc3339(&env.date))
+                .map(|dt| {
+                    dt.with_timezone(&chrono::Utc)
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                })
+                .unwrap_or_else(|_| env.date.clone());
+            let inserted = email_stmt.execute(rusqlite::params![
                 email_id,
                 account_id,
                 folder_id,
@@ -477,15 +492,11 @@ pub(crate) fn hydrate_remote_search_envelopes(
                 now,
                 smart_category,
                 env.remote_id,
-            ],
-        )?;
-        if inserted > 0 {
-            hydrated += inserted;
-            for att in &env.attachments {
-                let _ = conn.execute(
-                    "INSERT OR IGNORE INTO attachments (id, email_id, part_id, filename, mime_type, size, content_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    rusqlite::params![
+            ])?;
+            if inserted > 0 {
+                hydrated += inserted;
+                for att in &env.attachments {
+                    let _ = att_stmt.execute(rusqlite::params![
                         uuid::Uuid::new_v4().to_string(),
                         email_id,
                         att.part_id,
@@ -493,10 +504,14 @@ pub(crate) fn hydrate_remote_search_envelopes(
                         att.mime_type,
                         att.size,
                         att.content_id.clone().or_else(|| Some(att.part_id.clone()))
-                    ],
-                );
+                    ]);
+                }
             }
         }
+        hydrated
+    };
+    if let Some(tx) = tx {
+        tx.commit()?;
     }
     Ok(hydrated)
 }

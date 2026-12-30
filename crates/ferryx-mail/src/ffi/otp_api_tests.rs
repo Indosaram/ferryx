@@ -200,3 +200,125 @@ fn maybe_emit_otp_dedupes_and_honors_excluded_accounts() {
         "excluded account must not have recorded the OTP"
     );
 }
+
+#[test]
+fn otp_query_uses_idx_emails_date_and_handles_mixed_timezone_offsets() {
+    let pool = crate::test_support::pool_with_seeded_data();
+    let conn = pool.get().unwrap();
+    let cutoff = Utc::now() - chrono::Duration::seconds(600);
+    let (sql, params) = build_otp_query(cutoff, None, None, None);
+
+    let plan: Vec<String> = {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(params.clone()), |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        rows
+    };
+    assert!(
+        plan.iter().any(|line| line.contains("idx_emails_date")),
+        "OTP query must use idx_emails_date: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|line| line.contains("TEMP B-TREE")),
+        "OTP query must not use TEMP B-TREE: {plan:?}"
+    );
+
+    // Verify mixed timezone offsets (UTC-12:00 and UTC+09:00) within the window are matched,
+    // while an email 2 hours old (inside the 14h sargable margin but outside 10m cutoff) is excluded.
+    let minus_12 = chrono::FixedOffset::west_opt(12 * 3600).unwrap();
+    let plus_9 = chrono::FixedOffset::east_opt(9 * 3600).unwrap();
+    let fresh_neg = (Utc::now() - chrono::Duration::seconds(60))
+        .with_timezone(&minus_12)
+        .to_rfc3339();
+    let fresh_pos = (Utc::now() - chrono::Duration::seconds(120))
+        .with_timezone(&plus_9)
+        .to_rfc3339();
+    let stale_in_margin = (Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+
+    conn.execute(
+        "UPDATE emails SET date = ?1, subject = 'OTP neg12' WHERE id = 'em1'",
+        [&fresh_neg],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO emails (id, account_id, folder_id, uid, subject, from_address, date, snippet, is_read, is_starred, is_draft, has_attachments, raw_size, created_at)
+         VALUES ('em-pos9', 'acc1', 'fold1', 9001, 'OTP pos9', 'sender@example.com', ?1, 'code 222222', 0, 0, 0, 0, 100, ?1)",
+        [&fresh_pos],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO emails (id, account_id, folder_id, uid, subject, from_address, date, snippet, is_read, is_starred, is_draft, has_attachments, raw_size, created_at)
+         VALUES ('em-stale', 'acc1', 'fold1', 9002, 'OTP stale', 'sender@example.com', ?1, 'code 333333', 0, 0, 0, 0, 100, ?1)",
+        [&stale_in_margin],
+    )
+    .unwrap();
+
+    let subjects: Vec<String> = {
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(params), |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        rows
+    };
+    assert!(
+        subjects.iter().any(|s| s == "OTP neg12"),
+        "UTC-12:00 fresh email missing: {subjects:?}"
+    );
+    assert!(
+        subjects.iter().any(|s| s == "OTP pos9"),
+        "UTC+09:00 fresh email missing: {subjects:?}"
+    );
+    assert!(
+        !subjects.iter().any(|s| s == "OTP stale"),
+        "2-hour-old email must be filtered out: {subjects:?}"
+    );
+}
+
+#[test]
+#[ignore = "10WH benchmark"]
+fn bench_10wh_otp_query_50k_emails() {
+    let pool = crate::test_support::pool_with_seeded_data();
+    let conn = pool.get().unwrap();
+    let now = Utc::now();
+    {
+        let tx = conn.unchecked_transaction().unwrap();
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO emails (id, account_id, folder_id, uid, subject, from_address, date, snippet, is_read, is_starred, is_draft, has_attachments, raw_size, created_at)
+                 VALUES (?1, 'acc1', 'fold1', ?2, 'Old mail', 'a@example.com', ?3, 'body', 1, 0, 0, 0, 100, ?3)",
+            )
+            .unwrap();
+        for i in 0..50_000_i64 {
+            let dt = (now - chrono::Duration::minutes(30 + i)).to_rfc3339();
+            stmt.execute(rusqlite::params![format!("bulk-{i}"), 10_000 + i, dt])
+                .unwrap();
+        }
+        drop(stmt);
+        tx.commit().unwrap();
+    }
+    let cutoff = now - chrono::Duration::seconds(600);
+    let (sql, params) = build_otp_query(cutoff, None, None, None);
+
+    let t0 = std::time::Instant::now();
+    for _ in 0..50 {
+        let mut stmt = conn.prepare_cached(&sql).unwrap();
+        let count = stmt
+            .query_map(rusqlite::params_from_iter(params.clone()), |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap()
+            .count();
+        assert!(count <= 20);
+    }
+    let avg_us = t0.elapsed().as_micros() as f64 / 50.0;
+    println!("10WH_BENCH otp_query_50k_emails avg_us={avg_us:.2}");
+}

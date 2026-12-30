@@ -297,6 +297,18 @@ fn with_tag_regex<R>(local_name: &str, f: impl FnOnce(&Regex) -> R) -> Option<R>
     Some(out)
 }
 
+fn xml_node_text(node: roxmltree::Node<'_, '_>) -> String {
+    let mut out = String::new();
+    for child in node.children() {
+        if child.is_text() {
+            if let Some(t) = child.text() {
+                out.push_str(t);
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
 /// Extract inner text of the first XML element matching local tag name (ignoring namespace prefixes).
 pub(crate) fn extract_xml_tag(xml: &str, local_name: &str) -> Option<String> {
     with_tag_regex(local_name, |re| {
@@ -350,16 +362,19 @@ pub(crate) fn parse_caldav_report_xml(xml: &str) -> Vec<(String, Option<String>,
             for desc in node.descendants().filter(|n| n.is_element()) {
                 let name = desc.tag_name().name();
                 if href.is_none() && name.eq_ignore_ascii_case("href") {
-                    if let Some(t) = desc.text().map(str::trim).filter(|s| !s.is_empty()) {
-                        href = Some(t.to_string());
+                    let t = xml_node_text(desc);
+                    if !t.is_empty() {
+                        href = Some(t);
                     }
                 } else if etag.is_none() && name.eq_ignore_ascii_case("getetag") {
-                    if let Some(t) = desc.text().map(str::trim).filter(|s| !s.is_empty()) {
-                        etag = Some(t.to_string());
+                    let t = xml_node_text(desc);
+                    if !t.is_empty() {
+                        etag = Some(t);
                     }
                 } else if ics.is_none() && name.eq_ignore_ascii_case("calendar-data") {
-                    if let Some(t) = desc.text().map(str::trim).filter(|s| !s.is_empty()) {
-                        ics = Some(t.to_string());
+                    let t = xml_node_text(desc);
+                    if !t.is_empty() {
+                        ics = Some(t);
                     }
                 }
             }
@@ -383,6 +398,15 @@ pub(crate) fn parse_caldav_report_xml(xml: &str) -> Vec<(String, Option<String>,
         items.push((href, etag, ics));
     }
     items
+}
+
+/// Thin compatibility adapter returning `(href, calendar_data, optional_etag)` tuples.
+#[cfg(test)]
+pub(crate) fn parse_caldav_report_responses(xml: &str) -> Vec<(String, String, Option<String>)> {
+    parse_caldav_report_xml(xml)
+        .into_iter()
+        .map(|(href, etag, ics)| (href, ics, etag))
+        .collect()
 }
 
 fn resolve_href(base: &str, href: &str) -> Result<String> {
@@ -1136,6 +1160,72 @@ mod tests {
     }
 
     #[test]
+    fn parse_caldav_report_responses_handles_cdata_entities_and_malformed_xml_fallback() {
+        let valid_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+        <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+          <D:response>
+            <D:href>/dav/e1.ics</D:href>
+            <D:propstat>
+              <D:prop>
+                <D:getetag>"etag-1"</D:getetag>
+                <C:calendar-data><![CDATA[BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:e1
+SUMMARY:Team & Sync
+DTSTART:20261230T100000Z
+END:VEVENT
+END:VCALENDAR]]></C:calendar-data>
+              </D:prop>
+            </D:propstat>
+          </D:response>
+          <D:response>
+            <D:href>/dav/e2.ics</D:href>
+            <D:propstat>
+              <D:prop>
+                <D:getetag>   </D:getetag>
+                <C:calendar-data>BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:e2
+SUMMARY:A &amp; B
+DTSTART:20261230T110000Z
+END:VEVENT
+END:VCALENDAR</C:calendar-data>
+              </D:prop>
+            </D:propstat>
+          </D:response>
+        </D:multistatus>"#;
+
+        let parsed = parse_caldav_report_responses(valid_xml);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, "/dav/e1.ics");
+        assert!(parsed[0].1.contains("SUMMARY:Team & Sync"));
+        assert_eq!(parsed[0].2.as_deref(), Some("\"etag-1\""));
+        assert_eq!(parsed[1].0, "/dav/e2.ics");
+        assert!(parsed[1].1.contains("SUMMARY:A & B"));
+        assert_eq!(parsed[1].2, None);
+
+        // Malformed XML (undeclared namespace prefix) must cleanly fall back to cached regex path.
+        let malformed_xml = r#"<D:multistatus>
+          <D:response>
+            <D:href>/dav/fallback.ics</D:href>
+            <D:getetag>"fb-1"</D:getetag>
+            <C:calendar-data>BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:fb
+SUMMARY:Fallback &amp; OK
+DTSTART:20261230T120000Z
+END:VEVENT
+END:VCALENDAR</C:calendar-data>
+          </D:response>
+        </D:multistatus>"#;
+        let fallback = parse_caldav_report_responses(malformed_xml);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].0, "/dav/fallback.ics");
+        assert!(fallback[0].1.contains("SUMMARY:Fallback & OK"));
+        assert_eq!(fallback[0].2.as_deref(), Some("\"fb-1\""));
+    }
+
+    #[test]
     fn parse_caldav_report_xml_handles_valid_and_malformed_responses() {
         let valid_xml = r#"<?xml version="1.0" encoding="utf-8"?>
         <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
@@ -1182,6 +1272,38 @@ END:VCALENDAR</C:calendar-data></D:response>"#;
         assert_eq!(fallback[0].0, "/dav/cal/bad.ics");
         assert_eq!(fallback[0].1.as_deref(), Some("\"e3\""));
         assert!(fallback[0].2.contains("SUMMARY:Fallback & OK"));
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_caldav_report_parse_5000_events() {
+        let mut xml = String::from(
+            r#"<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">"#,
+        );
+        for i in 0..5_000 {
+            xml.push_str(&format!(
+                r#"<D:response><D:href>/dav/cal/ev-{i}.ics</D:href><D:propstat><D:prop><D:getetag>"etag-{i}"</D:getetag><C:calendar-data>BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:ev-{i}
+DTSTART:20261230T100000Z
+DTEND:20261230T110000Z
+SUMMARY:Event {i} &amp; Review
+END:VEVENT
+END:VCALENDAR</C:calendar-data></D:prop></D:propstat></D:response>"#
+            ));
+        }
+        xml.push_str("</D:multistatus>");
+
+        let t0 = std::time::Instant::now();
+        let items = parse_caldav_report_responses(&xml);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(items.len(), 5_000);
+        println!(
+            "10WH_BENCH caldav_report_parse_5000 items={} bytes={} elapsed_ms={elapsed_ms:.2}",
+            items.len(),
+            xml.len()
+        );
     }
 
     #[test]

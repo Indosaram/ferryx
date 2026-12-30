@@ -417,11 +417,12 @@ fn period_dates(rule: &Rule, start: NaiveDate, k: i64) -> Vec<NaiveDate> {
                     .collect()
             }
         }
-        Freq::Yearly => {
-            NaiveDate::from_ymd_opt(start.year() + step as i32, start.month(), start.day())
-                .into_iter()
-                .collect()
-        }
+        Freq::Yearly => i32::try_from(step)
+            .ok()
+            .and_then(|years| start.year().checked_add(years))
+            .and_then(|year| NaiveDate::from_ymd_opt(year, start.month(), start.day()))
+            .into_iter()
+            .collect(),
     };
     dates.sort();
     dates.dedup();
@@ -433,16 +434,17 @@ fn period_dates(rule: &Rule, start: NaiveDate, k: i64) -> Vec<NaiveDate> {
 /// and `BYDAY`/`BYMONTHDAY` intra-period offsets.
 fn fast_forward_period(
     rule: &Rule,
-    start_date: NaiveDate,
+    start: &Stamp,
     min_end: DateTime<Utc>,
     length: Duration,
 ) -> i64 {
     if rule.count.is_some() {
         return 0;
     }
+    let earliest_utc = min_end - length.max(Duration::zero());
     // Conservative 2-day buffer covers UTC-12..UTC+14 offsets and DST transitions.
-    let earliest_utc = min_end - length.max(Duration::zero()) - Duration::days(2);
-    let target_date = earliest_utc.date_naive();
+    let target_date = earliest_utc.with_timezone(&start.zone).date_naive() - Duration::days(2);
+    let start_date = start.local.date();
     if target_date <= start_date {
         return 0;
     }
@@ -457,6 +459,7 @@ fn fast_forward_period(
         }
         Freq::Yearly => i64::from(target_date.year() - start_date.year()) / interval,
     };
+    // Back off one full period so BYDAY / BYMONTHDAY / week-start boundaries are never skipped.
     raw_k.saturating_sub(1).max(0)
 }
 
@@ -468,12 +471,22 @@ fn occurrences(
     min_end: DateTime<Utc>,
     length: Duration,
 ) -> Vec<NaiveDateTime> {
+    if let Some(until) = rule.until {
+        let can_reach = if length.is_zero() {
+            until >= min_end
+        } else {
+            until + length > min_end
+        };
+        if !can_reach {
+            return Vec::new();
+        }
+    }
     let mut out = Vec::new();
     let mut produced = 0usize;
     let time = start.local.time();
     let mut steps = 0usize;
     let mut periods = 0usize;
-    let mut k = fast_forward_period(rule, start.local.date(), min_end, length);
+    let mut k = fast_forward_period(rule, start, min_end, length);
     'periods: loop {
         let dates = period_dates(rule, start.local.date(), k);
         k += 1;
@@ -915,6 +928,107 @@ mod tests {
     }
 
     #[test]
+    fn fast_forward_preserves_interval_byday_bymonthday_exdate_dst_and_leap_day() {
+        // 1. 10-year-old WEEKLY;INTERVAL=2;BYDAY=MO,WE,FR across America/New_York DST + EXDATE
+        let ics = "\
+BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:dst-weekly
+DTSTART;TZID=America/New_York:20160104T090000
+DURATION:PT1H
+RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE,FR
+EXDATE;TZID=America/New_York:20260309T090000
+SUMMARY:DST Biweekly
+END:VEVENT
+BEGIN:VEVENT
+UID:leap-yearly
+DTSTART:20160229T120000Z
+DURATION:PT30M
+RRULE:FREQ=YEARLY;INTERVAL=4
+SUMMARY:Leap Day
+END:VEVENT
+BEGIN:VEVENT
+UID:monthly-last
+DTSTART:20160131T100000Z
+DURATION:PT1H
+RRULE:FREQ=MONTHLY;INTERVAL=2;BYMONTHDAY=-1
+SUMMARY:Bimonthly Last Day
+END:VEVENT
+BEGIN:VEVENT
+UID:count-limited
+DTSTART:20160101T080000Z
+DURATION:PT1H
+RRULE:FREQ=DAILY;COUNT=5
+SUMMARY:Only Five
+END:VEVENT
+BEGIN:VEVENT
+UID:ancient-daily
+DTSTART:18000101T090000Z
+DURATION:PT30M
+RRULE:FREQ=DAILY
+SUMMARY:Ancient Daily
+END:VEVENT
+END:VCALENDAR
+";
+        // Window spanning US DST spring-forward (2026-03-08): 2026-03-09 (EXDATE skipped),
+        // 2026-03-11 (EDT = UTC-4 -> 13:00Z), 2026-03-13 (13:00Z).
+        // Check week parity: 2016-01-04 to 2026-03-09 is 531 weeks? Let's test 2-week window so
+        // whichever parity week lands inside, we verify exact DST wall-clock and EXDATE.
+        let march = parse(ics, &window("2026-03-01T00:00:00Z", "2026-03-16T00:00:00Z"));
+        let dst_events: Vec<_> = march.iter().filter(|e| e.title == "DST Biweekly").collect();
+        // Verify none are on the EXDATE (2026-03-09T13:00:00Z) and all keep 09:00 America/New_York.
+        assert!(!dst_events.is_empty(), "expected DST biweekly events");
+        for ev in &dst_events {
+            let local = ev.start.with_timezone(&chrono_tz::America::New_York);
+            assert_eq!(local.format("%H:%M").to_string(), "09:00");
+            assert_ne!(local.date_naive().to_string(), "2026-03-09");
+        }
+        // COUNT-limited 2016 rule must produce 0 events in 2026.
+        assert!(
+            !march.iter().any(|e| e.title == "Only Five"),
+            "COUNT=5 rule from 2016 must not fire in 2026"
+        );
+        // Ancient 1800 daily rule (>50,000 days old) must still produce all 15 days in window.
+        let ancient_count = march.iter().filter(|e| e.title == "Ancient Daily").count();
+        assert_eq!(ancient_count, 15);
+
+        // Leap day 2028-02-29
+        let leap = parse(ics, &window("2028-02-01T00:00:00Z", "2028-03-02T00:00:00Z"));
+        let leap_dates: Vec<String> = leap
+            .iter()
+            .filter(|e| e.title == "Leap Day")
+            .map(|e| e.start.date_naive().to_string())
+            .collect();
+        assert_eq!(leap_dates, vec!["2028-02-29"]);
+
+        // Bimonthly last day (Jan, Mar, May... -> Mar 31 2026)
+        let bimonthly = parse(ics, &window("2026-03-01T00:00:00Z", "2026-04-01T00:00:00Z"));
+        let bm_dates: Vec<String> = bimonthly
+            .iter()
+            .filter(|e| e.title == "Bimonthly Last Day")
+            .map(|e| e.start.date_naive().to_string())
+            .collect();
+        assert_eq!(bm_dates, vec!["2026-03-31"]);
+    }
+
+    #[test]
+    fn expired_until_rule_short_circuits_cleanly() {
+        let ics = "\
+BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:expired-until
+DTSTART:20100101T090000Z
+DURATION:PT1H
+RRULE:FREQ=DAILY;UNTIL=20100110T090000Z
+SUMMARY:Old Until
+END:VEVENT
+END:VCALENDAR
+";
+        let events = parse(ics, &window("2026-12-01T00:00:00Z", "2026-12-08T00:00:00Z"));
+        assert!(events.is_empty());
+    }
+
+    #[test]
     fn fast_forward_rrule_matches_exact_occurrences_across_10_years_count_and_leap_years() {
         // 1. 150-year daily event (would exceed MAX_STEPS = 50_000 without O(1) fast-forward).
         let daily_150y = "\
@@ -1015,6 +1129,35 @@ END:VCALENDAR\r\n";
         assert!(
             counted_2026.is_empty(),
             "COUNT=5 from 2016 must end in 2016"
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_rrule_500_events_10yr_history() {
+        let mut ics = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n");
+        for i in 0..500 {
+            let rrule = match i % 4 {
+                0 => "FREQ=DAILY",
+                1 => "FREQ=WEEKLY;BYDAY=MO,WE,FR",
+                2 => "FREQ=WEEKLY;INTERVAL=2;BYDAY=TU,TH",
+                _ => "FREQ=MONTHLY;BYDAY=-1FR",
+            };
+            let year = 2016 + (i % 4);
+            ics.push_str(&format!(
+                "BEGIN:VEVENT\r\nUID:ev-{i}\r\nDTSTART;TZID=America/New_York:{year}0105T090000\r\nDURATION:PT1H\r\nRRULE:{rrule}\r\nSUMMARY:Event {i}\r\nEND:VEVENT\r\n"
+            ));
+        }
+        ics.push_str("END:VCALENDAR\r\n");
+        let w = window("2026-12-21T00:00:00Z", "2026-12-28T00:00:00Z");
+
+        let t0 = std::time::Instant::now();
+        let events = parse(&ics, &w);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(!events.is_empty());
+        println!(
+            "10WH_BENCH calendar_rrule_500_10yr events={} elapsed_ms={elapsed_ms:.2}",
+            events.len()
         );
     }
 
