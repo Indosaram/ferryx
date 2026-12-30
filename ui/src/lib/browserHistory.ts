@@ -311,6 +311,74 @@ export function isStrongUrlMatch(query: string, url: string): boolean {
   return false;
 }
 
+function isAsciiString(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    if (value.charCodeAt(i) >= 128) return false;
+  }
+  return true;
+}
+
+/** Normalizes text for fuzzy matching, skipping Unicode NFC when pure ASCII. */
+export function normalizeFuzzyText(value: string): string {
+  return (isAsciiString(value) ? value : value.normalize("NFC")).toLowerCase();
+}
+
+function isFuzzyBoundaryChar(code: number): boolean {
+  // Matches `/[/.\-_ \t]+/` delimiters: '/', '.', '-', '_', ' ', '\t'.
+  return code === 47 || code === 46 || code === 45 || code === 95 || code === 32 || code === 9;
+}
+
+export function hasFuzzyBoundaryChar(normalizedQuery: string): boolean {
+  for (let i = 0; i < normalizedQuery.length; i++) {
+    if (isFuzzyBoundaryChar(normalizedQuery.charCodeAt(i))) return true;
+  }
+  return false;
+}
+
+export type PreparedFuzzyQuery = {
+  qNorm: string;
+  qHasBoundary: boolean;
+};
+
+export function prepareFuzzyQuery(query: string): PreparedFuzzyQuery {
+  const qNorm = normalizeFuzzyText(query.trim());
+  return { qNorm, qHasBoundary: hasFuzzyBoundaryChar(qNorm) };
+}
+
+/**
+ * Computes a fuzzy relevance score against pre-normalized lowercase (NFC) query and candidate
+ * strings. Mathematically identical to `fuzzyMatchScore`, without per-call NFC normalization or
+ * temporary `.split(...)` segment allocations.
+ */
+export function fuzzyMatchPreNormalized(qNorm: string, qHasBoundary: boolean, cNorm: string): number {
+  if (!qNorm) return 1;
+  if (!cNorm) return 0;
+  if (cNorm === qNorm) return 100;
+  if (cNorm.startsWith(qNorm)) return 80;
+
+  const firstIdx = cNorm.indexOf(qNorm);
+  if (firstIdx >= 0) {
+    if (!qHasBoundary) {
+      let pos = firstIdx;
+      while (pos >= 0) {
+        if (pos === 0 || isFuzzyBoundaryChar(cNorm.charCodeAt(pos - 1))) return 60;
+        pos = cNorm.indexOf(qNorm, pos + 1);
+      }
+    }
+    return 40;
+  }
+
+  let qIdx = 0;
+  const qLen = qNorm.length;
+  const cLen = cNorm.length;
+  for (let cIdx = 0; cIdx < cLen && qIdx < qLen; cIdx++) {
+    if (cNorm.charCodeAt(cIdx) === qNorm.charCodeAt(qIdx)) qIdx++;
+  }
+  if (qIdx === qLen) return 20;
+
+  return 0;
+}
+
 /**
  * Computes a fuzzy relevance score for matching an omnibox query against a candidate string.
  * Higher scores reflect closer matches:
@@ -322,27 +390,11 @@ export function isStrongUrlMatch(query: string, url: string): boolean {
  * - 0: no match
  */
 export function fuzzyMatchScore(query: string, candidate: string): number {
-  const q = query.trim().normalize("NFC").toLowerCase();
-  const c = candidate.normalize("NFC").toLowerCase();
-  if (!q) return 1;
-  if (!c) return 0;
-  if (c === q) return 100;
-  if (c.startsWith(q)) return 80;
-
-  const segments = c.split(/[/.\-_ \t]+/);
-  for (const seg of segments) {
-    if (seg.startsWith(q)) return 60;
-  }
-
-  if (c.includes(q)) return 40;
-
-  let qIdx = 0;
-  for (let cIdx = 0; cIdx < c.length && qIdx < q.length; cIdx++) {
-    if (c[cIdx] === q[qIdx]) qIdx++;
-  }
-  if (qIdx === q.length) return 20;
-
-  return 0;
+  const qNorm = normalizeFuzzyText(query.trim());
+  if (!qNorm) return 1;
+  if (!candidate) return 0;
+  const cNorm = normalizeFuzzyText(candidate);
+  return fuzzyMatchPreNormalized(qNorm, hasFuzzyBoundaryChar(qNorm), cNorm);
 }
 
 /**
@@ -354,8 +406,8 @@ export function searchBrowserHistory(
   query: string,
   limit = 8,
 ): BrowserHistoryEntry[] {
-  const q = query.trim().normalize("NFC").toLowerCase();
-  if (!q) {
+  const { qNorm, qHasBoundary } = prepareFuzzyQuery(query);
+  if (!qNorm) {
     return entries.slice(0, limit);
   }
 
@@ -365,12 +417,24 @@ export function searchBrowserHistory(
     const url = entry.url;
     const decodedUrl = decodeUriSafe(url);
     const compactUrl = url.replace(/^https?:\/\//i, "").replace(/^file:\/\/\/?/i, "");
-    const decodedCompactUrl = decodedUrl.replace(/^https?:\/\//i, "").replace(/^file:\/\/\/?/i, "");
+    const decodedCompactUrl = decodedUrl === url
+      ? compactUrl
+      : decodedUrl.replace(/^https?:\/\//i, "").replace(/^file:\/\/\/?/i, "");
     const title = entry.title ?? "";
 
-    const urlScore = Math.max(fuzzyMatchScore(q, url), fuzzyMatchScore(q, decodedUrl));
-    const compactScore = Math.max(fuzzyMatchScore(q, compactUrl), fuzzyMatchScore(q, decodedCompactUrl));
-    const titleScore = title ? fuzzyMatchScore(q, title) : 0;
+    const urlScore = decodedUrl === url
+      ? fuzzyMatchPreNormalized(qNorm, qHasBoundary, normalizeFuzzyText(url))
+      : Math.max(
+          fuzzyMatchPreNormalized(qNorm, qHasBoundary, normalizeFuzzyText(url)),
+          fuzzyMatchPreNormalized(qNorm, qHasBoundary, normalizeFuzzyText(decodedUrl)),
+        );
+    const compactScore = decodedCompactUrl === compactUrl
+      ? fuzzyMatchPreNormalized(qNorm, qHasBoundary, normalizeFuzzyText(compactUrl))
+      : Math.max(
+          fuzzyMatchPreNormalized(qNorm, qHasBoundary, normalizeFuzzyText(compactUrl)),
+          fuzzyMatchPreNormalized(qNorm, qHasBoundary, normalizeFuzzyText(decodedCompactUrl)),
+        );
+    const titleScore = title ? fuzzyMatchPreNormalized(qNorm, qHasBoundary, normalizeFuzzyText(title)) : 0;
 
     const maxScore = Math.max(urlScore, compactScore, titleScore);
     if (maxScore > 0) {

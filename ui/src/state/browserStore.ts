@@ -3047,8 +3047,10 @@ export function selectProfileList(state: BrowserStoreState): BrowserSharedProfil
   return sortProfiles(state.profiles);
 }
 
+const EMPTY_AGENT_TABS: readonly BrowserAgentTab[] = [];
+
 export function selectAgentTabs(state: BrowserStoreState): readonly BrowserAgentTab[] {
-  return state.agentTabs ?? [];
+  return state.agentTabs ?? EMPTY_AGENT_TABS;
 }
 
 export function resolveTabByAnyId(state: BrowserStoreState, id: string): BrowserStoreTab | undefined {
@@ -3132,17 +3134,57 @@ export const browserStore = createBrowserStore();
 export function useBrowserStore<T = BrowserStoreState>(
   selector: (state: BrowserStoreState) => T = (state) => state as unknown as T,
   store: BrowserStore = browserStore,
+  cacheKey?: unknown,
 ): T {
   const selectorRef = useRef(selector);
   selectorRef.current = selector;
-  const cacheRef = useRef<{ state: BrowserStoreState; value: T } | null>(null);
+  const cacheKeyRef = useRef<unknown>(cacheKey);
+  cacheKeyRef.current = cacheKey;
+  const cacheRef = useRef<{ state: BrowserStoreState; cacheKey: unknown; value: T } | null>(null);
   const getSnapshot = useCallback(() => {
     const current = store.getState();
+    const key = cacheKeyRef.current;
     const cached = cacheRef.current;
-    if (cached && cached.state === current) return cached.value;
+    if (cached && cached.state === current && Object.is(cached.cacheKey, key)) return cached.value;
     const value = selectorRef.current(current);
-    cacheRef.current = { state: current, value };
+    cacheRef.current = { state: current, cacheKey: key, value };
     return value;
+  }, [store]);
+  return useSyncExternalStore(store.subscribe, getSnapshot, getSnapshot);
+}
+
+/**
+ * Like `useBrowserStore`, but preserves the previous array reference when every element in the
+ * newly selected array is `Object.is`-identical. Prevents unrelated store mutations (such as a
+ * background tab's title/loading update) from cascading re-renders into list sections whose items
+ * did not change.
+ */
+export function useBrowserStoreArray<T>(
+  selector: (state: BrowserStoreState) => T[],
+  store: BrowserStore = browserStore,
+  cacheKey?: unknown,
+): T[] {
+  const selectorRef = useRef(selector);
+  selectorRef.current = selector;
+  const cacheKeyRef = useRef<unknown>(cacheKey);
+  cacheKeyRef.current = cacheKey;
+  const cacheRef = useRef<{ state: BrowserStoreState; cacheKey: unknown; value: T[] } | null>(null);
+  const getSnapshot = useCallback(() => {
+    const current = store.getState();
+    const key = cacheKeyRef.current;
+    const cached = cacheRef.current;
+    if (cached && cached.state === current && Object.is(cached.cacheKey, key)) return cached.value;
+    const next = selectorRef.current(current);
+    if (
+      cached
+      && cached.value.length === next.length
+      && cached.value.every((item, index) => Object.is(item, next[index]))
+    ) {
+      cacheRef.current = { state: current, cacheKey: key, value: cached.value };
+      return cached.value;
+    }
+    cacheRef.current = { state: current, cacheKey: key, value: next };
+    return next;
   }, [store]);
   return useSyncExternalStore(store.subscribe, getSnapshot, getSnapshot);
 }

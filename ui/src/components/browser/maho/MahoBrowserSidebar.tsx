@@ -13,7 +13,7 @@
 import { DndContext, PointerSensor, KeyboardSensor, closestCenter, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
 import { sortableKeyboardCoordinates } from "@dnd-kit/sortable";
 import { X } from "lucide-react";
-import { useCallback, useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useState, type CSSProperties, type ReactNode } from "react";
 
 import {
   browserStore,
@@ -134,19 +134,32 @@ export function MahoBrowserSidebar({
   onKeepAgentTab,
 }: MahoBrowserSidebarProps) {
   const [creatingSpace, setCreatingSpace] = useState(false);
-  const state = useBrowserStore((snapshot) => snapshot, store);
-  const agentTabs = useMemo(() => selectAgentTabs(state), [state]);
-  const spaces = useMemo(() => selectSpaceList(state), [state]);
-  const space = useMemo(
-    () => spaces.find((candidate) => candidate.id === (spaceId ?? state.activeSpaceId)) ?? spaces[0],
-    [spaceId, spaces, state.activeSpaceId],
+  const space = useBrowserStore(
+    (snapshot) => snapshot.spaces[spaceId ?? snapshot.activeSpaceId] ?? selectSpaceList(snapshot)[0],
+    store,
+    spaceId,
   );
-  const selectedBrowserId = activeBrowserId ?? selectFocusedBrowserId(state, space?.id);
-  const selectedTab = selectedBrowserId ? state.tabs[selectedBrowserId] ?? null : null;
+  const agentTabs = useBrowserStore(selectAgentTabs, store);
+  const lastRegistryError = useBrowserStore((snapshot) => snapshot.lastRegistryError, store);
+  const focusedBrowserId = useBrowserStore((snapshot) => {
+    const resolvedSpace = snapshot.spaces[spaceId ?? snapshot.activeSpaceId] ?? selectSpaceList(snapshot)[0];
+    return selectFocusedBrowserId(snapshot, resolvedSpace?.id);
+  }, store, spaceId);
+  const selectedBrowserId = activeBrowserId ?? focusedBrowserId;
+  const selectedCanGoBack = useBrowserStore((snapshot) => {
+    const resolvedSpace = snapshot.spaces[spaceId ?? snapshot.activeSpaceId] ?? selectSpaceList(snapshot)[0];
+    const resolvedId = activeBrowserId ?? selectFocusedBrowserId(snapshot, resolvedSpace?.id);
+    return Boolean(resolvedId && snapshot.tabs[resolvedId]?.canGoBack);
+  }, store, `${spaceId ?? ""}|${activeBrowserId ?? ""}`);
+  const selectedCanGoForward = useBrowserStore((snapshot) => {
+    const resolvedSpace = snapshot.spaces[spaceId ?? snapshot.activeSpaceId] ?? selectSpaceList(snapshot)[0];
+    const resolvedId = activeBrowserId ?? selectFocusedBrowserId(snapshot, resolvedSpace?.id);
+    return Boolean(resolvedId && snapshot.tabs[resolvedId]?.canGoForward);
+  }, store, `${spaceId ?? ""}|${activeBrowserId ?? ""}`);
   const navigation = useBrowserTabNavigation(
     selectedBrowserId ?? "",
-    Boolean(selectedTab?.canGoBack),
-    Boolean(selectedTab?.canGoForward),
+    selectedCanGoBack,
+    selectedCanGoForward,
   );
   const resolvedCanGoBack = canGoBack ?? navigation.canGoBack;
   const resolvedCanGoForward = canGoForward ?? navigation.canGoForward;
@@ -299,9 +312,9 @@ export function MahoBrowserSidebar({
           </>
         )}
         {nowPlayingSlot ? <div className="maho-sidebar__now-playing">{nowPlayingSlot}</div> : null}
-        {state.lastRegistryError ? (
+        {lastRegistryError ? (
           <div className="maho-registry-error" role="alert" data-testid="maho-registry-error">
-            <span className="maho-registry-error__text">{state.lastRegistryError.message}</span>
+            <span className="maho-registry-error__text">{lastRegistryError.message}</span>
             <button
               type="button"
               className="maho-registry-error__dismiss"

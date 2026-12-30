@@ -61,13 +61,24 @@ import {
   type NativeMenuEntry,
   type NativeMenuPoint,
 } from "../../../lib/contextMenu";
-import { browserStore, isSpaceIdentityIcon, selectSpaceList, useBrowserStore, type BrowserStore } from "../../../state/browserStore";
+import {
+  browserStore,
+  isSpaceIdentityIcon,
+  selectSpaceList,
+  useBrowserStore,
+  useBrowserStoreArray,
+  type BrowserStore,
+  type BrowserStoreTab,
+} from "../../../state/browserStore";
 import { MahoSpaceIdentity } from "./MahoSpaceIdentity";
 import { MAHO_LAYOUT_TOKENS } from "./mahoTokens";
 import "./surfaces/library.css";
 
 const LIBRARY = MAHO_LAYOUT_TOKENS.library;
 const HISTORY_LIMIT = 100;
+/** Initial row window mounted for large Library lists (bookmarks, archive, spaces). */
+export const LIBRARY_WINDOW_INITIAL = 100;
+export const LIBRARY_WINDOW_STEP = 100;
 
 export type MahoLibraryCategory = "archive" | "downloads" | "spaces" | "media" | "bookmarks" | "history";
 
@@ -277,17 +288,34 @@ function LibraryFrame({ overlay, children }: { overlay: boolean; children: React
 }
 
 function LibrarySpaces({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (id: string) => void }) {
-  const state = useBrowserStore((snapshot) => snapshot, store);
-  const spaces = selectSpaceList(state);
-  const allTabs = Object.values(state.tabs);
+  const activeSpaceId = useBrowserStore((snapshot) => snapshot.activeSpaceId, store);
+  const miniBrowserId = useBrowserStore((snapshot) => snapshot.miniBrowserId, store);
+  const spaces = useBrowserStoreArray(selectSpaceList, store);
+  const tabsMap = useBrowserStore((snapshot) => snapshot.tabs, store);
+  const [expandedLimits, setExpandedLimits] = useState<Readonly<Record<string, number>>>({});
+
+  const tabsBySpaceId = useMemo(() => {
+    const grouped = new Map<string, BrowserStoreTab[]>();
+    for (const tab of Object.values(tabsMap)) {
+      if (tab.browserId === miniBrowserId) continue;
+      let list = grouped.get(tab.spaceId);
+      if (!list) {
+        list = [];
+        grouped.set(tab.spaceId, list);
+      }
+      list.push(tab);
+    }
+    return grouped;
+  }, [tabsMap, miniBrowserId]);
 
   return (
     <div className="maho-library-spaces" data-testid="maho-library-spaces">
       {spaces.map((space) => {
-        const isActive = space.id === state.activeSpaceId;
-        const spaceTabs = allTabs.filter(
-          (tab) => tab.spaceId === space.id && tab.browserId !== state.miniBrowserId,
-        );
+        const isActive = space.id === activeSpaceId;
+        const spaceTabs = tabsBySpaceId.get(space.id) ?? [];
+        const limit = expandedLimits[space.id] ?? LIBRARY_WINDOW_INITIAL;
+        const visibleTabs = spaceTabs.length > limit ? spaceTabs.slice(0, limit) : spaceTabs;
+        const remaining = spaceTabs.length - visibleTabs.length;
         return (
           <section
             key={space.id}
@@ -317,8 +345,9 @@ function LibrarySpaces({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: 
             </button>
             {spaceTabs.length > 0 ? (
               <ul aria-label={`${space.name} tabs`} className="maho-library-space-tabs">
-                {spaceTabs.map((tab) => {
-                  const label = tab.title.trim() || compactLocation(tab.url);
+                {visibleTabs.map((tab) => {
+                  const location = compactLocation(tab.url);
+                  const label = tab.title.trim() || location;
                   return (
                     <li key={tab.browserId} className="maho-library-row">
                       <button
@@ -335,12 +364,29 @@ function LibrarySpaces({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: 
                         </span>
                         <span className="min-w-0 flex-1">
                           <span className="maho-library-row__title">{label}</span>
-                          <span className="maho-library-row__subtitle">{compactLocation(tab.url)}</span>
+                          <span className="maho-library-row__subtitle">{location}</span>
                         </span>
                       </button>
                     </li>
                   );
                 })}
+                {remaining > 0 ? (
+                  <li className="px-2 py-1.5">
+                    <button
+                      type="button"
+                      className="maho-library-btn maho-library-btn--ghost w-full"
+                      data-testid={`maho-library-space-more-${space.id}`}
+                      onClick={() =>
+                        setExpandedLimits((current) => ({
+                          ...current,
+                          [space.id]: (current[space.id] ?? LIBRARY_WINDOW_INITIAL) + LIBRARY_WINDOW_STEP,
+                        }))
+                      }
+                    >
+                      {`Show more (${remaining} remaining)`}
+                    </button>
+                  </li>
+                ) : null}
               </ul>
             ) : (
               <p className="maho-library-space-empty">No open tabs in this Space.</p>
@@ -450,9 +496,13 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
   const archive = useBrowserStore((state) => state.archive, store);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("Any time");
+  const [visibleCount, setVisibleCount] = useState(LIBRARY_WINDOW_INITIAL);
   const [error, setError] = useState<string | null>(null);
   const menuAbortRef = useRef<AbortController | null>(null);
   useEffect(() => () => menuAbortRef.current?.abort(), []);
+  useEffect(() => {
+    setVisibleCount(LIBRARY_WINDOW_INITIAL);
+  }, [query, filter]);
   const deleteEntry = (id: string) => {
     try {
       const exists = store.getState().archive.some((entry) => entry.tab.browserId === id);
@@ -478,9 +528,15 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
       .sort((left, right) => right.archivedAt - left.archivedAt);
   }, [archive, terms, filter]);
 
+  const visibleRows = useMemo(
+    () => (rows.length > visibleCount ? rows.slice(0, visibleCount) : rows),
+    [rows, visibleCount],
+  );
+  const remainingCount = rows.length - visibleRows.length;
+
   // Maho groups the archive into date sections and shows each section's own count; the
-  // sections are built once per result set instead of being recomputed per row.
-  const sections = useMemo(() => groupArchiveRows(rows), [rows]);
+  // sections are built once per visible window instead of being recomputed per row.
+  const sections = useMemo(() => groupArchiveRows(visibleRows), [visibleRows]);
 
   const restore = (browserId: string) => {
     try {
@@ -537,7 +593,17 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
           {error}
         </div>
       ) : null}
-      <ul aria-label="Archived tabs" className="maho-library-list">
+      <ul
+        aria-label="Archived tabs"
+        className="maho-library-list"
+        onScroll={(event) => {
+          if (remainingCount <= 0) return;
+          const el = event.currentTarget;
+          if (el.scrollTop + el.clientHeight >= el.scrollHeight - 200) {
+            setVisibleCount((current) => Math.min(rows.length, current + LIBRARY_WINDOW_STEP));
+          }
+        }}
+      >
         {rows.length === 0 ? (
           <li className="maho-library-empty">
             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="18" height="4" rx="1" /><path d="M5 7v13h14V7M10 11h4" /></svg>
@@ -553,7 +619,8 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
             </div>
             <ul aria-label={section.title} className="maho-library-section__list">
               {section.entries.map((entry) => {
-                const label = entry.tab.title.trim() || compactLocation(entry.tab.url);
+                const location = compactLocation(entry.tab.url);
+                const label = entry.tab.title.trim() || location;
                 return (
                   <li key={entry.tab.browserId}>
                     <div
@@ -573,8 +640,8 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
                           <span className="maho-library-row__title">{label}</span>
                           <span className="maho-library-row__subtitle">
                             {entry.closedOnMachine
-                              ? `${compactLocation(entry.tab.url)} · Closed on ${entry.closedOnMachine}`
-                              : compactLocation(entry.tab.url)}
+                              ? `${location} · Closed on ${entry.closedOnMachine}`
+                              : location}
                           </span>
                         </span>
                       </button>
@@ -588,17 +655,27 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
             </ul>
           </li>
         ))}
+        {remainingCount > 0 ? (
+          <li className="px-2 py-2">
+            <button
+              type="button"
+              className="maho-library-btn maho-library-btn--ghost w-full"
+              data-testid="maho-library-archive-more"
+              onClick={() => setVisibleCount((current) => Math.min(rows.length, current + LIBRARY_WINDOW_STEP))}
+            >
+              {`Show more archived tabs (${remainingCount} remaining)`}
+            </button>
+          </li>
+        ) : null}
       </ul>
     </div>
   );
 }
 
-/** Maho's archive section label for one archived-at stamp. */
-export function archiveDateGroup(timestamp: number, now = Date.now()): string {
+function archiveDateGroupFromTodayUtc(timestamp: number, todayUtc: number): string {
   if (!timestamp) return "Earlier";
   const date = new Date(timestamp);
-  const today = new Date(now);
-  const days = Math.max(0, Math.round((Date.UTC(today.getFullYear(), today.getMonth(), today.getDate()) - Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())) / 86_400_000));
+  const days = Math.max(0, Math.round((todayUtc - Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())) / 86_400_000));
   if (days === 0) return "Today";
   if (days === 1) return "Yesterday";
   if (days <= 7) return `${days} days ago`;
@@ -606,6 +683,14 @@ export function archiveDateGroup(timestamp: number, now = Date.now()): string {
   if (days <= 21) return "3 weeks ago";
   if (days <= 28) return "4 weeks ago";
   return "Earlier";
+}
+
+/** Maho's archive section label for one archived-at stamp. */
+export function archiveDateGroup(timestamp: number, now = Date.now()): string {
+  if (!timestamp) return "Earlier";
+  const today = new Date(now);
+  const todayUtc = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
+  return archiveDateGroupFromTodayUtc(timestamp, todayUtc);
 }
 
 /** `N tabs` / `1 tab`, and `N of M` when the list is filtered. */
@@ -618,10 +703,14 @@ export function archiveCountText(visible: number, total: number): string {
 /** Groups already-filtered archive rows into Maho's ordered date sections. */
 export function groupArchiveRows<T extends { archivedAt: number }>(
   rows: readonly T[],
+  now = Date.now(),
 ): Array<{ title: string; entries: T[] }> {
+  if (rows.length === 0) return [];
+  const today = new Date(now);
+  const todayUtc = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
   const sections: Array<{ title: string; entries: T[] }> = [];
   for (const row of rows) {
-    const title = archiveDateGroup(row.archivedAt);
+    const title = archiveDateGroupFromTodayUtc(row.archivedAt, todayUtc);
     const last = sections[sections.length - 1];
     if (last && last.title === title) last.entries.push(row);
     else sections.push({ title, entries: [row] });
@@ -1037,11 +1126,20 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
       });
   };
 
+  const [visibleCount, setVisibleCount] = useState(LIBRARY_WINDOW_INITIAL);
+  useEffect(() => {
+    setVisibleCount(LIBRARY_WINDOW_INITIAL);
+  }, [query]);
   const terms = useMemo(() => searchTerms(query), [query]);
   const rows = useMemo(
     () => tree.bookmarks.filter((mark) => matchesTerms(terms, `${mark.title} ${mark.url}`)),
     [terms, tree.bookmarks],
   );
+  const visibleRows = useMemo(
+    () => (rows.length > visibleCount ? rows.slice(0, visibleCount) : rows),
+    [rows, visibleCount],
+  );
+  const remainingCount = rows.length - visibleRows.length;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="maho-library-bookmarks">
@@ -1141,7 +1239,17 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
           {error}
         </div>
       ) : null}
-      <ul aria-label="Bookmarks" className="maho-library-manager-list min-h-0 flex-1 overflow-y-auto">
+      <ul
+        aria-label="Bookmarks"
+        className="maho-library-manager-list min-h-0 flex-1 overflow-y-auto"
+        onScroll={(event) => {
+          if (remainingCount <= 0) return;
+          const el = event.currentTarget;
+          if (el.scrollTop + el.clientHeight >= el.scrollHeight - 200) {
+            setVisibleCount((current) => Math.min(rows.length, current + LIBRARY_WINDOW_STEP));
+          }
+        }}
+      >
         {rows.length === 0 ? (
           <li className="maho-library-empty">
             <Bookmark aria-hidden="true" />
@@ -1153,7 +1261,7 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
             </span>
           </li>
         ) : null}
-        {rows.map((mark) => {
+        {visibleRows.map((mark) => {
           if (editing?.id === mark.id) {
             return (
               <li key={mark.id}>
@@ -1265,6 +1373,18 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
             </li>
           );
         })}
+        {remainingCount > 0 ? (
+          <li className="px-2 py-2">
+            <button
+              type="button"
+              className="maho-library-btn maho-library-btn--ghost w-full"
+              data-testid="maho-library-bookmarks-more"
+              onClick={() => setVisibleCount((current) => Math.min(rows.length, current + LIBRARY_WINDOW_STEP))}
+            >
+              {`Show more bookmarks (${remainingCount} remaining)`}
+            </button>
+          </li>
+        ) : null}
       </ul>
     </div>
   );

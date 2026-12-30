@@ -31,7 +31,13 @@ import {
 
 import "./surfaces/overlays.css";
 
-import { fuzzyMatchScore, isStrongUrlMatch } from "../../../lib/browserHistory";
+import {
+  fuzzyMatchPreNormalized,
+  isStrongUrlMatch,
+  normalizeFuzzyText,
+  prepareFuzzyQuery,
+  type PreparedFuzzyQuery,
+} from "../../../lib/browserHistory";
 import { activeMentionQuery, applyMention, filterMentionCandidates, resolveMentions } from "../../../lib/browserAgentAttach";
 import { focusAppWebview, focusBrowser } from "../../../lib/browserTauri";
 import {
@@ -221,32 +227,92 @@ function resultFallbackIcon(row: MahoCommandBarResult) {
   return <Globe />;
 }
 
-/** Address as a reader thinks of it: no scheme, no `www.`, no trailing slash. */
-function compactUrl(url: string): string {
-  return decodeUriSafe(url)
+function stripUrlSchemeAndSlash(decoded: string): string {
+  return decoded
     .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
     .replace(/^www\./i, "")
     .replace(/\/$/, "");
+}
+
+/** Address as a reader thinks of it: no scheme, no `www.`, no trailing slash. */
+function compactUrl(url: string): string {
+  return stripUrlSchemeAndSlash(decodeUriSafe(url));
+}
+
+type NormalizedCommandItem = {
+  url: string;
+  rawTitle: string;
+  title: string;
+  compact: string;
+  urlNorm: string;
+  decodedNorm: string | null;
+  compactNorm: string | null;
+  titleNorm: string;
+};
+
+const normalizedItemCache = new WeakMap<object, NormalizedCommandItem>();
+
+function getNormalizedCommandItem(item: object, url: string, rawTitle: string): NormalizedCommandItem {
+  const cached = normalizedItemCache.get(item);
+  if (cached && cached.url === url && cached.rawTitle === rawTitle) return cached;
+  const decodedUrl = decodeUriSafe(url);
+  const compact = stripUrlSchemeAndSlash(decodedUrl);
+  const title = rawTitle.trim() || compact;
+  const urlNorm = normalizeFuzzyText(url);
+  const decodedNormRaw = decodedUrl === url ? null : normalizeFuzzyText(decodedUrl);
+  const decodedNorm = decodedNormRaw && decodedNormRaw !== urlNorm ? decodedNormRaw : null;
+  const compactNormRaw = compact === decodedUrl
+    ? (decodedNorm ?? urlNorm)
+    : normalizeFuzzyText(compact);
+  const compactNorm = compactNormRaw !== urlNorm && compactNormRaw !== decodedNorm ? compactNormRaw : null;
+  const titleNorm = title ? normalizeFuzzyText(title) : "";
+  const entry: NormalizedCommandItem = {
+    url,
+    rawTitle,
+    title,
+    compact,
+    urlNorm,
+    decodedNorm,
+    compactNorm,
+    titleNorm,
+  };
+  normalizedItemCache.set(item, entry);
+  return entry;
 }
 
 /**
  * Best fuzzy score over the page title, the full URL and the compact URL - the same
  * three ways `rankOmniboxSuggestions` reads a page, so both launchers agree.
  */
-function candidateScore(query: string, url: string, title: string): number {
-  const decodedUrl = decodeUriSafe(url);
-  return Math.max(
-    fuzzyMatchScore(query, url),
-    fuzzyMatchScore(query, decodedUrl),
-    fuzzyMatchScore(query, compactUrl(url)),
-    title ? fuzzyMatchScore(query, title) : 0,
-  );
+function candidateScorePrepared(prepared: PreparedFuzzyQuery, item: NormalizedCommandItem): number {
+  const { qNorm, qHasBoundary } = prepared;
+  let best = fuzzyMatchPreNormalized(qNorm, qHasBoundary, item.urlNorm);
+  if (best === 100) return 100;
+  if (item.decodedNorm !== null) {
+    const score = fuzzyMatchPreNormalized(qNorm, qHasBoundary, item.decodedNorm);
+    if (score > best) {
+      best = score;
+      if (best === 100) return 100;
+    }
+  }
+  if (item.compactNorm !== null) {
+    const score = fuzzyMatchPreNormalized(qNorm, qHasBoundary, item.compactNorm);
+    if (score > best) {
+      best = score;
+      if (best === 100) return 100;
+    }
+  }
+  if (item.titleNorm) {
+    const score = fuzzyMatchPreNormalized(qNorm, qHasBoundary, item.titleNorm);
+    if (score > best) best = score;
+  }
+  return best;
 }
 
 function isStrongCommandTitleMatch(filter: string, title: string): boolean {
-  const q = filter.trim().normalize("NFC").toLowerCase();
+  const q = normalizeFuzzyText(filter.trim());
   if (!q) return true;
-  return title.trim().normalize("NFC").toLowerCase().startsWith(q);
+  return normalizeFuzzyText(title.trim()).startsWith(q);
 }
 
 function actionRow(query: string, settings: BrowserSettingsState): MahoCommandBarResult | null {
@@ -279,6 +345,7 @@ function actionRow(query: string, settings: BrowserSettingsState): MahoCommandBa
  */
 export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoCommandBarResult[] {
   const query = input.query.trim();
+  const preparedQuery = query ? prepareFuzzyQuery(query) : null;
   const allTabs = input.mode === "all-tabs";
   const newTabMode = input.mode === "new-tab";
   const byUrl = new Map<string, MahoCommandBarResult>();
@@ -291,8 +358,8 @@ export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoComm
   for (const tab of input.tabs) {
     // "Show all tabs" lists every tab of the window, as the Ctrl+Tab switcher it is opened from does.
     if (tab.private && !input.privateContext && !allTabs) continue;
-    const title = tab.title.trim() || compactUrl(tab.url);
-    const match = query ? candidateScore(query, tab.url, title) : 1;
+    const normalized = getNormalizedCommandItem(tab, tab.url, tab.title);
+    const match = preparedQuery ? candidateScorePrepared(preparedQuery, normalized) : 1;
     if (match <= 0) continue;
     const strong = Boolean(query) && !allTabs && !newTabMode && isStrongUrlMatch(query, tab.url);
     const space = input.spaces[tab.spaceId];
@@ -300,9 +367,9 @@ export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoComm
     consider({
       id: `tab:${tab.browserId}`,
       source: "tab",
-      title,
+      title: normalized.title,
       url: tab.url,
-      subtitle: compactUrl(tab.url),
+      subtitle: normalized.compact,
       browserId: tab.browserId,
       ...(tab.private ? { profileId: PRIVATE_BROWSER_PROFILE.id } : {}),
       spaceName: space?.name ?? DEFAULT_SPACE_NAME,
@@ -316,18 +383,18 @@ export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoComm
     });
   }
 
-  if (query && !allTabs) {
+  if (preparedQuery && !allTabs) {
     for (const bookmark of input.bookmarks) {
-      const title = bookmark.title.trim() || compactUrl(bookmark.url);
-      const match = candidateScore(query, bookmark.url, title);
+      const normalized = getNormalizedCommandItem(bookmark, bookmark.url, bookmark.title);
+      const match = candidateScorePrepared(preparedQuery, normalized);
       if (match <= 0) continue;
       const strong = isStrongUrlMatch(query, bookmark.url);
       consider({
         id: `bookmark:${bookmark.id}`,
         source: "bookmark",
-        title,
+        title: normalized.title,
         url: bookmark.url,
-        subtitle: compactUrl(bookmark.url),
+        subtitle: normalized.compact,
         favorite: false,
         isSearch: false,
         strong,
@@ -336,16 +403,16 @@ export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoComm
       });
     }
     for (const entry of input.history) {
-      const title = entry.title?.trim() || compactUrl(entry.url);
-      const match = candidateScore(query, entry.url, title);
+      const normalized = getNormalizedCommandItem(entry, entry.url, entry.title ?? "");
+      const match = candidateScorePrepared(preparedQuery, normalized);
       if (match <= 0) continue;
       const strong = isStrongUrlMatch(query, entry.url);
       consider({
         id: `history:${entry.url}`,
         source: "history",
-        title,
+        title: normalized.title,
         url: entry.url,
-        subtitle: compactUrl(entry.url),
+        subtitle: normalized.compact,
         favorite: false,
         isSearch: false,
         strong,
@@ -546,12 +613,14 @@ export function MahoCommandBar({
       }
       if (commandsMode) {
         const filter = query.replace(/^>\s*/, "").trim();
+        const preparedFilter = filter ? prepareFuzzyQuery(filter) : null;
         const scored = commands
           .filter((command) => !command.disabled)
           .map((command) => {
-            if (!filter) return { command, strong: true, score: 1 };
+            if (!preparedFilter) return { command, strong: true, score: 1 };
             const strong = isStrongCommandTitleMatch(filter, command.title);
-            const fuzzy = candidateScore(filter, command.id, command.title);
+            const normalized = getNormalizedCommandItem(command, command.id, command.title);
+            const fuzzy = candidateScorePrepared(preparedFilter, normalized);
             const score = fuzzy + (strong ? STRONG_MATCH_BONUS : 0);
             return { command, strong, score };
           })

@@ -2,7 +2,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-import { clearBrowserHistory, fuzzyMatchScore, isSupportedHistoryUrl, loadBrowserHistory } from "./browserHistory";
+import {
+  clearBrowserHistory,
+  fuzzyMatchPreNormalized,
+  isSupportedHistoryUrl,
+  loadBrowserHistory,
+  normalizeFuzzyText,
+  prepareFuzzyQuery,
+  type PreparedFuzzyQuery,
+} from "./browserHistory";
 import { browserTabNavigation } from "./browserTabNavigation";
 import { BROWSER_HISTORY_STORAGE_KEY } from "./storageKeys";
 
@@ -215,14 +223,30 @@ export type OmniboxSources = {
   currentBrowserId?: string;
 };
 
-function matchScore(query: string, url: string, title: string | null): number {
-  if (!query.trim()) return 1;
+const bookmarkedUrlsCache = new WeakMap<Bookmark[], { length: number; urls: Set<string> }>();
+
+function getBookmarkedUrlSet(bookmarks: Bookmark[]): Set<string> {
+  const cached = bookmarkedUrlsCache.get(bookmarks);
+  if (cached && cached.length === bookmarks.length) return cached.urls;
+  const urls = new Set<string>();
+  for (const bookmark of bookmarks) {
+    urls.add(normalizeSuggestionUrl(bookmark.url));
+  }
+  bookmarkedUrlsCache.set(bookmarks, { length: bookmarks.length, urls });
+  return urls;
+}
+
+function matchScorePrepared(prepared: PreparedFuzzyQuery, url: string, title: string | null): number {
+  if (!prepared.qNorm) return 1;
   const compact = url.replace(/^https?:\/\/(www\.)?/i, "").replace(/^file:\/\/\/?/i, "");
-  return Math.max(
-    fuzzyMatchScore(query, url),
-    fuzzyMatchScore(query, compact),
-    title ? fuzzyMatchScore(query, title) : 0,
-  );
+  const urlScore = fuzzyMatchPreNormalized(prepared.qNorm, prepared.qHasBoundary, normalizeFuzzyText(url));
+  const compactScore = compact === url
+    ? urlScore
+    : fuzzyMatchPreNormalized(prepared.qNorm, prepared.qHasBoundary, normalizeFuzzyText(compact));
+  const titleScore = title
+    ? fuzzyMatchPreNormalized(prepared.qNorm, prepared.qHasBoundary, normalizeFuzzyText(title))
+    : 0;
+  return Math.max(urlScore, compactScore, titleScore);
 }
 
 /**
@@ -232,7 +256,9 @@ function matchScore(query: string, url: string, title: string | null): number {
  */
 export function rankOmniboxSuggestions(query: string, sources: OmniboxSources, limit = 8): OmniboxSuggestion[] {
   const byUrl = new Map<string, OmniboxSuggestion>();
-  const bookmarkedUrls = new Set(sources.bookmarks.map((b) => normalizeSuggestionUrl(b.url)));
+  const bookmarkedUrls = getBookmarkedUrlSet(sources.bookmarks);
+  const trimmedQuery = query.trim();
+  const prepared = prepareFuzzyQuery(trimmedQuery);
   const put = (candidate: Omit<OmniboxSuggestion, "id" | "bookmarked">) => {
     if (!isSupportedHistoryUrl(candidate.url)) return;
     const key = normalizeSuggestionUrl(candidate.url);
@@ -254,23 +280,25 @@ export function rankOmniboxSuggestions(query: string, sources: OmniboxSources, l
     });
   };
   for (const entry of sources.history) {
-    const match = matchScore(query, entry.url, entry.title);
+    const match = matchScorePrepared(prepared, entry.url, entry.title);
     if (match <= 0) continue;
     put({ kind: "history", url: entry.url, title: entry.title, score: match * 10 + Math.log10(1 + Math.max(0, entry.frecency)) * 10 });
   }
-  for (const mark of sources.bookmarks) {
-    const match = matchScore(query, mark.url, mark.title);
-    if (match <= 0 || !query.trim()) continue;
-    put({ kind: "bookmark", url: mark.url, title: mark.title, score: match * 10 + 25 });
-  }
-  for (const tab of sources.tabs) {
-    if (tab.browserId === sources.currentBrowserId) continue;
-    const match = matchScore(query, tab.url, tab.title);
-    if (match <= 0 || !query.trim()) continue;
-    put({ kind: "tab", browserId: tab.browserId, url: tab.url, title: tab.title, score: match * 10 + 15 });
+  if (trimmedQuery) {
+    for (const mark of sources.bookmarks) {
+      const match = matchScorePrepared(prepared, mark.url, mark.title);
+      if (match <= 0) continue;
+      put({ kind: "bookmark", url: mark.url, title: mark.title, score: match * 10 + 25 });
+    }
+    for (const tab of sources.tabs) {
+      if (tab.browserId === sources.currentBrowserId) continue;
+      const match = matchScorePrepared(prepared, tab.url, tab.title);
+      if (match <= 0) continue;
+      put({ kind: "tab", browserId: tab.browserId, url: tab.url, title: tab.title, score: match * 10 + 15 });
+    }
   }
   const local = [...byUrl.values()].sort((a, b) => b.score - a.score);
-  const seenSuggestions = new Set<string>([query.trim().toLowerCase()]);
+  const seenSuggestions = new Set<string>([trimmedQuery.toLowerCase()]);
   const uniqueSuggestions: string[] = [];
   for (const raw of sources.searchSuggestions) {
     const trimmed = raw.trim();
@@ -289,6 +317,6 @@ export function rankOmniboxSuggestions(query: string, sources: OmniboxSources, l
     bookmarked: false,
     score: -index,
   }));
-  const localSlots = Math.max(0, limit - Math.min(remote.length, query.trim() ? 3 : 0));
+  const localSlots = Math.max(0, limit - Math.min(remote.length, trimmedQuery ? 3 : 0));
   return [...local.slice(0, localSlots), ...remote].slice(0, limit);
 }
