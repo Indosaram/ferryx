@@ -425,7 +425,7 @@ export function ModelReasoningSheet({
               onChange={(event) => setSearch(event.target.value)}
               placeholder={`Search ${activeHarness.label} models`}
               aria-label={`Search ${activeHarness.label} models`}
-              className="min-h-10 min-w-0 flex-1 bg-transparent text-base text-chat-foreground placeholder:text-chat-foreground-tertiary focus:outline-none"
+              className="min-h-10 min-w-0 flex-1 bg-transparent text-base text-chat-foreground placeholder:text-chat-foreground-tertiary focus:outline-none [&::-webkit-search-cancel-button]:hidden"
             />
             {search.length > 0 ? (
               <button

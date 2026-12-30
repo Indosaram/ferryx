@@ -108,7 +108,7 @@ export function WorktreesFilterPopover({
             placeholder="Search worktrees…"
             value={query}
             onChange={(event) => onQueryChange(event.target.value)}
-            className="h-11 w-full rounded-xl border border-chat-border/70 bg-chat-screen pl-9 pr-11 text-base text-chat-foreground placeholder:text-chat-foreground-tertiary focus:border-chat-border focus:outline-none focus:ring-1 focus:ring-ring"
+            className="h-11 w-full rounded-xl border border-chat-border/70 bg-chat-screen pl-9 pr-11 text-base text-chat-foreground placeholder:text-chat-foreground-tertiary focus:border-chat-border focus:outline-none focus:ring-1 focus:ring-ring [&::-webkit-search-cancel-button]:hidden"
           />
           {query.length > 0 ? (
             <button
