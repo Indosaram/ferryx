@@ -6158,7 +6158,14 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
         hasMore: false,
         generation: "gen-not-started",
         unavailableReason: "This session has not written a turn yet.",
-        composer: null,
+        composer: started.length === 1
+          ? {
+              models: { current: null, choices: [{ id: "claude-only", label: "claude-only", efforts: [] }], apply: "command" },
+              options: [],
+              slashCommands: [],
+              followUp: { queue: false, steer: false },
+            }
+          : null,
       }),
     });
 
@@ -6178,6 +6185,9 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
     await waitFor(() => expect(started).toEqual(["claude", "opencode"]));
     expect((await settleRequest(closed)).body).toMatchObject({ daemonEpoch: DAEMON_EPOCH });
     expect(screen.queryByText("Your next chat uses OpenCode")).not.toBeInTheDocument();
+    // The replaced chat's models stay filed under its own agent.
+    const cached = JSON.parse(localStorage.getItem("ferryx.mobile.cachedModels.v2") ?? "{}") as Record<string, unknown>;
+    expect(Object.keys(cached)).toEqual([expect.stringMatching(/claude$/)]);
   });
 
   it("preserves and delivers the queued first message when POST /api/v1/sessions returns a fresher epoch than cached capabilities", async () => {

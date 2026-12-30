@@ -510,7 +510,7 @@ const ANNOUNCE_LEVEL_DESCRIPTION: Record<AnnounceLevel, string> = {
   everything: "Also says the step the agent is on, such as the command it is running.",
 };
 
-const CACHED_HARNESS_MODELS_STORAGE_KEY = "ferryx.mobile.cachedModels.v1";
+const CACHED_HARNESS_MODELS_STORAGE_KEY = "ferryx.mobile.cachedModels.v2";
 
 function parseModelInfoList(value: unknown): readonly ChatModelInfo[] {
   if (!Array.isArray(value)) return [];
@@ -2398,6 +2398,8 @@ export const RemoteHostConnection: React.FC<{
   const [chatOlderFailed, setChatOlderFailed] = useState(false);
   const [chatLoadedOlder, setChatLoadedOlder] = useState(false);
   const [chatPage, setChatPage] = useState<ReferenceHistoryPage | null>(null);
+  /** The agent `chatPage` was read from; the pane's agent changes a render before the page clears. */
+  const chatPageRegistryRef = useRef<string | null>(null);
   const [chatOlderCursor, setChatOlderCursor] = useState<ReferenceHistoryCursor | null>(null);
   const [chatHasOlder, setChatHasOlder] = useState(false);
   const chatLoadedOlderRef = useRef(false);
@@ -6775,6 +6777,7 @@ export const RemoteHostConnection: React.FC<{
         };
         pendingFollowUp = settled.followUp;
         chatFenceRef.current = read.fence;
+        chatPageRegistryRef.current = registryId;
         // An unchanged page keeps its object, so the disclosure derived from it is not recomputed.
         setChatPage((prev) =>
           prev !== null &&
@@ -8009,6 +8012,8 @@ export const RemoteHostConnection: React.FC<{
     if (!runningChatHarnessId) return;
     const choices = chatPage?.composer?.models?.choices;
     if (!choices || choices.length === 0) return;
+    // A page still on screen from the chat just left lists the other agent's models.
+    if (!chatPageRegistryRef.current || harnessDescriptor(chatPageRegistryRef.current).id !== runningChatHarnessId) return;
     const normalized: ChatModelInfo[] = choices.map((choice) => ({
       id: choice.id,
       label: choice.label || choice.id,
