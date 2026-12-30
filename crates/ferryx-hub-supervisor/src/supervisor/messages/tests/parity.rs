@@ -209,12 +209,22 @@ async fn an_owner_messenger_message_holds_an_obligation_answered_once() {
 }
 
 /// The holding lines of one request, each check of the timer let through by the test.
-#[derive(Default)]
 struct Lines {
     texts: std::sync::Mutex<Vec<String>>,
     checks: std::sync::atomic::AtomicUsize,
     parked: tokio::sync::Notify,
     go: tokio::sync::Semaphore,
+}
+
+impl Default for Lines {
+    fn default() -> Self {
+        Self {
+            texts: Default::default(),
+            checks: Default::default(),
+            parked: Default::default(),
+            go: tokio::sync::Semaphore::new(0),
+        }
+    }
 }
 
 #[async_trait::async_trait]

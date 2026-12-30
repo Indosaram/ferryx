@@ -340,9 +340,10 @@ pub(super) fn installed_program(harness: &str) -> Option<PathBuf> {
         Ok(ToolsOff::Mhc) => crate::meta::supervisor::installed_mhc(),
         _ => {
             let agent = ferryx_hub_proto::harness::pane_agent(harness);
-            [harness, agent.as_str()]
+            let program = [harness, agent.as_str()]
                 .into_iter()
-                .find_map(crate::child_env::resolve_executable)
+                .find_map(crate::child_env::resolve_executable);
+            program
         }
     }
 }
