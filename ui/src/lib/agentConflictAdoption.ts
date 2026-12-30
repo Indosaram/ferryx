@@ -3,10 +3,14 @@ import {
   describeTerminal,
   spawnTerminalDetailed,
   toIpcError,
+  type SpawnTerminalRequest,
   type SpawnTerminalResult,
   type TerminalDescribeResult,
 } from "./tauri";
 import type { AgentReconnectDependencies } from "./agentReconnect";
+import { adoptOwnerSession, ownerSessionIdOf } from "./pairedPaneRebind";
+import { isPairedWorkspaceId } from "./remoteProject";
+import type { StructuredIpcError } from "./types";
 
 /**
  * Extracts conflicting backend session ID from an AGENT_SESSION_CONFLICT error.
@@ -50,6 +54,55 @@ export function extractConflictingBackendSessionId(error: unknown): string | nul
   return null;
 }
 
+function openElsewhere(error: unknown): StructuredIpcError {
+  return {
+    code: "AGENT_SESSION_CONFLICT",
+    message:
+      "This conversation is already open in another terminal — switch to that tab or close it to resume here.",
+    details: toIpcError(error).details,
+  };
+}
+
+/**
+ * The paired machine names its own session, which this computer's daemon knows only through a proxy.
+ * Null when that session cannot be adopted.
+ */
+async function adoptPairedSession(
+  request: SpawnTerminalRequest,
+  ownerSessionId: string,
+  getSessions: AgentReconnectDependencies["getSessions"],
+  conflict: unknown,
+): Promise<SpawnTerminalResult | null> {
+  const isShownElsewhere = (backendSessionId?: string) =>
+    Object.values(getSessions()).some((session) =>
+      session.reconnectRequestId !== request.clientRequestId &&
+      (ownerSessionIdOf(session) === ownerSessionId ||
+        (backendSessionId !== undefined && session.backendSessionId === backendSessionId)));
+  if (isShownElsewhere()) throw openElsewhere(conflict);
+  const adopted = await adoptOwnerSession(request.workspaceId, ownerSessionId).catch((error: unknown) => {
+    console.warn("Could not adopt the paired session that runs this conversation:", error);
+    return null;
+  });
+  if (!adopted) return null;
+  const { backendSessionId, incarnation, row } = adopted;
+  // A pane that was never told the owner's id is known by its proxy only.
+  if (isShownElsewhere(backendSessionId)) throw openElsewhere(conflict);
+  return {
+    sessionId: backendSessionId,
+    daemonEpoch: row.target.daemonEpoch,
+    session: {
+      sessionId: backendSessionId,
+      workspaceId: request.workspaceId,
+      worktree: request.worktree ?? null,
+      cwd: row.cwd,
+      cols: row.cols,
+      rows: row.rows,
+      running: true,
+      incarnation,
+    },
+  };
+}
+
 export type ConflictAdoptionOptions = {
   describe?: (sessionId: string) => Promise<TerminalDescribeResult | null>;
 };
@@ -81,18 +134,19 @@ export function withAgentConflictAdoption(
           throw error;
         }
 
+        if (isPairedWorkspaceId(request.workspaceId)) {
+          const adopted = await adoptPairedSession(request, existingSessionId, base.getSessions, error);
+          if (!adopted) throw error;
+          adoptedSessionIds.add(adopted.sessionId);
+          return adopted;
+        }
+
         const sessions = base.getSessions();
         const doubleBound = Object.values(sessions).some(
           (s) => s.backendSessionId === existingSessionId,
         );
         if (doubleBound) {
-          const ipcError = toIpcError(error);
-          throw {
-            code: "AGENT_SESSION_CONFLICT",
-            message:
-              "This conversation is already open in another terminal — switch to that tab or close it to resume here.",
-            details: ipcError.details,
-          };
+          throw openElsewhere(error);
         }
 
         let described: TerminalDescribeResult | null = null;

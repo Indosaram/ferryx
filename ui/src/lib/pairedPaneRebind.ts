@@ -120,6 +120,32 @@ function hostCannotRestore(hostId: string): boolean {
   return state.nativeStatus === "ready" && (!host || (host.grantScope !== undefined && host.grantScope !== "machine"));
 }
 
+/** Gives this computer a proxy of the owner's session in `row`; null incarnation when it is not known yet. */
+async function attachOwnerSession(
+  owner: Pick<PairedOwnerAdapter, "context">,
+  row: OwnerSessionRow,
+): Promise<{ backendSessionId: string; incarnation: string | null }> {
+  const backendSessionId = await pairedTerminalReattach({ ...owner.context, target: row.target });
+  const details = await describeTerminal(backendSessionId).catch(() => null);
+  return { backendSessionId, incarnation: details?.incarnation ?? null };
+}
+
+/**
+ * A proxy of the live session `ownerSessionId` of the machine that owns `workspaceId`, for a pane that
+ * is told its conversation runs there. Null when that machine does not list it as running.
+ */
+export async function adoptOwnerSession(
+  workspaceId: string,
+  ownerSessionId: string,
+): Promise<{ backendSessionId: string; incarnation: string | null; row: OwnerSessionRow } | null> {
+  const startup = resolvePairedStartup(workspaceId);
+  const owner = startup?.kind === "pairedDaemon" ? pairedOwner(startup.hostId) : null;
+  if (startup?.kind !== "pairedDaemon" || !owner) return null;
+  const { sessions } = await owner.sessions(startup.remoteWorkspaceId);
+  const row = sessions.find((candidate) => candidate.target.sessionId === ownerSessionId);
+  return row?.running ? { ...(await attachOwnerSession(owner, row)), row } : null;
+}
+
 /**
  * Binds the existing frontend session to the owner's session in `row`. The pane stays mounted and
  * its output sequence starts over; a pane that moved on meanwhile is left alone.
@@ -131,8 +157,7 @@ export async function followOwnerSession(
   pane: PairedPaneBinding,
   row: OwnerSessionRow,
 ): Promise<boolean> {
-  const backendSessionId = await pairedTerminalReattach({ ...owner.context, target: row.target });
-  const details = await describeTerminal(backendSessionId).catch(() => null);
+  const { backendSessionId, incarnation } = await attachOwnerSession(owner, row);
   const current = context.getState(workspaceId)?.sessions[pane.sessionId];
   if (!current || current.backendSessionId !== pane.backendSessionId) return false;
   // A pane reopened as a plain shell no longer runs its agent.
@@ -144,7 +169,7 @@ export async function followOwnerSession(
     backendSessionId,
     cwd: row.cwd,
     daemonEpoch: row.target.daemonEpoch,
-    incarnation: details?.incarnation ?? null,
+    incarnation,
     clearAgent: plainShell,
     ownerSessionId: row.target.sessionId,
     continuity: row.continuity ?? null,
