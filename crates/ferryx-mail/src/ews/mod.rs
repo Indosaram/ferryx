@@ -351,7 +351,7 @@ fn internet_header(item: Node<'_, '_>, name: &str) -> Option<String> {
             node.attribute("HeaderName")
                 .is_some_and(|header| header.eq_ignore_ascii_case(name))
         })
-        .and_then(Node::text)
+        .and_then(|node| node.text())
         .map(|val| val.trim().to_string())
         .filter(|val| !val.is_empty())
 }
@@ -367,7 +367,7 @@ fn extract_fast_body(item: Node<'_, '_>) -> FastBodyOutcome {
     }
 
     let text_body = child(item, "TextBody")
-        .and_then(Node::text)
+        .and_then(|node| node.text())
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 

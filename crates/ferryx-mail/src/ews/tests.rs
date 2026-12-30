@@ -756,7 +756,6 @@ fn fetch_body_uses_fast_body_fields_without_mime_content_and_preserves_mdn() {
     let msg = MessageRef {
         uid: 42,
         remote_id: Some("item-25mb".into()),
-        message_id: None,
     };
 
     let fetched = backend.fetch_body("INBOX", &msg).unwrap().unwrap();
@@ -800,7 +799,6 @@ fn fetch_body_falls_back_to_mime_for_smime_empty_body_and_invalid_property() {
     let msg = MessageRef {
         uid: 1,
         remote_id: Some("smime-1".into()),
-        message_id: None,
     };
     let fetched = smime_fake
         .backend(PASSWORD)
@@ -887,7 +885,6 @@ fn bench_ews_fetch_body_fast_vs_mime() {
     let msg = MessageRef {
         uid: 1,
         remote_id: Some("bench-1".into()),
-        message_id: None,
     };
 
     let fast_fake = server("Basic", vec![fast_reply]);
