@@ -728,6 +728,11 @@ async fn play(rig: &Rig, case: Case) -> Want {
                 pane.provider(AgentControlState::Working);
             }
             rig.submit("next").await;
+            if !screen_busy {
+                // Ruling 2026-12-30 (owner, via the coordinator): an unknown screen fails with the
+                // reason after its bound; a working report alone does not hold the row.
+                return Want::Failed(delivery::SCREEN_UNRECOGNIZED);
+            }
             for minute in 1..=10 {
                 pass(Duration::from_secs(60)).await;
                 let status = rig.status("next");
