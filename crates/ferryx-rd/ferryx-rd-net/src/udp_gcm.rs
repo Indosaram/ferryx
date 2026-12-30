@@ -425,6 +425,16 @@ struct ReplayWindow {
 }
 
 impl ReplayWindow {
+    fn with_window_capacity() -> Self {
+        Self {
+            highest_received: 0,
+            received_any: false,
+            blocks: HashMap::with_capacity((REPLAY_WINDOW_SIZE / 64) as usize + 2),
+            #[cfg(test)]
+            prune_visits: 0,
+        }
+    }
+
     fn can_accept(&self, counter: u64) -> bool {
         if self.received_any
             && counter < self.highest_received
@@ -504,7 +514,7 @@ impl DatagramCipher {
             cipher: Aes256Gcm::new_from_slice(&key).expect("validated AES-256 key length"),
             nonce_prefix,
             send_counter: 0,
-            replay: ReplayWindow::default(),
+            replay: ReplayWindow::with_window_capacity(),
         })
     }
 
