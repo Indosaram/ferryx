@@ -514,3 +514,150 @@ fn agent_continue_roundtrips_and_refuses_unknown_keys_and_client_argv() {
     assert_eq!(validate_create_startup(&mode), Err("INVALID_REQUEST"));
     assert!(serde_json::from_value::<Startup>(mode).is_err());
 }
+
+/// The shared fixture's session row, written before `continuity` existed.
+fn continuity_free_session() -> Value {
+    let fixtures: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../../docs/evidence/paired-daemon/fixtures/contracts.json"
+    ))
+    .unwrap();
+    fixtures
+        .into_iter()
+        .find(|fixture| fixture["kind"] == "session")
+        .expect("session fixture")["value"]
+        .clone()
+}
+
+#[test]
+fn session_continuity_is_optional_and_roundtrips() {
+    let older = continuity_free_session();
+    let parsed: Session = serde_json::from_value(older.clone()).expect("older host row");
+    assert_eq!(parsed.continuity, None);
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), older);
+
+    for continuity in [
+        json!({"state": "none", "owned": false}),
+        json!({"state": "restoring", "owned": true}),
+        json!({"state": "restored", "owned": true, "recoveredFrom": "old"}),
+        json!({"state": "interrupted", "owned": false, "reason": "notSaved"}),
+        json!({"state": "failed", "owned": true}),
+    ] {
+        let mut row = continuity_free_session();
+        row["continuity"] = continuity;
+        roundtrip::<Session>(&row, MACHINE_JSON_MAX_BYTES);
+    }
+}
+
+#[test]
+fn malformed_continuity_is_treated_as_absent() {
+    use crate::daemon::protocol::{DaemonSessionDetails, SessionSummaryEntry};
+
+    for continuity in [
+        json!("restored"),
+        json!({"owned": true}),
+        json!({"state": "restored"}),
+        json!({"state": "resurrected", "owned": true}),
+        json!({"state": "restored", "owned": "yes"}),
+    ] {
+        let mut row = continuity_free_session();
+        row["continuity"] = continuity.clone();
+        let wire = serde_json::to_vec(&row).unwrap();
+        let parsed: Session = decode_json(&wire, MACHINE_JSON_MAX_BYTES).expect("the row survives");
+        assert_eq!(parsed.continuity, None, "{continuity}");
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap(),
+            continuity_free_session()
+        );
+
+        let details: DaemonSessionDetails = serde_json::from_value(json!({
+            "sessionId": "s", "workspaceId": null, "worktree": null, "cwd": null,
+            "cols": 80, "rows": 24, "running": true, "startSequence": null, "endSequence": null,
+            "continuity": continuity.clone()
+        }))
+        .expect("the details survive");
+        assert_eq!(details.continuity, None, "{continuity}");
+
+        let summary: SessionSummaryEntry = serde_json::from_value(json!({
+            "sessionId": "s", "cwd": null, "running": true, "daemonEpoch": null,
+            "incarnation": null, "continuity": continuity.clone()
+        }))
+        .expect("the summary survives");
+        assert_eq!(summary.continuity, None, "{continuity}");
+    }
+}
+
+#[test]
+fn details_and_summaries_carry_continuity_only_when_present() {
+    use crate::daemon::protocol::{
+        DaemonSessionDetails, PaneContinuity, PaneContinuityState, SessionSummaryEntry,
+    };
+
+    let continuity = PaneContinuity {
+        state: PaneContinuityState::Restored,
+        owned: true,
+        recovered_from: Some("old".into()),
+        reason: None,
+        awaits_tab_in: None,
+        unclaimed: false,
+        background: false,
+        may_return: None,
+    };
+
+    let older = json!({
+        "sessionId": "s", "workspaceId": null, "worktree": null, "cwd": null,
+        "cols": 80, "rows": 24, "running": true, "startSequence": null, "endSequence": null
+    });
+    let mut details: DaemonSessionDetails = serde_json::from_value(older).unwrap();
+    assert_eq!(details.continuity, None);
+    assert!(serde_json::to_value(&details)
+        .unwrap()
+        .get("continuity")
+        .is_none());
+    details.continuity = Some(continuity.clone());
+    let wire = serde_json::to_value(&details).unwrap();
+    assert_eq!(
+        wire["continuity"],
+        json!({"state": "restored", "owned": true, "recoveredFrom": "old"})
+    );
+    assert_eq!(
+        serde_json::from_value::<DaemonSessionDetails>(wire).unwrap(),
+        details
+    );
+
+    let older = json!({
+        "sessionId": "s", "cwd": null, "running": true, "daemonEpoch": null, "incarnation": null
+    });
+    let mut summary: SessionSummaryEntry = serde_json::from_value(older.clone()).unwrap();
+    assert_eq!(summary.continuity, None);
+    assert_eq!(serde_json::to_value(&summary).unwrap(), older);
+    summary.continuity = Some(continuity);
+    let wire = serde_json::to_value(&summary).unwrap();
+    assert_eq!(
+        serde_json::from_value::<SessionSummaryEntry>(wire).unwrap(),
+        summary
+    );
+}
+
+#[test]
+fn pane_continuity_retry_request_and_replacement_details_wire_shape() {
+    use crate::daemon::protocol::{
+        DaemonRequest, ReplacementSessionDetails, PANE_CONTINUITY_CAPABILITY,
+    };
+
+    assert_eq!(PANE_CONTINUITY_CAPABILITY, "paneContinuityV1");
+    let wire = json!({"type": "retryPaneRestore", "sessionId": "s"});
+    let request: DaemonRequest = serde_json::from_value(wire.clone()).unwrap();
+    assert!(matches!(
+        &request,
+        DaemonRequest::RetryPaneRestore { session_id } if session_id == "s"
+    ));
+    assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+
+    let details = ReplacementSessionDetails {
+        replacement_session_id: "new".into(),
+    };
+    assert_eq!(
+        serde_json::to_value(details).unwrap(),
+        json!({"replacementSessionId": "new"})
+    );
+}

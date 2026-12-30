@@ -31,7 +31,7 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
       libva-dev libdrm-dev libgbm-dev libegl-dev libgl-dev \
       libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev libxcb-xfixes0-dev \
       libx11-dev libxext-dev libxrandr-dev libxfixes-dev libxtst-dev libxi-dev xvfb \
-      libevdev-dev libudev-dev \
+      libevdev-dev libudev-dev libnss3 \
       libavutil-dev libavcodec-dev libavformat-dev libavfilter-dev \
       libswscale-dev libswresample-dev libavdevice-dev \
       fonts-dejavu-core fonts-noto-color-emoji \

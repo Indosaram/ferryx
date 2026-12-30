@@ -2809,7 +2809,12 @@ pub fn create_app_with_options<R: tauri::Runtime>(
             {
                 // Started first: the watchers wait (bounded) for the channel the
                 // call below installs, so no boot ordering can leave them without it.
-                crate::ipc::terminal::start_qa_split_watchers(Arc::clone(&qa_boot_daemon_client));
+                // They spawn Tokio tasks, and the setup hook runs outside the runtime.
+                tauri::async_runtime::block_on(async {
+                    crate::ipc::terminal::start_qa_split_watchers(Arc::clone(
+                        &qa_boot_daemon_client,
+                    ));
+                });
                 crate::ipc::qa_barrier::start_gui_boot_channel(
                     app.handle().clone(),
                     qa_boot_daemon_client,
@@ -3049,6 +3054,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_terminal_resize,
         cmd_terminal_remote_status,
         cmd_terminal_remote_retry,
+        cmd_terminal_retry_pane_restore,
         cmd_terminal_remote_write,
         cmd_terminal_remote_resize,
         cmd_terminal_signal,
@@ -3058,6 +3064,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_terminal_suspend,
         cmd_terminal_resume,
         cmd_terminal_list,
+        cmd_terminal_inventory,
         cmd_terminal_grid_attach,
         cmd_terminal_grid_resize,
         cmd_terminal_grid_detach,
@@ -3128,8 +3135,11 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_project_close_sessions_supported,
         cmd_sync_desktop_sidebar,
         cmd_layout_get,
+        cmd_layout_get_current,
         cmd_layout_put,
         cmd_layout_wait,
+        cmd_workspace_view_get,
+        cmd_workspace_view_put,
         ipc::project_remote::cmd_project_list_remote,
         ipc::project_remote::cmd_project_register_remote,
         ipc::project_remote::cmd_ssh_list_directories,
@@ -3212,6 +3222,8 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_session_save,
         cmd_session_load,
         cmd_session_clear,
+        crate::ipc::session::cmd_session_claim_closed_windows,
+        crate::ipc::session::cmd_session_load_closed_window,
         crate::ipc::session::cmd_session_discard_window,
         crate::ipc::window::cmd_window_new,
         crate::ipc::window::cmd_window_list,
@@ -4584,7 +4596,7 @@ pub const WINDOW_SESSIONS_ORPHANED_EVENT: &str = "window_sessions_orphaned";
 pub struct WindowSessionsOrphanedPayload {
     /// Label of the window that closed.
     pub label: String,
-    /// Backend session ids the closed window owned. They stay alive in the daemon.
+    /// Backend session ids the closed window owned, possibly none. They stay alive in the daemon.
     pub session_ids: Vec<String>,
 }
 
@@ -4633,12 +4645,15 @@ fn handle_app_window_destroyed<R: tauri::Runtime>(window: &tauri::Window<R>) {
         return;
     };
     let session_ids = registry.forget_window(label);
-    if session_ids.is_empty() {
+    // A secondary window's file may still hold panes that own no session yet (restoring, asleep).
+    if session_ids.is_empty() && label == window_registry::PRIMARY_WINDOW_LABEL {
         return;
     }
     let Some(target) = adopting_window(app, label) else {
         return;
     };
+    // Before the event: only the told window takes the file, until it closes itself.
+    crate::ipc::session::assign_window_session(label, target.label());
     let payload = WindowSessionsOrphanedPayload {
         label: label.to_string(),
         session_ids,
@@ -4707,11 +4722,24 @@ mod window_lifecycle_tests {
     }
 
     #[test]
-    fn closing_a_window_without_sessions_emits_nothing() {
+    fn closing_a_window_without_sessions_still_hands_over_a_secondary_windows_file() {
         let (_app, main, secondary) = two_windows();
         let main_events = record(&main);
+        let secondary_events = record(&secondary);
+        handle_window_destroyed(&main.as_ref().window());
+        assert!(secondary_events.try_recv().is_err());
+
         handle_window_destroyed(&secondary.as_ref().window());
-        assert!(main_events.try_recv().is_err());
+        let payload: serde_json::Value = serde_json::from_str(
+            &main_events
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .expect("primary window is told to take over the file"),
+        )
+        .expect("json payload");
+        assert_eq!(
+            payload,
+            serde_json::json!({ "label": "ws-test", "sessionIds": [] })
+        );
     }
 }
 

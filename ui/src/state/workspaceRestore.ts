@@ -9,12 +9,14 @@ import {
   registerSessionSnapshot,
   setSessionSleeping,
 } from "../lib/sessionLifecycle";
-import { getHostBootTimeMs, isTauriRuntime, listTerminalSessions, loadSession } from "../lib/tauri";
+import { describeTerminal, getHostBootTimeMs, isTauriRuntime, listTerminalSessions, loadSession } from "../lib/tauri";
+import { resolveReplacedSessions } from "../lib/localPaneRebind";
+import { withTimeout } from "../lib/withTimeout";
 import { defaultTauriTransport } from "../lib/terminalTransport/tauriTransport";
 import { isTerminalTab, type PersistedWorkspaceSession } from "../lib/types";
 import { switchDebug } from "../lib/switchDebug";
 import { getHmrWorkspaceState } from "./hmrWorkspaceState";
-import { getWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
+import { getWorkspaceSnapshot, setSavedSessionUnread, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
 import type { WorkspaceState } from "./workspaceStore";
 
 function hasAnyTabs(state: WorkspaceState): boolean {
@@ -49,6 +51,17 @@ function subscribeRestoreStatus(listener: () => void) {
 
 export function getWorkspaceRestoreStatus(workspaceId: string): WorkspaceRestoreStatus {
   return restoreStatusByWorkspace.get(workspaceId) ?? "idle";
+}
+
+/**
+ * Whether this window holds none of a workspace's tabs because its saved ones were not read yet: the
+ * start could not read them, or the project was opened while its registration fails or its machine is
+ * offline. The restore keeps a layout that has tabs, so tabs added now would replace the saved ones.
+ */
+export function isWorkspaceUnread(workspaceId: string): boolean {
+  if (getWorkspaceRestoreStatus(workspaceId) === "restored" || preloadedRestoreStateByWorkspace.has(workspaceId)) return false;
+  const here = getWorkspaceSnapshot(workspaceId);
+  return !here || !hasAnyTabs(here);
 }
 
 export function setWorkspaceRestoreStatus(workspaceId: string, status: WorkspaceRestoreStatus): void {
@@ -103,7 +116,7 @@ export type UseWorkspaceRestoreOptions = {
   enabled?: boolean;
 };
 
-export async function defaultListLiveBackendSessionIds(): Promise<Array<{ sessionId: string; daemonEpoch?: string | null; incarnation?: string | null; worktreePath?: string | null; running?: boolean }>> {
+export async function defaultListLiveBackendSessionIds(): Promise<Array<{ sessionId: string; daemonEpoch?: string | null; incarnation?: string | null; worktreePath?: string | null; running?: boolean; continuity?: import("../lib/types").PaneContinuity | null }>> {
   if (isTauriRuntime()) {
     const liveSummaries = await listTerminalSessions();
     return liveSummaries.map((candidate) => ({
@@ -112,6 +125,7 @@ export async function defaultListLiveBackendSessionIds(): Promise<Array<{ sessio
       incarnation: candidate.incarnation ?? null,
       worktreePath: candidate.worktreePath ?? null,
       running: candidate.running ?? true,
+      ...(candidate.continuity ? { continuity: candidate.continuity } : {}),
     }));
   }
   const liveSessions = await defaultTauriTransport.listSessions();
@@ -141,8 +155,11 @@ function activeRestoreSessionIds(state: WorkspaceState): Set<string> {
   return sessionIds;
 }
 
-function prepareDiskRestoredState(workspaceId: string, state: WorkspaceState): WorkspaceState {
-  const policy = loadGeneralSettings().sessionRestorePolicy;
+export function prepareDiskRestoredState(
+  workspaceId: string,
+  state: WorkspaceState,
+  policy = loadGeneralSettings().sessionRestorePolicy,
+): WorkspaceState {
   const activeSessionIds = activeRestoreSessionIds(state);
   const sessions = Object.fromEntries(
     Object.entries(state.sessions).map(([id, session]) => {
@@ -180,6 +197,21 @@ function prepareDiskRestoredState(workspaceId: string, state: WorkspaceState): W
   };
 }
 
+/** How long a closed window's panes wait for one owner's answer. */
+export const OWNER_ANSWER_TIMEOUT_MS = 10_000;
+
+/** One workspace of a saved session, read against what the daemon runs now. */
+export async function readSavedWorkspace(workspaceId: string, saved: PersistedWorkspaceSession): Promise<WorkspaceState | null> {
+  const [live, hostBootMs] = await Promise.all([
+    withTimeout(defaultListLiveBackendSessionIds(), OWNER_ANSWER_TIMEOUT_MS, "daemon session list").catch((error: unknown) => {
+      console.warn("Read a saved workspace without the daemon's sessions:", error);
+      return null;
+    }),
+    Promise.resolve().then(() => getHostBootTimeMs()).catch(() => null),
+  ]);
+  return deserializeWorkspaceState(workspaceId, saved, await resolveReplacedSessions(workspaceId, saved, live, describeTerminal), { hostBootMs });
+}
+
 export async function preloadWorkspaceSnapshots(
   workspaceIds: readonly string[],
   session: PersistedWorkspaceSession | null | (() => Promise<unknown>) = loadSession,
@@ -189,6 +221,8 @@ export async function preloadWorkspaceSnapshots(
 ): Promise<void> {
   switchDebug("workspace.preload.start", { workspaceIds });
   const persistedSession = (typeof session === "function" ? await session() : session) as PersistedWorkspaceSession | null;
+  // Asked again after a failed read, and answered this time.
+  if (typeof session === "function") setSavedSessionUnread(false);
   if (!persistedSession) {
     switchDebug("workspace.preload.empty", { workspaceIds });
     for (const workspaceId of workspaceIds) {
@@ -215,11 +249,14 @@ export async function preloadWorkspaceSnapshots(
         : typeof liveBackendIds,
   });
 
-  for (const workspaceId of workspaceIds) {
+  // Asked for every workspace at once: a silent daemon costs startup one deadline, not one each.
+  const inventories = await Promise.all(workspaceIds.map((workspaceId) =>
+    resolveReplacedSessions(workspaceId, persistedSession, liveBackendIds, describeTerminal)));
+  for (const [index, workspaceId] of workspaceIds.entries()) {
     const restoredState = deserializeWorkspaceState(
       workspaceId,
       persistedSession,
-      liveBackendIds,
+      inventories[index],
       { hostBootMs },
     );
     if (!restoredState) {
@@ -374,7 +411,9 @@ export function useWorkspaceRestore({
               : typeof liveBackendIds,
         });
 
-        const restoredState = deserializeWorkspaceState(workspaceId, session, liveBackendIds, { hostBootMs });
+        const inventory = await resolveReplacedSessions(workspaceId, session, liveBackendIds, describeTerminal);
+        if (cancelled) return;
+        const restoredState = deserializeWorkspaceState(workspaceId, session, inventory, { hostBootMs });
         if (cancelled) return;
 
         const hasRestoredTabs =

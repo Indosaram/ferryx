@@ -214,7 +214,7 @@ async fn session_id_resolves_the_live_local_terminal_cwd() {
         "resolved {resolved} should sit in the live session cwd"
     );
 
-    cmd_terminal_close(client_state.clone(), spawned.session_id.clone())
+    cmd_terminal_close(client_state.clone(), spawned.session_id.clone(), None)
         .await
         .expect("close terminal");
     attachment.stream_task.abort();

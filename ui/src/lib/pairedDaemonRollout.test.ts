@@ -32,9 +32,10 @@ it.each([
   await expect(f.adapter.directories()).resolves.toMatchObject({ path: "/" });
   f.peer(peer);
   await expect(f.adapter.capabilities()).rejects.toMatchObject({ code });
-  const count = f.invoke.mock.calls.length;
-  await expect(f.adapter.directories()).rejects.toMatchObject({ code: "UNSUPPORTED_CAPABILITY" });
-  expect(f.invoke).toHaveBeenCalledTimes(count);
+  const dispatched = () => f.invoke.mock.calls.filter(([, { request }]) => request.operation.kind === "directories").length;
+  const count = dispatched();
+  await expect(f.adapter.directories()).rejects.toMatchObject({ code });
+  expect(dispatched()).toBe(count);
   expect(f.adapter.context.hostId).toBe(f.host.hostId);
   expect(f.store.getState().hosts[f.host.hostId].grantScope).toBe("machine");
 });

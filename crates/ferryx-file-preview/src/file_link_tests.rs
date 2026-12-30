@@ -30,6 +30,7 @@ fn details(workspace_id: Option<&str>, cwd: Option<&str>) -> DaemonSessionDetail
         generation: None,
         stream_attachments: None,
         target_epoch: None,
+        continuity: None,
     }
 }
 

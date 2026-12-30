@@ -10,6 +10,22 @@ pub(super) fn daemon_error(message: impl ToString) -> DaemonResponse {
     }
 }
 
+fn machine_service_unavailable() -> DaemonResponse {
+    DaemonResponse::Error {
+        message: "MACHINE_SERVICE_UNAVAILABLE".into(),
+        code: Some("MACHINE_SERVICE_UNAVAILABLE".into()),
+        details: Some(serde_json::json!({ "retryable": true })),
+    }
+}
+
+/// `None`: what the document's owner holds is unknown for now.
+fn layout_answer(layout: Option<crate::remote::machine_protocol::SharedLayout>) -> DaemonResponse {
+    match layout {
+        Some(layout) => DaemonResponse::LayoutOk { layout },
+        None => machine_service_unavailable(),
+    }
+}
+
 pub(super) fn daemon_session_not_found(session_id: &str, source: &'static str) -> DaemonResponse {
     DaemonResponse::Error {
         message: format!("Session '{session_id}' not found"),
@@ -338,6 +354,7 @@ impl DaemonServer {
                             // A layout long-poll parks for up to 25 s; it must not pin a
                             // retiring daemon that long.
                             | Ok(DaemonRequest::LayoutGet { .. })
+                            | Ok(DaemonRequest::WorkspaceViewGet { .. })
                             | Ok(DaemonRequest::SubscribeRemoteEvents { .. })
                             | Ok(DaemonRequest::SubscribeDag { .. })
                             | Ok(DaemonRequest::PairedExecAttach { .. })
@@ -847,12 +864,18 @@ impl DaemonServer {
                     self.tunnel_dispatch.forget_host(request, is_local).await
                 }
                 Ok(DaemonRequest::SshPassword { host, password }) => {
+                    let new_password_for = password.is_some().then(|| host.id.clone());
                     let result = ferryx_foundation::blocking::run_blocking(move || match password {
                         Some(password) => crate::ssh::password::set(&host, password),
                         None => crate::ssh::password::clear(&host),
                     }).await;
                     match result {
-                        Ok(()) => DaemonResponse::Pong,
+                        Ok(()) => {
+                            if let Some(host_id) = new_password_for {
+                                self.session_service.forget_failed_ssh_logins(&host_id);
+                            }
+                            DaemonResponse::Pong
+                        }
                         Err(error) => DaemonResponse::WorktreeError { error },
                     }
                 }
@@ -926,11 +949,11 @@ impl DaemonServer {
                         let result = match operation.as_str() {
                             "write" => match generation {
                                 Some(generation) => remote.transport_qa_write(&session_id, generation, data).await,
-                                None => Err(crate::terminal::remote::RemoteFailure { kind: crate::terminal::remote::RemoteFailureKind::Protocol, message: "write requires generation".into() }),
+                                None => Err(crate::terminal::remote::RemoteFailure::new(crate::terminal::remote::RemoteFailureKind::Protocol, "write requires generation")),
                             },
                             "close" => remote.transport_qa_close(&session_id).await,
                             "recover" => remote.transport_qa_recover(&session_id),
-                            _ => Err(crate::terminal::remote::RemoteFailure { kind: crate::terminal::remote::RemoteFailureKind::Protocol, message: "unsupported QA owner mutation".into() }),
+                            _ => Err(crate::terminal::remote::RemoteFailure::new(crate::terminal::remote::RemoteFailureKind::Protocol, "unsupported QA owner mutation")),
                         };
                         match result {
                             Ok(()) => match remote.details(&session_id) {
@@ -1015,6 +1038,21 @@ impl DaemonServer {
                         Err(message) => daemon_error(message),
                     }
                 }
+                Ok(DaemonRequest::RetryPaneRestore { session_id }) => {
+                    match self.session_service.retry_pane_restore(&session_id).await {
+                        Ok(()) => DaemonResponse::RetryPaneRestoreOk,
+                        Err(refused) => DaemonResponse::Error {
+                            message: refused.code.clone(),
+                            code: Some(refused.code),
+                            details: refused.survivor.map(|(pid, command)| {
+                                serde_json::json!({
+                                    "survivorPid": pid,
+                                    "survivorCommand": command,
+                                })
+                            }),
+                        },
+                    }
+                }
                 Ok(DaemonRequest::RetryRemoteSession { session_id })
                     if crate::terminal::paired_runtime::Runtime::owns(&session_id) =>
                 {
@@ -1047,8 +1085,6 @@ impl DaemonServer {
                 Ok(DaemonRequest::RemoteWrite { session_id, generation, data }) if self.serves_paired_here(&session_id) => {
                     // Raw input: marked before it is written, so no supervisor delivery claims its turn.
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id, &data);
-                    // Input may start or end a program: the foreground observer looks at this pane.
-                    self.terminal_service.output_hub().touch_activity(&session_id);
                     match self.terminal_service.write_input_operation(&session_id, generation, data) {
                         Ok(op) => match op.await {
                             Ok(()) => if qa_hold_write_ack(&session_id, &mut reader).await { DaemonResponse::WriteOk } else { break },
@@ -1066,8 +1102,6 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::RemoteWrite { session_id, generation, data }) => {
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id, &data);
-                    // Input may start or end a program: the foreground observer looks at this pane.
-                    self.terminal_service.output_hub().touch_activity(&session_id);
                     match (!self.terminal_service.remote().contains(&session_id))
                         .then(|| self.session_service.router().find_legacy_peer_for_session(&session_id))
                         .flatten()
@@ -1128,11 +1162,9 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::SyncDesktopLocalProjects { projects }) => {
-                    let service = Arc::clone(&self.session_service.workspace_service);
-                    match ferryx_foundation::blocking::run_blocking(move || service.sync_desktop_local_projects(projects)
-                        .map_err(ferryx_foundation::ipc_error::IpcError::internal)).await {
+                    match Box::pin(self.session_service.sync_desktop_local_projects(projects)).await {
                         Ok(()) => DaemonResponse::RegisterWorkspaceOk,
-                        Err(error) => daemon_error(error.to_string()),
+                        Err(error) => daemon_error(error),
                     }
                 }
                 Ok(DaemonRequest::ListCatalogProjects) => {
@@ -1159,12 +1191,20 @@ impl DaemonServer {
                     workspace_id,
                     repo_root,
                 }) => {
-                    let service = Arc::clone(&self.session_service.workspace_service);
-                    let registered = ferryx_foundation::blocking::run_blocking(move || service.register(&workspace_id, &repo_root)
-                        .map_err(ferryx_foundation::ipc_error::IpcError::internal)).await;
-                    match registered {
-                        Ok(()) => DaemonResponse::RegisterWorkspaceOk,
-                        Err(e) => daemon_error(e.to_string()),
+                    if Box::pin(self.session_service.removal_pending(&workspace_id)).await {
+                        DaemonResponse::Error {
+                            message: "The earlier removal of this project is not finished".into(),
+                            code: Some("MACHINE_SERVICE_UNAVAILABLE".into()),
+                            details: Some(serde_json::json!({ "retryable": true })),
+                        }
+                    } else {
+                        let service = Arc::clone(&self.session_service.workspace_service);
+                        let registered = ferryx_foundation::blocking::run_blocking(move || service.register(&workspace_id, &repo_root)
+                            .map_err(ferryx_foundation::ipc_error::IpcError::internal)).await;
+                        match registered {
+                            Ok(()) => DaemonResponse::RegisterWorkspaceOk,
+                            Err(e) => daemon_error(e.to_string()),
+                        }
                     }
                 },
                 Ok(DaemonRequest::UnregisterWorkspace { workspace_id }) => {
@@ -1184,42 +1224,99 @@ impl DaemonServer {
                     }
                 }
                 // A long-poll holds no retirement guard (it parks up to 25 s) and asks the
-                // service directly; the layout store is in-memory only.
+                // service directly; a read takes the last committed snapshot.
                 Ok(DaemonRequest::LayoutGet {
                     workspace_id,
                     worktree_key,
                     after_revision,
+                    pending_leaves,
+                    must_be_current,
                 }) => match after_revision {
-                    Some(after) => DaemonResponse::LayoutOk {
-                        layout: self
-                            .session_service
-                            .wait_layout_for(
-                                &workspace_id,
-                                worktree_key.as_deref(),
-                                after,
-                                crate::daemon::session_service::LAYOUT_LONG_POLL_TIMEOUT,
-                            )
-                            .await,
-                    },
-                    None => DaemonResponse::LayoutOk {
-                        layout: self
-                            .session_service
-                            .layout_for(&workspace_id, worktree_key.as_deref()),
-                    },
+                    Some(after) => layout_answer(
+                        Box::pin(self.session_service.await_layout(
+                            &workspace_id,
+                            worktree_key.as_deref(),
+                            after,
+                            &pending_leaves,
+                            crate::daemon::session_service::LAYOUT_LONG_POLL_TIMEOUT,
+                        ))
+                        .await,
+                    ),
+                    None if must_be_current => layout_answer(
+                        Box::pin(
+                            self.session_service
+                                .read_current_layout(&workspace_id, worktree_key.as_deref()),
+                        )
+                        .await,
+                    ),
+                    None => layout_answer(
+                        Box::pin(
+                            self.session_service
+                                .read_layout(&workspace_id, worktree_key.as_deref()),
+                        )
+                        .await,
+                    ),
                 },
                 Ok(DaemonRequest::LayoutPut {
                     workspace_id,
                     worktree_key,
                     base_revision,
                     tabs,
-                }) => match self.session_service.put_layout_for(
+                }) => match Box::pin(self.session_service.write_layout(
                     &workspace_id,
                     worktree_key.as_deref(),
                     base_revision,
                     tabs,
-                ) {
+                ))
+                .await
+                {
                     Ok(layout) => DaemonResponse::LayoutOk { layout },
-                    Err(layout) => DaemonResponse::LayoutConflict { layout },
+                    Err(LayoutPutError::Conflict(layout)) => {
+                        DaemonResponse::LayoutConflict { layout }
+                    }
+                    Err(LayoutPutError::Unavailable) => machine_service_unavailable(),
+                },
+                Ok(DaemonRequest::WorkspaceViewGet {
+                    workspace_id,
+                    after_revision,
+                }) => {
+                    let view = match after_revision {
+                        Some(after) => {
+                            self.session_service
+                                .await_view(
+                                    &workspace_id,
+                                    after,
+                                    crate::daemon::session_service::LAYOUT_LONG_POLL_TIMEOUT,
+                                )
+                                .await
+                        }
+                        None => self.session_service.read_view(&workspace_id).await,
+                    };
+                    match view {
+                        Some(view) => DaemonResponse::WorkspaceViewOk { view },
+                        None => machine_service_unavailable(),
+                    }
+                }
+                Ok(DaemonRequest::WorkspaceViewPut {
+                    workspace_id,
+                    base_revision,
+                    worktree_order,
+                    read,
+                }) => match self
+                    .session_service
+                    .write_view(&workspace_id, base_revision, worktree_order, read)
+                    .await
+                {
+                    Ok(view) => DaemonResponse::WorkspaceViewOk { view },
+                    Err(ViewPutError::Conflict(view)) => {
+                        DaemonResponse::WorkspaceViewConflict { view }
+                    }
+                    Err(ViewPutError::Invalid) => DaemonResponse::Error {
+                        message: "INVALID_REQUEST".into(),
+                        code: Some("INVALID_REQUEST".into()),
+                        details: None,
+                    },
+                    Err(ViewPutError::Unavailable) => machine_service_unavailable(),
                 },
                 Ok(DaemonRequest::Spawn {
                     client_request_id,
@@ -1287,6 +1384,26 @@ impl DaemonServer {
                             provider_id,
                             existing_session_id,
                         },
+                        Err(error @ SpawnError::AgentSurvived { .. }) => {
+                            let message = error.to_string();
+                            let SpawnError::AgentSurvived { continued, existing_session_id, pid, command } = error else {
+                                unreachable!("matched above")
+                            };
+                            let code = if continued {
+                                "AGENT_CONTINUE_CONFLICT".to_string()
+                            } else {
+                                ferryx_foundation::ipc_error::IpcErrorCode::AgentSessionConflict.to_string()
+                            };
+                            DaemonResponse::Error {
+                                message,
+                                code: Some(code),
+                                details: Some(serde_json::json!({
+                                    "existingSessionId": existing_session_id,
+                                    "survivorPid": pid,
+                                    "survivorCommand": command,
+                                })),
+                            }
+                        }
                         Err(SpawnError::InvalidAgentResume(message)) => {
                             DaemonResponse::AgentResumeInvalid { message }
                         }
@@ -1453,8 +1570,6 @@ impl DaemonServer {
                         crate::remote::server::agent_control_service::error_response(err)
                     } else {
                         crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id, &data);
-                        // Input may start or end a program: the foreground observer looks at this pane.
-                        self.terminal_service.output_hub().touch_activity(&session_id);
                         // The draft tracker reads the exact bytes once they went through.
                         let observed = data.clone();
                         let typed = crate::hub_runtime::panel_autonomy::typed_answer_of(&session_id, &data);
@@ -1500,8 +1615,6 @@ impl DaemonServer {
                         crate::remote::server::agent_control_service::error_response(err)
                     } else {
                         crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id, &data);
-                        // Input may start or end a program: the foreground observer looks at this pane.
-                        self.terminal_service.output_hub().touch_activity(&session_id);
                         // The draft tracker reads the exact bytes once they went through.
                         let observed = data.clone();
                         // The owner's digit on a tracked prompt is learned once it went through.
@@ -1555,8 +1668,6 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::PasteWrite { session_id, paste_id, data, final_chunk }) => {
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id, b"");
-                    // Input may start or end a program: the foreground observer looks at this pane.
-                    self.terminal_service.output_hub().touch_activity(&session_id);
                     // The draft tracker reads the exact bytes once they went through.
                     let observed = data.clone();
                     let served_here = self.serves_paired_here(&session_id);
@@ -1648,36 +1759,84 @@ impl DaemonServer {
                         daemon_session_not_found(&session_id, "daemon_signal")
                     }
                 }
-                Ok(DaemonRequest::Close { session_id, purpose }) => {
+                Ok(DaemonRequest::Close {
+                    session_id,
+                    purpose,
+                    remove_panes,
+                }) => {
+                    // A replaced id closes the pane that stands for it now.
+                    let requested = session_id;
+                    let session_id = self.session_service.close_pane_id(&requested).await;
                     self.stream_attachments.clear_session(&session_id);
                     #[cfg(feature = "local-split-qa")]
                     let tok = crate::daemon::qa_producers::record_daemon_mutation_ingress(&session_id, "close", b"close");
-                    if self.session_router.is_local_session(&session_id) {
-                        match self.handle_close_for(&session_id, purpose).await {
+                    let pending = self.session_service.close_pending_pane(&session_id).await;
+                    let response = if let Some(closed) = pending {
+                        match closed {
+                            Ok(()) => DaemonResponse::CloseOk,
+                            Err(code) => daemon_error(format!("REMOTE_CLOSE_FAILED: {code}")),
+                        }
+                    } else if self.session_router.is_local_session(&session_id) {
+                        match self.session_service.close_for(&session_id, purpose, remove_panes).await {
                             Ok(()) => {
                                 #[cfg(feature = "local-split-qa")]
                                 crate::daemon::qa_producers::record_daemon_mutation_delivery(&session_id, "close", &tok);
                                 DaemonResponse::CloseOk
+                            }
+                            // A user close of a pane with no process is still recorded, so
+                            // its leaves can go.
+                            Err(crate::terminal::PtyError::SessionNotFound(_)) if remove_panes => {
+                                match self.session_service.close_absent_pane(&session_id, remove_panes).await {
+                                    Ok(()) => DaemonResponse::CloseOk,
+                                    Err(error) => daemon_error(error),
+                                }
                             }
                             Err(crate::terminal::PtyError::SessionNotFound(_)) => daemon_session_not_found(&session_id, "daemon_close"),
                             Err(e) => daemon_error(e),
                         }
                     } else if let Some(peer) = self.session_router.find_legacy_peer_for_session(&session_id) {
-                        match peer.close(&session_id).await {
+                        let records = &self.session_service.pane_records;
+                        let id = session_id.clone();
+                        let close = async move { peer.close(&id).await };
+                        match records
+                            .closing(&session_id, close, |closed| closed.is_err())
+                            .await
+                        {
+                            Ok(closed) => {
+                                match closed {
+                                    Ok(()) => {
+                                        #[cfg(feature = "local-split-qa")]
+                                        crate::daemon::qa_producers::record_daemon_mutation_delivery(&session_id, "close", &tok);
+                                        self.agent_states.remove(&session_id);
+                                        DaemonResponse::CloseOk
+                                    }
+                                    Err(message) => daemon_error(message),
+                                }
+                            }
+                            Err(error) => daemon_error(format!("PANE_CLOSE_NOT_SAVED: {error}")),
+                        }
+                    } else {
+                        // Idempotent close: closing an already closed or non-existent session is a
+                        // success. A pane with no process still has its close recorded.
+                        match self.session_service.close_absent_pane(&session_id, remove_panes).await {
                             Ok(()) => {
                                 #[cfg(feature = "local-split-qa")]
                                 crate::daemon::qa_producers::record_daemon_mutation_delivery(&session_id, "close", &tok);
-                                self.agent_states.remove(&session_id);
                                 DaemonResponse::CloseOk
                             }
-                            Err(message) => daemon_error(message),
+                            Err(error) => daemon_error(error),
                         }
-                    } else {
-                        // Idempotent close: closing an already closed or non-existent session is a success.
-                        #[cfg(feature = "local-split-qa")]
-                        crate::daemon::qa_producers::record_daemon_mutation_delivery(&session_id, "close", &tok);
-                        DaemonResponse::CloseOk
+                    };
+                    // A paired session's leaves stay stored until its owner answers.
+                    if remove_panes
+                        && matches!(response, DaemonResponse::CloseOk)
+                        && !crate::terminal::paired_runtime::Runtime::owns(&session_id)
+                    {
+                        self.session_service
+                            .remove_panes_of(vec![requested, session_id])
+                            .await;
                     }
+                    response
                 }
                 Ok(DaemonRequest::Hibernate { session_id }) => {
                     if self.session_router.is_local_session(&session_id) {
@@ -1715,7 +1874,8 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::ListSessions) => {
-                    let sessions = self.session_router.list_sessions().await;
+                    let mut sessions = self.session_router.list_sessions().await;
+                    self.session_service.hide_closing_sessions(&mut sessions).await;
                     DaemonResponse::ListSessionsOk {
                         epoch: self.epoch,
                         sessions,
@@ -1723,10 +1883,16 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::ListSessionSummaries) => {
                     use futures_util::stream::{self, StreamExt};
-                    let sessions = stream::iter(self.session_router.list_sessions().await)
+                    // Until the earlier panes have been looked at, an absent one proves nothing. Read
+                    // before the rows: a plan that ends meanwhile adds panes these rows lack.
+                    let unplanned = self.session_service.recovery_unplanned();
+                    let mut listed = self.session_router.list_sessions().await;
+                    self.session_service.hide_closing_sessions(&mut listed).await;
+                    // A session that cannot be described is named, not dropped.
+                    let described: Vec<_> = stream::iter(listed)
                         .map(|session_id| async move {
                             if self.handover_manager.session_not_owned(&session_id) {
-                                return None;
+                                return Err(session_id);
                             }
                             let legacy_guard = if self.session_router.find_legacy_peer_for_session(&session_id).is_some() {
                                 Some(self.session_router.recovery_lock.lock().await)
@@ -1736,11 +1902,11 @@ impl DaemonServer {
                             } else {
                                 self.session_service.recover_retained_session(&session_id, &self.paired_hosts).await
                             };
-                            if recovery.is_err() { return None; }
+                            if recovery.is_err() { return Err(session_id); }
                             match self.describe_session_identity(&session_id).await {
                                 DaemonResponse::DescribeSessionOk { session, daemon_epoch } => {
                                     let role_pane = self.session_service.role_pane(&session_id);
-                                    Some(crate::daemon::protocol::SessionSummaryEntry {
+                                    Ok(crate::daemon::protocol::SessionSummaryEntry {
                                         session_id,
                                         cwd: session.cwd,
                                         running: session.running,
@@ -1748,16 +1914,51 @@ impl DaemonServer {
                                         incarnation: session.incarnation,
                                         target_epoch: session.target_epoch,
                                         role_pane,
+                                        continuity: session.continuity,
                                     })
                                 }
-                                _ => None,
+                                _ => Err(session_id),
                             }
                         })
                         .buffered(8)
-                        .filter_map(std::future::ready)
                         .collect()
                         .await;
-                    DaemonResponse::ListSessionSummariesOk { epoch: self.epoch, sessions }
+                    let mut sessions = Vec::with_capacity(described.len());
+                    let mut skipped = Vec::new();
+                    for answer in described {
+                        match answer {
+                            Ok(entry) => sessions.push(entry),
+                            Err(session_id) => skipped.push(session_id),
+                        }
+                    }
+                    // Panes without a process are still panes of this daemon.
+                    for session_id in self.session_service.processless_ids() {
+                        if sessions.iter().any(|entry| entry.session_id == session_id) {
+                            continue;
+                        }
+                        if let Some(DaemonResponse::DescribeSessionOk { session, daemon_epoch }) = self
+                            .session_service
+                            .describe_processless(&session_id, self.epoch)
+                        {
+                            sessions.push(crate::daemon::protocol::SessionSummaryEntry {
+                                session_id,
+                                cwd: session.cwd,
+                                running: false,
+                                daemon_epoch,
+                                incarnation: None,
+                                target_epoch: None,
+                                role_pane: self.session_service.role_pane(&session_id),
+                                continuity: session.continuity,
+                            });
+                        }
+                    }
+                    skipped.retain(|id| !sessions.iter().any(|entry| &entry.session_id == id));
+                    let completeness = if skipped.is_empty() && !unplanned {
+                        crate::remote::machine_protocol::Completeness::Complete
+                    } else {
+                        crate::remote::machine_protocol::Completeness::Partial
+                    };
+                    DaemonResponse::ListSessionSummariesOk { epoch: self.epoch, completeness, sessions }
                 }
                 Ok(DaemonRequest::DescribeLiveSessions) => {
                     let service = Arc::clone(&self.terminal_service);
@@ -1928,7 +2129,10 @@ impl DaemonServer {
                             return;
                         }
                     } else {
-                        daemon_session_not_found(&session_id, "daemon_attach")
+                        self.session_service.name_replacement(
+                            daemon_session_not_found(&session_id, "daemon_attach"),
+                            &session_id,
+                        )
                     }
                 }
                 Ok(DaemonRequest::SaveSession { session }) => {
@@ -2006,7 +2210,7 @@ impl DaemonServer {
                         Err(e) => daemon_error(e),
                     }
                 }
-                Ok(DaemonRequest::PairedTerminalReattach { descriptor }) => {
+                Ok(DaemonRequest::PairedTerminalReattach { descriptor, workspace_id }) => {
                     // A replacement proxy re-asserts the size this desktop last gave the pane.
                     let geometry = crate::remote::machine_protocol::proxy_backend_id(&descriptor.host_id, &descriptor.target)
                         .ok()
@@ -2014,7 +2218,16 @@ impl DaemonServer {
                     let result = self.terminal_service.paired().get_or_rearm(
                         descriptor, self.terminal_service.output_hub().clone(), self.paired_hosts.clone(), geometry,
                     );
-                    match result {
+                    let recorded = match (&result, workspace_id) {
+                        (Ok((session_id, _)), Some(workspace_id)) if crate::ssh::projects::is_remote(&workspace_id) => {
+                            self.record_target_pane(session_id, &workspace_id).await.map_err(|error| {
+                                tracing::warn!(%session_id, message = %error.message, "Could not record a reattached SSH pane");
+                                crate::paired_host::client::ClientError::local("PAIRED_DESCRIPTOR_STORE_UNAVAILABLE")
+                            })
+                        }
+                        _ => Ok(()),
+                    };
+                    match recorded.and(result) {
                         Ok((session_id, generation)) => DaemonResponse::PairedTerminalReattachOk { session_id, generation },
                         Err(error) => DaemonResponse::PairedHostOperationError { error },
                     }
@@ -2039,8 +2252,8 @@ impl DaemonServer {
                         Err(message) => daemon_error(message),
                     }
                 }
-                Ok(DaemonRequest::RetryPairedSession { backend_session_id, daemon_epoch, incarnation }) => {
-                    match Box::pin(self.retry_owned_paired_session(&backend_session_id, &daemon_epoch, &incarnation)).await {
+                Ok(DaemonRequest::RetryPairedSession { backend_session_id, daemon_epoch, incarnation, takeover }) => {
+                    match Box::pin(self.retry_owned_paired_session(&backend_session_id, &daemon_epoch, &incarnation, takeover)).await {
                         Ok(result) => DaemonResponse::RetryPairedSessionResult {
                             admitted: result.admitted,
                             owner_unavailable: result.owner_unavailable,
@@ -2169,7 +2382,7 @@ impl DaemonServer {
                     if !active_transport_qa_profile() {
                         daemon_error("QA_ISOLATION_REQUIRED")
                     } else {
-                        match self.terminal_service.paired().retry_owned(&backend_session_id, &daemon_epoch, &incarnation).await {
+                        match self.terminal_service.paired().retry_owned(&backend_session_id, &daemon_epoch, &incarnation, false).await {
                             Ok(result) => DaemonResponse::QaPairedOwnerRetryOk { result },
                             Err(code) => daemon_error(code),
                         }
@@ -2243,10 +2456,12 @@ impl DaemonServer {
                     let descriptor = self.terminal_service.paired().descriptor(&session_id);
                     DaemonResponse::PairedTerminalDescriptorOk { descriptor }
                 }
-                Ok(DaemonRequest::PairedHostOperation { request }) => match crate::paired_host::client::MachineClient::new().execute(&self.paired_hosts, request).await {
-                    Ok(response) => DaemonResponse::PairedHostOperationOk { response },
-                    Err(error) => DaemonResponse::PairedHostOperationError { error },
-                },
+                Ok(DaemonRequest::PairedHostOperation { request }) => {
+                    match self.session_service.paired_operation(&self.paired_hosts, request).await {
+                        Ok(response) => DaemonResponse::PairedHostOperationOk { response },
+                        Err(error) => DaemonResponse::PairedHostOperationError { error },
+                    }
+                }
                 Ok(DaemonRequest::PairedExecAttach { host_id, generation }) => {
                     match crate::paired_host::client::MachineClient::new()
                         .attach_exec(&self.paired_hosts, host_id, generation)

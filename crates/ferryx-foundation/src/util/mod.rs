@@ -699,11 +699,23 @@ pub fn process_start_time(pid: u32) -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 pub fn process_start_time(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    start_time_in_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// `None` for a process that ended and was not reaped, which can last for ever where pid 1 reaps
+/// nothing (a container without an init). Darwin and Windows report none for it either.
+#[cfg(target_os = "linux")]
+fn start_time_in_stat(stat: &str) -> Option<u64> {
     // The command name may contain spaces and parentheses; fields resume after the last ')'.
-    let after_name = &stat[stat.rfind(')')? + 1..];
-    // after_name starts at field 3 (state); starttime is field 22.
-    after_name.split_whitespace().nth(19)?.parse().ok()
+    let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
+    let ended = matches!(fields.next()?, "Z" | "X" | "x");
+    // num_threads is field 20, starttime field 22. A process whose first thread ended reads as a
+    // zombie too while its other threads still run.
+    let threads: u32 = fields.nth(16)?.parse().ok()?;
+    if ended && threads <= 1 {
+        return None;
+    }
+    fields.nth(1)?.parse().ok()
 }
 
 #[cfg(windows)]
@@ -909,6 +921,44 @@ pub fn legacy_safe_drop_file_name(upload_id: &str, file_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_ended_process_nobody_reaped_has_no_start_time() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "read _"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(process_start_time(child.id()).is_some());
+        drop(child.stdin.take());
+        // SAFETY: a zeroed siginfo_t is valid; WNOWAIT leaves the child unreaped.
+        let waited = unsafe {
+            let mut info = std::mem::zeroed::<libc::siginfo_t>();
+            libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(waited, 0);
+        assert_eq!(process_start_time(child.id()), None);
+        child.wait().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_whose_first_thread_ended_still_has_its_start_time() {
+        let stat = |state: &str, threads: u32| {
+            start_time_in_stat(&format!(
+                "7 (a) b) {state} 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 4242 0 0"
+            ))
+        };
+        assert_eq!(stat("S", 1), Some(4242));
+        assert_eq!(stat("Z", 2), Some(4242));
+        assert_eq!(stat("Z", 1), None);
+    }
 
     #[cfg(windows)]
     #[test]

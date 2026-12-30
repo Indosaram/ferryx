@@ -58,6 +58,21 @@ export function isPairedProxySessionId(backendSessionId: string | null | undefin
 }
 
 /**
+ * Whether a pane of an SSH document only names a session on its machine that this computer's daemon
+ * has not attached to. The daemon keeps no session under such an id, so not knowing it says nothing
+ * about the terminal.
+ */
+export function isPendingSshSessionId(backendSessionId: string | null | undefined): boolean {
+  return backendSessionId?.startsWith("ssh-pending:") === true;
+}
+
+/** The machine's own id in an `ssh-pending:<length of host id>:<host id><session id>`. */
+export function pendingSshOwnerSessionId(backendSessionId: string): string | null {
+  const prefix = /^ssh-pending:(\d+):/.exec(backendSessionId);
+  return prefix && (backendSessionId.slice(prefix[0].length + Number(prefix[1])) || null);
+}
+
+/**
  * The per-pane chat rule. A pane in a local project always serves chat. A pane in a remote project
  * serves it only when this computer's daemon proxies it to the machine that owns it.
  */
@@ -282,7 +297,61 @@ export type WorktreeDeleteServices = {
   deleteDestructive: (worktree: Worktree) => Promise<void>;
 };
 
-export function createRemoteWorktreeDeleteServices(workspaceId: string): WorktreeDeleteServices {
+/** The owner's daemon releases its lock just after the pane's process ended. */
+const LOCK_RELEASE_ATTEMPTS = 10;
+const LOCK_RELEASE_DELAY_MS = 500;
+
+type LockRefusal = { code: "WORKTREE_LOCKED"; details: { sessionHeld: true; lockHolder?: string | null } };
+
+function heldBySession(cause: unknown): cause is LockRefusal {
+  const error = cause as { code?: string; details?: { sessionHeld?: boolean } } | null;
+  return error?.code === "WORKTREE_LOCKED" && error.details?.sessionHeld === true;
+}
+
+/** A session this window cannot end holds the lock; the owner's session list is not known here. */
+function heldElsewhere(cause: unknown) {
+  return {
+    ...(cause as object),
+    message: "Another desktop or window still uses this worktree. Close its panes there, then try again.",
+  };
+}
+
+/**
+ * `endPanes` ends this window's panes in the worktree and answers whether that can release the lock
+ * of `lockHolder`, the owner's session git named. It closes nothing when it cannot.
+ */
+export function createRemoteWorktreeDeleteServices(
+  workspaceId: string,
+  endPanes?: (worktree: Worktree, lockHolder?: string | null) => Promise<boolean>,
+): WorktreeDeleteServices {
+  const remove = async (worktree: Worktree, force: boolean) => {
+    const attempt = () => deleteRemoteWorktree({ workspaceId, path: worktree.path, force });
+    try {
+      return await attempt();
+    } catch (cause) {
+      if (!endPanes || !heldBySession(cause)) throw cause;
+      if (!force) {
+        // Git names the lock before the changes: a deletion it would still refuse ends no pane.
+        const preview = await invoke<BranchDeletionPreview>("cmd_ssh_preview_remote_worktree_delete", {
+          workspaceId,
+          path: worktree.path,
+        });
+        if (preview.dirtyState.isDirty) {
+          throw { code: "DIRTY_WORKTREE", message: "The worktree contains modified or untracked files" };
+        }
+      }
+      if (!(await endPanes(worktree, cause.details.lockHolder))) throw heldElsewhere(cause);
+    }
+    for (let left = LOCK_RELEASE_ATTEMPTS; ; left -= 1) {
+      try {
+        return await attempt();
+      } catch (cause) {
+        if (!heldBySession(cause)) throw cause;
+        if (left <= 1) throw heldElsewhere(cause);
+        await new Promise((resolve) => setTimeout(resolve, LOCK_RELEASE_DELAY_MS));
+      }
+    }
+  };
   return {
     // The remote host owns the truth: dirty files, upstream, and HEAD-merge state come from
     // real Git state on that machine. Never fabricate a clean/merged preview here — a guessed
@@ -296,20 +365,8 @@ export function createRemoteWorktreeDeleteServices(workspaceId: string): Worktre
         path: worktree.path,
       });
     },
-    deleteSafe: async (worktree) => {
-      await deleteRemoteWorktree({
-        workspaceId,
-        path: worktree.path,
-        force: false,
-      });
-    },
-    deleteDestructive: async (worktree) => {
-      await deleteRemoteWorktree({
-        workspaceId,
-        path: worktree.path,
-        force: true,
-      });
-    },
+    deleteSafe: (worktree) => remove(worktree, false),
+    deleteDestructive: (worktree) => remove(worktree, true),
   };
 }
 

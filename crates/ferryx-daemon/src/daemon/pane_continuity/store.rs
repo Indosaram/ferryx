@@ -1,0 +1,691 @@
+//! The continuity files kept beside `remote_sessions.json`: the shared pane layouts, one record
+//! per daemon-owned pane and one view document (worktree order, pane marks) per workspace.
+//!
+//! Each file has one writer at a time. An update changes a copy of the last committed state,
+//! replaces the file atomically and only then publishes the copy, so memory never gets ahead of
+//! disk and updates land on disk in the order they land in memory. Readers take the published
+//! snapshot and never wait on disk I/O.
+//!
+//! A handover commit closes the store (see [`PaneContinuityStore::set_writes_closed`]), so a
+//! daemon that gave up its lock files never writes again.
+//!
+//! Fields a newer daemon added are ignored on load and dropped by the next write. A file that
+//! cannot be read, does not decode or names another schema version is set aside as
+//! `<name>.corrupt-<ms>` and read as empty; of a records file, every record that parses on its own
+//! is kept when the header does, and the file is copied aside before those replace it.
+
+use super::generation::{stamp_generation, PendingGeneration};
+use crate::daemon::protocol::PaneContinuityState;
+use crate::remote::machine_protocol::{SharedLayout, WorkspaceView};
+use crate::worktree::WorktreeIdentity;
+use ferryx_foundation::agent_session::AgentProviderSession;
+use ferryx_foundation::remote_paths::write_private_json;
+use parking_lot::{Mutex, RwLock};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::watch;
+
+pub const PANE_LAYOUTS_FILE_NAME: &str = "pane-layouts.v1.json";
+pub const PANE_RECORDS_FILE_NAME: &str = "pane-records.v1.json";
+pub const WORKSPACE_VIEWS_FILE_NAME: &str = "workspace-views.v1.json";
+pub const PANE_CONTINUITY_SCHEMA_VERSION: u32 = 1;
+/// How old the records file may get while its daemon lives and something wakes it.
+const ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Content of `pane-layouts.v1.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneLayouts {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub layouts: Vec<SharedLayout>,
+    /// Workspaces whose removal was started. Written before the catalog drops the project, so a
+    /// removal cut off in between is finished later instead of leaving its layouts behind.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub removals: BTreeSet<String>,
+}
+
+impl Default for PaneLayouts {
+    fn default() -> Self {
+        Self {
+            schema_version: PANE_CONTINUITY_SCHEMA_VERSION,
+            layouts: Vec::new(),
+            removals: BTreeSet::new(),
+        }
+    }
+}
+
+/// Content of `workspace-views.v1.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceViews {
+    pub schema_version: u32,
+    /// Keyed by workspace id.
+    #[serde(default)]
+    pub views: BTreeMap<String, WorkspaceView>,
+}
+
+impl Default for WorkspaceViews {
+    fn default() -> Self {
+        Self {
+            schema_version: PANE_CONTINUITY_SCHEMA_VERSION,
+            views: BTreeMap::new(),
+        }
+    }
+}
+
+/// The long-poll of a revisioned document: answers as soon as the revision read is not
+/// `after_revision`, else after `timeout` with whatever is stored. `changes` must be subscribed
+/// before the call, so a write between a read and the park is not missed. A lower revision
+/// answers too: a forgotten or quarantined document starts again at 0.
+pub async fn wait_for_other_revision<T>(
+    mut changes: watch::Receiver<u64>,
+    after_revision: u64,
+    timeout: Duration,
+    read: impl Fn() -> T,
+    revision: impl Fn(&T) -> u64,
+) -> T {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let current = read();
+        if revision(&current) != after_revision {
+            return current;
+        }
+        match tokio::time::timeout_at(deadline, changes.changed()).await {
+            Ok(Ok(())) => continue,
+            // The sender lives as long as the service, so a closed channel reads as a timeout.
+            Ok(Err(_)) | Err(_) => return current,
+        }
+    }
+}
+
+/// Content of `pane-records.v1.json`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneRecords {
+    pub header: PaneRecordsHeader,
+    /// Keyed by session id.
+    #[serde(default)]
+    pub records: BTreeMap<String, PaneRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneRecordsHeader {
+    pub schema_version: u32,
+    /// Epoch of the daemon that owns the records.
+    #[serde(default)]
+    pub daemon_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_boot_time_ms: Option<u64>,
+    /// Set once the daemon has entered shutdown.
+    #[serde(default)]
+    pub stopping: bool,
+    /// When `stopping` was set: the shutdown marker that late exits are compared with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopping_at_ms: Option<u64>,
+    /// Set by a stamp that leaves the layouts to be emptied, until they are.
+    #[serde(default)]
+    pub layouts_stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_sessions_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_sessions_mtime_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub draining_predecessors: Vec<PaneProcess>,
+}
+
+impl Default for PaneRecordsHeader {
+    fn default() -> Self {
+        Self {
+            schema_version: PANE_CONTINUITY_SCHEMA_VERSION,
+            daemon_epoch: 0,
+            host_boot_time_ms: None,
+            stopping: false,
+            stopping_at_ms: None,
+            layouts_stale: false,
+            remote_sessions_digest: None,
+            remote_sessions_mtime_ms: None,
+            draining_predecessors: Vec::new(),
+        }
+    }
+}
+
+/// A process identified by pid and start time, so a reused pid is not mistaken for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneProcess {
+    pub pid: u32,
+    /// Absent when the platform could not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PaneKind {
+    Agent,
+    Shell,
+}
+
+/// State of the pane's process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PaneState {
+    Running,
+    Hibernated,
+    Closing,
+    Closed,
+    Exited,
+    Restoring,
+    NotRunning,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneContinuity {
+    pub state: PaneContinuityState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// How a pane stands to the shared layouts before any of them names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PaneTab {
+    /// Opened for someone, and not named by a layout yet.
+    Awaited,
+    /// A supervisor's worker: it has no tab until someone opens it.
+    Background,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneRecord {
+    pub session_id: String,
+    pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<WorktreeIdentity>,
+    pub cwd: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub kind: PaneKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_session: Option<AgentProviderSession>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_ended_at_ms: Option<u64>,
+    /// The pane was closed with a request to remove every layout leaf that shows it.
+    #[serde(default)]
+    pub remove_panes: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    /// The shell the pane was asked to open with; `None` is the default shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    pub client_request_id: String,
+    /// `None` once a layout named the pane, and for a pane whose origin is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<PaneTab>,
+    /// No desktop opened the pane, so an awaited tab need not wait for the one of its opener.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unclaimed: bool,
+    /// Since when a tab is awaited; absent from records written before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaited_since_ms: Option<u64>,
+    #[serde(default)]
+    pub processes: Vec<PaneProcess>,
+    pub state: PaneState,
+    #[serde(default)]
+    pub continuity: PaneContinuity,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_from: Option<String>,
+    /// Exit code of an `exited` pane; absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PaneStoreError {
+    /// The file and the published snapshot are both unchanged.
+    #[error("pane continuity file {} could not be written: {source}", .path.display())]
+    Write {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    /// The blocking task panicked or the runtime is shutting down.
+    #[error("pane continuity task failed: {0}")]
+    Task(#[from] tokio::task::JoinError),
+    /// A handover commit gave the files to a successor.
+    #[error("pane continuity files were handed to a successor daemon")]
+    HandedOver,
+}
+
+trait ContinuityFile:
+    Clone + Default + PartialEq + Serialize + DeserializeOwned + Send + Sync + 'static
+{
+    fn schema_version(&self) -> u32;
+
+    /// What can be kept of a file that does not parse as a whole, or `None` for nothing.
+    fn salvage(_bytes: &[u8]) -> Option<Self> {
+        None
+    }
+}
+
+impl ContinuityFile for PaneLayouts {
+    fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+}
+
+impl ContinuityFile for WorkspaceViews {
+    fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+}
+
+impl ContinuityFile for PaneRecords {
+    fn schema_version(&self) -> u32 {
+        self.header.schema_version
+    }
+
+    /// Every record that parses on its own, under a header that parses.
+    fn salvage(bytes: &[u8]) -> Option<Self> {
+        let mut file: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let records = file.get_mut("records")?.as_object_mut()?;
+        records.retain(|id, record| {
+            let parsed = PaneRecord::deserialize(&*record);
+            if let Err(error) = &parsed {
+                tracing::warn!(session_id = %id, %error, "Leaving out an unreadable pane record");
+            }
+            parsed.is_ok()
+        });
+        serde_json::from_value(file).ok()
+    }
+}
+
+struct Document<T> {
+    path: PathBuf,
+    /// Held from reading the committed state until the replacement is published.
+    writer: Mutex<()>,
+    /// Never held across disk I/O.
+    current: RwLock<Arc<T>>,
+    /// Shared by both files. An update holds it for reading until its write is on disk, so
+    /// closing waits for the writes in progress.
+    writes_closed: Arc<RwLock<bool>>,
+}
+
+impl<T: ContinuityFile> Document<T> {
+    fn load(path: PathBuf, writes_closed: Arc<RwLock<bool>>) -> Self {
+        let current = RwLock::new(Arc::new(read_or_quarantine(&path)));
+        Self {
+            path,
+            writer: Mutex::new(()),
+            current,
+            writes_closed,
+        }
+    }
+
+    fn snapshot(&self) -> Arc<T> {
+        Arc::clone(&self.current.read())
+    }
+
+    fn reload(&self) {
+        let _writer = self.writer.lock();
+        let loaded = Arc::new(read_or_quarantine(&self.path));
+        *self.current.write() = loaded;
+    }
+
+    fn update<R, E>(
+        &self,
+        change: impl FnOnce(&mut T) -> Result<R, E>,
+    ) -> Result<Result<R, E>, PaneStoreError> {
+        let _writer = self.writer.lock();
+        let closed = self.writes_closed.read();
+        if *closed {
+            return Err(PaneStoreError::HandedOver);
+        }
+        let current = self.snapshot();
+        let mut next = T::clone(&current);
+        let value = match change(&mut next) {
+            Ok(value) => value,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        if next != *current {
+            write_private_json(&self.path, &next).map_err(|source| PaneStoreError::Write {
+                path: self.path.clone(),
+                source,
+            })?;
+            *self.current.write() = Arc::new(next);
+        }
+        Ok(Ok(value))
+    }
+}
+
+fn read_or_quarantine<T: ContinuityFile>(path: &Path) -> T {
+    let mut kept = None;
+    let problem = match std::fs::read(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return T::default(),
+        Err(error) => error.to_string(),
+        Ok(bytes) => match serde_json::from_slice::<T>(&bytes) {
+            Ok(value) if value.schema_version() == PANE_CONTINUITY_SCHEMA_VERSION => return value,
+            Ok(value) => format!("unsupported schema version {}", value.schema_version()),
+            Err(error) => {
+                kept = T::salvage(&bytes)
+                    .filter(|value| value.schema_version() == PANE_CONTINUITY_SCHEMA_VERSION)
+                    .map(|value| (value, bytes));
+                error.to_string()
+            }
+        },
+    };
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis());
+    let mut quarantine = path.as_os_str().to_owned();
+    quarantine.push(format!(".corrupt-{now_ms}"));
+    let quarantine = PathBuf::from(quarantine);
+    if let Some((kept, damaged)) = kept {
+        // The original stays until the replacement is on disk, so whatever fails here, the next
+        // start finds the readable records again.
+        let replaced =
+            write_aside(&quarantine, &damaged).and_then(|()| write_private_json(path, &kept));
+        match replaced {
+            Ok(()) => tracing::warn!(
+                %problem,
+                path = %quarantine.display(),
+                "pane continuity file copied aside; keeping its readable records"
+            ),
+            Err(error) => tracing::warn!(
+                %problem,
+                %error,
+                path = %path.display(),
+                "Could not rewrite the readable pane records"
+            ),
+        }
+        return kept;
+    }
+    match std::fs::rename(path, &quarantine) {
+        Ok(()) => tracing::warn!(
+            %problem,
+            path = %quarantine.display(),
+            "pane continuity file set aside; starting empty"
+        ),
+        Err(error) => tracing::warn!(
+            %problem,
+            %error,
+            path = %path.display(),
+            "pane continuity file unusable and not set aside; starting empty"
+        ),
+    }
+    T::default()
+}
+
+/// Writes an owner-only copy of a damaged file and waits until it is on disk.
+fn write_aside(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// The daemon's durable pane layouts and pane records.
+///
+/// An update closure sees the last committed state and no other update runs until its result is
+/// on disk, so a compare-and-set inside it holds. `Err` from the closure discards its changes, and
+/// a closure that changes nothing writes nothing. The closure must not call back into an update
+/// or reload of the same file.
+#[derive(Clone)]
+pub struct PaneContinuityStore {
+    layouts: Arc<Document<PaneLayouts>>,
+    records: Arc<Document<PaneRecords>>,
+    views: Arc<Document<WorkspaceViews>>,
+    writes_closed: Arc<RwLock<bool>>,
+    /// Follows `writes_closed`, for writers waiting out a handover.
+    closed_changes: tokio::sync::watch::Sender<bool>,
+    /// A generation read but not stamped yet. A records write would hide the evidence of an
+    /// older daemon from the next start, so it stamps this first or is refused.
+    unstamped: Arc<Mutex<Option<Arc<PendingGeneration>>>>,
+    /// Held across the disk writes of the one stamp.
+    stamping: Arc<Mutex<()>>,
+}
+
+impl PaneContinuityStore {
+    /// Blocking: reads every file from `directory`. A missing file starts empty.
+    pub fn load(directory: &Path) -> Self {
+        let writes_closed = Arc::new(RwLock::new(false));
+        Self {
+            layouts: Arc::new(Document::load(
+                directory.join(PANE_LAYOUTS_FILE_NAME),
+                Arc::clone(&writes_closed),
+            )),
+            records: Arc::new(Document::load(
+                directory.join(PANE_RECORDS_FILE_NAME),
+                Arc::clone(&writes_closed),
+            )),
+            views: Arc::new(Document::load(
+                directory.join(WORKSPACE_VIEWS_FILE_NAME),
+                Arc::clone(&writes_closed),
+            )),
+            writes_closed,
+            closed_changes: tokio::sync::watch::Sender::new(false),
+            unstamped: Arc::default(),
+            stamping: Arc::default(),
+        }
+    }
+
+    pub(super) fn hold_generation(&self, pending: Arc<PendingGeneration>) {
+        *self.unstamped.lock() = Some(pending);
+    }
+
+    pub(crate) fn holds_generation(&self) -> bool {
+        self.unstamped.lock().is_some()
+    }
+
+    /// Blocking: stamps the held generation, if one is left.
+    pub(super) fn stamp_held_generation(&self) -> Result<(), PaneStoreError> {
+        if !self.holds_generation() {
+            return Ok(());
+        }
+        // Writers queue here; `unstamped` stays readable without waiting for the disk.
+        let _stamping = self.stamping.lock();
+        let Some(pending) = self.unstamped.lock().clone() else {
+            return Ok(());
+        };
+        stamp_generation(self, &pending, &ferryx_foundation::util::process_start_time)?;
+        *self.unstamped.lock() = None;
+        Ok(())
+    }
+
+    /// The records write under [`Self::stamp_held_generation`] itself.
+    pub(super) fn write_records<R, E>(
+        &self,
+        change: impl FnOnce(&mut PaneRecords) -> Result<R, E>,
+    ) -> Result<Result<R, E>, PaneStoreError> {
+        self.records.update(change)
+    }
+
+    /// Returns once writes are open; never, after a handover that committed.
+    pub async fn writes_open(&self) {
+        let mut closed = self.closed_changes.subscribe();
+        // The sender is this store's own, so the channel cannot close meanwhile.
+        let _ = closed.wait_for(|closed| !*closed).await;
+    }
+
+    /// Blocking: waits for the writes in progress. While closed, every update is refused with
+    /// [`PaneStoreError::HandedOver`] and every file stays as it is.
+    pub fn set_writes_closed(&self, closed: bool) {
+        *self.writes_closed.write() = closed;
+        self.closed_changes.send_replace(closed);
+    }
+
+    pub fn writes_closed(&self) -> bool {
+        *self.writes_closed.read()
+    }
+
+    /// Blocking: runs `write` unless writes are closed, and keeps them open until it returns.
+    pub(crate) fn while_writes_open<R>(&self, write: impl FnOnce() -> R) -> Option<R> {
+        let closed = self.writes_closed.read();
+        (!*closed).then(write)
+    }
+
+    /// Blocking: hands `read` the committed records while holding the writer, so no write can
+    /// commit until it returns. Works while writes are closed.
+    pub(super) fn with_records_held<R>(&self, read: impl FnOnce(&PaneRecords) -> R) -> R {
+        let _writer = self.records.writer.lock();
+        read(&self.records.snapshot())
+    }
+
+    /// The last committed layouts.
+    pub fn layouts(&self) -> Arc<PaneLayouts> {
+        self.layouts.snapshot()
+    }
+
+    /// Blocking: when the records file was last written, `None` when it does not exist.
+    pub fn records_modified_ms(&self) -> Option<u64> {
+        let modified = std::fs::metadata(&self.records.path)
+            .ok()?
+            .modified()
+            .ok()?;
+        let elapsed = modified.duration_since(UNIX_EPOCH).ok()?;
+        Some(elapsed.as_millis() as u64)
+    }
+
+    /// Blocking: the last sign that the daemon which owns the records was alive: its last write of
+    /// them, or [`Self::note_alive`]. The times in the records count too, because a file system
+    /// may date a write some milliseconds early.
+    pub(super) fn last_alive_ms(&self) -> Option<u64> {
+        let written = self.records_modified_ms()?;
+        Some(
+            self.records()
+                .records
+                .values()
+                .flat_map(|record| [Some(record.updated_at_ms), record.agent_ended_at_ms])
+                .flatten()
+                .fold(written, u64::max),
+        )
+    }
+
+    /// Blocking: dates the records file to now, at most once per [`ALIVE_INTERVAL`], so that a
+    /// start after a kill can tell the ends of that kill from older ones. The content stays.
+    pub(super) fn note_alive(&self, epoch: u64) -> std::io::Result<()> {
+        // Held in the order of `Document::update`; a handover or a write waits for it.
+        let _writer = self.records.writer.lock();
+        let closed = self.writes_closed.read();
+        if *closed || self.records().header.daemon_epoch != epoch {
+            return Ok(());
+        }
+        let now = SystemTime::now();
+        let written = match std::fs::metadata(&self.records.path) {
+            Ok(file) => file.modified()?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if now
+            .duration_since(written)
+            .is_ok_and(|age| age < ALIVE_INTERVAL)
+        {
+            return Ok(());
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(&self.records.path)?
+            .set_modified(now)
+    }
+
+    /// The last committed records.
+    pub fn records(&self) -> Arc<PaneRecords> {
+        self.records.snapshot()
+    }
+
+    /// The last committed view documents.
+    pub fn views(&self) -> Arc<WorkspaceViews> {
+        self.views.snapshot()
+    }
+
+    /// Blocking compare-and-set on the view documents; never call it on an async runtime thread.
+    pub fn update_views_blocking<R, E>(
+        &self,
+        change: impl FnOnce(&mut WorkspaceViews) -> Result<R, E>,
+    ) -> Result<Result<R, E>, PaneStoreError> {
+        self.views.update(change)
+    }
+
+    /// Changes the layouts off the async runtime. The write completes even if the returned future
+    /// is dropped.
+    pub async fn update_layouts<R, E>(
+        &self,
+        change: impl FnOnce(&mut PaneLayouts) -> Result<R, E> + Send + 'static,
+    ) -> Result<Result<R, E>, PaneStoreError>
+    where
+        R: Send + 'static,
+        E: Send + 'static,
+    {
+        let document = Arc::clone(&self.layouts);
+        ferryx_foundation::task::spawn_blocking(move || document.update(change)).await?
+    }
+
+    /// Changes the records off the async runtime. The write completes even if the returned future
+    /// is dropped.
+    pub async fn update_records<R, E>(
+        &self,
+        change: impl FnOnce(&mut PaneRecords) -> Result<R, E> + Send + 'static,
+    ) -> Result<Result<R, E>, PaneStoreError>
+    where
+        R: Send + 'static,
+        E: Send + 'static,
+    {
+        let store = self.clone();
+        ferryx_foundation::task::spawn_blocking(move || store.update_records_blocking(change))
+            .await?
+    }
+
+    /// Blocking form of [`Self::update_layouts`]; never call it on an async runtime thread.
+    pub fn update_layouts_blocking<R, E>(
+        &self,
+        change: impl FnOnce(&mut PaneLayouts) -> Result<R, E>,
+    ) -> Result<Result<R, E>, PaneStoreError> {
+        self.layouts.update(change)
+    }
+
+    /// Blocking form of [`Self::update_records`]; never call it on an async runtime thread.
+    pub fn update_records_blocking<R, E>(
+        &self,
+        change: impl FnOnce(&mut PaneRecords) -> Result<R, E>,
+    ) -> Result<Result<R, E>, PaneStoreError> {
+        self.stamp_held_generation()?;
+        self.write_records(change)
+    }
+
+    /// Reads every file again, for a successor whose predecessor wrote after this store loaded.
+    pub async fn reload(&self) -> Result<(), PaneStoreError> {
+        let layouts = Arc::clone(&self.layouts);
+        let records = Arc::clone(&self.records);
+        let views = Arc::clone(&self.views);
+        ferryx_foundation::task::spawn_blocking(move || {
+            layouts.reload();
+            records.reload();
+            views.reload();
+        })
+        .await?;
+        Ok(())
+    }
+}

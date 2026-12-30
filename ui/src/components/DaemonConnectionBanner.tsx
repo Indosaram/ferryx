@@ -42,7 +42,7 @@ export const DAEMON_CONNECTION_COPY: Readonly<Record<string, { readonly title: s
   },
   DAEMON_ACCESS_DENIED: {
     title: "Ferryx isn't allowed to use its background service",
-    body: "The service is running, but its socket belongs to another user or has the wrong permissions. Nothing was started or replaced; your terminals are kept.",
+    body: "The service is running, but its socket or its folder belongs to another user or has the wrong permissions. Nothing was started or replaced; your terminals are kept.",
   },
   DAEMON_PROTOCOL_MISMATCH: {
     title: "The background service is from a different Ferryx version",

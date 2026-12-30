@@ -199,6 +199,11 @@ impl SidebarSnapshotStore {
         self.desktop_epoch.subscribe()
     }
 
+    /// Read from presence itself: a close announces the change before it updates the count.
+    pub fn desktop_connected(&self) -> bool {
+        self.presence.lock().streams > 0
+    }
+
     pub fn desktop_stream_count(&self) -> tokio::sync::watch::Receiver<usize> {
         self.desktop_stream_count.subscribe()
     }

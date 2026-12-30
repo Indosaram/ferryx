@@ -158,7 +158,38 @@ impl DaemonServer {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(1);
-        let session_service = Arc::new(DaemonSessionService {
+        // The runtime dir (/tmp/ferryx-{uid}) is wiped on reboot, which erased every
+        // persisted remote descriptor even though the host-side helper daemons survived.
+        // Durable remote identity belongs next to the machine identity, and so does pane
+        // continuity.
+        let durable_dir = isolated_dir
+            .clone()
+            .or_else(session_dir_override)
+            .unwrap_or_else(|| {
+                crate::remote::auth::canonical_identity_dir()
+                    .expect("daemon requires a private data directory")
+            });
+        let pane_continuity = Arc::new(
+            crate::daemon::pane_continuity::store::PaneContinuityStore::load(&durable_dir),
+        );
+        handover_manager.guard_pane_writes(Arc::clone(&pane_continuity));
+        let workspace_views = Arc::new(
+            crate::daemon::pane_continuity::view::WorkspaceViewService::new(Arc::clone(
+                &pane_continuity,
+            )),
+        );
+        // A phone reads order and marks with its sidebar, so it is told to read again.
+        let view_events = Arc::clone(&workspace_service.machine_events);
+        workspace_views.set_change_listener(Arc::new(move |workspace_id| {
+            view_events.publish(
+                "inventoryInvalidated",
+                Some(workspace_id),
+                None,
+                serde_json::json!({ "workspaceId": workspace_id }),
+            );
+        }));
+        let session_service = Arc::new_cyclic(|this| DaemonSessionService {
+            this: this.clone(),
             epoch,
             machine_identity_dir: auth_path
                 .as_deref()
@@ -183,17 +214,12 @@ impl DaemonServer {
             machine_controllers: tokio::sync::Mutex::new(HashMap::new()),
             machine_lifecycles: Arc::new(Mutex::new(HashMap::new())),
             remote_persistence_lock: Arc::new(tokio::sync::Mutex::new(())),
-            // The runtime dir (/tmp/ferryx-{uid}) is wiped on reboot, which erased every
-            // persisted remote descriptor even though the host-side helper daemons survived.
-            // Durable remote identity belongs next to the machine identity.
-            remote_sessions_path: isolated_dir
-                .clone()
-                .or_else(session_dir_override)
-                .unwrap_or_else(|| {
-                    crate::remote::auth::canonical_identity_dir()
-                        .expect("daemon requires a private data directory")
-                })
-                .join("remote_sessions.json"),
+            remote_sessions_path: durable_dir.join("remote_sessions.json"),
+            pane_records: Arc::new(crate::daemon::pane_continuity::records::PaneRecorder::new(
+                Arc::clone(&pane_continuity),
+            )),
+            pane_continuity,
+            recovery: Default::default(),
             launch_profiles_watched: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "test-support")]
             launch_capability_override: Mutex::new(None),
@@ -202,12 +228,21 @@ impl DaemonServer {
                 .map(|p| p.join("ssh_hosts.json"))
                 .unwrap_or_else(daemon_ssh_store_path),
             paired_hosts: Mutex::new(None),
+            ssh_pane_moves: Default::default(),
+            held_ssh_lists: Default::default(),
+            ssh_documents: Default::default(),
             session_metadata: Arc::new(RwLock::new(SessionMetaTable::default())),
             provider_session_claims: Arc::new(Mutex::new(HashMap::new())),
             desktop_geometries: Arc::new(Mutex::new(HashMap::new())),
             size_drivers: Arc::new(Mutex::new(HashMap::new())),
-            layouts: Arc::new(Mutex::new(HashMap::new())),
+            layout_recency: Arc::new(Mutex::new(HashMap::new())),
+            removed_panes: Default::default(),
+            close_pending: Default::default(),
+            close_gates: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            machine_close_hook: Default::default(),
             layout_generation: tokio::sync::watch::channel(0).0,
+            workspace_views,
             lineage_generation: tokio::sync::watch::channel(0).0,
             #[cfg(feature = "test-support")]
             test_shell_command: parking_lot::Mutex::new(None),
@@ -399,6 +434,13 @@ impl DaemonServer {
         // desktop Inbox as `agentPromptChanged`, so its rows re-read the prompt without waiting
         // for the pane's activity to flip.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(ferryx_foundation::task::boxed(
+                Arc::clone(&session_service.workspace_views).follow(
+                    Arc::clone(&remote_state.agent_events),
+                    Arc::clone(&session_service.pane_records),
+                    session_service.layout_generation.subscribe(),
+                ),
+            ));
             let mut observations = remote_state.agent_events.subscribe();
             let prompt_tx = remote_event_tx.clone();
             // The owner panel channel also reaches the desktop UI, which listens for

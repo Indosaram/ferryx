@@ -186,6 +186,45 @@ describe("useRemoteSidebarModel", () => {
     expect(model?.projects[1]?.status?.kind).toBe("failure");
   });
 
+  it("reads the inventory again when a workspace view changes with no desktop open", async () => {
+    const m = fakeMachine(() => ({ ...inventoryRoutes, "/api/v1/workspace/sidebar": json(200, { model: null }) }));
+    const { result } = renderHook(() => useRemoteSidebarModel({ machines: [m.machine] }));
+    await waitFor(() => expect(result.current[0]?.state).toBe("ok"));
+    expect(m.sidebarFetches()).toBe(1);
+
+    m.emit({ type: "inventoryInvalidated", workspaceId: "ferryx" });
+
+    await waitFor(() => expect(m.sidebarFetches()).toBe(2));
+  });
+
+  it("reads a saved model again when a view changes with no desktop window", async () => {
+    const m = fakeMachine(() => ({
+      ...inventoryRoutes,
+      "/api/v1/workspace/sidebar": json(200, { model: published(1, "saved"), live: false }),
+    }));
+    const { result } = renderHook(() => useRemoteSidebarModel({ machines: [m.machine] }));
+    await waitFor(() => expect(result.current[0]?.state).toBe("ok"));
+    expect(result.current[0]?.model?.live).toBe(false);
+
+    m.emit({ type: "inventoryInvalidated", workspaceId: "ferryx" });
+
+    await waitFor(() => expect(m.sidebarFetches()).toBe(2));
+  });
+
+  it("shows the saved rows while the owner is still being read", async () => {
+    const m = fakeMachine(() => ({
+      ...inventoryRoutes,
+      "/api/v1/workspace/sidebar": json(200, { model: published(1, "saved"), live: false }),
+    }));
+    const answer = m.fetchLike.getMockImplementation()!;
+    m.fetchLike.mockImplementation((path: string) =>
+      path === "/api/v1/workspace/sidebar" ? answer(path) : new Promise<never>(() => {}));
+    const { result } = renderHook(() => useRemoteSidebarModel({ machines: [m.machine] }));
+
+    await waitFor(() => expect(result.current[0]?.state).toBe("ok"));
+    expect(result.current[0]?.model?.projects[0]?.label).toBe("saved");
+  });
+
   it("falls back to the inventory when the desktop predates the sidebar route", async () => {
     const m = fakeMachine(() => inventoryRoutes);
     const { result } = renderHook(() => useRemoteSidebarModel({ machines: [m.machine] }));

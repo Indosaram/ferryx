@@ -1,3 +1,4 @@
+import { canonicalPath as canonicalWorktreeKey } from "./shownPanes";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
 import { initialGridFields, measureInitialGeometry, type InitialGeometryTarget, type InitialPtyGrid } from "../lib/initialPtyGeometry";
@@ -19,7 +20,7 @@ import { browserTabIdForBrowserId, closeBrowser, createBrowser, createPopupBrows
 import { browserTabNavigation } from "../lib/browserTabNavigation";
 import { registerWorktreeBrowserTab } from "../lib/worktreeBrowserBridge";
 import { browserStore } from "./browserStore";
-import { closeTerminal, describeTerminal, DEFAULT_WORKSPACE_ID, discoverAgentProviderSession, getTerminalCwd, onNativeTerminalAgentState, onNativeTerminalFocus, onNativeTerminalTitle, spawnTerminal, toIpcError, waitForTerminalExit, type SpawnTerminalRequest } from "../lib/tauri";
+import { closeTerminal, describeTerminal, DEFAULT_WORKSPACE_ID, discoverAgentProviderSession, getTerminalCwd, onNativeTerminalAgentState, onNativeTerminalFocus, onNativeTerminalTitle, onPairedCloseRefused, replacementSessionId, retryPaneRestore, spawnTerminal, toIpcError, waitForTerminalExit, type SpawnTerminalRequest } from "../lib/tauri";
 import * as tauriIpc from "../lib/tauri";
 import { onAgentSpawned, type AgentSpawnedEvent } from "../lib/agentSpawned";
 import { ensureTerminalEvents, terminalEventBus } from "../lib/terminalEvents";
@@ -30,16 +31,19 @@ import { planWorktreeSessionAdoption } from "./orphanAdoption";
 import { hideRolePane, type RolePane } from "../lib/rolePanes";
 import { useRolePanes } from "./useRolePanes";
 import { TimeoutError, withTimeout } from "../lib/withTimeout";
+import { closeUnusedSession, hasSharedTerminals, readSharedLayout, type SessionPlace } from "../lib/unusedSession";
 import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
+import { isPaneEnded, isRemoteSessionGoneCode, OWNER_ENDED_REASON } from "../lib/paneContinuity";
 import { createStandbyBackendSessionId, isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON } from "../lib/sessionLifecycle";
 import { groupProjects, repoFolderName } from "../lib/projectGrouping";
 import { hasValidProjectTarget, projectRootWorktree } from "../lib/projectIdentity";
 import { getCachedSshHosts } from "../lib/sshHosts";
 import { listedProjects } from "../lib/effectiveProjects";
-import { SSH_PAUSED_PROBE_INTERVAL_MS, startSshRecovery } from "../lib/sshRecovery";
-import { spawnFailureReason } from "../lib/recoveryReasonCopy";
+import { askAboutLastSession, SSH_PAUSED_PROBE_INTERVAL_MS, startSshRecovery, type LastSessionAnswer } from "../lib/sshRecovery";
+import { LAST_SESSION_ASKED, spawnFailureReason, TERMINAL_UNCONFIRMED } from "../lib/recoveryReasonCopy";
 import { canCaptureAuthoritativeProviderSession, continuationOutcomeUnknown, continuationUnknownHeld, holdContinuationUnknown, isAgentReplacement, isEngineAgentType, isIdentityCorrection } from "../lib/agentResume";
 import { getAgentReconnectAffordance } from "../lib/agentResumeAffordance";
+import { beginConversationAttempt } from "../lib/agentReconnect";
 import { getNativeWindowFocused } from "../lib/nativeWindowFocus";
 import {
   getAttentionSnapshot,
@@ -99,16 +103,19 @@ import type {
   MailTab,
   SessionRecoveryState,
   TerminalSession,
+  TerminalSessionList,
   TerminalSessionSummary,
   TerminalTab,
   WorkspaceTab,
   Worktree,
   WorktreeIdentity,
 } from "../lib/types";
+import { settledWithin } from "./layoutSync";
 import { createLayoutState, createTabForPaneContent, getFocusedGroupId, getGroupForTab, getTabsForGroup, layoutReducer, pruneTabWithoutSessions } from "./layout";
 import { collectLeafIds, type PaneDirection, type PaneView, type ResolvedSeam } from "./paneTree";
 import { moveTabIntoPaneSplit } from "./tabPaneDrop";
 import { hasRecentObservationInteraction } from "../lib/observationInteraction";
+import { planLocalPaneUpdate, type LocalPaneRow, type NamedReplacement } from "../lib/localPaneRebind";
 import { formatRecoveryKey, RecoveryScheduler, type AuthorityCorrectionReceipt, type RecoveryClock } from "../lib/sessionRecovery";
 
 const LAST_TAB_EXIT_TIMEOUT_MS = 5_000;
@@ -486,6 +493,52 @@ export function requestLocalRecoveryAdmission(workspaceId: string, frontendSessi
   return () => { if (!live) return; live = false; owner?.requesters.delete(finish); unsubscribe(); };
 }
 
+/**
+ * Applies the daemon's session rows to every loaded local workspace, open or parked, so a restored
+ * pane moves to its new session without being viewed.
+ */
+function followLocalPaneRows(rows: readonly LocalPaneRow[], named?: NamedReplacement): void {
+  for (const [workspaceId, state] of listWorkspaceSnapshots()) {
+    if (isRemoteWorkspaceId(workspaceId) || isPairedWorkspaceId(workspaceId)) continue;
+    let changed = false;
+    for (const session of Object.values(state.sessions)) {
+      const action = planLocalPaneUpdate(session, rows, named);
+      if (!action) continue;
+      applyLocalRecovery(workspaceId, action);
+      changed = true;
+    }
+    const next = getWorkspaceSnapshot(workspaceId);
+    if (!changed || !next || !persistLocalRecovery) continue;
+    void persistLocalRecovery(workspaceId, next, () => getWorkspaceSnapshot(workspaceId) === next)
+      // A newer state replaced this one and is saved by its own writer.
+      .catch((error: unknown) => switchDebug("pane.rebind.persist-skipped", { workspaceId, error: String(error) }));
+  }
+}
+
+async function listLocalPaneRows(): Promise<readonly LocalPaneRow[]> {
+  const list = optionalTauriFn("listTerminalSessions") as WorkspaceServices["listTerminalSessions"];
+  return (await list?.()) ?? [];
+}
+
+/** Moves every local pane to the session the daemon's rows name for it now. */
+export async function followLocalPanes(): Promise<void> {
+  followLocalPaneRows(await listLocalPaneRows());
+}
+
+const localPaneRetries = new Map<string, Promise<void>>();
+
+/** The user's Retry of a failed or interrupted local pane; repeated clicks share one request. */
+export function retryLocalPaneRestore(sessionId: string): Promise<void> {
+  let retry = localPaneRetries.get(sessionId);
+  if (!retry) {
+    retry = retryPaneRestore(sessionId)
+      .then(followLocalPanes)
+      .finally(() => localPaneRetries.delete(sessionId));
+    localPaneRetries.set(sessionId, retry);
+  }
+  return retry;
+}
+
 function reconcileLoadedLocalRecovery(join?: (owner: LocalRecoveryOwner) => void): void {
   if (reconcilingLocalRecovery) return;
   if (!persistLocalRecovery && localRecoveryOwners.size === 0 && localRecoveryReceipts.size === 0) return;
@@ -560,11 +613,41 @@ function reconcileLoadedLocalRecovery(join?: (owner: LocalRecoveryOwner) => void
               current.recoveryKey === admissionKey && current.recoveryToken === admissionToken);
           };
           if (!fresh()) return { kind: "cancelled" };
+          // A pane first seen while the daemon was still restoring it has no incarnation to
+          // compare yet: the daemon's rows say when it started, or why it did not.
+          if (before.continuity?.state === "restoring") {
+            const rows = await listLocalPaneRows();
+            if (!fresh()) return { kind: "cancelled" };
+            followLocalPaneRows(rows);
+            if (!fresh()) return { kind: "cancelled" };
+            if (getWorkspaceSnapshot(workspaceId)?.sessions[session.id]?.continuity?.state === "restoring") {
+              absentStreak = 0;
+              return { kind: "retryable", reason: "owner_unknown" };
+            }
+          }
           let details: Awaited<ReturnType<typeof describeTerminal>>;
           try {
             details = await describeTerminal(session.backendSessionId!);
           } catch (error) {
             if (!fresh()) return { kind: "cancelled" };
+            const replacement = replacementSessionId(error);
+            if (replacement || isConfirmedLocalAbsence(error)) {
+              const rows = await listLocalPaneRows();
+              if (!fresh()) return { kind: "cancelled" };
+              followLocalPaneRows(rows, replacement ? { from: session.backendSessionId!, to: replacement } : undefined);
+              if (!fresh()) return { kind: "cancelled" };
+              const continuity = getWorkspaceSnapshot(workspaceId)?.sessions[session.id]?.continuity;
+              // The daemon is still bringing this pane back: neither absent nor to be replaced.
+              if (replacement || continuity?.state === "restoring") {
+                absentStreak = 0;
+                if (continuity?.state !== "restoring") {
+                  applyLocalRecovery(workspaceId, { type: "PANE_CONTINUITY", sessionId: session.id,
+                    backendSessionId: session.backendSessionId, continuity: { state: "restoring", owned: true },
+                    reconnecting: true });
+                }
+                return { kind: "retryable", reason: "owner_unknown", error };
+              }
+            }
             if (!isConfirmedLocalAbsence(error)) { absentStreak = 0; throw error; }
             absentStreak += 1;
             if (absentStreak < LOCAL_ABSENCE_CONFIRMATIONS) return { kind: "retryable", reason: "owner_unknown", error };
@@ -576,6 +659,15 @@ function reconcileLoadedLocalRecovery(join?: (owner: LocalRecoveryOwner) => void
           absentStreak = 0;
           if (!fresh()) return { kind: "cancelled" };
           if (!details || details.sessionId !== session.backendSessionId || details.isPairedProxy) return { kind: "retryable", reason: "owner_unknown" };
+          // The daemon keeps this pane but has no process for it: show why and offer Retry.
+          if (!details.running && (details.continuity?.state === "failed" || details.continuity?.state === "interrupted")) {
+            applyLocalRecovery(workspaceId, { type: "PANE_CONTINUITY", sessionId: session.id,
+              backendSessionId: session.backendSessionId, continuity: details.continuity, reconnecting: false });
+            applyLocalRecovery(workspaceId, { type: "SESSION_CONFIRMED_ABSENT", sessionId: session.id,
+              backendSessionId: session.backendSessionId!, key: admissionKey, token: admissionToken });
+            return getWorkspaceSnapshot(workspaceId)?.sessions[session.id]?.lifecycle === "exited"
+              ? { kind: "exited" } : { kind: "cancelled" };
+          }
           if (session.incarnation && details.incarnation && session.incarnation !== details.incarnation) return { kind: "blocked", reason: "identity_conflict" };
           const authority = details.recoveryAuthority;
           if (authority?.status === "blocked" || authority?.status === "identity_conflict" || authority?.status === "correction_required") return { kind: "blocked", reason: "identity_conflict", error: authority };
@@ -747,12 +839,6 @@ export const LANE_HOLDER_RETRY_LOCK = "ferryx.lanes.holder-retry";
 /** How long a lane listing may go unanswered before it is given up and the next one can go out. */
 export const LANE_LISTING_TIMEOUT_MS = 10_000;
 
-function settledWithin(ready: Promise<void>, ms: number): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  return Promise.race([ready, new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })])
-    .finally(() => clearTimeout(timer));
-}
-
 /**
  * What `refreshLaneLifecycles` lists: every row the sidebar renders - the active project's
  * worktrees, every other project's cached listing and each paired project's root row, which
@@ -789,11 +875,11 @@ export type PendingLaneLifecycle = {
   action: LaneLifecycleAction;
   until?: string | null;
   /**
-   * The row's state before this change, recorded for diagnosis only: a cancel keeps the newer
-   * server frame instead of restoring this.
+   * The row's state before this change. While the row still has it, the write carries the row's
+   * newest revision. A cancel keeps the newer server frame instead of restoring this.
    */
   previous: LaneLifecycleState | null;
-  /** The revision the write will carry, so a raced window is refused by the server. */
+  /** The revision the write carries once the row's state changed, so the server refuses it. */
   previousRevision: number;
   /** Epoch ms when the window closes and the server write happens. */
   expiresAt: number;
@@ -884,7 +970,11 @@ export type WorkspaceServices = {
   /** Optional daemon inventory; lets a click re-attach a session that already runs in a worktree
    *  and lets a worktree refresh keep sessions whose worktree is gone. Absent means "unknown". */
   listTerminalSessions?: () => Promise<TerminalSessionSummary[]>;
-  closeTerminal: (sessionId: string) => Promise<void>;
+  /** The same rows with their completeness, for what is decided from a missing one. */
+  listTerminalInventory?: () => Promise<TerminalSessionList>;
+  /** Reads the layout the desktops of an SSH or paired project share; absent, a worktree opens a shell unasked. */
+  readSharedLayout?: typeof readSharedLayout;
+  closeTerminal: (sessionId: string, options?: { removePanes?: boolean }) => Promise<void>;
   waitForTerminalExit: (sessionId: string, timeoutMs: number) => Promise<void>;
   writeTerminal?: (request: { sessionId: string; data: string }) => Promise<void>;
   splitOperation?: (request: import("../lib/types").SplitOperationRequest) => Promise<import("../lib/types").SplitOperationResponse>;
@@ -959,16 +1049,22 @@ import { getHmrWorkspaceState, setHmrWorkspaceState } from "./hmrWorkspaceState"
 import { getWorkspaceSnapshot, listWorkspaceSnapshots, setWorkspaceSnapshot, subscribeWorkspaceSnapshots } from "./workspaceSnapshotCache";
 import { createWorkspaceStateStore, useExternalSelector, type WorkspaceStateStore } from "./workspaceStateStore";
 import { getWorkspaceRestoreStatus } from "./workspaceRestore";
+import { deletedWorktreeSessions, deletionIds, forgetDeletedSessions, markDeletedSessions } from "./deletedWorktrees";
+import { ownerHeldSessions } from "./ownerHeldSessions";
 
 export type WorkspaceAction =
   | { type: "LOCAL_RECOVERY_ATTEMPT"; sessionId: string; key: string; token: number }
   | {
       type: "SET_WORKTREES";
       worktrees: Worktree[];
+      /** Rows the listing left out whose worktrees still hold a retained session. */
+      held?: readonly Worktree[];
       /** Backend sessions the daemon still runs; their sessions and tabs survive even when the
        *  worktree they point at is no longer listed (a removed worktree keeps its PTY alive). */
       retainedSessionIds?: readonly string[];
     }
+  /** Adds rows, or replaces those with the same path; it never removes a worktree, tab or session. */
+  | { type: "ADD_WORKTREES"; worktrees: readonly Worktree[] }
   | { type: "RESTORE_WORKSPACE"; state: WorkspaceState }
   | { type: "SELECT_WORKTREE"; path: string }
   | { type: "ADD_TAB_WITH_SESSION"; tab: WorkspaceTab; session?: TerminalSession; targetWorktreePath?: string; activate?: boolean; view?: PaneView; leafId?: string }
@@ -977,6 +1073,8 @@ export type WorkspaceAction =
       tabId: string;
       replacement?: { tab: WorkspaceTab; session?: TerminalSession };
     }
+  /** The user closed a session: every pane showing it goes, in every parked layout. */
+  | { type: "SESSION_CLOSED"; sessionId: string | null; backendSessionId: string | null }
   | { type: "UPDATE_BROWSER_TAB"; tabId: string; browserId?: string; updates: Partial<BrowserTab> }
   | { type: "ACTIVATE_TAB"; tabId: string }
   | { type: "UPDATE_FILE_TAB"; tabId: string; line: number | null; col: number | null; path?: string; remote?: FilePreviewOpenRequest["remote"] }
@@ -1091,8 +1189,22 @@ export type WorkspaceAction =
   | { type: "SESSION_REMOTE_STATUS"; status: import("../lib/types").SshRecoveryStatus; daemonEpoch?: string | null }
   /** SSH auto recovery stopped dialing this backend after `SSH_AUTO_RETRY_LIMIT` attempts, or resumed. */
   | { type: "SESSION_REMOTE_RECOVERY_PAUSED"; backendSessionId: string; paused: boolean }
+  /** What became of the last session of an SSH pane that was restored without a running one. */
+  | { type: "LAST_SESSION_ANSWERED"; sessionId: string; lastBackendSessionId: string; answer: Exclude<LastSessionAnswer["kind"], "running"> }
   /** The owning daemon confirmed this exact remote backend gone (paired affirmative exit/expiry). */
-  | { type: "REMOTE_SESSION_GONE"; sessionId: string; backendSessionId: string }
+  | { type: "REMOTE_SESSION_GONE"; sessionId: string; backendSessionId: string; endRecorded?: boolean }
+  | {
+      /** What the owner reported about a pane that is not lost, or why it has no process. */
+      type: "PANE_CONTINUITY";
+      sessionId: string;
+      backendSessionId: string | null;
+      continuity: import("../lib/types").PaneContinuity | null;
+      /** The paired owner's session the pane belongs to; absent for a local pane. */
+      owner?: import("../lib/types").OwnerSessionRef;
+      reconnecting: boolean;
+      /** The owner keeps the pane but has no process for it. */
+      ended?: boolean;
+    }
   | { type: "REMOTE_SESSION_EXITED"; sessionId: string; backendSessionId: string }
   | {
       type: "SET_RECONNECT_LIFECYCLE";
@@ -1104,6 +1216,11 @@ export type WorkspaceAction =
   | { type: "APPLY_PROVIDER_SESSION"; sessionId: string; providerSession: AgentProviderSession; agentType?: string }
   | {
       type: "REBIND_SESSION_BACKEND";
+      /** Set when a paired pane follows its owner to another session. */
+      ownerSessionId?: string;
+      continuity?: import("../lib/types").PaneContinuity | null;
+      agentType?: string;
+      providerSession?: import("../lib/types").AgentProviderSession;
       sessionId: string;
       backendSessionId: string;
       cwd?: string;
@@ -1164,7 +1281,7 @@ const EMPTY_INACTIVE_WORKTREES: Readonly<Record<string, readonly Worktree[]>> = 
 
 // Optional tauri IPC additions (M8/M9) resolved lazily so test doubles that mock
 // "../lib/tauri" without them keep working; production always has both.
-function optionalTauriFn(name: "spawnTerminalDetailed" | "spawnTerminalsBatch" | "listTerminalSessions" | "onSupervisorPanelEvent"): unknown {
+function optionalTauriFn(name: "spawnTerminalDetailed" | "spawnTerminalsBatch" | "listTerminalSessions" | "listTerminalInventory" | "layoutGetCurrent" | "onSupervisorPanelEvent" | "onLocalPanesChanged"): unknown {
   try {
     return (tauriIpc as Record<string, unknown>)[name];
   } catch {
@@ -1184,6 +1301,12 @@ const defaultServices: WorkspaceServices = {
   getTerminalCwd,
   get listTerminalSessions() {
     return optionalTauriFn("listTerminalSessions") as WorkspaceServices["listTerminalSessions"];
+  },
+  get listTerminalInventory() {
+    return optionalTauriFn("listTerminalInventory") as WorkspaceServices["listTerminalInventory"];
+  },
+  get readSharedLayout() {
+    return optionalTauriFn("layoutGetCurrent") ? readSharedLayout : undefined;
   },
   closeTerminal,
   waitForTerminalExit,
@@ -1956,7 +2079,7 @@ function useWorkspaceStoreCore({
             const originSnapshot = getWorkspaceSnapshot(workspaceId);
             if (originSnapshot) {
               if (!originSnapshot.worktrees.some((candidate) => candidate.path === capturedWorktreePath)) {
-                dispatchToOwner({ type: "SET_WORKTREES", worktrees: [...originSnapshot.worktrees, worktree] }, workspaceId);
+                dispatchToOwner({ type: "ADD_WORKTREES", worktrees: [worktree] }, workspaceId);
               }
               dispatchToOwner({ type: "ADD_TAB_WITH_SESSION", ...binding, targetWorktreePath: capturedWorktreePath, view }, workspaceId);
               dispatchToOwner({ type: "SELECT_WORKTREE", path: capturedWorktreePath }, workspaceId);
@@ -1972,7 +2095,7 @@ function useWorkspaceStoreCore({
           return null;
         }
         if (!stateRef.current.worktrees.some((candidate) => candidate.path === capturedWorktreePath)) {
-          dispatch({ type: "SET_WORKTREES", worktrees: [...stateRef.current.worktrees, worktree] });
+          dispatch({ type: "ADD_WORKTREES", worktrees: [worktree] });
         }
         dispatch({ type: "ADD_TAB_WITH_SESSION", ...binding, targetWorktreePath: capturedWorktreePath, view });
         dispatch({ type: "SELECT_WORKTREE", path: capturedWorktreePath });
@@ -2023,13 +2146,13 @@ function useWorkspaceStoreCore({
       spawningSessionIdsRef.current.add(sessionId);
       if (isMountedOwner) {
         if (!stateRef.current.worktrees.some((candidate) => candidate.path === capturedWorktreePath)) {
-          dispatch({ type: "SET_WORKTREES", worktrees: [...stateRef.current.worktrees, worktree] });
+          dispatch({ type: "ADD_WORKTREES", worktrees: [worktree] });
         }
         dispatch({ type: "ADD_TAB_WITH_SESSION", tab, session, targetWorktreePath: capturedWorktreePath, view, leafId });
         dispatch({ type: "SELECT_WORKTREE", path: capturedWorktreePath });
       } else if (originSnapshot) {
         if (!originSnapshot.worktrees.some((candidate) => candidate.path === capturedWorktreePath)) {
-          dispatchToOwner({ type: "SET_WORKTREES", worktrees: [...originSnapshot.worktrees, worktree] }, workspaceId);
+          dispatchToOwner({ type: "ADD_WORKTREES", worktrees: [worktree] }, workspaceId);
         }
         dispatchToOwner({ type: "ADD_TAB_WITH_SESSION", tab, session, targetWorktreePath: capturedWorktreePath, view, leafId }, workspaceId);
         dispatchToOwner({ type: "SELECT_WORKTREE", path: capturedWorktreePath }, workspaceId);
@@ -2043,8 +2166,10 @@ function useWorkspaceStoreCore({
       let typedAgentCommand: string | null = null;
       const requestedStartup = options?.startup ?? setup?.startup ?? undefined;
       const fallbackCommand = options?.fallbackCommand?.trim() ? options.fallbackCommand.trim() : "";
+      const attempt = beginConversationAttempt(requestedStartup);
 
       try {
+        if (attempt.closing) await attempt.closing;
         await services.ensureTerminalEvents();
         const grid = await measureFor(services, {
           kind: "newTab",
@@ -2101,8 +2226,7 @@ function useWorkspaceStoreCore({
           });
           dispatchToOwner({ type: "CLOSE_TAB", tabId }, owningWorkspaceId);
           if (backendSessionId) {
-            terminalEventBus.clearSession(backendSessionId);
-            await services.closeTerminal(backendSessionId).catch(() => undefined);
+            await closeOrphanBackend(backendSessionId, services, session, () => stateRef.current.sessions, attempt.giveUp);
           }
           return null;
         }
@@ -2146,14 +2270,12 @@ function useWorkspaceStoreCore({
         }
 
         if (backendSessionId) {
-          terminalEventBus.clearSession(backendSessionId);
-          await services.closeTerminal(backendSessionId).catch(() => undefined);
+          await closeOrphanBackend(backendSessionId, services, session, () => stateRef.current.sessions, attempt.giveUp);
         }
         return null;
       } catch (error) {
         if (backendSessionId) {
-          terminalEventBus.clearSession(backendSessionId);
-          await services.closeTerminal(backendSessionId).catch(() => undefined);
+          await closeOrphanBackend(backendSessionId, services, session, () => stateRef.current.sessions, attempt.giveUp);
         }
         if (!isRemote && !isPaired && mountedWorkspaceIdRef.current !== workspaceId) {
           dispatchToOwner({ type: "CLOSE_TAB", tabId }, owningWorkspaceId);
@@ -2173,6 +2295,7 @@ function useWorkspaceStoreCore({
         throw error;
       } finally {
         spawningSessionIdsRef.current.delete(sessionId);
+        void attempt.finish();
       }
     },
     [createSpawnedTab, dispatch, dispatchToOwner, services, workspaceId],
@@ -2207,8 +2330,8 @@ function useWorkspaceStoreCore({
       const survivor = Object.values(stateRef.current.sessions).find(
         (session) =>
           session.backendSessionId === backend.sessionId &&
-          // Reusing an entry whose worktree is gone would put the tab nowhere, and the
-          // `SET_WORKTREES` dispatch below would prune the very entry being reused.
+          // Reusing an entry whose worktree is gone would put the tab nowhere: the
+          // survivor's own worktree is not added below.
           stateRef.current.worktrees.some(
             (candidate) => canonicalWorktreeKey(candidate.path) === canonicalWorktreeKey(sessionWorktreePath(session)),
           ),
@@ -2222,7 +2345,7 @@ function useWorkspaceStoreCore({
       // the pane cannot claim to belong to a worktree the process never ran in.
       const tabWorktreePath = (survivor ? sessionWorktreePath(survivor) : "") || worktree.path;
       if (!survivor && !stateRef.current.worktrees.some((candidate) => candidate.path === tabWorktreePath)) {
-        dispatch({ type: "SET_WORKTREES", worktrees: [...stateRef.current.worktrees, worktree] });
+        dispatch({ type: "ADD_WORKTREES", worktrees: [worktree] });
       }
       const activate = options?.activate === true;
       dispatch({ type: "ADD_TAB_WITH_SESSION", ...binding, targetWorktreePath: tabWorktreePath, activate });
@@ -2318,6 +2441,38 @@ function useWorkspaceStoreCore({
       recovery.stop();
     };
   }, [sshRecoveryKey, dispatch]);
+
+  const askedLastSessions = useMemo(
+    () => Object.values(renderedState.sessions).filter((session) => askedLastSession(session) !== null)
+      .map((session) => session.id).sort().join("\n"),
+    [renderedState.sessions],
+  );
+  useEffect(() => {
+    if (!tauriIpc.isTauriRuntime() || !askedLastSessions) return;
+    for (const sessionId of askedLastSessions.split("\n")) {
+      const lastBackendSessionId = askedLastSession(stateRef.current.sessions[sessionId]);
+      if (lastBackendSessionId === null) continue;
+      void askAboutLastSession(lastBackendSessionId).catch((error: unknown): LastSessionAnswer => {
+        console.warn("Could not ask what became of an SSH session:", error);
+        return { kind: "unknown" };
+      }).then((answer) => {
+        // The person may have opened a new shell in the pane meanwhile.
+        if (askedLastSession(stateRef.current.sessions[sessionId]) !== lastBackendSessionId) return;
+        if (answer.kind !== "running") {
+          dispatch({ type: "LAST_SESSION_ANSWERED", sessionId, lastBackendSessionId, answer: answer.kind });
+          return;
+        }
+        const { replacement } = answer;
+        dispatch({
+          type: "REBIND_SESSION_BACKEND", sessionId, backendSessionId: answer.sessionId, recoveryKey: null,
+          clearAgent: replacement?.continuity?.state === "interrupted" || replacement?.continuity?.state === "failed",
+          ...(replacement ? {
+            daemonEpoch: replacement.daemonEpoch, incarnation: replacement.incarnation, continuity: replacement.continuity ?? null,
+          } : {}),
+        });
+      });
+    }
+  }, [askedLastSessions, dispatch]);
 
   const splitController = useCallback(
     (session: LocalSplitSession) => {
@@ -2416,6 +2571,8 @@ function useWorkspaceStoreCore({
       // transport supports it. Per-session fallback keeps mock services working.
       if (services.spawnTerminalsBatch && targets.length > 1) {
         await services.ensureTerminalEvents();
+        const places = targets.map((sessionId): SessionPlace =>
+          stateRef.current.sessions[sessionId] ?? { workspaceId, worktree: null });
         const requests = await Promise.all(targets.map(async (sessionId) => {
           const session = stateRef.current.sessions[sessionId];
           const startup = resolvePairedStartup(workspaceId);
@@ -2449,7 +2606,9 @@ function useWorkspaceStoreCore({
             for (const entry of entries) {
               const sessionId = targets[entry.index];
               if (sessionId === undefined) {
-                if (entry.sessionId) await closeOrphanBackend(entry.sessionId, services);
+                if (entry.sessionId) {
+                  void closeOrphanBackend(entry.sessionId, services, { workspaceId, worktree: null }, () => stateRef.current.sessions);
+                }
                 continue;
               }
               spawningSessionIdsRef.current.delete(sessionId);
@@ -2466,7 +2625,8 @@ function useWorkspaceStoreCore({
               // Recovery spawns can outlive a project switch, a pane close, or a newer
               // binding; in each case this PTY has no owner and must not leak.
               if (mountedWorkspaceIdRef.current !== workspaceId || !session || session.backendSessionId != null) {
-                await closeOrphanBackend(entry.sessionId, services);
+                // In the background: its layout read must not hold up the panes that follow.
+                void closeOrphanBackend(entry.sessionId, services, places[entry.index], () => stateRef.current.sessions);
                 continue;
               }
               const isAgent = Boolean(session.agentType || session.providerSession || session.agentSessionId);
@@ -2505,7 +2665,7 @@ function useWorkspaceStoreCore({
               // binding; in each case this PTY has no owner and must not leak.
               const current = stateRef.current.sessions[sessionId];
               if (mountedWorkspaceIdRef.current !== workspaceId || !current || current.backendSessionId != null) {
-                await closeOrphanBackend(backendSessionId, services);
+                await closeOrphanBackend(backendSessionId, services, session, () => stateRef.current.sessions);
                 return;
               }
               const isAgent = Boolean(current.agentType || current.providerSession || current.agentSessionId);
@@ -2544,8 +2704,8 @@ function useWorkspaceStoreCore({
       const snapshot = stateRef.current;
       // A click on a worktree whose shell is still running must re-attach that session instead of
       // spawning a second shell in the same directory. Remote and paired workspaces have no local
-      // daemon inventory to adopt from, so they keep spawning as before; a failed listing is
-      // treated as "unknown" and also spawns, which is the previous behaviour.
+      // daemon inventory to adopt from (`openUnlessShared` asks their machine); a failed
+      // listing is treated as "unknown" and also spawns, which is the previous behaviour.
       const tryAdoptRunningSession = async (): Promise<string | null> => {
         if (isRemoteWorkspaceId(workspaceId) || isPairedWorkspaceId(workspaceId)) return null;
         if (typeof services.listTerminalSessions !== "function") return null;
@@ -2578,6 +2738,20 @@ function useWorkspaceStoreCore({
           });
           return null;
         }
+      };
+      /**
+       * Opens a new shell, except where the machine of an SSH or paired project already has terminals:
+       * the layout sync shows those. A worktree made just now (`options.openNew`) has none.
+       */
+      const openUnlessShared = async (): Promise<string | null> => {
+        const read = services.readSharedLayout;
+        if (!read || options?.openNew || (!isRemoteWorkspaceId(workspaceId) && !isPairedWorkspaceId(workspaceId))) return openNew(worktree);
+        const isShared = await hasSharedTerminals(workspaceId, worktree, stateRef.current.worktrees.map(({ path }) => path), read);
+        const { activeWorktreePath, layout } = stateRef.current;
+        // The person went on to another place, or the terminals came in, while the machine answered.
+        if (mountedWorkspaceIdRef.current !== workspaceId || activeWorktreePath !== worktree.path) return null;
+        if (layout.tabs.length > 0) return layout.activeTabId ?? layout.tabs[0].id;
+        return isShared ? null : openNew(worktree);
       };
       switchDebug("worktree.ensure.start", {
         workspaceId,
@@ -2651,12 +2825,12 @@ function useWorkspaceStoreCore({
           const adoptedActive = await tryAdoptRunningSession();
           if (adoptedActive !== null) return adoptedActive;
         }
-        return openNew(worktree);
+        return openUnlessShared();
       }
 
       const selectWorktreeImmediately = () => {
         if (!stateRef.current.worktrees.some((candidate) => candidate.path === worktree.path)) {
-          dispatch({ type: "SET_WORKTREES", worktrees: [...stateRef.current.worktrees, worktree] });
+          dispatch({ type: "ADD_WORKTREES", worktrees: [worktree] });
         }
         dispatch({ type: "SELECT_WORKTREE", path: worktree.path });
       };
@@ -2725,7 +2899,7 @@ function useWorkspaceStoreCore({
         const adoptedNew = await tryAdoptRunningSession();
         if (adoptedNew !== null) return adoptedNew;
       }
-      return openNew(worktree);
+      return openUnlessShared();
     },
     [adoptBackendSession, dispatch, openTab, services, workspaceId],
   );
@@ -3019,14 +3193,12 @@ function useWorkspaceStoreCore({
             }
           }
         } else {
-          terminalEventBus.clearSession(backendSessionId);
-          await services.closeTerminal(backendSessionId).catch(() => undefined);
+          await closeOrphanBackend(backendSessionId, services, sourceSession, () => stateRef.current.sessions);
         }
       } catch (error) {
         if (continueStartup && continuationOutcomeUnknown(error)) holdContinuationUnknown(continueStartup);
         if (backendSessionId) {
-          terminalEventBus.clearSession(backendSessionId);
-          await services.closeTerminal(backendSessionId).catch(() => undefined);
+          await closeOrphanBackend(backendSessionId, services, sourceSession, () => stateRef.current.sessions);
         }
         if (options.view === "chat" && options.startup?.kind === "agentLaunch" && toIpcError(error).code === "UNSUPPORTED") {
           dispatchToOwner({ type: "CLOSE_PANE", tabId: targetTab.id, leafId: newLeafId }, owningWorkspaceId);
@@ -3102,6 +3274,70 @@ function useWorkspaceStoreCore({
     [dispatch],
   );
 
+  const closePanesEverywhere = useCallback(
+    (sessionId: string | null, backendSessionId: string | null) => {
+      const action: WorkspaceAction = { type: "SESSION_CLOSED", sessionId, backendSessionId };
+      dispatch(action);
+      for (const [owner] of listWorkspaceSnapshots()) {
+        if (owner !== mountedWorkspaceIdRef.current) dispatchToOwner(action, owner);
+      }
+    },
+    [dispatch, dispatchToOwner],
+  );
+
+  /** Removes every pane of a closed session, parked worktrees and workspaces included. */
+  const removeSessionPanes = useCallback(
+    (session: TerminalSession) => {
+      // A local split still being cancelled owns its pane until the cancellation settles.
+      if (localSplitIntent(session)) return;
+      closePanesEverywhere(session.id, session.backendSessionId);
+    },
+    [closePanesEverywhere],
+  );
+
+  /** A user close of a session named only by its daemon id (System Resources "Kill session"). */
+  const killSession = useCallback(
+    async (backendSessionId: string) => {
+      const resume = sshRecoveryRef.current?.suspendSession(backendSessionId);
+      try {
+        await services.closeTerminal(backendSessionId, { removePanes: true });
+      } catch (error) {
+        // A session that is already gone is closed; only its panes are left to remove.
+        if (toIpcError(error).code !== "SESSION_NOT_FOUND") {
+          resume?.();
+          throw error;
+        }
+      }
+      terminalEventBus.clearSession(backendSessionId);
+      sshRecoveryRef.current?.closeSession(backendSessionId);
+      // The reducer matches panes by backend id; no local session id is known here.
+      closePanesEverywhere(null, backendSessionId);
+    },
+    [closePanesEverywhere, services],
+  );
+
+  // A retry pressed on another machine reopens a pane here without this window asking.
+  useEffect(() => {
+    const subscribe = optionalTauriFn("onLocalPanesChanged") as typeof tauriIpc.onLocalPanesChanged | undefined;
+    const listening = subscribe?.(() => {
+      void followLocalPanes()
+        .catch((error: unknown) => switchDebug("pane.rebind.list-failed", { error: String(error) }));
+    });
+    return () => {
+      void listening?.then((unlisten) => unlisten());
+    };
+  }, []);
+
+  // The daemon sends a close again when an unreachable owner returns; only a refusal comes back.
+  useEffect(() => {
+    const listening = onPairedCloseRefused((reason) => {
+      toast.error(`The session could not be closed and is shown again: ${reason}`);
+    });
+    return () => {
+      void listening.then((unlisten) => unlisten());
+    };
+  }, []);
+
   const closeTab = useCallback(
     async (tabId: string) => {
       const snapshot = stateRef.current;
@@ -3122,35 +3358,44 @@ function useWorkspaceStoreCore({
       const disposableSessions = getDisposableSessionsForTab(snapshot, tabId);
       // Fence SSH recovery synchronously before issuing any backend close so the daemon's
       // closing Disconnected status event cannot trigger an automatic SSH reconnect.
+      const resumeRecovery = new Map<TerminalSession, () => void>();
       for (const session of disposableSessions) {
-        if (session.backendSessionId) sshRecoveryRef.current?.closeSession(session.backendSessionId);
+        if (!session.backendSessionId) continue;
+        if (closeCanBeRefused(session)) {
+          const resume = sshRecoveryRef.current?.suspendSession(session.backendSessionId);
+          if (resume) resumeRecovery.set(session, resume);
+        } else {
+          sshRecoveryRef.current?.closeSession(session.backendSessionId);
+        }
       }
-      const healthy = snapshot.layout.tabs.length === 1 && !disposableSessions.some((session) => localSplitIntent(session))
-        ? disposableSessions.filter(isHealthyLocalPty)
-        : [];
-      if (healthy.length > 0) {
-        // Only a healthy local PTY holds a writer the next tab must wait for. A connecting,
-        // reconnecting, lost, exited, or remote session has none, and its close may reject or
-        // never settle, so it must not hold the tab open; even the healthy wait is bounded.
-        const results = await Promise.allSettled(healthy.map((session) => withTimeout(
-          closeBackendSessionAndWait(session, services),
-          LAST_TAB_EXIT_TIMEOUT_MS,
-          "closeTab.lastTabExit",
-        )));
-        warnRejectedCloses(results, healthy);
-        dispatch({ type: "CLOSE_TAB", tabId });
-        const rest = disposableSessions.filter((session) => !healthy.includes(session));
-        warnRejectedCloses(
-          await Promise.allSettled(rest.map((session) => closeBackendSession(session, services))),
-          rest,
-        );
-      } else {
-        dispatch({ type: "CLOSE_TAB", tabId });
-        warnRejectedCloses(
-          await Promise.allSettled(disposableSessions.map((session) => closeBackendSession(session, services))),
-          disposableSessions,
-        );
+      const lastTab = snapshot.layout.tabs.length === 1 && !disposableSessions.some((session) => localSplitIntent(session));
+      const awaited = disposableSessions.filter(closeCanBeRefused);
+      // The last tab also waits for a healthy local PTY to exit: the next tab needs its writer.
+      const errors = await Promise.all(awaited.map((session) => refusedClose(
+        lastTab && isHealthyLocalPty(session)
+          ? closeBackendSessionAndWait(session, services)
+          : closeBackendSession(session, services, { removePanes: true }),
+        (error) => showCloseError(error),
+      )));
+      awaited.forEach((session, index) => {
+        if (errors[index] != null) resumeRecovery.get(session)?.();
+        else if (session.backendSessionId) sshRecoveryRef.current?.closeSession(session.backendSessionId);
+      });
+      const refused = awaited.filter((_, index) => errors[index] != null);
+      if (refused.length > 0) {
+        showCloseError(errors.find((error) => error != null));
+        for (const session of awaited) {
+          if (!refused.includes(session)) removeSessionPanes(session);
+        }
+        return;
       }
+      dispatch({ type: "CLOSE_TAB", tabId });
+      for (const session of disposableSessions) removeSessionPanes(session);
+      const rest = disposableSessions.filter((session) => !awaited.includes(session));
+      warnRejectedCloses(
+        await Promise.allSettled(rest.map((session) => closeBackendSession(session, services, { removePanes: true }))),
+        rest,
+      );
 
       // Only after CLOSE_TAB removes the layout references, tear down any collected
       // browser whose id is no longer referenced anywhere.
@@ -3166,7 +3411,7 @@ function useWorkspaceStoreCore({
       );
       releaseOrphanPreviews(stateRef.current);
     },
-    [dispatch, services],
+    [dispatch, removeSessionPanes, services],
   );
 
   const closePane = useCallback(
@@ -3187,12 +3432,25 @@ function useWorkspaceStoreCore({
         : "";
       // Closing one pane of a split works for every tab kind; the reducer re-types the tab when
       // the closed leaf was its last terminal pane, so `tab.sessionId` never dangles.
-      dispatch({ type: "CLOSE_PANE", tabId, leafId });
-      releaseOrphanPreviews(stateRef.current);
-      if (closingSessionId && !isSessionReferenced(stateRef.current, closingSessionId)) {
-        if (closingSession?.backendSessionId) sshRecoveryRef.current?.closeSession(closingSession.backendSessionId);
-        await closeBackendSession(closingSession, services);
+      const backendId = closingSession?.backendSessionId;
+      const awaited = closingSession != null && closeCanBeRefused(closingSession);
+      const resume = awaited && backendId ? sshRecoveryRef.current?.suspendSession(backendId) : undefined;
+      if (awaited) {
+        const error = await refusedClose(
+          closeBackendSession(closingSession, services, { removePanes: true }),
+          (late) => showCloseError(late),
+        );
+        if (error != null) {
+          resume?.();
+          showCloseError(error);
+          return;
+        }
       }
+      if (backendId) sshRecoveryRef.current?.closeSession(backendId);
+      dispatch({ type: "CLOSE_PANE", tabId, leafId });
+      if (closingSession) removeSessionPanes(closingSession);
+      releaseOrphanPreviews(stateRef.current);
+      if (!awaited) await closeBackendSession(closingSession, services, { removePanes: true });
       // Browser pane leaves carry no session; their native child webview must be torn
       // down here once the last layout reference to the browser id is gone.
       if (closingBrowserId && !isBrowserIdReferenced(stateRef.current, closingBrowserId)) {
@@ -3200,7 +3458,7 @@ function useWorkspaceStoreCore({
         await closeBrowser(closingBrowserId);
       }
     },
-    [closeTab, dispatch, services],
+    [closeTab, dispatch, removeSessionPanes, services],
   );
 
   const closeTabs = useCallback(
@@ -3256,21 +3514,118 @@ function useWorkspaceStoreCore({
     [closeTabs],
   );
 
+  // Worktrees the user deleted here: pruning their sessions is a user close, unlike a worktree
+  // that merely dropped out of a listing. The project may be another one than the open one. Only the
+  // sessions it holds now are marked, so a worktree created again at the same path keeps its own.
+  const markWorktreeDeleted = useCallback((worktreePath: string, ownerWorkspaceId: string = workspaceId) => {
+    const owner = ownerWorkspaceId === mountedWorkspaceIdRef.current ? stateRef.current : getWorkspaceSnapshot(ownerWorkspaceId);
+    const key = canonicalWorktreeKey(worktreePath);
+    markDeletedSessions(ownerWorkspaceId, Object.values(owner?.sessions ?? {})
+      .filter((session) => canonicalWorktreeKey(sessionWorktreePath(session)) === key)
+      .flatMap(deletionIds));
+  }, [workspaceId]);
+
+  const registeredProjectsRef = useRef(registeredProjects);
+  registeredProjectsRef.current = registeredProjects;
+
+  /**
+   * Every worktree listing enters the store here. Null, or an empty listing nobody confirmed, means
+   * the owner did not say which worktrees exist: it adds rows and never takes a worktree or pane
+   * away. A listing that names worktrees removes the others, except for sessions their owner still
+   * holds; when the owner cannot tell which those are, nothing is removed either.
+   * Returns the rows the store holds afterwards.
+   */
   const syncWorktrees = useCallback(
-    async (worktrees: Worktree[], options?: { confirmedRemoval?: boolean }) => {
-      const snapshot = stateRef.current;
-      // An empty listing next to live sessions is far more often a transient listing failure
-      // than every worktree vanishing at once; applying it would close every PTY. Callers
-      // that know the removal is real pass confirmedRemoval.
-      if (worktrees.length === 0 && Object.keys(snapshot.sessions).length > 0 && !options?.confirmedRemoval) {
-        switchDebug("worktree.sync.refused-empty", {
+    async (
+      listed: Worktree[] | null,
+      options?: { confirmedRemoval?: boolean; root?: Worktree | null },
+    ): Promise<Worktree[]> => {
+      const unlistedRow = (path: string): Worktree => ({
+        ...(isRemoteWorkspaceId(workspaceId) || isPairedWorkspaceId(workspaceId) ? { workspaceId } : {}),
+        path, head: "", branch: null, bare: false, detached: false, locked: null, prunable: null,
+      });
+      const keepKnown = (rows: readonly Worktree[]): Worktree[] => {
+        const state = stateRef.current;
+        const known = new Set(state.worktrees.map((worktree) => canonicalWorktreeKey(worktree.path)));
+        const added: Worktree[] = [];
+        const add = (worktree: Worktree) => {
+          const key = canonicalWorktreeKey(worktree.path);
+          if (known.has(key)) return;
+          known.add(key);
+          added.push(worktree);
+        };
+        rows.forEach(add);
+        // Tabs restored from a saved layout stay reachable through the worktree they were saved for.
+        const shown = Object.entries(state.worktreeLayouts ?? {});
+        if (state.activeWorktreePath) shown.unshift([state.activeWorktreePath, state.layout]);
+        for (const [path, layout] of shown) {
+          if (layout.tabs.length === 0) continue;
+          add(unlistedRow(path));
+        }
+        if (options?.root) {
+          const rootKey = canonicalWorktreeKey(options.root.path);
+          const root = state.worktrees.find((worktree) => canonicalWorktreeKey(worktree.path) === rootKey);
+          // An owner that answered describes the root as the project does now.
+          if (root && listed) added.push({ ...options.root, path: root.path });
+          else if (known.size === 0) add(options.root);
+        }
+        if (added.length > 0) dispatch({ type: "ADD_WORKTREES", worktrees: added });
+        return stateRef.current.worktrees;
+      };
+      if (!listed || (listed.length === 0 && !options?.confirmedRemoval)) {
+        switchDebug("worktree.sync.unknown-listing", {
           workspaceId,
-          sessionCount: Object.keys(snapshot.sessions).length,
+          sessionCount: Object.keys(stateRef.current.sessions).length,
         });
-        return;
+        return keepKnown([]);
       }
-      const validWorktreePaths = new Set(worktrees.map((worktree) => canonicalWorktreeKey(worktree.path)));
-      const staleSessions = Object.values(snapshot.sessions).filter((session) => !validWorktreePaths.has(canonicalWorktreeKey(sessionWorktreePath(session))));
+      const validWorktreePaths = new Set(listed.map((worktree) => canonicalWorktreeKey(worktree.path)));
+      const isListed = (session: TerminalSession) => validWorktreePaths.has(canonicalWorktreeKey(sessionWorktreePath(session)));
+      const deletedHere = deletedWorktreeSessions(workspaceId);
+      const isUserDeleted = (session: TerminalSession) => deletionIds(session).some((id) => deletedHere.has(id));
+      // A session of a deleted worktree stays stale when a new worktree takes over the path.
+      const isStale = (session: TerminalSession) => !isListed(session) || isUserDeleted(session);
+      const isElsewhere = isRemoteWorkspaceId(workspaceId) || isPairedWorkspaceId(workspaceId);
+      const needsProof = (session: TerminalSession) => isStale(session) && !(isElsewhere && isUserDeleted(session));
+      const mountedWorkspaceId = mountedWorkspaceIdRef.current;
+      const asked = stateRef.current.sessions;
+      let isRetained = (_session: TerminalSession): boolean => false;
+      if (Object.values(asked).some(needsProof)) {
+        const held = await ownerHeldSessions(
+          workspaceId,
+          registeredProjectsRef.current.find((project) => project.workspaceId === workspaceId),
+          services.listTerminalInventory ?? services.listTerminalSessions,
+        ).catch((error: unknown) => {
+          switchDebug("worktree.sync.list-failed", {
+            workspaceId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return null;
+        });
+        // Another project took the store over while the owner was asked.
+        if (mountedWorkspaceIdRef.current !== mountedWorkspaceId) return listed;
+        if (!held) return keepKnown(listed);
+        // A pane opened or moved to another session meanwhile is not what the owner was asked about.
+        isRetained = (session) => needsProof(session) &&
+          (asked[session.id]?.backendSessionId !== session.backendSessionId || held(session, isUserDeleted(session)));
+      }
+      // A session on another machine leaves with its deleted worktree only once its close is accepted:
+      // until then its pane stays, and the next listing asks again.
+      const notClosed = new Set<string>();
+      if (isElsewhere) {
+        await Promise.all(Object.values(stateRef.current.sessions)
+          .filter((session) => isStale(session) && isUserDeleted(session))
+          .map((session) => closeBackendSession(session, services, { removePanes: true }).catch((error: unknown) => {
+            if (!isRemoteSessionGoneCode(toIpcError(error).code)) notClosed.add(session.id);
+          })));
+        if (mountedWorkspaceIdRef.current !== mountedWorkspaceId) return listed;
+      }
+      const isHeldByOwner = isRetained;
+      isRetained = (session) => notClosed.has(session.id) || isHeldByOwner(session);
+      const snapshot = stateRef.current;
+      const stale = Object.values(snapshot.sessions).filter(isStale);
+      const removedSessions = stale.filter((session) => !isRetained(session));
+      const retainedSessionIds = stale.filter(isRetained).map((session) => session.backendSessionId ?? session.id);
       const removedLayouts = Object.entries(snapshot.worktreeLayouts ?? {})
         .filter(([path]) => !validWorktreePaths.has(canonicalWorktreeKey(path)))
         .map(([, layout]) => layout);
@@ -3290,37 +3645,28 @@ function useWorkspaceStoreCore({
           }
         }
       }
-      // A session the daemon still runs keeps its tab even when the worktree listing no longer
-      // names its directory; otherwise a transient or partial listing silently kills live PTYs.
-      // When the inventory cannot be read, pruning is skipped rather than guessed.
-      let retainedSessionIds: string[] | undefined;
-      const localInventory =
-        !isRemoteWorkspaceId(workspaceId) && !isPairedWorkspaceId(workspaceId)
-          ? services.listTerminalSessions
-          : undefined;
-      if (staleSessions.length > 0 && typeof localInventory === "function") {
-        try {
-          const live = await localInventory();
-          retainedSessionIds = live
-            .filter((summary) => summary.running !== false)
-            .map((summary) => summary.sessionId);
-        } catch (error: unknown) {
-          switchDebug("worktree.sync.list-failed", {
-            workspaceId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-          // The live inventory is unknown: skip pruning this sync instead of killing live PTYs.
-          return;
-        }
+      // A pane that stays needs its row: without one it can be neither chosen nor saved.
+      const heldPaths = new Map(stale.filter((session) => isRetained(session) && !isListed(session)).map((session) => {
+        const path = sessionWorktreePath(session);
+        return [canonicalWorktreeKey(path), path] as const;
+      }));
+      // A pane without a worktree path only names its folder, which is no row of its own.
+      const held = [...heldPaths].flatMap(([key, path]) => {
+        const row = snapshot.worktrees.find((worktree) => canonicalWorktreeKey(worktree.path) === key);
+        if (row) return [row];
+        const isShown = canonicalWorktreeKey(snapshot.activeWorktreePath ?? "") === key || findWorktreeLayoutEntry(snapshot.worktreeLayouts ?? {}, path);
+        return isShown ? [unlistedRow(path)] : [];
+      });
+      dispatch({ type: "SET_WORKTREES", worktrees: listed, held, retainedSessionIds });
+      for (const session of removedSessions) {
+        if (isListed(session)) dispatch({ type: "SESSION_CLOSED", sessionId: session.id, backendSessionId: null });
       }
-      dispatch({ type: "SET_WORKTREES", worktrees, retainedSessionIds });
       // Removing a worktree drops its parked layout, file tabs included.
       releaseOrphanPreviews(stateRef.current);
-      const retained = new Set(retainedSessionIds ?? []);
       await Promise.allSettled([
-        ...staleSessions
-          .filter((session) => !retained.has(session.backendSessionId ?? session.id))
-          .map((session) => closeBackendSession(session, services)),
+        // A listing never ends a session on another machine.
+        ...(isElsewhere ? [] : removedSessions).map((session) =>
+          closeBackendSession(session, services, isUserDeleted(session) ? { removePanes: true } : undefined)),
         ...[...browserIds]
           .filter((browserId) => !isBrowserIdReferenced(stateRef.current, browserId))
           .map((browserId) => {
@@ -3328,6 +3674,12 @@ function useWorkspaceStoreCore({
             return closeBrowser(browserId);
           }),
       ]);
+      // The saved panes of a project that is not restored yet may still name a marked session.
+      if (deletedHere.size > 0 && getWorkspaceRestoreStatus(workspaceId) === "restored") {
+        const pending = new Set(Object.values(stateRef.current.sessions).flatMap(deletionIds));
+        forgetDeletedSessions(workspaceId, [...deletedHere].filter((id) => !pending.has(id)));
+      }
+      return stateRef.current.worktrees;
     },
     [dispatch, services, workspaceId],
   );
@@ -3543,6 +3895,11 @@ function useWorkspaceStoreCore({
       laneUndoTimersRef.current.delete(worktreeKey);
       const pending = stateRef.current.lanePending?.[worktreeKey];
       if (!pending) return;
+      // A drag inside the undo window moves the row's revision without changing its state.
+      const { laneLifecycle, laneRevisions } = stateRef.current;
+      const expectedRevision = (laneLifecycle?.[worktreeKey] ?? "active") === (pending.previous ?? "active")
+        ? laneRevisions?.[worktreeKey] ?? pending.previousRevision
+        : pending.previousRevision;
       const transport = declaredLaneLifecycleTransport();
       if (!transport) {
         dispatch({ type: "CANCEL_LANE_LIFECYCLE", worktreeKey });
@@ -3556,7 +3913,7 @@ function useWorkspaceStoreCore({
           action: pending.action,
           ...(pending.action === "pin" ? { pinned: true } : {}),
           until: pending.until ?? null,
-          expectedRevision: pending.previousRevision,
+          expectedRevision,
         });
         dispatch({
           type: "COMMIT_LANE_LIFECYCLE",
@@ -4239,6 +4596,8 @@ function useWorkspaceStoreCore({
     moveTabToSplit,
     detachPaneToTab,
     closePane,
+    killSession,
+    markWorktreeDeleted,
     activateTab,
     reorderTab,
     renameTab,
@@ -4950,6 +5309,22 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         worktreeLayouts: action.state.worktreeLayouts ?? {},
         activityBySessionId: action.state.activityBySessionId ?? {},
       };
+    case "ADD_WORKTREES": {
+      const added = new Map(action.worktrees.map((worktree) => [worktree.path, worktree] as const));
+      const worktrees = state.worktrees.map((worktree) => added.get(worktree.path) ?? worktree);
+      const listedPaths = new Set(worktrees.map((worktree) => worktree.path));
+      worktrees.push(...[...added.values()].filter((worktree) => !listedPaths.has(worktree.path)));
+      const activeKey = canonicalWorktreeKey(state.activeWorktreePath ?? "");
+      const activePath = worktrees[0]?.path;
+      if (!activePath || state.layout.tabs.length > 0 ||
+          worktrees.some((worktree) => canonicalWorktreeKey(worktree.path) === activeKey)) {
+        return { ...state, worktrees };
+      }
+      const worktreeLayouts = { ...(state.worktreeLayouts ?? {}) };
+      const parked = findWorktreeLayoutEntry(worktreeLayouts, activePath);
+      if (parked) delete worktreeLayouts[parked[0]];
+      return { ...state, worktrees, activeWorktreePath: activePath, layout: parked?.[1] ?? createLayoutState(), worktreeLayouts };
+    }
     case "SET_WORKTREES": {
       const validWorktreePaths = new Set(action.worktrees.map((worktree) => canonicalWorktreeKey(worktree.path)));
       const retainedSessionIds = new Set(action.retainedSessionIds ?? []);
@@ -5008,7 +5383,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       }
       return {
         ...state,
-        worktrees: action.worktrees,
+        worktrees: action.held?.length ? [...action.worktrees, ...action.held] : action.worktrees,
         activeWorktreePath,
         sessions,
         layout,
@@ -5315,6 +5690,42 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       delete activityBySessionId[closingSessionId];
       return { ...candidateState, sessions, activityBySessionId };
     }
+    case "SESSION_CLOSED": {
+      const closed = new Set(action.sessionId ? [action.sessionId] : []);
+      for (const session of Object.values(state.sessions)) {
+        if (action.backendSessionId && session.backendSessionId === action.backendSessionId) closed.add(session.id);
+      }
+      let next = state;
+      for (const layout of [state.layout, ...Object.values(state.worktreeLayouts ?? {})]) {
+        for (const tab of layout.tabs) {
+          const tabLayout = layout.layoutsByTabId[tab.id];
+          const all = tabLayout ? collectLeafIds(tabLayout.root) : [];
+          const leafIds = all.filter((leafId) => closed.has(tabLayout?.sessionIdsByLeafId[leafId] ?? ""));
+          const ownsSession = isTerminalTab(tab) && closed.has(tab.sessionId);
+          if (leafIds.length === 0 && !(ownsSession && all.length === 0)) continue;
+          // A pinned tab left with no pane would only be blank, so it closes too.
+          if (leafIds.length === all.length) {
+            next = workspaceReducer(next, { type: "CLOSE_TAB", tabId: tab.id });
+            continue;
+          }
+          next = updateLayoutHoldingTab(next, tab.id, (current) => {
+            let updated = current;
+            for (const leafId of leafIds) updated = layoutReducer(updated, { type: "CLOSE_PANE", tabId: tab.id, leafId });
+            return updated;
+          });
+        }
+      }
+      const sessions = { ...next.sessions };
+      const activityBySessionId = { ...(next.activityBySessionId ?? {}) };
+      let changed = next !== state;
+      for (const sessionId of closed) {
+        if (!sessions[sessionId] || localSplitIntent(sessions[sessionId])) continue;
+        delete sessions[sessionId];
+        delete activityBySessionId[sessionId];
+        changed = true;
+      }
+      return changed ? { ...next, sessions, activityBySessionId } : state;
+    }
     case "BROWSER_SESSION_GONE": {
       // Only browser leaves showing this session go. A terminal pane in the same tab keeps its
       // session (no PTY is closed here), and a tab left with no pane at all is closed outright,
@@ -5518,7 +5929,11 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         // `disconnected`/`reconnecting` is only the control channel dropping: the remote agent
         // keeps working and its activity must survive.
         const failureKind = action.status.failure?.kind;
-        const lost = action.status.state === "expired" && (failureKind === "expired" || failureKind === "missing");
+        // A pane ended with a notice is still the owner's. A restore in progress is reported as
+        // `reconnecting`, so an expired target during one means the pane is gone; recovery has
+        // stopped asking by then, and ignoring it would leave the pane restoring for ever.
+        const lost = action.status.state === "expired" && (failureKind === "expired" || failureKind === "missing") &&
+          !isPaneEnded(session.continuity);
         if (lost) {
           // Process death is not pane death: like a local pane whose PTY is gone, the pane keeps
           // its identity and agent on a standby backend and is resumed on the same remote host.
@@ -5530,7 +5945,8 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         // The status names the serving daemon, but a proxy pane stores the paired machine's epoch.
         const daemonEpoch = isPairedProxySessionId(session.backendSessionId) ? null : action.daemonEpoch;
         const epochChanged = daemonEpoch != null && daemonEpoch !== session.daemonEpoch;
-        const lifecycle = action.status.state === "connected" ? "running" : session.lifecycle;
+        const restoreFailure = action.status.state === "expired" ? action.status.continuity ?? null : null;
+        const lifecycle = action.status.state === "connected" ? "running" : restoreFailure ? "exited" : session.lifecycle;
         const clearsPause = action.status.state === "connected" && session.remoteAutoRetryPaused === true;
         const clearsRecovery = action.status.state === "connected" && (
           session.recoveryState != null
@@ -5538,17 +5954,23 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           || (session.reconnectLifecycle != null && session.reconnectLifecycle !== "idle")
           || session.reconnectError != null
         );
+        // Nobody controls a session that is over.
+        const clearsConflict = action.status.state === "expired" &&
+          session.recoveryState?.phase === "blocked" && session.recoveryState.reason === "CONTROL_CONFLICT";
         // A repeated status must keep the state identity, or every repeat invalidates the
         // sidebar summaries of every mounted and parked workspace.
         if (!epochChanged
           && !clearsPause
           && !clearsRecovery
+          && !clearsConflict
           && session.remoteConnectionState === action.status.state
           && session.remoteGeneration === action.status.generation
           && sameData(session.remoteFailure ?? null, action.status.failure ?? null)
           && sameData(session.remoteReplayGap ?? null, action.status.replayGap ?? null)
+          && (!restoreFailure || sameData(session.continuity ?? null, restoreFailure))
           && session.lifecycle === lifecycle) continue;
         changed = true;
+        if (restoreFailure) lostSessionIds.push(id);
         const { remoteAutoRetryPaused: _paused, ...rest } = session;
         sessions[id] = {
           ...(clearsPause ? rest : session),
@@ -5557,6 +5979,8 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           remoteFailure: action.status.failure,
           remoteReplayGap: action.status.replayGap,
           lifecycle,
+          ...(restoreFailure ? { continuity: restoreFailure, processState: "standby" as const } : {}),
+          ...(clearsConflict ? { recoveryState: null, backendUnavailableReason: null, reconnectLifecycle: "idle" as const } : {}),
           ...(action.status.state === "connected" && session.recoveryState != null ? { recoveryState: null } : {}),
           ...(action.status.state === "connected" && session.backendUnavailableReason != null ? { backendUnavailableReason: null } : {}),
           ...(action.status.state === "connected" && session.reconnectLifecycle != null && session.reconnectLifecycle !== "idle" ? { reconnectLifecycle: "idle" as const } : {}),
@@ -5579,12 +6003,47 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       }
       return sessions ? { ...state, sessions } : state;
     }
+    case "PANE_CONTINUITY": {
+      const session = state.sessions[action.sessionId];
+      if (!session || session.backendSessionId !== action.backendSessionId) return state;
+      // The owner's own session is recorded, so the next answer is about the session it holds now.
+      return { ...state, sessions: { ...state.sessions, [session.id]: {
+        ...session,
+        continuity: action.continuity,
+        ...(action.owner ? { ownerSessionId: action.owner.sessionId, daemonEpoch: action.owner.daemonEpoch } : {}),
+        ...(action.reconnecting
+          ? { remoteConnectionState: "reconnecting" as const, recoveryState: null, backendUnavailableReason: null }
+          : {}),
+        // An ended pane the owner is bringing back is no longer over.
+        ...(action.reconnecting && session.lifecycle === "exited" ? { lifecycle: "starting" as const } : {}),
+        ...(action.ended
+          ? { lifecycle: "exited" as const, processState: "standby" as const,
+              remoteConnectionState: "disconnected" as const, reconnectLifecycle: "idle" as const, recoveryState: null,
+              // Why it was blocked no longer matters once it is over.
+              ...(session.recoveryState?.phase === "blocked" ? { backendUnavailableReason: null, remoteFailure: null } : {}) }
+          : {}),
+      } } };
+    }
+    case "LAST_SESSION_ANSWERED": {
+      const session = state.sessions[action.sessionId];
+      if (!session || askedLastSession(session) !== action.lastBackendSessionId) return state;
+      const { recoveryState: _asked, ...rest } = session;
+      const answered: Partial<TerminalSession> = action.answer === "ended"
+        ? { recoveryState: { phase: "exited", reason: "remote_session_gone" } }
+        : action.answer === "unknown"
+        ? { remoteConnectionState: "disconnected", recoveryState: { phase: "startFailed", reason: TERMINAL_UNCONFIRMED } }
+        : { remoteConnectionState: action.answer };
+      return { ...state, sessions: { ...state.sessions, [session.id]: { ...rest, ...answered } } };
+    }
     case "REMOTE_SESSION_GONE": {
       const session = state.sessions[action.sessionId];
       if (!session || session.backendSessionId !== action.backendSessionId ||
           (!isPairedWorkspaceId(session.workspaceId) && !isRemoteWorkspaceId(session.workspaceId))) return state;
+      // An ended continuity is itself the owner's record of the end.
+      if (!action.endRecorded && isPaneEnded(session.continuity)) return state;
       return settleActivityForDeadSessions({ ...state, sessions: {
-        ...state.sessions, [session.id]: remoteSessionGone(session, session.remoteFailure ?? null),
+        ...state.sessions,
+        [session.id]: remoteSessionGone(session, session.remoteFailure ?? null, action.endRecorded === true),
       } }, [session.id]);
     }
     case "REMOTE_SESSION_EXITED": {
@@ -6079,6 +6538,19 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
             }),
       };
       if (isSshBackendReplaced || isPairedBackendReplaced) delete nextRebind.remoteAutoRetryPaused;
+      // A record of the replaced binding says nothing about the new one.
+      if (session.backendSessionId !== action.backendSessionId || action.ownerSessionId) {
+        delete nextRebind.ownerSessionId;
+        delete nextRebind.continuity;
+      }
+      if (action.continuity !== undefined) nextRebind.continuity = action.continuity;
+      if (action.ownerSessionId) {
+        nextRebind.ownerSessionId = action.ownerSessionId;
+        nextRebind.continuity = action.continuity ?? null;
+        nextRebind.incarnation = action.incarnation ?? null;
+        if (action.agentType) nextRebind.agentType = action.agentType;
+        if (action.providerSession) nextRebind.providerSession = action.providerSession;
+      }
       if (!isStandbyBackendSessionId(action.backendSessionId)) delete nextRebind.lastBackendSessionId;
       return {
         ...state,
@@ -6415,6 +6887,18 @@ function isTabVisible(state: WorkspaceState, tabId: string): boolean {
   return false;
 }
 
+/** Whether a pane of this session is on screen: in a visible tab and not covered by a zoomed pane. */
+export function isSessionShown(state: WorkspaceState, sessionId: string): boolean {
+  return state.layout.tabs.some((tab) => {
+    if (!isTerminalTab(tab) || !isTabVisible(state, tab.id)) return false;
+    const panes = state.layout.layoutsByTabId?.[tab.id];
+    if (!panes) return tab.sessionId === sessionId;
+    return panes.expandedLeafId
+      ? panes.sessionIdsByLeafId[panes.expandedLeafId] === sessionId
+      : Object.values(panes.sessionIdsByLeafId).includes(sessionId);
+  });
+}
+
 /**
  * Whether the user is genuinely looking at THIS session right now: its tab is
  * visible and, in a split tab, its leaf is the active one. A background split
@@ -6428,6 +6912,15 @@ function isSessionActivelyObserved(state: WorkspaceState, tabId: string, session
     return Boolean(leafId && leafId === tabLayout.activeLeafId);
   }
   return true;
+}
+
+/** The last session of an SSH pane while its machine is asked what became of it; null otherwise. */
+function askedLastSession(session: TerminalSession | undefined): string | null {
+  if (!session || !isRemoteWorkspaceId(session.workspaceId) || session.backendSessionId !== null) return null;
+  const { recoveryState } = session;
+  return recoveryState?.phase === "recovering" && recoveryState.reason === LAST_SESSION_ASKED
+    ? session.lastBackendSessionId ?? null
+    : null;
 }
 
 /**
@@ -6449,9 +6942,16 @@ function settleActivityForDeadSessions(state: WorkspaceState, sessionIds: Iterab
   return nextState;
 }
 
-/** The local standby shape for a remote pane whose backend is confirmed gone. */
-function remoteSessionGone(session: TerminalSession, failure: TerminalSession["remoteFailure"]): TerminalSession {
-  return {
+/**
+ * The local standby shape for a remote pane whose backend is confirmed gone. With the owner's record
+ * of its end the pane stays owned, so no client resumes it; without one it is lost and resumable.
+ */
+function remoteSessionGone(
+  session: TerminalSession,
+  failure: TerminalSession["remoteFailure"],
+  endRecorded = false,
+): TerminalSession {
+  const gone: TerminalSession = {
     ...session,
     backendSessionId: createStandbyBackendSessionId(session.id),
     processState: "standby",
@@ -6466,7 +6966,20 @@ function remoteSessionGone(session: TerminalSession, failure: TerminalSession["r
     remoteReplayGap: null,
     lastOutputSequence: null,
     recoveryState: null,
+    // A lost pane is no longer the owner's to restore.
+    continuity: null,
     backendUnavailableReason: REMOTE_SESSION_GONE_REASON,
+  };
+  if (!endRecorded) return gone;
+  // The id stays: a standby id reads as a resumable loss once the workspace is saved and reloaded.
+  return {
+    ...gone,
+    backendSessionId: session.backendSessionId,
+    remoteConnectionState: "disconnected",
+    // Why it was refused, such as another device controlling it, no longer matters.
+    remoteFailure: null,
+    continuity: { state: "none", owned: true, reason: OWNER_ENDED_REASON },
+    backendUnavailableReason: null,
   };
 }
 
@@ -6776,7 +7289,6 @@ function getDisposableSessionsForTab(state: WorkspaceState, tabId: string): Term
   const result: TerminalSession[] = [];
   const seenBackends = new Set<string>();
   for (const sessionId of getTabSessionIds(state, tabId)) {
-    if (isSessionReferencedOutsideTab(state, sessionId, tabId)) continue;
     const session = state.sessions[sessionId];
     if (!session) continue;
     const key = session.backendSessionId ?? session.id;
@@ -6791,7 +7303,7 @@ function getDisposableSessionsForTab(state: WorkspaceState, tabId: string): Term
  * A backend session is "live" when a close would destroy something the user can still
  * return to: a real daemon PTY (not a standby placeholder) that has not already exited.
  */
-function isLiveBackendSession(session: TerminalSession): boolean {
+export function isLiveBackendSession(session: TerminalSession): boolean {
   if (!session.backendSessionId) return false;
   if (isStandbyBackendSessionId(session.backendSessionId)) return false;
   if (session.lifecycle === "exited" || session.lifecycle === "failed") return false;
@@ -6809,21 +7321,15 @@ export function getLiveSessionsForTab(state: WorkspaceState, tabId: string): Ter
   return getDisposableSessionsForTab(state, tabId).filter(isLiveBackendSession);
 }
 
-/** Every session the given tabs own that closing all of them would dispose of. */
+/** Every session the given tabs show: closing them ends each one, wherever else it is shown. */
 export function getSessionsForTabs(state: WorkspaceState, tabIds: readonly string[]): TerminalSession[] {
   const closing = new Set(tabIds);
   const closingSessions = new Set<string>();
   for (const tabId of closing) {
     for (const sessionId of getTabSessionIds(state, tabId)) closingSessions.add(sessionId);
   }
-  const survivors = new Set<string>();
-  for (const tab of getAllTabs(state)) {
-    if (closing.has(tab.id)) continue;
-    for (const sessionId of getTabSessionIds(state, tab.id)) survivors.add(sessionId);
-  }
   const result: TerminalSession[] = [];
   for (const sessionId of closingSessions) {
-    if (survivors.has(sessionId)) continue;
     const session = state.sessions[sessionId];
     if (session) result.push(session);
   }
@@ -6840,9 +7346,6 @@ export function getLiveSessionsForPane(state: WorkspaceState, tabId: string, lea
   if (tabLayout.root.type === "leaf") return getLiveSessionsForTab(state, tabId);
   const sessionId = tabLayout.sessionIdsByLeafId?.[leafId];
   if (!sessionId) return [];
-  const sharingLeaves = Object.values(tabLayout.sessionIdsByLeafId ?? {}).filter((id) => id === sessionId);
-  if (sharingLeaves.length > 1) return [];
-  if (isSessionReferencedOutsideTab(state, sessionId, tabId)) return [];
   const session = state.sessions[sessionId];
   if (!session || !isLiveBackendSession(session)) return [];
   return [session];
@@ -6885,14 +7388,7 @@ export function getCloseBatchTabIds(state: WorkspaceState, tabId: string, mode: 
   return slice.filter((tab) => !tab.pinned).map((tab) => tab.id);
 }
 
-export function canonicalWorktreeKey(path: string): string {
-  if (!path) return "";
-  if (/^\\\\\?\\/.test(path) || /^[a-zA-Z]:[\\/]/.test(path)) {
-    const stripped = path.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
-    return stripped.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-  }
-  return path.replace(/\/+$/, "");
-}
+export { canonicalWorktreeKey };
 
 function findWorktreeLayoutEntry(layouts: Record<string, LayoutState>, path: string): [string, LayoutState] | undefined {
   const key = canonicalWorktreeKey(path);
@@ -7103,7 +7599,51 @@ function isAmbiguousRendererTransportError(error: unknown): boolean {
   return code === undefined || code === "UNKNOWN";
 }
 
-async function closeBackendSession(session: TerminalSession | undefined, services: WorkspaceServices) {
+/**
+ * Whether a refused close of `session` must keep its panes. A session with no reachable backend
+ * cannot answer, so its panes go at once.
+ */
+function closeCanBeRefused(session: TerminalSession): boolean {
+  if (!session.backendSessionId || localSplitIntent(session)) return false;
+  if (session.lifecycle === "exited" || session.lifecycle === "failed" || session.lifecycle === "starting") return false;
+  if (session.remoteConnectionState != null && session.remoteConnectionState !== "connected") return false;
+  return session.reconnectLifecycle == null || session.reconnectLifecycle === "idle";
+}
+
+/**
+ * Returns the error of a refused close. A close that has not answered in time counts as accepted
+ * for now; a refusal that arrives later goes to `onLateRefusal`.
+ */
+async function refusedClose(close: Promise<void>, onLateRefusal: (error: unknown) => void): Promise<unknown> {
+  let timedOut = false;
+  void close.catch((error: unknown) => {
+    if (timedOut && toIpcError(error).code !== "SESSION_NOT_FOUND") onLateRefusal(error);
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      resolve(null);
+    }, LAST_TAB_EXIT_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([close.then(() => null), timeout]);
+  } catch (error) {
+    return toIpcError(error).code === "SESSION_NOT_FOUND" ? null : error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function showCloseError(error: unknown) {
+  toast.error(`Could not close the session, it may still be running: ${toIpcError(error).message}`);
+}
+
+async function closeBackendSession(
+  session: TerminalSession | undefined,
+  services: WorkspaceServices,
+  options?: { removePanes?: boolean },
+) {
   // A role pane belongs to the supervisor's hub: closing its tab only hides it.
   if (session?.rolePane) {
     hideRolePane(session.rolePane);
@@ -7115,21 +7655,35 @@ async function closeBackendSession(session: TerminalSession | undefined, service
   }
   if (!session?.backendSessionId) return;
   try {
-    await services.closeTerminal(session.backendSessionId);
+    await (options
+      ? services.closeTerminal(session.backendSessionId, options)
+      : services.closeTerminal(session.backendSessionId));
   } finally {
     terminalEventBus.clearSession(session.backendSessionId);
   }
 }
 
-/** Closes a PTY that never became bound to a pane, clearing its buffered events. */
-async function closeOrphanBackend(backendSessionId: string, services: WorkspaceServices) {
-  try {
-    await services.closeTerminal(backendSessionId);
-  } catch (error) {
-    console.warn("Failed to close unowned terminal session:", backendSessionId, error);
-  } finally {
-    terminalEventBus.clearSession(backendSessionId);
-  }
+/** Closes a PTY that never became bound to its pane, clearing its buffered events. */
+async function closeOrphanBackend(
+  backendSessionId: string,
+  services: WorkspaceServices,
+  place: SessionPlace,
+  getSessions: () => WorkspaceState["sessions"],
+  closeUnused: typeof closeUnusedSession = closeUnusedSession,
+) {
+  await closeUnused(backendSessionId, {
+    place,
+    getSessions,
+    close: async () => {
+      try {
+        await services.closeTerminal(backendSessionId);
+      } catch (error) {
+        console.warn("Failed to close unowned terminal session:", backendSessionId, error);
+      } finally {
+        terminalEventBus.clearSession(backendSessionId);
+      }
+    },
+  });
 }
 
 function isHealthyLocalPty(session: TerminalSession): boolean {
@@ -7159,9 +7713,10 @@ async function closeBackendSessionAndWait(session: TerminalSession | undefined, 
   }
   if (!session?.backendSessionId) return;
   const backendSessionId = session.backendSessionId;
-  const exitPromise = services.waitForTerminalExit(backendSessionId, LAST_TAB_EXIT_TIMEOUT_MS);
+  // An exit that is not seen in time does not make an accepted close a refused one.
+  const exitPromise = services.waitForTerminalExit(backendSessionId, LAST_TAB_EXIT_TIMEOUT_MS).catch(() => undefined);
   try {
-    await services.closeTerminal(backendSessionId);
+    await services.closeTerminal(backendSessionId, { removePanes: true });
     await exitPromise;
   } finally {
     terminalEventBus.clearSession(backendSessionId);

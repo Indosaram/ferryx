@@ -4,6 +4,9 @@ import { afterEach as setupAfterEach, beforeEach as setupBeforeEach, vi } from "
 import { setAdvancedFeaturesFallbackForTests } from "../lib/advancedFeatures";
 import { clearHmrWorkspaceState } from "../state/hmrWorkspaceState";
 import { clearWorkspaceSnapshot } from "../state/workspaceSnapshotCache";
+import { cancelTimersWithWindow } from "./windowTimers";
+
+cancelTimersWithWindow();
 
 // Unit tests must explicitly supply their network responses. Never let an incomplete
 // component mock contact an account/relay server (including through jsdom's XHR).

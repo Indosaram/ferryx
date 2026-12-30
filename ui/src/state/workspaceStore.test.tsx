@@ -1,4 +1,5 @@
 import { JSDOM } from "jsdom";
+import { toast } from "../components/ui/sonner";
 
 if (typeof window === "undefined") {
   const dom = new JSDOM("<!DOCTYPE html><html><body></body></html>", { url: "http://localhost:3000" });
@@ -20,7 +21,7 @@ import { setLocalSplitPersistence } from "../lib/localSplitLifecycle";
 import { emitNativeTerminalPresentation, getDurableNativeBinding, resetNativeTerminalLifecycleForTest } from "../lib/nativeTerminalLifecycle";
 import { createLayoutState } from "./layout";
 import { clearHmrWorkspaceState } from "./hmrWorkspaceState";
-import { clearWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
+import { clearWorkspaceSnapshot, getWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
 const { canonicalWorktreeKey, useWorkspaceStore, workspaceReducer, hasNavigableSession, PROVIDER_SESSION_PROBE_AGENTS } = await import("./workspaceStore");
 type WorkspaceServices = import("./workspaceStore").WorkspaceServices;
 type WorkspaceState = import("./workspaceStore").WorkspaceState;
@@ -297,9 +298,15 @@ describe("useWorkspaceStore terminal ownership", () => {
       });
       // A wrong whole-tab path fails synchronously here, including pinned tabs
       // that issue no request. Awaiting a missing request cannot hide the failure.
-      expect(closeTerminal.mock.calls).toEqual([[`restored-backend-${closing}`]]);
+      expect(closeTerminal.mock.calls).toEqual([[`restored-backend-${closing}`, { removePanes: true }]]);
       expect(await requested).toBe(`restored-backend-${closing}`);
       expect(completed).toBe(false);
+      expect(result.current.state.sessions[`session-${closing}`]).toBeDefined();
+      await act(async () => {
+        releaseClose();
+        await operation;
+      });
+      expect(completed).toBe(true);
       expect(result.current.state.sessions[`session-${closing}`]).toBeUndefined();
       expect(result.current.state.sessions[`session-${sibling}`]).toBe(survivor);
       expect(result.current.state.layout.layoutsByTabId["tab-primary"].root).toEqual({
@@ -309,12 +316,7 @@ describe("useWorkspaceStore terminal ownership", () => {
         [`leaf-${sibling}`]: `session-${sibling}`,
       });
       expect(services.spawnTerminal).not.toHaveBeenCalled();
-      await act(async () => {
-        releaseClose();
-        await operation;
-      });
-      expect(completed).toBe(true);
-      expect(closeTerminal.mock.calls).toEqual([[`restored-backend-${closing}`]]);
+      expect(closeTerminal.mock.calls).toEqual([[`restored-backend-${closing}`, { removePanes: true }]]);
       expect(result.current.state.sessions[`session-${sibling}`]).toBe(survivor);
       expect(survivor.backendSessionId).toBe(`restored-backend-${sibling}`);
       expect(result.current.state.layout.tabs).toHaveLength(1);
@@ -643,6 +645,37 @@ describe("useWorkspaceStore terminal ownership", () => {
     expect(services.closeTerminal).toHaveBeenCalledWith("backend-orphaned");
   });
 
+  it("keeps a session another tab adopted before the closed tab's spawn answered", async () => {
+    let answerSpawn!: (backendId: string) => void;
+    const spawned = new Promise<string>((resolve) => { answerSpawn = resolve; });
+    let notifySpawn!: () => void;
+    const spawnStarted = new Promise<void>((resolve) => { notifySpawn = resolve; });
+    const { services } = createServices();
+    vi.mocked(services.spawnTerminal).mockImplementation(async () => {
+      notifySpawn();
+      return spawned;
+    });
+    const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree], services }));
+
+    let opening!: ReturnType<typeof result.current.openTab>;
+    await act(async () => {
+      opening = result.current.openTab(worktree);
+      await spawnStarted;
+    });
+    const pendingTabId = result.current.state.layout.activeTabId!;
+    await act(async () => {
+      await result.current.openTab(worktree, undefined, { sessionId: "backend-late", daemonEpoch: null, incarnation: null });
+      await result.current.closeTab(pendingTabId);
+    });
+    await act(async () => {
+      answerSpawn("backend-late");
+      await opening;
+    });
+
+    expect(services.closeTerminal).not.toHaveBeenCalled();
+    expect(Object.values(result.current.state.sessions).map((session) => session.backendSessionId)).toContain("backend-late");
+  });
+
   it("uses the target leaf session when splitting restored independent panes", async () => {
     const { services } = createServices();
     const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree], services }));
@@ -742,27 +775,38 @@ describe("useWorkspaceStore terminal ownership", () => {
     expect(services.closeTerminal).not.toHaveBeenCalled();
   });
 
-  it("keeps a split session alive while referenced and closes it after its final leaf is removed", async () => {
+  it("closing one pane of a shared session closes the session and every pane showing it", async () => {
     const { services } = createServices();
     const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree], services }));
+    // A split starts its own session, so two panes on one session come from the layout itself.
+    const shared = restoredSplitState();
+    shared.layout.layoutsByTabId["tab-primary"] = {
+      ...shared.layout.layoutsByTabId["tab-primary"],
+      root: {
+        type: "split",
+        direction: "horizontal",
+        first: { type: "leaf", leafId: "leaf-1" },
+        second: {
+          type: "split",
+          direction: "vertical",
+          first: { type: "leaf", leafId: "leaf-2" },
+          second: { type: "leaf", leafId: "leaf-3" },
+          ratio: 0.5,
+        },
+        ratio: 0.5,
+      },
+      sessionIdsByLeafId: { "leaf-1": "session-1", "leaf-2": "session-2", "leaf-3": "session-2" },
+    };
 
-    act(() => result.current.restoreWorkspace(restoredSplitState()));
-    await act(async () => {
-      await result.current.splitPane("tab-primary", "leaf-2", "vertical");
-    });
-    const duplicatedLeafId = result.current.state.layout.layoutsByTabId["tab-primary"].activeLeafId!;
+    act(() => result.current.restoreWorkspace(shared));
+    expect(result.current.state.layout.layoutsByTabId["tab-primary"].sessionIdsByLeafId["leaf-3"]).toBe("session-2");
 
     await act(async () => {
-      await result.current.closePane("tab-primary", duplicatedLeafId);
+      await result.current.closePane("tab-primary", "leaf-3");
     });
-    expect(services.closeTerminal).not.toHaveBeenCalledWith("restored-backend-2");
-    expect(result.current.state.sessions["session-2"]).toBeDefined();
-
-    await act(async () => {
-      await result.current.closePane("tab-primary", "leaf-2");
-    });
-    expect(services.closeTerminal).toHaveBeenCalledWith("restored-backend-2");
+    expect(vi.mocked(services.closeTerminal).mock.calls).toEqual([["restored-backend-2", { removePanes: true }]]);
     expect(result.current.state.sessions["session-2"]).toBeUndefined();
+    expect(result.current.state.layout.layoutsByTabId["tab-primary"].root).toEqual({ type: "leaf", leafId: "leaf-1" });
   });
 
   it("promotes a surviving pane session when the tab's primary leaf is closed", async () => {
@@ -778,7 +822,7 @@ describe("useWorkspaceStore terminal ownership", () => {
     expect(tab.kind).not.toBe("browser");
     if (tab.kind !== "browser" && tab.kind !== "file") expect(tab.sessionId).toBe("session-2");
     expect(result.current.state.sessions["session-1"]).toBeUndefined();
-    expect(services.closeTerminal).toHaveBeenCalledWith("restored-backend-1");
+    expect(services.closeTerminal).toHaveBeenCalledWith("restored-backend-1", { removePanes: true });
   });
 
   it("closes individual panes in a tab layout", async () => {
@@ -837,7 +881,7 @@ describe("useWorkspaceStore terminal ownership", () => {
       await result.current.closeTabsToRight(docsTabId);
     });
     expect(result.current.state.layout.tabs.map((tab) => tab.id)).toEqual([docsTabId, featureTabId]);
-    expect(services.closeTerminal).toHaveBeenCalledWith("backend-1");
+    expect(services.closeTerminal).toHaveBeenCalledWith("backend-1", { removePanes: true });
 
     (services.closeTerminal as any).mockClear();
     await act(async () => {
@@ -867,10 +911,10 @@ describe("useWorkspaceStore terminal ownership", () => {
     });
 
     expect(result.current.state.layout.tabs.some((tab) => tab.id === "tab-supervisor")).toBe(false);
-    expect(services.closeTerminal).not.toHaveBeenCalledWith("restored-backend-3");
+    expect(vi.mocked(services.closeTerminal).mock.calls.some(([backendSessionId]) => backendSessionId === "restored-backend-3")).toBe(false);
   });
 
-  it("closes every unshared backend session owned by a tab", async () => {
+  it("closes every backend session shown by a tab", async () => {
     const { services } = createServices();
     const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree, featureWorktree], services }));
     const state = restoredSplitState();
@@ -892,8 +936,8 @@ describe("useWorkspaceStore terminal ownership", () => {
     expect(result.current.state.layout.tabs.map((tab) => tab.id)).toEqual(["tab-secondary"]);
     expect(result.current.state.sessions["session-1"]).toBeUndefined();
     expect(result.current.state.sessions["session-2"]).toBeUndefined();
-    expect(services.closeTerminal).toHaveBeenCalledWith("restored-backend-1");
-    expect(services.closeTerminal).toHaveBeenCalledWith("restored-backend-2");
+    expect(services.closeTerminal).toHaveBeenCalledWith("restored-backend-1", { removePanes: true });
+    expect(services.closeTerminal).toHaveBeenCalledWith("restored-backend-2", { removePanes: true });
   });
 
   it("closes the last tab only after lifecycle-confirmed writer release", async () => {
@@ -909,7 +953,7 @@ describe("useWorkspaceStore terminal ownership", () => {
     const closingBackendId = result.current.state.sessions[closingSessionId].backendSessionId!;
 
     const closePromise = result.current.closeTab(closingTabId);
-    await waitFor(() => expect(services.closeTerminal).toHaveBeenCalledWith(closingBackendId));
+    await waitFor(() => expect(services.closeTerminal).toHaveBeenCalledWith(closingBackendId, { removePanes: true }));
 
     expect(services.waitForTerminalExit).toHaveBeenCalledWith(closingBackendId, 5_000);
     expect(services.spawnTerminal).toHaveBeenCalledTimes(1);
@@ -1193,7 +1237,7 @@ describe("session title activity", () => {
       await result.current.closeTab(tab1Id);
     });
 
-    expect(services.closeTerminal).toHaveBeenCalledWith(backendId);
+    expect(services.closeTerminal).toHaveBeenCalledWith(backendId, { removePanes: true });
   });
 
   it("closes the backend session when closing a pane", async () => {
@@ -1206,7 +1250,7 @@ describe("session title activity", () => {
       await result.current.closePane("tab-primary", "leaf-2");
     });
 
-    expect(services.closeTerminal).toHaveBeenCalledWith("restored-backend-2");
+    expect(services.closeTerminal).toHaveBeenCalledWith("restored-backend-2", { removePanes: true });
   });
 
   it("closes the backend session when closing a sole tab", async () => {
@@ -1228,7 +1272,7 @@ describe("session title activity", () => {
       await result.current.closeTab(tabId);
     });
 
-    expect(services.closeTerminal).toHaveBeenCalledWith(backendId);
+    expect(services.closeTerminal).toHaveBeenCalledWith(backendId, { removePanes: true });
   });
 
   function soleTabState(session: TerminalSession): WorkspaceState {
@@ -1269,15 +1313,160 @@ describe("session title activity", () => {
     });
 
     await waitFor(() => expect(result.current.state.layout.tabs).toHaveLength(0));
-    expect(services.closeTerminal).toHaveBeenCalledWith("backend-lost");
+    expect(services.closeTerminal).toHaveBeenCalledWith("backend-lost", { removePanes: true });
     expect(services.waitForTerminalExit).not.toHaveBeenCalled();
   });
 
-  it("removes the sole tab when its backend close rejects", async () => {
+  it("closes a session shown in a parked worktree layout from the active one", async () => {
+    const { services } = createServices();
+    const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree, featureWorktree], services }));
+    const state = restoredSplitState();
+    const parkedTab: TerminalTab = { id: "tab-parked", label: "parked", sessionId: "session-1" };
+    state.worktreeLayouts = {
+      [featureWorktree.path]: {
+        tabs: [parkedTab],
+        activeTabId: parkedTab.id,
+        layoutsByTabId: {
+          [parkedTab.id]: {
+            root: { type: "leaf", leafId: "leaf-parked" },
+            activeLeafId: "leaf-parked",
+            expandedLeafId: null,
+            sessionIdsByLeafId: { "leaf-parked": "session-1" },
+          },
+        },
+      },
+    };
+    act(() => result.current.restoreWorkspace(state));
+
+    await act(async () => {
+      await result.current.closePane("tab-primary", "leaf-1");
+    });
+
+    expect(vi.mocked(services.closeTerminal).mock.calls).toEqual([["restored-backend-1", { removePanes: true }]]);
+    expect(result.current.state.worktreeLayouts?.[featureWorktree.path]?.tabs ?? []).toEqual([]);
+    expect(result.current.state.sessions["session-1"]).toBeUndefined();
+  });
+
+  function twoViewState(second: { pinned?: boolean } = {}): WorkspaceState {
+    const first: TerminalTab = { id: "tab-first", label: "first", sessionId: "session-1" };
+    const view: TerminalTab = { id: "tab-view", label: "view", sessionId: "session-1", ...second };
+    const leaf = (leafId: string) => ({
+      root: { type: "leaf" as const, leafId }, activeLeafId: leafId, expandedLeafId: null,
+      sessionIdsByLeafId: { [leafId]: "session-1" },
+    });
+    return {
+      worktrees: [worktree],
+      activeWorktreePath: worktree.path,
+      sessions: { "session-1": restoredSession("session-1", "restored-backend-1") },
+      layout: {
+        tabs: [first, view], activeTabId: first.id,
+        layoutsByTabId: { [first.id]: leaf("leaf-first"), [view.id]: leaf("leaf-view") },
+      },
+    };
+  }
+
+  it.each([["another tab", false], ["a pinned tab", true]])(
+    "closing a session removes its view in %s", async (_name, pinned) => {
+      const { services } = createServices();
+      const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree], services }));
+      act(() => result.current.restoreWorkspace(twoViewState({ pinned })));
+      expect(result.current.state.layout.tabs).toHaveLength(2);
+
+      await act(async () => {
+        await result.current.closeTab("tab-first");
+      });
+
+      expect(vi.mocked(services.closeTerminal).mock.calls).toEqual([["restored-backend-1", { removePanes: true }]]);
+      expect(result.current.state.layout.tabs).toEqual([]);
+      expect(result.current.state.sessions["session-1"]).toBeUndefined();
+    });
+
+  it("closes a session shown in a parked workspace", async () => {
+    const { services } = createServices();
+    const parked: WorkspaceState = { ...twoViewState(), workspaceId: "beta" };
+    setWorkspaceSnapshot("beta", parked);
+    const { result } = renderHook(() => useWorkspaceStore({ workspaceId: "alpha", initialWorktrees: [worktree], services }));
+    act(() => result.current.restoreWorkspace({ ...twoViewState(), workspaceId: "alpha" }));
+
+    await act(async () => {
+      await result.current.closeTab("tab-first");
+    });
+
+    expect(getWorkspaceSnapshot("beta")?.layout.tabs).toEqual([]);
+    expect(getWorkspaceSnapshot("beta")?.sessions["session-1"]).toBeUndefined();
+  });
+
+  it("killing a session by its backend id removes every pane showing it", async () => {
+    const { services } = createServices();
+    const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree], services }));
+    act(() => result.current.restoreWorkspace(twoViewState()));
+
+    await act(async () => {
+      await result.current.killSession("restored-backend-1");
+    });
+
+    expect(vi.mocked(services.closeTerminal).mock.calls).toEqual([["restored-backend-1", { removePanes: true }]]);
+    expect(result.current.state.layout.tabs).toEqual([]);
+    expect(result.current.state.sessions["session-1"]).toBeUndefined();
+  });
+
+  it("killing a session that is already gone still removes its panes", async () => {
+    const { services } = createServices();
+    vi.mocked(services.closeTerminal).mockRejectedValueOnce({ code: "SESSION_NOT_FOUND", message: "gone", details: {} });
+    const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree], services }));
+    act(() => result.current.restoreWorkspace(twoViewState()));
+
+    await act(async () => {
+      await result.current.killSession("restored-backend-1");
+    });
+
+    expect(result.current.state.layout.tabs).toEqual([]);
+  });
+
+  it("closing the window sends no close", async () => {
+    const { services } = createServices();
+    const { result, unmount } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree], services }));
+    act(() => result.current.restoreWorkspace(twoViewState()));
+
+    await act(async () => {
+      window.dispatchEvent(new window.Event("beforeunload"));
+      window.dispatchEvent(new window.Event("pagehide"));
+      unmount();
+    });
+
+    expect(services.closeTerminal).not.toHaveBeenCalled();
+  });
+
+  it("reports a refusal that arrives after the panes are gone", async () => {
+    const { services } = createServices();
+    let refuse!: (error: unknown) => void;
+    services.closeTerminal = vi.fn(() => new Promise<void>((_, reject) => { refuse = reject; }));
+    const shown = vi.spyOn(toast, "error");
+    const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree], services }));
+    act(() => result.current.restoreWorkspace(restoredSplitState()));
+
+    vi.useFakeTimers();
+    try {
+      const closing = result.current.closePane("tab-primary", "leaf-2");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+        await closing;
+      });
+      expect(shown).not.toHaveBeenCalled();
+      await act(async () => {
+        refuse({ code: "REMOTE_CLOSE_FAILED", message: "transport down", details: {} });
+      });
+      expect(shown).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      shown.mockRestore();
+    }
+  });
+
+  it("keeps every pane when the backend refuses the close", async () => {
     const { services } = createServices();
     const failure = { code: "REMOTE_CLOSE_FAILED", message: "transport down", details: {} };
     services.closeTerminal = vi.fn(async () => { throw failure; });
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree], services }));
     act(() => result.current.restoreWorkspace(soleTabState(restoredSession("session-sole", "backend-sole"))));
 
@@ -1285,9 +1474,8 @@ describe("session title activity", () => {
       await result.current.closeTab("tab-sole");
     });
 
-    expect(result.current.state.layout.tabs).toHaveLength(0);
-    expect(result.current.state.sessions["session-sole"]).toBeUndefined();
-    expect(warn).toHaveBeenCalledWith("Failed to close terminal session:", "backend-sole", failure);
+    expect(result.current.state.layout.tabs).toHaveLength(1);
+    expect(result.current.state.sessions["session-sole"]).toBeDefined();
   });
 
   it("bounds the healthy sole-tab exit wait when the backend close never settles", async () => {
@@ -1314,7 +1502,7 @@ describe("session title activity", () => {
     }
   });
 
-  it("removes a connected SSH sole tab immediately before closeTerminal settles", async () => {
+  it("removes a connected SSH sole tab once its close is accepted, without awaiting a PTY exit", async () => {
     const { services } = createServices();
     let resolveClose!: () => void;
     services.closeTerminal = vi.fn(() => new Promise<void>((resolve) => { resolveClose = resolve; }));
@@ -1338,16 +1526,16 @@ describe("session title activity", () => {
       closing = result.current.closeTab("tab-sole");
     });
 
-    // Connected SSH sessions are not local PTYs: CLOSE_TAB must dispatch synchronously without
-    // holding the tab open on waitForTerminalExit/closeTerminal while the daemon emits Disconnected.
-    expect(result.current.state.layout.tabs).toHaveLength(0);
+    // The pane stays until the close is accepted, and SSH sessions never wait for a PTY exit.
+    expect(result.current.state.layout.tabs).toHaveLength(1);
     expect(services.waitForTerminalExit).not.toHaveBeenCalled();
-    expect(services.closeTerminal).toHaveBeenCalledWith("backend-ssh-sole");
+    expect(services.closeTerminal).toHaveBeenCalledWith("backend-ssh-sole", { removePanes: true });
 
     await act(async () => {
       resolveClose();
       await closing;
     });
+    expect(result.current.state.layout.tabs).toHaveLength(0);
   });
 });
 
@@ -1649,7 +1837,8 @@ describe("worktree tab and session isolation", () => {
       await result.current.syncWorktrees([worktree]);
     });
 
-    expect(result.current.state.worktrees.map((entry) => entry.path)).toEqual([worktree.path]);
+    // The row stays with the pane, so that it can still be chosen and is saved.
+    expect(result.current.state.worktrees).toEqual([worktree, featureWorktree]);
     expect(
       Object.values(result.current.state.sessions).some((session) => session.backendSessionId === featureBackend),
     ).toBe(true);

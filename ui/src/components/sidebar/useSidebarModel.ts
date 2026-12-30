@@ -6,6 +6,7 @@ import { useEffect, useMemo, useReducer, useSyncExternalStore } from "react";
 
 import { useAdvancedFeatures } from "../../lib/advancedFeatures";
 import { useSidebarShowWorktrees } from "../../lib/generalSettings";
+import { isMachineOffline, sshMachineKey, subscribeMachineContact } from "../../lib/machineContact";
 import { getPairedHostReachability, subscribePairedHostReachability } from "../../lib/pairedHostReachability";
 import { getPairedHostRoute, subscribePairedHostRoute } from "../../lib/pairedHostRoute";
 import { getPairedHostPlatforms, resolvePairedHostPlatform, subscribePairedHostPlatforms } from "../../lib/pairedHostPlatform";
@@ -17,12 +18,15 @@ import type { RegisteredProject } from "../../lib/tauri";
 import type { ActiveAgent, AgentState, Worktree } from "../../lib/types";
 import { remoteHostStore } from "../../state/remoteHostStore";
 import { worktreeListingFailureStore } from "../../state/worktreeListingFailures";
+import type { AccountKeyOf, OwnerOrders } from "./ownerOrder";
 import { buildSidebarModel } from "./sidebarModel";
 import type { SidebarSyncStatus } from "./sidebarSyncStatus";
 
 export function agentStatesByPath(agents: Iterable<readonly [string, Pick<ActiveAgent, "state">]>): Record<string, AgentState> {
   return Object.fromEntries([...agents].map(([path, agent]) => [path, agent.state]));
 }
+
+const isSshHostOffline = (hostId: string): boolean => isMachineOffline(sshMachineKey(hostId));
 
 export type DesktopSidebarSource = {
   readonly projects: RegisteredProject[];
@@ -39,6 +43,10 @@ export type DesktopSidebarPersisted = {
   /** The pre-import `localStorage` order; ignored for any workspace the server orders. */
   readonly worktreeOrder: WorktreeOrder;
   readonly collapsedGroupIds: ReadonlySet<string>;
+  /** The owner daemons' orders by workspace id (`SidebarModelInput.ownerOrders`). */
+  readonly ownerOrders?: OwnerOrders;
+  /** The account document's keys while it is the project list (`SidebarModelInput.accountKeyOf`). */
+  readonly accountKeyOf?: AccountKeyOf;
   /**
    * The server-owned section order (`workspaceId -> lifecycle keys`). The sidebar reads its
    * order from here, so a drag outlives this window. Absent before the first server read (or
@@ -67,10 +75,11 @@ export function useSidebarModel(source: DesktopSidebarSource, persisted: Desktop
     const unsubReach = subscribePairedHostReachability(bumpReachability);
     const unsubRoute = subscribePairedHostRoute(bumpReachability);
     const unsubSsh = subscribeSshHosts(bumpReachability);
-    return () => { unsubReach(); unsubRoute(); unsubSsh(); };
+    const unsubContact = subscribeMachineContact(bumpReachability);
+    return () => { unsubReach(); unsubRoute(); unsubSsh(); unsubContact(); };
   }, []);
   const rowsInput = useMemo(
-    () => ({ worktrees, projects, activeProjectId, inactiveProjectWorktrees, hosts, remoteState, reachability: getPairedHostReachability, route: getPairedHostRoute,
+    () => ({ worktrees, projects, activeProjectId, inactiveProjectWorktrees, hosts, remoteState, reachability: getPairedHostReachability, sshOffline: isSshHostOffline, route: getPairedHostRoute,
       ...(protectedWorkspaceIds ? { protectedWorkspaceIds } : {}),
       hostPlatformFor: (target: ProjectTarget) => {
         if (target.kind === "ssh") return resolveSshHostPlatform(target.hostId, tailscaleTargets.get(target.hostId), hosts);
@@ -83,12 +92,14 @@ export function useSidebarModel(source: DesktopSidebarSource, persisted: Desktop
     // eslint-disable-next-line react-hooks/exhaustive-deps -- reachabilityVersion invalidates the store reads inside
     [activeProjectId, hosts, inactiveProjectWorktrees, projects, worktrees, remoteState, reachabilityVersion, platforms, tailscaleTargets, protectedWorkspaceIds],
   );
-  const { worktreeOrder, collapsedGroupIds, laneOrder, laneLifecycles, laneOwners } = persisted;
+  const { worktreeOrder, ownerOrders, accountKeyOf, collapsedGroupIds, laneOrder, laneLifecycles, laneOwners } = persisted;
   const model = useMemo(() => buildSidebarModel({
     ...rowsInput,
     source: "desktop",
     generatedAt: "",
     worktreeOrder,
+    ...(ownerOrders ? { ownerOrders } : {}),
+    ...(accountKeyOf ? { accountKeyOf } : {}),
     ...(laneOrder ? { laneOrder } : {}),
     ...(laneLifecycles ? { laneLifecycles } : {}),
     ...(laneOwners ? { laneOwners } : {}),
@@ -97,6 +108,6 @@ export function useSidebarModel(source: DesktopSidebarSource, persisted: Desktop
     showWorktrees,
     listingFailures,
     ...(syncStatus ? { syncStatus } : {}),
-  }), [advancedFeatures, collapsedGroupIds, laneLifecycles, laneOrder, laneOwners, listingFailures, rowsInput, showWorktrees, syncStatus, worktreeOrder]);
+  }), [accountKeyOf, advancedFeatures, collapsedGroupIds, laneLifecycles, laneOrder, laneOwners, listingFailures, ownerOrders, rowsInput, showWorktrees, syncStatus, worktreeOrder]);
   return { model, rowsInput };
 }

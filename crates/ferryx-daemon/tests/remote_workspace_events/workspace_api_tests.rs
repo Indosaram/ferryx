@@ -1401,6 +1401,8 @@ async fn desktop_scope_retains_offline_members_without_registering_or_deleting_l
     let owned = service.clone();
     ferryx_foundation::blocking::run_blocking(move || {
         owned.sync_desktop_local_projects(vec![]).unwrap();
+        // Its registry row outlives the desktop's list, so it is named as removed.
+        assert_eq!(owned.removed_desktop_projects().unwrap(), vec!["legacy"]);
         Ok(())
     })
     .await

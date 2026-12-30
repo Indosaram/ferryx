@@ -84,9 +84,10 @@ impl Fixture {
         }
     }
     pub async fn create(&self) -> Value {
+        // Longer than the server's own 40 s deadline, so its answer always arrives first.
         let client = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
             .build()
             .unwrap();
         let text = client
@@ -145,23 +146,11 @@ impl Fixture {
             let pty = backend.get_session(&id);
             let pid = pty.as_ref().and_then(|pty| pty.pid());
             if pty.is_some() {
-                #[cfg(windows)]
-                {
-                    // The daemon screen mirror already answers ConPTY's startup ESC[6n] while no
-                    // native surface is attached; injecting a second CPR here corrupts the live
-                    // shell prompt before `exit` runs.
-                    eprintln!("A10 cleanup phase 2: sending graceful exit for id={id}");
-                    backend
-                        .write_input(&id, b"\r\nexit\r\n")
-                        .expect("write exit command must succeed");
-                }
-                #[cfg(not(windows))]
-                {
-                    backend
-                        .close_session(&id)
-                        .await
-                        .expect("Unix backend close_session must succeed");
-                }
+                // Never an `exit` typed into the shell: one still starting may not read it in time.
+                backend
+                    .close_session(&id)
+                    .await
+                    .expect("backend close_session must succeed");
             }
 
             // Await daemon machine lifecycle completion bounded by 5s.

@@ -50,8 +50,12 @@ pub use ferryx_daemon_protocol::manifest;
 #[cfg(feature = "mail")]
 pub use ferryx_remote_gateway::daemon::mail_watcher_host;
 pub mod owner_admission;
+pub mod paired_close;
 pub mod paired_ssh_panes;
+pub mod pane_continuity;
 pub mod parent_notice;
+mod plain_ssh_targets;
+mod ssh_layouts;
 pub use ferryx_daemon_client::daemon::protocol;
 pub use ferryx_foundation::perf_counters;
 pub mod proxy;
@@ -73,6 +77,8 @@ pub mod runtime_fs;
 pub mod runtime_stage;
 pub mod server;
 pub use ferryx_terminal::session_lifecycle;
+#[cfg(windows)]
+pub mod session_end;
 pub mod session_service;
 pub mod sidebar_snapshot;
 pub mod split_journal;

@@ -390,7 +390,8 @@ describe("native terminal presentation retention", () => {
     });
     expect(commands("cmd_native_terminal_attach")).toHaveLength(2);
     expect(commands("cmd_native_terminal_send_input")).toHaveLength(1);
-    expect(view.queryByRole("alert")).toBeNull();
+    // The same session, bound anew: its user is told that the key was lost.
+    expect(view.getByRole("alert")).toHaveTextContent("Your last input was not sent. Type it again.");
   });
 
   it("uncovers a pane whose first frame finishes after set_bounds gave up waiting", async () => {
@@ -535,8 +536,14 @@ describe("native terminal presentation retention", () => {
     // Given: an unrelated pane stays mounted while SSH owns the outgoing surface.
     let finishAttach!: () => void;
     const pendingAttach = new Promise<void>((resolve) => { finishAttach = resolve; });
+    let firstDetach!: () => void;
+    const detached = new Promise<void>((resolve) => { firstDetach = resolve; });
+    let secondDetach!: () => void;
+    const detachedAgain = new Promise<void>((resolve) => { secondDetach = resolve; });
+    let detaches = 0;
     bridge.invoke.mockImplementation(async (command, args) => {
       if (command === "cmd_native_terminal_attach" && args?.sessionId === "backend-a" && attachPending) return pendingAttach;
+      if (command === "cmd_native_terminal_detach") (++detaches === 1 ? firstDetach : secondDetach)();
       return command === "cmd_native_terminal_set_bounds" ? PRESENTED : undefined;
     });
     const outgoing = { ...session(), workspaceId: "remote:ssh", incarnation: "ssh-life", daemonEpoch: "ssh-epoch" };
@@ -551,12 +558,15 @@ describe("native terminal presentation retention", () => {
     await act(async () => {
       view.rerender(<><NativeTerminalPane key="sibling" session={sibling} /><NativeTerminalPane key="local" session={incoming} /></>);
     });
-    await act(async () => { finishAttach(); await pendingAttach; });
+    await act(async () => { await detached; });
 
     // Then: teardown carries the SSH tuple, never the incoming or sibling identity.
-    expect(commands("cmd_native_terminal_detach")).toEqual([
-      ["cmd_native_terminal_detach", { sessionId: "backend-a", attachTuple: outgoingTuple }],
-    ]);
+    const outgoingDetach = ["cmd_native_terminal_detach", { sessionId: "backend-a", attachTuple: outgoingTuple }];
+    expect(commands("cmd_native_terminal_detach")).toEqual([outgoingDetach]);
+
+    // An attach that finishes after its pane left shows the surface again, so only then it is detached once more.
+    await act(async () => { finishAttach(); await (attachPending ? detachedAgain : pendingAttach); });
+    expect(commands("cmd_native_terminal_detach")).toEqual(attachPending ? [outgoingDetach, outgoingDetach] : [outgoingDetach]);
     expect(view.getAllByTestId("native-terminal-pane").map((pane) => pane.getAttribute("data-native-terminal-presented"))).toEqual(["true", "true"]);
   });
 
@@ -761,6 +771,19 @@ describe("native terminal presentation retention", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("attaches a pane of a shared layout only once it has an id of this computer's daemon", async () => {
+    const shared: TerminalSession = { ...session("owner-pty"), id: "layout-sync:owner-pty",
+      workspaceId: `daemon:${"a".repeat(64)}` };
+    const view = render(<NativeTerminalPane session={shared} active />);
+    await act(async () => {});
+    expect(commands("cmd_native_terminal_attach")).toHaveLength(0);
+
+    view.rerender(<NativeTerminalPane session={{ ...shared, backendSessionId: "daemon-session:proxy" }} active />);
+    await act(async () => {});
+    expect(commands("cmd_native_terminal_attach").map(([, args]) => (args as { sessionId: string }).sessionId))
+      .toEqual(["daemon-session:proxy"]);
   });
 
   it("clears a blocked admission and attaches when external paired recovery transitions to connected, while keeping exited latched", async () => {

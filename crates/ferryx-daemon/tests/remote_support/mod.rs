@@ -131,16 +131,31 @@ pub mod test_support {
         assert_eq!(bound, 0, "bind {}: {error}", path.display());
     }
 
-    /// A pane program that runs as `mhc`: `cat` under that name prints a marker, then idles on the PTY.
+    /// A pane program that runs as `mhc`, prints a marker and then echoes its input.
     #[cfg(unix)]
     pub fn mhc_command(bin: &std::path::Path) -> portable_pty::CommandBuilder {
-        let marker = bin.join("running");
-        std::fs::write(&marker, MHC_RUNNING).unwrap();
         let mhc = bin.join("mhc");
-        std::os::unix::fs::symlink("/bin/cat", &mhc).unwrap();
+        // Linux may ship `/bin/cat` as one multi-call binary that dispatches on its own name and
+        // exits under this one, so a shell plays the part there. macOS `/bin/sh` re-executes
+        // another binary and would lose the name.
+        let program = if cfg!(target_os = "macos") {
+            "/bin/cat"
+        } else {
+            "/bin/sh"
+        };
+        std::os::unix::fs::symlink(program, &mhc).unwrap();
         let mut command = portable_pty::CommandBuilder::new(&mhc);
-        command.arg(&marker);
-        command.arg("-");
+        if cfg!(target_os = "macos") {
+            let marker = bin.join("running");
+            std::fs::write(&marker, MHC_RUNNING).unwrap();
+            command.arg(&marker);
+            command.arg("-");
+        } else {
+            command.arg("-c");
+            command.arg(format!(
+                "printf %s {MHC_RUNNING}; while IFS= read -r line; do printf '%s\\n' \"$line\"; done"
+            ));
+        }
         command
     }
 

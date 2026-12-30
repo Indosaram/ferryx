@@ -523,7 +523,12 @@ where
         Some(id) if ferryx_terminal_types::session::is_paired_session_id(&id) => {
             match lookup(id).await {
                 Ok(Some(host_id)) => Ok(Some(host_id)),
-                _ => Err(IpcError::new(
+                Err(_) => Err(IpcError::new(
+                    IpcErrorCode::SessionNotFound,
+                    "The paired terminal session could not be looked up",
+                )
+                .with_details(serde_json::json!({ "reason": "pairedLookupFailed" }))),
+                Ok(None) => Err(IpcError::new(
                     IpcErrorCode::SessionNotFound,
                     "The paired terminal session is no longer available",
                 )

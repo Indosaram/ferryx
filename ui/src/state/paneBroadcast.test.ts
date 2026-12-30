@@ -72,6 +72,17 @@ describe("broadcast selection store", () => {
 });
 
 describe("broadcastInputToLeaves", () => {
+  it("does not send the end of a line whose beginning a pane lost, and sends the next one", async () => {
+    terminalInputQueue.markInputLost("s-lost");
+    const args = { selectedLeafIds: ["a"], resolveTarget: resolverFor([target("a", "s-lost")]), payload: { text: "tail\r" } };
+
+    const receipt = await broadcastInputToLeaves(args);
+    expect(core.invoke).not.toHaveBeenCalled();
+    expect(receipt.retryableLeafIds).toEqual(["a"]);
+
+    expect((await broadcastInputToLeaves(args)).counts.sent).toBe(1);
+  });
+
   it("writes once per backendSessionId and records the mirror as deduplicated", async () => {
     const queue = new NativeTerminalInputQueueManager();
     const enqueue = vi.fn(queueEnqueue(queue));

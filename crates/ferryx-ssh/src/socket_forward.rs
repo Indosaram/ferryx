@@ -1334,9 +1334,13 @@ mod tests {
     /// it, so polling `kill -0` is the only observation available; the bound makes an unproven
     /// claim fail loudly instead of hanging.
     async fn await_dead(pid: u32) -> bool {
+        await_end(|| alive(pid)).await
+    }
+
+    async fn await_end(alive: impl Fn() -> bool) -> bool {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            if !alive(pid) {
+            if !alive() {
                 return true;
             }
             if tokio::time::Instant::now() >= deadline {
@@ -2474,8 +2478,14 @@ mod tests {
         // The whole point: no `Drop`, no unwinding, no chance to run teardown.
         unsafe { libc::kill(owner_pid as libc::pid_t, libc::SIGKILL) };
         let _ = owner.wait();
+        // The orphan belongs to pid 1 now, which in a container may never reap it: a zombie holds no
+        // socket, so it counts as ended.
+        let orphan = ferryx_terminal::session::AdoptedProcess {
+            pid: ssh_pid,
+            process_group: None,
+        };
         assert!(
-            await_dead(ssh_pid).await,
+            await_end(|| orphan.is_alive()).await,
             "a SIGKILLed owner must not leave ssh serving its socket (pid {ssh_pid})"
         );
     }

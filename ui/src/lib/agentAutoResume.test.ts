@@ -92,6 +92,17 @@ describe("agentAutoResume", () => {
       expect(collectAutoResumeCandidates(state)).toEqual(["sess-exited"]);
     });
 
+    it("leaves a pane its owner restores to the owner, and resumes the rest as before", () => {
+      const state = createMockState({
+        sessions: {
+          owned: { ...agentSession("owned"), continuity: { state: "failed", owned: true } },
+          unowned: { ...agentSession("unowned"), continuity: { state: "interrupted", owned: false } },
+          olderHost: agentSession("olderHost"),
+        },
+      });
+      expect([...collectAutoResumeCandidates(state)].sort()).toEqual(["olderHost", "unowned"]);
+    });
+
     it("skips unsupported agents and missing resume references", () => {
       const state = createMockState({
         sessions: {

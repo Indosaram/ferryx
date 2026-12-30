@@ -9,6 +9,7 @@ import type { WorkspaceState } from "./state/workspaceStore";
 import {
   clearWorkspaceSnapshot,
   listWorkspaceSnapshots,
+  setSavedSessionUnread,
   setWorkspaceSnapshot,
   subscribeWorkspaceSnapshots,
 } from "./state/workspaceSnapshotCache";
@@ -151,6 +152,19 @@ describe("App reactive SSH-to-paired promotion & Air/Pro end-to-end parity", () 
   afterEach(() => {
     cleanup();
     clearWorkspaceSnapshot();
+  });
+
+  it("keeps an SSH project while the saved session could not be read", async () => {
+    setSavedSessionUnread(true);
+    let state!: Parameters<Parameters<typeof PromotionHarness>[0]["onState"]>[0];
+    await act(async () => {
+      render(<PromotionHarness initialLocalProjects={[daemonFerryx, sshFerryx]} initialActiveProjectId="daemon:5e8f" onState={(s) => { state = s; }} />);
+    });
+    expect(state.localProjects.map((project) => project.workspaceId)).toEqual(["daemon:5e8f", "ssh:a2e5"]);
+
+    // Once it was read, a project that holds nothing is folded as before.
+    await act(async () => { setSavedSessionUnread(false); });
+    expect(state.localProjects.map((project) => project.workspaceId)).toEqual(["daemon:5e8f"]);
   });
 
   it("auto-promotes idle Air/Pro duplicate ssh:* -> daemon:* and aligns sidebar model with Cmd+1", async () => {

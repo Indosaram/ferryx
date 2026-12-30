@@ -371,6 +371,38 @@ describe("account sidebar sync", () => {
     expect(second.store.pending).toEqual([]);
   });
 
+  it("a machine moved offline trades places only within its group, beside another project moved or re-keyed meanwhile", async () => {
+    const P = project("m-b", "p");
+    const Q = project("m-b", "q");
+    const server = createServer();
+    server.write(doc(X, P, Y, Z));
+    const machineA = createMachine("m-a");
+    seedCache(machineA.storage, "acct-a", { revision: 1, document: doc(X, P, Y, Z) });
+    server.offline = true;
+    const before = machineA.open();
+    before.store.apply({ type: "reorderWithin", keys: [Z.key, X.key] });
+    expect(keys(before.store.document)).toEqual([Z, P, Y, X].map((entry) => entry.key));
+    await settle();
+    before.close();
+
+    // Another desktop moved Y to the front and re-keyed P as Q.
+    server.write(doc(Y, X, Q, Z));
+    const after = machineA.open();
+    expect(after.store.pending).toEqual([{ type: "reorderWithin", keys: [Z.key, X.key] }]);
+    server.offline = false;
+    await vi.advanceTimersByTimeAsync(SIDEBAR_RECONNECT_MAX_MS);
+    await settle();
+
+    expect(keys(server.document)).toEqual([Y, Z, Q, X].map((entry) => entry.key));
+    expect(after.store.pending).toEqual([]);
+  });
+
+  it("a machine re-keyed meanwhile keeps its place when its group is reordered", () => {
+    const Q = project("m-b", "q");
+    expect(keys(applySidebarIntent(doc(Q, Y, Z), { type: "reorderWithin", keys: [Z.key, X.key, Y.key] }, "m-a")))
+      .toEqual([Q, Z, Y].map((entry) => entry.key));
+  });
+
   it("an edit made offline is queued, survives a reload of the store, and is applied on reconnect next to a concurrent edit from another machine", async () => {
     const server = createServer();
     server.write(doc(X));

@@ -40,6 +40,8 @@ export type AccountSidebarIntent =
   | { type: "renameProject"; from: string; project: AccountProjectEntry }
   /** The listed keys that still exist, in this order, then every other key in its current order. */
   | { type: "reorderProjects"; keys: string[] }
+  /** The listed keys that still exist trade places among themselves; every other project stays put. */
+  | { type: "reorderWithin"; keys: string[] }
   | { type: "setCollapsed"; keys: string[]; collapsed: boolean }
   | { type: "setShowWorktrees"; value: boolean | null }
   | { type: "importLocal"; projects: AccountProjectEntry[] };
@@ -142,6 +144,13 @@ export function applySidebarIntent(
         ],
       };
     }
+    case "reorderWithin": {
+      const byKey = new Map(document.projects.map((project) => [project.key, project]));
+      const listed = [...new Set(intent.keys)].filter((key) => present.has(key));
+      const slots = new Set(listed);
+      let next = 0;
+      return { ...document, projects: document.projects.map((project) => slots.has(project.key) ? byKey.get(listed[next++])! : project) };
+    }
     case "setCollapsed": {
       const keys = new Set(intent.keys);
       if (!intent.collapsed) return { ...document, collapsedKeys: document.collapsedKeys.filter((key) => !keys.has(key)) };
@@ -189,6 +198,8 @@ function parseIntent(raw: string | null): AccountSidebarIntent | null {
         : null;
     case "reorderProjects":
       return isStringList(value.keys) ? { type: "reorderProjects", keys: value.keys } : null;
+    case "reorderWithin":
+      return isStringList(value.keys) ? { type: "reorderWithin", keys: value.keys } : null;
     case "setCollapsed":
       return isStringList(value.keys) && typeof value.collapsed === "boolean"
         ? { type: "setCollapsed", keys: value.keys, collapsed: value.collapsed }

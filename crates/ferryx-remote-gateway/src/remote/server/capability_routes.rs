@@ -112,6 +112,14 @@ pub fn gateway_capability_names(
         capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_LIST_CAPABILITY);
         capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_MKDIR_CAPABILITY);
         capabilities.push(crate::remote::machine_protocol::LAYOUT_SYNC_CAPABILITY);
+        capabilities.push(crate::daemon::protocol::WORKSPACE_VIEW_CAPABILITY);
+        capabilities.push(crate::daemon::protocol::PANE_CONTINUITY_CAPABILITY);
+        // Lets the continuity harness play a host older than the capability.
+        #[cfg(feature = "test-support")]
+        if std::env::var_os("FERRYX_TEST_WITHOUT_PANE_CONTINUITY").is_some() {
+            capabilities
+                .retain(|name| *name != crate::daemon::protocol::PANE_CONTINUITY_CAPABILITY);
+        }
         capabilities.push(crate::remote::repo_discovery::REPO_DISCOVERY_CAPABILITY);
         capabilities.push(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
         capabilities.push(crate::remote::resources_api::RESOURCE_PROCESSES_CAPABILITY);
@@ -122,6 +130,7 @@ pub fn gateway_capability_names(
             capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY);
             capabilities.push(crate::remote::machine_protocol::SESSION_AGENT_LAUNCH_CAPABILITY);
             capabilities.push(crate::remote::machine_protocol::SHELL_PREFERENCE_CAPABILITY);
+            capabilities.push(crate::remote::machine_protocol::SESSION_OPENER_CAPABILITY);
             capabilities.extend(reference_chat_control_capabilities());
         }
         if catalog_ok {

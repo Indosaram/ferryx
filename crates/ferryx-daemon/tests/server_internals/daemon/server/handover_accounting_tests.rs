@@ -201,6 +201,7 @@ async fn a_slow_answer_for_one_session_does_not_cost_the_others_their_conversati
             }),
             launch_provider_session: None,
             role_pane: None,
+            continuity: None,
             start_sequence: epoch(0),
             end_sequence: epoch(0),
             pid: None,

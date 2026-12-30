@@ -9,6 +9,7 @@ import { flashPane, resetPaneFlashForTests } from "../lib/paneFlash";
 import { formatPaneDebugInfo } from "../lib/paneDebugInfo";
 import * as TerminalSplitViewModule from "./TerminalSplitView";
 import { TerminalSplitView } from "./TerminalSplitView";
+import { applySharedLayoutToState } from "../state/layoutSync";
 import { paneBroadcastStore } from "../state/paneBroadcast";
 
 const nativeMenu = vi.hoisted(() => ({
@@ -1376,5 +1377,53 @@ describe("TerminalSplitView tab strip leading content", () => {
     expect(button.querySelector("kbd")).toBeNull();
     fireEvent.click(button);
     expect(onOpenCommandPalette).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("tab connection icon after another desktop replaced the pane's shell", () => {
+  it.each(["ssh:host:project", `daemon:${"a".repeat(64)}`])("tells the state of the new shell alone in %s", (workspaceId) => {
+    const ended: TerminalSession = {
+      ...session("session-1", "daemon-session:ended"), workspaceId, lifecycle: "exited", remoteConnectionState: "disconnected",
+    };
+    const before = { workspaceId, layout: singleTabLayout(), sessions: { "session-1": ended } };
+    const view = render(<TerminalSplitView layout={before.layout} sessions={before.sessions} />);
+    expect(screen.getByTestId("tab-connection-indicator")).toHaveAttribute("data-connection-state", "disconnected");
+
+    const { state, mintedSessions } = applySharedLayoutToState(before, {
+      workspaceId,
+      revision: 2,
+      tabs: [{
+        id: "tab-1", kind: "terminal", label: "tab-1", pinned: false,
+        paneTree: { type: "leaf", leafId: "leaf-1", backendSessionId: "daemon-session:new" },
+      }],
+    });
+    expect(mintedSessions).toHaveLength(1);
+    view.rerender(<TerminalSplitView layout={state.layout} sessions={state.sessions} />);
+    expect(screen.queryByTestId("tab-connection-indicator")).toBeNull();
+
+    // A loss of the new shell itself still shows.
+    const lost: TerminalSession = { ...mintedSessions[0]!, remoteConnectionState: "disconnected" };
+    view.rerender(<TerminalSplitView layout={state.layout} sessions={{ ...state.sessions, [lost.id]: lost }} />);
+    expect(screen.getByTestId("tab-connection-indicator")).toHaveAttribute("data-connection-state", "disconnected");
+  });
+});
+
+describe("tab connection icon of a pane another device holds", () => {
+  it("shows none when the machine offers the pane, and the block when it does not", () => {
+    const held = (takeover: boolean): TerminalSession => ({
+      ...session("session-1", "daemon-session:held"),
+      workspaceId: `daemon:${"a".repeat(64)}`,
+      remoteConnectionState: "disconnected",
+      recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" },
+      remoteFailure: { kind: "disconnected", message: "CONTROL_CONFLICT", ...(takeover ? { holder: "Studio", takeover } : {}) },
+    });
+    const view = render(<TerminalSplitView layout={singleTabLayout()} sessions={{ "session-1": held(true) }} />);
+    expect(screen.queryByTestId("tab-connection-indicator")).toBeNull();
+    view.rerender(<TerminalSplitView layout={singleTabLayout()} sessions={{ "session-1": held(false) }} />);
+    expect(screen.getByTestId("tab-connection-indicator")).toHaveAttribute("data-connection-state", "blocked");
+    // An SSH pane carries the refusal in its connection state alone.
+    const ssh = { ...held(true), workspaceId: "ssh:host:project", recoveryState: null };
+    view.rerender(<TerminalSplitView layout={singleTabLayout()} sessions={{ "session-1": ssh }} />);
+    expect(screen.queryByTestId("tab-connection-indicator")).toBeNull();
   });
 });

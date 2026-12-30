@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { isPairedProxySessionId } from "./remoteProject";
+import { isPairedProxySessionId, pendingSshOwnerSessionId } from "./remoteProject";
 
 /** Frontend ids minted for panes adopted from a paired host's layout carry the owner's session id. */
 const LAYOUT_SYNC_SESSION_PREFIX = "layout-sync:";
@@ -48,6 +48,11 @@ export function owningBackendSessionId(sessionId: string, backendSessionId: stri
   if (owner) return owner;
   return (sessionId.startsWith(LAYOUT_SYNC_SESSION_PREFIX) && sessionId.slice(LAYOUT_SYNC_SESSION_PREFIX.length))
     || backendSessionId;
+}
+
+/** One id for every form that names a session: its owner's, as far as this window knows it. */
+export function canonicalSessionId(backendSessionId: string): string {
+  return pendingSshOwnerSessionId(backendSessionId) ?? owningBackendSessionId("", backendSessionId);
 }
 
 /** Grows with every resolved proxy; entries are never removed. */

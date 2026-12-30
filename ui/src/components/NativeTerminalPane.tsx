@@ -70,18 +70,28 @@ import {
 } from "../lib/tauri";
 import { getNativeWindowFocused } from "../lib/nativeWindowFocus";
 import { findListedProject } from "../lib/effectiveProjects";
+import { isUnadoptedPane } from "../lib/pairedPaneRebind";
+import { isOpenElsewhere, recoveryReasonCopy } from "../lib/recoveryReasonCopy";
 import { owningBackendSessionId } from "../lib/pairedSessionOwners";
 import { currentWindowLabel } from "../lib/windowIdentity";
 import { decodeBase64 } from "../lib/terminalOutput";
 import { terminalEventBus } from "../lib/terminalEvents";
 import { useExternalInputOwner, useNativeTerminalVisibilityState, useTerminalToastInset } from "../lib/nativeTerminalVisibility";
 import { classifyNativeTerminalAttachError } from "../lib/nativeTerminalAttachPolicy";
+import { PasteOrder } from "../lib/pasteOrder";
 import { isPairedWorkspaceId, isRemoteWorkspaceId, pasteClipboardImageLocally, pasteClipboardImageToRemote, uploadDroppedFilesToRemote, cancelRemoteDropUpload, quoteRemotePath } from "../lib/remoteProject";
 import { safeRandomUUID } from "../lib/uuid";
 import { clipboardTextToPaste } from "../lib/clipboardPaste";
 import { useSleepingSessionIds } from "../lib/sessionLifecycle";
 import { extractIpcErrorMessage } from "../lib/sshHosts";
 import {
+  NativeTerminalInputDiscardedError,
+  isEnterInput,
+  isInterruptInput,
+  isRefusedBeforeWrite,
+  isUnattachedInputRefusal,
+  LOST_INPUT_NOTICE,
+  LOST_LINE_QUIET_MS,
   terminalInputQueue,
   NativeTerminalStaleGenerationError,
   NativeTerminalQueueOverflowError,
@@ -622,6 +632,27 @@ const NATIVE_TERMINAL_SCROLLBAR_MIN_THUMB_PX = 20;
 const UNPRESENTED_FRAME_RETRIES = 5;
 const UNPRESENTED_MAX_RETRIES = 10;
 const COMPOSITION_TAIL_WINDOW_MS = 30;
+/** How long input typed into a pane that is still attaching waits for it before it is reported as not sent. */
+const HELD_INPUT_MAX_WAIT_MS = 10_000;
+const DISCARDED_INPUT_NOTICE_MS = 10_000;
+
+function isEscapeInput(input: NativeTerminalInput): boolean {
+  if ("text" in input) return input.text === "\u001b";
+  const { key, modifiers } = input.keyEvent;
+  return key === "Escape" && !modifiers.alt && !modifiers.superKey;
+}
+
+/** Ctrl+D. */
+function isEndOfInput(input: NativeTerminalInput): boolean {
+  if ("text" in input) return input.text === "\u0004";
+  const { key, modifiers } = input.keyEvent;
+  return key.toLowerCase() === "d" && modifiers.ctrl && !modifiers.alt && !modifiers.superKey;
+}
+
+/** The pane's machine refused it, or another device controls it. */
+function isInputRefused(session: TerminalSession | null | undefined): boolean {
+  return !!session && (session.recoveryState?.phase === "blocked" || isOpenElsewhere(session));
+}
 
 export function nativeScrollbarThumb(metrics: ScrollbarMetrics | null): {
   visible: boolean;
@@ -824,7 +855,7 @@ export function NativeTerminalPane({
   const isExited = session ? session.backendSessionId === null || session.lifecycle === "exited" ||
     Boolean(session.spawnIntent && !session.spawnIntent.bindingPersisted && !session.spawnIntent.ready) : false;
   const visible = interactive && !isExited && !suspended;
-  const targetSessionId = isExited || suspended
+  const targetSessionId = isExited || suspended || (session && isUnadoptedPane(session))
     ? null
     : session
       ? (session.backendSessionId ?? null)
@@ -1024,6 +1055,110 @@ export function NativeTerminalPane({
     surfaceOwnerRef.current = visible && targetSessionId ? { sessionId: targetSessionId } : null;
     return () => { surfaceOwnerRef.current = null; };
   }, [bindingKey, targetSessionId, visible]);
+  /** Set while the pane's own attach is still being retried, so an unsent key can wait for it. */
+  const attachPendingRef = useRef(false);
+  /** The input waiting for the pane; everything typed after it is queued behind it. More than one
+   * only when a control key was already passing a paste. */
+  const heldInputsRef = useRef(new Set<{ readonly attached: () => void; readonly discard: () => void }>());
+  /** Counts the discards, so input in flight during one is not held afterwards. */
+  const heldInputEpochRef = useRef(0);
+  /** The session whose input was last given up. The notice belongs to it, never to its replacement. */
+  const [discardedInput, setDiscardedInput] = useState<{ readonly sessionId: string } | null>(null);
+  const showsDiscardedInput = discardedInput !== null && discardedInput.sessionId === targetSessionId;
+  /** When input was last dropped because the pane had no session yet. */
+  const unboundInputLostAtRef = useRef<number | null>(null);
+  const discardHeldInput = useCallback((backendSessionId: string, isLineOver = false) => {
+    if (heldInputsRef.current.size === 0 && !attachPendingRef.current) return;
+    heldInputEpochRef.current += 1;
+    terminalInputQueue.discardQueued(backendSessionId, isLineOver);
+    for (const held of heldInputsRef.current) held.discard();
+  }, []);
+  /** Input the full queue did not take leaves a gap, so a pane that is still attaching sends none of the line. */
+  const giveUpOnOverflow = useCallback((backendSessionId: string) => {
+    if (heldInputsRef.current.size === 0 && !attachPendingRef.current) return;
+    discardHeldInput(backendSessionId);
+    terminalInputQueue.markInputLost(backendSessionId);
+  }, [discardHeldInput]);
+  const settleAttachPending = useCallback((backendSessionId: string, attached: boolean) => {
+    if (attached) for (const held of heldInputsRef.current) held.attached();
+    else discardHeldInput(backendSessionId);
+    attachPendingRef.current = false;
+    terminalInputQueue.setAttachPending(backendSessionId, false);
+  }, [discardHeldInput]);
+  // Unlike the surface owner this outlives a new binding of the same session, which is how a
+  // refused attach is repaired. Hiding the pane or giving it another session ends it.
+  const heldInputOwnerRef = useRef<object | null>(null);
+  /** Input typed after a paste whose clipboard content is still being read; one per session, also while hidden. */
+  const pasteOrderRef = useRef<PasteOrder | null>(null);
+  /** Set when leaving the pane dropped input that waited for a paste. */
+  const droppedWaitingInputRef = useRef(false);
+  /** The order of the session this pane showed before, until the next session is known. */
+  const leftPasteOrderRef = useRef<{
+    readonly order: PasteOrder; readonly paneIdentity: string | undefined; readonly sessionId: string; readonly dropped: boolean;
+  } | null>(null);
+  /** The pane whose replaced session took waiting input with it; its next session shows the notice. */
+  const movedNoticeRef = useRef<{ readonly paneIdentity: string | undefined } | null>(null);
+  // Leaving the pane gives up what waits for a paste. Declared first: its cleanup also precedes a replacement.
+  useLayoutEffect(() => {
+    droppedWaitingInputRef.current = false;
+    if (!visible || !targetSessionId) return;
+    return () => {
+      if (!pasteOrderRef.current?.leave()) return;
+      droppedWaitingInputRef.current = true;
+      terminalInputQueue.markInputLost(targetSessionId);
+      setDiscardedInput({ sessionId: targetSessionId });
+    };
+  }, [targetSessionId, visible]);
+  useLayoutEffect(() => {
+    const left = leftPasteOrderRef.current;
+    leftPasteOrderRef.current = null;
+    if (left && left.paneIdentity === paneIdentity && left.sessionId !== targetSessionId &&
+        (left.dropped || left.order.isPending)) {
+      // The same pane got another session while the user was typing into it: the rest of that line
+      // has lost its beginning. The effect below marks the new session, now or when it arrives.
+      left.order.cancel();
+      unboundInputLostAtRef.current = Date.now();
+      movedNoticeRef.current = { paneIdentity };
+    }
+    if (!targetSessionId) return;
+    const notice = () => setDiscardedInput({ sessionId: targetSessionId });
+    if (movedNoticeRef.current && movedNoticeRef.current.paneIdentity === paneIdentity) notice();
+    movedNoticeRef.current = null;
+    const order = new PasteOrder(() => terminalInputQueue.markInputLost(targetSessionId), notice);
+    pasteOrderRef.current = order;
+    return () => {
+      pasteOrderRef.current = null;
+      leftPasteOrderRef.current = { order, paneIdentity, sessionId: targetSessionId, dropped: droppedWaitingInputRef.current };
+    };
+  }, [paneIdentity, targetSessionId]);
+  useLayoutEffect(() => {
+    heldInputOwnerRef.current = visible && targetSessionId ? {} : null;
+    if (targetSessionId && unboundInputLostAtRef.current !== null) {
+      // The session arrived while the user was typing: the rest of that line has lost its beginning.
+      if (Date.now() - unboundInputLostAtRef.current < LOST_LINE_QUIET_MS) terminalInputQueue.markInputLost(targetSessionId);
+      unboundInputLostAtRef.current = null;
+    }
+    return () => {
+      heldInputOwnerRef.current = null;
+      if (targetSessionId) settleAttachPending(targetSessionId, false);
+    };
+  }, [settleAttachPending, targetSessionId, visible]);
+  // A refusal ends the held input at once: taking the pane back later must not send it.
+  const refused = isInputRefused(session);
+  useLayoutEffect(() => {
+    if (!refused || !targetSessionId) return;
+    discardHeldInput(targetSessionId);
+    if (pasteOrderRef.current?.isPending) {
+      pasteOrderRef.current.cancel();
+      terminalInputQueue.markInputLost(targetSessionId);
+      setDiscardedInput({ sessionId: targetSessionId });
+    }
+  }, [discardHeldInput, refused, targetSessionId]);
+  useEffect(() => {
+    if (discardedInput === null || !visible) return;
+    const timer = setTimeout(() => setDiscardedInput(null), DISCARDED_INPUT_NOTICE_MS);
+    return () => clearTimeout(timer);
+  }, [discardedInput, visible]);
   const previousTargetSessionIdRef = useRef(targetSessionId);
   const isBackendRebind = previousTargetSessionIdRef.current === null && targetSessionId !== null;
   // Attach completes asynchronously, so the focus decision reads the pane's active state at
@@ -1838,13 +1973,125 @@ export function NativeTerminalPane({
       });
   }, [remoteConnectionState, remoteGeneration, session?.remoteConnectionState, session?.remoteGeneration, session?.workspaceId, targetSessionId, visible]);
 
-  const sendInput = useCallback((input: NativeTerminalInput) => {
+  /**
+   * What typed text, pastes and drops do when the pane has no surface yet: they keep their place in
+   * the queue, with everything behind them, until it is attached, or all of it is given up.
+   */
+  const createInputRecovery = useCallback((currentSessionId: string) => {
+    let capturedInputTuple = getDurableNativeBinding(currentSessionId);
+    const owner = surfaceOwnerRef.current;
+    const isCurrentOwner = () => owner !== null && owner.sessionId === currentSessionId && surfaceOwnerRef.current === owner;
+    const heldOwner = heldInputOwnerRef.current;
+    const typedIncarnation = sessionRef.current?.incarnation ?? null;
+    const typedAt = Date.now();
+    const typedWhileAttaching = attachPendingRef.current;
+    const typedEpoch = heldInputEpochRef.current;
+    /** Whether the pane is still the one the input was typed into, in time, and nobody refused it. */
+    const mayDeliverHeld = () => heldOwner !== null && heldInputOwnerRef.current === heldOwner &&
+      Date.now() - typedAt < HELD_INPUT_MAX_WAIT_MS && !isInputRefused(sessionRef.current) &&
+      quarantinedBindingRef.current?.sessionId !== currentSessionId &&
+      (typedIncarnation === null || (sessionRef.current?.incarnation ?? null) === typedIncarnation);
+
+    // A send that failed without writing is recovered while it still holds the session's
+    // input lane, so the retried keystroke is written before any later keystroke.
+    const recovery: { attempted: boolean; failure: { readonly error: unknown } | null } = {
+      attempted: false,
+      failure: null,
+    };
+    const giveUp = () => {
+      terminalInputQueue.discardQueued(currentSessionId);
+      return new NativeTerminalInputDiscardedError();
+    };
+    const recoverInput = async (error: unknown): Promise<boolean> => {
+      if (recovery.attempted) return false;
+      if (!isUnattachedInputRefusal(error)) {
+        // Typed before the attach, so the rest of the line goes with it even when only the daemon was busy.
+        if (typedWhileAttaching && isRefusedBeforeWrite(error)) terminalInputQueue.discardQueued(currentSessionId);
+        return false;
+      }
+      // Discarded while it was in flight; what was queued behind it went at that moment.
+      if (heldInputEpochRef.current !== typedEpoch) throw new NativeTerminalInputDiscardedError();
+      if (!isCurrentOwner() && !typedWhileAttaching) {
+        // Bound anew to the same session while the key was in flight: the user is told.
+        if (heldInputOwnerRef.current === heldOwner) throw giveUp();
+        terminalInputQueue.discardQueued(currentSessionId);
+        return false;
+      }
+      if (!mayDeliverHeld()) throw giveUp();
+      recovery.attempted = true;
+      switchDebug("terminal.surface.input.error.recovering", {
+        backendSessionId: currentSessionId,
+        error: String(error),
+      });
+      let discard!: () => void;
+      let markAttached!: () => void;
+      const discarded = new Promise<false>((resolve) => { discard = () => resolve(false); });
+      const attached = new Promise<true>((resolve) => { markAttached = () => resolve(true); });
+      const held = { attached: markAttached, discard };
+      heldInputsRef.current.add(held);
+      // One deadline, from the moment the first input was typed, for it and all that is queued behind it.
+      const timer = setTimeout(() => {
+        discardHeldInput(currentSessionId);
+      }, Math.min(HELD_INPUT_MAX_WAIT_MS, Math.max(0, typedAt + HELD_INPUT_MAX_WAIT_MS - Date.now())));
+      try {
+        // While the pane is being attached that attach is waited for; another one would use the same binding.
+        if (!attachPendingRef.current) {
+          let shared = sessionInputRecoveries.get(currentSessionId);
+          if (!shared) {
+            shared = performAttach(currentSessionId, true, (tuple) => {
+              capturedInputTuple = tuple;
+            }).finally(() => {
+              sessionInputRecoveries.delete(currentSessionId);
+            });
+            sessionInputRecoveries.set(currentSessionId, shared);
+          }
+          try {
+            if (!await Promise.race([shared.then(() => true), discarded])) throw new NativeTerminalInputDiscardedError();
+          } catch (recoveryError: unknown) {
+            if (recoveryError instanceof NativeTerminalInputDiscardedError) throw recoveryError;
+            if (!attachPendingRef.current) {
+              recovery.failure = { error: recoveryError };
+              throw recoveryError;
+            }
+          }
+          if (quarantinedBindingRef.current?.sessionId === currentSessionId) {
+            terminalInputQueue.discardQueued(currentSessionId);
+            return false;
+          }
+          if (isCurrentOwner() && !attachPendingRef.current) {
+            if (!mayDeliverHeld()) throw giveUp();
+            restoreFocusRef.current();
+            return true;
+          }
+          if (!attachPendingRef.current) throw giveUp();
+        }
+        if (!await Promise.race([attached, discarded])) throw new NativeTerminalInputDiscardedError();
+        if (!mayDeliverHeld()) throw giveUp();
+        return true;
+      } finally {
+        clearTimeout(timer);
+        heldInputsRef.current.delete(held);
+      }
+    };
+    return { recovery, recoverInput, isCurrentOwner, inputTuple: () => capturedInputTuple };
+  }, [discardHeldInput, performAttach]);
+
+  /** Whether this input goes on a line whose beginning was lost; it is then given up as well. */
+  const isTailOfLostInput = useCallback((currentSessionId: string, input: NativeTerminalInput | null): boolean => {
+    if (!terminalInputQueue.isTailOfLostLine(currentSessionId, input)) return false;
+    recordTerminalInputDrop("dropped");
+    setDiscardedInput({ sessionId: currentSessionId });
+    return true;
+  }, []);
+
+  const sendInputNow = useCallback((input: NativeTerminalInput) => {
     // Copy mode owns the keyboard: nothing (keys, IME commits, AltGr text) reaches the PTY.
     if (copyModeActiveRef.current) {
       switchDebug("terminal.surface.input.copyMode", { backendSessionId: targetSessionId });
       return;
     }
     if (!visible || !isTauri() || !targetSessionId) {
+      if (!targetSessionId) unboundInputLostAtRef.current = isEnterInput(input) || isInterruptInput(input) ? null : Date.now();
       recordTerminalInputDrop("dropped");
       switchDebug("terminal.surface.input.dropped", {
         backendSessionId: targetSessionId,
@@ -1865,6 +2112,10 @@ export function NativeTerminalPane({
     );
     if (isOutage) {
       recordTerminalInputDrop("outage");
+      // Held input has lost what follows it; the shared rule then says whether this ends the line.
+      discardHeldInput(targetSessionId);
+      if (!isEnterInput(input) && !isInterruptInput(input)) terminalInputQueue.markInputLost(targetSessionId);
+      terminalInputQueue.isTailOfLostLine(targetSessionId, input);
       setError("Input not sent: reconnecting");
       switchDebug("terminal.surface.input.dropped.outage", {
         backendSessionId: targetSessionId,
@@ -1882,53 +2133,18 @@ export function NativeTerminalPane({
     }
 
     const currentSessionId = targetSessionId;
-    let capturedInputTuple = getDurableNativeBinding(currentSessionId);
-    const owner = surfaceOwnerRef.current;
-    const isCurrentOwner = () => owner !== null && owner.sessionId === currentSessionId && surfaceOwnerRef.current === owner;
+    if (isTailOfLostInput(currentSessionId, input)) return;
+    // An interrupt typed while text waits for the pane takes that text back.
+    if (isInterruptInput(input)) discardHeldInput(currentSessionId, true);
+    const { recovery, recoverInput, isCurrentOwner, inputTuple } = createInputRecovery(currentSessionId);
     const generation = isRemote ? session?.remoteGeneration ?? null : null;
     const payloadBytes = estimateInputBytes(input);
+    // Not Ctrl+D: passing a paste that is being written, it would close the shell on a still empty line.
     const controlInput = "text" in input
-      ? ["\u0003", "\u0004", "\u001a", "\u001b"].includes(input.text)
+      ? ["\u0003", "\u001a", "\u001b"].includes(input.text)
       : !input.keyEvent.modifiers.alt && !input.keyEvent.modifiers.superKey &&
         (input.keyEvent.key === "Escape" ||
-          (input.keyEvent.modifiers.ctrl && ["c", "d", "z"].includes(input.keyEvent.key.toLowerCase())));
-
-    // A send that failed without writing is recovered while it still holds the session's
-    // input lane, so the retried keystroke is written before any later keystroke.
-    const recovery: { attempted: boolean; failure: { readonly error: unknown } | null } = {
-      attempted: false,
-      failure: null,
-    };
-    const recoverInput = async (error: unknown): Promise<boolean> => {
-      if (recovery.attempted || !isCurrentOwner()) return false;
-      if (!isStructuredIpcError(error) || error.code !== "SESSION_NOT_FOUND" ||
-          error.details?.inputWritten !== false || error.details?.kind === "busy") {
-        return false;
-      }
-      recovery.attempted = true;
-      switchDebug("terminal.surface.input.error.recovering", {
-        backendSessionId: currentSessionId,
-        error: String(error),
-      });
-      let shared = sessionInputRecoveries.get(currentSessionId);
-      if (!shared) {
-        shared = performAttach(currentSessionId, true, (tuple) => {
-          capturedInputTuple = tuple;
-        }).finally(() => {
-          sessionInputRecoveries.delete(currentSessionId);
-        });
-        sessionInputRecoveries.set(currentSessionId, shared);
-      }
-      try {
-        await shared;
-      } catch (recoveryError: unknown) {
-        recovery.failure = { error: recoveryError };
-        throw recoveryError;
-      }
-      if (!isCurrentOwner() || quarantinedBindingRef.current?.sessionId === currentSessionId) return false;
-      restoreFocusRef.current();
-      return true;
-    };
+          (input.keyEvent.modifiers.ctrl && ["c", "z"].includes(input.keyEvent.key.toLowerCase())));
 
     const executeInput = async (): Promise<void> => {
       if (!isCurrentOwner()) {
@@ -1998,6 +2214,13 @@ export function NativeTerminalPane({
         });
         setError(null);
       } catch (error: unknown) {
+        // Held input can lose its place to a newer connection too; either way none of it was sent.
+        if (error instanceof NativeTerminalInputDiscardedError ||
+            (recovery.attempted && error instanceof NativeTerminalStaleGenerationError)) {
+          recordTerminalInputDrop("dropped");
+          setDiscardedInput({ sessionId: currentSessionId });
+          return;
+        }
         if (!isCurrentOwner()) return;
         if (recovery.attempted && recovery.failure === null &&
             quarantinedBindingRef.current?.sessionId === currentSessionId) {
@@ -2010,6 +2233,7 @@ export function NativeTerminalPane({
         }
         if (error instanceof NativeTerminalQueueOverflowError) {
           recordTerminalInputDrop("overflow");
+          giveUpOnOverflow(currentSessionId);
           consecutiveDropsRef.current += 1;
           const currentDrops = consecutiveDropsRef.current;
           const now = Date.now();
@@ -2063,6 +2287,7 @@ export function NativeTerminalPane({
         }
         if (recovery.failure !== null) {
           const recoveryError = recovery.failure.error;
+          const capturedInputTuple = inputTuple();
           const classification = classifyNativeTerminalAttachError(
             recoveryError,
             currentSessionId,
@@ -2105,7 +2330,24 @@ export function NativeTerminalPane({
     };
 
     void executeInput();
-  }, [bindingKey, paneIdentity, performAttach, remoteConnectionState, remoteGeneration, targetSessionId, visible]);
+  }, [bindingKey, createInputRecovery, discardHeldInput, giveUpOnOverflow, isTailOfLostInput, paneIdentity, remoteConnectionState, remoteGeneration, targetSessionId, visible]);
+
+  /** The latest senders: what waited for the clipboard is sent under the connection of that moment. */
+  const sendNowRef = useRef<{ input: typeof sendInputNow; paste: (text: string) => void } | null>(null);
+  /** Sends at once, or behind a paste whose clipboard content is still being read. */
+  const sendInput = useCallback((input: NativeTerminalInput) => {
+    const order = pasteOrderRef.current;
+    if (order?.isPending && !copyModeActiveRef.current) {
+      if (!isInterruptInput(input) && !isEscapeInput(input)) {
+        // Ctrl+D meant for the pasted text would close the shell without it.
+        order.defer(() => sendNowRef.current?.input(input), isEndOfInput(input));
+        return;
+      }
+      // Ctrl+C and Escape take back the paste and everything typed after it.
+      order.cancel();
+    }
+    sendInputNow(input);
+  }, [copyModeActiveRef, sendInputNow]);
 
   const sendCtrlC = useCallback(() => {
     sendInput({
@@ -2148,9 +2390,10 @@ export function NativeTerminalPane({
       });
   }, [targetSessionId, visible]);
 
-  const sendPaste = useCallback(
+  const sendPasteNow = useCallback(
     (text: string) => {
       if (copyModeActiveRef.current || !visible || !isTauri() || !targetSessionId) {
+        if (!copyModeActiveRef.current && !targetSessionId) unboundInputLostAtRef.current = Date.now();
         return;
       }
       if (paneIdentity) {
@@ -2164,9 +2407,13 @@ export function NativeTerminalPane({
       );
       if (isOutage) {
         recordTerminalInputDrop("outage");
+        discardHeldInput(targetSessionId);
+        terminalInputQueue.markInputLost(targetSessionId);
         setError("Input not sent: reconnecting");
         return;
       }
+      if (isTailOfLostInput(targetSessionId, null)) return;
+      const { recovery, recoverInput } = createInputRecovery(targetSessionId);
       const generation = isRemote ? session?.remoteGeneration ?? null : null;
       const payloadBytes = Math.max(1, new TextEncoder().encode(text).length);
 
@@ -2177,7 +2424,7 @@ export function NativeTerminalPane({
             text,
             ...(generation != null ? { generation } : {}),
           }),
-          undefined, "paste", undefined, { lane: "paste" },
+          undefined, "paste", undefined, { lane: "paste", recover: recoverInput },
         )
         .catch((error: unknown) => {
           if (isStructuredIpcError(error) && error.details?.partial === true) {
@@ -2189,12 +2436,19 @@ export function NativeTerminalPane({
           if (isStructuredIpcError(error) && error.details?.inputWritten === true) {
             return;
           }
+          if (error instanceof NativeTerminalInputDiscardedError ||
+              (recovery.attempted && error instanceof NativeTerminalStaleGenerationError)) {
+            recordTerminalInputDrop("dropped");
+            setDiscardedInput({ sessionId: targetSessionId });
+            return;
+          }
           if (error instanceof NativeTerminalStaleGenerationError) {
             recordTerminalInputDrop("stale-generation");
             return;
           }
           if (error instanceof NativeTerminalQueueOverflowError) {
             recordTerminalInputDrop("overflow");
+            giveUpOnOverflow(targetSessionId);
             setError("Paste dropped: the terminal input queue is full or the paste is too large.");
             return;
           }
@@ -2202,17 +2456,44 @@ export function NativeTerminalPane({
           setError("Failed to paste into the terminal");
         });
     },
-    [paneIdentity, remoteConnectionState, remoteGeneration, targetSessionId, visible],
+    [createInputRecovery, discardHeldInput, giveUpOnOverflow, isTailOfLostInput, paneIdentity, remoteConnectionState, remoteGeneration, targetSessionId, visible],
   );
 
-  const sendImagePasteShortcut = useCallback(() => {
+  useLayoutEffect(() => {
+    sendNowRef.current = { input: sendInputNow, paste: sendPasteNow };
+  }, [sendInputNow, sendPasteNow]);
+  const sendPaste = useCallback((text: string) => {
+    const order = pasteOrderRef.current;
+    if (order?.isPending) order.defer(() => sendNowRef.current?.paste(text));
+    else sendPasteNow(text);
+  }, [sendPasteNow]);
+  /**
+   * Takes the paste's place in the input order now, before its content is known. A pane that was
+   * left meanwhile still sends it to the session it was asked for.
+   */
+  const reservePaste = useCallback(() => {
+    const order = pasteOrderRef.current;
+    const pending = order?.reserve();
+    const senders = () => (order !== null && order === pasteOrderRef.current && heldInputOwnerRef.current !== null && sendNowRef.current) ||
+      { input: sendInputNow, paste: sendPasteNow };
+    return {
+      settle: (send: ((now: ReturnType<typeof senders>) => void) | null) => {
+        const run = send && (() => send(senders()));
+        if (pending) pending.settle(run);
+        else run?.();
+      },
+      keepWhenLate: () => pending?.keepWhenLate(),
+    };
+  }, [sendInputNow, sendPasteNow]);
+
+  const sendImagePasteShortcut = useCallback((send: typeof sendInputNow) => {
     // Send the raw 0x16 byte instead of a synthesized ctrl+v key event. The key event
     // goes through the ghostty key encoder, which mangles ctrl+letter chords to a plain
     // character once the agent pushes Kitty keyboard protocol flags (omo/pi-tui does at
     // startup), so the agent would receive a literal "v" instead of the paste chord.
     // Raw bytes bypass the encoder and reach every agent identically.
-    sendInput({ text: "\u0016" });
-  }, [sendInput]);
+    send({ text: "\u0016" });
+  }, []);
 
   const remoteWorkspaceId =
     isRemoteWorkspaceId(session?.workspaceId) || isPairedWorkspaceId(session?.workspaceId)
@@ -2227,7 +2508,8 @@ export function NativeTerminalPane({
     !isWindowsHost() &&
     (activity?.isAgent === true || Boolean(session?.agentType || session?.providerSession));
 
-  const pasteClipboardImage = useCallback(() => {
+  const pasteClipboardImage = useCallback((place = reservePaste()) => {
+    place.keepWhenLate();
     if (remoteWorkspaceId) {
       void pasteClipboardImageToRemote(remoteWorkspaceId)
         .then((result) => {
@@ -2236,12 +2518,13 @@ export function NativeTerminalPane({
             // land here as null. That is "nothing to upload", not a failure: forward the
             // platform's own paste chord so the terminal and the agent inside it can read the
             // clipboard themselves.
-            sendImagePasteShortcut();
+            place.settle((now) => sendImagePasteShortcut(now.input));
             return;
           }
-          sendPaste(`${quoteShellPath(result.remotePath)} `);
+          place.settle((now) => now.paste(`${quoteShellPath(result.remotePath)} `));
         })
         .catch((error: unknown) => {
+          place.settle(null);
           toast.error(
             `Failed to send the clipboard image to the remote host: ${extractIpcErrorMessage(
               error,
@@ -2257,17 +2540,19 @@ export function NativeTerminalPane({
       void pasteClipboardImageLocally(targetSessionId, agentReadsLocalClipboard)
         .then((result) => {
           if (requestOwner === null || surfaceOwnerRef.current !== requestOwner) {
+            place.settle(null);
             return;
           }
           if (!result) {
             // Null means no readable image, or a local agent that reads the clipboard itself:
             // either way the paste chord is what the foreground process needs.
-            sendImagePasteShortcut();
+            place.settle((now) => sendImagePasteShortcut(now.input));
             return;
           }
-          sendPaste(`${quoteShellPath(result.localPath)} `);
+          place.settle((now) => now.paste(`${quoteShellPath(result.localPath)} `));
         })
         .catch((error: unknown) => {
+          place.settle(null);
           toast.error(
             `Failed to paste clipboard image: ${extractIpcErrorMessage(
               error,
@@ -2276,7 +2561,7 @@ export function NativeTerminalPane({
           );
         });
     }
-  }, [agentReadsLocalClipboard, remoteWorkspaceId, sendImagePasteShortcut, sendPaste, targetSessionId]);
+  }, [agentReadsLocalClipboard, remoteWorkspaceId, reservePaste, sendImagePasteShortcut, targetSessionId]);
 
   const suppressNextPasteRef = useRef(false);
 
@@ -2291,28 +2576,36 @@ export function NativeTerminalPane({
       backendSessionId: targetSessionId,
     });
 
+    const place = reservePaste();
     void invoke<NativeTerminalClipboardContent>("cmd_native_terminal_clipboard_content")
       .then((content) => {
-        if (!content) return;
+        if (!content) {
+          place.settle(null);
+          return;
+        }
         switchDebug("terminal.surface.paste.native.result", {
           backendSessionId: targetSessionId,
           kind: content.kind,
           textLength: content.kind === "text" ? content.text.length : 0,
         });
         if (content.kind === "text" && content.text.length > 0) {
-          sendPaste(content.text);
+          const { text } = content;
+          place.settle((now) => now.paste(text));
         } else if (content.kind === "image") {
-          pasteClipboardImage();
+          pasteClipboardImage(place);
+        } else {
+          place.settle(null);
         }
       })
       .catch((error: unknown) => {
+        place.settle(null);
         switchDebug("terminal.surface.paste.native.error", {
           backendSessionId: targetSessionId,
           error: String(error),
         });
         reportNativeTerminalIpcFailure("cmd_native_terminal_clipboard_content", error);
       });
-  }, [pasteClipboardImage, sendPaste, targetSessionId, visible]);
+  }, [pasteClipboardImage, reservePaste, targetSessionId, visible]);
 
   const sendMouse = useCallback((
     event: NativeMouseEvent,
@@ -2920,7 +3213,7 @@ export function NativeTerminalPane({
       window.removeEventListener("blur", clearPasteSuppression);
       clearPasteSuppression();
     };
-  }, [active, copyModeActiveRef, copyModeHandleKey, copySelectionOrInterrupt, externalInputOwned, pasteClipboardImage, performNativePasteFallback, sendCtrlC, sendImagePasteShortcut, sendInput, sendPaste, session?.workspaceId, targetSessionId, visible]);
+  }, [active, copyModeActiveRef, copyModeHandleKey, copySelectionOrInterrupt, externalInputOwned, pasteClipboardImage, performNativePasteFallback, sendCtrlC, sendInput, sendPaste, session?.workspaceId, targetSessionId, visible]);
 
   useEffect(() => {
     // The host emits these for the surface the user is actually typing into, so a pane that
@@ -3271,6 +3564,8 @@ export function NativeTerminalPane({
     // bounded backoff, then left to a user retry so a surface that never presents cannot spin.
     let unpresentedRetries = 0;
     let unpresentedTimer: ReturnType<typeof setTimeout> | null = null;
+    // A surface that took bounds once exists, so a later refusal is not the window starting up.
+    let surfaceAccepted = false;
     let rearmForAttemptGeneration: number | null = null;
     // Set when the component-level generation effect re-arms bounds while an
     // older set-bounds request is still in flight; consumed by that request's
@@ -3291,7 +3586,16 @@ export function NativeTerminalPane({
       // only when the pane's bounds actually change, not on every effect run.
       lastGeometry = measureGeometry();
       isAttached = retainedBindingMatches;
+      surfaceAccepted = true;
     }
+
+    const reportBoundsAfterBackoff = () => {
+      const backoff = Math.min(2_000, 100 * 2 ** (unpresentedRetries - UNPRESENTED_FRAME_RETRIES - 1));
+      unpresentedTimer = setTimeout(() => {
+        unpresentedTimer = null;
+        reportBounds();
+      }, backoff);
+    };
 
     const dispatchBounds = (nextGeometry: GeometryState) => {
       const currentOwner = attachmentOwnerRef.current;
@@ -3339,6 +3643,7 @@ export function NativeTerminalPane({
       })
         .then((receipt) => {
           if (isSubscribed) {
+            surfaceAccepted = true;
             if (receipt?.presented === false) {
               if (receipt.renderDeferred) return;
               lastGeometry = null;
@@ -3349,11 +3654,7 @@ export function NativeTerminalPane({
                   reportBounds();
                 });
               } else if (unpresentedRetries <= UNPRESENTED_MAX_RETRIES) {
-                const backoff = Math.min(2_000, 100 * 2 ** (unpresentedRetries - UNPRESENTED_FRAME_RETRIES - 1));
-                unpresentedTimer = setTimeout(() => {
-                  unpresentedTimer = null;
-                  reportBounds();
-                }, backoff);
+                reportBoundsAfterBackoff();
               } else {
                 switchDebug("terminal.surface.bounds.unpresented_exhausted", {
                   localSessionId: sessionId,
@@ -3492,6 +3793,16 @@ export function NativeTerminalPane({
             backendSessionId: targetSessionId,
             error: isStructuredIpcError(error) ? error : String(error),
           });
+          // A window that was never shown has no surface to draw in yet (Linux at app start),
+          // and showing it changes no geometry. The backend has no code of its own for
+          // that, so every internal error of a pane's first surface gets the short backoff.
+          if (isSubscribed && !surfaceAccepted && isStructuredIpcError(error) && error.code === "INTERNAL_ERROR") {
+            unpresentedRetries = Math.max(unpresentedRetries, UNPRESENTED_FRAME_RETRIES) + 1;
+            if (unpresentedRetries <= UNPRESENTED_MAX_RETRIES) {
+              reportBoundsAfterBackoff();
+              return;
+            }
+          }
           reportNativeTerminalIpcFailure("cmd_native_terminal_set_bounds", error);
           if (isSubscribed) {
             // Only a structured backend error is safe to show: a raw Error carries
@@ -3650,12 +3961,14 @@ export function NativeTerminalPane({
             // Blocked and exited are final for this attachment, so the pane must say so with
             // a clickable error instead of sitting blank.
             refreshBlocked = true;
+            settleAttachPending(targetSessionId, false);
             refreshBlockedReason =
               result.kind === "blocked"
                 ? (result.reason === "identity_conflict" ? "identity_conflict" : "blocked")
                 : "exited";
             setError(result.kind === "blocked"
-              ? (result.reason === "identity_conflict" ? "Native terminal identity conflict" : result.reason)
+              ? (result.reason === "identity_conflict" ? "Native terminal identity conflict"
+                : result.reason === "CONTROL_CONFLICT" ? recoveryReasonCopy(result.reason) : result.reason)
               : "Terminal session ended. Click to reconnect.");
             return false;
           }
@@ -3669,6 +3982,7 @@ export function NativeTerminalPane({
           if (retained.incarnation != null && refreshed.incarnation !== retained.incarnation) {
             refreshBlocked = true;
             refreshBlockedReason = "identity_conflict";
+            settleAttachPending(targetSessionId, false);
             setError("Native terminal identity conflict");
             return false;
           }
@@ -3743,6 +4057,7 @@ export function NativeTerminalPane({
           if (quarantinedBindingRef.current?.sessionId === targetSessionId) return;
 
           isAttached = true;
+          settleAttachPending(targetSessionId, true);
           forceReattachOnWake = false;
           pendingConnectedWake = false;
           setStreamEndCause(null);
@@ -3801,6 +4116,7 @@ export function NativeTerminalPane({
           // No GPU adapter: retrying can never present. Hand the pane to the DOM renderer.
           if (isStructuredIpcError(error) && error.code === NATIVE_RENDERER_UNAVAILABLE) {
             cancelRetry();
+            settleAttachPending(targetSessionId, false);
             markNativeRendererUnavailable();
             return;
           }
@@ -3851,6 +4167,7 @@ export function NativeTerminalPane({
               if (bindingKey) {
                 quarantinedBindingRef.current = { sessionId: targetSessionId, bindingKey };
               }
+              settleAttachPending(targetSessionId, false);
               cancelRetry();
               setError(null);
               void appendNativeRecoveryEvent({
@@ -4047,6 +4364,8 @@ export function NativeTerminalPane({
     });
       return streamRegistration;
     };
+    attachPendingRef.current = attachmentOwnerRef.current?.live === true;
+    terminalInputQueue.setAttachPending(targetSessionId, attachPendingRef.current);
     void attemptAttach(0);
 
     return () => {
@@ -4131,7 +4450,7 @@ export function NativeTerminalPane({
           reportNativeTerminalIpcFailure("cmd_native_terminal_detach", error);
         });
     };
-  }, [measureGeometry, performAttach, sessionId, paneIdentity, surfaceSessionId, surfaceVisible, bindingKey]);
+  }, [measureGeometry, performAttach, sessionId, paneIdentity, settleAttachPending, surfaceSessionId, surfaceVisible, bindingKey]);
 
   // `bindingKey` stays invariant across remote transport state changes so an already-attached
   // surface is never torn down on a reconnect blip; if this pane mounted during an outage and is
@@ -5127,18 +5446,22 @@ export function NativeTerminalPane({
           {STREAM_END_LABEL[streamEndCause]}
         </div>
       ) : null}
-      {error ? (
+      {showsDiscardedInput || error ? (
         <button
           type="button"
           role="alert"
           onClick={(event) => {
             event.stopPropagation();
-            retryAttach();
+            // The passing notice goes first: a lasting error is still there once it is gone.
+            if (showsDiscardedInput) {
+              setDiscardedInput(null);
+              if (targetSessionId && !attachPendingRef.current) terminalInputQueue.endLostInput(targetSessionId);
+            } else retryAttach();
           }}
-          title="Click to retry connecting terminal"
+          title={showsDiscardedInput ? "Click to dismiss" : "Click to retry connecting terminal"}
           className="pointer-events-auto cursor-pointer absolute bottom-3 right-3 z-50 max-w-error rounded-md border border-destructive/30 bg-popover px-2 py-1 text-[11px] text-destructive shadow-sm hover:bg-accent transition-colors"
         >
-          {error}
+          {showsDiscardedInput ? LOST_INPUT_NOTICE : error}
         </button>
       ) : null}
     </div>

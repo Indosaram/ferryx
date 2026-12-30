@@ -726,6 +726,11 @@ pub mod generation {
         Ok(true)
     }
 
+    /// Whether launchd starts this plist's job when the user logs in.
+    pub fn has_login_autostart(plist_path: &Path) -> bool {
+        fs::read_to_string(plist_path).is_ok_and(|content| content.contains(RUN_AT_LOAD_TRUE))
+    }
+
     /// Every generation except `newest_label` loses login autostart by plist rewrite; its plist is
     /// deleted only when launchd reports no process for it (not registered, or registered and
     /// idle). Only `launchctl print` runs: an older generation is never booted out, unloaded or

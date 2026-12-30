@@ -918,7 +918,7 @@ mod tests {
             PublishedOrigin {
                 kind: PublishedOriginKind::Direct,
                 origin: "http://10.0.0.5:43821".into(),
-                observed_at: now + PUBLISHED_ORIGIN_CLOCK_SKEW_MS + 1,
+                observed_at: now + PUBLISHED_ORIGIN_CLOCK_SKEW_MS + 60 * 1000,
             },
             PublishedOrigin {
                 kind: PublishedOriginKind::Tailscale,

@@ -648,9 +648,7 @@ impl RemoteApprovalService {
         })
         .await
         .unwrap_or_else(|_| "Headless machine".to_owned());
-        // A name set while the hostname was being read wins over the hostname: the read must
-        // not overwrite it (an approval sync started by the broker's publish raced the owner's
-        // name this way, and the offer then named the host instead).
+        // A name set during the lookup wins over the looked-up one.
         self.inner
             .lock()
             .target_machine_name

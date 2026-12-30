@@ -85,6 +85,40 @@ pub struct PairedLive {
     pub connected: bool,
 }
 
+/// What the host said about a pane another device controls.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ControlConflict {
+    pub holder: Option<String>,
+    /// The host lets the user take the pane over.
+    pub takeover: bool,
+    /// When the holder's user took the pane; 0 for a holder that attached by itself, none from an
+    /// older owner that does not say.
+    pub taken_generation: Option<u64>,
+}
+
+impl ControlConflict {
+    fn from_failure(failure: &ClientError) -> Self {
+        let Some(details) = failure
+            .machine_error
+            .as_ref()
+            .filter(|_| failure.code == "CONTROL_CONFLICT")
+            .map(|error| &error.details)
+        else {
+            return Self::default();
+        };
+        Self {
+            holder: details
+                .get("holder")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            takeover: details.get("takeover").and_then(serde_json::Value::as_bool) == Some(true),
+            taken_generation: details
+                .get("takenGeneration")
+                .and_then(serde_json::Value::as_u64),
+        }
+    }
+}
+
 pub struct Proxy {
     id: String,
     descriptor: Descriptor,
@@ -103,6 +137,10 @@ pub struct Proxy {
     attached_at: Option<tokio::time::Instant>,
     rapid_drop_streak: bool,
     blocked: Option<String>,
+    conflict: ControlConflict,
+    /// The user asked to take the pane over: the next attach says so, once. In memory only, so
+    /// no reconnect or restart ever takes a pane back by itself.
+    takeover_next: bool,
     exit_code: Option<i32>,
     /// Send instants of outcome acknowledgements whose rejection may still arrive.
     pending_acks: VecDeque<tokio::time::Instant>,
@@ -198,6 +236,8 @@ impl Proxy {
             attached_at: None,
             rapid_drop_streak: false,
             blocked: None,
+            conflict: ControlConflict::default(),
+            takeover_next: false,
             exit_code: None,
             pending_acks: VecDeque::new(),
             backfill: None,
@@ -255,9 +295,23 @@ impl Proxy {
     pub fn blocked_reason(&self) -> Option<&str> {
         self.blocked.as_deref()
     }
+    pub fn conflict(&self) -> &ControlConflict {
+        &self.conflict
+    }
     pub fn rearm(&mut self) {
         self.blocked = None;
+        self.conflict = ControlConflict::default();
         self.reset_recovery_backoff();
+    }
+    /// Lets the next attach displace the device that controls the pane. Only answers a conflict
+    /// whose host offered it; false leaves the proxy as it was.
+    pub fn arm_takeover(&mut self) -> bool {
+        if self.exited || self.blocked.is_none() || !self.conflict.takeover {
+            return false;
+        }
+        self.rearm();
+        self.takeover_next = true;
+        true
     }
     pub fn retry_admission(&mut self) -> std::result::Result<(), String> {
         if self.exited {
@@ -329,6 +383,7 @@ impl Proxy {
             | "PAIRED_HOST_MIGRATION_PENDING"
             | "UNSUPPORTED_PROTOCOL" => {
                 self.blocked = Some(failure.code.clone());
+                self.conflict = ControlConflict::from_failure(failure);
             }
             _ => {}
         }
@@ -382,6 +437,7 @@ impl Proxy {
         service: &PairedHostService,
         explicit: bool,
     ) -> Result<()> {
+        let takeover = std::mem::take(&mut self.takeover_next);
         if explicit {
             self.detach().await?;
         }
@@ -393,7 +449,7 @@ impl Proxy {
         if restart {
             request.after_sequence = None;
         }
-        let mut transport = client.attach_terminal(service, &request).await?;
+        let mut transport = client.attach_terminal(service, &request, takeover).await?;
         let Message::Text(text) = transport.receive().await? else {
             return Err(invalid_response(
                 &self.id,
@@ -482,6 +538,7 @@ impl Proxy {
         self.controller = Some(generation);
         self.pending_acks.clear();
         self.blocked = None;
+        self.conflict = ControlConflict::default();
         if explicit {
             self.reset_recovery_backoff();
         }
@@ -549,6 +606,8 @@ impl Proxy {
         self.controller = None;
         self.attached_at = None;
         self.backfill = None;
+        // An interrupted takeover is over; the reconnect that follows is an ordinary one.
+        self.takeover_next = false;
         if let Some(sink) = &self.agent_sink {
             sink.release(&self.id);
         }

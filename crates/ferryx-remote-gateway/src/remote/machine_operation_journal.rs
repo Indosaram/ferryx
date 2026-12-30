@@ -401,6 +401,17 @@ impl MachineOperationJournal {
 
     fn refresh_locked(&self, state: &mut JournalState) -> Result<std::fs::File, String> {
         state.store.as_ref().map_err(Clone::clone)?;
+        // The first write of a new data directory may be this one.
+        let mut directory = std::fs::DirBuilder::new();
+        directory.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
+        directory
+            .create(self.path.parent().expect("journal parent"))
+            .map_err(|error| {
+                tracing::warn!(%error, path = %self.path.display(), "no machine journal directory");
+                "MACHINE_SERVICE_UNAVAILABLE"
+            })?;
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
@@ -1727,6 +1738,7 @@ mod agent_stamp_tests {
                 foreground: None,
                 launch_provider_session: None,
                 role_pane: None,
+                continuity: None,
             },
             exit: None,
             agent_stamps: None,

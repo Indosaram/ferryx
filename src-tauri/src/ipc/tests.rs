@@ -204,10 +204,10 @@ async fn tauri_mock_terminal_events_use_registered_workspace() {
         .iter()
         .any(|session| session.session_id == spawned.session_id && session.running));
 
-    cmd_terminal_close(client_state.clone(), spawned.session_id.clone())
+    cmd_terminal_close(client_state.clone(), spawned.session_id.clone(), None)
         .await
         .expect("close");
-    cmd_terminal_close(client_state.clone(), spawned.session_id.clone())
+    cmd_terminal_close(client_state.clone(), spawned.session_id.clone(), None)
         .await
         .expect("idempotent close");
     let sessions = cmd_terminal_list(client_state).await.expect("list after");
@@ -274,7 +274,7 @@ async fn poisoned_requested_cwd_falls_back_to_the_worktree_root() {
         std::fs::canonicalize(repo.path()).expect("canonical repo root"),
     );
 
-    cmd_terminal_close(client_state, spawned.session_id)
+    cmd_terminal_close(client_state, spawned.session_id, None)
         .await
         .expect("close");
     server_task.abort();
@@ -374,7 +374,7 @@ async fn tauri_mock_terminal_attach_returns_base64_history_and_decimal_sequences
         );
     }
 
-    cmd_terminal_close(client_state, spawned.session_id)
+    cmd_terminal_close(client_state, spawned.session_id, None)
         .await
         .expect("close");
 
@@ -517,7 +517,7 @@ async fn terminal_global_events_preserve_raw_bytes_and_lifecycle() {
     .await
     .expect("raw output timeout");
 
-    cmd_terminal_close(client_state, spawned.session_id.clone())
+    cmd_terminal_close(client_state, spawned.session_id.clone(), None)
         .await
         .expect("close");
 
@@ -581,7 +581,7 @@ async fn terminal_cwd_cache_and_resolution_contract() {
     let cached = get_cached_cwd(&spawned.session_id);
     assert_eq!(cached, Some(cwd_res.cwd.clone()));
 
-    cmd_terminal_close(client_state.clone(), spawned.session_id.clone())
+    cmd_terminal_close(client_state.clone(), spawned.session_id.clone(), None)
         .await
         .expect("close");
     assert_eq!(get_cached_cwd(&spawned.session_id), None);
@@ -635,7 +635,7 @@ async fn terminal_output_batching_coalesces_rapid_bursts() {
         "expected batched events < 15, got {event_count}"
     );
 
-    cmd_terminal_close(client_state, spawned.session_id)
+    cmd_terminal_close(client_state, spawned.session_id, None)
         .await
         .expect("close");
 
@@ -816,7 +816,7 @@ async fn test_project_registration_then_daemon_spawn() {
     .await
     .expect("terminal spawn on daemon must succeed after GUI project registration");
 
-    cmd_terminal_close(app.state::<Arc<DaemonClient>>(), spawned.session_id)
+    cmd_terminal_close(app.state::<Arc<DaemonClient>>(), spawned.session_id, None)
         .await
         .expect("close");
 
@@ -1125,6 +1125,7 @@ async fn remote_terminal_spawn_forwards_worktree_and_cwd_to_daemon() {
                                     generation: None,
                                     stream_attachments: None,
                                     target_epoch: None,
+                                    continuity: None,
                                 },
                             },
                             DaemonRequest::Attach { .. } => DaemonResponse::AttachOk {
@@ -1421,6 +1422,7 @@ fn paired_spawn_reports_the_remote_daemon_epoch_not_the_credential_generation() 
         foreground: None,
         launch_provider_session: None,
         role_pane: None,
+        continuity: None,
     };
 
     // The credential generation (what `host.generation.0` held, e.g. 4) is not a daemon epoch.
@@ -1560,6 +1562,7 @@ async fn test_p10_ambiguous_create_session_reconciles_via_journal() {
         foreground: None,
         launch_provider_session: None,
         role_pane: None,
+        continuity: None,
     };
 
     let fixture_for_server = fixture_session.clone();
@@ -1730,6 +1733,7 @@ async fn test_p10_background_reconciler_adopts_delayed_completed_session() {
         foreground: None,
         launch_provider_session: None,
         role_pane: None,
+        continuity: None,
     };
     let fixture_for_server = fixture_session.clone();
 
@@ -1914,6 +1918,7 @@ async fn test_p10_background_reconciler_closes_cancelled_delayed_completed_sessi
         foreground: None,
         launch_provider_session: None,
         role_pane: None,
+        continuity: None,
     };
     let fixture_for_server = fixture_session.clone();
 
@@ -2600,6 +2605,7 @@ async fn test_p10_pending_create_reaper_resolves_still_pending_records() {
         foreground: None,
         launch_provider_session: None,
         role_pane: None,
+        continuity: None,
     };
 
     let server = tokio::spawn(async move {
@@ -2721,6 +2727,152 @@ async fn test_p10_pending_create_reaper_resolves_still_pending_records() {
         "Reaper must adopt a late terminal session outcome; final={:?}",
         get_pending_create(&reaper_request_id)
     );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_reaper_never_closes_a_session_a_pane_took_over() {
+    use crate::daemon::protocol::{DaemonRequest, DaemonResponse, DAEMON_PROTOCOL_VERSION};
+    use crate::ipc::terminal::{
+        clear_pending_cleanups_for_test, execute_cleanup_close, get_pending_cleanups,
+        reap_cleanup_unknowns, CleanupOutcome,
+    };
+    use crate::paired_host::client::{ClientError, Operation};
+    use crate::scoped_contracts::Epoch;
+    use ferryx_terminal_runtime::ipc_terminal::forget_pending_cleanups;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let _serial = serialize_registry_test().await;
+
+    clear_pending_cleanups_for_test();
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("taken_over.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+
+    let closes = Arc::new(AtomicUsize::new(0));
+    let served_closes = closes.clone();
+    let journal_queries = Arc::new(AtomicUsize::new(0));
+
+    let server = tokio::spawn(async move {
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            let closes = served_closes.clone();
+            let journal_queries = journal_queries.clone();
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut reader = BufReader::new(read);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let req: DaemonRequest = match serde_json::from_str(line.trim()) {
+                        Ok(r) => r,
+                        Err(error) => {
+                            let bytes = serde_json::to_vec(&DaemonResponse::Error {
+                                message: format!("unparsable request: {error}"),
+                                code: None,
+                                details: None,
+                            })
+                            .unwrap();
+                            line.clear();
+                            let _ = write.write_all(&bytes).await;
+                            let _ = write.write_all(b"\n").await;
+                            let _ = write.flush().await;
+                            continue;
+                        }
+                    };
+                    line.clear();
+                    let resp = match req {
+                        DaemonRequest::Handshake { .. } => DaemonResponse::HandshakeOk {
+                            version: DAEMON_PROTOCOL_VERSION,
+                            pid: std::process::id(),
+                            epoch: 1,
+                            binary_path: None,
+                            binary_mtime_ms: None,
+                            daemon_version: None,
+                            capabilities: Vec::new(), // Legacy handshake fixture.
+                            admission_time_unix_ms: None,
+                        },
+                        DaemonRequest::GetCapabilities => DaemonResponse::CapabilitiesOk {
+                            capabilities: vec!["pairedHostInventoryV1".into()],
+                        },
+                        DaemonRequest::PairedHostOperation { request } => match request.operation {
+                            Operation::CloseSession { request, .. } => {
+                                closes.fetch_add(1, Ordering::SeqCst);
+                                DaemonResponse::PairedHostOperationError {
+                                    error: ClientError {
+                                        code: "TIMEOUT".into(),
+                                        machine_error: None,
+                                        ambiguous: true,
+                                        request_id: Some(request.request_id),
+                                    },
+                                }
+                            }
+                            Operation::Operation { request_id } => {
+                                // The second query is the reaper's: the pane takes the session
+                                // over while the reaper waits for this answer.
+                                if journal_queries.fetch_add(1, Ordering::SeqCst) == 1 {
+                                    forget_pending_cleanups("host-1", "remote-s-taken").await;
+                                }
+                                DaemonResponse::PairedHostOperationError {
+                                    error: ClientError {
+                                        code: "OPERATION_NOT_FOUND".into(),
+                                        machine_error: None,
+                                        ambiguous: false,
+                                        request_id: Some(request_id),
+                                    },
+                                }
+                            }
+                            _ => DaemonResponse::Error {
+                                message: "unexpected op".into(),
+                                code: None,
+                                details: None,
+                            },
+                        },
+                        _ => DaemonResponse::Error {
+                            message: "unexpected req".into(),
+                            code: None,
+                            details: None,
+                        },
+                    };
+                    let bytes = serde_json::to_vec(&resp).unwrap();
+                    let _ = write.write_all(&bytes).await;
+                    let _ = write.write_all(b"\n").await;
+                    let _ = write.flush().await;
+                }
+            });
+        }
+    });
+
+    let client = DaemonClient::new_with_socket(socket);
+    // The wire refuses a close whose request id is not a hyphenated UUID.
+    let cleanup_req_id = uuid::Uuid::new_v4().to_string();
+
+    let outcome = execute_cleanup_close(
+        &client,
+        "host-1",
+        Epoch(1),
+        "remote-s-taken",
+        Epoch(1),
+        cleanup_req_id,
+    )
+    .await;
+
+    assert!(matches!(outcome, CleanupOutcome::Unknown { .. }));
+    assert_eq!(get_pending_cleanups().len(), 1);
+
+    reap_cleanup_unknowns(&client).await;
+
+    assert_eq!(
+        closes.load(Ordering::SeqCst),
+        1,
+        "The close must not be repeated for a session a pane holds"
+    );
+    assert!(get_pending_cleanups().is_empty());
 
     server.abort();
 }
@@ -3526,7 +3678,7 @@ async fn test_p13_attach_routes_through_descriptor_and_reinstalls_proxy() {
                                 DaemonResponse::PairedTerminalDescriptorOk { descriptor: None }
                             }
                         }
-                        DaemonRequest::PairedTerminalReattach { descriptor } => {
+                        DaemonRequest::PairedTerminalReattach { descriptor, .. } => {
                             assert_eq!(descriptor.host_id, "host-p13");
                             // The UI cursor belongs to the local hub, never to the host.
                             assert_eq!(descriptor.after_sequence, None);
@@ -4291,7 +4443,7 @@ async fn native_session_has_one_output_attach_and_one_control_attach() {
     );
 
     surface.stream_task.abort();
-    cmd_terminal_close(client_state, spawned.session_id)
+    cmd_terminal_close(client_state, spawned.session_id, None)
         .await
         .expect("close");
     server_task.abort();

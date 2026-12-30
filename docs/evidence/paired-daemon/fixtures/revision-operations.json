@@ -1,0 +1,6 @@
+[
+  { "kind": "layoutGet", "workspaceId": "project-a", "worktreeKey": "main", "afterRevision": 4 },
+  { "kind": "layoutPut", "workspaceId": "project-a", "worktreeKey": "main", "baseRevision": 4, "tabs": [{ "id": "t1", "kind": "terminal", "label": "t1", "pinned": false, "paneTree": { "type": "leaf", "leafId": "leaf-t1", "backendSessionId": "s1" } }] },
+  { "kind": "viewGet", "workspaceId": "project-a", "afterRevision": 2 },
+  { "kind": "viewPut", "workspaceId": "project-a", "baseRevision": 2, "worktreeOrder": ["main"], "read": [{ "leafId": "leaf-t1", "episodeId": "done:1" }] }
+]

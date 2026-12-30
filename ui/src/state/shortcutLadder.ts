@@ -4,6 +4,9 @@ import type { RegisteredProject, Worktree } from "../lib/types";
 import type { SidebarHost } from "../components/sidebar/sidebarLabels";
 import { buildSidebarModelWithRows, listVisibleSidebarNodes } from "../components/sidebar/sidebarModel";
 import { remoteHostStore, type RemoteHostState } from "./remoteHostStore";
+import { workspaceViewStore } from "./workspaceViewSync";
+import { getAccountSidebarView } from "../lib/accountSidebarView";
+import type { OwnerOrders } from "../components/sidebar/ownerOrder";
 
 export type ShortcutLadderInput = {
   projects: RegisteredProject[];
@@ -14,6 +17,8 @@ export type ShortcutLadderInput = {
   inactiveProjectWorktrees?: Record<string, Worktree[]>;
   /** The sidebar's local drag order; digits follow the rendered row order, not arrival order. */
   worktreeOrder?: WorktreeOrder;
+  /** The owner daemons' orders; the followed ones when omitted, as the sidebar renders. */
+  ownerOrders?: OwnerOrders;
   /** The server lane order, which wins over `worktreeOrder` for a workspace it covers. */
   laneOrder?: Readonly<Record<string, readonly string[]>>;
   /** Each row's lifecycle (`pinned` stays visible; `settled`/`snoozed`/`archived` hide outside search). */
@@ -65,6 +70,7 @@ export function listShortcutTargets({
   activeWorktreePath,
   inactiveProjectWorktrees = {},
   worktreeOrder = {},
+  ownerOrders = workspaceViewStore.getSnapshot().orders,
   laneOrder,
   laneLifecycles,
   laneOwners,
@@ -78,6 +84,7 @@ export function listShortcutTargets({
 }: ShortcutLadderInput): ShortcutTarget[] {
   const resolvedHosts = hosts ?? getCachedSshHosts() ?? [];
   const resolvedRemoteState = remoteState ?? remoteHostStore.getState();
+  const accountKeyOf = getAccountSidebarView()?.keyOf;
   const { model, worktreeByKey } = buildSidebarModelWithRows({
     source: "desktop",
     generatedAt: "",
@@ -90,6 +97,8 @@ export function listShortcutTargets({
     reachability: UNSUPPORTED_REACHABILITY,
     protectedWorkspaceIds,
     worktreeOrder,
+    ownerOrders,
+    ...(accountKeyOf ? { accountKeyOf } : {}),
     ...(laneOrder ? { laneOrder } : {}),
     ...(laneLifecycles ? { laneLifecycles } : {}),
     ...(laneOwners ? { laneOwners } : {}),

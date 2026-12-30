@@ -8,6 +8,7 @@ import {
   detachNativeTerminalLifecycle,
   presentNativeTerminalLifecycle,
   emitNativeTerminalPresentation,
+  holdNativeTerminalAttachIpc,
   settleNativeTerminalExit,
   resetNativeTerminalLifecycleForTest,
   registerDurableNativeBinding,
@@ -264,6 +265,65 @@ describe("nativeTerminalLifecycle sibling pane ownership", () => {
     await Promise.all([detach, attach]);
 
     expect(operation).toHaveBeenCalledOnce();
+  });
+
+  /** A pane that leaves while its attach IPC runs: the lifecycle operation ends, the IPC does not. */
+  async function leaveDuringAttach(sessionId: string, detachOperation: () => Promise<void>) {
+    const ipc = deferred();
+    const attach = attachNativeTerminalLifecycle(sessionId, async () => {
+      holdNativeTerminalAttachIpc(sessionId, ipc.promise);
+      return false;
+    });
+    const started = deferred();
+    const operation = vi.fn(() => {
+      started.resolve();
+      return detachOperation();
+    });
+    const detach = detachNativeTerminalLifecycle(sessionId, operation);
+    await attach;
+    await started.promise;
+    expect(operation).toHaveBeenCalledOnce();
+    return { ipc, detach, operation };
+  }
+
+  it("detaches again when an attach finishes after its pane left", async () => {
+    // The backend refuses a detach of a session it does not know yet, then attaches it.
+    let drawn = false;
+    const { ipc, detach, operation } = await leaveDuringAttach("pane-late", async () => {
+      if (!drawn) throw new Error("SESSION_NOT_FOUND");
+      drawn = false;
+    });
+
+    drawn = true;
+    ipc.resolve();
+
+    await expect(detach).resolves.toBe(true);
+    expect(operation).toHaveBeenCalledTimes(2);
+    expect(drawn).toBe(false);
+  });
+
+  it("leaves the surface alone when its pane returned before the late attach finished", async () => {
+    const { ipc, detach, operation } = await leaveDuringAttach("pane-returns", async () => undefined);
+    const returned = attachNativeTerminalLifecycle("pane-returns", async () => undefined);
+
+    ipc.resolve();
+    await returned;
+
+    await expect(detach).resolves.toBe(false);
+    expect(operation).toHaveBeenCalledOnce();
+  });
+
+  it("reports a detach as done when the attach behind it failed", async () => {
+    let calls = 0;
+    const { ipc, detach } = await leaveDuringAttach("pane-failed", async () => {
+      calls += 1;
+      if (calls === 2) throw new Error("SESSION_NOT_FOUND");
+    });
+
+    ipc.reject(new Error("TIMEOUT"));
+
+    await expect(detach).resolves.toBe(true);
+    expect(calls).toBe(2);
   });
 
   it("keeps a sibling split pane attached when both panes remount in one turn", async () => {

@@ -727,6 +727,11 @@ impl AgentStateHub {
         }
     }
 
+    /// The updates of every session from now on.
+    pub fn subscribe_updates(&self) -> broadcast::Receiver<AgentStateUpdate> {
+        self.tx.subscribe()
+    }
+
     /// `state` without an identity known only from the launch arguments. Callers hold `retained`.
     fn without_launch_argv(&self, state: &AgentState) -> AgentState {
         let mut state = state.clone();

@@ -5,7 +5,10 @@ import i18next from 'i18next';
 import {initReactI18next} from 'react-i18next';
 import {afterEach, vi} from 'vitest';
 
+import {cancelTimersWithWindow} from '../../../test/windowTimers';
 import en from '../i18n/locales/en.json';
+
+cancelTimersWithWindow();
 
 // Tests assert on rendered English copy, so translations must resolve. The
 // app's own i18n module is not reused here because importing it triggers a

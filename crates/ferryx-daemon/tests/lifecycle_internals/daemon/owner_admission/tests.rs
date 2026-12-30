@@ -33,6 +33,7 @@ impl FakeProbe {
             supervisor_pid: None,
             supervisor_start_time: None,
             audit_session_id: None,
+            continuity: false,
         }));
         self
     }
@@ -420,6 +421,7 @@ fn atomic_record_round_trips_and_is_private() {
         supervisor_pid: Some(4),
         supervisor_start_time: Some(5),
         audit_session_id: Some(100_002),
+        continuity: false,
     };
     write_record_atomic(&path, &record).unwrap();
     assert_eq!(read_record::<OwnerRecord>(&path).unwrap(), Some(record));
@@ -463,7 +465,7 @@ mod qa_probe_fault_tests {
         let paths = paths_in(dir);
         let file = crate::daemon::server::open_secure_lock_file(&paths.legacy_lock).unwrap();
         let held = crate::daemon::server::DaemonLockFile::try_lock(file).unwrap();
-        publish_owner(&paths, "gen", 9).unwrap();
+        publish_owner(&paths, "gen", 9, None).unwrap();
         (paths, held)
     }
 
@@ -546,7 +548,7 @@ fn runtime_probe_sees_held_lock_and_live_owner_as_alive() {
     let paths = paths_in(dir.path());
     let file = crate::daemon::server::open_secure_lock_file(&paths.legacy_lock).unwrap();
     let _held = crate::daemon::server::DaemonLockFile::try_lock(file).unwrap();
-    publish_owner(&paths, "gen", 9).unwrap();
+    publish_owner(&paths, "gen", 9, None).unwrap();
     assert!(matches!(
         classify_owner(&RuntimeProbe { paths: &paths }),
         OwnerState::Alive { pid, .. } if pid == std::process::id()
@@ -567,7 +569,7 @@ fn publish_owner_clears_starting_record() {
         },
     )
     .unwrap();
-    publish_owner(&paths, "gen", 1).unwrap();
+    publish_owner(&paths, "gen", 1, None).unwrap();
     assert!(!paths.starting.exists());
     assert!(paths.owner.exists());
 }
@@ -709,7 +711,7 @@ fn d_fake_daemon_entry() {
     wait_for_file(&dir.join("release"));
     let file = crate::daemon::server::open_secure_lock_file(&paths.legacy_lock).unwrap();
     let _held = crate::daemon::server::DaemonLockFile::try_lock(file).unwrap();
-    publish_owner(&paths, "gen", 1).unwrap();
+    publish_owner(&paths, "gen", 1, None).unwrap();
     wait_for_file(&dir.join("stop"));
 }
 
@@ -860,6 +862,7 @@ async fn owner_publication_retries_until_published_and_admits_nothing_meanwhile(
             supervisor_pid: None,
             supervisor_start_time: None,
             audit_session_id: None,
+            continuity: false,
         },
     )
     .unwrap();
@@ -898,7 +901,7 @@ async fn owner_publication_retries_until_published_and_admits_nothing_meanwhile(
                         if failing {
                             Err("injected owner.json failure".to_string())
                         } else {
-                            publish_owner(&paths, "gen-successor", 2)
+                            publish_owner(&paths, "gen-successor", 2, None)
                         }
                     }
                 },
@@ -1121,6 +1124,7 @@ fn stale_gui_session_takeover_requires_live_gui_candidate_and_different_audit_se
         supervisor_pid: None,
         supervisor_start_time: None,
         audit_session_id: Some(100_002),
+        continuity: false,
     };
 
     // Different audit session + live GUI candidate -> hand over.

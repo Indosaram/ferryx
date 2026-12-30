@@ -14,6 +14,21 @@ use std::{
     time::Duration,
 };
 
+#[test]
+fn a_journal_begins_in_a_data_directory_that_does_not_exist_yet() {
+    use crate::remote::machine_operation_journal::{Begin, MachineOperationJournal};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("data/machine-operations.v1.json");
+    let request = uuid::Uuid::new_v4().to_string();
+    let begin = |path| {
+        MachineOperationJournal::open(path)
+            .begin("phone", &request, "closeSession", "digest", "{}")
+            .unwrap()
+    };
+    assert!(matches!(begin(path.clone()), Begin::New));
+    assert!(matches!(begin(path), Begin::Existing(_)));
+}
+
 #[tokio::test]
 async fn journal_writer_preserves_real_machine_socket_attachment() {
     use futures_util::{SinkExt, StreamExt};

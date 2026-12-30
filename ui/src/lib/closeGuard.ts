@@ -43,6 +43,15 @@ type AssessmentContext = {
   labelForTab: (tabId: string) => string;
 };
 
+/** Sessions whose agent is at work or waits for the user: closing one of them ends that agent. */
+export function runningAgentSessionIds({ activityBySessionId }: Pick<WorkspaceState, "activityBySessionId">): Set<string> {
+  const running = new Set<string>();
+  for (const [sessionId, activity] of Object.entries(activityBySessionId ?? {})) {
+    if (activity?.state === "working" || activity?.state === "waiting") running.add(sessionId);
+  }
+  return running;
+}
+
 function dedupeByBackend(sessions: readonly TerminalSession[]): TerminalSession[] {
   const seen = new Set<string>();
   const result: TerminalSession[] = [];

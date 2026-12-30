@@ -125,6 +125,8 @@ pub fn verify_machine_resume_cwd(
     agent: &str,
     provider: &AgentProviderSession,
     requested: &Path,
+    // The environment variable and managed home of the account the agent runs under.
+    account_home: Option<(&str, &Path)>,
 ) -> Result<PathBuf, &'static str> {
     let store_backed = ferryx_agent_detect::registry::discovery(agent)
         == Some(ferryx_agent_detect::registry::Discovery::EnvironmentThenOpenFiles);
@@ -147,7 +149,12 @@ pub fn verify_machine_resume_cwd(
         resolve_machine_resume_cwd_in(
             agent,
             provider,
-            &ferryx_scope::agent_discovery::provider_history_roots(&home),
+            &ferryx_scope::agent_discovery::provider_history_roots_with_env(&home, |key| {
+                match account_home {
+                    Some((name, dir)) if name == key => Some(dir.as_os_str().to_os_string()),
+                    _ => std::env::var_os(key),
+                }
+            }),
         )
     };
     matching_cwd(resolved?, requested)

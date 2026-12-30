@@ -7,6 +7,13 @@
  */
 
 export const SESSION_AGENT_LAUNCH_CAPABILITY = "sessionAgentLaunchV1";
+/** Capability of a host that takes `opener` with a new session; an older one refuses the key. */
+const SESSION_OPENER_CAPABILITY = "sessionOpenerV1";
+
+/** Tells a host that a phone opens this session, so that its desktops give it a tab at once. */
+export function phoneOpener(capabilities: readonly string[] | undefined): { opener?: "viewer" } {
+  return capabilities?.includes(SESSION_OPENER_CAPABILITY) ? { opener: "viewer" } : {};
+}
 
 export type ChatPermissionMode = "supervised" | "auto-accept-edits" | "auto" | "full-access";
 

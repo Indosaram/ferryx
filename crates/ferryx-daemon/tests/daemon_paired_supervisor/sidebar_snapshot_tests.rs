@@ -126,7 +126,8 @@ async fn close(fixture: Fixture) {
 async fn sidebar_route_serves_null_before_sync_then_the_synced_model() {
     let fixture = fixture().await;
     let (status, body) = get_sidebar(&fixture.server, Some(&fixture.token)).await;
-    assert_eq!((status, body), (200, json!({"model": null})));
+    let unconnected = json!({"model": null, "live": false, "removedProjects": []});
+    assert_eq!((status, body), (200, unconnected));
 
     let response = exchange(
         &fixture.server,
@@ -145,7 +146,42 @@ async fn sidebar_route_serves_null_before_sync_then_the_synced_model() {
     let (status, body) = get_sidebar(&fixture.server, Some(&fixture.token)).await;
     let mut expected = model("ferryx");
     expected["revision"] = json!(1);
-    assert_eq!((status, body), (200, json!({"model": expected})));
+    assert_eq!(
+        (status, body),
+        (
+            200,
+            json!({"model": expected, "live": false, "removedProjects": []})
+        )
+    );
+
+    // A project the desktop's list no longer names keeps its registry row and is reported.
+    let service = Arc::clone(
+        &fixture
+            .server
+            .remote_state()
+            .machine_services
+            .as_ref()
+            .unwrap()
+            .workspaces,
+    );
+    let repo = fixture.root.path().join("dropped");
+    ferryx_foundation::blocking::run_blocking(move || {
+        std::fs::create_dir(&repo).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let repo = std::fs::canonicalize(&repo).unwrap();
+        service.register("dropped", repo.to_str().unwrap()).unwrap();
+        service.sync_desktop_local_projects(vec![]).unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let (_, body) = get_sidebar(&fixture.server, Some(&fixture.token)).await;
+    assert_eq!(body["removedProjects"], json!(["dropped"]));
     close(fixture).await;
 }
 
@@ -200,7 +236,7 @@ async fn sidebar_sync_rejects_oversize_and_bad_schema_with_structured_errors() {
     let (_, body) = get_sidebar(&fixture.server, Some(&fixture.token)).await;
     assert_eq!(
         body,
-        json!({"model": null}),
+        json!({"model": null, "live": false, "removedProjects": []}),
         "a refused model is never served"
     );
     close(fixture).await;
@@ -313,6 +349,12 @@ async fn sidebar_snapshot_never_reloads_live_signals_from_disk() {
             served.get("signals").is_none(),
             "a previous desktop session's live state is not served: {served}"
         );
+        // The route marks this model not live until a window of the new daemon connects.
+        assert!(!reloaded.desktop_connected());
+        reloaded.desktop_stream_opened(&events);
+        assert!(reloaded.desktop_connected());
+        reloaded.desktop_stream_closed(&events).unwrap();
+        assert!(!reloaded.desktop_connected());
         assert_eq!(
             served["projects"][0]["label"], "published",
             "the structure persists"

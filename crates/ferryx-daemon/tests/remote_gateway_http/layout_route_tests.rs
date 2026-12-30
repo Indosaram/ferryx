@@ -90,6 +90,7 @@ impl Fixture {
 
 fn tab(id: &str, session: &str) -> crate::remote::machine_protocol::SharedTab {
     crate::remote::machine_protocol::SharedTab {
+        content: None,
         id: id.into(),
         kind: "terminal".into(),
         label: id.into(),
@@ -681,5 +682,37 @@ async fn layout_route_round_trips_legacy_json_and_leaf_metadata() {
         read["layout"]["tabs"][0]["paneTree"],
         write["layout"]["tabs"][0]["paneTree"]
     );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn layout_route_answers_a_failed_write_with_a_retryable_unavailable_error() {
+    use ferryx_daemon::daemon::pane_continuity::store::PANE_LAYOUTS_FILE_NAME;
+    let fixture = fixture().await;
+    let path = fixture
+        ._root
+        .path()
+        .join("data")
+        .join(PANE_LAYOUTS_FILE_NAME);
+    // A directory where the temporary file goes makes the write fail.
+    std::fs::create_dir_all(path.with_extension(format!("tmp.{}", std::process::id())))
+        .expect("block the temporary file");
+
+    let answer = Fixture::client()
+        .put(fixture.url("/api/v1/workspace/layout"))
+        .bearer_auth(&fixture.control)
+        .json(&serde_json::json!({
+            "workspaceId": "ws",
+            "baseRevision": 0,
+            "tabs": [tab("t1", "s1")],
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(answer.status(), 503);
+    let body: serde_json::Value = answer.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "MACHINE_SERVICE_UNAVAILABLE");
+    assert_eq!(body["error"]["retryable"], true);
     fixture.close().await;
 }
