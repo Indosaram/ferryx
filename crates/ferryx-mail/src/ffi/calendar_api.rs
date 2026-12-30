@@ -6430,6 +6430,12 @@ mod tests {
     fn calendar_perf_indexes_and_sargable_queries_use_btree_and_fts5_and_tolerate_now_rows() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         ferryx_mail_core::db::migrations::run_migrations(&db).unwrap();
+        db.execute(
+            "INSERT INTO accounts (id, email, display_name, imap_host, imap_port, imap_encryption, smtp_host, smtp_port, smtp_encryption, username, auth_type, created_at)
+             VALUES ('acc1', 'user@example.com', 'Test User', 'imap.example.com', 993, 'Tls', 'smtp.example.com', 587, 'StartTls', 'user@example.com', 'password', '2024-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
         ensure_calendar_perf_indexes(&db).unwrap();
         // Idempotent second call must succeed.
         ensure_calendar_perf_indexes(&db).unwrap();
@@ -6543,6 +6549,12 @@ mod tests {
 
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
         ferryx_mail_core::db::migrations::run_migrations(&db).unwrap();
+        db.execute(
+            "INSERT INTO accounts (id, email, display_name, imap_host, imap_port, imap_encryption, smtp_host, smtp_port, smtp_encryption, username, auth_type, created_at)
+             VALUES ('acc1', 'user@example.com', 'Test User', 'imap.example.com', 993, 'Tls', 'smtp.example.com', 587, 'StartTls', 'user@example.com', 'password', '2024-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
         ensure_calendar_perf_indexes(&db).unwrap();
 
         {
