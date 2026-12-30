@@ -461,18 +461,15 @@ pub enum Rederived {
     Unreadable,
 }
 
-/// How long until `session_id` has read busy for [`REDERIVE_BOUND`]: its newest uncovered input
-/// and, when it reports working, that report both that old. `None` while a prompt is open (the
-/// gate keeps that hold) or nothing was read.
+/// How long until `session_id` has read busy (or held a prompt) for [`REDERIVE_BOUND`]: its
+/// newest uncovered input and, when it reports working or a prompt, that report both that old.
+/// `None` when nothing was read.
 pub fn rederive_due_in(bus: &AgentEventBus, session_id: &str) -> Option<Duration> {
     let reading = bus.latest(session_id)?;
-    if reading.prompt_id.is_some() || reading.state == AgentControlState::Blocked {
-        return None;
-    }
     let input_left = bus
         .input_awaiting(session_id)
         .map_or(Duration::ZERO, |(_, at)| REDERIVE_BOUND.saturating_sub(at.elapsed()));
-    let report_left = if reading.state == AgentControlState::Idle {
+    let report_left = if reading.state == AgentControlState::Idle && reading.prompt_id.is_none() {
         Duration::ZERO
     } else {
         let now = bus.lease_deadline(0);

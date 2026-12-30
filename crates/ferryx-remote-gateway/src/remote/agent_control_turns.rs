@@ -438,7 +438,17 @@ pub(crate) async fn rederive_busy(
         return Rederived::Held;
     };
     let mark = bus.input_awaiting(session_id);
-    let working = reading.state != AgentControlState::Idle;
+    // A prompt the bus still holds is closed only when the screen shows none.
+    let prompt = reading.prompt_id.is_some() || reading.state == AgentControlState::Blocked;
+    if prompt
+        && !matches!(
+            typing_gate::prompt_open(state, &control_target(state, session_id), registry).await,
+            reference_input::ReferencePromptProbe::Clear
+        )
+    {
+        return Rederived::Held;
+    }
+    let working = !prompt && reading.state != AgentControlState::Idle;
     // The process: an agent the daemon no longer sees in the pane is judged by the gate.
     if !matches!(
         typing_gate::verdict(state, session_id, registry),
@@ -460,6 +470,9 @@ pub(crate) async fn rederive_busy(
     }
     if working {
         bus.note_turn_over(&reading);
+    }
+    if prompt {
+        bus.close_prompt(session_id);
     }
     if let Some((mark, _)) = mark {
         bus.settle_input(session_id, mark);

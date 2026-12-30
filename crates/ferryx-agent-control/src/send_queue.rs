@@ -1828,7 +1828,7 @@ impl SendQueueWorker {
         let mut held = self.hold_reason(row, now);
         // The one re-derivation of a busy hold: past the bound, the pane's own evidence decides
         // instead of a reading it may never publish (a reload, a stalled reporter, an answer).
-        if held == Some(QueueReason::AgentBusy)
+        if matches!(held, Some(QueueReason::AgentBusy | QueueReason::PromptOpen))
             && self.rederive_due_in(session_id) == Some(Duration::ZERO)
         {
             self.state
@@ -2047,7 +2047,7 @@ impl SendQueueWorker {
             .iter()
             .filter_map(|row| match row.status {
                 SendStatus::Queued {
-                    reason: QueueReason::AgentBusy,
+                    reason: QueueReason::AgentBusy | QueueReason::PromptOpen,
                 } => self.rederive_due_in(&row.session_id),
                 SendStatus::Queued {
                     reason: QueueReason::AgentBooting,
