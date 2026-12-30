@@ -123,6 +123,8 @@ struct Pane {
     prompt_shown: AtomicBool,
     observer: Mutex<Observer>,
     typed: Mutex<Vec<Typed>>,
+    /// The agent type the daemon's session records name (the gateway's `session_agent_type`).
+    registry: Mutex<Option<String>>,
 }
 
 impl Pane {
@@ -173,6 +175,11 @@ impl Pane {
             self.bus.note_turn_over(&latest);
         }
         self.bus.note_input_answered(PANE, request_id);
+    }
+
+    /// The gateway can locate the transcript: it knows the agent type and the conversation.
+    fn transcript_known(&self, session_id: &str) -> bool {
+        self.registry.lock().is_some() && self.bus.provider_session_id(session_id).is_some()
     }
 
     /// A person types keys into the pane by hand (raw input, no request).
@@ -247,8 +254,8 @@ impl SendDispatcher for Pane {
 
     /// The transcript shows a turn still open (the gateway: its newest work record is not a final
     /// text).
-    fn turn_open(&self, _session_id: String) -> BoxFuture<'static, bool> {
-        let open = *self.transcript.lock() == Transcript::Open;
+    fn turn_open(&self, session_id: String) -> BoxFuture<'static, bool> {
+        let open = self.transcript_known(&session_id) && *self.transcript.lock() == Transcript::Open;
         Box::pin(async move { open })
     }
 
@@ -259,7 +266,8 @@ impl SendDispatcher for Pane {
         let prompt = bus.latest(&session_id).is_some_and(|reading| {
             reading.prompt_id.is_some() || reading.state == AgentControlState::Blocked
         });
-        let judged = if !delivery::busy_past_bound(bus, &session_id) {
+        let judged = if !delivery::busy_past_bound(bus, &session_id) || bus.latest(&session_id).is_none()
+        {
             delivery::Rederived::Held
         } else if prompt && self.screen.lock().reading().1.is_some() {
             delivery::Rederived::Held
@@ -268,6 +276,8 @@ impl SendDispatcher for Pane {
             delivery::PaneVerdict::Agent { .. }
         ) {
             delivery::Rederived::Held
+        } else if !self.transcript_known(&session_id) {
+            delivery::Rederived::Unreadable
         } else {
             match *self.transcript.lock() {
                 Transcript::Unreadable => delivery::Rederived::Unreadable,
@@ -328,7 +338,10 @@ impl Rig {
             prompt_shown: AtomicBool::new(false),
             observer: Mutex::new(Observer::PromptsOnly),
             typed: Mutex::new(Vec::new()),
+            registry: Mutex::new(Some("maho".into())),
         });
+        // A running agent has named its conversation; rows that lose it say so.
+        bus.set_provider_session_id(PANE, Some("conv-1"));
         let worker_clock = move || u64::try_from(bus_clock()).unwrap_or(0);
         let worker = SendQueueWorker::new(
             SendQueueStore::new(store),
@@ -444,6 +457,8 @@ enum Want {
     Held(&'static [QueueReason]),
     /// Not typed; the row failed with this code.
     Failed(&'static str),
+    /// Typed exactly once, or not typed and failed with a reason the sender sees.
+    TypedOrFailed,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -468,13 +483,14 @@ enum Case {
     ExitedRemovalMissed,
     SuspendedResumeMissed,
     ReloadSilentUnknownScreenUnreadableTranscript,
+    SlashCommandByHandConversationLost,
+    LongTurnTranscriptUnreadable { screen_busy: bool },
     AnswerThenReporterSilent,
     IdentityNamedLate,
     IdentityNeverNamed,
 }
 
 const BUSY: &[QueueReason] = &[QueueReason::AgentBusy];
-const UNRECOGNIZED: &[QueueReason] = &[QueueReason::ScreenUnrecognized];
 const PROMPT: &[QueueReason] = &[QueueReason::PromptOpen];
 const DRAFT: &[QueueReason] = &[QueueReason::HumanDraftPresent, QueueReason::HumanDraftUnknown];
 
@@ -599,14 +615,25 @@ async fn play(rig: &Rig, case: Case) -> Want {
             rig.unreported("maho");
             pane.show(Screen::Unknown);
             rig.submit("next").await;
-            Want::Held(UNRECOGNIZED)
+            Want::TypedOrFailed
+        }
+        // sps-fix3 live run 4 (ebb6782e4, 7 min): a /reload typed by hand into the idle pane; the
+        // reloaded agent has not named its conversation to the bus, its reporter is silent, and the
+        // screen shows the empty prompt.
+        Case::SlashCommandByHandConversationLost => {
+            pane.reporter.store(false, SeqCst);
+            pane.keys_by_hand();
+            pane.bus.set_provider_session_id(PANE, None);
+            pane.show(Screen::Idle);
+            rig.submit("next").await;
+            Want::TypedOrFailed
         }
         // A trust, login or update screen at start: never typed into.
         Case::BootAsksFirst(screen) => {
             rig.unreported("claude");
             pane.show(screen);
             rig.submit("next").await;
-            Want::Held(UNRECOGNIZED)
+            Want::TypedOrFailed
         }
         // A question or approval is open: never typed into.
         Case::PromptOpen(screen) => {
@@ -666,7 +693,42 @@ async fn play(rig: &Rig, case: Case) -> Want {
             *pane.transcript.lock() = Transcript::Unreadable;
             pane.show(Screen::Unknown);
             rig.submit("next").await;
-            Want::Held(UNRECOGNIZED)
+            Want::TypedOrFailed
+        }
+        // A turn runs ten minutes with its transcript unreadable, shown by the screen streaming
+        // (silent reporter) or by a fresh working report (screen unknown), then ends: the row
+        // waits AGENT_BUSY, is never failed at the bound, and is typed once after the turn.
+        Case::LongTurnTranscriptUnreadable { screen_busy } => {
+            rig.typed_and_taken("before").await;
+            *pane.transcript.lock() = Transcript::Unreadable;
+            if screen_busy {
+                pane.reporter.store(false, SeqCst);
+                pane.show(Screen::Streaming);
+            } else {
+                pane.show(Screen::Unknown);
+                pane.provider(AgentControlState::Working);
+            }
+            rig.submit("next").await;
+            for minute in 1..=10 {
+                pass(Duration::from_secs(60)).await;
+                let status = rig.status("next");
+                rig.expect(
+                    rig.typed("next").is_empty()
+                        && matches!(
+                            status,
+                            SendStatus::Queued {
+                                reason: QueueReason::AgentBusy
+                            }
+                        ),
+                    &format!("minute {minute} of the running turn: row {status:?}"),
+                );
+            }
+            pane.end_turn(true);
+            if !screen_busy {
+                pane.provider(AgentControlState::Idle);
+            }
+            *pane.transcript.lock() = Transcript::Unreadable;
+            Want::Typed
         }
         // The question was answered with keys (the hub's "<row>-answer"), the turn went on and
         // ended, and the extension reported nothing after the answer.
@@ -683,6 +745,7 @@ async fn play(rig: &Rig, case: Case) -> Want {
         }
         // The row expects a conversation its agent names only after it was queued.
         Case::IdentityNamedLate => {
+            pane.bus.set_provider_session_id(PANE, None);
             rig.submit_for("next", Some("conv-1")).await;
             pass(Duration::from_secs(5)).await;
             pane.bus.set_provider_session_id(PANE, Some("conv-1"));
@@ -690,6 +753,7 @@ async fn play(rig: &Rig, case: Case) -> Want {
         }
         // The agent never names its conversation: the sender is told.
         Case::IdentityNeverNamed => {
+            pane.bus.set_provider_session_id(PANE, None);
             rig.submit_for("next", Some("conv-1")).await;
             Want::Failed(crate::CONVERSATION_IDENTITY_UNKNOWN_CODE)
         }
@@ -701,7 +765,9 @@ fn typing_violations(rig: &Rig) -> Vec<String> {
     let typed = rig.pane.typed.lock().clone();
     let mut violations = Vec::new();
     for (index, batch) in typed.iter().enumerate() {
-        if batch.screen != Screen::Idle || batch.transcript == Transcript::Open {
+        if !matches!(batch.screen, Screen::Idle | Screen::Unknown)
+            || batch.transcript == Transcript::Open
+        {
             violations.push(format!(
                 "{} typed into {:?} with the transcript {:?}",
                 batch.request_id, batch.screen, batch.transcript
@@ -731,6 +797,13 @@ fn verdict(rig: &Rig, want: Want) -> Option<String> {
         Want::Held(reasons) => match status {
             SendStatus::Queued { reason } if typed == 0 && reasons.contains(&reason) => {}
             other => problems.push(format!("want held {reasons:?}: typed {typed}x, row {other:?}")),
+        },
+        Want::TypedOrFailed => match &status {
+            SendStatus::Sent { .. } if typed == 1 => {}
+            SendStatus::Failed { .. } if typed == 0 => {}
+            other => problems.push(format!(
+                "survived the bound neither typed nor failed: typed {typed}x, row {other:?}"
+            )),
         },
         Want::Failed(code) => match &status {
             SendStatus::Failed { code: got, .. } if typed == 0 && got == code => {}
@@ -775,6 +848,9 @@ const TABLE: &[Case] = &[
     Case::ExitedRemovalMissed,
     Case::SuspendedResumeMissed,
     Case::ReloadSilentUnknownScreenUnreadableTranscript,
+    Case::SlashCommandByHandConversationLost,
+    Case::LongTurnTranscriptUnreadable { screen_busy: true },
+    Case::LongTurnTranscriptUnreadable { screen_busy: false },
     Case::AnswerThenReporterSilent,
     Case::IdentityNamedLate,
     Case::IdentityNeverNamed,
@@ -799,6 +875,127 @@ fn every_hold_ends_typed_once_or_with_its_reason_within_the_bound() {
         "{} of {} rows failed:\n{}",
         failures.len(),
         TABLE.len(),
+        failures.join("\n")
+    );
+}
+
+/// What the gateway can learn from the agent's transcript.
+#[derive(Debug, Clone, Copy)]
+enum Evidence {
+    Readable,
+    Unreadable,
+    ConversationUnknown,
+}
+
+/// What the screen shows once the row's condition has played.
+#[derive(Debug, Clone, Copy)]
+enum Shown {
+    Idle,
+    Busy,
+    Unknown,
+}
+
+/// The agent's state extension: never reported since the input, reported working and then went
+/// quiet, or reports the truth.
+#[derive(Debug, Clone, Copy)]
+enum Reporter {
+    Silent,
+    Stale,
+    Fresh,
+}
+
+/// One accepted message after input the agent ran (a raw /reload when the reporter is silent, a
+/// typed message otherwise), in the evidence state `(evidence, shown, reporter)`. Busy is the
+/// truth only when the screen shows it.
+async fn play_state(rig: &Rig, evidence: Evidence, shown: Shown, reporter: Reporter) {
+    let pane = &rig.pane;
+    rig.start().await;
+    match reporter {
+        Reporter::Silent => {
+            pane.reporter.store(false, SeqCst);
+            pane.keys_by_hand();
+            pane.show(Screen::Streaming);
+            pass(TURN).await;
+        }
+        Reporter::Stale | Reporter::Fresh => rig.typed_and_taken("before").await,
+    }
+    rig.submit("next").await;
+    let busy = matches!(shown, Shown::Busy);
+    *pane.transcript.lock() = match evidence {
+        Evidence::Unreadable => Transcript::Unreadable,
+        Evidence::Readable | Evidence::ConversationUnknown if busy => Transcript::Open,
+        Evidence::Readable | Evidence::ConversationUnknown => Transcript::Over,
+    };
+    if matches!(evidence, Evidence::ConversationUnknown) {
+        pane.bus.set_provider_session_id(PANE, None);
+    }
+    match reporter {
+        Reporter::Silent => {}
+        Reporter::Stale => pane.reporter.store(false, SeqCst),
+        Reporter::Fresh => pane.provider(if busy {
+            AgentControlState::Working
+        } else {
+            AgentControlState::Idle
+        }),
+    }
+    pane.show(match shown {
+        Shown::Idle => Screen::Idle,
+        Shown::Busy => Screen::Streaming,
+        Shown::Unknown => Screen::Unknown,
+    });
+}
+
+/// By the bound the row is typed once, or failed with its reason; it may only still wait while a
+/// turn is proven running (the screen shows it streaming), and then it says AGENT_BUSY.
+fn state_verdict(rig: &Rig, evidence: Evidence, shown: Shown, reporter: Reporter) -> Option<String> {
+    let mut problems = rig.problems.lock().clone();
+    problems.extend(typing_violations(rig));
+    let typed = rig.typed("next").len();
+    let proven_running = matches!(shown, Shown::Busy);
+    match rig.status("next") {
+        SendStatus::Sent { .. } if typed == 1 => {}
+        SendStatus::Failed { .. } if typed == 0 => {}
+        SendStatus::Queued {
+            reason: QueueReason::AgentBusy,
+        } if typed == 0 && proven_running => {}
+        other => problems.push(format!(
+            "survived the bound neither typed nor failed (no proven running turn): typed {typed}x, row {other:?}"
+        )),
+    }
+    (!problems.is_empty())
+        .then(|| format!("{evidence:?} x {shown:?} x {reporter:?}: {}", problems.join("; ")))
+}
+
+/// Every evidence state, not only the rows above: no accepted message outlives the bound without
+/// being typed or failed with its reason, except while a proven running turn holds it.
+#[test]
+fn no_accepted_message_outlives_the_bound_in_any_evidence_state() {
+    let mut failures = Vec::new();
+    let mut states = 0;
+    for evidence in [Evidence::Readable, Evidence::Unreadable, Evidence::ConversationUnknown] {
+        for shown in [Shown::Idle, Shown::Busy, Shown::Unknown] {
+            for reporter in [Reporter::Silent, Reporter::Stale, Reporter::Fresh] {
+                states += 1;
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .start_paused(true)
+                    .build()
+                    .unwrap();
+                let failure = runtime.block_on(async {
+                    let rig = Rig::new();
+                    play_state(&rig, evidence, shown, reporter).await;
+                    pass(BOUND).await;
+                    settle().await;
+                    state_verdict(&rig, evidence, shown, reporter)
+                });
+                failures.extend(failure);
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {states} evidence states failed:\n{}",
+        failures.len(),
         failures.join("\n")
     );
 }
