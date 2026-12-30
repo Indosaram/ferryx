@@ -654,7 +654,10 @@ impl RunQueue {
                 let unusable = failure.as_deref().is_some_and(cannot_work);
                 history.failed.push((harness, unusable));
                 history.cause = failure;
-            } else if failure.as_deref().is_some_and(|f| f.starts_with(RUN_CUT_OFF)) {
+            } else if failure
+                .as_deref()
+                .is_some_and(|f| f.starts_with(RUN_CUT_OFF))
+            {
                 history.cause = failure;
             }
         }
@@ -1784,7 +1787,8 @@ impl RunQueue {
                     .await?;
                 continue;
             }
-            self.cut_off_left(&run_id, &goal_id, &thread, &request_id).await?;
+            self.cut_off_left(&run_id, &goal_id, &thread, &request_id)
+                .await?;
         }
         self.adopt_kept().await?;
         // No run of an earlier process takes an answer any more.
@@ -1909,11 +1913,12 @@ impl RunQueue {
         request_id: &str,
     ) -> Result<(), SupervisorError> {
         let stopped = self.stop_thread(thread).await;
-        let asked: Option<String> =
-            sqlx::query_scalar("SELECT instruction FROM supervisor_dispatches WHERE request_id = ?")
-                .bind(request_id)
-                .fetch_optional(&self.pool)
-                .await?;
+        let asked: Option<String> = sqlx::query_scalar(
+            "SELECT instruction FROM supervisor_dispatches WHERE request_id = ?",
+        )
+        .bind(request_id)
+        .fetch_optional(&self.pool)
+        .await?;
         let mut tx = self.pool.begin_write().await?;
         end_run(
             &mut tx,

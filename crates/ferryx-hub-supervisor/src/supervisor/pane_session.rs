@@ -70,7 +70,8 @@ const SEED_MESSAGES: i64 = 12;
 /// Characters of one message or reply kept in a seed.
 const SEED_CHARS: usize = 1_200;
 /// What a seed says under a message whose turn an update or restart cut off.
-const SEED_CUT_OFF: &str = "[note] An update or restart cut this message off while it was handled: \
+const SEED_CUT_OFF: &str =
+    "[note] An update or restart cut this message off while it was handled: \
      it may be partly done. Do not do it again unless it is sent again; if it is, check first what \
      is already done.";
 
