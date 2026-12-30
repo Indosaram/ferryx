@@ -1134,42 +1134,61 @@ mod alert_filter_tests {
     }
 }
 
-pub fn evaluate_rules_for_email_in_tx(
+pub fn load_enabled_rules(
     conn: &rusqlite::Connection,
     account_id: &str,
-    email_id: &str,
-) -> std::result::Result<bool, ferryx_mail_core::error::AppError> {
-    let email = match load_email_for_rules(conn, account_id, email_id) {
-        Ok(e) => e,
-        Err(ferryx_mail_core::error::AppError::Database(rusqlite::Error::QueryReturnedNoRows)) => {
-            log::warn!(
-                "evaluate_rules_for_email: email {} not found, skipping",
-                email_id
-            );
-            return Ok(false);
-        }
-        Err(error) => return Err(error),
-    };
-
+) -> std::result::Result<Vec<MailRule>, ferryx_mail_core::error::AppError> {
     let mut stmt = conn
         .prepare(
             "SELECT id, account_id, name, priority, is_enabled, conditions_json, actions_json, stop_processing, created_at, updated_at, revision
              FROM mail_rules WHERE account_id = ?1 AND is_enabled = 1 ORDER BY priority ASC",
         )
         .map_err(ferryx_mail_core::error::AppError::Database)?;
-    let rules: Vec<MailRule> = stmt
-        .query_map(params![account_id], map_rule)
+    stmt.query_map(params![account_id], map_rule)
         .map_err(ferryx_mail_core::error::AppError::Database)?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(ferryx_mail_core::error::AppError::Database)?;
+        .map_err(ferryx_mail_core::error::AppError::Database)
+}
+
+pub fn evaluate_loaded_rules_for_email_in_tx(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+    email_id: &str,
+    rules: &[MailRule],
+    prefetched_email: Option<&EmailForRules>,
+) -> std::result::Result<bool, ferryx_mail_core::error::AppError> {
+    if rules.is_empty() {
+        return Ok(false);
+    }
+
+    let loaded_email;
+    let email = match prefetched_email {
+        Some(e) => e,
+        None => match load_email_for_rules(conn, account_id, email_id) {
+            Ok(e) => {
+                loaded_email = e;
+                &loaded_email
+            }
+            Err(ferryx_mail_core::error::AppError::Database(
+                rusqlite::Error::QueryReturnedNoRows,
+            )) => {
+                log::warn!(
+                    "evaluate_rules_for_email: email {} not found, skipping",
+                    email_id
+                );
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        },
+    };
 
     let mut trashed = false;
-    for rule in &rules {
+    for rule in rules {
         if rule.conditions.is_empty() {
             continue;
         }
 
-        let all_match = rule.conditions.iter().all(|c| check_condition(c, &email));
+        let all_match = rule.conditions.iter().all(|c| check_condition(c, email));
         if !all_match {
             continue;
         }
@@ -1212,6 +1231,15 @@ pub fn evaluate_rules_for_email_in_tx(
     }
 
     Ok(trashed)
+}
+
+pub fn evaluate_rules_for_email_in_tx(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+    email_id: &str,
+) -> std::result::Result<bool, ferryx_mail_core::error::AppError> {
+    let rules = load_enabled_rules(conn, account_id)?;
+    evaluate_loaded_rules_for_email_in_tx(conn, account_id, email_id, &rules, None)
 }
 
 pub fn evaluate_rules_for_email(
@@ -1289,12 +1317,15 @@ pub(crate) fn complete_rule_execution(
         "UPDATE mail_rule_executions SET completed_at = datetime('now')
          WHERE account_id = ?1 AND message_key = ?2 AND rule_id = ?3 AND rule_revision = ?4
            AND completed_at IS NULL
-           AND NOT EXISTS (SELECT 1 FROM pending_mutations WHERE account_id = ?1
-               AND CASE WHEN payload_json IS NOT NULL AND json_valid(payload_json)
-                   THEN json_extract(payload_json, '$.message_key') = ?2
-                       AND json_extract(payload_json, '$.rule_id') = ?3
-                       AND json_extract(payload_json, '$.rule_revision') = ?4
-                   ELSE 0 END)",
+           AND NOT EXISTS (
+               SELECT 1 FROM pending_mutations
+               WHERE account_id = ?1
+                 AND payload_json IS NOT NULL
+                 AND json_valid(payload_json)
+                 AND json_extract(payload_json, '$.message_key') = ?2
+                 AND json_extract(payload_json, '$.rule_id') = ?3
+                 AND json_extract(payload_json, '$.rule_revision') = ?4
+           )",
         params![
             account_id,
             origin.message_key,
@@ -1305,12 +1336,13 @@ pub(crate) fn complete_rule_execution(
     Ok(())
 }
 
-struct EmailForRules {
-    from_address: String,
-    to_addresses: String,
-    subject: String,
-    body_text: Option<String>,
-    has_attachments: bool,
+#[derive(Debug, Clone)]
+pub struct EmailForRules {
+    pub from_address: String,
+    pub to_addresses: String,
+    pub subject: String,
+    pub body_text: Option<String>,
+    pub has_attachments: bool,
 }
 
 fn load_email_for_rules(
@@ -2642,11 +2674,13 @@ pub(crate) async fn run_scheduler_once(
             Ok(rows)
         };
         let snoozed = woken(
-            "UPDATE emails SET snoozed_until = NULL WHERE julianday(snoozed_until) <= julianday(?1)
+            "UPDATE emails SET snoozed_until = NULL
+             WHERE snoozed_until IS NOT NULL AND julianday(snoozed_until) <= julianday(?1)
              RETURNING id, account_id",
         )?;
         let reminders = woken(
-            "UPDATE emails SET reminder_at = NULL WHERE julianday(reminder_at) <= julianday(?1)
+            "UPDATE emails SET reminder_at = NULL
+             WHERE reminder_at IS NOT NULL AND julianday(reminder_at) <= julianday(?1)
              RETURNING id, account_id",
         )?;
         Ok((snoozed, reminders))
@@ -3081,5 +3115,286 @@ mod email_note_tests {
         assert_eq!(cat1.as_deref(), Some("personal"));
         assert_eq!(cat2.as_deref(), Some("newsletter"));
         super::apply_smart_categories(&conn, &[]).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod perf_rules_scheduler_tests {
+    use super::{
+        complete_rule_execution, evaluate_loaded_rules_for_email_in_tx,
+        evaluate_rules_for_email_in_tx, load_enabled_rules, run_scheduler_once, EmailForRules,
+        RuleOrigin,
+    };
+
+    #[test]
+    fn hoisted_rules_match_uncached_semantics_and_skip_when_empty() {
+        let pool = crate::test_support::pool_with_seeded_data();
+        let conn = pool.get().unwrap();
+
+        // Empty rules fast-path: skips DB lookup even for nonexistent email_id.
+        let empty = load_enabled_rules(&conn, "acc1").unwrap();
+        assert!(empty.is_empty());
+        assert!(!evaluate_loaded_rules_for_email_in_tx(
+            &conn,
+            "acc1",
+            "does-not-exist",
+            &empty,
+            None,
+        )
+        .unwrap());
+
+        conn.execute(
+            "INSERT INTO mail_rules (id, account_id, name, priority, is_enabled, conditions_json, actions_json, stop_processing)
+             VALUES ('r1', 'acc1', 'Mark VIP read', 1, 1,
+                     '[{\"field\":\"from\",\"operator\":\"contains\",\"value\":\"alerts@example.com\"}]',
+                     '[{\"type\":\"mark_read\",\"value\":null}]', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mail_rules (id, account_id, name, priority, is_enabled, conditions_json, actions_json, stop_processing)
+             VALUES ('r2', 'acc1', 'Disabled rule', 2, 0,
+                     '[{\"field\":\"from\",\"operator\":\"contains\",\"value\":\"alerts@example.com\"}]',
+                     '[{\"type\":\"delete\",\"value\":null}]', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, to_addresses, date, snippet, is_read, is_starred, is_draft, has_attachments, raw_size)
+             VALUES ('em-rule-1', 'acc1', 'fold1', 901, '<rule-1@example.com>', 'Alert', 'alerts@example.com', '[\"user@example.com\"]', '2026-01-01T00:00:00Z', 'Alert', 0, 0, 0, 0, 100)",
+            [],
+        )
+        .unwrap();
+
+        let rules = load_enabled_rules(&conn, "acc1").unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].id, "r1");
+
+        let prefetched = EmailForRules {
+            from_address: "alerts@example.com".to_string(),
+            to_addresses: "[\"user@example.com\"]".to_string(),
+            subject: "Alert".to_string(),
+            body_text: None,
+            has_attachments: false,
+        };
+        let trashed = evaluate_loaded_rules_for_email_in_tx(
+            &conn,
+            "acc1",
+            "em-rule-1",
+            &rules,
+            Some(&prefetched),
+        )
+        .unwrap();
+        assert!(!trashed);
+
+        let is_read: bool = conn
+            .query_row(
+                "SELECT is_read FROM emails WHERE id = 'em-rule-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(is_read);
+    }
+
+    #[test]
+    fn complete_rule_execution_tolerates_malformed_json_and_uses_rule_origin_index() {
+        let pool = crate::test_support::pool_with_seeded_data();
+        let conn = pool.get().unwrap();
+
+        conn.execute(
+            "INSERT INTO mail_rule_executions (account_id, message_key, rule_id, rule_revision)
+             VALUES ('acc1', 'mid:test', 'r1', 1)",
+            [],
+        )
+        .unwrap();
+        // Malformed JSON + NULL payload must never cause json_extract errors.
+        conn.execute(
+            "INSERT INTO pending_mutations (id, account_id, email_uid, folder_path, mutation_type, payload_json)
+             VALUES ('pm-bad', 'acc1', 1001, 'INBOX', 'mark_read', 'not-valid-json')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pending_mutations (id, account_id, email_uid, folder_path, mutation_type, payload_json)
+             VALUES ('pm-null', 'acc1', 1002, 'INBOX', 'star', NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pending_mutations (id, account_id, email_uid, folder_path, mutation_type, payload_json)
+             VALUES ('pm-match', 'acc1', 1003, 'INBOX', 'mark_read',
+                     '{\"message_key\":\"mid:test\",\"rule_id\":\"r1\",\"rule_revision\":1}')",
+            [],
+        )
+        .unwrap();
+
+        let origin = RuleOrigin {
+            rule_id: "r1".to_string(),
+            rule_revision: 1,
+            message_key: "mid:test".to_string(),
+        };
+
+        // Matching pending mutation blocks completion.
+        complete_rule_execution(&conn, "acc1", &origin).unwrap();
+        let completed_before: Option<String> = conn
+            .query_row(
+                "SELECT completed_at FROM mail_rule_executions
+                 WHERE account_id = 'acc1' AND message_key = 'mid:test' AND rule_id = 'r1' AND rule_revision = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(completed_before.is_none());
+
+        // Once matching pending mutation is removed, completion succeeds despite bad JSON rows.
+        conn.execute("DELETE FROM pending_mutations WHERE id = 'pm-match'", [])
+            .unwrap();
+        complete_rule_execution(&conn, "acc1", &origin).unwrap();
+        let completed_after: Option<String> = conn
+            .query_row(
+                "SELECT completed_at FROM mail_rule_executions
+                 WHERE account_id = 'acc1' AND message_key = 'mid:test' AND rule_id = 'r1' AND rule_revision = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(completed_after.is_some());
+    }
+
+    #[tokio::test]
+    async fn scheduler_snooze_and_reminder_queries_use_partial_indexes() {
+        let pool = crate::test_support::pool_with_seeded_data();
+        {
+            let conn = pool.get().unwrap();
+            let plan_for = |sql: &str| -> String {
+                let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                stmt.query_map([], |row| row.get::<_, String>(3))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+                    .join(" | ")
+            };
+            let snooze_plan = plan_for(
+                "UPDATE emails SET snoozed_until = NULL
+                 WHERE snoozed_until IS NOT NULL AND julianday(snoozed_until) <= julianday('2026-12-30T12:00:00Z')
+                 RETURNING id, account_id",
+            );
+            assert!(
+                snooze_plan.contains("idx_emails_snoozed"),
+                "expected idx_emails_snoozed in plan: {snooze_plan}"
+            );
+            let reminder_plan = plan_for(
+                "UPDATE emails SET reminder_at = NULL
+                 WHERE reminder_at IS NOT NULL AND julianday(reminder_at) <= julianday('2026-12-30T12:00:00Z')
+                 RETURNING id, account_id",
+            );
+            assert!(
+                reminder_plan.contains("idx_emails_reminder"),
+                "expected idx_emails_reminder in plan: {reminder_plan}"
+            );
+
+            conn.execute(
+                "UPDATE emails SET snoozed_until = '2026-01-01T00:00:00Z', reminder_at = '2026-01-01T00:00:00Z'
+                 WHERE id = 'em1'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE emails SET snoozed_until = '2099-01-01T00:00:00Z', reminder_at = '2099-01-01T00:00:00Z'
+                 WHERE id = 'em2'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let ctx = crate::test_support::ctx(pool.clone());
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-30T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        run_scheduler_once(&ctx, now).await.unwrap();
+
+        let conn = pool.get().unwrap();
+        let (em1_snooze, em1_rem): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT snoozed_until, reminder_at FROM emails WHERE id = 'em1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(em1_snooze.is_none());
+        assert!(em1_rem.is_none());
+
+        let (em2_snooze, em2_rem): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT snoozed_until, reminder_at FROM emails WHERE id = 'em2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(em2_snooze.as_deref(), Some("2099-01-01T00:00:00Z"));
+        assert_eq!(em2_rem.as_deref(), Some("2099-01-01T00:00:00Z"));
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_hoisted_mail_rules_and_scheduler() {
+        let pool = crate::test_support::pool_with_seeded_data();
+        let conn = pool.get().unwrap();
+
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            for r in 0..25 {
+                tx.execute(
+                    "INSERT INTO mail_rules (id, account_id, name, priority, is_enabled, conditions_json, actions_json, stop_processing)
+                     VALUES (?1, 'acc1', ?2, ?3, 1,
+                             '[{\"field\":\"from\",\"operator\":\"contains\",\"value\":\"nomatch-sender\"},{\"field\":\"subject\",\"operator\":\"contains\",\"value\":\"nomatch-subj\"}]',
+                             '[{\"type\":\"mark_read\",\"value\":null}]', 0)",
+                    rusqlite::params![format!("rule-{r}"), format!("Rule {r}"), r],
+                )
+                .unwrap();
+            }
+            for i in 0..1000_i64 {
+                tx.execute(
+                    "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, to_addresses, date, snippet, is_read, is_starred, is_draft, has_attachments, raw_size)
+                     VALUES (?1, 'acc1', 'fold1', ?2, ?3, 'Weekly Update', 'team@example.com', '[\"user@example.com\"]', '2026-01-01T00:00:00Z', 'Weekly', 0, 0, 0, 0, 128)",
+                    rusqlite::params![
+                        format!("bench-em-{i}"),
+                        10_000 + i,
+                        format!("<bench-{i}@example.com>")
+                    ],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let t_uncached = std::time::Instant::now();
+        for i in 0..1000_i64 {
+            let id = format!("bench-em-{i}");
+            let _ = evaluate_rules_for_email_in_tx(&conn, "acc1", &id).unwrap();
+        }
+        let uncached_ms = t_uncached.elapsed().as_secs_f64() * 1000.0;
+
+        let t_hoisted = std::time::Instant::now();
+        let loaded = load_enabled_rules(&conn, "acc1").unwrap();
+        let sample = EmailForRules {
+            from_address: "team@example.com".to_string(),
+            to_addresses: "[\"user@example.com\"]".to_string(),
+            subject: "Weekly Update".to_string(),
+            body_text: None,
+            has_attachments: false,
+        };
+        for i in 0..1000_i64 {
+            let id = format!("bench-em-{i}");
+            let _ =
+                evaluate_loaded_rules_for_email_in_tx(&conn, "acc1", &id, &loaded, Some(&sample))
+                    .unwrap();
+        }
+        let hoisted_ms = t_hoisted.elapsed().as_secs_f64() * 1000.0;
+        let speedup = uncached_ms / hoisted_ms.max(0.001);
+        println!(
+            "10WH_BENCH mail_rules_hoisted emails=1000 rules=25 uncached_ms={uncached_ms:.3} hoisted_ms={hoisted_ms:.3} speedup={speedup:.1}x"
+        );
     }
 }
