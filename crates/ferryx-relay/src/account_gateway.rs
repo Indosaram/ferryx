@@ -769,22 +769,17 @@ impl LocalAccountGateway {
         let account = Arc::clone(&self.account);
         store_task(move || {
             let now = ferryx_account::billing::routes::billing_now();
-            ferryx_account::billing::routes::evaluate_in_store(&account, |store| {
-                owner_user_ids
-                    .into_iter()
-                    .map(|owner| {
-                        let entitlement =
-                            ferryx_account::billing::routes::entitlement_for_user_in_store(
-                                store, &owner, now,
-                            );
-                        let access = remote_access(&entitlement, || {
-                            ferryx_account::service::owner_stopped_at_in_store(store, &owner)
-                        });
-                        (owner, access.map(grace_left))
-                    })
-                    .collect()
-            })
-            .map_err(refused)
+            let owners: Vec<String> = owner_user_ids.into_iter().collect();
+            let evaluated =
+                ferryx_account::billing::routes::evaluate_owners_batch(&account, &owners, now)
+                    .map_err(refused)?;
+            Ok(evaluated
+                .into_iter()
+                .map(|(owner, (entitlement, stopped_at))| {
+                    let access = remote_access(&entitlement, || stopped_at);
+                    (owner, access.map(grace_left))
+                })
+                .collect())
         })
         .await
     }
@@ -1829,8 +1824,8 @@ fn answer_supervisor_bot(
 
 /// Blocking half of [`AccountGateway::suspension_targets`]: resolves every candidate machine
 /// to its account record, evaluates each distinct owner once at `now`, and returns the
-/// machines owned by an owner whose grace period has ended. All of it is one store transaction,
-/// however many machines this relay and its data nodes hold.
+/// machines owned by an owner whose grace period has ended. Uses targeted indexed SQL and
+/// writes ONLY `billing_states` rows that transitioned (zero writes when steady).
 ///
 /// A store read error is never defaulted to healthy: the next tick retries.
 fn suspension_targets(
@@ -1838,28 +1833,10 @@ fn suspension_targets(
     candidates: &[String],
     now: u64,
 ) -> Result<SuspensionTargets, ferryx_account::service::ApiError> {
-    ferryx_account::billing::routes::evaluate_in_store(account, |store| {
-        let store = std::cell::RefCell::new(store);
-        suspension_targets_with(
-            candidates,
-            |machine_id| {
-                let store = store.borrow();
-                let mut records = store.machines.values();
-                Ok(records
-                    .find(|record| record.machine_id == machine_id)
-                    .map(|record| (record.machine_id.clone(), record.owner_user_id.clone())))
-            },
-            |owner_user_id| {
-                let entitlement = ferryx_account::billing::routes::entitlement_for_user_in_store(
-                    &mut store.borrow_mut(),
-                    owner_user_id,
-                    now,
-                );
-                Ok(entitlement.status
-                    == ferryx_remote_core::billing::entitlement::EntitlementStatus::Stopped)
-            },
-        )
-    })
+    let (owners, machines) = ferryx_account::billing::routes::evaluate_machines_for_suspension(
+        account, candidates, now,
+    )?;
+    Ok(SuspensionTargets { owners, machines })
 }
 
 /// [`suspension_targets`] over injected reads: `machine` resolves a candidate to its
