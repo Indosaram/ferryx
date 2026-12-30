@@ -2916,6 +2916,8 @@ mod tests {
             now.fetch_add(start_ms, SeqCst);
             tokio::time::advance(Duration::from_millis(start_ms)).await;
             fx.read(AgentControlState::Idle);
+            // The agent's screen stays quiet after its idle reading: it is up.
+            tokio::time::advance(delivery::UNVERIFIED_BOOT_QUIET * 2).await;
             fx.worker
                 .drain_sessions([SESSION.to_string()].into_iter().collect())
                 .await;
@@ -2925,6 +2927,8 @@ mod tests {
             tokio::time::advance(Duration::from_secs(5)).await;
             fx.bus.set_provider_session_id(SESSION, Some("conv-A"));
             fx.read(AgentControlState::Idle);
+            // The agent's screen stays quiet after its idle reading: it is up.
+            tokio::time::advance(delivery::UNVERIFIED_BOOT_QUIET * 2).await;
             fx.worker
                 .drain_sessions([SESSION.to_string()].into_iter().collect())
                 .await;
