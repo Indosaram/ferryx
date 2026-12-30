@@ -150,8 +150,11 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       ...mahoComposeMarkers,
     ],
     content,
-    onUpdate: ({ editor: activeEditor }) => {
-      editorRef.current = activeEditor;
+    onUpdate: (props) => {
+      const activeEditor = props?.editor ?? editorRef.current;
+      if (activeEditor) {
+        editorRef.current = activeEditor;
+      }
       const delay = debounceMsRef.current;
       if (delay <= 0) {
         if (pendingTimerRef.current !== null) {
@@ -159,6 +162,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
           pendingTimerRef.current = null;
         }
         hasPendingUpdateRef.current = false;
+        if (!activeEditor) return;
         const html = activeEditor.getHTML();
         const text = activeEditor.getText();
         lastEmittedHtmlRef.current = html;
