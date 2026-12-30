@@ -7462,12 +7462,71 @@ export function getTabSessionIds(state: WorkspaceState, tabId: string): Set<stri
   return new Set<string>(getTabSessionIdsIndex(state).get(tabId) ?? []);
 }
 
+/**
+ * Visits each `(tab, sessionId)` pair across `state.layout` and every parked worktree layout
+ * in O(T) without re-scanning all layouts per tab. Returning `false` from `fn` stops early.
+ */
+function forEachTabSession(
+  state: WorkspaceState,
+  fn: (tab: WorkspaceTab, sessionId: string) => boolean | void,
+): void {
+  const layouts: LayoutState[] = state.worktreeLayouts
+    ? [state.layout, ...Object.values(state.worktreeLayouts)]
+    : [state.layout];
+  const seenTabIds = layouts.length > 1 ? new Set<string>() : null;
+  for (const layout of layouts) {
+    const layoutsByTabId = layout.layoutsByTabId;
+    for (const tab of layout.tabs) {
+      if (seenTabIds) {
+        if (seenTabIds.has(tab.id)) continue;
+        seenTabIds.add(tab.id);
+      }
+      const tabLayout = layoutsByTabId?.[tab.id];
+      const byLeaf = tabLayout?.sessionIdsByLeafId;
+      let primaryEmitted = false;
+      const primaryId = isTerminalTab(tab) && tab.sessionId ? tab.sessionId : null;
+      if (byLeaf) {
+        let seenInTab: Set<string> | null = null;
+        for (const leafKey in byLeaf) {
+          const sid = byLeaf[leafKey];
+          if (!sid) continue;
+          if (seenInTab) {
+            if (seenInTab.has(sid)) continue;
+            seenInTab.add(sid);
+          } else {
+            seenInTab = new Set([sid]);
+          }
+          if (sid === primaryId) primaryEmitted = true;
+          if (fn(tab, sid) === false) return;
+        }
+      }
+      if (primaryId && !primaryEmitted) {
+        if (fn(tab, primaryId) === false) return;
+      }
+    }
+  }
+}
+
 function isSessionReferencedOutsideTab(state: WorkspaceState, sessionId: string, tabId: string): boolean {
-  return getAllTabs(state).some((tab) => tab.id !== tabId && getTabSessionIds(state, tab.id).has(sessionId));
+  let found = false;
+  forEachTabSession(state, (tab, sid) => {
+    if (tab.id !== tabId && sid === sessionId) {
+      found = true;
+      return false;
+    }
+  });
+  return found;
 }
 
 function isSessionReferenced(state: WorkspaceState, sessionId: string): boolean {
-  return getAllTabs(state).some((tab) => getTabSessionIds(state, tab.id).has(sessionId));
+  let found = false;
+  forEachTabSession(state, (_tab, sid) => {
+    if (sid === sessionId) {
+      found = true;
+      return false;
+    }
+  });
+  return found;
 }
 
 /** The leaves of `tabId`'s pane tree that show `browserId`. */
@@ -7621,11 +7680,12 @@ export function getLiveSessionsForTab(state: WorkspaceState, tabId: string): Ter
 
 /** Every session the given tabs show: closing them ends each one, wherever else it is shown. */
 export function getSessionsForTabs(state: WorkspaceState, tabIds: readonly string[]): TerminalSession[] {
+  if (tabIds.length === 0) return [];
   const closing = new Set(tabIds);
   const closingSessions = new Set<string>();
-  for (const tabId of closing) {
-    for (const sessionId of getTabSessionIds(state, tabId)) closingSessions.add(sessionId);
-  }
+  forEachTabSession(state, (tab, sessionId) => {
+    if (closing.has(tab.id)) closingSessions.add(sessionId);
+  });
   const result: TerminalSession[] = [];
   for (const sessionId of closingSessions) {
     const session = state.sessions[sessionId];
@@ -7726,10 +7786,14 @@ function getTabWorktreePath(state: WorkspaceState, tabId: string): string | null
 }
 
 export function findTabIdForSession(state: WorkspaceState, sessionId: string): string | null {
-  for (const tab of getAllTabs(state)) {
-    if (getTabSessionIds(state, tab.id).has(sessionId)) return tab.id;
-  }
-  return null;
+  let found: string | null = null;
+  forEachTabSession(state, (tab, sid) => {
+    if (sid === sessionId) {
+      found = tab.id;
+      return false;
+    }
+  });
+  return found;
 }
 
 /**
