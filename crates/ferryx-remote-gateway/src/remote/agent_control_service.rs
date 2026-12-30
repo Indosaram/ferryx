@@ -5937,7 +5937,7 @@ mod observe_and_detection_cache_tests {
                     running: true,
                     cols: 120,
                     rows: 40,
-                    hub_owned: false,
+                    hub_owned: true,
                 })
             })
         }
