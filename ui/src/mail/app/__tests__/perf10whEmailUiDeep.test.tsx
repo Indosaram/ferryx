@@ -62,7 +62,7 @@ describe("10WH Wave 2 Email UI Deep regressions", () => {
         has_attachments: false,
       },
       attachments: [],
-    }) as EmailDetail);
+    }) as unknown as EmailDetail);
   });
 
   afterEach(() => {
