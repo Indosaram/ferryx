@@ -19,16 +19,18 @@ import {
   Check,
   X,
 } from "lucide-react";
-import type { ReactNode } from "react";
+import type { MutableRefObject, ReactNode } from "react";
 import { useToast } from "../ui/Toast";
 import { Input } from "../ui/Input";
 import { cn } from "../../lib/utils";
 import { isMobile } from "../../utils/platform";
 
+export type RichTextEditorFlushResult = { html: string; text: string } | null;
+
 export const RICH_TEXT_DEBOUNCE_MS = 150;
 
 export interface RichTextEditorHandle {
-  flush: () => { html: string; text: string } | null;
+  flush: () => RichTextEditorFlushResult;
 }
 
 interface RichTextEditorProps {
@@ -37,6 +39,12 @@ interface RichTextEditorProps {
   placeholder?: string;
   ariaLabel?: string;
   autoFocus?: boolean;
+  /** Debounce delay (ms) for onChange HTML/text serialization. Defaults to 150ms; 0 emits synchronously. */
+  debounceMs?: number;
+  /** Optional ref populated with a synchronous flush() function for send/save/switch boundaries. */
+  flushRef?: MutableRefObject<(() => RichTextEditorFlushResult) | null>;
+  /** Optional lightweight dirty signal fired synchronously on the first buffered edit before debounce settles. */
+  onPendingEdit?: () => void;
 }
 
 function ToolbarButton({
@@ -69,7 +77,16 @@ function ToolbarButton({
 }
 
 export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorProps>(function RichTextEditor(
-  { content, onChange, placeholder, ariaLabel, autoFocus },
+  {
+    content,
+    onChange,
+    placeholder,
+    ariaLabel,
+    autoFocus,
+    debounceMs = RICH_TEXT_DEBOUNCE_MS,
+    flushRef,
+    onPendingEdit,
+  },
   ref,
 ) {
   const { t } = useTranslation();
@@ -78,43 +95,34 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
   const mobile = isMobile();
   const [showLinkInput, setShowLinkInput] = useState(false);
   const [linkValue, setLinkValue] = useState("");
+  const lastEmittedHtmlRef = useRef<string | null>(content);
+  const pendingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hasPendingUpdateRef = useRef(false);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
-  const lastEmittedHtmlRef = useRef<string | null>(content);
-  const dirtyRef = useRef(false);
-  const debounceTimerRef = useRef<number | null>(null);
-  const editorInstanceRef = useRef<ReturnType<typeof useEditor> | null>(null);
+  const onPendingEditRef = useRef(onPendingEdit);
+  onPendingEditRef.current = onPendingEdit;
+  const debounceMsRef = useRef(debounceMs);
+  debounceMsRef.current = debounceMs;
+  const editorRef = useRef<ReturnType<typeof useEditor> | null>(null);
 
-  const flush = useCallback((): { html: string; text: string } | null => {
-    if (debounceTimerRef.current !== null) {
-      window.clearTimeout(debounceTimerRef.current);
-      debounceTimerRef.current = null;
+  const flushPending = useCallback((): RichTextEditorFlushResult => {
+    if (pendingTimerRef.current !== null) {
+      clearTimeout(pendingTimerRef.current);
+      pendingTimerRef.current = null;
     }
-    const ed = editorInstanceRef.current;
-    if (!dirtyRef.current || !ed) return null;
-    dirtyRef.current = false;
-    const html = ed.getHTML();
-    const text = ed.getText();
+    if (!hasPendingUpdateRef.current) return null;
+    const currentEditor = editorRef.current;
+    hasPendingUpdateRef.current = false;
+    if (!currentEditor) return null;
+    const html = currentEditor.getHTML();
+    const text = currentEditor.getText();
     lastEmittedHtmlRef.current = html;
     onChangeRef.current(html, text);
     return { html, text };
   }, []);
 
-  useImperativeHandle(ref, () => ({ flush }), [flush]);
-
-  const scheduleEmit = useCallback(() => {
-    dirtyRef.current = true;
-    if (debounceTimerRef.current !== null) {
-      window.clearTimeout(debounceTimerRef.current);
-    }
-    debounceTimerRef.current = window.setTimeout(flush, RICH_TEXT_DEBOUNCE_MS);
-  }, [flush]);
-
-  useEffect(() => {
-    return () => {
-      flush();
-    };
-  }, [flush]);
+  useImperativeHandle(ref, () => ({ flush: flushPending }), [flushPending]);
 
   useEffect(() => {
     if (!showLinkInput) return;
@@ -142,11 +150,34 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       ...mahoComposeMarkers,
     ],
     content,
-    onUpdate: () => {
-      scheduleEmit();
+    onUpdate: ({ editor: activeEditor }) => {
+      editorRef.current = activeEditor;
+      const delay = debounceMsRef.current;
+      if (delay <= 0) {
+        if (pendingTimerRef.current !== null) {
+          clearTimeout(pendingTimerRef.current);
+          pendingTimerRef.current = null;
+        }
+        hasPendingUpdateRef.current = false;
+        const html = activeEditor.getHTML();
+        const text = activeEditor.getText();
+        lastEmittedHtmlRef.current = html;
+        onChangeRef.current(html, text);
+        return;
+      }
+      if (!hasPendingUpdateRef.current) {
+        hasPendingUpdateRef.current = true;
+        onPendingEditRef.current?.();
+      }
+      if (pendingTimerRef.current !== null) {
+        clearTimeout(pendingTimerRef.current);
+      }
+      pendingTimerRef.current = setTimeout(() => {
+        flushPending();
+      }, delay);
     },
     onBlur: () => {
-      flush();
+      flushPending();
     },
     editorProps: {
       attributes: {
@@ -160,11 +191,36 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       },
     },
   });
-  editorInstanceRef.current = editor;
+
+  editorRef.current = editor;
+
+  useEffect(() => {
+    if (!flushRef) return;
+    flushRef.current = flushPending;
+    return () => {
+      if (flushRef.current === flushPending) {
+        flushRef.current = null;
+      }
+    };
+  }, [flushRef, flushPending]);
+
+  useEffect(() => {
+    return () => {
+      flushPending();
+    };
+  }, [flushPending]);
 
   useEffect(() => {
     if (!editor) return;
+    // Fast path: skip the redundant editor.getHTML() serialization when `content`
+    // matches the HTML we just emitted to the parent.
     if (content === lastEmittedHtmlRef.current) return;
+
+    if (pendingTimerRef.current !== null) {
+      clearTimeout(pendingTimerRef.current);
+      pendingTimerRef.current = null;
+    }
+    hasPendingUpdateRef.current = false;
 
     const currentHtml = editor.getHTML();
     if (currentHtml !== content) {

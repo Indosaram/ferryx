@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { getMailItem, MAIL_HTML_TRANSLATION_HINT_STORAGE_KEY, MAIL_TRANSLATION_CONFIG_STORAGE_KEY } from "@/lib/storageKeys";
 import {
   Reply,
@@ -314,6 +314,13 @@ export function EmailContent({
   const [allLabels, setAllLabels] = useState<Label[]>([]);
   const [showLabelPicker, setShowLabelPicker] = useState(false);
   const [labelSearch, setLabelSearch] = useState("");
+  const filteredAvailableLabels = useMemo(() => {
+    const attachedIds = new Set(emailLabels.map((el) => el.id));
+    const needle = labelSearch.toLowerCase();
+    return allLabels.filter(
+      (l) => !attachedIds.has(l.id) && (!needle || l.name.toLowerCase().includes(needle)),
+    );
+  }, [allLabels, emailLabels, labelSearch]);
   const [isThreadMuted, setIsThreadMuted] = useState(false);
   // AI requests resolve after the user may have opened another email; only
   // apply results (and clear spinners) for the email that is still shown.
@@ -1008,10 +1015,7 @@ export function EmailContent({
                       className="w-full rounded border border-border bg-background px-2 py-1 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
                     />
                   </div>
-                  {allLabels
-                    .filter((l) => !emailLabels.some((el) => el.id === l.id))
-                    .filter((l) => !labelSearch || l.name.toLowerCase().includes(labelSearch.toLowerCase()))
-                    .map((label) => (
+                  {filteredAvailableLabels.map((label) => (
                       <button
                         key={label.id}
                         type="button"
@@ -1026,9 +1030,7 @@ export function EmailContent({
                         {label.name}
                       </button>
                     ))}
-                  {allLabels.filter((l) => !emailLabels.some((el) => el.id === l.id))
-                    .filter((l) => !labelSearch || l.name.toLowerCase().includes(labelSearch.toLowerCase()))
-                    .length === 0 && (
+                  {filteredAvailableLabels.length === 0 && (
                     <p className="px-3 py-1.5 text-xs text-muted-foreground">
                       {labelSearch ? t("email.noMatchingLabels") : t("email.noMoreLabels")}
                     </p>

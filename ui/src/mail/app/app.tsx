@@ -825,20 +825,27 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     successMessage?: string,
   ) => {
     const ids = emails.map((email) => email.id);
-    const listRows = emails
-      .map((email) => ({ email, index: mail.emails.findIndex((candidate) => candidate.id === email.id) }))
-      .filter((row) => row.index >= 0);
-    const syntheticRows = emails
-      .map((email) => ({ email, index: syntheticEmails.findIndex((candidate) => candidate.id === email.id) }))
-      .filter((row) => row.index >= 0)
-      .sort((a, b) => a.index - b.index);
+    const emailById = new Map<string, EmailSummary>();
+    for (const email of emails) emailById.set(email.id, email);
+    const listRows: Array<{ email: EmailSummary; index: number }> = [];
+    for (let i = 0; i < mail.emails.length; i++) {
+      const matched = emailById.get(mail.emails[i].id);
+      if (matched) listRows.push({ email: matched, index: i });
+    }
+    const syntheticRows: Array<{ email: EmailSummary; index: number }> = [];
+    for (let i = 0; i < syntheticEmails.length; i++) {
+      const matched = emailById.get(syntheticEmails[i].id);
+      if (matched) syntheticRows.push({ email: matched, index: i });
+    }
     const restore = () => {
       if (listRows.length > 0) mail.restoreEmails(listRows);
       if (syntheticRows.length > 0) {
         setSyntheticEmails((prev) => {
+          const existingIds = new Set(prev.map((candidate) => candidate.id));
           const next = [...prev];
           for (const row of syntheticRows) {
-            if (next.some((candidate) => candidate.id === row.email.id)) continue;
+            if (existingIds.has(row.email.id)) continue;
+            existingIds.add(row.email.id);
             next.splice(Math.min(row.index, next.length), 0, row.email);
           }
           return next;
@@ -955,8 +962,11 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
       await deleteOrConfirmPermanent(source, ids, confirmNoTrashDelete);
       for (const id of ids) void emitMailUpdated(id, "delete");
     };
-    const fromTrash = emails.some((email) =>
-      mail.folders.find((folder) => folder.id === email.folder_id)?.folder_type === "Trash");
+    const trashFolderIds = new Set<string>();
+    for (const folder of mail.folders) {
+      if (folder.folder_type === "Trash") trashFolderIds.add(folder.id);
+    }
+    const fromTrash = trashFolderIds.size > 0 && emails.some((email) => trashFolderIds.has(email.folder_id));
     if (!fromTrash) {
       removeWithUndo(emails, "delete", commit, "email.batchFailed", restoreInList);
       return;
@@ -1006,12 +1016,29 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
 
   const handleEmailsRemoved = (ids: string[]) => {
     mail.removeEmails(ids);
-    setSyntheticEmails((prev) => prev.filter((email) => !ids.includes(email.id)));
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    setSyntheticEmails((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.filter((email) => !idSet.has(email.id));
+      return next.length === prev.length ? prev : next;
+    });
   };
 
   const handleEmailsUpdated = (ids: string[], patch: EmailStatePatch) => {
     mail.patchEmails(ids, patch);
-    setSyntheticEmails((prev) => prev.map((email) => ids.includes(email.id) ? { ...email, ...patch } : email));
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    setSyntheticEmails((prev) => {
+      if (prev.length === 0) return prev;
+      let changed = false;
+      const next = prev.map((email) => {
+        if (!idSet.has(email.id)) return email;
+        changed = true;
+        return { ...email, ...patch };
+      });
+      return changed ? next : prev;
+    });
   };
 
   const openCompose = () => {
@@ -1072,9 +1099,10 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
         const accountId = mail.selectedAccountId;
         if (accountId) {
           const vipContacts = await api.listVipContacts(accountId);
-          const vipEmails = mail.emails.filter((e) =>
-            vipContacts.some((c) => c.email === e.from_address),
-          );
+          const vipEmailSet = new Set(vipContacts.map((c) => c.email));
+          const vipEmails = vipEmailSet.size === 0
+            ? []
+            : mail.emails.filter((e) => vipEmailSet.has(e.from_address));
           setSyntheticEmails(vipEmails);
         } else {
           setSyntheticEmails([]);

@@ -20,6 +20,10 @@ import type {ScreenedSender} from '../app/types';
 const RULE_FIELDS = ['from', 'to', 'subject', 'body', 'has_attachment'] as const;
 const RULE_OPERATORS = ['contains', 'not_contains', 'equals', 'not_equals', 'starts_with', 'ends_with'] as const;
 const RULE_ACTIONS = ['move_to_folder', 'mark_read', 'mark_unread', 'add_star', 'remove_star', 'delete'] as const;
+const GATEKEEPER_WINDOW_THRESHOLD = 100;
+const GATEKEEPER_ROW_HEIGHT = 56;
+const GATEKEEPER_VIEWPORT_HEIGHT = 240;
+const GATEKEEPER_OVERSCAN = 6;
 type RuleField = typeof RULE_FIELDS[number];
 type RuleOperator = typeof RULE_OPERATORS[number];
 type RuleActionType = typeof RULE_ACTIONS[number];
@@ -137,6 +141,7 @@ export function MailRulesPane({pane, store}: {pane: PaneDefinition; store: MahoS
   const [gatekeeperEnabled, setGatekeeperEnabled] = useState(false);
   const [gatekeeperTab, setGatekeeperTab] = useState<'pending' | 'approved' | 'blocked'>('pending');
   const [screenedSenders, setScreenedSenders] = useState<ScreenedSender[]>([]);
+  const [gatekeeperScrollTop, setGatekeeperScrollTop] = useState(0);
   const [gatekeeperBusy, setGatekeeperBusy] = useState(false);
   const [gatekeeperError, setGatekeeperError] = useState('');
 
@@ -432,7 +437,10 @@ export function MailRulesPane({pane, store}: {pane: PaneDefinition; store: MahoS
                 <button
                   key={tab}
                   type="button"
-                  onClick={() => setGatekeeperTab(tab)}
+                  onClick={() => {
+                    setGatekeeperTab(tab);
+                    setGatekeeperScrollTop(0);
+                  }}
                   aria-pressed={gatekeeperTab === tab}
                   className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                     gatekeeperTab === tab
@@ -444,49 +452,71 @@ export function MailRulesPane({pane, store}: {pane: PaneDefinition; store: MahoS
                 </button>
               ))}
             </div>
-            <div className="max-h-60 divide-y divide-border overflow-y-auto">
-              {screenedSenders.map((sender) => (
+            {(() => {
+              const useWindow = screenedSenders.length > GATEKEEPER_WINDOW_THRESHOLD;
+              const startIdx = useWindow
+                ? Math.max(0, Math.floor(gatekeeperScrollTop / GATEKEEPER_ROW_HEIGHT) - GATEKEEPER_OVERSCAN)
+                : 0;
+              const visibleCount = Math.ceil(GATEKEEPER_VIEWPORT_HEIGHT / GATEKEEPER_ROW_HEIGHT) + GATEKEEPER_OVERSCAN * 2;
+              const endIdx = useWindow
+                ? Math.min(screenedSenders.length, startIdx + visibleCount)
+                : screenedSenders.length;
+              const visibleSenders = useWindow ? screenedSenders.slice(startIdx, endIdx) : screenedSenders;
+              const topSpacer = useWindow ? startIdx * GATEKEEPER_ROW_HEIGHT : 0;
+              const bottomSpacer = useWindow ? Math.max(0, (screenedSenders.length - endIdx) * GATEKEEPER_ROW_HEIGHT) : 0;
+
+              return (
                 <div
-                  key={`${sender.account_id}:${sender.sender_email}`}
-                  className="flex items-center justify-between gap-3 px-4 py-2.5 text-sm"
+                  className="max-h-60 divide-y divide-border overflow-y-auto"
+                  data-windowed-gatekeeper={useWindow ? 'true' : undefined}
+                  onScroll={useWindow ? (e) => setGatekeeperScrollTop(e.currentTarget.scrollTop) : undefined}
                 >
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate font-medium text-foreground">
-                      {sender.sender_name || sender.sender_email}
-                    </p>
-                    <p className="truncate text-xs text-muted-foreground">{sender.sender_email}</p>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {gatekeeperTab !== 'approved' && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        disabled={gatekeeperBusy}
-                        onClick={() => void handleScreenedAction(sender, gatekeeperTab === 'blocked' ? 'unblock' : 'approve')}
-                      >
-                        {gatekeeperTab === 'blocked' ? t('gatekeeper.unblock') : t('gatekeeper.approve')}
-                      </Button>
-                    )}
-                    {gatekeeperTab !== 'blocked' && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        disabled={gatekeeperBusy}
-                        className="text-destructive hover:bg-destructive/10"
-                        onClick={() => void handleScreenedAction(sender, 'block')}
-                      >
-                        {t('gatekeeper.block')}
-                      </Button>
-                    )}
-                  </div>
+                  {topSpacer > 0 && <div aria-hidden="true" style={{height: topSpacer}} />}
+                  {visibleSenders.map((sender) => (
+                    <div
+                      key={`${sender.account_id}:${sender.sender_email}`}
+                      className="flex items-center justify-between gap-3 px-4 py-2.5 text-sm"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate font-medium text-foreground">
+                          {sender.sender_name || sender.sender_email}
+                        </p>
+                        <p className="truncate text-xs text-muted-foreground">{sender.sender_email}</p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {gatekeeperTab !== 'approved' && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={gatekeeperBusy}
+                            onClick={() => void handleScreenedAction(sender, gatekeeperTab === 'blocked' ? 'unblock' : 'approve')}
+                          >
+                            {gatekeeperTab === 'blocked' ? t('gatekeeper.unblock') : t('gatekeeper.approve')}
+                          </Button>
+                        )}
+                        {gatekeeperTab !== 'blocked' && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={gatekeeperBusy}
+                            className="text-destructive hover:bg-destructive/10"
+                            onClick={() => void handleScreenedAction(sender, 'block')}
+                          >
+                            {t('gatekeeper.block')}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                  {bottomSpacer > 0 && <div aria-hidden="true" style={{height: bottomSpacer}} />}
+                  {screenedSenders.length === 0 && (
+                    <p className="p-4 text-center text-xs text-muted-foreground">{t('gatekeeper.empty')}</p>
+                  )}
                 </div>
-              ))}
-              {screenedSenders.length === 0 && (
-                <p className="p-4 text-center text-xs text-muted-foreground">{t('gatekeeper.empty')}</p>
-              )}
-            </div>
+              );
+            })()}
           </SectionCard>
 
           <SectionCard

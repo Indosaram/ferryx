@@ -55,44 +55,78 @@ export const KNOWN_TRACKER_DOMAINS: string[] = [
   'snov.io',
 ];
 
+// Pre-indexed Set for O(labels) suffix lookup instead of O(KNOWN_TRACKER_DOMAINS.length) scans.
 const KNOWN_TRACKER_DOMAIN_SET = new Set<string>(KNOWN_TRACKER_DOMAINS);
 
 // 1x1 SVG data URI used as replacement for tracking images
 const TRANSPARENT_PIXEL_SVG = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='1'/%3E";
 
-// Tracking patterns in URL paths
-const TRACKING_PATH_PATTERNS = [
-  /\/track/i,
-  /\/open[?.]/i,
-  /\/pixel/i,
-  /\/beacon/i,
-  /\/wf\/open/i,
-  /\/t\.gif/i,
-  /\/o\.gif/i,
-];
+// Single combined regex for tracking patterns in URL paths
+const TRACKING_PATH_RE = /\/(?:track|open[?.]|pixel|beacon|wf\/open|t\.gif|o\.gif)/i;
 
 /**
- * Check if a domain matches any known tracker domain via O(labels) Set suffix lookup.
+ * Fast HTTP(S) URL host + path/query extraction that avoids allocating `new URL()`
+ * twice per resource on standard URLs, falling back to `new URL()` for edge cases
+ * (userinfo `@`, IPv6 `[...]`, etc.).
+ */
+function parseHttpUrlParts(trimmed: string): { domain: string | null; pathAndQuery: string } | null {
+  let schemeLen = 0;
+  if (trimmed.length >= 8) {
+    const prefix = trimmed.slice(0, 8).toLowerCase();
+    if (prefix === 'https://') {
+      schemeLen = 8;
+    } else if (prefix.startsWith('http://')) {
+      schemeLen = 7;
+    }
+  } else if (trimmed.length >= 7 && trimmed.slice(0, 7).toLowerCase() === 'http://') {
+    schemeLen = 7;
+  }
+  if (schemeLen === 0) return null;
+
+  const rest = trimmed.slice(schemeLen);
+  let authorityEnd = rest.length;
+  for (let i = 0; i < rest.length; i++) {
+    const ch = rest.charCodeAt(i);
+    if (ch === 47 /* / */ || ch === 63 /* ? */ || ch === 35 /* # */) {
+      authorityEnd = i;
+      break;
+    }
+  }
+  const authority = rest.slice(0, authorityEnd);
+  if (!authority || authority.includes('@') || authority.includes('[') || authority.includes(' ')) {
+    try {
+      const urlObj = new URL(trimmed);
+      return {
+        domain: urlObj.hostname.toLowerCase(),
+        pathAndQuery: urlObj.pathname + urlObj.search,
+      };
+    } catch {
+      return { domain: null, pathAndQuery: '' };
+    }
+  }
+
+  const colonIdx = authority.indexOf(':');
+  const host = (colonIdx >= 0 ? authority.slice(0, colonIdx) : authority).toLowerCase();
+  if (!host) return { domain: null, pathAndQuery: '' };
+
+  let pathAndQuery = '';
+  if (authorityEnd < rest.length) {
+    const hashIdx = rest.indexOf('#', authorityEnd);
+    pathAndQuery = hashIdx >= 0 ? rest.slice(authorityEnd, hashIdx) : rest.slice(authorityEnd);
+  }
+  return { domain: host, pathAndQuery };
+}
+
+/**
+ * Check if a domain matches any known tracker domain in O(dot-labels) via Set suffix lookup.
  */
 export function isKnownTrackerDomain(domain: string): boolean {
   const lowerDomain = domain.toLowerCase();
   if (KNOWN_TRACKER_DOMAIN_SET.has(lowerDomain)) return true;
-  let dot = lowerDomain.indexOf(".");
+  let dot = lowerDomain.indexOf('.');
   while (dot !== -1) {
-    const suffix = lowerDomain.slice(dot + 1);
-    if (KNOWN_TRACKER_DOMAIN_SET.has(suffix)) return true;
-    dot = lowerDomain.indexOf(".", dot + 1);
-  }
-  return false;
-}
-
-/**
- * Check if a parsed URL's path/query contains tracking patterns.
- */
-function hasTrackingPathPatternFromUrl(urlObj: URL): boolean {
-  const pathAndQuery = urlObj.pathname + urlObj.search;
-  for (let i = 0; i < TRACKING_PATH_PATTERNS.length; i++) {
-    if (TRACKING_PATH_PATTERNS[i].test(pathAndQuery)) return true;
+    if (KNOWN_TRACKER_DOMAIN_SET.has(lowerDomain.slice(dot + 1))) return true;
+    dot = lowerDomain.indexOf('.', dot + 1);
   }
   return false;
 }
@@ -154,14 +188,20 @@ export interface BlockExternalResourcesOptions {
   blockTrackers?: boolean;
 }
 
-export function blockExternalResourcesInDocument(
-  doc: Document,
-  options: BlockExternalResourcesOptions = { blockImages: true, blockTrackers: true },
-): {
+export interface BlockExternalResourcesInDocResult {
   trackersBlocked: number;
   trackerDomains: string[];
   imagesBlocked: number;
-} {
+}
+
+/**
+ * Mutates an already-parsed Document in place to block external resources / trackers.
+ * Used by `prepareSanitizedIframeDocument` / `prepareIframeHtml` to avoid a redundant DOMParser + outerHTML round-trip.
+ */
+export function blockExternalResourcesInDocument(
+  doc: Document,
+  options: BlockExternalResourcesOptions = { blockImages: true, blockTrackers: true },
+): BlockExternalResourcesInDocResult {
   let trackersBlockedCount = 0;
   let imagesBlockedCount = 0;
   const trackerDomainsSet = new Set<string>();
@@ -175,21 +215,16 @@ export function blockExternalResourcesInDocument(
   ): { block: boolean; isTracker: boolean; domain: string | null } {
     if (!url) return { block: false, isTracker: false, domain: null };
     const trimmed = url.trim();
-    if (!/^https?:\/\//i.test(trimmed)) {
+    const parsed = parseHttpUrlParts(trimmed);
+    if (!parsed) {
       return { block: false, isTracker: false, domain: null };
     }
-    let urlObj: URL | null = null;
-    try {
-      urlObj = new URL(trimmed);
-    } catch {
-      urlObj = null;
-    }
-    const domain = urlObj ? urlObj.hostname.toLowerCase() : null;
+    const { domain, pathAndQuery } = parsed;
     let isTracker = false;
-    if (blockTrackers && urlObj) {
+    if (blockTrackers) {
       if (domain && isKnownTrackerDomain(domain)) {
         isTracker = true;
-      } else if (hasTrackingPathPatternFromUrl(urlObj)) {
+      } else if (pathAndQuery && TRACKING_PATH_RE.test(pathAndQuery)) {
         isTracker = true;
       }
     }
@@ -202,42 +237,48 @@ export function blockExternalResourcesInDocument(
   }
 
   function processStyleString(style: string): { newStyle: string; blocked: boolean; isTracker: boolean; domains: string[] } {
-    const lower = style.toLowerCase();
-    if (!lower.includes("url(") && !lower.includes("@import")) {
+    const hasParen = style.indexOf("(") !== -1;
+    const hasAt = style.indexOf("@") !== -1;
+    if (!hasParen && !hasAt) {
       return { newStyle: style, blocked: false, isTracker: false, domains: [] };
     }
     let blocked = false;
     let isTracker = false;
     const domains: string[] = [];
+    let newStyle = style;
 
-    let newStyle = style.replace(/url\(\s*(['"]?)([^)]*)\1\s*\)/gi, (match, _quote, url) => {
-      const check = shouldBlockUrl(url, true);
-      if (check.block) {
-        blocked = true;
-        if (check.isTracker) {
-          isTracker = true;
-          if (check.domain) domains.push(check.domain);
-        }
-        return "none";
-      }
-      return match;
-    });
-
-    newStyle = newStyle.replace(
-      /@import\s+(['"])([^'"]+)\1(\s*[^;]*)?;?/gi,
-      (match, _quote, url) => {
-        const check = shouldBlockUrl(url, false);
+    if (hasParen) {
+      newStyle = newStyle.replace(/url\(\s*(['"]?)([^)]*)\1\s*\)/gi, (match, _quote, url) => {
+        const check = shouldBlockUrl(url, true);
         if (check.block) {
           blocked = true;
           if (check.isTracker) {
             isTracker = true;
             if (check.domain) domains.push(check.domain);
           }
-          return "";
+          return "none";
         }
         return match;
-      },
-    );
+      });
+    }
+
+    if (hasAt) {
+      newStyle = newStyle.replace(
+        /@import\s+(['"])([^'"]+)\1(\s*[^;]*)?;?/gi,
+        (match, _quote, url) => {
+          const check = shouldBlockUrl(url, false);
+          if (check.block) {
+            blocked = true;
+            if (check.isTracker) {
+              isTracker = true;
+              if (check.domain) domains.push(check.domain);
+            }
+            return "";
+          }
+          return match;
+        },
+      );
+    }
 
     return { newStyle, blocked, isTracker, domains };
   }
@@ -450,6 +491,8 @@ export function blockExternalResourcesInDocument(
     imagesBlocked: imagesBlockedCount,
   };
 }
+
+export const blockExternalResourcesInDoc = blockExternalResourcesInDocument;
 
 export function blockExternalResources(
   html: string,

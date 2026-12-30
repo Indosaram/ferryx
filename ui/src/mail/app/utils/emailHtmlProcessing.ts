@@ -269,6 +269,22 @@ export function proxyRemoteImages(doc: Document): void {
   }
 }
 
+type PrepareIframeHtmlResult = {
+  html: string;
+  blockedCount: number;
+  trackersBlocked: number;
+  trackerDomains: string[];
+};
+
+const PREPARE_IFRAME_CACHE_MAX = 32;
+const PREPARE_IFRAME_CACHE_MAX_HTML_CHARS = 512_000;
+const prepareIframeHtmlCache = new Map<string, PrepareIframeHtmlResult>();
+
+/** Clears the bounded LRU cache for `prepareIframeHtml` (used in tests). */
+export function clearPrepareIframeHtmlCache(): void {
+  prepareIframeHtmlCache.clear();
+}
+
 const THEME_STYLE_PLACEHOLDER = '<style data-maho-theme-style="1"></style>';
 
 function computeDarkInvertBg(): string {
@@ -464,19 +480,55 @@ export function prepareIframeHtml(
     readonly fontFamily?: "system-ui" | "Georgia" | "Courier New";
     readonly fontSize?: number;
   },
-): { html: string; blockedCount: number; trackersBlocked: number; trackerDomains: string[] } {
+): PrepareIframeHtmlResult {
+  const fontSize = Math.min(Math.max(options.fontSize ?? 14, 10), 24);
+  const darkInvertBg = computeDarkInvertBg();
+  const cacheable = html.length <= PREPARE_IFRAME_CACHE_MAX_HTML_CHARS;
+  const cacheKey = cacheable
+    ? `${options.blockImages ? 1 : 0}|${options.blockTrackers ? 1 : 0}|${options.isDark ? 1 : 0}|${options.fontFamily ?? "system-ui"}|${fontSize}|${darkInvertBg}|${html}`
+    : null;
+
+  if (cacheKey !== null) {
+    const hit = prepareIframeHtmlCache.get(cacheKey);
+    if (hit) {
+      prepareIframeHtmlCache.delete(cacheKey);
+      prepareIframeHtmlCache.set(cacheKey, hit);
+      return {
+        html: hit.html,
+        blockedCount: hit.blockedCount,
+        trackersBlocked: hit.trackersBlocked,
+        trackerDomains: [...hit.trackerDomains],
+      };
+    }
+  }
+
   const sanitized = prepareSanitizedIframeDocument(html, {
     blockImages: options.blockImages,
     blockTrackers: options.blockTrackers,
   });
-  return {
+  const result: PrepareIframeHtmlResult = {
     html: applyIframeThemeAndFont(sanitized.html, {
       isDark: options.isDark,
       fontFamily: options.fontFamily,
-      fontSize: options.fontSize,
+      fontSize,
     }),
     blockedCount: sanitized.blockedCount,
     trackersBlocked: sanitized.trackersBlocked,
     trackerDomains: sanitized.trackerDomains,
   };
+
+  if (cacheKey !== null) {
+    if (prepareIframeHtmlCache.size >= PREPARE_IFRAME_CACHE_MAX) {
+      const oldest = prepareIframeHtmlCache.keys().next().value;
+      if (oldest !== undefined) prepareIframeHtmlCache.delete(oldest);
+    }
+    prepareIframeHtmlCache.set(cacheKey, {
+      html: result.html,
+      blockedCount: result.blockedCount,
+      trackersBlocked: result.trackersBlocked,
+      trackerDomains: [...result.trackerDomains],
+    });
+  }
+
+  return result;
 }

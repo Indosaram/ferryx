@@ -12,7 +12,7 @@ import { useToast } from "../ui/Toast";
 import { useConfirm } from "../ui/ConfirmDialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/Tooltip";
 import { formatFileSize } from "../ui/utils";
-import { RichTextEditor, type RichTextEditorHandle } from "./RichTextEditor";
+import { RichTextEditor, type RichTextEditorFlushResult, type RichTextEditorHandle } from "./RichTextEditor";
 import { SchedulePicker } from "../common/SchedulePicker";
 import { announceScheduleChanged, phoneScheduleNotice, scheduleMode } from "../../scheduled_confirm";
 import { ContactAutocomplete } from "./ContactAutocomplete";
@@ -361,6 +361,17 @@ export function ComposeForm({
   bodyRef.current = body;
   const bodyHtmlRef = useRef(bodyHtml);
   bodyHtmlRef.current = bodyHtml;
+  const editorFlushRef = useRef<(() => RichTextEditorFlushResult) | null>(null);
+  const flushEditorContent = () => {
+    const flushed = richTextRef.current?.flush() ?? editorFlushRef.current?.() ?? null;
+    if (flushed) {
+      userHasTypedRef.current = true;
+      bodyRef.current = flushed.text;
+      bodyHtmlRef.current = flushed.html;
+      return { body: flushed.text, bodyHtml: flushed.html, flushed: true };
+    }
+    return { body: bodyRef.current, bodyHtml: bodyHtmlRef.current, flushed: false };
+  };
   const [sending, setSending] = useState(false);
   const submitRef = useRef(false);
   const [sendError, setSendError] = useState<string | null>(null);
@@ -602,8 +613,8 @@ export function ComposeForm({
     cc,
     bcc,
     subject,
-    body,
-    bodyHtml,
+    body: bodyRef.current,
+    bodyHtml: bodyHtmlRef.current,
     attachments: attach.attachments,
     draftId: draft.draftIdRef.current,
     replyTo,
@@ -689,7 +700,8 @@ export function ComposeForm({
 
   async function handleEditorModeToggle() {
     if (editorMode === "rich") {
-      const hasFormatting = /<(?!p>|\/p>|br>)[a-z]/i.test(bodyHtml);
+      const latest = flushEditorContent();
+      const hasFormatting = /<(?!p>|\/p>|br>)[a-z]/i.test(latest.bodyHtml);
       if (hasFormatting) {
         const confirmed = await confirm({
           title: t("compose.switchToPlainTitle"),
@@ -699,7 +711,7 @@ export function ComposeForm({
         });
         if (!confirmed) return;
       }
-      setBodyHtml(plainTextToHtml(body));
+      setBodyHtml(plainTextToHtml(latest.body));
       setEditorMode("plain");
     } else {
       setEditorMode("rich");
@@ -745,6 +757,7 @@ export function ComposeForm({
   }
 
   const handleSignatureChange = (sigId: string) => {
+    const latest = flushEditorContent();
     const prevSig = signatures.find((s) => s.id === selectedSignatureId);
     const newSig = signatures.find((s) => s.id === sigId);
     setSelectedSignatureId(sigId);
@@ -752,7 +765,7 @@ export function ComposeForm({
     const quoteText = buildQuoteText(replyTo, forwardFrom);
     const quoteHtml = buildQuoteHtml(replyTo, forwardFrom);
 
-    let cleanText = body.replace(quoteText, "");
+    let cleanText = latest.body.replace(quoteText, "");
 
     if (prevSig) {
       cleanText = cleanText.replace(buildSignatureText(prevSig), "");
@@ -761,16 +774,17 @@ export function ComposeForm({
     const addedText = newSig ? buildSignatureText(newSig) : "";
 
     setBody(cleanText + addedText + quoteText);
-    setBodyHtml(replaceSignatureHtml(bodyHtml, newSig ? buildSignatureHtml(newSig) : "", quoteHtml));
+    setBodyHtml(replaceSignatureHtml(latest.bodyHtml, newSig ? buildSignatureHtml(newSig) : "", quoteHtml));
   };
 
   const handleApplyTemplate = async (tpl: EmailTemplate) => {
+    const latest = flushEditorContent();
     // Only what the user wrote counts: the reply prefix, the quote, the signature and
     // forwarded files are not content a template would destroy.
     const defaultSubject = initialSubject ?? buildInitialSubject(replyTo, forwardFrom);
     const hasUserContent =
       subject.trim() !== defaultSubject.trim() ||
-      splitBodyForTone(body, bodyHtml).userText.trim() !== "" ||
+      splitBodyForTone(latest.body, latest.bodyHtml).userText.trim() !== "" ||
       attach.attachments.some((file) => !forwardedAttachmentsRef.current.has(file));
     if (hasUserContent) {
       const confirmed = await confirm({
@@ -808,9 +822,6 @@ export function ComposeForm({
 
   async function handleSend(scheduledAt?: string) {
     if (submitRef.current || pendingSend || attach.readingRef.current || loadingAttachments || attachmentLoadError) return;
-    const flushed = richTextRef.current?.flush();
-    const effectiveBody = flushed ? flushed.text : body;
-    const effectiveBodyHtml = flushed ? flushed.html : bodyHtml;
     // Only this form's recipient inputs: the browser address bar is a combobox too, and it keeps its value on blur.
     const autocompleteInputs = composeRootRef.current?.querySelectorAll('input[role="combobox"]') ?? [];
     let blurredAny = false;
@@ -856,6 +867,7 @@ export function ComposeForm({
 
     submitRef.current = true;
     setSending(true);
+    const latest = flushEditorContent();
     // The send stays with the source on screen now, whatever is shown when its later steps run.
     const pin = pinMailTransport();
     const source = pinMailApi(api, pin);
@@ -871,15 +883,15 @@ export function ComposeForm({
       cc: cc ? recipients.parseRecipients(cc) : undefined,
       bcc: bcc ? recipients.parseRecipients(bcc) : undefined,
       subject,
-      body_text: effectiveBody,
-      body_html: effectiveBodyHtml,
+      body_text: latest.body,
+      body_html: latest.bodyHtml,
       attachments: attach.attachments.length > 0 ? attach.attachments : undefined,
       read_receipt: security.requestReadReceipt ? true : undefined,
       in_reply_to: initialInReplyTo ?? replyTo?.original_message_id ?? undefined,
       references: initialReferences ?? replyTo?.original_references ?? replyTo?.original_message_id ?? undefined,
     };
 
-    let currentBody = effectiveBody;
+    let currentBody = latest.body;
 
     if (security.pgpEncrypt) {
       try {
@@ -979,8 +991,8 @@ export function ComposeForm({
           cc,
           bcc,
           subject,
-          body,
-          bodyHtml,
+          body: latest.body,
+          bodyHtml: latest.bodyHtml,
           attachments: attach.attachments,
           draftId: draft.draftIdRef.current,
           replyTo,
@@ -1122,9 +1134,6 @@ export function ComposeForm({
 
   async function handleSaveDraft() {
     if (attach.readingRef.current || submitRef.current || loadingAttachments || attachmentLoadError) return;
-    const flushed = richTextRef.current?.flush();
-    const effectiveBody = flushed ? flushed.text : body;
-    const effectiveBodyHtml = flushed ? flushed.html : bodyHtml;
     if (!effectiveAccountId) {
       setSendError(t("compose.selectAccountDraft"));
       return;
@@ -1134,6 +1143,7 @@ export function ComposeForm({
       setSendError(t("compose.encryptedDraftNotSaved"));
       return;
     }
+    const latest = flushEditorContent();
     const source = pinMailApi(api);
     const giveBack = handOff();
     try {
@@ -1145,8 +1155,8 @@ export function ComposeForm({
         cc: cc ? recipients.parseRecipients(cc) : undefined,
         bcc: bcc ? recipients.parseRecipients(bcc) : undefined,
         subject,
-        body_text: effectiveBody,
-        body_html: effectiveBodyHtml,
+        body_text: latest.body,
+        body_html: latest.bodyHtml,
         attachments: attach.attachments.length > 0 ? attach.attachments : undefined,
         read_receipt: security.requestReadReceipt ? true : undefined,
         in_reply_to: initialInReplyTo ?? replyTo?.original_message_id ?? undefined,
@@ -1201,6 +1211,10 @@ export function ComposeForm({
    */
   async function handleEscapeClose() {
     if (submitRef.current || sending) return;
+    const latest = flushEditorContent();
+    if (latest.flushed) {
+      draft.isDirtyRef.current = true;
+    }
     // During the undo window the backend owns the queued send; closing leaves it to deliver.
     if (pendingSend || !draft.isDirtyRef.current) {
       onClose();
@@ -1477,6 +1491,11 @@ export function ComposeForm({
                 userHasTypedRef.current = true;
                 setBody(text);
                 setBodyHtml(html);
+              }}
+              flushRef={editorFlushRef}
+              onPendingEdit={() => {
+                userHasTypedRef.current = true;
+                draft.isDirtyRef.current = true;
               }}
               placeholder={t("compose.writeMessage")}
               ariaLabel={t("compose.richTextEditor")}

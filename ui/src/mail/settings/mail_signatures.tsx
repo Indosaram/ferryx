@@ -1,6 +1,6 @@
 // Copyright 2026 Maho Browser. All rights reserved.
 
-import {lazy, Suspense, useCallback, useEffect, useRef, useState} from 'react';
+import {lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {useTranslation} from 'react-i18next';
 import { useConfirm } from '../app/components/ui/ConfirmDialog';
 import {Plus, Trash2, Edit2, Loader2} from 'lucide-react';
@@ -11,6 +11,7 @@ import {classifyMailSettingsFailure, createMailSettingsContentState, mailSetting
 import type {PaneDefinition} from './models';
 import type {MahoSettingsStore} from './store';
 import {sanitizeEmailHtml} from '../app/utils/sanitizeHtml';
+import type {RichTextEditorFlushResult} from '../app/components/compose/RichTextEditor';
 const RichTextEditor = lazy(() =>
   import('../app/components/compose/RichTextEditor').then((m) => ({default: m.RichTextEditor})),
 );
@@ -43,6 +44,29 @@ export function MailSignaturesPane({pane, store}: {pane: PaneDefinition; store: 
   const [editingSig, setEditingSig] = useState<Partial<Signature> | null>(null);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const editorFlushRef = useRef<(() => RichTextEditorFlushResult) | null>(null);
+  const sanitizedHtmlCacheRef = useRef<Map<string, string>>(new Map());
+
+  const sanitizedSignatures = useMemo(() => {
+    const prevCache = sanitizedHtmlCacheRef.current;
+    const nextCache = new Map<string, string>();
+    const items = signatures.map((sig) => {
+      const raw = sig.body_html ?? '';
+      let sanitized = prevCache.get(raw);
+      if (sanitized === undefined) {
+        sanitized = sanitizeEmailHtml(raw);
+      }
+      nextCache.set(raw, sanitized);
+      return {sig, sanitizedHtml: sanitized};
+    });
+    sanitizedHtmlCacheRef.current = nextCache;
+    return items;
+  }, [signatures]);
+
+  const editingPreviewHtml = useMemo(
+    () => (editingSig?.body_html ? sanitizeEmailHtml(editingSig.body_html) : ''),
+    [editingSig?.body_html],
+  );
 
 
   useEffect(() => {
@@ -92,11 +116,13 @@ export function MailSignaturesPane({pane, store}: {pane: PaneDefinition; store: 
 
   const saveSignature = async () => {
     if (saving) return;
-    if (!editingSig?.name || !editingSig?.body_html) {
+    const flushed = editorFlushRef.current?.();
+    const rawBodyHtml = flushed ? flushed.html : editingSig?.body_html;
+    if (!editingSig?.name || !rawBodyHtml) {
       setError(t('mailSettings.signatures.fillRequired'));
       return;
     }
-    const bodyHtml = sanitizeEmailHtml(editingSig.body_html);
+    const bodyHtml = sanitizeEmailHtml(rawBodyHtml);
     const request = {
       ...(editingSig.id ? {id: editingSig.id} : {}),
       account_id: editingSig.account_id ?? null,
@@ -155,11 +181,11 @@ export function MailSignaturesPane({pane, store}: {pane: PaneDefinition; store: 
             {error && <p className="p-4 text-sm text-destructive">{error}</p>}
 
             <div className="divide-y divide-border">
-              {signatures.map((sig) => (
+              {sanitizedSignatures.map(({sig, sanitizedHtml}) => (
                 <div key={sig.id} className="flex items-center justify-between p-4">
                   <div>
                     <h4 className="font-semibold text-sm">{sig.name} {sig.is_default && <span className="text-xs text-primary font-normal">{t('mailSettings.signatures.defaultSuffix')}</span>}</h4>
-                    <div className="mt-1 text-xs text-muted-foreground" dangerouslySetInnerHTML={{__html: sanitizeEmailHtml(sig.body_html ?? "")}} />
+                    <div className="mt-1 text-xs text-muted-foreground" dangerouslySetInnerHTML={{__html: sanitizedHtml}} />
                   </div>
                   <div className="flex gap-2">
                     <Button variant="outline" size="sm" aria-label={t('mailSettings.signatures.editNamed', {name: sig.name})} onClick={() => setEditingSig(sig)}>
@@ -193,19 +219,20 @@ export function MailSignaturesPane({pane, store}: {pane: PaneDefinition; store: 
                         key={editingSig.id ?? 'new'}
                         content={editingSig.body_html || ''}
                         onChange={(html) => setEditingSig((current) => current ? {...current, body_html: html} : current)}
+                        flushRef={editorFlushRef}
                         placeholder={t('mailSettings.signatures.htmlPlaceholder')}
                         ariaLabel={t('mailSettings.signatures.htmlContent')}
                       />
                     </Suspense>
                   </div>
                 </div>
-                {editingSig.body_html ? (
+                {editingPreviewHtml ? (
                   <div className="grid gap-2">
                     <span id="signature-preview-label" className="text-xs font-medium">{t('mailSettings.signatures.preview')}</span>
                     <div
                       aria-labelledby="signature-preview-label"
                       className="rounded-md border border-border bg-muted/30 p-3 text-sm"
-                      dangerouslySetInnerHTML={{__html: sanitizeEmailHtml(editingSig.body_html)}}
+                      dangerouslySetInnerHTML={{__html: editingPreviewHtml}}
                     />
                   </div>
                 ) : null}
