@@ -234,8 +234,9 @@ export function overlayAttentionOnPaneActivity(
   snapshot: AttentionSnapshot,
   sessions: Readonly<Record<string, TerminalSession>>,
   localActivityBySessionId: Readonly<Record<string, TerminalActivity | undefined>>,
+  precomputedByBackendId?: ReadonlyMap<string, AttentionItem>,
 ): Record<string, TerminalActivity> {
-  const byBackendId = selectAttentionByBackendSessionId(snapshot);
+  const byBackendId = precomputedByBackendId ?? selectAttentionByBackendSessionId(snapshot);
   const result: Record<string, TerminalActivity> = {};
   for (const [sessionId, session] of Object.entries(sessions)) {
     const local = localActivityBySessionId[sessionId];
@@ -378,9 +379,10 @@ export function overlayAttentionOnTabSummaries(
   sessions: Readonly<Record<string, TerminalSession>>,
   localTabActivity: Readonly<Record<string, ActivitySummary | undefined>>,
   worktreeLayouts?: Readonly<Record<string, LayoutState>>,
+  precomputedByBackendId?: ReadonlyMap<string, AttentionItem>,
 ): Record<string, ActivitySummary | undefined> {
   if (snapshot.items.length === 0 && snapshot.revision === 0) return { ...localTabActivity };
-  const byBackendId = selectAttentionByBackendSessionId(snapshot);
+  const byBackendId = precomputedByBackendId ?? selectAttentionByBackendSessionId(snapshot);
   if (byBackendId.size === 0 && snapshot.revision === 0) return { ...localTabActivity };
   const result: Record<string, ActivitySummary | undefined> = { ...localTabActivity };
   const rustOwnsTruth = snapshot.revision > 0;
@@ -436,9 +438,10 @@ export function overlayAttentionOnWorktreeSummaries(
   worktrees: readonly Worktree[],
   sessions: Readonly<Record<string, TerminalSession>>,
   localWorktreeActivity: Readonly<Record<string, ActivitySummary | undefined>>,
+  precomputedByBackendId?: ReadonlyMap<string, AttentionItem>,
 ): Record<string, ActivitySummary | undefined> {
   if (snapshot.items.length === 0 && snapshot.revision === 0) return { ...localWorktreeActivity };
-  const byBackendId = selectAttentionByBackendSessionId(snapshot);
+  const byBackendId = precomputedByBackendId ?? selectAttentionByBackendSessionId(snapshot);
   const result: Record<string, ActivitySummary | undefined> = { ...localWorktreeActivity };
   const rustOwnsTruth = snapshot.revision > 0;
 

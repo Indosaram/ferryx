@@ -277,6 +277,104 @@ pub fn save_session_to_path(
     try_with_session_path_lock(path, || save_session_to_path_locked(path, session))
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PublishedFileFingerprint {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    version: u32,
+}
+
+#[cfg(unix)]
+impl PublishedFileFingerprint {
+    fn from_metadata(meta: &fs::Metadata, version: u32) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        Some(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            version,
+        })
+    }
+
+    fn matches(&self, meta: &fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        meta.file_type().is_file()
+            && self.dev == meta.dev()
+            && self.ino == meta.ino()
+            && self.len == meta.len()
+            && self.mtime == meta.mtime()
+            && self.mtime_nsec == meta.mtime_nsec()
+            && self.ctime == meta.ctime()
+            && self.ctime_nsec == meta.ctime_nsec()
+    }
+}
+
+#[cfg(unix)]
+fn last_published_cache() -> &'static Mutex<HashMap<PathBuf, PublishedFileFingerprint>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, PublishedFileFingerprint>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(unix)]
+fn matches_last_published(path: &Path, meta: &fs::Metadata, target_version: u32) -> bool {
+    let key = lock_key(path);
+    let cache = last_published_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(entry) = cache.get(&key) else {
+        return false;
+    };
+    // Never skip validation if the caller could be downgrading or upgrading across v3 backup.
+    if entry.version > target_version || (entry.version < 3 && target_version >= 3) {
+        return false;
+    }
+    entry.matches(meta)
+}
+
+#[cfg(not(unix))]
+fn matches_last_published(_path: &Path, _meta: &fs::Metadata, _target_version: u32) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn record_last_published(path: &Path, version: u32) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if let Some(fingerprint) = PublishedFileFingerprint::from_metadata(&meta, version) {
+            let key = lock_key(path);
+            let mut cache = last_published_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.insert(key, fingerprint);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn record_last_published(_path: &Path, _version: u32) {}
+
+#[cfg(test)]
+#[cfg(unix)]
+fn clear_last_published_for_test(path: &Path) {
+    let key = lock_key(path);
+    let mut cache = last_published_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.remove(&key);
+}
+
 fn save_session_to_path_locked(
     path: &Path,
     session: &PersistedWorkspaceSession,
@@ -295,8 +393,9 @@ fn save_session_to_path_locked(
     // through a note. Recreating the link preserves the entry exactly - a dangling target stays
     // dangling, and a dotfile-managed layout stays a link the user's manager still owns. If the
     // link cannot be backed up, the save stops here and the link is left exactly as it was.
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
+    let existing_meta = std::fs::symlink_metadata(path).ok();
+    if let Some(metadata) = existing_meta.as_ref() {
+        if metadata.file_type().is_symlink() {
             let target = std::fs::read_link(path).map_err(|error| {
                 IpcError::new(
                     IpcErrorCode::IoError,
@@ -314,14 +413,16 @@ fn save_session_to_path_locked(
                 })?;
             tracing::debug!(path = %path.display(), backup = %backup.display(), "Backed up a session symlink before replacing it");
         }
-        _ => {}
     }
     // A shape that cannot be hard-linked (a directory, a filesystem without hard links) must be
     // moved, but moving it before the replacement exists leaves the canonical path ABSENT if the
     // publish then fails - a healthy document stranded in a backup. The move is therefore deferred
     // to the instant before the publish, and undone if that publish fails.
     let mut deferred_move: Option<(PathBuf, PathBuf)> = None;
-    if std::fs::symlink_metadata(path).is_ok() {
+    let skip_validation = existing_meta
+        .as_ref()
+        .is_some_and(|meta| matches_last_published(path, meta, session.version));
+    if existing_meta.is_some() && !skip_validation {
         // Every branch below may exit early through this label once the unreadable or
         // versionless file has been moved aside, so the publish code below still runs.
         'preserved: {
@@ -856,6 +957,8 @@ fn save_session_to_path_locked(
     if let Err(error) = sync_entry_directory(path) {
         tracing::warn!(%error, path = %path.display(), "Failed to sync the session directory");
     }
+
+    record_last_published(path, session.version);
 
     Ok(())
 }
@@ -3547,5 +3650,99 @@ mod tests {
             serde_json::from_slice(&fs::read(&session_file).unwrap()).unwrap();
         let marker = value["marker"].as_str().unwrap();
         assert!(marker.starts_with("writer-"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn last_published_cache_hits_on_unchanged_file_and_invalidates_on_change_or_version_shift() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let v3 = PersistedWorkspaceSession {
+            version: 3,
+            ..Default::default()
+        };
+        save_session_to_path(&path, &v3).unwrap();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        assert!(matches_last_published(&path, &meta, 3));
+        // A downgrade attempt must never bypass validation.
+        assert!(!matches_last_published(&path, &meta, 2));
+
+        // An external overwrite changes inode/mtime/ctime, invalidating the cache.
+        fs::write(&path, br#"{"version":3,"workspaces":"damaged"}"#).unwrap();
+        let damaged_meta = fs::symlink_metadata(&path).unwrap();
+        assert!(!matches_last_published(&path, &damaged_meta, 3));
+
+        // Saving over the externally damaged file still backs it up before replacing.
+        save_session_to_path(&path, &v3).unwrap();
+        let backups: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".corrupted-"))
+            .collect();
+        assert!(!backups.is_empty(), "expected corrupted backup file");
+
+        // An older version recorded in the cache must not skip pre-v3 backup when saving v3.
+        let v2_path = dir.path().join("session_v2.json");
+        let v2 = PersistedWorkspaceSession {
+            version: 2,
+            ..Default::default()
+        };
+        save_session_to_path(&v2_path, &v2).unwrap();
+        let v2_meta = fs::symlink_metadata(&v2_path).unwrap();
+        assert!(matches_last_published(&v2_path, &v2_meta, 2));
+        assert!(!matches_last_published(&v2_path, &v2_meta, 3));
+
+        // Clearing the cache forces full read/validation again.
+        clear_last_published_for_test(&v2_path);
+        assert!(!matches_last_published(&v2_path, &v2_meta, 2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn last_published_cache_rejects_symlink_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let target = dir.path().join("target.json");
+        let v3 = PersistedWorkspaceSession {
+            version: 3,
+            ..Default::default()
+        };
+        save_session_to_path(&path, &v3).unwrap();
+        fs::rename(&path, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let link_meta = fs::symlink_metadata(&path).unwrap();
+        assert!(link_meta.file_type().is_symlink());
+        assert!(!matches_last_published(&path, &link_meta, 3));
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_save_session_consecutive_large_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session_bench.json");
+        let mut session = PersistedWorkspaceSession {
+            version: 3,
+            ..Default::default()
+        };
+        // ~0.9 MB payload approximating 50 workspaces x 20 tabs.
+        session.extra.insert(
+            "payload".into(),
+            serde_json::Value::String("x".repeat(900_000)),
+        );
+        // Prime first save.
+        save_session_to_path(&path, &session).unwrap();
+
+        let iterations = 100u32;
+        let start = std::time::Instant::now();
+        for i in 0..iterations {
+            session.timestamp = i as u64;
+            save_session_to_path(&path, &session).unwrap();
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "10WH_BENCH ferryx_session_save_locked iterations={iterations} total_ms={elapsed_ms:.2} per_save_ms={:.3}",
+            elapsed_ms / f64::from(iterations)
+        );
     }
 }

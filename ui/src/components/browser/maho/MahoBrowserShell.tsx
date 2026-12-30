@@ -23,6 +23,8 @@
 // message text.
 
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -37,6 +39,7 @@ import {
 } from "react";
 import { listen } from "@tauri-apps/api/event";
 
+import { createMahoThumbnailStore, useMahoThumbnails, type MahoThumbnailStore } from "./mahoThumbnailStore";
 import { copyTextToClipboard } from "../../../lib/clipboard";
 import { isMacHost } from "../../../lib/platform";
 import { openBrowserExtensionPage, openSettingsSection } from "../../../lib/browserExtensions";
@@ -115,7 +118,9 @@ import {
 } from "../../../state/browserSessionHydration";
 import { remoteHostStore, selectHostList } from "../../../state/remoteHostStore";
 import { dispatchBrowserPaneTool } from "../../BrowserPane";
-import { RemoteBrowserPane } from "../../RemoteBrowserPane";
+const RemoteBrowserPane = lazy(() =>
+  import("../../RemoteBrowserPane").then((m) => ({ default: m.RemoteBrowserPane })),
+);
 import { MAC_TRAFFIC_LIGHT_OVERHANG } from "../../activity/DesktopActivityBar";
 import { toast } from "../../ui/sonner";
 import { BrowserModeCanvas } from "./BrowserModeCanvas";
@@ -642,12 +647,13 @@ export function useMahoBrowserShell({
     setAgentPanelOpen(true);
     setAgentPrefill({ id: agentPromptSeqRef.current, text: selectionPrefill(selection) });
   }, []);
-  const [thumbnails, setThumbnails] = useState<Readonly<Record<string, string>>>({});
+  const thumbnailStore = useMemo(() => createMahoThumbnailStore(12), []);
 
   useEffect(() => {
     let disposed = false;
     let unsupported = false;
     let previousId = selectFocusedBrowserId(store.getState());
+    let previousTabs = store.getState().tabs;
     const inFlight = new Set<string>();
     const recapture = new Set<string>();
     const isPrivateTab = (tab: { private?: boolean; profileId?: string } | undefined) =>
@@ -661,7 +667,7 @@ export function useMahoBrowserShell({
         const data = await captureBrowserThumbnail(browserId);
         const latestTab = store.getState().tabs[browserId];
         if (!disposed && latestTab && !isPrivateTab(latestTab)) {
-          setThumbnails((current) => ({ ...current, [browserId]: data }));
+          thumbnailStore.set(browserId, data);
         }
       } catch (error) {
         const code = error && typeof error === "object" && "code" in error ? error.code : null;
@@ -677,12 +683,9 @@ export function useMahoBrowserShell({
       const nextId = selectFocusedBrowserId(next);
       if (previousId && previousId !== nextId) void refresh(previousId);
       previousId = nextId;
-      setThumbnails((current) => {
-        const ids = Object.keys(current);
-        return ids.some((id) => !next.tabs[id] || isPrivateTab(next.tabs[id]))
-          ? Object.fromEntries(ids.filter((id) => next.tabs[id] && !isPrivateTab(next.tabs[id])).map((id) => [id, current[id]]))
-          : current;
-      });
+      if (next.tabs === previousTabs) return;
+      previousTabs = next.tabs;
+      thumbnailStore.prune((id) => Boolean(next.tabs[id]) && !isPrivateTab(next.tabs[id]));
     });
     const unlisten = onBrowserStateChanged((event) => {
       if (event.loading === false) void refresh(event.browserId);
@@ -693,7 +696,7 @@ export function useMahoBrowserShell({
       unsubscribe();
       void unlisten.then((stop) => stop(), () => undefined);
     };
-  }, [store]);
+  }, [store, thumbnailStore]);
   const [switcher, setSwitcher] = useState<{ open: boolean; direction: MahoTabSwitcherDirection; index: number }>({
     open: false,
     direction: "forward",
@@ -770,7 +773,7 @@ export function useMahoBrowserShell({
   const commandPageReady = !tabUnavailable && !domBlocksPageActions;
 
   useEffect(() => {
-    if (!commandPageReady || !commandTargetId) {
+    if (!commandBar.open || !commandPageReady || !commandTargetId) {
       setSnapshotCapability(null);
       return;
     }
@@ -806,7 +809,7 @@ export function useMahoBrowserShell({
       disposed = true;
       unlisten?.();
     };
-  }, [commandTargetId, commandPageReady]);
+  }, [commandBar.open, commandTargetId, commandPageReady]);
 
   const endResize = useCallback(() => {
     if (!dragRef.current) return;
@@ -1056,7 +1059,9 @@ export function useMahoBrowserShell({
 
   const renderRemoteBrowserPane = useCallback(
     (props: { hostId: string; browserId: string; visible: boolean }) => (
-      <RemoteBrowserPane {...props} />
+      <Suspense fallback={null}>
+        <RemoteBrowserPane {...props} />
+      </Suspense>
     ),
     [],
   );
@@ -1399,9 +1404,9 @@ export function useMahoBrowserShell({
           libraryOpen={libraryOpen}
           onToggleLibrary={() => setLibraryOpen((open) => !open)}
           libraryContent={
-            <MahoLibraryMode
+            <MahoLibraryModeWithThumbnails
               store={store}
-              thumbnails={thumbnails}
+              thumbnailStore={thumbnailStore}
               onOpenTab={activateTab}
               onOpenUrl={(url) => void createMahoBrowserTab(url, store).catch(reportMahoActionFailure("Open"))}
               onClose={() => setLibraryOpen(false)}
@@ -1592,12 +1597,12 @@ export function useMahoBrowserShell({
         activePageUrl={commandTargetTab?.url ?? null}
         activeBrowserId={commandTargetId}
       />
-      <MahoTabSwitcher
+      <MahoTabSwitcherWithThumbnails
         open={switcher.open}
         direction={switcher.direction}
         tabs={mruTabs}
         selectedIndex={switcher.index}
-        thumbnails={thumbnails}
+        thumbnailStore={thumbnailStore}
         onShowAllTabs={() => openCommandBar("all-tabs")}
         onSelect={activateTab}
         onClose={() => setSwitcher({ open: false, direction: "forward", index: 0 })}
@@ -1607,6 +1612,22 @@ export function useMahoBrowserShell({
   );
 
   return { drawer, canvas, overlays };
+}
+
+function MahoLibraryModeWithThumbnails({
+  thumbnailStore,
+  ...props
+}: Omit<Parameters<typeof MahoLibraryMode>[0], "thumbnails"> & { thumbnailStore: MahoThumbnailStore }) {
+  const thumbnails = useMahoThumbnails(thumbnailStore);
+  return <MahoLibraryMode {...props} thumbnails={thumbnails} />;
+}
+
+function MahoTabSwitcherWithThumbnails({
+  thumbnailStore,
+  ...props
+}: Omit<Parameters<typeof MahoTabSwitcher>[0], "thumbnails"> & { thumbnailStore: MahoThumbnailStore }) {
+  const thumbnails = useMahoThumbnails(thumbnailStore);
+  return <MahoTabSwitcher {...props} thumbnails={thumbnails} />;
 }
 
 export type MahoBrowserMiniPaneProps = {

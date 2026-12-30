@@ -287,18 +287,24 @@ impl InputEvent {
             scroll_dy: 0.0,
         }
     }
+    /// Encodes this input event directly into `out`, avoiding an intermediate heap allocation.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
+        out.reserve(Self::SIZE);
+        out.push(self.event_type as u8);
+        push_f32(out, self.x);
+        push_f32(out, self.y);
+        push_u16(out, self.key_code);
+        push_u16(out, self.modifiers.bits());
+        push_f32(out, self.scroll_dx);
+        push_f32(out, self.scroll_dy);
+        Ok(())
+    }
 }
 
 impl WireCodec for InputEvent {
     fn encode(&self) -> Result<Vec<u8>, CodecError> {
         let mut output = Vec::with_capacity(Self::SIZE);
-        output.push(self.event_type as u8);
-        push_f32(&mut output, self.x);
-        push_f32(&mut output, self.y);
-        push_u16(&mut output, self.key_code);
-        push_u16(&mut output, self.modifiers.bits());
-        push_f32(&mut output, self.scroll_dx);
-        push_f32(&mut output, self.scroll_dy);
+        self.encode_into(&mut output)?;
         Ok(output)
     }
 
@@ -422,5 +428,30 @@ mod tests {
         let pixel = InputEvent::scroll_wheel(0.25, 0.75, -4.5, 12.0, Modifiers::empty(), false);
         assert!(!pixel.is_discrete_wheel());
         assert_eq!(InputEvent::decode(&pixel.encode().unwrap()).unwrap(), pixel);
+    }
+
+    #[test]
+    fn encode_into_matches_encode_byte_for_byte_across_all_event_types() {
+        let mut combined = Vec::with_capacity(4 + InputEventType::ALL.len() * InputEvent::SIZE);
+        combined.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let initial_cap = combined.capacity();
+        for (i, &event_type) in InputEventType::ALL.iter().enumerate() {
+            let event = InputEvent {
+                event_type,
+                x: (i as f32) * 0.04,
+                y: 1.0 - (i as f32) * 0.03,
+                key_code: (i as u16) * 7,
+                modifiers: Modifiers::from_bits_retain((i as u16) & 0x1F),
+                scroll_dx: -1.5 * (i as f32),
+                scroll_dy: 2.25 * (i as f32),
+            };
+            let start = combined.len();
+            event.encode_into(&mut combined).unwrap();
+            let standalone = event.encode().unwrap();
+            assert_eq!(&combined[start..], standalone.as_slice());
+            assert_eq!(InputEvent::decode(&combined[start..]).unwrap(), event);
+        }
+        assert_eq!(&combined[..4], &[0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(combined.capacity(), initial_cap);
     }
 }

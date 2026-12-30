@@ -1116,7 +1116,29 @@ async fn run_entry(
             );
             return;
         }
-        let args = match argv::tunnel_argv(&host, &spec, port, &config, &core.config.source()) {
+        let argv_result = {
+            let core_for_argv = Arc::clone(&core);
+            let host_for_argv = host.clone();
+            let spec_for_argv = spec.clone();
+            let config_for_argv = config.clone();
+            tokio::task::spawn_blocking(move || {
+                argv::tunnel_argv(
+                    &host_for_argv,
+                    &spec_for_argv,
+                    port,
+                    &config_for_argv,
+                    &core_for_argv.config.source(),
+                )
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(IpcError::new(
+                    IpcErrorCode::IoError,
+                    "Tunnel argv resolution task failed",
+                ))
+            })
+        };
+        let args = match argv_result {
             Ok(args) => args,
             Err(e) => {
                 let piece = e

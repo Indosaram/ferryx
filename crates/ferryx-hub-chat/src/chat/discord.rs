@@ -585,8 +585,9 @@ async fn messages_after(channel: String, after: String) -> Result<Vec<Value>> {
             "https://discord.com/api/v10/channels/{channel}/messages?after={after}&limit={CATCH_UP_PAGE}"
         );
         super::slack::refuse_live_endpoint(&url)?;
-        let response = reqwest::Client::new()
+        let response = super::slack::http_client(&url)
             .get(&url)
+            .timeout(std::time::Duration::from_secs(15))
             .header("Authorization", format!("Bot {token}"))
             .send()
             .await
@@ -988,12 +989,12 @@ async fn post_message(
     let Some(token) = bot_token() else {
         return Ok(None);
     };
-    let client = reqwest::Client::new();
+    let client = super::slack::http_client(&api_base());
     // The owner DM is addressed by user id, as Slack DMs are: Discord needs the DM channel that
     // user opens with this bot, so it is resolved once and reused.
     let channel = if session.channel_id == session.user_id && !session.user_id.is_empty() {
         // Nothing is posted before the channel is known.
-        dm_channel(&client, &token, &session.user_id)
+        dm_channel(client, &token, &session.user_id)
             .await
             .map_err(|error| HubError::Unsent(error.to_string()))?
     } else {
@@ -1002,7 +1003,7 @@ async fn post_message(
     let mut first = None;
     for (index, part) in ADAPTER.split(text, false).iter().enumerate() {
         let reply_to = reply_to.filter(|_| index == 0);
-        let posted = post_one(&client, &token, &channel, part, reply_to).await?;
+        let posted = post_one(client, &token, &channel, part, reply_to).await?;
         first.get_or_insert(posted);
     }
     Ok(first)
@@ -1320,7 +1321,7 @@ impl ChannelAdapter for DiscordAdapter {
             };
             let url = format!("{}/channels/{chat}/messages/{message_id}", api_base());
             super::slack::refuse_live_endpoint(&url)?;
-            let request = reqwest::Client::new()
+            let request = super::slack::http_client(&url)
                 .patch(&url)
                 .json(&channel_message_body(text));
             rest(request, &token, "message edit").await?;
@@ -1351,7 +1352,7 @@ impl ChannelAdapter for DiscordAdapter {
                 "files[0]",
                 reqwest::multipart::Part::bytes(bytes).file_name(name.to_owned()),
             );
-            let request = reqwest::Client::new().post(&url).multipart(form);
+            let request = super::slack::http_client(&url).post(&url).multipart(form);
             rest(request, &token, "file upload").await?;
             super::posts::record(super::posts::Post {
                 platform: PLATFORM,
@@ -1387,7 +1388,7 @@ impl ChannelAdapter for DiscordAdapter {
                     DeliveryError::Permanent(HubError::message("the file has no Discord CDN URL"))
                 })?;
             let failed = |error: reqwest::Error| HubError::message(error.without_url().to_string());
-            let response = reqwest::Client::new()
+            let response = super::slack::http_client(url)
                 .get(url)
                 .timeout(std::time::Duration::from_secs(60))
                 .send()
@@ -1416,7 +1417,7 @@ impl ChannelAdapter for DiscordAdapter {
             };
             let url = format!("{}/channels/{chat}/typing", api_base());
             super::slack::refuse_live_endpoint(&url)?;
-            let request = reqwest::Client::new()
+            let request = super::slack::http_client(&url)
                 .post(&url)
                 .header("Content-Length", "0");
             rest(request, &token, "typing").await?;
@@ -1558,7 +1559,7 @@ pub async fn react(channel: &str, message_id: &str, emoji: &str, add: bool) {
             tracing::debug!(%error, "discord reaction was not sent");
             return;
         }
-        let client = reqwest::Client::new();
+        let client = super::slack::http_client(&url);
         let request = if add {
             client.put(url)
         } else {
@@ -1717,8 +1718,8 @@ async fn run_gateway_session(
     token: &str,
     frames: &tokio::sync::mpsc::UnboundedSender<Value>,
 ) -> Result<()> {
-    let client = reqwest::Client::new();
     let gateway_url = "https://discord.com/api/v10/gateway/bot";
+    let client = super::slack::http_client(gateway_url);
     super::slack::refuse_live_endpoint(gateway_url)?;
     let gateway: Value = client
         .get(gateway_url)
@@ -1841,8 +1842,8 @@ async fn run_gateway_session(
 
 #[cfg(feature = "hub-discord")]
 async fn register_global_commands(token: &str) -> Result<()> {
-    let client = reqwest::Client::new();
     let me_url = "https://discord.com/api/v10/oauth2/applications/@me";
+    let client = super::slack::http_client(me_url);
     super::slack::refuse_live_endpoint(me_url)?;
     let me: Value = client
         .get(me_url)

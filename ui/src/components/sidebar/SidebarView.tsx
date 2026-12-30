@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronRight, FolderPlus, Inbox, PanelLeftClose } from "lucide-react";
-import { createContext, Fragment, useState, type ReactNode } from "react";
+import { createContext, Fragment, useMemo, useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
 import { useShortcutOverrides, useShortcutPreset } from "../../lib/shortcutOverrides";
@@ -162,11 +162,15 @@ export function SidebarView({
   };
   const activeView: SidebarViewId = view === "supervisor" && !supervisor ? "worktrees" : view;
   const worktreesHidden = activeView !== "worktrees";
-  const visibleSections = resolveVisibleSidebarSections(model, {
-    filterQuery: filter.query,
-    openMachines,
-    isRowActive: (node) => live.rows[node.key]?.active === true,
-  });
+  const visibleSections = useMemo(
+    () =>
+      resolveVisibleSidebarSections(model, {
+        filterQuery: filter.query,
+        openMachines,
+        isRowActive: (node) => live.rows[node.key]?.active === true,
+      }),
+    [model, filter.query, openMachines, live.rows],
+  );
   const showTitlebar = Boolean(titlebarLeading || actions.hideSidebar || actions.addProject || actions.openInbox);
   const showFilterTrigger = !touch && !worktreesHidden;
   const inboxCount = actions.inboxCount ?? 0;

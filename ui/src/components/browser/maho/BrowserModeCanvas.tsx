@@ -298,6 +298,8 @@ export function BrowserModeCanvas({
   ].filter((hint) => hint.keys !== "");
 
   const [ratio, setRatio] = useState<number>(() => readStoredSplitRatio());
+  const ratioRef = useRef(ratio);
+  ratioRef.current = ratio;
   const splitRowRef = useRef<HTMLDivElement | null>(null);
   const draggingRef = useRef(false);
   // A divider drag masks both pages, as a pane divider drag in the split view does: a native
@@ -375,7 +377,15 @@ export function BrowserModeCanvas({
   );
 
   const applyRatio = useCallback((next: number) => {
-    setRatio(storeSplitRatio(next));
+    const clamped = Math.min(MAX_SPLIT_RATIO, Math.max(MIN_SPLIT_RATIO, next));
+    ratioRef.current = clamped;
+    setRatio(clamped);
+  }, []);
+
+  const persistRatio = useCallback((next: number) => {
+    const stored = storeSplitRatio(next);
+    ratioRef.current = stored;
+    setRatio(stored);
   }, []);
 
   const handleDividerPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -393,8 +403,12 @@ export function BrowserModeCanvas({
   };
 
   const endDividerDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const wasDragging = draggingRef.current;
     draggingRef.current = false;
     setDividerDragging(false);
+    if (wasDragging) {
+      persistRatio(ratioRef.current);
+    }
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
@@ -403,16 +417,16 @@ export function BrowserModeCanvas({
   const handleDividerKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key === "ArrowLeft" || event.key === "ArrowDown") {
       event.preventDefault();
-      applyRatio(ratio - SPLIT_RATIO_STEP);
+      persistRatio(ratio - SPLIT_RATIO_STEP);
     } else if (event.key === "ArrowRight" || event.key === "ArrowUp") {
       event.preventDefault();
-      applyRatio(ratio + SPLIT_RATIO_STEP);
+      persistRatio(ratio + SPLIT_RATIO_STEP);
     } else if (event.key === "Home") {
       event.preventDefault();
-      applyRatio(MIN_SPLIT_RATIO);
+      persistRatio(MIN_SPLIT_RATIO);
     } else if (event.key === "End") {
       event.preventDefault();
-      applyRatio(MAX_SPLIT_RATIO);
+      persistRatio(MAX_SPLIT_RATIO);
     }
   };
 

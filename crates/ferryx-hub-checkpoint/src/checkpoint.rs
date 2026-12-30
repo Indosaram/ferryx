@@ -323,9 +323,9 @@ pub fn peek_manifest(archive: &Path) -> Result<Option<CheckpointManifest>, Check
             budget: CHECKPOINT_MAX_COMPRESSED_BYTES,
         });
     }
-    let compressed = std::fs::read(archive)?;
+    let file = std::fs::File::open(archive)?;
     let mut raw: Option<Vec<u8>> = None;
-    visit_archive(&compressed, CHECKPOINT_MAX_ARCHIVE_BYTES, |name, entry| {
+    visit_archive_reader(file, CHECKPOINT_MAX_ARCHIVE_BYTES, |name, entry| {
         if name == ARCHIVE_MANIFEST {
             let mut data = Vec::new();
             Read::take(&mut *entry, CHECKPOINT_MAX_BUFFERED_ENTRY_BYTES + 1)
@@ -337,8 +337,9 @@ pub fn peek_manifest(archive: &Path) -> Result<Option<CheckpointManifest>, Check
                 });
             }
             raw = Some(data);
+            return Ok(std::ops::ControlFlow::Break(()));
         }
-        Ok(())
+        Ok(std::ops::ControlFlow::Continue(()))
     })?;
     match raw {
         // An unparseable manifest is `unpack`'s refusal to make, with its own stable code.
@@ -612,7 +613,9 @@ fn git(repo: &Path, args: &[&str]) -> Result<String, CheckpointError> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-pub use crate::archive::{build_archive, read_archive, sha256_hex, visit_archive};
+pub use crate::archive::{
+    build_archive, read_archive, sha256_hex, visit_archive, visit_archive_reader,
+};
 
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, CheckpointError> + Send + 'static,
@@ -1153,5 +1156,125 @@ mod tests {
         ] {
             assert!(!env_key_exported(key), "{key}");
         }
+    }
+
+    #[test]
+    fn peek_manifest_streams_entry_zero_and_handles_bad_conditions() {
+        let dir = TempDir::new();
+        let sample_manifest = CheckpointManifest {
+            format_version: CHECKPOINT_FORMAT_VERSION,
+            created_at: "2026-10-28T00:00:00Z".to_owned(),
+            source_machine_id: "mac-a".to_owned(),
+            supervisor_id: Some("00000000-0000-0000-0000-000000000001".to_owned()),
+            memory_agent: "ferryx-supervisor".to_owned(),
+            memory: MemorySource::Absent,
+            env_keys: vec!["OPENAI_API_KEY".to_owned()],
+            excluded_tables: vec![],
+            host_map: BTreeMap::new(),
+            has_profile: false,
+            provider: None,
+        };
+        let manifest_bytes = serde_json::to_vec(&sample_manifest).unwrap();
+        let large_payload = vec![0x5Au8; 4 * 1024 * 1024];
+
+        // 1. Standard layout: manifest.json is entry #0 ahead of a large hub.sqlite payload.
+        let entry_zero_path = dir.path().join("entry_zero.tar.zst");
+        let archive = build_archive(&[
+            (ARCHIVE_MANIFEST, manifest_bytes.as_slice()),
+            (ARCHIVE_DATABASE, large_payload.as_slice()),
+        ])
+        .unwrap();
+        std::fs::write(&entry_zero_path, &archive).unwrap();
+        assert_eq!(
+            peek_manifest(&entry_zero_path).unwrap(),
+            Some(sample_manifest.clone())
+        );
+
+        // 2. Fallback layout: manifest.json is not entry #0; streaming still finds it.
+        let non_first_path = dir.path().join("non_first.tar.zst");
+        let archive = build_archive(&[
+            (ARCHIVE_ENV, b"OPENAI_API_KEY=test\n"),
+            (ARCHIVE_MANIFEST, manifest_bytes.as_slice()),
+            (ARCHIVE_DATABASE, large_payload.as_slice()),
+        ])
+        .unwrap();
+        std::fs::write(&non_first_path, &archive).unwrap();
+        assert_eq!(
+            peek_manifest(&non_first_path).unwrap(),
+            Some(sample_manifest)
+        );
+
+        // 3. Missing manifest returns Ok(None).
+        let no_manifest_path = dir.path().join("no_manifest.tar.zst");
+        let archive = build_archive(&[(ARCHIVE_ENV, b"KEY=val\n")]).unwrap();
+        std::fs::write(&no_manifest_path, &archive).unwrap();
+        assert_eq!(peek_manifest(&no_manifest_path).unwrap(), None);
+
+        // 4. Corrupt / unparseable manifest returns Ok(None) so unpack owns the refusal code.
+        let corrupt_path = dir.path().join("corrupt_manifest.tar.zst");
+        let archive = build_archive(&[(ARCHIVE_MANIFEST, b"{not valid json")]).unwrap();
+        std::fs::write(&corrupt_path, &archive).unwrap();
+        assert_eq!(peek_manifest(&corrupt_path).unwrap(), None);
+
+        // 5. Compressed archive exceeding CHECKPOINT_MAX_COMPRESSED_BYTES fails with TooLarge.
+        let oversized_path = dir.path().join("oversized.tar.zst");
+        let file = std::fs::File::create(&oversized_path).unwrap();
+        file.set_len(CHECKPOINT_MAX_COMPRESSED_BYTES + 1).unwrap();
+        drop(file);
+        assert!(matches!(
+            peek_manifest(&oversized_path),
+            Err(CheckpointError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    #[allow(clippy::print_stdout)]
+    fn bench_10wh_peek_manifest_streaming() {
+        let dir = TempDir::new();
+        let sample_manifest = CheckpointManifest {
+            format_version: CHECKPOINT_FORMAT_VERSION,
+            created_at: "2026-10-28T00:00:00Z".to_owned(),
+            source_machine_id: "mac-a".to_owned(),
+            supervisor_id: Some("00000000-0000-0000-0000-000000000001".to_owned()),
+            memory_agent: "ferryx-supervisor".to_owned(),
+            memory: MemorySource::Absent,
+            env_keys: vec![],
+            excluded_tables: vec![],
+            host_map: BTreeMap::new(),
+            has_profile: false,
+            provider: None,
+        };
+        let manifest_bytes = serde_json::to_vec(&sample_manifest).unwrap();
+        // 32 MiB pseudo-random-ish incompressible payload to represent a real hub.sqlite.
+        let mut db_payload = vec![0u8; 32 * 1024 * 1024];
+        for (i, chunk) in db_payload.chunks_exact_mut(8).enumerate() {
+            let v = (i as u64)
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        let archive_path = dir.path().join("bench.tar.zst");
+        let archive = build_archive(&[
+            (ARCHIVE_MANIFEST, manifest_bytes.as_slice()),
+            (ARCHIVE_DATABASE, db_payload.as_slice()),
+        ])
+        .unwrap();
+        std::fs::write(&archive_path, &archive).unwrap();
+
+        let t0 = std::time::Instant::now();
+        let full = read_archive(&std::fs::read(&archive_path).unwrap()).unwrap();
+        let full_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(full.contains_key(ARCHIVE_MANIFEST));
+
+        let t1 = std::time::Instant::now();
+        let peeked = peek_manifest(&archive_path).unwrap();
+        let streaming_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(peeked, Some(sample_manifest));
+
+        println!(
+            "10WH_BENCH checkpoint_peek_manifest streaming_ms={streaming_ms:.3} full_read_ms={full_ms:.3} compressed_bytes={}",
+            archive.len()
+        );
     }
 }

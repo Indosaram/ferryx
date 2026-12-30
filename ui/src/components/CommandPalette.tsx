@@ -446,7 +446,7 @@ export function CommandPalette({
   }, [actionQuery, actionTarget, mode]);
 
   const themePickerItems = useMemo(() => {
-    if (!appearance) return [];
+    if (mode !== "themes" || !appearance) return [];
     const normalized = query.trim().toLowerCase();
     const items: Array<{
       key: string;
@@ -515,7 +515,7 @@ export function CommandPalette({
     }
 
     return filterFuzzy(items, normalized, (item) => item.label, (item) => [item.subtitle]);
-  }, [appearance, publishedThemes, query]);
+  }, [appearance, mode, publishedThemes, query]);
 
   const executeItem = useCallback(
     (item: PaletteItem) => {

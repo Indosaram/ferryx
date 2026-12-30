@@ -41,6 +41,13 @@ import {
 } from "./paneTree";
 import { equalizeSplitRun } from "./splitEqualization";
 
+const normalizedLayoutStates = new WeakSet<LayoutState>();
+
+function markNormalized(state: LayoutState): LayoutState {
+  normalizedLayoutStates.add(state);
+  return state;
+}
+
 export type LayoutAction =
   | { type: "ADD_TAB"; tab: WorkspaceTab; sessionId?: string; activate?: boolean; view?: PaneView; leafId?: string }
   | { type: "CLOSE_TAB"; tabId: string; replacementTab?: WorkspaceTab }
@@ -274,6 +281,27 @@ export function layoutReducer(inputState: LayoutState, action: LayoutAction): La
       if (!state.tabs.some((tab) => tab.id === action.tabId)) return state;
       const group = findGroupContainingTab(state.tabGroups ?? {}, action.tabId);
       if (!group) return normalizeLayoutInternal({ ...state, activeTabId: action.tabId }, true);
+      if (normalizedLayoutStates.has(state)) {
+        if (
+          state.activeTabId === action.tabId &&
+          state.focusedGroupId === group.id &&
+          group.activeTabId === action.tabId
+        ) {
+          return state;
+        }
+        return markNormalized({
+          ...state,
+          activeTabId: action.tabId,
+          focusedGroupId: group.id,
+          tabGroups:
+            group.activeTabId === action.tabId
+              ? state.tabGroups
+              : {
+                  ...state.tabGroups,
+                  [group.id]: { ...group, activeTabId: action.tabId },
+                },
+        });
+      }
       return normalizeLayoutInternal(
         {
           ...state,
@@ -705,18 +733,45 @@ export function layoutReducer(inputState: LayoutState, action: LayoutAction): La
       if (content && content.kind !== "terminal") return state;
       const root = setLeafView(tabLayout.root, action.leafId, action.view);
       if (root === tabLayout.root) return state;
-      return {
+      const next: LayoutState = {
         ...state,
         layoutsByTabId: {
           ...state.layoutsByTabId,
           [action.tabId]: { ...tabLayout, root },
         },
       };
+      return normalizedLayoutStates.has(state) ? markNormalized(next) : next;
     }
     case "FOCUS_PANE": {
       const tabLayout = state.layoutsByTabId[action.tabId];
       if (!tabLayout || !collectLeafIds(tabLayout.root).includes(action.leafId)) return state;
       const group = findGroupContainingTab(state.tabGroups ?? {}, action.tabId);
+      if (group && normalizedLayoutStates.has(state)) {
+        if (
+          state.activeTabId === action.tabId &&
+          state.focusedGroupId === group.id &&
+          group.activeTabId === action.tabId &&
+          tabLayout.activeLeafId === action.leafId
+        ) {
+          return state;
+        }
+        return markNormalized({
+          ...state,
+          activeTabId: action.tabId,
+          focusedGroupId: group.id,
+          tabGroups:
+            group.activeTabId === action.tabId
+              ? state.tabGroups
+              : { ...state.tabGroups, [group.id]: { ...group, activeTabId: action.tabId } },
+          layoutsByTabId:
+            tabLayout.activeLeafId === action.leafId
+              ? state.layoutsByTabId
+              : {
+                  ...state.layoutsByTabId,
+                  [action.tabId]: { ...tabLayout, activeLeafId: action.leafId },
+                },
+        });
+      }
       return normalizeLayoutInternal(
         {
           ...state,
@@ -742,42 +797,42 @@ export function layoutReducer(inputState: LayoutState, action: LayoutAction): La
           ? applySeamRatio(tabLayout.root, action.seam, action.ratio)
           : setCollinearRatioAtPath(tabLayout.root, action.path, action.ratio);
       if (root === tabLayout.root) return state;
-      return normalizeLayoutInternal(
-        {
-          ...state,
-          layoutsByTabId: {
-            ...state.layoutsByTabId,
-            [action.tabId]: { ...tabLayout, root },
-          },
+      const next: LayoutState = {
+        ...state,
+        layoutsByTabId: {
+          ...state.layoutsByTabId,
+          [action.tabId]: { ...tabLayout, root },
         },
-        true,
-      );
+      };
+      if (normalizedLayoutStates.has(state)) return markNormalized(next);
+      return normalizeLayoutInternal(next, true);
     }
     case "EQUALIZE_PANE_RUN": {
       const tabLayout = state.layoutsByTabId[action.tabId];
       if (!tabLayout) return state;
       const root = equalizeSplitRun(tabLayout.root, action.path, (node): node is Extract<PaneNode, { type: "split" }> => node.type === "split");
       if (root === tabLayout.root) return state;
-      return normalizeLayoutInternal({
+      const next: LayoutState = {
         ...state,
         layoutsByTabId: { ...state.layoutsByTabId, [action.tabId]: { ...tabLayout, root } },
-      }, true);
+      };
+      if (normalizedLayoutStates.has(state)) return markNormalized(next);
+      return normalizeLayoutInternal(next, true);
     }
     case "SWAP_PANES": {
       const tabLayout = state.layoutsByTabId[action.tabId];
       if (!tabLayout) return state;
       const root = swapLeaves(tabLayout.root, action.sourceLeafId, action.targetLeafId);
       if (root === tabLayout.root) return state;
-      return normalizeLayoutInternal(
-        {
-          ...state,
-          layoutsByTabId: {
-            ...state.layoutsByTabId,
-            [action.tabId]: { ...tabLayout, root },
-          },
+      const next: LayoutState = {
+        ...state,
+        layoutsByTabId: {
+          ...state.layoutsByTabId,
+          [action.tabId]: { ...tabLayout, root },
         },
-        true,
-      );
+      };
+      if (normalizedLayoutStates.has(state)) return markNormalized(next);
+      return normalizeLayoutInternal(next, true);
     }
     case "TOGGLE_PANE_EXPANDED": {
       const tabLayout = state.layoutsByTabId[action.tabId];
@@ -927,9 +982,26 @@ export function toPaneContent(raw: unknown, fallbackSessionId = ""): PaneContent
       worktreeLabel?: string;
     };
     if (item.kind === "terminal") {
-      return createTerminalPaneContent(item.sessionId ?? fallbackSessionId);
+      if (typeof item.sessionId === "string") {
+        return raw as PaneContent;
+      }
+      return createTerminalPaneContent(fallbackSessionId);
     }
     if (item.kind === "browser") {
+      if (
+        item.browser &&
+        typeof item.browser === "object" &&
+        typeof item.browser.browserId === "string" &&
+        typeof item.browser.url === "string" &&
+        item.browserId === item.browser.browserId &&
+        item.url === item.browser.url &&
+        item.title === item.browser.title &&
+        item.loading === item.browser.loading &&
+        item.canGoBack === item.browser.canGoBack &&
+        item.canGoForward === item.browser.canGoForward
+      ) {
+        return raw as PaneContent;
+      }
       const browserState: BrowserPaneState = item.browser
         ? {
             browserId: item.browser.browserId ?? item.browserId ?? "",
@@ -966,6 +1038,17 @@ export function toPaneContent(raw: unknown, fallbackSessionId = ""): PaneContent
         customLabel?: string;
         remote?: import("../lib/filePreviewTypes").RemotePreviewOrigin;
       };
+      if (
+        typeof file.path === "string" &&
+        typeof file.backendSessionId === "string" &&
+        (file.line === null || typeof file.line === "number") &&
+        (file.col === null || typeof file.col === "number") &&
+        (file.workspaceId === null || typeof file.workspaceId === "string") &&
+        typeof file.previewId === "string" &&
+        (file.customLabel === undefined || typeof file.customLabel === "string")
+      ) {
+        return raw as PaneContent;
+      }
       return createFilePaneContent({
         path: file.path ?? "",
         backendSessionId: file.backendSessionId ?? "",
@@ -979,19 +1062,29 @@ export function toPaneContent(raw: unknown, fallbackSessionId = ""): PaneContent
     }
     if (item.kind === "remoteDesktop") {
       const hostId = (item as { hostId?: unknown }).hostId;
-      if (typeof hostId === "string" && hostId) return createRemoteDesktopPaneContent(hostId);
+      if (typeof hostId === "string" && hostId) return raw as PaneContent;
     }
     if (item.kind === "remoteBrowser") {
       const { hostId, browserId, title } = item as { hostId?: unknown; browserId?: unknown; title?: unknown };
       if (typeof hostId === "string" && hostId && typeof browserId === "string" && browserId) {
-        return createRemoteBrowserPaneContent(hostId, browserId, typeof title === "string" ? title : undefined);
+        if (title === undefined || typeof title === "string") return raw as PaneContent;
+        return createRemoteBrowserPaneContent(hostId, browserId, undefined);
       }
     }
-    if (item.kind === "mail") return createMailPaneContent();
+    if (item.kind === "mail") return raw as PaneContent;
     if (item.kind === "dag") {
-      const dagState: DagPaneState = (item as { dag?: DagPaneState }).dag
-        ? { runId: (item as { dag?: DagPaneState }).dag?.runId ?? (item as { runId?: string | null }).runId ?? null }
-        : { runId: (item as { runId?: string | null }).runId ?? null };
+      const dagItem = item as { dag?: DagPaneState; runId?: string | null };
+      if (
+        dagItem.dag &&
+        typeof dagItem.dag === "object" &&
+        (dagItem.dag.runId === null || typeof dagItem.dag.runId === "string") &&
+        dagItem.runId === dagItem.dag.runId
+      ) {
+        return raw as PaneContent;
+      }
+      const dagState: DagPaneState = dagItem.dag
+        ? { runId: dagItem.dag?.runId ?? dagItem.runId ?? null }
+        : { runId: dagItem.runId ?? null };
       return createDagPaneContent(dagState);
     }
   }
@@ -1154,7 +1247,9 @@ function retypeTabForContent(tab: WorkspaceTab, content: PaneContent | undefined
 }
 
 function normalizeLayoutInternal(state: LayoutState, force: boolean): LayoutState {
-  if (!force && isNormalizedLayoutState(state)) return state;
+  if (!force && (normalizedLayoutStates.has(state) || isNormalizedLayoutState(state))) {
+    return markNormalized(state);
+  }
 
   const dedupedTabs = dedupeTabs(state.tabs);
   if (dedupedTabs.length === 0) {
@@ -1166,9 +1261,9 @@ function normalizeLayoutInternal(state: LayoutState, force: boolean): LayoutStat
       state.focusedGroupId === null &&
       Object.keys(state.tabGroups ?? {}).length === 0
     ) {
-      return state;
+      return markNormalized(state);
     }
-    return {
+    return markNormalized({
       ...state,
       tabs: [],
       activeTabId: null,
@@ -1176,7 +1271,7 @@ function normalizeLayoutInternal(state: LayoutState, force: boolean): LayoutStat
       tabGroups: {},
       tabGroupLayout: null,
       focusedGroupId: null,
-    };
+    });
   }
 
   const validTabIds = new Set(dedupedTabs.map((tab) => tab.id));
@@ -1328,10 +1423,11 @@ function normalizeLayoutInternal(state: LayoutState, force: boolean): LayoutStat
   const activeTabId = focusedGroup?.activeTabId ?? dedupedTabs[0].id;
   const tabById = new Map(dedupedTabs.map((tab) => [tab.id, tab]));
   const flattenedIds = flattenTabIds(tabGroupLayout, groups);
+  const flattenedSet = new Set(flattenedIds);
   const tabs = flattenedIds.map((tabId) => tabById.get(tabId)).filter((tab): tab is WorkspaceTab => Boolean(tab));
-  for (const tab of dedupedTabs) if (!flattenedIds.includes(tab.id)) tabs.push(tab);
+  for (const tab of dedupedTabs) if (!flattenedSet.has(tab.id)) tabs.push(tab);
 
-  return {
+  return markNormalized({
     ...state,
     tabs,
     activeTabId,
@@ -1339,7 +1435,7 @@ function normalizeLayoutInternal(state: LayoutState, force: boolean): LayoutStat
     tabGroups: groups,
     tabGroupLayout,
     focusedGroupId,
-  };
+  });
 }
 
 function isNormalizedLayoutState(state: LayoutState): boolean {
@@ -1383,7 +1479,13 @@ function isNormalizedLayoutState(state: LayoutState): boolean {
     // A focus or zoom that names a removed leaf leaves the tab rendering an invisible pane.
     if (activeLeafId === null || !leaves.includes(activeLeafId)) return false;
     if (expandedLeafId !== null && (!leaves.includes(expandedLeafId) || leaves.length < 2)) return false;
-    return leaves.every((leafId) => Object.prototype.hasOwnProperty.call(layout.contentsByLeafId, leafId));
+    if (Object.keys(layout.sessionIdsByLeafId ?? {}).length !== leaves.length) return false;
+    if (Object.keys(layout.contentsByLeafId).length !== leaves.length) return false;
+    return leaves.every(
+      (leafId) =>
+        Object.prototype.hasOwnProperty.call(layout.sessionIdsByLeafId ?? {}, leafId) &&
+        Object.prototype.hasOwnProperty.call(layout.contentsByLeafId, leafId),
+    );
   });
 }
 

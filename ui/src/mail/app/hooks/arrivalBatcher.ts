@@ -71,3 +71,45 @@ export function createArrivalBatcher(
     },
   };
 }
+
+export interface ArrivalMuteCheckerApi {
+  listThreadEmails: (accountId: string, messageId: string) => Promise<readonly { message_id?: string | null }[]>;
+  filterMutedMessageIds: (accountId: string, messageIds: string[]) => Promise<string[]>;
+}
+
+/**
+ * Checks whether an arrival batch contains at least one unmuted message.
+ * Evaluates small sequential chunks (default 4) and exits immediately as soon as
+ * a single unmuted arrival is detected — turning a 2*N IPC storm on reconnect
+ * backfills into 2–8 IPCs.
+ */
+export async function hasUnmutedArrival(
+  batch: ArrivalBatch,
+  muteApi: ArrivalMuteCheckerApi,
+  chunkSize = 4,
+): Promise<boolean> {
+  if (batch.hasUnmatchable) return true;
+  const step = Math.max(1, chunkSize);
+  for (const [accountId, messageIds] of batch.byAccount) {
+    for (let i = 0; i < messageIds.length; i += step) {
+      const chunk = messageIds.slice(i, i + step);
+      const arrivalMuted = await Promise.all(
+        chunk.map(async (id) => {
+          const thread = await muteApi.listThreadEmails(accountId, id);
+          const threadIds = [
+            ...new Set([
+              id,
+              ...thread
+                .map((email) => email.message_id)
+                .filter((mid): mid is string => Boolean(mid)),
+            ]),
+          ];
+          const unmuted = await muteApi.filterMutedMessageIds(accountId, threadIds);
+          return unmuted.length < threadIds.length;
+        }),
+      );
+      if (arrivalMuted.some((muted) => !muted)) return true;
+    }
+  }
+  return false;
+}
