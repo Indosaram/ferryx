@@ -31,8 +31,9 @@ const ALERT_SWITCH_CACHE_TTL_MS: u64 = 1_000;
 static SWITCH_MONOTONIC_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 fn switch_now_ms() -> u64 {
-    // +1 so 0 is strictly reserved for "uncached".
-    (SWITCH_MONOTONIC_EPOCH.elapsed().as_millis() as u64).saturating_add(1)
+    // Start well above 0 so 0 is strictly reserved for "uncached" and backdating past
+    // ALERT_SWITCH_CACHE_TTL_MS in fresh test processes never clamps to 1.
+    (SWITCH_MONOTONIC_EPOCH.elapsed().as_millis() as u64).saturating_add(1_000_000)
 }
 
 /// The alert disable switch. It is read without a restart, caching the absent (`false`) state for
