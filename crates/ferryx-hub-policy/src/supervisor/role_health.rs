@@ -97,7 +97,7 @@ pub async fn role(pool: &SqlitePool, role: &str) -> Result<RoleHealth, sqlx::Err
     .await?;
     let last_error: Option<String> = if failures > 0 {
         sqlx::query_scalar(&format!(
-            "SELECT outcome FROM supervisor_model_calls
+            "SELECT coalesce(error, outcome) FROM supervisor_model_calls
               WHERE role = ? AND outcome <> 'ok' AND outcome NOT IN ('{ignored}')
               ORDER BY julianday(created_at) DESC, id DESC LIMIT 1"
         ))
