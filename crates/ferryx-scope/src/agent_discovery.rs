@@ -214,15 +214,12 @@ pub fn discover_agent_session(
     let entries = process_table_entries();
     let agent_pid = entries
         .as_deref()
-        .and_then(|entries| descendant_agent_pid(entries, root_pid, normalized));
+        .and_then(|index| descendant_agent_pid(index.entries(), root_pid, normalized));
     // A resumed grok, droid, cline, crush, kimi, copilot or gjc names its session in its own argv, which binds the id
     // to this pane's process. The open-file walk stays first because it follows a conversation the
     // agent switched to after launch, which the launch argv cannot.
     let resumed_id = |pid: u32| {
-        let (_, _, args) = entries
-            .as_deref()?
-            .iter()
-            .find(|(entry_pid, _, _)| *entry_pid == pid)?;
+        let args = entries.as_deref()?.args_of(pid)?;
         resume_id_from_args(normalized, args).map(|id| (id, DiscoverySource::LaunchArgv))
     };
     let live = |id: Option<String>| id.map(|id| (id, DiscoverySource::Live));
@@ -263,7 +260,7 @@ pub fn discover_agent_session(
 /// process table.
 pub fn prove_pane_owner(pty_pid: u32) -> ferryx_agent_detect::OwnerProof {
     match process_table_entries() {
-        Some(entries) => ferryx_agent_detect::owner_proof(&entries, pty_pid),
+        Some(index) => index.owner_proof(pty_pid),
         None => ferryx_agent_detect::OwnerProof::None,
     }
 }
@@ -285,16 +282,17 @@ fn process_table_entries_uncached() -> Option<Vec<(u32, u32, String)>> {
 /// process spawn plus a full table parse.
 const PROCESS_TABLE_CACHE_TTL: Duration = Duration::from_millis(500);
 
-type ProcessTable = Vec<(u32, u32, String)>;
-static PROCESS_TABLE_CACHE: Mutex<Option<(Instant, Arc<ProcessTable>)>> = Mutex::new(None);
+type ProcessTableIndex = ferryx_agent_detect::ProcessTreeIndex;
+static PROCESS_TABLE_CACHE: Mutex<Option<(Instant, Arc<ProcessTableIndex>)>> = Mutex::new(None);
 
-/// A shared, briefly cached process table. The returned `Arc` lets every caller in a burst share
-/// one sample without cloning the whole table.
-fn process_table_entries() -> Option<Arc<ProcessTable>> {
+/// A shared, briefly cached, pre-indexed process table. The returned `Arc` lets every caller in
+/// a burst share one sample and one `ProcessTreeIndex` without rebuilding hash maps per pane.
+fn process_table_entries() -> Option<Arc<ProcessTableIndex>> {
     // Tests assert on exact `ps` / PowerShell behavior (and mutate the environment between
     // cases), so they always take a fresh sample instead of inheriting a sibling test's table.
     if cfg!(any(test, feature = "test-support")) {
-        return process_table_entries_uncached().map(Arc::new);
+        return process_table_entries_uncached()
+            .map(|entries| Arc::new(ProcessTableIndex::from_entries(entries)));
     }
     // Scoped so the guard is released before the sample below re-locks it: `std::sync::Mutex` is
     // not reentrant, and a guard living across the refresh would deadlock the first caller.
@@ -304,21 +302,23 @@ fn process_table_entries() -> Option<Arc<ProcessTable>> {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard
             .as_ref()
-            .map(|(sampled_at, entries)| (*sampled_at, Arc::clone(entries)))
+            .map(|(sampled_at, index)| (*sampled_at, Arc::clone(index)))
     };
-    if let Some((sampled_at, entries)) = cached {
+    if let Some((sampled_at, index)) = cached {
         if sampled_at.elapsed() < PROCESS_TABLE_CACHE_TTL {
-            return Some(entries);
+            return Some(index);
         }
     }
-    let entries = Arc::new(process_table_entries_uncached()?);
+    let index = Arc::new(ProcessTableIndex::from_entries(
+        process_table_entries_uncached()?,
+    ));
     {
         let mut guard = PROCESS_TABLE_CACHE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = Some((Instant::now(), Arc::clone(&entries)));
+        *guard = Some((Instant::now(), Arc::clone(&index)));
     }
-    Some(entries)
+    Some(index)
 }
 
 // Only the unix arm reads `ps`, so this parser is unix-only outside tests.
@@ -545,7 +545,7 @@ pub fn ids_learned_after_launch(panes: &[(u32, String, String)]) -> Vec<bool> {
         .map(|(root_pid, agent, id)| {
             entries
                 .as_deref()
-                .is_some_and(|entries| learned_after_launch(entries, *root_pid, agent, id))
+                .is_some_and(|index| learned_after_launch(index.entries(), *root_pid, agent, id))
         })
         .collect()
 }
@@ -730,7 +730,7 @@ fn omo_conversation_owner_by_open_files(
     sessions: &[(String, u32)],
 ) -> Option<String> {
     let entries = process_table_entries()?;
-    let owner_by_pid = session_by_descendant_pid(&entries, sessions);
+    let owner_by_pid = session_by_descendant_pid(entries.entries(), sessions);
     if owner_by_pid.is_empty() {
         return None;
     }

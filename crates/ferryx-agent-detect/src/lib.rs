@@ -16,7 +16,7 @@ pub use manifest::{
     RuleState,
 };
 pub use matcher::{CompiledMatcherNode, MatcherError, MatcherNode};
-pub use owner::{classify_agent_process, owner_proof, Classified, OwnerProof};
+pub use owner::{classify_agent_process, owner_proof, Classified, OwnerProof, ProcessTreeIndex};
 pub use region::{Region, RegionError, RegionView, ScreenInput};
 
 /// Identities a shared runtime reports for itself rather than for the agent running on top of it.
