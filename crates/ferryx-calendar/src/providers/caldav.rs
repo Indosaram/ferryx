@@ -578,12 +578,33 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_cache_reuses_collections_and_invalidates_on_404() {
-        let http = Arc::new(discovering().on(
-            "REPORT",
-            "https://caldav.example.com/123/calendars/work/",
-            404,
-            "not found",
-        ));
+        let http = Arc::new(
+            discovering()
+                .once(
+                    "PROPFIND",
+                    BASE,
+                    207,
+                    include_str!("../../tests/fixtures/caldav_principal.xml"),
+                )
+                .once(
+                    "PROPFIND",
+                    "https://caldav.example.com/123/principal/",
+                    207,
+                    include_str!("../../tests/fixtures/caldav_home.xml"),
+                )
+                .once(
+                    "PROPFIND",
+                    "https://caldav.example.com/123/calendars/",
+                    207,
+                    include_str!("../../tests/fixtures/caldav_calendars.xml"),
+                )
+                .on(
+                    "REPORT",
+                    "https://caldav.example.com/123/calendars/work/",
+                    404,
+                    "not found",
+                ),
+        );
         let store = secrets();
         store
             .store(&secret_account("caldav-cache-test"), b"app-specific-pw")
