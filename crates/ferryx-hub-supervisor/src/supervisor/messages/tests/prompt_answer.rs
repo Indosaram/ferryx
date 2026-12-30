@@ -239,6 +239,46 @@ async fn one_typed_in_the_app_or_on_the_phone_answers_the_open_question() {
     );
 }
 
+/// A channel message held by an open question its sender cannot answer is told once that a
+/// question is open and who can answer it, never what it asks. The old notice told a member to
+/// answer with an option's number, which it could not do.
+#[tokio::test]
+async fn a_message_held_by_a_question_its_sender_cannot_answer_says_who_can() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route
+        .submit(owner_in(in_channel("C1"), "o1", "ask me"))
+        .await
+        .unwrap();
+    route.tick().await.unwrap();
+    open(&rig, &route, "o1", question("p1", false)).await;
+    route.tick().await.unwrap();
+    route
+        .submit(from(
+            SenderIn::Person(MEMBER.to_owned()),
+            "m1",
+            "what is the weather",
+            in_channel("C1"),
+        ))
+        .await
+        .unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "m1").await, MessageState::Accepted);
+    assert!(answers(&rig).is_empty());
+    let owner_only = crate::locale::text("소유자만 답할 수 있습니다", "only the owner can answer it");
+    let told: Vec<String> = outbox(&rig.pool)
+        .await
+        .into_iter()
+        .map(|(_, text)| text)
+        .filter(|text| text.contains(&owner_only))
+        .collect();
+    assert_eq!(told.len(), 1, "{:?}", outbox(&rig.pool).await);
+    assert!(
+        !told[0].contains("ALPHA") && !told[0].contains("Which option"),
+        "{told:?}"
+    );
+}
+
 /// M4: a member's words never answer a question of the owner's turn in a shared channel; the
 /// member is told, and the words stay a message.
 #[tokio::test]

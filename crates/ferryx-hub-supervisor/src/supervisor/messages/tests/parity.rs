@@ -208,6 +208,108 @@ async fn an_owner_messenger_message_holds_an_obligation_answered_once() {
     );
 }
 
+/// The holding lines of one request, each check of the timer let through by the test.
+#[derive(Default)]
+struct Lines {
+    texts: std::sync::Mutex<Vec<String>>,
+    checks: std::sync::atomic::AtomicUsize,
+    parked: tokio::sync::Notify,
+    go: tokio::sync::Semaphore,
+}
+
+#[async_trait::async_trait]
+impl crate::supervisor::obligations::ObligationNotifier for Lines {
+    async fn send_holding(
+        &self,
+        _ob: &crate::supervisor::obligations::Obligation,
+        text: &str,
+    ) -> crate::error::Result<bool> {
+        self.texts.lock().unwrap().push(text.to_owned());
+        Ok(true)
+    }
+
+    async fn wait_for(&self, _duration: Duration) {
+        self.checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.parked.notify_one();
+        self.go.acquire().await.unwrap().forget();
+    }
+}
+
+impl Lines {
+    /// Lets the timer check once and returns when it waits for the next check.
+    async fn check(&self) {
+        let before = self.checks.load(std::sync::atomic::Ordering::SeqCst);
+        self.go.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.checks.load(std::sync::atomic::Ordering::SeqCst) <= before {
+                self.parked.notified().await;
+            }
+        })
+        .await
+        .expect("the timer checked and waits again");
+    }
+
+    fn texts(&self) -> Vec<String> {
+        self.texts.lock().unwrap().clone()
+    }
+}
+
+/// R10: while the owner's messenger message is not typed, its holding line says why in the app's
+/// words (the agent starting, a screen it does not recognise), once per reason; "still thinking"
+/// only once it is typed. The old line said "still thinking" every minute whatever held it.
+#[tokio::test]
+async fn a_holding_line_says_why_the_message_is_not_typed_once_per_reason() {
+    use crate::supervisor::obligations::run_obligation_timer;
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    rig.host.state().answers.push_back(Handover::Queued {
+        reason: "AGENT_BOOTING".to_owned(),
+    });
+    route
+        .submit(in_thread_from(OWNER, "o1", "check the deploy"))
+        .await
+        .unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "o1").await, MessageState::Handed);
+    let id: i64 = sqlx::query_scalar(
+        "SELECT id FROM owner_answer_obligations WHERE source_message_id = 'o1'",
+    )
+    .fetch_one(&rig.pool)
+    .await
+    .unwrap();
+    let lines = Arc::new(Lines::default());
+    let timer = tokio::spawn(run_obligation_timer(rig.pool.clone(), id, lines.clone()));
+    lines.check().await;
+    // The app's words for AGENT_BOOTING and SCREEN_UNRECOGNIZED (ui/src/lib/queueReasons.json).
+    let told = lines.texts();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("The agent is starting"), "{told:?}");
+    lines.check().await;
+    assert_eq!(lines.texts().len(), 1, "the same reason is told once");
+
+    rig.host.state().queue.get_mut("o1").unwrap().1 = Handover::Queued {
+        reason: "SCREEN_UNRECOGNIZED".to_owned(),
+    };
+    route.tick().await.unwrap();
+    lines.check().await;
+    let told = lines.texts();
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[1].contains("Open the pane and look"), "{told:?}");
+
+    rig.host.type_queued("o1");
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "o1").await, MessageState::Typed);
+    lines.go.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(10), timer)
+        .await
+        .expect("the third line ends the holding lines")
+        .unwrap()
+        .unwrap();
+    let told = lines.texts();
+    assert_eq!(told.len(), 3, "{told:?}");
+    assert!(told[2].starts_with("Still thinking"), "{told:?}");
+}
+
 async fn drop_obligation(pool: &SqlitePool, source: &str) {
     sqlx::query("DELETE FROM owner_answer_obligations WHERE source_message_id = ?")
         .bind(source)
