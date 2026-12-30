@@ -565,7 +565,7 @@ pub fn encode_nv12_screenshot_with_options(
     };
 
     let (src_w, src_h) = match crop_applied {
-        Some(c) => (c.width, c.height),
+        Some(ref c) => (c.width, c.height),
         None => (width, height),
     };
     let (out_w, out_h) = if let Some(max_edge) = options.max_edge.filter(|edge| *edge > 0) {
@@ -584,14 +584,16 @@ pub fn encode_nv12_screenshot_with_options(
         (src_w, src_h)
     };
 
-    let rgb = nv12_crop_scale_to_rgb(width, height, nv12_buf, crop_applied, out_w, out_h)
+    let rgb = nv12_crop_scale_to_rgb(width, height, nv12_buf, crop_applied.clone(), out_w, out_h)
         .ok_or_else(|| "invalid nv12 buffer size or zero dimensions".to_string())?;
     let mut img = image::RgbImage::from_raw(out_w, out_h, rgb)
         .ok_or_else(|| "failed to construct RGB image buffer".to_string())?;
 
     if options.include_cursor {
         if let Some(overlay) = cursor_overlay {
-            if let Some(mapped) = remap_cursor_for_crop(overlay, width, height, crop_applied) {
+            if let Some(mapped) =
+                remap_cursor_for_crop(overlay, width, height, crop_applied.clone())
+            {
                 composite_cursor_rgba(&mut img, &mapped);
             }
         }
