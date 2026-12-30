@@ -252,6 +252,41 @@ pub async fn set_cookie(
     Ok(())
 }
 
+/// Maximum cookies sent in one `Network.setCookies` CDP batch call.
+const SET_COOKIES_BATCH_SIZE: usize = 256;
+
+/// Sets many cookies in the tab's profile via batched `Network.setCookies` calls (chunks of
+/// [`SET_COOKIES_BATCH_SIZE`]), falling back to individual `Network.setCookie` calls for a chunk
+/// if the batch call fails so valid cookies still restore and malformed ones keep exact errors.
+pub async fn set_cookies(
+    browser_id: &str,
+    cookies: &[crate::browser::PersistedCookie],
+    url: &str,
+) -> Result<(), BrowserError> {
+    if cookies.is_empty() {
+        return Ok(());
+    }
+    for chunk in cookies.chunks(SET_COOKIES_BATCH_SIZE) {
+        let params: Vec<Value> = chunk
+            .iter()
+            .map(|cookie| set_cookie_params(cookie, url))
+            .collect();
+        if call(
+            browser_id,
+            "Network.setCookies",
+            json!({ "cookies": params }),
+        )
+        .await
+        .is_err()
+        {
+            for cookie in chunk {
+                set_cookie(browser_id, cookie, url).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Deletes the cookie `name` that `url` would receive (narrowed by domain and path when given).
 pub async fn delete_cookie(
     browser_id: &str,
@@ -275,25 +310,94 @@ pub async fn delete_cookie(
 /// Records the page's console into `window.__FERRYX_BROWSER_CONSOLE__`, the ring the system
 /// webview's guest bridge keeps, so the same drain script reads both engines. It wraps the
 /// console only: Chromium keeps showing page dialogs itself.
+///
+/// Arguments are serialized with bounded depth/width/length (`MAX_ENTRY_CHARS = 4096`) and the
+/// ring enforces a `MAX_RING_CHARS = 2 MiB` memory cap so noisy SPAs logging huge objects cannot
+/// stall the page or exceed `MAX_RESPONSE_BYTES` when drained.
 const CONSOLE_CAPTURE_SCRIPT: &str = r#"(() => {
   if (window.__ferryxConsoleCapture) return;
   Object.defineProperty(window, '__ferryxConsoleCapture', { value: true });
+  const MAX_ENTRIES = 500;
+  const MAX_ENTRY_CHARS = 4096;
+  const MAX_RING_CHARS = 2 * 1024 * 1024;
+  const MAX_DEPTH = 4;
+  const MAX_PROPS = 30;
+  const MAX_ARRAY_ITEMS = 20;
+  const TRUNC = '...[truncated]';
   const ring = (window.__FERRYX_BROWSER_CONSOLE__ = window.__FERRYX_BROWSER_CONSOLE__ || []);
+  let ringChars = 0;
+  for (let i = 0; i < ring.length; i++) {
+    ringChars += ring[i] && ring[i].text ? String(ring[i].text).length : 0;
+  }
+  const clip = (s) => (s.length > MAX_ENTRY_CHARS ? s.slice(0, MAX_ENTRY_CHARS) + TRUNC : s);
   const push = (level, text) => {
-    while (ring.length >= 500) ring.shift();
-    ring.push({ level: String(level), text: String(text), atMs: Date.now() });
+    const safeText = clip(String(text));
+    while (ring.length > 0 && (ring.length >= MAX_ENTRIES || ringChars + safeText.length > MAX_RING_CHARS)) {
+      const removed = ring.shift();
+      ringChars -= removed && removed.text ? String(removed.text).length : 0;
+      if (ringChars < 0) ringChars = 0;
+    }
+    ring.push({ level: String(level), text: safeText, atMs: Date.now() });
+    ringChars += safeText.length;
+  };
+  const showBounded = (val, depth, seen) => {
+    if (val === null) return 'null';
+    if (val === undefined) return 'undefined';
+    const t = typeof val;
+    if (t === 'string') return depth === 0 ? clip(val) : JSON.stringify(clip(val));
+    if (t !== 'object') return String(val);
+    if (seen.has(val)) return '"[Circular]"';
+    if (depth >= MAX_DEPTH) return Array.isArray(val) ? `"[Array(${val.length})]"` : '"[Object]"';
+    seen.add(val);
+    try {
+      if (Array.isArray(val)) {
+        const len = Math.min(val.length, MAX_ARRAY_ITEMS);
+        const parts = [];
+        let approx = 2;
+        for (let i = 0; i < len; i++) {
+          const item = showBounded(val[i], depth + 1, seen);
+          parts.push(item);
+          approx += item.length + 1;
+          if (approx > MAX_ENTRY_CHARS) return '[' + parts.join(',') + ',' + TRUNC + ']';
+        }
+        if (val.length > MAX_ARRAY_ITEMS) parts.push(`"...+${val.length - MAX_ARRAY_ITEMS} more"`);
+        return '[' + parts.join(',') + ']';
+      }
+      const keys = Object.keys(val);
+      const len = Math.min(keys.length, MAX_PROPS);
+      const parts = [];
+      let approx = 2;
+      for (let i = 0; i < len; i++) {
+        const k = keys[i];
+        let v;
+        try { v = showBounded(val[k], depth + 1, seen); } catch (_) { v = '"[Throws]"'; }
+        const pair = JSON.stringify(k) + ':' + v;
+        parts.push(pair);
+        approx += pair.length + 1;
+        if (approx > MAX_ENTRY_CHARS) return '{' + parts.join(',') + ',' + TRUNC + '}';
+      }
+      if (keys.length > MAX_PROPS) parts.push(`"...":"+${keys.length - MAX_PROPS} more"`);
+      return '{' + parts.join(',') + '}';
+    } finally {
+      seen.delete(val);
+    }
   };
   const show = (arg) => {
-    if (arg === null) return 'null';
-    if (arg === undefined) return 'undefined';
-    if (typeof arg === 'object') { try { return JSON.stringify(arg); } catch (_) { return String(arg); } }
-    return String(arg);
+    try { return showBounded(arg, 0, new WeakSet()); } catch (_) { return clip(String(arg)); }
   };
   ['log', 'info', 'warn', 'error'].forEach((level) => {
     const original = console[level];
     if (typeof original !== 'function') return;
     console[level] = function (...args) {
-      try { push(level, args.map(show).join(' ')); } catch (_) {}
+      try {
+        let out = '';
+        for (let i = 0; i < args.length; i++) {
+          if (i > 0) out += ' ';
+          out += show(args[i]);
+          if (out.length > MAX_ENTRY_CHARS) { out = out.slice(0, MAX_ENTRY_CHARS) + TRUNC; break; }
+        }
+        push(level, out);
+      } catch (_) {}
       return original.apply(this, args);
     };
   });
@@ -2322,6 +2426,96 @@ mod tests {
         assert!(
             !ARM_BACKOFF.lock().contains_key(&cdp.tab),
             "a success clears the backoff"
+        );
+    }
+
+    fn sample_cookie(i: usize) -> crate::browser::PersistedCookie {
+        crate::browser::PersistedCookie {
+            name: format!("c{i}"),
+            value: format!("v{i}"),
+            domain: Some("example.test".into()),
+            path: Some("/".into()),
+            expires_unix: None,
+            secure: true,
+            http_only: true,
+            same_site: Some("lax".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn set_cookies_batches_in_chunks_of_256() {
+        let cdp = FakeCdp::start("set-cookies-batch", |method, _| match method {
+            "Network.setCookies" => Reply::Ok(json!({})),
+            other => Reply::Fail(Box::leak(
+                format!("unexpected method {other}").into_boxed_str(),
+            )),
+        });
+        assert!(set_cookies(&cdp.tab, &[], "https://example.test/")
+            .await
+            .is_ok());
+        assert!(cdp.methods().is_empty(), "empty slice sends no RPC");
+
+        let cookies: Vec<_> = (0..300).map(sample_cookie).collect();
+        set_cookies(&cdp.tab, &cookies, "https://example.test/")
+            .await
+            .expect("batched cookies");
+        let methods = cdp.methods();
+        assert_eq!(methods.len(), 2, "300 cookies split into 256 + 44 chunks");
+        assert!(methods.iter().all(|m| m == "Network.setCookies"));
+    }
+
+    #[tokio::test]
+    async fn set_cookies_falls_back_to_per_cookie_when_batch_fails() {
+        let cdp = FakeCdp::start("set-cookies-fallback", |method, params| match method {
+            "Network.setCookies" => Reply::Fail("malformed cookie in batch"),
+            "Network.setCookie" => {
+                if params.get("name").and_then(Value::as_str) == Some("c1") {
+                    Reply::Ok(json!({ "success": false }))
+                } else {
+                    Reply::Ok(json!({ "success": true }))
+                }
+            }
+            _ => Reply::Ok(json!({})),
+        });
+        let cookies: Vec<_> = (0..3).map(sample_cookie).collect();
+        let err = set_cookies(&cdp.tab, &cookies, "https://example.test/")
+            .await
+            .expect_err("malformed cookie surfaces exact error");
+        assert!(
+            matches!(err, BrowserError::AutomationFailed(ref msg) if msg.contains("'c1'")),
+            "unexpected error: {err:?}"
+        );
+        let methods = cdp.methods();
+        assert_eq!(methods[0], "Network.setCookies");
+        assert_eq!(methods[1], "Network.setCookie");
+        assert_eq!(methods[2], "Network.setCookie");
+    }
+
+    #[test]
+    fn console_capture_script_bounds_entry_and_ring_size() {
+        assert!(CONSOLE_CAPTURE_SCRIPT.contains("MAX_ENTRY_CHARS = 4096"));
+        assert!(CONSOLE_CAPTURE_SCRIPT.contains("MAX_RING_CHARS = 2 * 1024 * 1024"));
+        assert!(CONSOLE_CAPTURE_SCRIPT.contains("MAX_DEPTH = 4"));
+        assert!(CONSOLE_CAPTURE_SCRIPT.contains("MAX_PROPS = 30"));
+        assert!(CONSOLE_CAPTURE_SCRIPT.contains("MAX_ARRAY_ITEMS = 20"));
+        assert!(CONSOLE_CAPTURE_SCRIPT.contains("[Circular]"));
+        assert!(CONSOLE_CAPTURE_SCRIPT.contains("...[truncated]"));
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_set_cookies_batched() {
+        let cdp = FakeCdp::start("bench-set-cookies", |_, _| Reply::Ok(json!({})));
+        let cookies: Vec<_> = (0..500).map(sample_cookie).collect();
+        let start = std::time::Instant::now();
+        set_cookies(&cdp.tab, &cookies, "https://example.test/")
+            .await
+            .expect("bench cookies");
+        let elapsed = start.elapsed();
+        println!(
+            "10WH_BENCH set_cookies_batched count=500 rpcs={} elapsed_ms={:.3}",
+            cdp.methods().len(),
+            elapsed.as_secs_f64() * 1000.0
         );
     }
 }
