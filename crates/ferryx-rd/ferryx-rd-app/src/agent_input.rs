@@ -196,29 +196,14 @@ pub fn nv12_to_rgb(width: u32, height: u32, nv12_buf: &[u8]) -> Option<Vec<u8>> 
         return None;
     }
 
-    let mut rgb = Vec::with_capacity(luma.checked_mul(3)?);
-    let uv_plane_start = w * h;
-
-    for y in 0..h {
-        let y_row_start = y * w;
-        let uv_row_start = uv_plane_start + (y / 2) * w;
-        for x in 0..w {
-            let y_val = nv12_buf[y_row_start + x] as f32;
-            let uv_offset = uv_row_start + (x / 2) * 2;
-            let u_val = nv12_buf[uv_offset] as f32 - 128.0;
-            let v_val = nv12_buf[uv_offset + 1] as f32 - 128.0;
-
-            let r = (y_val + 1.5748 * v_val).clamp(0.0, 255.0) as u8;
-            let g = (y_val - 0.1873 * u_val - 0.4681 * v_val).clamp(0.0, 255.0) as u8;
-            let b = (y_val + 1.8556 * u_val).clamp(0.0, 255.0) as u8;
-
-            rgb.push(r);
-            rgb.push(g);
-            rgb.push(b);
-        }
-    }
-
-    Some(rgb)
+    crate::frame_jpeg::nv12_planes_to_rgb(
+        width,
+        height,
+        &nv12_buf[..luma],
+        w,
+        &nv12_buf[luma..expected_len],
+        w,
+    )
 }
 
 pub fn encode_nv12_screenshot(

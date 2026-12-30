@@ -1594,11 +1594,128 @@ struct DecodeContext {
 }
 
 enum Presented {
-    /// Drawn natively or sent as JPEG.
+    /// Drawn natively on the `wgpu` surface.
     Yes,
-    /// JPEG pacing skipped this picture.
-    Skipped,
     ChannelClosed,
+}
+
+/// 1-slot latest-frame-wins handoff between `decode_loop` and the asynchronous Canvas2D
+/// JPEG encoder worker. Overwriting the slot drops any unstarted stale frame so `decode_loop`
+/// never stalls on CPU JPEG encoding and never triggers `FrameQueue` overload IDR storms.
+struct LatestSlot<T> {
+    state: std::sync::Mutex<(Option<T>, bool)>,
+    ready: std::sync::Condvar,
+}
+
+impl<T> LatestSlot<T> {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new((None, false)),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Stores `item`, replacing any unconsumed prior item. Returns `true` when an older
+    /// unstarted item was replaced, or `false` when the slot was empty or already closed.
+    fn push(&self, item: T) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.1 {
+            return false;
+        }
+        let replaced = guard.0.replace(item).is_some();
+        self.ready.notify_one();
+        replaced
+    }
+
+    /// Blocks until an item is available or the slot is closed.
+    fn take(&self) -> Option<T> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(item) = guard.0.take() {
+                return Some(item);
+            }
+            if guard.1 {
+                return None;
+            }
+            guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Marks the slot closed, drops any pending frame, and wakes waiting workers.
+    fn close(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = None;
+        guard.1 = true;
+        self.ready.notify_all();
+    }
+}
+
+struct JpegEncodeJob {
+    frame_id: u32,
+    picture: DecodedVideoFrame,
+    decode_us: u64,
+    received: Instant,
+    present_started: Instant,
+}
+
+fn spawn_jpeg_worker(
+    session: Arc<ClientSession>,
+    frames: Channel<Response>,
+    shared: ViewerShared,
+    signals: Arc<PipelineSignals>,
+) -> Option<(Arc<LatestSlot<JpegEncodeJob>>, std::thread::JoinHandle<()>)> {
+    let slot = Arc::new(LatestSlot::<JpegEncodeJob>::new());
+    let worker_slot = Arc::clone(&slot);
+    match std::thread::Builder::new()
+        .name("ferryx-rd-jpeg".to_owned())
+        .spawn(move || {
+            let mut last_jpeg: Option<Instant> = None;
+            while let Some(job) = worker_slot.take() {
+                if signals.viewer_closed.load(Ordering::SeqCst) {
+                    break;
+                }
+                // JPEG pacing follows the window's live refresh rate.
+                let jpeg_interval = Duration::from_secs(1) / shared.present_fps();
+                if last_jpeg.is_some_and(|at| at.elapsed() < jpeg_interval) {
+                    continue;
+                }
+                let quality = shared.jpeg_quality.load(Ordering::Relaxed).clamp(30, 95) as u8;
+                match ferryx_rd_app::nv12_frame_to_jpeg(&job.picture.frame, quality) {
+                    Ok(jpeg) => {
+                        let message = wire::encode_video_message(
+                            job.picture.frame.width,
+                            job.picture.frame.height,
+                            u64::from(job.frame_id),
+                            &jpeg,
+                        );
+                        if frames.send(Response::new(message)).is_err() {
+                            signals.viewer_closed.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        let now = Instant::now();
+                        last_jpeg = Some(now);
+                        shared.telemetry.lock().record_frame_at(
+                            job.decode_us,
+                            micros(now.saturating_duration_since(job.present_started)),
+                            micros(now.saturating_duration_since(job.received)),
+                            job.picture.frame.width,
+                            job.picture.frame.height,
+                            now,
+                        );
+                        let _ = session.frame_presented(job.frame_id);
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "remote desktop jpeg encode failed");
+                    }
+                }
+            }
+        }) {
+        Ok(handle) => Some((slot, handle)),
+        Err(error) => {
+            tracing::warn!(%error, "failed to spawn remote desktop jpeg worker thread");
+            None
+        }
+    }
 }
 
 enum NativeOutcome {
@@ -1653,9 +1770,13 @@ fn decode_loop(context: DecodeContext) {
     let mut reported_backend: Option<(CodecKind, HardwareAcceleration)> = None;
     let mut announced_ready = false;
     let mut native_backend = false;
-    let mut last_jpeg: Option<Instant> = None;
+    let mut jpeg_worker: Option<(Arc<LatestSlot<JpegEncodeJob>>, std::thread::JoinHandle<()>)> =
+        None;
 
     while let Some((queue, (frame, received))) = shared.frame_queue.next_frame() {
+        if signals.viewer_closed.load(Ordering::SeqCst) {
+            break;
+        }
         if signals.reset_decoder.swap(false, Ordering::SeqCst)
             || shared.retry_renderer.swap(false, Ordering::SeqCst)
         {
@@ -1762,37 +1883,8 @@ fn decode_loop(context: DecodeContext) {
             // This frame goes to the canvas, so the older picture must not follow it.
             shared.last_picture.lock().take();
         }
-        let presented = presented.unwrap_or_else(|| {
-            // JPEG pacing follows the window's live refresh rate.
-            let jpeg_interval = Duration::from_secs(1) / shared.present_fps();
-            if last_jpeg.is_some_and(|at| at.elapsed() < jpeg_interval) {
-                return Presented::Skipped;
-            }
-            match ferryx_rd_app::nv12_frame_to_jpeg(
-                &picture.frame,
-                shared.jpeg_quality.load(Ordering::Relaxed).clamp(30, 95) as u8,
-            ) {
-                Ok(jpeg) => {
-                    let message = wire::encode_video_message(
-                        picture.frame.width,
-                        picture.frame.height,
-                        u64::from(frame.header.frame_id),
-                        &jpeg,
-                    );
-                    if frames.send(Response::new(message)).is_err() {
-                        return Presented::ChannelClosed;
-                    }
-                    last_jpeg = Some(Instant::now());
-                    Presented::Yes
-                }
-                Err(error) => {
-                    tracing::debug!(%error, "remote desktop jpeg encode failed");
-                    Presented::Skipped
-                }
-            }
-        });
         match presented {
-            Presented::Yes => {
+            Some(Presented::Yes) => {
                 let now = Instant::now();
                 shared.telemetry.lock().record_frame_at(
                     decode_us,
@@ -1803,20 +1895,47 @@ fn decode_loop(context: DecodeContext) {
                     now,
                 );
                 let _ = session.frame_presented(frame.header.frame_id);
+                #[cfg(not(target_os = "macos"))]
+                if native_backend {
+                    *shared.last_picture.lock() = Some((frame.header.frame_id, picture));
+                    // The canvas took over during this frame and found only the one before.
+                    if shared.canvas_presentation.load(Ordering::SeqCst) {
+                        shared.send_last_picture(&frames);
+                    }
+                }
             }
-            Presented::Skipped => {}
-            Presented::ChannelClosed => {
+            Some(Presented::ChannelClosed) => {
                 signals.viewer_closed.store(true, Ordering::SeqCst);
                 break;
             }
-        }
-        #[cfg(not(target_os = "macos"))]
-        if native_backend {
-            *shared.last_picture.lock() = Some((frame.header.frame_id, picture));
-            // The canvas took over during this frame and found only the one before.
-            if shared.canvas_presentation.load(Ordering::SeqCst) {
-                shared.send_last_picture(&frames);
+            None => {
+                if signals.viewer_closed.load(Ordering::SeqCst) {
+                    break;
+                }
+                if jpeg_worker.is_none() {
+                    jpeg_worker = spawn_jpeg_worker(
+                        Arc::clone(&session),
+                        frames.clone(),
+                        shared.clone(),
+                        Arc::clone(&signals),
+                    );
+                }
+                if let Some((slot, _)) = &jpeg_worker {
+                    slot.push(JpegEncodeJob {
+                        frame_id: frame.header.frame_id,
+                        picture,
+                        decode_us,
+                        received,
+                        present_started,
+                    });
+                }
             }
+        }
+    }
+    if let Some((slot, handle)) = jpeg_worker.take() {
+        slot.close();
+        if handle.join().is_err() {
+            tracing::warn!("remote desktop jpeg worker thread panicked");
         }
     }
 }
@@ -2317,5 +2436,39 @@ mod tests {
             format_host_capture_error("encoder timeout"),
             "Host screen capture failed: encoder timeout"
         );
+    }
+
+    #[test]
+    fn jpeg_latest_slot_drops_stale_frames_and_keeps_newest() {
+        let slot = LatestSlot::<u32>::new();
+        assert!(!slot.push(1));
+        assert!(slot.push(2));
+        assert!(slot.push(3));
+        assert!(slot.push(4));
+        assert_eq!(slot.take(), Some(4));
+
+        assert!(!slot.push(5));
+        assert_eq!(slot.take(), Some(5));
+    }
+
+    #[test]
+    fn jpeg_latest_slot_shuts_down_blocked_worker_on_close() {
+        let slot = Arc::new(LatestSlot::<u32>::new());
+        let worker_slot = Arc::clone(&slot);
+        let worker = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            while let Some(v) = worker_slot.take() {
+                seen.push(v);
+            }
+            seen
+        });
+        slot.push(10);
+        // Yield briefly so the worker consumes 10, then close while blocked on take().
+        std::thread::sleep(Duration::from_millis(10));
+        slot.close();
+        let seen = worker.join().expect("worker joined cleanly");
+        assert!(seen.is_empty() || seen == vec![10]);
+        assert!(!slot.push(99));
+        assert_eq!(slot.take(), None);
     }
 }
