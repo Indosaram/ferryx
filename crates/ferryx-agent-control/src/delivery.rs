@@ -463,6 +463,30 @@ pub enum Rederived {
     Unreadable,
 }
 
+/// What the pane's screen reads at a re-derivation with no transcript to judge by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenRead {
+    /// The screen classifier reads the agent idle and no prompt or dialog is open.
+    Idle,
+    /// The classifier reads it working (a spinner, a static tool line, a silent command).
+    Busy,
+    /// A question, approval or other dialog is open.
+    Prompt,
+    /// The screen cannot be read, or reads as nothing known.
+    Unknown,
+}
+
+/// The re-derivation's decision when the transcript cannot be read: only a screen that
+/// positively reads idle lets text in; a busy screen or an open prompt holds, quiet or not; an
+/// unknown screen leaves nothing to judge by.
+pub fn rederive_by_screen(read: ScreenRead) -> Rederived {
+    match read {
+        ScreenRead::Idle => Rederived::Ready,
+        ScreenRead::Busy | ScreenRead::Prompt => Rederived::Held,
+        ScreenRead::Unknown => Rederived::Unreadable,
+    }
+}
+
 /// How long until `session_id` has read busy (or held a prompt) for [`REDERIVE_BOUND`]: its
 /// newest uncovered input and, when it reports working or a prompt, that report both that old.
 /// `None` when nothing was read.
