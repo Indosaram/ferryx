@@ -783,6 +783,10 @@ struct WorkerState {
     last_state: HashMap<String, AgentControlState>,
     /// Per-session drain step, so one pane never has two rows in flight.
     steps: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// Cached earliest scheduled `AtMs` deadline (epoch ms) from the last queue snapshot.
+    next_timer_ms: Option<u64>,
+    /// Whether `next_timer_ms` must be refreshed from disk before arming the sleep timer.
+    timer_dirty: bool,
 }
 
 /// The event-driven drain of one daemon's send queue.
@@ -794,6 +798,8 @@ pub struct SendQueueWorker {
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     wake: Notify,
     state: Mutex<WorkerState>,
+    #[cfg(test)]
+    rows_reads: std::sync::atomic::AtomicUsize,
 }
 
 /// When a row should be looked at again, if a timer is what makes it due.
@@ -819,7 +825,12 @@ impl SendQueueWorker {
             dispatcher,
             clock,
             wake: Notify::new(),
-            state: Mutex::new(WorkerState::default()),
+            state: Mutex::new(WorkerState {
+                timer_dirty: true,
+                ..WorkerState::default()
+            }),
+            #[cfg(test)]
+            rows_reads: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -916,11 +927,33 @@ impl SendQueueWorker {
             .map_err(|_| SendQueueError::WorkerFailed)?
     }
 
+    async fn read_rows(&self) -> std::result::Result<Vec<QueuedSend>, SendQueueError> {
+        #[cfg(test)]
+        self.rows_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.blocking(|queue| queue.rows()).await
+    }
+
+    fn update_cached_from_rows(&self, rows: &[QueuedSend]) {
+        let now = self.now();
+        let pending = rows
+            .iter()
+            .filter(|row| matches!(row.status, SendStatus::Queued { .. }))
+            .map(|row| row.session_id.clone())
+            .collect();
+        let next_timer_ms = rows.iter().filter_map(|row| timer_of(row, now)).min();
+        let mut state = self.state.lock();
+        state.pending = pending;
+        state.next_timer_ms = next_timer_ms;
+        state.timer_dirty = false;
+    }
+
     /// Startup recovery, then a drain of every pane. Rows that were mid-dispatch become `Unknown`.
     pub async fn recover(&self) -> std::result::Result<Vec<QueuedSend>, SendQueueError> {
         let now = self.now();
         let promoted = self.blocking(move |queue| queue.recover(now)).await?;
-        let rows = self.blocking(|queue| queue.rows()).await?;
+        let rows = self.read_rows().await?;
+        self.update_cached_from_rows(&rows);
         let mut state = self.state.lock();
         state.dirty.extend(
             rows.iter()
@@ -1014,40 +1047,45 @@ impl SendQueueWorker {
 
     /// Drains the named panes.
     pub async fn drain_sessions(&self, sessions: HashSet<String>) {
-        let rows = match self.blocking(|queue| queue.rows()).await {
+        let rows = match self.read_rows().await {
             Ok(rows) => rows,
             Err(error) => {
                 tracing::warn!(%error, "the send queue could not be read");
+                self.state.lock().timer_dirty = true;
                 return;
             }
         };
         let mut by_session: BTreeMap<String, Vec<QueuedSend>> = BTreeMap::new();
-        for row in rows.into_iter().filter(|row| !row.status.is_terminal()) {
+        for row in rows.iter().filter(|row| !row.status.is_terminal()) {
             by_session
                 .entry(row.session_id.clone())
                 .or_default()
-                .push(row);
+                .push(row.clone());
         }
+        let mut mutated = false;
         for session in sessions {
-            if let Some(rows) = by_session.get(&session) {
+            if let Some(session_rows) = by_session.get(&session) {
                 let step = self.step(&session);
                 let _step = step.lock().await;
-                if let Err(error) = self.drain_session(&session, rows).await {
+                mutated = true;
+                if let Err(error) = self.drain_session(&session, session_rows).await {
                     tracing::warn!(session_id = %session, %error, "a queued send was not drained");
                 }
             }
         }
-        self.refresh_pending().await;
+        if mutated {
+            self.refresh_pending().await;
+        } else {
+            self.update_cached_from_rows(&rows);
+        }
     }
 
     async fn refresh_pending(&self) {
-        if let Ok(rows) = self.blocking(|queue| queue.rows()).await {
-            let pending = rows
-                .iter()
-                .filter(|row| matches!(row.status, SendStatus::Queued { .. }))
-                .map(|row| row.session_id.clone())
-                .collect();
-            self.state.lock().pending = pending;
+        match self.read_rows().await {
+            Ok(rows) => self.update_cached_from_rows(&rows),
+            Err(_) => {
+                self.state.lock().timer_dirty = true;
+            }
         }
     }
 
@@ -1203,9 +1241,19 @@ impl SendQueueWorker {
 
     /// The earliest scheduled row, as a timer deadline.
     async fn next_timer(&self) -> Option<tokio::time::Instant> {
-        let rows = self.blocking(|queue| queue.rows()).await.ok()?;
+        let (dirty, cached) = {
+            let state = self.state.lock();
+            (state.timer_dirty, state.next_timer_ms)
+        };
+        let at = if dirty {
+            let rows = self.read_rows().await.ok()?;
+            self.update_cached_from_rows(&rows);
+            let next_ms = self.state.lock().next_timer_ms;
+            next_ms?
+        } else {
+            cached?
+        };
         let now = self.now();
-        let at = rows.iter().filter_map(|row| timer_of(row, now)).min()?;
         Some(tokio::time::Instant::now() + Duration::from_millis(at.saturating_sub(now)))
     }
 
@@ -1233,6 +1281,7 @@ impl SendQueueWorker {
                         let mut state = self.state.lock();
                         let pending: Vec<String> = state.pending.iter().cloned().collect();
                         state.dirty.extend(pending);
+                        state.timer_dirty = true;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 },
@@ -1241,6 +1290,7 @@ impl SendQueueWorker {
                     let mut state = self.state.lock();
                     let pending: Vec<String> = state.pending.iter().cloned().collect();
                     state.dirty.extend(pending);
+                    state.timer_dirty = true;
                 }
             }
         }
@@ -1999,5 +2049,125 @@ mod tests {
             "expected CONVERSATION_MISMATCH failure on interrupt, got {:?}",
             int_row.status
         );
+    }
+
+    #[tokio::test]
+    async fn next_timer_avoids_disk_snapshot_storm_on_idle_observations() {
+        let fx = Fixture::at(&clock());
+        fx.worker.recover().await.unwrap();
+        // Prime 20 panes with an initial Working observation (which marks them woken once).
+        for idx in 0..20 {
+            let sid = format!("pane-{idx}");
+            let obs = fx.bus.publish(reading(&sid, AgentControlState::Working));
+            fx.worker.observe(&obs);
+        }
+        fx.worker.drain().await;
+        // Reset counter after initial warmup.
+        fx.worker.rows_reads.store(0, SeqCst);
+
+        // 200 steady-state Working observations across 20 panes produce zero dirty sessions
+        // and must trigger ZERO disk reads in drain() or next_timer().
+        for round in 0..10 {
+            for idx in 0..20 {
+                let sid = format!("pane-{idx}");
+                let mut draft = reading(&sid, AgentControlState::Working);
+                draft.screen_revision = Some(format!("rev-{round}-{idx}"));
+                let obs = fx.bus.publish(draft);
+                fx.worker.observe(&obs);
+                fx.worker.drain().await;
+                assert!(fx.worker.next_timer().await.is_none());
+            }
+        }
+        assert_eq!(
+            fx.worker.rows_reads.load(SeqCst),
+            0,
+            "idle/non-dirty observations must not re-read companion state from disk"
+        );
+
+        // A dirty session with no queued rows reads the store once (not 3x) and leaves timer clean.
+        fx.worker.poke("pane-0");
+        fx.worker.drain().await;
+        assert!(fx.worker.next_timer().await.is_none());
+        assert_eq!(
+            fx.worker.rows_reads.load(SeqCst),
+            1,
+            "non-mutating drain_sessions + next_timer should perform exactly 1 snapshot read"
+        );
+    }
+
+    #[tokio::test]
+    async fn next_timer_cache_tracks_earliest_at_ms_and_handles_expiry_without_underflow() {
+        let now = Arc::new(AtomicU64::new(10_000));
+        let mut fx = Fixture::at(&now);
+        fx.read(AgentControlState::Idle);
+        fx.worker.recover().await.unwrap();
+
+        fx.worker
+            .submit(send("r-later", SendMode::AtMs(20_000)), None)
+            .await
+            .unwrap();
+        fx.worker.rows_reads.store(0, SeqCst);
+        assert!(fx.worker.next_timer().await.is_some());
+        assert_eq!(
+            fx.worker.rows_reads.load(SeqCst),
+            0,
+            "next_timer should use cached deadline after submit"
+        );
+        assert_eq!(fx.worker.state.lock().next_timer_ms, Some(20_000));
+
+        // Submit an earlier AtMs send: cached deadline must move earlier.
+        fx.worker
+            .submit(send("r-earlier", SendMode::AtMs(15_000)), None)
+            .await
+            .unwrap();
+        assert_eq!(fx.worker.state.lock().next_timer_ms, Some(15_000));
+
+        // Advance clock past the earlier deadline: next_timer must not underflow, and draining
+        // delivers r-earlier while advancing cached deadline to 20_000.
+        now.store(16_000, SeqCst);
+        assert!(fx.worker.next_timer().await.is_some());
+        fx.worker.poke(SESSION);
+        fx.worker.drain().await;
+        assert_eq!(fx.deliveries(), vec!["r-earlier".to_string()]);
+        assert_eq!(fx.worker.state.lock().next_timer_ms, Some(20_000));
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_send_queue_next_timer_idle_storm() {
+        let now = clock();
+        let fx = Fixture::at(&now);
+        // Seed 50 completed/historical rows so companion state file is non-trivial.
+        fx.read(AgentControlState::Idle);
+        for i in 0..50 {
+            let mut p = send(&format!("hist-{i}"), SendMode::AfterTurn);
+            p.text = "x".repeat(256);
+            fx.worker.submit(p, None).await.unwrap();
+        }
+        fx.worker.recover().await.unwrap();
+        for idx in 0..50 {
+            let sid = format!("bench-pane-{idx}");
+            let obs = fx.bus.publish(reading(&sid, AgentControlState::Working));
+            fx.worker.observe(&obs);
+        }
+        fx.worker.drain().await;
+        fx.worker.rows_reads.store(0, SeqCst);
+
+        let started = std::time::Instant::now();
+        for tick in 0..2_000usize {
+            let sid = format!("bench-pane-{}", tick % 50);
+            let mut draft = reading(&sid, AgentControlState::Working);
+            draft.screen_revision = Some(format!("rev-{tick}"));
+            let obs = fx.bus.publish(draft);
+            fx.worker.observe(&obs);
+            fx.worker.drain().await;
+            let _ = fx.worker.next_timer().await;
+        }
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let disk_reads = fx.worker.rows_reads.load(SeqCst);
+        println!(
+            "10WH_BENCH send_queue_next_timer_2000_ticks elapsed_ms={elapsed_ms:.3} disk_reads={disk_reads}"
+        );
+        assert_eq!(disk_reads, 0);
     }
 }
