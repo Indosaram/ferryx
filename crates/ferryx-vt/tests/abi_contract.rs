@@ -15,6 +15,7 @@ const EXACT_NAMES: &[(&str, &str)] = &[
     ("NO_VALUE", "GHOSTTY_NO_VALUE"),
     ("CELL_WIDE", "GHOSTTY_CELL_DATA_WIDE"),
     ("ROW_WRAP", "GHOSTTY_ROW_DATA_WRAP"),
+    ("RS_ROW_DIRTY", "GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY"),
 ];
 
 /// Short-name prefix -> header prefix; first match wins, so longer prefixes come first.

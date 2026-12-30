@@ -362,6 +362,7 @@ fn try_start_gpu(
                     }
                 };
 
+                capture.set_use_damage(true);
                 let _ = capture_ready_tx.send(Ok(()));
 
                 while !handoff.is_stopped() {

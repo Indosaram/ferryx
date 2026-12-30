@@ -244,7 +244,9 @@ pub struct HeadlessProfileSummary {
 pub struct HeadlessFrame {
     pub width: u32,
     pub height: u32,
-    pub bgra: Vec<u8>,
+    /// Monotonic paint sequence from off-screen rendering (0 when unversioned).
+    pub sequence: u64,
+    pub bgra: Arc<Vec<u8>>,
 }
 
 /// What the engine reports of one tab (`tab` is the tab's engine id).
@@ -347,6 +349,10 @@ pub trait HeadlessEngine: Send + Sync {
     fn reload(&self, tab: &str) -> Result<(), RemoteBrowserError>;
     /// The tab's latest page, once one was painted.
     fn frame(&self, tab: &str) -> Option<HeadlessFrame>;
+    /// The tab's latest painted frame sequence, without touching pixel data.
+    fn frame_sequence(&self, tab: &str) -> Option<u64> {
+        self.frame(tab).map(|frame| frame.sequence)
+    }
     /// Runs a page script and answers its value as JSON text (`undefined` for none).
     fn evaluate<'a>(
         &'a self,
@@ -964,9 +970,7 @@ impl HeadlessBrowserBackend {
         let remote_service = Arc::new(BrowserRemoteService::with_snapshot_source(
             (*manager).clone(),
             Arc::new(RemoteDriverBroker::new()),
-            Arc::new(HeadlessFrameSource {
-                engine: Arc::clone(&engine),
-            }),
+            Arc::new(HeadlessFrameSource::new(Arc::clone(&engine))),
         ));
         let service = Arc::new(InProcessBrowserServiceBackend::new(
             Arc::clone(&remote_service),
@@ -1984,10 +1988,36 @@ fn manager_error(error: BrowserError) -> RemoteBrowserError {
     }
 }
 
+const MAX_CACHED_HEADLESS_TABS: usize = 64;
+
+#[derive(Clone)]
+struct CachedEncodedFrame {
+    sequence: u64,
+    options: SnapshotOptions,
+    snapshot: BrowserSnapshot,
+}
+
 /// Frames of headless tabs, encoded as each viewer negotiated. The capture loop names a tab by
 /// its webview label, which is the tab's engine id.
 struct HeadlessFrameSource {
     engine: Arc<dyn HeadlessEngine>,
+    cache: Mutex<HashMap<String, CachedEncodedFrame>>,
+    encode_count: Arc<AtomicUsize>,
+}
+
+impl HeadlessFrameSource {
+    fn new(engine: Arc<dyn HeadlessEngine>) -> Self {
+        Self {
+            engine,
+            cache: Mutex::new(HashMap::new()),
+            encode_count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    #[cfg(test)]
+    fn encode_count(&self) -> usize {
+        self.encode_count.load(Ordering::SeqCst)
+    }
 }
 
 impl BrowserSnapshotSource for HeadlessFrameSource {
@@ -1999,12 +2029,57 @@ impl BrowserSnapshotSource for HeadlessFrameSource {
         Box<dyn std::future::Future<Output = Result<BrowserSnapshot, IpcError>> + Send + 'a>,
     > {
         Box::pin(async move {
+            match self.engine.frame_sequence(webview_label) {
+                Some(seq) if seq > 0 => {
+                    if let Some(cached) = self.cache.lock().get(webview_label) {
+                        if cached.sequence == seq && cached.options == options {
+                            return Ok(cached.snapshot.clone());
+                        }
+                    }
+                }
+                None => {
+                    self.cache.lock().remove(webview_label);
+                }
+                Some(_) => {}
+            }
+
             let frame = self.engine.frame(webview_label).ok_or_else(|| {
                 IpcError::internal(format!(
                     "headless tab {webview_label} has painted no frame yet"
                 ))
             })?;
-            ferryx_foundation::blocking::run_blocking(move || encode_frame(&frame, options)).await
+            let sequence = frame.sequence;
+            if sequence > 0 {
+                if let Some(cached) = self.cache.lock().get(webview_label) {
+                    if cached.sequence == sequence && cached.options == options {
+                        return Ok(cached.snapshot.clone());
+                    }
+                }
+            }
+
+            let encode_count = Arc::clone(&self.encode_count);
+            let snapshot = ferryx_foundation::blocking::run_blocking(move || {
+                encode_count.fetch_add(1, Ordering::SeqCst);
+                encode_frame(&frame, options)
+            })
+            .await?;
+
+            if sequence > 0 {
+                let mut cache = self.cache.lock();
+                if cache.len() >= MAX_CACHED_HEADLESS_TABS && !cache.contains_key(webview_label) {
+                    cache.clear();
+                }
+                cache.insert(
+                    webview_label.to_string(),
+                    CachedEncodedFrame {
+                        sequence,
+                        options,
+                        snapshot: snapshot.clone(),
+                    },
+                );
+            }
+
+            Ok(snapshot)
         })
     }
 }
@@ -2016,18 +2091,27 @@ pub fn encode_frame(
 ) -> Result<BrowserSnapshot, IpcError> {
     use image::ImageEncoder as _;
     let (width, height) = (frame.width, frame.height);
-    if width == 0 || height == 0 || frame.bgra.len() != width as usize * height as usize * 4 {
+    let pixel_count = (width as usize).checked_mul(height as usize);
+    let expected_bgra_len = pixel_count.and_then(|pixels| pixels.checked_mul(4));
+    if width == 0 || height == 0 || expected_bgra_len != Some(frame.bgra.len()) {
         return Err(IpcError::internal(
             "a headless frame does not match its size",
         ));
     }
-    let rgb: Vec<u8> = frame
+    let rgb_len = pixel_count
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or_else(|| IpcError::internal("a headless frame does not match its size"))?;
+    let mut rgb = vec![0u8; rgb_len];
+    for (src, dst) in frame
         .bgra
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|pixel| [pixel[2], pixel[1], pixel[0]])
-        .collect();
+        .as_slice()
+        .chunks_exact(4)
+        .zip(rgb.chunks_exact_mut(3))
+    {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+    }
     let mut image = image::RgbImage::from_raw(width, height, rgb)
         .ok_or_else(|| IpcError::internal("a headless frame does not match its size"))?;
     let (max_width, max_height) = (
@@ -2048,7 +2132,12 @@ pub fn encode_frame(
     let (width, height) = image.dimensions();
     let mut bytes = Vec::new();
     let encoded = match options.format {
-        SnapshotFormat::Png => image::codecs::png::PngEncoder::new(&mut bytes).write_image(
+        SnapshotFormat::Png => image::codecs::png::PngEncoder::new_with_quality(
+            &mut bytes,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Sub,
+        )
+        .write_image(
             image.as_raw(),
             width,
             height,
@@ -2207,6 +2296,10 @@ pub mod cef {
             offscreen_frame(tab)
         }
 
+        fn frame_sequence(&self, tab: &str) -> Option<u64> {
+            cef_engine::headless_osr::frame_sequence(tab)
+        }
+
         fn evaluate<'a>(
             &'a self,
             tab: &'a str,
@@ -2282,7 +2375,8 @@ pub mod cef {
         cef_engine::headless_osr::frame(tab).map(|frame| HeadlessFrame {
             width: frame.width,
             height: frame.height,
-            bgra: Arc::unwrap_or_clone(frame.bgra),
+            sequence: frame.sequence,
+            bgra: frame.bgra,
         })
     }
 

@@ -494,6 +494,21 @@ export function rdDisplayModesEqual(a: RdDisplayMode, b: RdDisplayMode): boolean
   );
 }
 
+const utf8Decoder = new TextDecoder();
+
+/**
+ * Wraps a byte view in a `Blob` without copying when backed by a standard `ArrayBuffer`.
+ * Falls back to `.slice()` only when the view is backed by a `SharedArrayBuffer`, which
+ * the `Blob` constructor rejects per the File API spec.
+ */
+export function uint8ArrayToBlob(bytes: Uint8Array, type: string): Blob {
+  const part: BlobPart =
+    bytes.buffer instanceof ArrayBuffer
+      ? (bytes as Uint8Array<ArrayBuffer>)
+      : bytes.slice();
+  return new Blob([part], { type });
+}
+
 export function parseRdFrameMessage(frame: ArrayBuffer | Uint8Array | number[]): RdFrameMessage {
   const bytes = toBytes(frame);
   if (bytes.byteLength < 1) throw new Error("remote desktop frame is empty");
@@ -512,7 +527,7 @@ export function parseRdFrameMessage(frame: ArrayBuffer | Uint8Array | number[]):
     };
   }
   if (kind === RD_FRAME_KIND_STATUS) {
-    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes.subarray(1)));
+    const parsed: unknown = JSON.parse(utf8Decoder.decode(bytes.subarray(1)));
     if (!parsed || typeof parsed !== "object") throw new Error("remote desktop status frame is not an object");
     const record = parsed as { state?: unknown; reason?: unknown };
     const state = CONNECTION_STATES.find((candidate) => candidate === record.state);
@@ -520,7 +535,7 @@ export function parseRdFrameMessage(frame: ArrayBuffer | Uint8Array | number[]):
     return { kind: "status", state, reason: typeof record.reason === "string" ? record.reason : null };
   }
   if (kind === RD_FRAME_KIND_CURSOR) {
-    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes.subarray(1)));
+    const parsed: unknown = JSON.parse(utf8Decoder.decode(bytes.subarray(1)));
     if (!parsed || typeof parsed !== "object") throw new Error("remote desktop cursor frame is not an object");
     const record = parsed as Record<string, unknown>;
     const x = record.x;
@@ -558,7 +573,7 @@ export function parseRdFrameMessage(frame: ArrayBuffer | Uint8Array | number[]):
     return { kind: "nativePresented", width: view.getUint32(1, true), height: view.getUint32(5, true) };
   }
   if (kind === RD_FRAME_KIND_META) {
-    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes.subarray(1)));
+    const parsed: unknown = JSON.parse(utf8Decoder.decode(bytes.subarray(1)));
     if (!parsed || typeof parsed !== "object") throw new Error("remote desktop meta frame is not an object");
     const r = parsed as Record<string, unknown>;
     const rawDisplays = Array.isArray(r.displays) ? r.displays : [];
@@ -618,7 +633,7 @@ export function parseRdFrameMessage(frame: ArrayBuffer | Uint8Array | number[]):
     };
   }
   if (kind === RD_FRAME_KIND_CLIPBOARD) {
-    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes.subarray(1)));
+    const parsed: unknown = JSON.parse(utf8Decoder.decode(bytes.subarray(1)));
     if (!parsed || typeof parsed !== "object") throw new Error("remote desktop clipboard frame is not an object");
     const record = parsed as { text?: unknown };
     if (typeof record.text !== "string") throw new Error("remote desktop clipboard frame missing text");
@@ -629,7 +644,7 @@ export function parseRdFrameMessage(frame: ArrayBuffer | Uint8Array | number[]):
     return { kind: "clipboardImage", png: bytes.subarray(1) };
   }
   if (kind === RD_FRAME_KIND_NOTICE) {
-    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes.subarray(1)));
+    const parsed: unknown = JSON.parse(utf8Decoder.decode(bytes.subarray(1)));
     if (!parsed || typeof parsed !== "object") throw new Error("remote desktop notice frame is not an object");
     const record = parsed as { level?: unknown; message?: unknown };
     const level = record.level === "error" || record.level === "info" ? record.level : null;
@@ -644,6 +659,51 @@ export function parseRdFrameMessage(frame: ArrayBuffer | Uint8Array | number[]):
 export type FramePoint = { x: number; y: number };
 export type RdFitMode = "fit" | "actual" | "stretch";
 
+function rdDisplaysEqual(a: RdDisplayInfo[], b: RdDisplayInfo[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const ai = a[i];
+    const bi = b[i];
+    if (
+      ai !== bi &&
+      (ai.index !== bi.index ||
+        ai.name !== bi.name ||
+        ai.width !== bi.width ||
+        ai.height !== bi.height ||
+        ai.primary !== bi.primary)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function rdDisplayModeListsEqual(a: RdDisplayModes[], b: RdDisplayModes[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const ai = a[i];
+    const bi = b[i];
+    if (ai === bi) continue;
+    if (
+      ai.displayIndex !== bi.displayIndex ||
+      ai.customAllowed !== bi.customAllowed ||
+      ai.changed !== bi.changed ||
+      !rdDisplayModesEqual(ai.current, bi.current) ||
+      ai.modes.length !== bi.modes.length
+    ) {
+      return false;
+    }
+    if (ai.modes !== bi.modes) {
+      for (let j = 0; j < ai.modes.length; j += 1) {
+        if (!rdDisplayModesEqual(ai.modes[j], bi.modes[j])) return false;
+      }
+    }
+  }
+  return true;
+}
+
 /**
  * True when `next` would render the pane exactly as `prev` does, so the periodic meta refresh can
  * skip a re-render. RTT is shown rounded and the loss ratio is not shown, so jitter in either is
@@ -651,9 +711,33 @@ export type RdFitMode = "fit" | "actual" | "stretch";
  */
 export function rdMetaRendersSame(prev: RdSessionMeta | null, next: RdSessionMeta): boolean {
   if (!prev) return false;
-  const view = (meta: RdSessionMeta) =>
-    JSON.stringify({ ...meta, rttMs: meta.rttMs === null ? null : Math.round(meta.rttMs), packetLossRatio: null });
-  return view(prev) === view(next);
+  if (prev === next) return true;
+  const prevRtt = prev.rttMs === null ? null : Math.round(prev.rttMs);
+  const nextRtt = next.rttMs === null ? null : Math.round(next.rttMs);
+  return (
+    prev.route === next.route &&
+    prev.hostName === next.hostName &&
+    prev.hostOs === next.hostOs &&
+    prev.activeDisplay === next.activeDisplay &&
+    prev.supportsStreamOptions === next.supportsStreamOptions &&
+    prev.width === next.width &&
+    prev.height === next.height &&
+    prev.codec === next.codec &&
+    prev.targetFps === next.targetFps &&
+    prev.scalePermille === next.scalePermille &&
+    prev.jpegQuality === next.jpegQuality &&
+    prev.maxPresentFps === next.maxPresentFps &&
+    prev.fps === next.fps &&
+    prevRtt === nextRtt &&
+    prev.clipboardAllowed === next.clipboardAllowed &&
+    prev.inputAllowed === next.inputAllowed &&
+    prev.inputUnavailable === next.inputUnavailable &&
+    prev.audioAvailable === next.audioAvailable &&
+    prev.audioMuted === next.audioMuted &&
+    prev.displayModeError === next.displayModeError &&
+    rdDisplaysEqual(prev.displays, next.displays) &&
+    rdDisplayModeListsEqual(prev.displayModes, next.displayModes)
+  );
 }
 
 /**
@@ -1306,11 +1390,20 @@ export function rdErrorMessage(error: StructuredIpcError): string {
  * Serializes input batches: at most one `cmd_rd_input` is in flight; events queued meanwhile go
  * out together. Consecutive absolute mouse moves keep the newest position; relative moves
  * and wheel deltas sum so coalescing preserves the total motion and scroll distance.
+ *
+ * High-frequency continuous motion/scroll events (`mouseMove`, `relativeMove`, `wheel`) are
+ * coalesced per animation frame (`requestAnimationFrame`, falling back to an 8 ms timer when
+ * `requestAnimationFrame` is unavailable) so 1000 Hz mice/trackpads do not storm IPC. Discrete
+ * barriers (`mouseButton`, `key`, `unicodeText`) cancel any pending frame timer and flush
+ * immediately in exact event order with zero added input lag.
  */
 export class RdInputSender {
   private queue: RdInputEvent[] = [];
   private inFlight = false;
   private closed = false;
+  private flushHandle: number | null = null;
+  private flushUsesRaf = false;
+  private hasImmediateEvent = false;
   private readonly rdSessionId: string;
   private readonly send: (rdSessionId: string, events: RdInputEvent[]) => Promise<void>;
   private readonly onError: (error: unknown) => void;
@@ -1323,6 +1416,10 @@ export class RdInputSender {
     this.rdSessionId = rdSessionId;
     this.send = send;
     this.onError = onError;
+  }
+
+  private static isCoalescible(event: RdInputEvent): boolean {
+    return event.kind === "mouseMove" || event.kind === "relativeMove" || event.kind === "wheel";
   }
 
   push(event: RdInputEvent): void {
@@ -1340,18 +1437,62 @@ export class RdInputSender {
     } else {
       this.queue.push(event);
     }
-    this.pump();
+
+    if (!RdInputSender.isCoalescible(event)) {
+      this.hasImmediateEvent = true;
+      this.cancelScheduledFlush();
+      this.pump();
+      return;
+    }
+    if (!this.inFlight) {
+      this.scheduleCoalescedFlush();
+    }
   }
 
   close(): void {
     this.closed = true;
+    this.cancelScheduledFlush();
     this.queue = [];
+    this.hasImmediateEvent = false;
+  }
+
+  private scheduleCoalescedFlush(): void {
+    if (this.flushHandle !== null || this.closed) return;
+    if (typeof requestAnimationFrame === "function") {
+      this.flushUsesRaf = true;
+      this.flushHandle = requestAnimationFrame(() => {
+        this.flushHandle = null;
+        this.flushUsesRaf = false;
+        this.pump();
+      });
+    } else {
+      this.flushUsesRaf = false;
+      this.flushHandle = setTimeout(() => {
+        this.flushHandle = null;
+        this.pump();
+      }, 8) as unknown as number;
+    }
+  }
+
+  private cancelScheduledFlush(): void {
+    if (this.flushHandle === null) return;
+    const handle = this.flushHandle;
+    const usesRaf = this.flushUsesRaf;
+    this.flushHandle = null;
+    this.flushUsesRaf = false;
+    if (usesRaf && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(handle);
+    } else {
+      clearTimeout(handle);
+    }
   }
 
   private pump(): void {
     if (this.inFlight || this.closed || this.queue.length === 0) return;
+    this.cancelScheduledFlush();
     const batch = this.queue;
     this.queue = [];
+    this.hasImmediateEvent = false;
     this.inFlight = true;
     void this.send(this.rdSessionId, batch)
       .catch((error: unknown) => {
@@ -1359,7 +1500,12 @@ export class RdInputSender {
       })
       .finally(() => {
         this.inFlight = false;
-        this.pump();
+        if (this.closed || this.queue.length === 0) return;
+        if (this.hasImmediateEvent) {
+          this.pump();
+        } else {
+          this.scheduleCoalescedFlush();
+        }
       });
   }
 }

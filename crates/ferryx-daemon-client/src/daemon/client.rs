@@ -2029,19 +2029,24 @@ pub struct LocalSessionSlot {
 }
 
 const SPAWN_CONNECTION_POOL_SIZE: usize = 6;
+pub const REQUEST_CONNECTION_POOL_SIZE: usize = 8;
 
-pub struct SpawnConnectionPool {
+pub struct ConnectionPool {
     pub permits: tokio::sync::Semaphore,
     pub idle: parking_lot::Mutex<Vec<ActiveConnection>>,
     pub generation: std::sync::atomic::AtomicU64,
+    max_idle: usize,
 }
 
-impl SpawnConnectionPool {
-    fn new() -> Self {
+pub type SpawnConnectionPool = ConnectionPool;
+
+impl ConnectionPool {
+    pub fn new(capacity: usize) -> Self {
         Self {
-            permits: tokio::sync::Semaphore::new(SPAWN_CONNECTION_POOL_SIZE),
+            permits: tokio::sync::Semaphore::new(capacity),
             idle: parking_lot::Mutex::new(Vec::new()),
             generation: std::sync::atomic::AtomicU64::new(0),
+            max_idle: capacity,
         }
     }
 
@@ -2059,13 +2064,13 @@ impl SpawnConnectionPool {
     pub fn put_idle(&self, conn: ActiveConnection, checkout_generation: u64) {
         let mut idle = self.idle.lock();
         if self.generation.load(Ordering::Acquire) == checkout_generation
-            && idle.len() < SPAWN_CONNECTION_POOL_SIZE
+            && idle.len() < self.max_idle
         {
             idle.push(conn);
         }
     }
 
-    fn clear(&self) {
+    pub fn clear(&self) {
         let mut idle = self.idle.lock();
         self.generation.fetch_add(1, Ordering::AcqRel);
         idle.clear();
@@ -2247,6 +2252,9 @@ impl DaemonLifecycle for RegisteredLifecycle {
 pub struct DaemonClient<L> {
     pub socket_path: PathBuf,
     pub connection: Arc<Mutex<Option<ActiveConnection>>>,
+    /// Bounded pool of general request connections so concurrent RPCs execute in parallel
+    /// without head-of-line blocking behind slow requests on `connection`.
+    pub request_connections: Arc<ConnectionPool>,
     pub interactive_connection: Arc<Mutex<Option<ActiveConnection>>>,
     /// Bounded pool of spawn-only connections so concurrent terminal spawns (such as
     /// `cmd_terminal_spawn_batch`) execute in parallel without queuing behind slow
@@ -2287,6 +2295,7 @@ impl<L> DaemonClient<L> {
         DaemonClient {
             socket_path: self.socket_path.clone(),
             connection: Arc::clone(&self.connection),
+            request_connections: Arc::clone(&self.request_connections),
             interactive_connection: Arc::clone(&self.interactive_connection),
             spawn_connections: Arc::clone(&self.spawn_connections),
             remote_connections: Arc::clone(&self.remote_connections),
@@ -2446,8 +2455,9 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         Self {
             socket_path: Self::resolve_default_socket_path(),
             connection: Arc::new(Mutex::new(None)),
+            request_connections: Arc::new(ConnectionPool::new(REQUEST_CONNECTION_POOL_SIZE)),
             interactive_connection: Arc::new(Mutex::new(None)),
-            spawn_connections: Arc::new(SpawnConnectionPool::new()),
+            spawn_connections: Arc::new(ConnectionPool::new(SPAWN_CONNECTION_POOL_SIZE)),
             remote_connections: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             local_connections: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             epoch: Arc::new(parking_lot::RwLock::new(None)),
@@ -2465,8 +2475,9 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         Self {
             socket_path,
             connection: Arc::new(Mutex::new(None)),
+            request_connections: Arc::new(ConnectionPool::new(REQUEST_CONNECTION_POOL_SIZE)),
             interactive_connection: Arc::new(Mutex::new(None)),
-            spawn_connections: Arc::new(SpawnConnectionPool::new()),
+            spawn_connections: Arc::new(ConnectionPool::new(SPAWN_CONNECTION_POOL_SIZE)),
             remote_connections: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             local_connections: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             epoch: Arc::new(parking_lot::RwLock::new(None)),
@@ -2505,6 +2516,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     }
 
     pub async fn invalidate_cached_connections(&self) {
+        self.request_connections.clear();
         *self.connection.lock().await = None;
         *self.interactive_connection.lock().await = None;
         *self.capability_cache.write() = None;
@@ -3975,8 +3987,9 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         Self {
             socket_path: self.socket_path.clone(),
             connection: Arc::new(Mutex::new(None)),
+            request_connections: Arc::new(ConnectionPool::new(REQUEST_CONNECTION_POOL_SIZE)),
             interactive_connection: Arc::new(Mutex::new(None)),
-            spawn_connections: Arc::new(SpawnConnectionPool::new()),
+            spawn_connections: Arc::new(ConnectionPool::new(SPAWN_CONNECTION_POOL_SIZE)),
             remote_connections: Arc::clone(&self.remote_connections),
             local_connections: Arc::clone(&self.local_connections),
             epoch: Arc::new(parking_lot::RwLock::new(None)),
@@ -4412,13 +4425,12 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     }
 
     pub async fn send_request(&self, mut req: DaemonRequest) -> Result<DaemonResponse, IpcError> {
-        // The shared connection carries one exchange at a time: a request answered only after a
-        // model turn would keep its own cancel, and every read, waiting until the turn ends.
+        // A request answered only after a model turn would hold a pool permit until the turn ends.
         if answered_after_a_turn(&req) {
             return self.send_request_one_shot(req).await;
         }
         self.prepare_supervisor_bot_request(&mut req).await?;
-        self.send_on_connection(&self.connection, req).await
+        self.send_on_request_pool(req).await
     }
 
     /// Runs one `remoteDesktopAgentV1` operation locally (`host: None`) or on a paired host
@@ -5072,6 +5084,103 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             match fresh_conn.request(&req).await {
                 Ok(resp) => {
                     *conn_guard = Some(fresh_conn);
+                    return Ok(resp);
+                }
+                Err(error) => {
+                    let ipc_err = error.into_ipc_error(&req, !retry_safe);
+                    if let Some(deadline) = restart_deadline {
+                        if Self::is_retryable_restart_error(&ipc_err) {
+                            let now = tokio::time::Instant::now();
+                            if now < deadline {
+                                let remaining = deadline.saturating_duration_since(now);
+                                tokio::time::sleep(backoff.min(remaining)).await;
+                                backoff = next_restart_backoff(backoff);
+                                continue;
+                            }
+                        }
+                    }
+                    return Err(ipc_err);
+                }
+            }
+        }
+    }
+
+    fn return_request_connection(&self, conn: ActiveConnection, checkout_gen: u64) {
+        if self.request_connections.generation.load(Ordering::Acquire) != checkout_gen {
+            return;
+        }
+        if let Ok(mut primary) = self.connection.try_lock() {
+            if primary.is_none()
+                && self.request_connections.generation.load(Ordering::Acquire) == checkout_gen
+            {
+                *primary = Some(conn);
+                return;
+            }
+        }
+        self.request_connections.put_idle(conn, checkout_gen);
+    }
+
+    async fn send_on_request_pool(&self, req: DaemonRequest) -> Result<DaemonResponse, IpcError> {
+        let _permit = self
+            .request_connections
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| IpcError::internal("Request connection pool closed"))?;
+        let retry_safe = request_is_retry_safe(&req);
+        let restart_deadline = if retry_safe {
+            self.existing_only
+                .filter(|wait| !wait.is_zero())
+                .map(|wait| tokio::time::Instant::now() + wait)
+        } else {
+            None
+        };
+
+        // Pop an idle connection (from the request pool or unlocked primary slot) while awaiting
+        // the reply so cancelling this future drops the socket instead of corrupting the pool.
+        let (mut active, checkout_gen) = self.request_connections.take_idle();
+        if active.is_none() {
+            if let Ok(mut primary) = self.connection.try_lock() {
+                active = primary.take();
+            }
+        }
+        if let Some(mut conn) = active {
+            match conn.request(&req).await {
+                Ok(resp) => {
+                    self.return_request_connection(conn, checkout_gen);
+                    return Ok(resp);
+                }
+                Err(error) => {
+                    if !retry_safe && error.may_have_been_delivered {
+                        return Err(error.into_ipc_error(&req, true));
+                    }
+                }
+            }
+        }
+
+        let mut backoff = RESTART_BACKOFF_INITIAL;
+        loop {
+            let fresh_gen = self.request_connections.current_generation();
+            let mut fresh_conn = match self.connect_and_handshake().await {
+                Ok(conn) => conn,
+                Err(error) => {
+                    if let Some(deadline) = restart_deadline {
+                        if Self::is_retryable_restart_error(&error) {
+                            let now = tokio::time::Instant::now();
+                            if now < deadline {
+                                let remaining = deadline.saturating_duration_since(now);
+                                tokio::time::sleep(backoff.min(remaining)).await;
+                                backoff = next_restart_backoff(backoff);
+                                continue;
+                            }
+                        }
+                    }
+                    return Err(error);
+                }
+            };
+            match fresh_conn.request(&req).await {
+                Ok(resp) => {
+                    self.return_request_connection(fresh_conn, fresh_gen);
                     return Ok(resp);
                 }
                 Err(error) => {
@@ -9160,5 +9269,303 @@ mod daemon_restart_tolerance_tests {
             .expect("Windows existing_only client should recover across port/token restart");
         server.await.unwrap();
         assert!(matches!(resp, DaemonResponse::AgentControlOk { .. }));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod request_connection_pool_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::sync::Notify;
+
+    fn handshake_ok_line() -> String {
+        let mut s = serde_json::to_string(&DaemonResponse::HandshakeOk {
+            version: DAEMON_PROTOCOL_VERSION,
+            pid: std::process::id(),
+            epoch: 11,
+            binary_path: None,
+            binary_mtime_ms: None,
+            daemon_version: None,
+            capabilities: vec![HANDSHAKE_FULL_CAPABILITIES_V1.to_string()],
+            admission_time_unix_ms: None,
+        })
+        .unwrap();
+        s.push('\n');
+        s
+    }
+
+    #[tokio::test]
+    async fn request_pool_runs_concurrent_requests_without_hol_blocking_and_reuses_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("pool.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+        let handshakes = Arc::new(AtomicUsize::new(0));
+        let slow_entered = Arc::new(Notify::new());
+        let release_slow = Arc::new(Notify::new());
+        let hs_counter = Arc::clone(&handshakes);
+        let slow_entered_srv = Arc::clone(&slow_entered);
+        let release_slow_srv = Arc::clone(&release_slow);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hs_counter = Arc::clone(&hs_counter);
+                let slow_entered_srv = Arc::clone(&slow_entered_srv);
+                let release_slow_srv = Arc::clone(&release_slow_srv);
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: DaemonRequest = serde_json::from_str(&line).unwrap();
+                        let reply = match req {
+                            DaemonRequest::Handshake { .. } => {
+                                hs_counter.fetch_add(1, Ordering::SeqCst);
+                                handshake_ok_line()
+                            }
+                            DaemonRequest::ListSessions => {
+                                slow_entered_srv.notify_one();
+                                release_slow_srv.notified().await;
+                                let mut s =
+                                    serde_json::to_string(&DaemonResponse::ListSessionsOk {
+                                        epoch: 11,
+                                        sessions: Vec::new(),
+                                    })
+                                    .unwrap();
+                                s.push('\n');
+                                s
+                            }
+                            DaemonRequest::Ping => {
+                                let mut s = serde_json::to_string(&DaemonResponse::Pong).unwrap();
+                                s.push('\n');
+                                s
+                            }
+                            other => panic!("unexpected request: {other:?}"),
+                        };
+                        if writer.write_all(reply.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = DaemonClient::<ConnectOnlyLifecycle>::new_with_socket(socket);
+        let slow_client = client.clone();
+        let slow_task =
+            tokio::spawn(
+                async move { slow_client.send_request(DaemonRequest::ListSessions).await },
+            );
+        slow_entered.notified().await;
+
+        // While the slow request is blocked in flight, 7 concurrent Pings must complete without
+        // head-of-line blocking.
+        let mut fast_tasks = Vec::new();
+        for _ in 0..7 {
+            let c = client.clone();
+            fast_tasks.push(tokio::spawn(async move {
+                c.send_request(DaemonRequest::Ping).await
+            }));
+        }
+        for task in fast_tasks {
+            let resp = tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .expect("fast Ping must not block behind slow ListSessions")
+                .unwrap()
+                .unwrap();
+            assert!(matches!(resp, DaemonResponse::Pong));
+        }
+
+        // Release the slow request and verify all 8 connections are now reusable without new handshakes.
+        release_slow.notify_one();
+        let slow_resp = slow_task.await.unwrap().unwrap();
+        assert!(matches!(slow_resp, DaemonResponse::ListSessionsOk { .. }));
+
+        let hs_after_first_burst = handshakes.load(Ordering::SeqCst);
+        assert!(
+            hs_after_first_burst <= REQUEST_CONNECTION_POOL_SIZE,
+            "handshakes ({hs_after_first_burst}) must stay within pool bound ({REQUEST_CONNECTION_POOL_SIZE})"
+        );
+
+        let mut reuse_tasks = Vec::new();
+        for _ in 0..8 {
+            let c = client.clone();
+            reuse_tasks.push(tokio::spawn(async move {
+                c.send_request(DaemonRequest::Ping).await
+            }));
+        }
+        for task in reuse_tasks {
+            assert!(matches!(task.await.unwrap().unwrap(), DaemonResponse::Pong));
+        }
+        assert_eq!(
+            handshakes.load(Ordering::SeqCst),
+            hs_after_first_burst,
+            "second burst should reuse warm pooled connections with zero new handshakes"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn request_pool_invalidates_stale_connections_and_recovers_broken_idle_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("pool-recover.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accept_count_srv = Arc::clone(&accept_count);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_no = accept_count_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    let mut served = 0usize;
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: DaemonRequest = serde_json::from_str(&line).unwrap();
+                        match req {
+                            DaemonRequest::Handshake { .. } => {
+                                let _ = writer.write_all(handshake_ok_line().as_bytes()).await;
+                            }
+                            DaemonRequest::Ping => {
+                                served += 1;
+                                // First connection drops silently after serving its first Ping.
+                                if conn_no == 0 && served > 1 {
+                                    break;
+                                }
+                                let mut s = serde_json::to_string(&DaemonResponse::Pong).unwrap();
+                                s.push('\n');
+                                let _ = writer.write_all(s.as_bytes()).await;
+                                if conn_no == 0 {
+                                    break;
+                                }
+                            }
+                            other => panic!("unexpected request: {other:?}"),
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = DaemonClient::<ConnectOnlyLifecycle>::new_with_socket(socket);
+        // First Ping warms connection #0, which the server then closes.
+        assert!(matches!(
+            client.send_request(DaemonRequest::Ping).await.unwrap(),
+            DaemonResponse::Pong
+        ));
+        // Second Ping transparently recovers from the dead idle socket on a fresh connection.
+        assert!(matches!(
+            client.send_request(DaemonRequest::Ping).await.unwrap(),
+            DaemonResponse::Pong
+        ));
+        assert!(accept_count.load(Ordering::SeqCst) >= 2);
+
+        // Invalidation clears both primary slot and idle pool.
+        client.invalidate_cached_connections().await;
+        assert!(client.connection.lock().await.is_none());
+        assert_eq!(client.request_connections.idle_len(), 0);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_10wh_request_connection_pool_concurrency() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("bench-pool.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: DaemonRequest = serde_json::from_str(&line).unwrap();
+                        let reply = match req {
+                            DaemonRequest::Handshake { .. } => handshake_ok_line(),
+                            DaemonRequest::ListSessions => {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                let mut s =
+                                    serde_json::to_string(&DaemonResponse::ListSessionsOk {
+                                        epoch: 11,
+                                        sessions: Vec::new(),
+                                    })
+                                    .unwrap();
+                                s.push('\n');
+                                s
+                            }
+                            DaemonRequest::Ping => {
+                                let mut s = serde_json::to_string(&DaemonResponse::Pong).unwrap();
+                                s.push('\n');
+                                s
+                            }
+                            _ => continue,
+                        };
+                        if writer.write_all(reply.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = DaemonClient::<ConnectOnlyLifecycle>::new_with_socket(socket);
+        // Warm up 8 connections.
+        let mut warm = Vec::new();
+        for _ in 0..8 {
+            let c = client.clone();
+            warm.push(tokio::spawn(async move {
+                c.send_request(DaemonRequest::Ping).await.unwrap();
+            }));
+        }
+        for w in warm {
+            w.await.unwrap();
+        }
+
+        let slow_c = client.clone();
+        let slow = tokio::spawn(async move {
+            slow_c
+                .send_request(DaemonRequest::ListSessions)
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(2)).await;
+
+        let mut fast_latencies_us = Vec::with_capacity(56);
+        let t_total = std::time::Instant::now();
+        for _ in 0..8 {
+            let mut batch = Vec::with_capacity(7);
+            for _ in 0..7 {
+                let c = client.clone();
+                batch.push(tokio::spawn(async move {
+                    let t0 = std::time::Instant::now();
+                    let _ = c.send_request(DaemonRequest::Ping).await.unwrap();
+                    t0.elapsed().as_micros() as u64
+                }));
+            }
+            for h in batch {
+                fast_latencies_us.push(h.await.unwrap());
+            }
+        }
+        let fast_total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        let _ = slow.await.unwrap();
+        fast_latencies_us.sort_unstable();
+        let p50 = fast_latencies_us[fast_latencies_us.len() / 2];
+        let p99 = fast_latencies_us[(fast_latencies_us.len() * 99) / 100];
+        println!(
+            "10WH_BENCH daemon_client_request_pool fast_p50_us={p50} fast_p99_us={p99} fast_56_total_ms={fast_total_ms:.2}"
+        );
+
+        server.abort();
     }
 }

@@ -85,7 +85,7 @@ pub fn canonical_scenario() -> (RenderSnapshot, SelectionSnapshot) {
                 wide_tail: false,
                 visual_style: CursorVisualStyle::Block,
             },
-            grid: g,
+            grid: g.into_iter().map(std::sync::Arc::new).collect(),
         },
         SelectionSnapshot {
             start_col: 0,
@@ -109,6 +109,6 @@ pub fn single_cell_scenario(cell: CellSnapshot) -> RenderSnapshot {
             wide_tail: false,
             visual_style: CursorVisualStyle::Block,
         },
-        grid: vec![vec![cell]],
+        grid: vec![std::sync::Arc::new(vec![cell])],
     }
 }

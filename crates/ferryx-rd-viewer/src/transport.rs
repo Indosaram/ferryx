@@ -182,16 +182,22 @@ impl FreshDatagrams {
     /// The oldest datagram that is still fresh. Cancel safe.
     async fn next(&self) -> Bytes {
         loop {
-            {
-                let mut waiting = self.waiting.lock();
-                while let Some((since, payload)) = waiting.pop_front() {
-                    if since.elapsed() < DATAGRAM_MAX_WAIT {
-                        return payload;
-                    }
-                }
+            if let Some(payload) = self.try_next() {
+                return payload;
             }
             self.added.notified().await;
         }
+    }
+
+    /// The oldest fresh datagram already queued, if any, without waiting.
+    fn try_next(&self) -> Option<Bytes> {
+        let mut waiting = self.waiting.lock();
+        while let Some((since, payload)) = waiting.pop_front() {
+            if since.elapsed() < DATAGRAM_MAX_WAIT {
+                return Some(payload);
+            }
+        }
+        None
     }
 }
 
@@ -582,7 +588,8 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    use ferryx_remote_rd_gateway::{read_stdio_frame, write_stdio_frame, StreamChannel};
+    use ferryx_remote_rd_gateway::{append_stdio_frame, read_stdio_frame, StreamChannel};
+    const SSH_STDIO_FLUSH_BATCH_LIMIT: usize = 64;
     let _ = tcp.set_nodelay(true);
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
     let (in_tx, mut in_rx) =
@@ -607,19 +614,32 @@ where
     let waiting = FreshDatagrams::default();
     let to_host = async {
         let mut tcp_buf = vec![0_u8; wire::MAX_TCP_CHUNK];
+        let mut batch = Vec::with_capacity(64 * 1024);
         loop {
-            let sent = tokio::select! {
+            batch.clear();
+            let framed = tokio::select! {
+                biased;
                 read = tcp_read.read(&mut tcp_buf) => match read {
                     Ok(0) | Err(_) => return,
-                    Ok(n) => {
-                        write_stdio_frame(&mut output, StreamChannel::Tcp, &tcp_buf[..n]).await
-                    }
+                    Ok(n) => append_stdio_frame(&mut batch, StreamChannel::Tcp, &tcp_buf[..n]),
                 },
                 payload = waiting.next() => {
-                    write_stdio_frame(&mut output, StreamChannel::Udp, &payload).await
+                    append_stdio_frame(&mut batch, StreamChannel::Udp, &payload)
                 }
             };
-            if sent.is_err() {
+            if framed.is_err() {
+                tokio::time::sleep(LAST_MESSAGES_WAIT).await;
+                return;
+            }
+            for _ in 1..SSH_STDIO_FLUSH_BATCH_LIMIT {
+                let Some(payload) = waiting.try_next() else {
+                    break;
+                };
+                if append_stdio_frame(&mut batch, StreamChannel::Udp, &payload).is_err() {
+                    break;
+                }
+            }
+            if output.write_all(&batch).await.is_err() || output.flush().await.is_err() {
                 tokio::time::sleep(LAST_MESSAGES_WAIT).await;
                 return;
             }

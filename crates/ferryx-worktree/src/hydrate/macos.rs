@@ -8,6 +8,7 @@ use std::path::Path;
 use super::HydrationMethod;
 
 pub(super) const COW_METHOD: Option<HydrationMethod> = Some(HydrationMethod::Clonefile);
+pub(super) const SUPPORTS_DIR_CLONE: bool = true;
 
 // <sys/clonefile.h>: never follow a symlink at `src`; do not copy ownership (relevant as root).
 const CLONE_NOFOLLOW: u32 = 0x0001;
@@ -31,6 +32,12 @@ pub(super) fn clone_file(source: &Path, target: &Path) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// Clones an entire directory tree on APFS in a single atomic `clonefile(2)` syscall.
+/// `target` must not exist.
+pub(super) fn clone_dir(source: &Path, target: &Path) -> io::Result<()> {
+    clone_file(source, target)
 }
 
 /// Non-APFS volumes report `ENOTSUP`, a clone across volumes `EXDEV`.

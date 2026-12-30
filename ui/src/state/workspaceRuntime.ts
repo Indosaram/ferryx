@@ -40,6 +40,10 @@ type UseWorkspaceRuntimeOptions = {
   ownerReadyKey?: string | null;
   /** True while the caller itself decides when to list again, so a window focus must not. */
   isFocusRefreshHeld?: () => boolean;
+  /** Fired when the current generation's refresh completes cleanly (after any retries). */
+  onRefreshSuccess?: (workspaceId: string, result: { authoritative: boolean }) => void;
+  /** Fired when the current generation's refresh fails (after any retries). */
+  onRefreshError?: (workspaceId: string, error: unknown) => void;
   services?: WorkspaceRuntimeServices;
 };
 
@@ -64,10 +68,14 @@ const PREVIEW_WORKTREE: Worktree = {
 /// That refusal is retryable; without a retry the worktree list stays empty until next focus.
 const CAPACITY_RETRY_DELAYS_MS = [250, 500, 1000, 2000, 4000];
 
-async function listWithCapacityRetry(list: () => Promise<Worktree[] | null>, isCurrent: () => boolean): Promise<Worktree[] | null> {
+async function listWithCapacityRetry(
+  list: () => Promise<Worktree[] | null>,
+  isCurrent: () => boolean,
+): Promise<{ listed: Worktree[] | null } | null> {
   for (let attempt = 0; ; attempt += 1) {
+    if (!isCurrent()) return null;
     try {
-      return await list();
+      return { listed: await list() };
     } catch (error) {
       const delay = CAPACITY_RETRY_DELAYS_MS[attempt];
       if (delay === undefined || toIpcError(error).code !== "CAPACITY_EXCEEDED" || !isCurrent()) throw error;
@@ -121,6 +129,8 @@ export function useWorkspaceRuntime({
   registeredWorkspaceId,
   ownerReadyKey = null,
   isFocusRefreshHeld,
+  onRefreshSuccess,
+  onRefreshError,
   services = defaultServices,
 }: UseWorkspaceRuntimeOptions) {
   const [runtimeError, setRuntimeError] = useState<StructuredIpcError | null>(null);
@@ -132,11 +142,21 @@ export function useWorkspaceRuntime({
   const currentWorkspaceIdRef = useRef(workspaceId);
   currentWorkspaceIdRef.current = workspaceId;
   activeWorktreePathRef.current = activeWorktreePath;
+  const registrationHandoffWorkspaceRef = useRef<string | null>(null);
+  useEffect(() => {
+    return () => {
+      registrationHandoffWorkspaceRef.current = null;
+    };
+  }, [workspaceId]);
 
   const syncWorktreesRef = useRef(syncWorktrees);
   syncWorktreesRef.current = syncWorktrees;
   const ensureTabForWorktreeRef = useRef(ensureTabForWorktree);
   ensureTabForWorktreeRef.current = ensureTabForWorktree;
+  const onRefreshSuccessRef = useRef(onRefreshSuccess);
+  onRefreshSuccessRef.current = onRefreshSuccess;
+  const onRefreshErrorRef = useRef(onRefreshError);
+  onRefreshErrorRef.current = onRefreshError;
   const servicesRef = useRef(services);
   servicesRef.current = services;
 
@@ -170,7 +190,10 @@ export function useWorkspaceRuntime({
   rootOnlyRef.current = rootOnly;
 
   const refreshWorktrees = useCallback(
-    (options?: { allowCreate?: boolean }) => {
+    (options?: { allowCreate?: boolean; registrationHandoff?: boolean }) => {
+      if (options?.registrationHandoff) {
+        registrationHandoffWorkspaceRef.current = workspaceId;
+      }
       // Dedupe only within one workspace: a refresh started for the previous
       // project must never be handed to its replacement, and its result must
       // never be synced into the workspace that replaced it.
@@ -186,6 +209,8 @@ export function useWorkspaceRuntime({
         currentWorkspaceIdRef.current === workspaceId &&
         refreshGenerationRef.current.get(workspaceId) === generation;
 
+      const listForWorkspace = servicesRef.current.listWorktrees;
+
       const refreshPromise = (async () => {
         let stage = "list";
         try {
@@ -195,9 +220,11 @@ export function useWorkspaceRuntime({
             allowCreate: options?.allowCreate ?? true,
             activeWorktreePath: activeWorktreePathRef.current,
           });
-          const listed = rootOnlyRef.current
-            ? []
-            : await listWithCapacityRetry(() => servicesRef.current.listWorktrees(workspaceId), isCurrent);
+          const outcome = rootOnlyRef.current
+            ? { listed: [] as Worktree[] }
+            : await listWithCapacityRetry(() => listForWorkspace(workspaceId), isCurrent);
+          if (outcome === null || !isCurrent()) return;
+          const listed = outcome.listed;
           switchDebug("worktree.refresh.listed", {
             workspaceId,
             generation,
@@ -205,7 +232,6 @@ export function useWorkspaceRuntime({
             listedPaths: listed?.map((worktree) => worktree.path) ?? null,
             current: isCurrent(),
           });
-          if (!isCurrent()) return;
           stage = "sync";
           const root = plainRootRef.current;
           const rows = listed?.length === 0 && !root && !servicesRef.current.isTauriRuntime() ? [PREVIEW_WORKTREE] : listed;
@@ -238,12 +264,14 @@ export function useWorkspaceRuntime({
               await ensureTabForWorktreeRef.current(preferred);
             }
           }
+          if (!isCurrent()) return;
           switchDebug("worktree.refresh.complete", {
             workspaceId,
             generation,
             preferredPath: preferred?.path ?? null,
           });
           setRuntimeError(null);
+          onRefreshSuccessRef.current?.(workspaceId, { authoritative: listed !== null });
         } catch (error) {
           const ipcError = toIpcError(error);
           switchDebug("worktree.refresh.error", {
@@ -255,6 +283,7 @@ export function useWorkspaceRuntime({
             current: isCurrent(),
           });
           if (!isCurrent()) return;
+          onRefreshErrorRef.current?.(workspaceId, error);
           reportRuntimeErrorRef.current(error);
         }
       })().finally(() => {
@@ -302,6 +331,10 @@ export function useWorkspaceRuntime({
     let unlistenWorktreeChanged: (() => void) | undefined;
 
     const initialize = async () => {
+      // Consume the handoff marker synchronously before any await so early disposal
+      // never leaks a skip flag onto a future mount.
+      const skipInitialRefresh = registrationHandoffWorkspaceRef.current === workspaceId;
+      registrationHandoffWorkspaceRef.current = null;
       switchDebug("workspace.runtime.initialize.start", { workspaceId });
       await servicesRef.current.ensureTerminalEvents();
       if (disposed) return;
@@ -316,8 +349,10 @@ export function useWorkspaceRuntime({
         unlistenWorktreeChanged();
         return;
       }
-      const initialAllowCreate = registeredWorkspaceId === undefined;
-      await refreshWorktreesRef.current(initialAllowCreate ? undefined : { allowCreate: false });
+      if (!skipInitialRefresh) {
+        const initialAllowCreate = registeredWorkspaceId === undefined;
+        await refreshWorktreesRef.current(initialAllowCreate ? undefined : { allowCreate: false });
+      }
       switchDebug("workspace.runtime.initialize.complete", { workspaceId });
     };
 

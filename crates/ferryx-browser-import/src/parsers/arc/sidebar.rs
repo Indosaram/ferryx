@@ -10,6 +10,7 @@
 //! - Path A (fallback):  `sidebar.containers[1].{spaces,items}`
 
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::{ImportError, ImportResult, ParsedFolder, ParsedTab, ParsedWorkspace};
@@ -95,6 +96,13 @@ pub fn parse_arc_sidebar(arc_user_data_dir: &Path) -> ImportResult<ArcParseResul
     };
 
     let all_items = parse_alternating_array(items_list);
+    let mut item_index: HashMap<&str, &serde_json::Map<String, Value>> =
+        HashMap::with_capacity(all_items.len());
+    for item in &all_items {
+        if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+            item_index.entry(id).or_insert(*item);
+        }
+    }
     let mut spaces = parse_alternating_spaces(space_models);
 
     // Read StorableWindows.json if present to detect the active focused space
@@ -155,6 +163,7 @@ pub fn parse_arc_sidebar(arc_user_data_dir: &Path) -> ImportResult<ArcParseResul
 
         // containerIDs alternate: [type, uuid, type, uuid, ...]
         if let Some(container_ids) = space_dict.get("containerIDs").and_then(|v| v.as_array()) {
+            let mut folder_indices: HashMap<String, usize> = HashMap::new();
             let mut i = 0;
             while i + 1 < container_ids.len() {
                 let type_val = container_ids[i].as_str();
@@ -166,15 +175,16 @@ pub fn parse_arc_sidebar(arc_user_data_dir: &Path) -> ImportResult<ArcParseResul
                 };
                 let is_pinned = container_type == "pinned";
 
-                if let Some(item) = find_item_by_id(&all_items, target_uuid) {
+                if let Some(item) = find_item_by_id(&item_index, target_uuid) {
                     if let Some(children) = find_children_ids(item) {
                         parse_items_into_workspace(
                             &mut ws,
-                            &all_items,
+                            &item_index,
+                            &mut folder_indices,
                             children,
                             is_pinned,
                             None,
-                            &mut std::collections::HashSet::new(),
+                            &mut HashSet::new(),
                         );
                     }
                 }
@@ -216,14 +226,14 @@ pub fn parse_arc_sidebar(arc_user_data_dir: &Path) -> ImportResult<ArcParseResul
     }
 
     if let Some(ref tid) = top_apps_id {
-        if let Some(top_item) = find_item_by_id(&all_items, tid) {
+        if let Some(top_item) = find_item_by_id(&item_index, tid) {
             if let Some(children) = find_children_ids(top_item) {
                 let mut fav_tabs = Vec::new();
                 for child in children {
                     let Some(child_id) = child.as_str() else {
                         continue;
                     };
-                    if let Some(tab_item) = find_item_by_id(&all_items, child_id) {
+                    if let Some(tab_item) = find_item_by_id(&item_index, child_id) {
                         if is_tab_item(tab_item) {
                             let url = extract_tab_url(tab_item);
                             if !url.is_empty() {
@@ -360,27 +370,20 @@ fn extract_item_title(item: &serde_json::Map<String, Value>) -> String {
 }
 
 fn find_item_by_id<'a>(
-    all_items: &[&'a serde_json::Map<String, Value>],
+    item_index: &HashMap<&str, &'a serde_json::Map<String, Value>>,
     target_id: &str,
 ) -> Option<&'a serde_json::Map<String, Value>> {
-    all_items
-        .iter()
-        .find(|item| {
-            item.get("id")
-                .and_then(|v| v.as_str())
-                .map(|id| id == target_id)
-                .unwrap_or(false)
-        })
-        .copied()
+    item_index.get(target_id).copied()
 }
 
 fn parse_items_into_workspace(
     ws: &mut ParsedWorkspace,
-    all_items: &[&serde_json::Map<String, Value>],
+    item_index: &HashMap<&str, &serde_json::Map<String, Value>>,
+    folder_indices: &mut HashMap<String, usize>,
     container_ids: &[Value],
     is_pinned_section: bool,
     current_folder_id: Option<&str>,
-    visited: &mut std::collections::HashSet<String>,
+    visited: &mut HashSet<String>,
 ) {
     for child in container_ids {
         let Some(item_id) = child.as_str() else {
@@ -391,7 +394,7 @@ fn parse_items_into_workspace(
             continue;
         }
 
-        let Some(item) = find_item_by_id(all_items, item_id) else {
+        let Some(item) = find_item_by_id(item_index, item_id) else {
             continue;
         };
 
@@ -415,8 +418,8 @@ fn parse_items_into_workspace(
             };
             match current_folder_id {
                 Some(fid) => {
-                    if let Some(folder) = ws.folders.iter_mut().find(|f| f.id == fid) {
-                        folder.tabs.push(tab);
+                    if let Some(&idx) = folder_indices.get(fid) {
+                        ws.folders[idx].tabs.push(tab);
                     }
                 }
                 None => {
@@ -429,6 +432,7 @@ fn parse_items_into_workspace(
             }
         } else if is_folder_item(item) {
             let folder_id = item_id.to_string();
+            let idx = ws.folders.len();
             ws.folders.push(ParsedFolder {
                 id: folder_id.clone(),
                 name: extract_item_title(item),
@@ -436,11 +440,13 @@ fn parse_items_into_workspace(
                 workspace_id: ws.uuid.clone(),
                 tabs: Vec::new(),
             });
+            folder_indices.entry(folder_id.clone()).or_insert(idx);
 
             if let Some(children) = find_children_ids(item) {
                 parse_items_into_workspace(
                     ws,
-                    all_items,
+                    item_index,
+                    folder_indices,
                     children,
                     is_pinned_section,
                     Some(&folder_id),
@@ -886,5 +892,155 @@ mod tests {
         // Unpinned tab is parsed
         assert_eq!(res.workspaces[0].regular_tabs.len(), 1);
         assert_eq!(res.workspaces[0].regular_tabs[0].title, "Hacker News");
+    }
+
+    #[test]
+    fn parses_5k_arc_sidebar_items_with_nested_folders_and_missing_refs() {
+        let num_folders = 100usize;
+        let tabs_per_folder = 48usize;
+        let mut items: Vec<Value> =
+            Vec::with_capacity((num_folders * (tabs_per_folder + 1) + 2) * 2);
+        let mut root_children: Vec<Value> = Vec::with_capacity(num_folders + 1);
+        root_children.push(serde_json::json!("missing-dangling-id"));
+
+        for f in 0..num_folders {
+            let fid = format!("folder-{f}");
+            root_children.push(serde_json::json!(fid));
+            let mut f_children: Vec<Value> = Vec::with_capacity(tabs_per_folder);
+            for t in 0..tabs_per_folder {
+                let tid = format!("tab-{f}-{t}");
+                f_children.push(serde_json::json!(tid));
+                items.push(serde_json::json!(tid));
+                items.push(serde_json::json!({
+                    "id": tid,
+                    "data": {
+                        "tab": {
+                            "savedURL": format!("https://example.com/{f}/{t}"),
+                            "savedTitle": format!("Tab {f}-{t}")
+                        }
+                    }
+                }));
+            }
+            items.push(serde_json::json!(fid));
+            items.push(serde_json::json!({
+                "id": fid,
+                "title": format!("Folder {f}"),
+                "data": { "list": {} },
+                "childrenIds": f_children
+            }));
+        }
+
+        items.push(serde_json::json!("pinned-root"));
+        items.push(serde_json::json!({
+            "id": "pinned-root",
+            "data": { "itemContainer": {} },
+            "childrenIds": root_children
+        }));
+
+        let fixture = serde_json::json!({
+            "firebaseSyncState": {
+                "syncData": {
+                    "spaceModels": [
+                        "space-big",
+                        {
+                            "title": "Big Space",
+                            "containerIDs": ["pinned", "pinned-root"]
+                        }
+                    ],
+                    "items": items
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("StorableSidebar.json"),
+            serde_json::to_string(&fixture).unwrap(),
+        )
+        .unwrap();
+
+        let res = parse_arc_sidebar(tmp.path()).unwrap();
+        assert_eq!(res.workspaces.len(), 1);
+        assert_eq!(res.workspaces[0].folders.len(), num_folders);
+        let total_tabs: usize = res.workspaces[0].folders.iter().map(|f| f.tabs.len()).sum();
+        assert_eq!(total_tabs, num_folders * tabs_per_folder);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_arc_sidebar_5k_items() {
+        let num_folders = 100usize;
+        let tabs_per_folder = 49usize;
+        let mut items: Vec<Value> =
+            Vec::with_capacity((num_folders * (tabs_per_folder + 1) + 2) * 2);
+        let mut root_children: Vec<Value> = Vec::with_capacity(num_folders);
+
+        for f in 0..num_folders {
+            let fid = format!("folder-{f}");
+            root_children.push(serde_json::json!(fid));
+            let mut f_children: Vec<Value> = Vec::with_capacity(tabs_per_folder);
+            for t in 0..tabs_per_folder {
+                let tid = format!("tab-{f}-{t}");
+                f_children.push(serde_json::json!(tid));
+                items.push(serde_json::json!(tid));
+                items.push(serde_json::json!({
+                    "id": tid,
+                    "data": {
+                        "tab": {
+                            "savedURL": format!("https://bench.example/{f}/{t}"),
+                            "savedTitle": format!("Tab {f}-{t}")
+                        }
+                    }
+                }));
+            }
+            items.push(serde_json::json!(fid));
+            items.push(serde_json::json!({
+                "id": fid,
+                "title": format!("Folder {f}"),
+                "data": { "list": {} },
+                "childrenIds": f_children
+            }));
+        }
+
+        items.push(serde_json::json!("pinned-root"));
+        items.push(serde_json::json!({
+            "id": "pinned-root",
+            "data": { "itemContainer": {} },
+            "childrenIds": root_children
+        }));
+
+        let fixture = serde_json::json!({
+            "firebaseSyncState": {
+                "syncData": {
+                    "spaceModels": [
+                        "space-bench",
+                        {
+                            "title": "Bench Space",
+                            "containerIDs": ["pinned", "pinned-root"]
+                        }
+                    ],
+                    "items": items
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("StorableSidebar.json"),
+            serde_json::to_string(&fixture).unwrap(),
+        )
+        .unwrap();
+
+        let start = std::time::Instant::now();
+        let res = parse_arc_sidebar(tmp.path()).unwrap();
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let total_tabs: usize = res.workspaces[0].folders.iter().map(|f| f.tabs.len()).sum();
+        assert_eq!(total_tabs, num_folders * tabs_per_folder);
+        println!(
+            "10WH_BENCH arc_sidebar_5k_items folders={} tabs={} elapsed_ms={:.2}",
+            res.workspaces[0].folders.len(),
+            total_tabs,
+            elapsed_ms
+        );
     }
 }

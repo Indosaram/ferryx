@@ -257,6 +257,11 @@ impl LegacyStore {
                 skipped_duplicates: 0,
             });
         }
+        if self.readonly_fallback {
+            return Err(VaultError::MigrationFailed(
+                "legacy vault is in read-only fallback mode after migration failure".into(),
+            ));
+        }
         for login in logins {
             validate(login.username, login.password)?;
         }

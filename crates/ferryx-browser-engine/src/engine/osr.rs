@@ -694,6 +694,7 @@ pub fn open(tab: String, rect: WireRect, visible: bool, url: &str) {
             Pane::with_surface(Surface::Offscreen(browser.clone()), rect, visible),
         )
     });
+    super::register_browser_key(browser.identifier(), Key::Tab(tab.clone()));
     if let Some(host) = browser.host() {
         host.was_hidden((!visible) as _);
     }
@@ -733,6 +734,7 @@ pub fn hold_popup(browser: &Browser, disposition: Option<&str>, opener: Option<S
     pane.disposition = disposition.map(str::to_string);
     pane.opener = opener.clone();
     super::POPUPS.with_borrow_mut(|popups| popups.insert(id, pane));
+    super::register_browser_key(browser.identifier(), Key::Popup(id));
     emit(Event::Popup {
         popup: id,
         handle: 0,

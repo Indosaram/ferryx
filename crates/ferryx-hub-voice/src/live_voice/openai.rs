@@ -29,7 +29,40 @@ pub const DEFAULT_OPENAI_WEBRTC_CALLS_URL: &str = "https://api.openai.com/v1/rea
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const WEBRTC_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+const WEBRTC_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const WEBRTC_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const CHANNEL_CAPACITY: usize = 64;
+
+fn webrtc_http_client(endpoint: &str) -> &'static reqwest::Client {
+    if crate::voice::is_loopback_http(endpoint) {
+        static NO_PROXY_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        NO_PROXY_CLIENT.get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(WEBRTC_HTTP_TIMEOUT)
+                .connect_timeout(WEBRTC_CONNECT_TIMEOUT)
+                .pool_idle_timeout(WEBRTC_POOL_IDLE_TIMEOUT)
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "falling back to default loopback WebRTC reqwest client");
+                    reqwest::Client::new()
+                })
+        })
+    } else {
+        static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        CLIENT.get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(WEBRTC_HTTP_TIMEOUT)
+                .connect_timeout(WEBRTC_CONNECT_TIMEOUT)
+                .pool_idle_timeout(WEBRTC_POOL_IDLE_TIMEOUT)
+                .build()
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "falling back to default WebRTC reqwest client");
+                    reqwest::Client::new()
+                })
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenaiToolCallItem {
@@ -184,13 +217,7 @@ pub async fn negotiate_openai_webrtc_at(
         .part("sdp", sdp_part)
         .part("session", session_part);
 
-    let mut builder = reqwest::Client::builder().timeout(WEBRTC_HTTP_TIMEOUT);
-    if endpoint.starts_with("http://127.0.0.1") || endpoint.starts_with("http://localhost") {
-        builder = builder.no_proxy();
-    }
-    let client = builder
-        .build()
-        .map_err(|error| format!("failed to construct HTTP client: {error}"))?;
+    let client = webrtc_http_client(endpoint);
 
     let response = client
         .post(endpoint)

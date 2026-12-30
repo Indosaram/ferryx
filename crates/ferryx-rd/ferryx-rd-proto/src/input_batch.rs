@@ -46,7 +46,7 @@ impl WireCodec for InputBatch {
         out.extend_from_slice(&self.sequence.to_be_bytes());
         out.extend_from_slice(&(self.samples.len() as u16).to_be_bytes());
         for event in &self.samples {
-            out.extend(event.encode()?);
+            event.encode_into(&mut out)?;
         }
         Ok(out)
     }
@@ -264,5 +264,53 @@ mod tests {
         assert_eq!(events[0].x, 0.9);
         assert_eq!(events[1].scroll_dx, 5.0);
         assert!(host.accept(&batch, false).is_empty());
+    }
+
+    #[test]
+    fn input_batch_encode_full_48_sample_batch_single_exact_allocation() {
+        let samples: Vec<InputEvent> = (0..MAX_INPUT_SAMPLES)
+            .map(|i| {
+                let kind = if i % 2 == 0 {
+                    InputEventType::MouseMove
+                } else {
+                    InputEventType::RelativeMove
+                };
+                motion(kind, (i as f32) * 0.01)
+            })
+            .collect();
+        let batch = InputBatch {
+            epoch: 42,
+            sequence: 9001,
+            samples,
+        };
+        let encoded = batch.encode().unwrap();
+        let expected_len = 18 + MAX_INPUT_SAMPLES * InputEvent::SIZE;
+        assert_eq!(encoded.len(), expected_len);
+        assert_eq!(encoded.capacity(), expected_len);
+        assert_eq!(InputBatch::decode(&encoded).unwrap(), batch);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_input_batch_encode() {
+        const ITERS: usize = 100_000;
+        let samples: Vec<InputEvent> = (0..MAX_INPUT_SAMPLES)
+            .map(|i| motion(InputEventType::MouseMove, (i as f32) * 0.01))
+            .collect();
+        let batch = InputBatch {
+            epoch: 7,
+            sequence: 12345,
+            samples,
+        };
+        let mut total_bytes = 0usize;
+        let started = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let encoded = batch.encode().unwrap();
+            total_bytes += encoded.len();
+        }
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "10WH_BENCH ferryx-rd-proto input_batch_encode iters={ITERS} samples={MAX_INPUT_SAMPLES} total_bytes={total_bytes} elapsed_ms={elapsed_ms:.2}"
+        );
     }
 }

@@ -293,10 +293,47 @@ const RemoteBrowserView: React.FC<RemoteBrowserProps & { session: UseRemoteBrows
   const reconnectButtonRef = useRef<HTMLButtonElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const keyboardRef = useRef<HTMLTextAreaElement>(null);
+  const onInputRef = useRef(onInput);
+  onInputRef.current = onInput;
+  const cachedViewportRectRef = useRef<DOMRect | null>(null);
+  const pendingWheelRef = useRef<{ u: number; v: number; deltaX: number; deltaY: number } | null>(null);
+  const wheelFrameRef = useRef<number | null>(null);
   const displayedFrameRef = useRef<DecodedBrowserFrame | null>(null);
   displayedFrameRef.current = displayedFrame;
   const framesByUrlRef = useRef<Map<string, DecodedBrowserFrame>>(new Map());
   const activeStreamIdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    const invalidateRect = () => {
+      cachedViewportRectRef.current = null;
+    };
+    const resizeObserver =
+      viewport && typeof ResizeObserver !== "undefined" ? new ResizeObserver(invalidateRect) : null;
+    if (viewport && resizeObserver) resizeObserver.observe(viewport);
+    window.addEventListener("resize", invalidateRect, { passive: true });
+    window.addEventListener("scroll", invalidateRect, { passive: true, capture: true });
+    return () => {
+      resizeObserver?.disconnect();
+      window.removeEventListener("resize", invalidateRect);
+      window.removeEventListener("scroll", invalidateRect, true);
+      cachedViewportRectRef.current = null;
+      if (wheelFrameRef.current !== null) {
+        cancelAnimationFrame(wheelFrameRef.current);
+        wheelFrameRef.current = null;
+      }
+      pendingWheelRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (status !== "closed") return;
+    if (wheelFrameRef.current !== null) {
+      cancelAnimationFrame(wheelFrameRef.current);
+      wheelFrameRef.current = null;
+    }
+    pendingWheelRef.current = null;
+  }, [status]);
 
   // Bind each incoming frame to its exact image URL identity and evict stale/cancelled entries (R4-11)
   useEffect(() => {
@@ -447,9 +484,19 @@ const RemoteBrowserView: React.FC<RemoteBrowserProps & { session: UseRemoteBrows
     if (e.touches.length === 0) gestureRef.current = null;
   };
 
+  const getViewportRect = (viewport: HTMLDivElement): DOMRect => {
+    const cached = cachedViewportRectRef.current;
+    if (cached && (cached.width > 0 || cached.height > 0)) return cached;
+    const next = viewport.getBoundingClientRect();
+    if (next.width > 0 || next.height > 0) {
+      cachedViewportRectRef.current = next;
+    }
+    return next;
+  };
+
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (status === "closed" || !onInput || !displayedFrame || !viewportRef.current) return;
-    const rect = viewportRef.current.getBoundingClientRect();
+    const rect = getViewportRect(viewportRef.current);
     const point = resolveViewportClickParams(
       e.clientX - rect.left,
       e.clientY - rect.top,
@@ -460,7 +507,33 @@ const RemoteBrowserView: React.FC<RemoteBrowserProps & { session: UseRemoteBrows
     );
     if (!point) return;
     const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? rect.height : 1;
-    onInput({ command: "scroll", u: point.u, v: point.v, deltaX: e.deltaX * unit, deltaY: e.deltaY * unit });
+    const deltaX = e.deltaX * unit;
+    const deltaY = e.deltaY * unit;
+    const existing = pendingWheelRef.current;
+    if (existing) {
+      existing.u = point.u;
+      existing.v = point.v;
+      existing.deltaX += deltaX;
+      existing.deltaY += deltaY;
+    } else {
+      pendingWheelRef.current = { u: point.u, v: point.v, deltaX, deltaY };
+    }
+    if (wheelFrameRef.current === null) {
+      wheelFrameRef.current = requestAnimationFrame(() => {
+        wheelFrameRef.current = null;
+        const pending = pendingWheelRef.current;
+        pendingWheelRef.current = null;
+        if (pending && (pending.deltaX !== 0 || pending.deltaY !== 0)) {
+          onInputRef.current?.({
+            command: "scroll",
+            u: pending.u,
+            v: pending.v,
+            deltaX: pending.deltaX,
+            deltaY: pending.deltaY,
+          });
+        }
+      });
+    }
   };
 
   const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {

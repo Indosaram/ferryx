@@ -8,6 +8,14 @@ use std::path::Path;
 use super::HydrationMethod;
 
 pub(super) const COW_METHOD: Option<HydrationMethod> = Some(HydrationMethod::Reflink);
+pub(super) const SUPPORTS_DIR_CLONE: bool = false;
+
+pub(super) fn clone_dir(_source: &Path, _target: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "directory cloning is not supported on this platform",
+    ))
+}
 
 // <linux/fs.h>: _IOW(0x94, 9, int). The request parameter is `c_ulong` on glibc and `c_int` on
 // musl; the value fits both.

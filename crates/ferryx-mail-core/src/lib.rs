@@ -25,6 +25,7 @@ pub mod test_helpers {
         conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
         conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
         crate::db::migrations::run_migrations(&conn).unwrap();
+        crate::db::ensure_email_perf_indexes(&conn).unwrap();
         conn
     }
 

@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
@@ -17,7 +18,7 @@ use axum::{
 };
 use dashmap::DashMap;
 use ferryx_rd_proto::{
-    decode_relay_frame, relay_host_id_ok, relay_register_token_matches, relay_token_matches,
+    decode_relay_frame_ref, relay_host_id_ok, relay_register_token_matches, relay_token_matches,
     RelayControl, RELAY_CHANNEL_UDP, RELAY_FRAME_HEADER_LEN, RELAY_MAX_PAYLOAD_LEN,
     RELAY_MAX_SESSIONS_PER_HOST,
 };
@@ -53,8 +54,14 @@ const MEDIA_QUEUE_DEPTH: usize = 256;
 const WRITE_BATCH: usize = 64;
 /// How long a closing socket's writer may keep draining queued messages.
 const WRITER_CLOSE_GRACE: Duration = Duration::from_secs(2);
+/// Upper bound on the coarse periodic idle-timeout sweep, replacing per-packet timer churn.
+const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// Set by the Fly proxy to the real client address; behind it the TCP peer is the proxy.
 const FLY_CLIENT_IP: &str = "fly-client-ip";
+
+fn idle_check_period(idle: Duration) -> Duration {
+    IDLE_CHECK_INTERVAL.min((idle / 2).max(Duration::from_millis(10)))
+}
 
 #[derive(Debug, Error)]
 pub enum RelayError {
@@ -115,10 +122,15 @@ struct AppState {
     inner: Arc<StateInner>,
 }
 
+struct HostEntry {
+    lane: Lane,
+    sessions: HashSet<Uuid>,
+}
+
 struct StateInner {
     config: RelayConfig,
-    hosts: DashMap<String, Lane>,
-    sessions: DashMap<String, Session>,
+    hosts: DashMap<String, HostEntry>,
+    sessions: DashMap<Uuid, Session>,
     rates: DashMap<IpAddr, Vec<Instant>>,
     rates_pruned: Mutex<Instant>,
 }
@@ -349,32 +361,34 @@ impl AppState {
         });
     }
 
-    fn session_count(&self, host_id: &str) -> usize {
-        self.inner
-            .sessions
-            .iter()
-            .filter(|entry| entry.host_id == host_id)
-            .count()
+    /// Removes only the session IDs owned by `host_id` in O(k_host) instead of scanning all shards.
+    fn drop_session_ids(&self, session_ids: HashSet<Uuid>) {
+        for id in session_ids {
+            self.inner.sessions.remove(&id);
+        }
     }
 
-    fn drop_sessions(&self, host_id: &str) {
-        let doomed: Vec<String> = self
-            .inner
-            .sessions
-            .iter()
-            .filter(|entry| entry.host_id == host_id)
-            .map(|entry| entry.key().clone())
-            .collect();
-        for id in doomed {
-            self.inner.sessions.remove(&id);
+    /// Removes `session_id` from the host's secondary index if `host_tx` is still live.
+    fn untrack_host_session(&self, host_id: &str, host_tx: &Lane, session_id: Uuid) {
+        if let Some(mut host) = self.inner.hosts.get_mut(host_id) {
+            if host.lane.same_channel(host_tx) {
+                host.sessions.remove(&session_id);
+            }
         }
     }
 
     /// Installs `lane` as the host's registration and closes the socket it replaces.
     fn replace_host(&self, host_id: &str, lane: Lane) {
-        self.drop_sessions(host_id);
-        if let Some(replaced) = self.inner.hosts.insert(host_id.to_owned(), lane) {
-            replaced.close();
+        let replaced = self.inner.hosts.insert(
+            host_id.to_owned(),
+            HostEntry {
+                lane,
+                sessions: HashSet::new(),
+            },
+        );
+        if let Some(replaced) = replaced {
+            self.drop_session_ids(replaced.sessions);
+            replaced.lane.close();
         }
     }
 
@@ -384,9 +398,9 @@ impl AppState {
         let removed = self
             .inner
             .hosts
-            .remove_if(host_id, |_, live| live.same_channel(lane));
-        if removed.is_some() {
-            self.drop_sessions(host_id);
+            .remove_if(host_id, |_, live| live.lane.same_channel(lane));
+        if let Some((_, entry)) = removed {
+            self.drop_session_ids(entry.sessions);
         }
     }
 
@@ -396,27 +410,29 @@ impl AppState {
     fn open_session(
         &self,
         host_id: &str,
-        session_id: &str,
+        session_id: Uuid,
         session: Session,
     ) -> Result<Lane, Message> {
-        let Some(host) = self.inner.hosts.get_mut(host_id) else {
+        let Some(mut host) = self.inner.hosts.get_mut(host_id) else {
             return Err(error_message("not_found", "host is not registered"));
         };
-        if self.session_count(host_id) >= self.inner.config.max_sessions_per_host {
+        if host.sessions.len() >= self.inner.config.max_sessions_per_host {
             return Err(error_message("session_limit", "too many sessions"));
         }
-        self.inner.sessions.insert(session_id.to_owned(), session);
-        Ok(host.value().clone())
+        host.sessions.insert(session_id);
+        self.inner.sessions.insert(session_id, session);
+        Ok(host.lane.clone())
     }
 
     /// Forgets a session the host was told about and, if it was still live, tells
     /// the host to drop its side too. Whoever removes the entry tells the host.
-    fn end_session(&self, session_id: &str, host_tx: &Lane, reason: &str) {
-        if self.inner.sessions.remove(session_id).is_none() {
+    fn end_session(&self, session_id: Uuid, host_id: &str, host_tx: &Lane, reason: &str) {
+        if self.inner.sessions.remove(&session_id).is_none() {
             return;
         }
+        self.untrack_host_session(host_id, host_tx, session_id);
         if let Ok(message) = text_message(&RelayControl::SessionClosed {
-            session_id: session_id.to_owned(),
+            session_id: session_id.to_string(),
             reason: reason.to_owned(),
         }) {
             let _ = host_tx.send_control(message);
@@ -551,6 +567,9 @@ async fn host_socket(mut socket: WebSocket, state: AppState, ip: IpAddr) {
     let mut last = tokio::time::Instant::now();
     let mut ping = tokio::time::interval(state.inner.config.heartbeat);
     ping.tick().await;
+    let mut idle_check = tokio::time::interval(idle_check_period(idle));
+    idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    idle_check.tick().await;
     loop {
         tokio::select! {
             incoming = stream.next() => {
@@ -582,7 +601,11 @@ async fn host_socket(mut socket: WebSocket, state: AppState, ip: IpAddr) {
                 tracing::info!(%host_id, "relay: host socket replaced or too slow");
                 break;
             }
-            _ = tokio::time::sleep_until(last + idle) => break,
+            _ = idle_check.tick() => {
+                if last.elapsed() >= idle {
+                    break;
+                }
+            }
         }
     }
     state.release_host(&host_id, &tx);
@@ -597,8 +620,11 @@ fn handle_host_text(state: &AppState, host_id: &str, text: &str, tx: &Lane) {
     match control {
         RelayControl::Pong | RelayControl::Ping => {}
         RelayControl::Accept { session_id } => {
+            let Ok(session_uuid) = Uuid::parse_str(&session_id) else {
+                return;
+            };
             let sender = {
-                let Some(session) = state.inner.sessions.get(&session_id) else {
+                let Some(session) = state.inner.sessions.get(&session_uuid) else {
                     return;
                 };
                 if session.host_id != host_id {
@@ -615,15 +641,19 @@ fn handle_host_text(state: &AppState, host_id: &str, text: &str, tx: &Lane) {
             }
         }
         RelayControl::SessionClosed { session_id, reason } => {
+            let Ok(session_uuid) = Uuid::parse_str(&session_id) else {
+                return;
+            };
             // Removing the entry ends an established client's writer; a pending
             // connect learns the host's reason instead of waiting out the timeout.
             let Some((_, session)) = state
                 .inner
                 .sessions
-                .remove_if(&session_id, |_, session| session.host_id == host_id)
+                .remove_if(&session_uuid, |_, session| session.host_id == host_id)
             else {
                 return;
             };
+            state.untrack_host_session(host_id, tx, session_uuid);
             tracing::info!(%host_id, %session_id, %reason, "relay: host closed session");
             if let Ok(Some(sender)) = session.accept_tx.into_inner() {
                 let _ = sender.send(Err(reason));
@@ -636,23 +666,20 @@ fn handle_host_text(state: &AppState, host_id: &str, text: &str, tx: &Lane) {
 }
 
 fn forward_from_host(state: &AppState, host_id: &str, bytes: Bytes, host_tx: &Lane) -> bool {
-    let frame = match decode_relay_frame(&bytes) {
-        Ok(frame) => frame,
+    let (session_bytes, channel, payload_len) = match decode_relay_frame_ref(&bytes) {
+        Ok(frame) => (frame.session_id, frame.channel, frame.payload.len()),
         Err(_) => {
             let _ = host_tx.send_control(error_message("bad_frame", "invalid frame"));
             return false;
         }
     };
-    if frame.payload.len() > state.inner.config.max_payload_len {
+    if payload_len > state.inner.config.max_payload_len {
         let _ = host_tx.send_control(error_message("bad_frame", "payload too large"));
         return false;
     }
-    let Ok(id) = Uuid::from_slice(&frame.session_id) else {
-        return true;
-    };
-    let key = id.to_string();
+    let id = Uuid::from_bytes(session_bytes);
     let client_tx = {
-        let Some(session) = state.inner.sessions.get(&key) else {
+        let Some(session) = state.inner.sessions.get(&id) else {
             return true;
         };
         if session.host_id != host_id {
@@ -662,13 +689,13 @@ fn forward_from_host(state: &AppState, host_id: &str, bytes: Bytes, host_tx: &La
             > state.inner.config.max_session_duration
         {
             drop(session);
-            state.end_session(&key, host_tx, "session expired");
+            state.end_session(id, host_id, host_tx, "session expired");
             return true;
         }
         session.client_tx.clone()
     };
-    tracing::debug!(host_id, %key, len = bytes.len(), "relay: host uplink bytes");
-    let _ = client_tx.send_frame(frame.channel, Message::Binary(bytes));
+    tracing::debug!(host_id, %id, len = bytes.len(), "relay: host uplink bytes");
+    let _ = client_tx.send_frame(channel, Message::Binary(bytes));
     true
 }
 
@@ -725,7 +752,7 @@ async fn client_socket(mut socket: WebSocket, state: AppState, host_id: String, 
         accept_tx: Mutex::new(Some(accept_tx)),
         created: Instant::now(),
     };
-    let host_tx = match state.open_session(&host_id, &session_id, session) {
+    let host_tx = match state.open_session(&host_id, session_uuid, session) {
         Ok(host_tx) => host_tx,
         Err(error) => {
             let _ = socket.send(error).await;
@@ -733,7 +760,8 @@ async fn client_socket(mut socket: WebSocket, state: AppState, host_id: String, 
         }
     };
     if !host_tx.send_control(incoming) {
-        state.inner.sessions.remove(&session_id);
+        state.inner.sessions.remove(&session_uuid);
+        state.untrack_host_session(&host_id, &host_tx, session_uuid);
         let _ = socket
             .send(error_message("not_found", "host is not registered"))
             .await;
@@ -748,7 +776,7 @@ async fn client_socket(mut socket: WebSocket, state: AppState, host_id: String, 
             return;
         }
         Ok(Err(_)) | Err(_) => {
-            state.end_session(&session_id, &host_tx, "host did not accept");
+            state.end_session(session_uuid, &host_id, &host_tx, "host did not accept");
             let _ = socket
                 .send(error_message("not_found", "host did not accept"))
                 .await;
@@ -758,13 +786,13 @@ async fn client_socket(mut socket: WebSocket, state: AppState, host_id: String, 
     let connected = match text_message(&RelayControl::Connected) {
         Ok(message) => message,
         Err(_) => {
-            state.end_session(&session_id, &host_tx, "relay failed");
+            state.end_session(session_uuid, &host_id, &host_tx, "relay failed");
             return;
         }
     };
     tracing::info!(%host_id, %session_id, "relay: session connected");
     if socket.send(connected).await.is_err() {
-        state.end_session(&session_id, &host_tx, "client disconnected");
+        state.end_session(session_uuid, &host_id, &host_tx, "client disconnected");
         return;
     }
 
@@ -772,7 +800,11 @@ async fn client_socket(mut socket: WebSocket, state: AppState, host_id: String, 
     let mut writer = spawn_writer(sink, client_rx);
     let session_bytes = *session_uuid.as_bytes();
     let max_payload = state.inner.config.max_payload_len;
+    let idle = state.inner.config.idle_timeout;
     let mut last = tokio::time::Instant::now();
+    let mut idle_check = tokio::time::interval(idle_check_period(idle));
+    idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    idle_check.tick().await;
     loop {
         tokio::select! {
             incoming = stream.next() => {
@@ -783,7 +815,7 @@ async fn client_socket(mut socket: WebSocket, state: AppState, host_id: String, 
                         let forwarded = forward_from_client(
                             &state,
                             &host_id,
-                            &session_id,
+                            session_uuid,
                             &session_bytes,
                             bytes,
                             max_payload,
@@ -821,14 +853,16 @@ async fn client_socket(mut socket: WebSocket, state: AppState, host_id: String, 
                 tracing::warn!(%session_id, "relay: client too slow, closing");
                 break;
             }
-            _ = tokio::time::sleep_until(last + state.inner.config.idle_timeout) => {
-                tracing::warn!(%session_id, "relay: client ws idle timeout");
-                break;
+            _ = idle_check.tick() => {
+                if last.elapsed() >= idle {
+                    tracing::warn!(%session_id, "relay: client ws idle timeout");
+                    break;
+                }
             }
         }
     }
     tracing::info!(%session_id, "relay: client ws loop exited");
-    state.end_session(&session_id, &host_tx, "client disconnected");
+    state.end_session(session_uuid, &host_id, &host_tx, "client disconnected");
     finish_writer(writer).await;
 }
 
@@ -843,40 +877,50 @@ enum ClientFrameError {
 async fn forward_from_client(
     state: &AppState,
     host_id: &str,
-    session_id: &str,
+    session_uuid: Uuid,
     session_bytes: &[u8; 16],
     bytes: Bytes,
     max_payload: usize,
     host_tx: &Lane,
 ) -> Result<(), ClientFrameError> {
-    let Ok(frame) = decode_relay_frame(&bytes) else {
-        return Err(ClientFrameError::Invalid);
+    let (frame_session_id, channel, payload_len) = match decode_relay_frame_ref(&bytes) {
+        Ok(frame) => (frame.session_id, frame.channel, frame.payload.len()),
+        Err(_) => return Err(ClientFrameError::Invalid),
     };
-    if frame.payload.len() > max_payload {
+    if payload_len > max_payload {
         return Err(ClientFrameError::Invalid);
     }
-    let bytes = if frame.session_id == [0_u8; 16] {
-        let mut owned = bytes.to_vec();
-        owned[..16].copy_from_slice(session_bytes);
-        Bytes::from(owned)
-    } else if frame.session_id != *session_bytes {
+    let bytes = if frame_session_id == [0_u8; 16] {
+        // Rewrite the 16-byte session header in-place when uniquely owned.
+        match bytes.try_into_mut() {
+            Ok(mut buf) => {
+                buf[..16].copy_from_slice(session_bytes);
+                buf.freeze()
+            }
+            Err(shared) => {
+                let mut owned = shared.to_vec();
+                owned[..16].copy_from_slice(session_bytes);
+                Bytes::from(owned)
+            }
+        }
+    } else if frame_session_id != *session_bytes {
         return Err(ClientFrameError::Invalid);
     } else {
         bytes
     };
-    if !state.inner.sessions.contains_key(session_id) {
+    if !state.inner.sessions.contains_key(&session_uuid) {
         return Err(ClientFrameError::Invalid);
     }
     let Some(live_host) = state.inner.hosts.get(host_id) else {
         return Err(ClientFrameError::Invalid);
     };
-    if !live_host.same_channel(host_tx) {
+    if !live_host.lane.same_channel(host_tx) {
         return Err(ClientFrameError::Invalid);
     }
     drop(live_host);
     let message = Message::Binary(bytes);
     match host_tx
-        .send_client_frame(frame.channel, message, CLIENT_FRAME_WAIT)
+        .send_client_frame(channel, message, CLIENT_FRAME_WAIT)
         .await
     {
         Queued::Sent => Ok(()),
@@ -891,8 +935,8 @@ mod tests {
 
     use axum::extract::connect_info::IntoMakeServiceWithConnectInfo;
     use ferryx_rd_proto::{
-        encode_relay_frame, relay_register_token, relay_token, RelayControl, RELAY_CHANNEL_TCP,
-        RELAY_CHANNEL_UDP, RELAY_MAX_PAYLOAD_LEN,
+        decode_relay_frame, encode_relay_frame, relay_register_token, relay_token, RelayControl,
+        RELAY_CHANNEL_TCP, RELAY_CHANNEL_UDP, RELAY_MAX_PAYLOAD_LEN,
     };
     use futures_util::{SinkExt, StreamExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -1430,5 +1474,243 @@ mod tests {
         drop(rx);
         assert!(!lane.send_frame(RELAY_CHANNEL_UDP, media()));
         assert!(!lane.send_control(Message::Text("control".into())));
+    }
+
+    #[test]
+    fn host_session_index_stays_consistent_across_10k_sessions_and_host_churn() {
+        let mut config = test_config();
+        config.max_sessions_per_host = 4;
+        let state = AppState::new(config);
+
+        let mut host_lanes = Vec::with_capacity(2_500);
+        let mut session_ids = Vec::with_capacity(10_000);
+        for host_idx in 0..2_500 {
+            let host_id = format!("host-{host_idx}");
+            let (lane, _rx) = Lane::new();
+            state.replace_host(&host_id, lane.clone());
+            host_lanes.push((host_id.clone(), lane));
+            for _ in 0..4 {
+                let id = Uuid::new_v4();
+                let (client_tx, _client_rx) = Lane::new();
+                let (accept_tx, _accept_rx) = oneshot::channel();
+                let session = Session {
+                    host_id: host_id.clone(),
+                    client_tx,
+                    accept_tx: Mutex::new(Some(accept_tx)),
+                    created: Instant::now(),
+                };
+                assert!(state.open_session(&host_id, id, session).is_ok());
+                session_ids.push((host_id.clone(), id));
+            }
+            // Fifth session must be rejected in O(1).
+            let (client_tx, _client_rx) = Lane::new();
+            let (accept_tx, _accept_rx) = oneshot::channel();
+            let overflow = Session {
+                host_id: host_id.clone(),
+                client_tx,
+                accept_tx: Mutex::new(Some(accept_tx)),
+                created: Instant::now(),
+            };
+            assert!(state
+                .open_session(&host_id, Uuid::new_v4(), overflow)
+                .is_err());
+        }
+        assert_eq!(state.inner.sessions.len(), 10_000);
+
+        // End one session on host-0 and confirm capacity opens back up.
+        let (first_host, first_lane) = &host_lanes[0];
+        let first_session = session_ids[0].1;
+        state.end_session(first_session, first_host, first_lane, "done");
+        assert_eq!(state.inner.sessions.len(), 9_999);
+        assert_eq!(state.inner.hosts.get(first_host).unwrap().sessions.len(), 3);
+
+        // Replacing host-1 drops only host-1's 4 sessions.
+        let (second_host, _second_lane) = &host_lanes[1];
+        let (replacement_lane, _rx) = Lane::new();
+        state.replace_host(second_host, replacement_lane.clone());
+        assert_eq!(state.inner.sessions.len(), 9_995);
+        assert!(state
+            .inner
+            .hosts
+            .get(second_host)
+            .unwrap()
+            .sessions
+            .is_empty());
+
+        // Stale release must NOT remove the replacement registration.
+        state.release_host(second_host, &_second_lane);
+        assert!(state.inner.hosts.contains_key(second_host));
+
+        // Live release drops the remaining hosts cleanly.
+        state.release_host(second_host, &replacement_lane);
+        assert!(!state.inner.hosts.contains_key(second_host));
+        assert_eq!(state.inner.sessions.len(), 9_995);
+    }
+
+    #[tokio::test]
+    async fn client_nil_header_is_rewritten_in_place_and_wrong_session_is_rejected() {
+        let state = AppState::new(test_config());
+        let host_id = "host-rewrite";
+        let (host_tx, mut host_rx) = Lane::new();
+        state.replace_host(host_id, host_tx.clone());
+        let session_uuid = Uuid::new_v4();
+        let (client_tx, _client_rx) = Lane::new();
+        let (accept_tx, _accept_rx) = oneshot::channel();
+        state
+            .open_session(
+                host_id,
+                session_uuid,
+                Session {
+                    host_id: host_id.to_owned(),
+                    client_tx,
+                    accept_tx: Mutex::new(Some(accept_tx)),
+                    created: Instant::now(),
+                },
+            )
+            .unwrap();
+
+        let payload = b"client-nil-payload";
+        let nil_frame =
+            Bytes::from(encode_relay_frame(&[0_u8; 16], RELAY_CHANNEL_TCP, payload).unwrap());
+        let forwarded = forward_from_client(
+            &state,
+            host_id,
+            session_uuid,
+            session_uuid.as_bytes(),
+            nil_frame,
+            RELAY_MAX_PAYLOAD_LEN,
+            &host_tx,
+        )
+        .await;
+        assert!(forwarded.is_ok());
+        match host_rx.control.try_recv().unwrap() {
+            Message::Binary(bytes) => {
+                let decoded = decode_relay_frame(&bytes).unwrap();
+                assert_eq!(decoded.session_id, *session_uuid.as_bytes());
+                assert_eq!(decoded.payload, payload);
+            }
+            other => panic!("expected binary frame, got {other:?}"),
+        }
+
+        let wrong_uuid = Uuid::new_v4();
+        let wrong_frame = Bytes::from(
+            encode_relay_frame(wrong_uuid.as_bytes(), RELAY_CHANNEL_TCP, payload).unwrap(),
+        );
+        let rejected = forward_from_client(
+            &state,
+            host_id,
+            session_uuid,
+            session_uuid.as_bytes(),
+            wrong_frame,
+            RELAY_MAX_PAYLOAD_LEN,
+            &host_tx,
+        )
+        .await;
+        assert!(matches!(rejected, Err(ClientFrameError::Invalid)));
+    }
+
+    #[tokio::test]
+    async fn client_idle_timeout_closes_socket_with_coarse_interval() {
+        let mut config = test_config();
+        config.idle_timeout = Duration::from_millis(80);
+        let addr = spawn_server(config).await;
+        let mut host = register_host(addr, "host-idle").await;
+        let mut client =
+            send_connect(addr, "host-idle", relay_token(b"test-secret", "host-idle")).await;
+        let RelayControl::Incoming { session_id } =
+            serde_json::from_str(&next_text(&mut host).await).unwrap()
+        else {
+            panic!("expected incoming");
+        };
+        host.send(control_text(&RelayControl::Accept { session_id }))
+            .await
+            .unwrap();
+        assert!(matches!(
+            serde_json::from_str::<RelayControl>(&next_text(&mut client).await).unwrap(),
+            RelayControl::Connected
+        ));
+
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match client.next().await {
+                    None | Some(Err(_)) | Some(Ok(WsMessage::Close(_))) => return,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "idle client must close promptly");
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_relay_routing_and_session_index() {
+        let mut config = test_config();
+        config.max_sessions_per_host = 4;
+        let state = AppState::new(config);
+        for host_idx in 0..2_500 {
+            let host_id = format!("h-{host_idx}");
+            let (lane, _rx) = Lane::new();
+            state.replace_host(&host_id, lane);
+            for _ in 0..4 {
+                let (client_tx, _client_rx) = Lane::new();
+                let (accept_tx, _accept_rx) = oneshot::channel();
+                let _ = state.open_session(
+                    &host_id,
+                    Uuid::new_v4(),
+                    Session {
+                        host_id: host_id.clone(),
+                        client_tx,
+                        accept_tx: Mutex::new(Some(accept_tx)),
+                        created: Instant::now(),
+                    },
+                );
+            }
+        }
+        let started = Instant::now();
+        for i in 0..1_000 {
+            let host_id = format!("h-{i}");
+            let (lane, _rx) = Lane::new();
+            state.replace_host(&host_id, lane);
+        }
+        let index_elapsed = started.elapsed();
+
+        let host_id = "h-0";
+        let (host_tx, mut host_rx) = Lane::new();
+        state.replace_host(host_id, host_tx.clone());
+        let session_uuid = Uuid::new_v4();
+        let (client_tx, mut client_rx) = Lane::new();
+        let (accept_tx, _accept_rx) = oneshot::channel();
+        state
+            .open_session(
+                host_id,
+                session_uuid,
+                Session {
+                    host_id: host_id.to_owned(),
+                    client_tx,
+                    accept_tx: Mutex::new(Some(accept_tx)),
+                    created: Instant::now(),
+                },
+            )
+            .unwrap();
+        let payload = vec![0x42_u8; 1200];
+        let raw = Bytes::from(
+            encode_relay_frame(session_uuid.as_bytes(), RELAY_CHANNEL_UDP, &payload).unwrap(),
+        );
+        let started = Instant::now();
+        let mut forwarded = 0_usize;
+        for _ in 0..50_000 {
+            if forward_from_host(&state, host_id, raw.clone(), &host_tx) {
+                forwarded += 1;
+            }
+            let _ = client_rx.media.try_recv();
+            let _ = host_rx.media.try_recv();
+        }
+        let route_elapsed = started.elapsed();
+        println!(
+            "10WH_BENCH ferryx-rd-relay index_10k_replace_1000={:.3}ms h2c_50k_1200B={:.3}ms forwarded={forwarded}",
+            index_elapsed.as_secs_f64() * 1000.0,
+            route_elapsed.as_secs_f64() * 1000.0,
+        );
     }
 }

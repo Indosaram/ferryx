@@ -205,11 +205,12 @@ impl UnifiedStore {
         }
         Ok(logins
             .iter()
-            .map(|login| match by_key.get(&(login.origin, login.username)) {
-                Some(id) => SaveKind::Update {
-                    id: (*id).to_owned(),
-                },
-                None => SaveKind::New,
+            .map(|login| {
+                by_key
+                    .get(&(login.origin, login.username))
+                    .map_or(SaveKind::New, |id| SaveKind::Update {
+                        id: (*id).to_owned(),
+                    })
             })
             .collect())
     }

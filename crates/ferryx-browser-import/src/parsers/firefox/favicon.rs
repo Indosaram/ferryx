@@ -15,6 +15,7 @@
 //! the Chromium `Favicons` parser: one entry per icon URL, aggregating the page
 //! URLs that reference it.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -58,55 +59,95 @@ pub fn parse_firefox_favicons(profile_dir: &Path) -> ImportResult<Vec<FirefoxFav
         ));
     }
 
-    let mut stmt = conn
+    // Step 1: Load and validate icon BLOBs once per icon row without joining pages or sorting BLOBs.
+    let mut icon_stmt = conn
         .prepare(
-            "SELECT i.icon_url, p.page_url, i.data \
-             FROM moz_icons i \
-             JOIN moz_icons_to_pages itp ON itp.icon_id = i.id \
-             JOIN moz_pages_w_icons p ON p.id = itp.page_id \
-             WHERE i.data IS NOT NULL AND length(i.data) > 0 \
-             ORDER BY i.icon_url",
+            "SELECT id, icon_url, data \
+             FROM moz_icons \
+             WHERE data IS NOT NULL AND length(data) > 0",
         )
         .map_err(|e| ImportError::Parse(format!("preparing favicons query: {e}")))?;
 
-    let rows = stmt
+    let icon_rows = icon_stmt
         .query_map([], |row| {
             Ok((
-                row.get::<_, String>(0)?,
+                row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, Vec<u8>>(2)?,
             ))
         })
         .map_err(|e| ImportError::Parse(format!("querying favicons: {e}")))?;
 
-    let mut results: Vec<FirefoxFaviconEntry> = Vec::new();
-    let mut current_favicon_url = String::new();
+    let mut entries: Vec<(FirefoxFaviconEntry, HashSet<String>)> = Vec::new();
+    let mut url_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut icon_id_to_idx: HashMap<i64, usize> = HashMap::new();
 
-    for row in rows {
-        let (favicon_url, page_url, image_data) =
+    for row in icon_rows {
+        let (icon_id, favicon_url, image_data) =
             row.map_err(|e| ImportError::Parse(format!("reading favicon row: {e}")))?;
 
         if !is_valid_favicon_data(&image_data) {
             continue;
         }
 
-        if favicon_url != current_favicon_url || results.is_empty() {
-            results.push(FirefoxFaviconEntry {
-                favicon_url: favicon_url.clone(),
-                page_urls: Vec::new(),
-                image_data,
-            });
-            current_favicon_url = favicon_url;
-        }
-
-        if let Some(entry) = results.last_mut() {
-            if url::Url::parse(&page_url).is_ok() && !entry.page_urls.contains(&page_url) {
-                entry.page_urls.push(page_url);
+        if let Some(&idx) = url_to_idx.get(&favicon_url) {
+            if image_data.len() > entries[idx].0.image_data.len() {
+                entries[idx].0.image_data = image_data;
             }
+            icon_id_to_idx.entry(icon_id).or_insert(idx);
+        } else {
+            let idx = entries.len();
+            url_to_idx.insert(favicon_url.clone(), idx);
+            icon_id_to_idx.insert(icon_id, idx);
+            entries.push((
+                FirefoxFaviconEntry {
+                    favicon_url,
+                    page_urls: Vec::new(),
+                    image_data,
+                },
+                HashSet::new(),
+            ));
         }
     }
 
-    results.retain(|e| !e.page_urls.is_empty());
+    if icon_id_to_idx.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Step 2: Stream page mappings with zero BLOB I/O and O(1) deduplication.
+    let mut map_stmt = conn
+        .prepare(
+            "SELECT itp.icon_id, p.page_url \
+             FROM moz_icons_to_pages itp \
+             JOIN moz_pages_w_icons p ON p.id = itp.page_id",
+        )
+        .map_err(|e| ImportError::Parse(format!("preparing icon page mappings query: {e}")))?;
+
+    let map_rows = map_stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| ImportError::Parse(format!("querying icon page mappings: {e}")))?;
+
+    for row in map_rows {
+        let (icon_id, page_url) =
+            row.map_err(|e| ImportError::Parse(format!("reading icon page mapping row: {e}")))?;
+
+        let Some(&idx) = icon_id_to_idx.get(&icon_id) else {
+            continue;
+        };
+
+        if url::Url::parse(&page_url).is_ok() && entries[idx].1.insert(page_url.clone()) {
+            entries[idx].0.page_urls.push(page_url);
+        }
+    }
+
+    let mut results: Vec<FirefoxFaviconEntry> = entries
+        .into_iter()
+        .map(|(entry, _)| entry)
+        .filter(|e| !e.page_urls.is_empty())
+        .collect();
+    results.sort_by(|a, b| a.favicon_url.cmp(&b.favicon_url));
     Ok(results)
 }
 
@@ -329,5 +370,45 @@ mod tests {
         );
         let entries = parse_firefox_favicons(tmp.path()).unwrap();
         assert_eq!(entries.len(), 2);
+    }
+
+    #[test]
+    fn deduplicates_pages_and_drops_unmapped_icons() {
+        let tmp = tempfile::tempdir().unwrap();
+        let png = minimal_png();
+        let conn = Connection::open(tmp.path().join("favicons.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE moz_icons (id INTEGER PRIMARY KEY, icon_url TEXT NOT NULL, data BLOB);
+             CREATE TABLE moz_pages_w_icons (id INTEGER PRIMARY KEY, page_url TEXT NOT NULL);
+             CREATE TABLE moz_icons_to_pages (page_id INTEGER NOT NULL, icon_id INTEGER NOT NULL);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO moz_icons (id, icon_url, data) VALUES (1, 'https://a.test/fav', ?1), (2, 'https://orphan.test/fav', ?1)",
+            [&png],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO moz_pages_w_icons (id, page_url) VALUES (1, 'https://a.test/1'), (2, 'https://a.test/1'), (3, 'https://a.test/2')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO moz_icons_to_pages (page_id, icon_id) VALUES (1, 1), (2, 1), (3, 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let entries = parse_firefox_favicons(tmp.path()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].favicon_url, "https://a.test/fav");
+        assert_eq!(
+            entries[0].page_urls,
+            vec![
+                "https://a.test/1".to_string(),
+                "https://a.test/2".to_string()
+            ]
+        );
     }
 }

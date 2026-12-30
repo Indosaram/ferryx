@@ -227,7 +227,8 @@ fn read_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<
     Ok(())
 }
 
-/// The latest page of `tab`, once a frame was read.
+/// The latest page of `tab`, once a frame was read. Clones only the `Arc` pointer under
+/// `SURFACES.lock()` rather than copying megabytes of pixel data.
 pub fn frame(tab: &str) -> Option<Frame> {
     let surface = {
         let surfaces = SURFACES.lock();
@@ -237,6 +238,16 @@ pub fn frame(tab: &str) -> Option<Frame> {
     let surface = surface.lock();
     let frame = (surface.frame.sequence > 0).then(|| surface.frame.clone());
     frame
+}
+
+/// The sequence number of `tab`'s latest painted frame, without cloning or touching pixel data.
+pub fn frame_sequence(tab: &str) -> Option<u64> {
+    let surface = {
+        let surfaces = SURFACES.lock();
+        surfaces.get(tab).cloned()
+    }?;
+    let surface = surface.lock();
+    (surface.frame.sequence > 0).then_some(surface.frame.sequence)
 }
 
 /// The tab closed: its buffer goes.
@@ -443,6 +454,65 @@ mod tests {
 
         forget(tab);
         assert_eq!(frame(tab), None);
+    }
+
+    #[test]
+    fn frame_shares_arc_zero_copy_and_sequence_increments_monotonically() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = BufferLayout::new(4, 3, 2).expect("layout");
+        let path = buffer_file(dir.path(), layout);
+        let tab = "headless-osr-arc-seq";
+        set_buffer(
+            tab,
+            1,
+            layout.width,
+            layout.height,
+            layout.stride,
+            layout.slots,
+            path.to_str().expect("utf-8"),
+        )
+        .expect("set_buffer");
+
+        assert_eq!(frame_sequence(tab), None, "no frame painted yet");
+
+        // First paint: sequence becomes 1 and repeated frame() calls share the exact Arc allocation.
+        assert!(present(tab, 1, 0, &[layout.full_rect()]));
+        assert_eq!(frame_sequence(tab), Some(1));
+        let f1a = frame(tab).expect("frame 1a");
+        let f1b = frame(tab).expect("frame 1b");
+        assert!(
+            Arc::ptr_eq(&f1a.bgra, &f1b.bgra),
+            "frame() must share Arc<Vec<u8>> without cloning pixel data"
+        );
+        assert!(f1a.bgra.iter().all(|byte| *byte == 1));
+
+        // Second paint while f1a/f1b are still held: copy-on-write isolates the in-flight snapshot.
+        assert!(present(tab, 1, 1, &[layout.full_rect()]));
+        assert_eq!(frame_sequence(tab), Some(2));
+        let f2 = frame(tab).expect("frame 2");
+        assert_eq!(f2.sequence, 2);
+        assert!(
+            !Arc::ptr_eq(&f1a.bgra, &f2.bgra),
+            "present() must copy-on-write when readers still hold the prior Arc"
+        );
+        assert!(
+            f1a.bgra.iter().all(|byte| *byte == 1),
+            "prior snapshot remains untouched"
+        );
+        assert!(f2.bgra.iter().all(|byte| *byte == 2));
+
+        // Dropping all external handles allows in-place mutation on the next present.
+        drop(f1a);
+        drop(f1b);
+        drop(f2);
+        assert!(present(tab, 1, 0, &[layout.full_rect()]));
+        assert_eq!(frame_sequence(tab), Some(3));
+        let f3 = frame(tab).expect("frame 3");
+        assert_eq!(f3.sequence, 3);
+        assert!(f3.bgra.iter().all(|byte| *byte == 1));
+
+        forget(tab);
+        assert_eq!(frame_sequence(tab), None);
     }
 
     #[test]

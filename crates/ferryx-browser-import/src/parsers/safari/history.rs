@@ -7,6 +7,8 @@ use std::path::Path;
 
 use crate::{HistoryEntry, ImportError, ImportResult};
 
+const MAX_HISTORY_ROWS: u32 = 100_000;
+
 pub fn parse_safari_history(safari_dir: &Path) -> ImportResult<Vec<HistoryEntry>> {
     let db_path = safari_dir.join("History.db");
 
@@ -23,15 +25,18 @@ pub fn parse_safari_history(safari_dir: &Path) -> ImportResult<Vec<HistoryEntry>
 
     let mut stmt = conn
         .prepare(
-            "SELECT hi.url, hv.title, hv.visit_time, hi.visit_count \
+            "SELECT hi.url, hv.title, MAX(hv.visit_time) AS latest_visit, hi.visit_count \
              FROM history_items hi \
              JOIN history_visits hv ON hi.id = hv.history_item \
-             ORDER BY hv.visit_time DESC",
+             WHERE hi.url IS NOT NULL AND hi.url != '' \
+             GROUP BY hi.id \
+             ORDER BY latest_visit DESC \
+             LIMIT ?1",
         )
         .map_err(|e| ImportError::Parse(format!("History.db query: {}", e)))?;
 
     let entries = stmt
-        .query_map([], |row| {
+        .query_map([MAX_HISTORY_ROWS], |row| {
             let url: String = row.get(0)?;
             let title: String = row.get::<_, Option<String>>(1)?.unwrap_or_default();
             let visit_time: f64 = row.get(2)?;
@@ -136,5 +141,83 @@ mod tests {
 
         let entries = parse_safari_history(tmp.path()).unwrap();
         assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn deduplicates_multiple_visits_per_url_keeping_latest_title_and_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("History.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE history_items (id INTEGER PRIMARY KEY, url TEXT NOT NULL, visit_count INTEGER DEFAULT 1);
+             CREATE TABLE history_visits (id INTEGER PRIMARY KEY, history_item INTEGER, title TEXT, visit_time REAL);
+             INSERT INTO history_items (id, url, visit_count) VALUES (1, 'https://example.com', 5);
+             INSERT INTO history_items (id, url, visit_count) VALUES (2, '', 1);
+             INSERT INTO history_visits (history_item, title, visit_time) VALUES (1, 'Old Title', 700000000.0);
+             INSERT INTO history_visits (history_item, title, visit_time) VALUES (1, 'Latest Title', 700005000.0);
+             INSERT INTO history_visits (history_item, title, visit_time) VALUES (2, 'Empty URL', 700009000.0);",
+        )
+        .unwrap();
+
+        let entries = parse_safari_history(tmp.path()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].url, "https://example.com");
+        assert_eq!(entries[0].title, "Latest Title");
+        assert_eq!(entries[0].visit_count, 5);
+        assert!((entries[0].visit_time - (700_005_000.0 + 978_307_200.0)).abs() < 0.01);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_safari_history_50k_visits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("History.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA synchronous = OFF;
+             PRAGMA journal_mode = MEMORY;
+             CREATE TABLE history_items (id INTEGER PRIMARY KEY, url TEXT NOT NULL, visit_count INTEGER DEFAULT 1);
+             CREATE TABLE history_visits (id INTEGER PRIMARY KEY, history_item INTEGER, title TEXT, visit_time REAL);
+             CREATE INDEX history_visits_item_time ON history_visits(history_item, visit_time);",
+        )
+        .unwrap();
+        let urls = 10_000i64;
+        let visits_per_url = 5i64;
+        conn.execute_batch("BEGIN").unwrap();
+        {
+            let mut ins_item = conn
+                .prepare("INSERT INTO history_items (id, url, visit_count) VALUES (?1, ?2, ?3)")
+                .unwrap();
+            let mut ins_visit = conn
+                .prepare("INSERT INTO history_visits (history_item, title, visit_time) VALUES (?1, ?2, ?3)")
+                .unwrap();
+            for id in 1..=urls {
+                ins_item
+                    .execute(rusqlite::params![
+                        id,
+                        format!("https://site-{id:05}.example/"),
+                        visits_per_url
+                    ])
+                    .unwrap();
+                for v in 0..visits_per_url {
+                    let ts = 700_000_000.0 + (id as f64) * 10.0 + (v as f64);
+                    ins_visit
+                        .execute(rusqlite::params![id, format!("Page {id} v{v}"), ts])
+                        .unwrap();
+                }
+            }
+        }
+        conn.execute_batch("COMMIT").unwrap();
+        drop(conn);
+
+        let t0 = std::time::Instant::now();
+        let entries = parse_safari_history(tmp.path()).unwrap();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(entries.len(), urls as usize);
+        println!(
+            "10WH_BENCH safari_history_parse urls={urls} total_visits={} returned={} elapsed_ms={elapsed_ms:.2}",
+            urls * visits_per_url,
+            entries.len()
+        );
     }
 }

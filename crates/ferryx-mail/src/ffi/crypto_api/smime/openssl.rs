@@ -126,7 +126,17 @@ fn system_roots() -> Vec<X509> {
     roots
 }
 
-fn trust_store() -> Result<X509Store, openssl::error::ErrorStack> {
+fn trust_store() -> Result<std::sync::Arc<X509Store>, openssl::error::ErrorStack> {
+    static STORE_CACHE: std::sync::Mutex<Option<(std::time::Instant, std::sync::Arc<X509Store>)>> =
+        std::sync::Mutex::new(None);
+    let mut cache = STORE_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((built, store)) = cache.as_ref() {
+        if built.elapsed() < ROOTS_TTL {
+            return Ok(std::sync::Arc::clone(store));
+        }
+    }
     let mut builder = X509StoreBuilder::new()?;
     // OpenSSL's own defaults still apply (including SSL_CERT_FILE/SSL_CERT_DIR); where they
     // point nowhere this adds nothing.
@@ -135,7 +145,9 @@ fn trust_store() -> Result<X509Store, openssl::error::ErrorStack> {
         // A root already present (e.g. via the default paths) is not an error worth failing on.
         let _ = builder.add_cert(root);
     }
-    Ok(builder.build())
+    let store = std::sync::Arc::new(builder.build());
+    *cache = Some((std::time::Instant::now(), std::sync::Arc::clone(&store)));
+    Ok(store)
 }
 
 fn fingerprint(cert: &X509Ref) -> Result<String, MailFfiError> {

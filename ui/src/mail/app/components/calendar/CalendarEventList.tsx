@@ -23,26 +23,46 @@ interface CalendarEventListProps {
 
 type DateGroup = "today" | "upcoming" | "past";
 
-function getDateGroup(event: CalendarEvent): DateGroup {
-  const now = new Date();
-  const start = event.all_day ? parseAllDayDate(event.dtstart) : new Date(event.dtstart);
-  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const todayEnd = new Date(todayStart.getTime() + 86400000);
+const eventListFormatters = new Map<
+  string,
+  { day: Intl.DateTimeFormat; time: Intl.DateTimeFormat }
+>();
 
-  if (start >= todayStart && start < todayEnd) return "today";
-  if (start >= todayEnd) return "upcoming";
+function getEventListFormatters(locale: string) {
+  let entry = eventListFormatters.get(locale);
+  if (!entry) {
+    entry = {
+      day: new Intl.DateTimeFormat(locale, {
+        weekday: "short",
+        month: "short",
+        day: "numeric",
+      }),
+      time: new Intl.DateTimeFormat(locale, {
+        hour: "2-digit",
+        minute: "2-digit",
+      }),
+    };
+    eventListFormatters.set(locale, entry);
+  }
+  return entry;
+}
+
+function getDateGroup(event: CalendarEvent, todayStartMs: number, todayEndMs: number): DateGroup {
+  const startMs = (event.all_day ? parseAllDayDate(event.dtstart) : new Date(event.dtstart)).getTime();
+  if (startMs >= todayStartMs && startMs < todayEndMs) return "today";
+  if (startMs >= todayEndMs) return "upcoming";
   return "past";
 }
 
 function formatEventTime(event: CalendarEvent, group: DateGroup, allDayLabel: string): string {
-  const locale = mailIntlLocale();
+  const formatters = getEventListFormatters(mailIntlLocale());
   const start = event.all_day ? parseAllDayDate(event.dtstart) : new Date(event.dtstart);
   // Today's rows sit under "Today"; every other row needs its date to be readable.
-  const day = group === "today" ? "" : start.toLocaleDateString(locale, { weekday: "short", month: "short", day: "numeric" });
+  const day = group === "today" ? "" : formatters.day.format(start);
   if (event.all_day) return day ? `${day} · ${allDayLabel}` : allDayLabel;
-  const time = start.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+  const time = formatters.time.format(start);
   const range = event.dtend
-    ? `${time} – ${new Date(event.dtend).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" })}`
+    ? `${time} – ${formatters.time.format(new Date(event.dtend))}`
     : time;
   return day ? `${day} · ${range}` : range;
 }
@@ -193,6 +213,17 @@ export function CalendarEventList({ accountId, provider, accounts, onSelectEvent
     </div>
   ) : null;
 
+  const grouped = useMemo(() => {
+    const now = new Date();
+    const todayStartMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const todayEndMs = todayStartMs + 86400000;
+    const result: Record<DateGroup, CalendarEvent[]> = { today: [], upcoming: [], past: [] };
+    for (const event of events) {
+      result[getDateGroup(event, todayStartMs, todayEndMs)].push(event);
+    }
+    return result;
+  }, [events]);
+
   if (loading) {
     return (
       <div className="flex h-full flex-col">
@@ -235,11 +266,6 @@ export function CalendarEventList({ accountId, provider, accounts, onSelectEvent
         </div>
       </div>
     );
-  }
-
-  const grouped: Record<DateGroup, CalendarEvent[]> = { today: [], upcoming: [], past: [] };
-  for (const event of events) {
-    grouped[getDateGroup(event)].push(event);
   }
 
   const groupOrder: DateGroup[] = ["today", "upcoming", "past"];

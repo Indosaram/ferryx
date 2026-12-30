@@ -260,6 +260,26 @@ impl VaultStore {
         }
     }
 
+    /// Classifies many `(origin, username, password)` tuples against one vault snapshot so bulk
+    /// imports avoid per-login broker IPCs or repeated linear scans.
+    pub fn classify_batch(
+        &self,
+        items: &[(&CredentialOrigin, &str, &str)],
+    ) -> Result<Vec<SaveKind>, VaultError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let logins: Vec<NewLogin<'_>> = items
+            .iter()
+            .map(|&(origin, username, password)| NewLogin {
+                origin,
+                username,
+                password,
+            })
+            .collect();
+        self.classify_many(&logins)
+    }
+
     /// Saves a login, replacing the password of the same username on the same origin.
     pub fn save(
         &self,
