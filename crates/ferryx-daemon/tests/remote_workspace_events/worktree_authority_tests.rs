@@ -175,9 +175,10 @@ async fn followthrough_write_failures_non_head_and_prunable_preview() {
             let state = owner.remote_state().clone(); let service = &state.machine_services.as_ref().unwrap().workspaces;
             // Given: a subscribed publication observer and the durable baseline.
             let baseline = crate::remote::workspace_catalog::load(&service.catalog_path).unwrap();
-            let failure_path = if journal_failure { service.catalog_path.with_file_name("machine-operations.v1.json") } else { service.catalog_path.clone() };
+            let failure_path = service.catalog_path.clone();
             let backup = failure_path.with_extension("saved");
             let injected_path = failure_path.clone(); let injected_backup = backup.clone();
+            let journal_service = service.clone();
             // Receipt acquisition refreshes the journal; obstruct only completion
             // for the post-catalog failure, not that earlier admission read.
             let injection_phase = if journal_failure { "worktreeJournalCompletion" } else { "worktreePublication" };
@@ -185,8 +186,12 @@ async fn followthrough_write_failures_non_head_and_prunable_preview() {
             let fired = Arc::clone(&probe_fired);
             *service.transaction_probe.write() = Some(Arc::new(move |phase| if phase == injection_phase {
                 fired.store(true, std::sync::atomic::Ordering::SeqCst);
-                std::fs::rename(&injected_path, &injected_backup).unwrap();
-                std::fs::create_dir(&injected_path).unwrap();
+                if journal_failure {
+                    journal_service.journal.inject_next_write_failure(1);
+                } else {
+                    std::fs::rename(&injected_path, &injected_backup).unwrap();
+                    std::fs::create_dir(&injected_path).unwrap();
+                }
             }));
             let request = uuid::Uuid::new_v4().to_string();
             let body = Bytes::from(serde_json::json!({"requestId":request,"workspaceId":workspace,"worktree":{"wsId":workspace,"slug":"write-failure"},"baseRef":"HEAD~1"}).to_string());
@@ -224,13 +229,15 @@ async fn followthrough_write_failures_non_head_and_prunable_preview() {
                 let head = crate::worktree::run_git(&path, &["rev-parse", "HEAD"]).unwrap_or_else(|error| {
                     panic!("worktree HEAD at {} failed after status={status} body={reported}: {error}", path.display())
                 }).trim().to_owned();
-                assert!(
-                    failure_path.is_dir(),
-                    "probe {injection_phase} did not leave a directory at {}; status={status} body={reported}",
-                    failure_path.display()
-                );
-                std::fs::remove_dir(&failure_path).unwrap();
-                std::fs::rename(backup, failure_path).unwrap();
+                if !journal_failure {
+                    assert!(
+                        failure_path.is_dir(),
+                        "probe {injection_phase} did not leave a directory at {}; status={status} body={reported}",
+                        failure_path.display()
+                    );
+                    std::fs::remove_dir(&failure_path).unwrap();
+                    std::fs::rename(backup, failure_path).unwrap();
+                }
                 (head, path, catalog)
             }}).await.unwrap();
             // Then: disk publication, event identity and restart replay agree.
@@ -967,7 +974,7 @@ async fn owner_http_gate_and_eight_admissions() {
             .unwrap();
     });
     let fence = service.worktree_gate(&workspace);
-    let mut held = Some(fence.lock());
+    let mut held = Some(fence.write());
     let mut jobs = tokio::task::JoinSet::new();
     let outcome = std::panic::AssertUnwindSafe(async {
     let (entered, mut entries) = tokio::sync::mpsc::unbounded_channel();
@@ -1002,7 +1009,7 @@ async fn owner_http_gate_and_eight_admissions() {
             auth.exchange_pairing_code(&pin, "replacement").unwrap().0
         }).await.unwrap();
         for managed_child in [false, true] {
-        held = Some(fence.lock());
+        held = Some(fence.write());
         let (entered, reached) = tokio::sync::oneshot::channel();
         let entered = std::sync::Mutex::new(Some(entered));
         *service.transaction_probe.write() = Some(Arc::new(move |phase| { if phase == "worktreeQueued" { entered.lock().unwrap().take().unwrap().send(()).unwrap(); } }));

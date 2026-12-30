@@ -10,8 +10,13 @@ use tokio::sync::broadcast::{self, error::RecvError, error::TryRecvError};
 
 /// How long a wake that can only have moved the cwd waits before its refresh. Every wake inside
 /// the window joins it, so a burst of output costs one refresh per window rather than one per
-/// batch; a title change does not wait.
+/// batch.
 pub const CWD_REFRESH_DELAY: Duration = Duration::from_millis(250);
+
+/// Minimum interval between consecutive title-only refreshes. A single title change publishes
+/// immediately on the leading edge; continuous spinner animations coalesce onto a trailing 250 ms
+/// cadence so high-frequency OSC title frames never saturate the daemon journal.
+pub const TITLE_COALESCE_WINDOW: Duration = Duration::from_millis(250);
 
 pub struct MetadataOwner {
     pub workspaces: Arc<DaemonWorkspaceService>,
@@ -79,7 +84,9 @@ impl MetadataOwner {
                 return Ok(());
             }
         }
-        let _workspace_gate = self.workspaces.mutation_gate.lock();
+        // Check workspace membership under a brief catalog lock instead of holding the global
+        // `mutation_gate`: title/cwd refreshes run in SQLite WAL `synchronous=NORMAL` and must
+        // never serialize against `createSession` or project registrations.
         let previous = {
             let metadata = self.metadata.read();
             let meta = metadata
@@ -143,10 +150,10 @@ impl MetadataOwner {
     }
 }
 
-/// Refreshes once now, then once per wake-up: at once when the mirror's title changed, otherwise
-/// at [`CWD_REFRESH_DELAY`] after the first wake, folding in every wake before it. A pending
-/// refresh still runs when the stream closes or the session's mirror goes away, then the loop
-/// ends.
+/// Refreshes once now, then once per wake-up: immediately on the leading edge of a title change
+/// (coalescing continuous bursts onto [`TITLE_COALESCE_WINDOW`]), otherwise at
+/// [`CWD_REFRESH_DELAY`] after the first wake, folding in every wake before it. A pending refresh
+/// still runs when the stream closes or the session's mirror goes away, then the loop ends.
 pub async fn refresh_on_wakes<R>(
     mut receiver: broadcast::Receiver<OutputChunk>,
     read_title: impl Fn() -> Option<(u64, String)>,
@@ -157,10 +164,15 @@ pub async fn refresh_on_wakes<R>(
     R: Future<Output = Result<(), ferryx_foundation::ipc_error::IpcError>>,
 {
     let mut open = true;
+    let mut last_title_refresh: Option<tokio::time::Instant> = None;
     loop {
+        let had_title = title.is_some();
         if let Err(error) = refresh(title.take()).await {
             tracing::debug!(%error, "Machine metadata owner no longer available");
             break;
+        }
+        if had_title {
+            last_title_refresh = Some(tokio::time::Instant::now());
         }
         if !open {
             break;
@@ -170,7 +182,7 @@ pub async fn refresh_on_wakes<R>(
             Ok(_) | Err(RecvError::Lagged(_)) => {}
             Err(RecvError::Closed) => break,
         }
-        let deadline = tokio::time::Instant::now() + CWD_REFRESH_DELAY;
+        let mut deadline = tokio::time::Instant::now() + CWD_REFRESH_DELAY;
         loop {
             // Every queued chunk is the same wake-up.
             while let Ok(_) | Err(TryRecvError::Lagged(_)) = receiver.try_recv() {}
@@ -181,7 +193,15 @@ pub async fn refresh_on_wakes<R>(
             if revision != seen {
                 seen = revision;
                 title = Some(current);
-                break;
+                let now = tokio::time::Instant::now();
+                let next_allowed = last_title_refresh.map(|last| last + TITLE_COALESCE_WINDOW);
+                match next_allowed {
+                    None => break,
+                    Some(at) if now >= at => break,
+                    Some(at) => {
+                        deadline = deadline.min(at);
+                    }
+                }
             }
             tokio::select! {
                 () = tokio::time::sleep_until(deadline) => break,
@@ -193,5 +213,76 @@ pub async fn refresh_on_wakes<R>(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[tokio::test]
+    async fn rapid_title_burst_publishes_leading_edge_and_coalesces_spinner_frames() {
+        let (tx, rx) = broadcast::channel(64);
+        let rev = Arc::new(AtomicU64::new(0));
+        let title_text = Arc::new(parking_lot::Mutex::new(String::new()));
+        let observed = Arc::new(parking_lot::Mutex::new(Vec::<Option<String>>::new()));
+
+        let read_rev = Arc::clone(&rev);
+        let read_text = Arc::clone(&title_text);
+        let obs = Arc::clone(&observed);
+        let driver = tokio::spawn(refresh_on_wakes(
+            rx,
+            move || Some((read_rev.load(Ordering::SeqCst), read_text.lock().clone())),
+            0,
+            None,
+            move |t| {
+                let obs = Arc::clone(&obs);
+                async move {
+                    obs.lock().push(t);
+                    Ok(())
+                }
+            },
+        ));
+
+        // Let the initial empty refresh complete.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Fire 15 rapid title updates (simulating a spinner).
+        for i in 1..=15u64 {
+            *title_text.lock() = format!("frame-{i}");
+            rev.store(i, Ordering::SeqCst);
+            let _ = tx.send(OutputChunk {
+                sequence: i,
+                bytes: bytes::Bytes::from_static(b"x"),
+                metrics_read_unix_micros: None,
+                replay_gap: None,
+            });
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Wait for one trailing coalesce window to flush, then close channel.
+        tokio::time::sleep(TITLE_COALESCE_WINDOW + Duration::from_millis(80)).await;
+        drop(tx);
+        driver.await.unwrap();
+
+        let titles: Vec<String> = observed
+            .lock()
+            .iter()
+            .filter_map(|t| t.clone())
+            .collect();
+        assert!(
+            !titles.is_empty() && titles.len() <= 3,
+            "15 rapid spinner title changes should coalesce to <= 3 refreshes, got: {titles:?}"
+        );
+        assert_eq!(
+            titles.first().map(String::as_str),
+            Some("frame-1"),
+            "leading edge title publishes immediately"
+        );
+        assert_eq!(
+            titles.last().map(String::as_str),
+            Some("frame-15"),
+            "trailing edge preserves final title"
+        );
     }
 }

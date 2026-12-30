@@ -716,6 +716,10 @@ pub struct RemoteGatewayState {
     pub reference_owner_id: String,
     /// Explicit stores keep identity alongside auth, including private fixtures.
     pub identity_dir: Option<PathBuf>,
+    /// In-memory cache of the loaded machine identity keyed by its directory path so hot routes
+    /// (`createSession`, terminal WS upgrade) avoid blocking disk reads of `identity.json`.
+    pub identity_cache:
+        parking_lot::Mutex<Option<(PathBuf, crate::remote::auth::MachineIdentity)>>,
     #[cfg(any(test, feature = "test-support"))]
     pub identity_probe: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -1232,6 +1236,7 @@ impl RemoteGatewayState {
         Self {
             config: RwLock::new(config),
             identity_dir,
+            identity_cache: parking_lot::Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             identity_probe: RwLock::new(None),
             #[cfg(any(test, feature = "test-support"))]

@@ -446,18 +446,16 @@ fn a_journal_written_before_step_55_reads_as_an_empty_pending_table() {
     assert!(journal.pending_input("p1").unwrap().is_none());
     assert!(journal.open_pending_inputs().unwrap().is_empty());
 
-    // The first write lifts the file to step 55 without losing what was there.
+    // The first write lifts the migrated store to step 55 without losing what was there.
     open(&journal, card("p1", "v1-aaa"), clock()).unwrap();
-    let written = std::fs::read_to_string(&path).unwrap();
-    // `to_vec_pretty` spaces the separator, so match the pair rather than a compact literal.
-    assert!(
-        written.contains("\"schema\"") && written.contains("55"),
-        "the file is stamped at the step: {written}"
+    assert_eq!(
+        journal.schema_step().unwrap(),
+        55,
+        "the SQLite journal is stamped at step 55"
     );
-    // `Store` carries no `rename_all`, so its keys are the Rust field names (snake_case).
     assert!(
-        written.contains("\"pending_inputs\""),
-        "the card is in the file: {written}"
+        journal.sqlite_path().exists(),
+        "the migrated SQLite store exists on disk"
     );
     assert_eq!(journal_in(&dir).open_pending_inputs().unwrap().len(), 1);
 }

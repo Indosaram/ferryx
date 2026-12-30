@@ -253,7 +253,7 @@ async fn spawn_contention(expire: bool) {
 #[tokio::test]
 async fn local_pty_create_4_journal_commit_failure_tears_down_the_spawned_session() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let (root, server, token, workspace) = ferryx_foundation::blocking::run_blocking(|| {
+    let (_root, server, token, workspace) = ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("project")).unwrap();
         let server = DaemonServer::new_with_paths(
@@ -286,11 +286,6 @@ async fn local_pty_create_4_journal_commit_failure_tears_down_the_spawned_sessio
         state.machine_services.as_ref().unwrap().sessions.as_ref(),
     )
     .journal_spawn_probe_handles();
-    // Inject at persist after refresh: write_private_json repairs directory modes, so
-    // chmod is not a reliable write failure. A directory at the destination rejects
-    // the real atomic rename without bypassing the journal implementation.
-    let journal_path = root.path().join("data/machine-operations.v1.json");
-    let backup = journal_path.with_extension("backup");
     let armed = Arc::new(AtomicBool::new(false));
     let arm = Arc::clone(&armed);
     *service.transaction_probe.write() = Some(Arc::new(move |phase| {
@@ -300,12 +295,10 @@ async fn local_pty_create_4_journal_commit_failure_tears_down_the_spawned_sessio
     }));
     let failed_write = Arc::new(AtomicBool::new(false));
     let observed = Arc::clone(&failed_write);
-    let blocked_path = journal_path.clone();
-    let saved_path = backup.clone();
+    let journal_service = service.clone();
     *service.journal.probe.write() = Some(Arc::new(move |phase| {
         if phase == "persist" && armed.swap(false, Ordering::SeqCst) {
-            std::fs::rename(&blocked_path, &saved_path).unwrap();
-            std::fs::create_dir(&blocked_path).unwrap();
+            journal_service.journal.inject_next_write_failure(1);
             observed.store(true, Ordering::SeqCst);
         }
     }));
@@ -330,10 +323,7 @@ async fn local_pty_create_4_journal_commit_failure_tears_down_the_spawned_sessio
             .await;
     *service.transaction_probe.write() = None;
     *service.journal.probe.write() = None;
-    if failed_write.load(Ordering::SeqCst) {
-        std::fs::remove_dir(&journal_path).unwrap();
-        std::fs::rename(&backup, &journal_path).unwrap();
-    }
+    service.journal.clear_injected_write_failures();
     let status = match response {
         Ok(response) => response.status(),
         Err(refusal) => axum::response::Response::from(refusal).status(),

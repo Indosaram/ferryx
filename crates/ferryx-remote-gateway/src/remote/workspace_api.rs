@@ -5,7 +5,6 @@ pub mod view;
 pub mod worktrees;
 use super::{
     auth::{DeviceAccessScope, DevicePermission},
-    backend::RemoteSessionBackend,
     machine_operation_journal::{Begin, Record},
     machine_protocol::*,
     server::Refusal,
@@ -50,16 +49,24 @@ impl RequestContext {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionClass {
+    ProjectRead,
+    ProjectMutation,
+    SessionRead,
+}
+
 pub struct Admission {
     pub deadline: Instant,
     pub revoked: tokio::sync::watch::Receiver<bool>,
+    pub device: super::auth::DeviceInfo,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 tokio::task_local! { pub static ADMISSION: Arc<Admission>; }
 pub static AUTH_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(16)));
 
-/// How long a read waits for a busy project-read slot before it is refused as
+/// How long a read waits for a busy read slot before it is refused as
 /// `CAPACITY_EXCEEDED` (which callers retry). Well below the 30 s a phone's tunnel request waits.
 const READ_SLOT_WAIT: Duration = Duration::from_secs(10);
 
@@ -69,14 +76,48 @@ pub async fn admit(
     mutation: bool,
     id: &str,
 ) -> Result<Arc<Admission>, Refusal> {
-    let deadline = Instant::now() + Duration::from_secs(if mutation { 40 } else { 35 });
-    admit_until(state, headers, mutation, id, deadline).await
+    let class = if mutation {
+        AdmissionClass::ProjectMutation
+    } else {
+        AdmissionClass::ProjectRead
+    };
+    admit_class(state, headers, class, id).await
+}
+
+pub async fn admit_class(
+    state: Arc<RemoteGatewayState>,
+    headers: HeaderMap,
+    class: AdmissionClass,
+    id: &str,
+) -> Result<Arc<Admission>, Refusal> {
+    let deadline = Instant::now()
+        + Duration::from_secs(if class == AdmissionClass::ProjectMutation {
+            40
+        } else {
+            35
+        });
+    admit_until_class(state, headers, class, id, deadline).await
 }
 
 pub async fn admit_until(
     state: Arc<RemoteGatewayState>,
     headers: HeaderMap,
     mutation: bool,
+    id: &str,
+    deadline: Instant,
+) -> Result<Arc<Admission>, Refusal> {
+    let class = if mutation {
+        AdmissionClass::ProjectMutation
+    } else {
+        AdmissionClass::ProjectRead
+    };
+    admit_until_class(state, headers, class, id, deadline).await
+}
+
+pub async fn admit_until_class(
+    state: Arc<RemoteGatewayState>,
+    headers: HeaderMap,
+    class: AdmissionClass,
     id: &str,
     deadline: Instant,
 ) -> Result<Arc<Admission>, Refusal> {
@@ -97,20 +138,21 @@ pub async fn admit_until(
         if auth_state.machine_services.is_some() {
             probe(&auth_state, "authEntry");
         }
-        Ok(authorize(&auth_state, &auth_headers).and_then(|device| {
-            auth_state
+        Ok(authorize_device(&auth_state, &auth_headers).and_then(|device| {
+            let revoked = auth_state
                 .auth_manager
-                .device_revocation(&device)
-                .map_err(|_| "UNAUTHORIZED".into())
+                .device_revocation(&device.id)
+                .map_err(|_| "UNAUTHORIZED".to_string())?;
+            Ok((device, revoked))
         }))
     });
-    let revoked = match tokio::time::timeout_at(
+    let (device, revoked) = match tokio::time::timeout_at(
         tokio::time::Instant::from_std(deadline),
         authenticated,
     )
     .await
     {
-        Ok(Ok(Ok(revoked))) => revoked,
+        Ok(Ok(Ok(pair))) => pair,
         Ok(Ok(Err(e))) => return Err(failure(&e, id).into()),
         Ok(Err(_)) => return Err(failure("MACHINE_SERVICE_UNAVAILABLE", id).into()),
         Err(_) => return Err(failure("TIMEOUT", id).into()),
@@ -118,35 +160,46 @@ pub async fn admit_until(
     let Some(services) = &state.machine_services else {
         return Err(failure("MACHINE_SERVICE_UNAVAILABLE", id).into());
     };
-    // A mutation is refused at once when its slots are full (a caller must not queue writes it
-    // cannot see). A read waits a short while for a slot instead: one phone opening its worktree
-    // list sends the project, worktree and session reads together, and refusing the ones that
-    // found every slot busy failed that whole first load. The wait stays well inside a client's
-    // own request timeout, so a read that still finds no slot gets the retryable refusal rather
-    // than no answer at all.
-    let permit = if mutation {
-        services
+    // Mutations fail fast when saturated. Session reads use their own dedicated 32-slot pool so
+    // heavy Git inventory scans on `project_reads(8)` can never starve pane attach / session reads.
+    let permit = match class {
+        AdmissionClass::ProjectMutation => services
             .workspaces
             .project_mutations
             .clone()
             .try_acquire_owned()
-            .map_err(|_| failure("CAPACITY_EXCEEDED", id))?
-    } else {
-        let wait_until = deadline.min(Instant::now() + READ_SLOT_WAIT);
-        match tokio::time::timeout_at(
-            tokio::time::Instant::from_std(wait_until),
-            services.workspaces.project_reads.clone().acquire_owned(),
-        )
-        .await
-        {
-            Ok(Ok(permit)) => permit,
-            Ok(Err(_)) => return Err(failure("MACHINE_SERVICE_UNAVAILABLE", id).into()),
-            Err(_) => return Err(failure("CAPACITY_EXCEEDED", id).into()),
+            .map_err(|_| failure("CAPACITY_EXCEEDED", id))?,
+        AdmissionClass::ProjectRead => {
+            let wait_until = deadline.min(Instant::now() + READ_SLOT_WAIT);
+            match tokio::time::timeout_at(
+                tokio::time::Instant::from_std(wait_until),
+                services.workspaces.project_reads.clone().acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => return Err(failure("MACHINE_SERVICE_UNAVAILABLE", id).into()),
+                Err(_) => return Err(failure("CAPACITY_EXCEEDED", id).into()),
+            }
+        }
+        AdmissionClass::SessionRead => {
+            let wait_until = deadline.min(Instant::now() + READ_SLOT_WAIT);
+            match tokio::time::timeout_at(
+                tokio::time::Instant::from_std(wait_until),
+                services.workspaces.session_reads.clone().acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => return Err(failure("MACHINE_SERVICE_UNAVAILABLE", id).into()),
+                Err(_) => return Err(failure("CAPACITY_EXCEEDED", id).into()),
+            }
         }
     };
     Ok(Arc::new(Admission {
         deadline,
         revoked,
+        device,
         _permit: permit,
     }))
 }
@@ -308,7 +361,10 @@ pub fn failure(code: &str, id: &str) -> Response {
         },
     )
 }
-pub fn authorize(state: &RemoteGatewayState, headers: &HeaderMap) -> Result<String, String> {
+pub fn authorize_device(
+    state: &RemoteGatewayState,
+    headers: &HeaderMap,
+) -> Result<super::auth::DeviceInfo, String> {
     let token = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -326,7 +382,11 @@ pub fn authorize(state: &RemoteGatewayState, headers: &HeaderMap) -> Result<Stri
     if state.machine_services.is_none() {
         return Err("MACHINE_SERVICE_UNAVAILABLE".into());
     }
-    Ok(device.id)
+    Ok(device)
+}
+
+pub fn authorize(state: &RemoteGatewayState, headers: &HeaderMap) -> Result<String, String> {
+    authorize_device(state, headers).map(|device| device.id)
 }
 pub async fn authorize_async(
     state: &RemoteGatewayState,
@@ -1218,6 +1278,97 @@ fn sanitize_git_remote(s: String) -> Option<String> {
     }
 }
 
+/// Computes a cheap stat fingerprint of `root` and its Git metadata files so unchanged
+/// repositories (and missing roots) skip spawning `git rev-parse`.
+fn probe_fingerprint(
+    root: &std::path::Path,
+) -> crate::daemon::workspace_service::ProjectProbeFingerprint {
+    use crate::daemon::workspace_service::{FsStamp, ProjectProbeFingerprint};
+    let root_stamp = FsStamp::of(root);
+    let Some(ref r) = root_stamp else {
+        return ProjectProbeFingerprint {
+            root: None,
+            dot_git: None,
+            head: None,
+            resolved_ref_path: None,
+            resolved_ref: None,
+            packed_refs: None,
+            config: None,
+        };
+    };
+    if !r.is_dir {
+        return ProjectProbeFingerprint {
+            root: root_stamp,
+            dot_git: None,
+            head: None,
+            resolved_ref_path: None,
+            resolved_ref: None,
+            packed_refs: None,
+            config: None,
+        };
+    }
+    let dot_git_path = root.join(".git");
+    let dot_git = FsStamp::of(&dot_git_path);
+    let (git_dir, common_dir) = match &dot_git {
+        Some(dg) if dg.is_dir => (Some(dot_git_path.clone()), Some(dot_git_path.clone())),
+        Some(_) => {
+            let resolved = read_small_text(&dot_git_path, 4096)
+                .and_then(|raw| {
+                    raw.lines()
+                        .next()
+                        .and_then(|l| l.trim().strip_prefix("gitdir:"))
+                        .map(|s| s.trim().to_owned())
+                })
+                .filter(|s| !s.is_empty())
+                .map(|target| {
+                    let p = PathBuf::from(target);
+                    if p.is_absolute() { p } else { root.join(p) }
+                });
+            let common = resolved.as_ref().map(|gd| {
+                read_small_text(&gd.join("commondir"), 4096)
+                    .and_then(|raw| raw.lines().next().map(|l| l.trim().to_owned()))
+                    .filter(|s| !s.is_empty())
+                    .map(|rel| {
+                        let p = PathBuf::from(rel);
+                        if p.is_absolute() { p } else { gd.join(p) }
+                    })
+                    .unwrap_or_else(|| gd.clone())
+            });
+            (resolved, common)
+        }
+        None => (None, None),
+    };
+    let head_path = git_dir.as_ref().map(|gd| gd.join("HEAD"));
+    let head = head_path.as_deref().and_then(FsStamp::of);
+    let resolved_ref_path = head_path
+        .as_deref()
+        .and_then(|hp| read_small_text(hp, 4096))
+        .and_then(|raw| {
+            raw.lines()
+                .next()
+                .and_then(|l| l.trim().strip_prefix("ref:"))
+                .map(|s| s.trim().to_owned())
+        })
+        .filter(|ref_name| !ref_name.is_empty())
+        .and_then(|ref_name| common_dir.as_ref().map(|cd| cd.join(ref_name)));
+    let resolved_ref = resolved_ref_path.as_deref().and_then(FsStamp::of);
+    let packed_refs = common_dir
+        .as_ref()
+        .and_then(|cd| FsStamp::of(&cd.join("packed-refs")));
+    let config = common_dir
+        .as_ref()
+        .and_then(|cd| FsStamp::of(&cd.join("config")));
+    ProjectProbeFingerprint {
+        root: root_stamp,
+        dot_git,
+        head,
+        resolved_ref_path,
+        resolved_ref,
+        packed_refs,
+        config,
+    }
+}
+
 fn project(
     id: &str,
     root: &std::path::Path,
@@ -1334,6 +1485,32 @@ fn project(
     context.check()?;
     Ok(p)
 }
+
+fn project_cached(
+    service: &crate::daemon::workspace_service::DaemonWorkspaceService,
+    id: &str,
+    root: &std::path::Path,
+    revision: crate::scoped_contracts::Epoch,
+    context: &RequestContext,
+) -> Result<Project, String> {
+    context.check()?;
+    let fp = probe_fingerprint(root);
+    if let Some(mut cached) = service.project_inventory_cache.get(root, &fp) {
+        cached.workspace_id = id.into();
+        cached.revision = revision;
+        return Ok(cached);
+    }
+    let probed = project(id, root, revision, context)?;
+    // Cache Missing roots and Ready Git roots (whose fingerprint covers root + all Git refs/config).
+    if probed.availability == Availability::Missing
+        || (probed.availability == Availability::Ready && probed.git_root.is_some())
+    {
+        service
+            .project_inventory_cache
+            .insert(root.to_path_buf(), fp, probed.clone());
+    }
+    Ok(probed)
+}
 /// Reuse the same rich projection and child budget before the durable commit.
 /// The subprocess adapter supports synchronous callers with or without Tokio.
 pub fn registration_project(id: &str, root: &std::path::Path) -> Result<Project, String> {
@@ -1357,40 +1534,66 @@ enum ProjectListScope {
 pub async fn event_projects(
     service: Arc<crate::daemon::workspace_service::DaemonWorkspaceService>,
 ) -> Result<Projects, String> {
-    let (projects, _) = event_projects_with_worktree_fingerprint(service).await?;
-    Ok(projects)
+    let revision = service.catalog()?.revision.0;
+    match service
+        .project_inventory_cache
+        .enter_singleflight(revision, 0)
+    {
+        crate::daemon::workspace_service::SingleflightSlot::Wait(mut rx) => {
+            let waited = tokio::time::timeout(
+                Duration::from_secs(10),
+                rx.wait_for(|done| done.is_some()),
+            )
+            .await
+            .map_err(|_| "TIMEOUT".to_owned())?
+            .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".to_owned())?;
+            waited
+                .clone()
+                .unwrap_or_else(|| Err("MACHINE_SERVICE_UNAVAILABLE".to_owned()))
+        }
+        crate::daemon::workspace_service::SingleflightSlot::Lead(leader) => {
+            let permit = match service.project_reads.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    leader.finish(Err("CAPACITY_EXCEEDED".to_owned()));
+                    return Err("CAPACITY_EXCEEDED".to_owned());
+                }
+            };
+            let cancel = CancelWork(
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(tokio::sync::Notify::new()),
+            );
+            let (grant, revoked) = tokio::sync::watch::channel(false);
+            let context = RequestContext {
+                cancelled: cancel.0.clone(),
+                cancellation: cancel.1.clone(),
+                deadline: Instant::now() + Duration::from_secs(10),
+                revoked,
+            };
+            let result = ferryx_foundation::blocking::run_blocking(move || {
+                let (_permit, _grant) = (permit, grant);
+                Ok(project_inventory(&service, &context, ProjectListScope::All))
+            })
+            .await
+            .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".to_owned())
+            .and_then(|inner| inner);
+            leader.finish(result.clone());
+            result
+        }
+    }
 }
 
 pub(crate) async fn event_projects_with_worktree_fingerprint(
     service: Arc<crate::daemon::workspace_service::DaemonWorkspaceService>,
 ) -> Result<(Projects, Option<WorktreeAdminFingerprint>), String> {
-    let permit = service
-        .project_reads
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| "CAPACITY_EXCEEDED")?;
-    let cancel = CancelWork(
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(tokio::sync::Notify::new()),
-    );
-    let (grant, revoked) = tokio::sync::watch::channel(false);
-    let context = RequestContext {
-        cancelled: cancel.0.clone(),
-        cancellation: cancel.1.clone(),
-        deadline: Instant::now() + Duration::from_secs(10),
-        revoked,
-    };
-    ferryx_foundation::blocking::run_blocking(move || {
-        let (_permit, _grant) = (permit, grant);
-        let projects = match project_inventory(&service, &context, ProjectListScope::All) {
-            Ok(projects) => projects,
-            Err(error) => return Ok(Err(error)),
-        };
-        let fingerprint = worktree_admin_fingerprint(&projects);
-        Ok(Ok((projects, fingerprint)))
+    let projects = event_projects(service).await?;
+    let projects_for_fp = projects.clone();
+    let fingerprint = ferryx_foundation::blocking::run_blocking(move || {
+        Ok(worktree_admin_fingerprint(&projects_for_fp))
     })
     .await
-    .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".to_owned())?
+    .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".to_owned())?;
+    Ok((projects, fingerprint))
 }
 
 fn project_inventory(
@@ -1443,7 +1646,7 @@ fn project_inventory(
     }
     if roots.len() <= 1 {
         if let Some((id, root)) = roots.first() {
-            probed.insert((*root).clone(), project(id, root, c.revision, context));
+            probed.insert((*root).clone(), project_cached(service, id, root, c.revision, context));
         }
     } else {
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -1455,7 +1658,7 @@ fn project_inventory(
                     let Some((id, root)) = roots.get(index) else {
                         break;
                     };
-                    let res = project(id, root, c.revision, context);
+                    let res = project_cached(service, id, root, c.revision, context);
                     results
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -1469,7 +1672,7 @@ fn project_inventory(
         let probe = match probed.get(&row.repo_root) {
             Some(cached) => cached.clone(),
             None => {
-                let res = project(id, &row.repo_root, c.revision, context);
+                let res = project_cached(service, id, &row.repo_root, c.revision, context);
                 probed.insert(row.repo_root.clone(), res.clone());
                 res
             }
@@ -1506,56 +1709,70 @@ fn project_inventory(
     if let Some(probe) = service.transaction_probe.read().clone() {
         probe("eventInventoryObserved");
     }
-    let _gate = service
-        .mutation_gate
-        .try_lock_until(context.deadline)
-        .ok_or("TIMEOUT")?;
-    context.check()?;
+    // Fast path: when no workspace changed availability and catalog revision is unchanged, avoid
+    // contending on the global `mutation_gate`.
     let mut current = service.catalog()?;
-    // Never apply observations to a registration that changed while probing.
     if current.revision != c.revision {
         return Err("STALE_REVISION".into());
     }
-    let changed: Vec<_> = projects
-        .iter()
-        .filter(|p| {
-            current
-                .workspaces
-                .get(&p.workspace_id)
-                .is_some_and(|row| row.availability != p.availability)
-        })
-        .cloned()
-        .collect();
-    if !changed.is_empty() {
-        current.revision.0 = current
-            .revision
-            .0
-            .checked_add(1)
-            .ok_or("CAPACITY_EXCEEDED")?;
-        for p in &changed {
-            current
-                .workspaces
-                .get_mut(&p.workspace_id)
-                .expect("observed registration")
-                .availability = p.availability.clone();
+    let has_availability_change = projects.iter().any(|p| {
+        current
+            .workspaces
+            .get(&p.workspace_id)
+            .is_some_and(|row| row.availability != p.availability)
+    });
+    if has_availability_change {
+        let _gate = service
+            .mutation_gate
+            .try_lock_until(context.deadline)
+            .ok_or("TIMEOUT")?;
+        context.check()?;
+        current = service.catalog()?;
+        // Never apply observations to a registration that changed while probing.
+        if current.revision != c.revision {
+            return Err("STALE_REVISION".into());
         }
-        if super::workspace_catalog::persist(&service.catalog_path, &current).is_err() {
-            *service.catalog.lock() = Err("MACHINE_SERVICE_UNAVAILABLE".into());
-            return Err("OPERATION_OUTCOME_UNKNOWN".into());
-        }
-        *service.catalog.lock() = Ok(current.clone());
-        for mut p in changed {
-            p.revision = current.revision;
-            service.machine_events.publish_revision(
-                current.revision.0,
-                "projectAvailabilityChanged",
-                Some(&p.workspace_id),
-                None,
-                serde_json::json!(p),
-            );
-        }
-        for p in &mut projects {
-            p.revision = current.revision;
+        let changed: Vec<_> = projects
+            .iter()
+            .filter(|p| {
+                current
+                    .workspaces
+                    .get(&p.workspace_id)
+                    .is_some_and(|row| row.availability != p.availability)
+            })
+            .cloned()
+            .collect();
+        if !changed.is_empty() {
+            current.revision.0 = current
+                .revision
+                .0
+                .checked_add(1)
+                .ok_or("CAPACITY_EXCEEDED")?;
+            for p in &changed {
+                current
+                    .workspaces
+                    .get_mut(&p.workspace_id)
+                    .expect("observed registration")
+                    .availability = p.availability.clone();
+            }
+            if super::workspace_catalog::persist(&service.catalog_path, &current).is_err() {
+                *service.catalog.lock() = Err("MACHINE_SERVICE_UNAVAILABLE".into());
+                return Err("OPERATION_OUTCOME_UNKNOWN".into());
+            }
+            *service.catalog.lock() = Ok(current.clone());
+            for mut p in changed {
+                p.revision = current.revision;
+                service.machine_events.publish_revision(
+                    current.revision.0,
+                    "projectAvailabilityChanged",
+                    Some(&p.workspace_id),
+                    None,
+                    serde_json::json!(p),
+                );
+            }
+            for p in &mut projects {
+                p.revision = current.revision;
+            }
         }
     }
     let unavailable_workspace_ids = projects
@@ -1893,9 +2110,51 @@ async fn mutate(
                 probe(state, "beforeGate");
                 let workspace_gate = workspace.as_ref().map(|id| service.worktree_gate(id));
                 let _workspace_gate = match &workspace_gate {
-                    Some(gate) => Some(gate.try_lock_until(context.deadline).ok_or("TIMEOUT")?),
+                    Some(gate) => Some(gate.try_write_until(context.deadline).ok_or("TIMEOUT")?),
                     None => None,
                 };
+                // Fast path for already machine-owned `registerProject` calls: return 200 OK
+                // directly without locking `mutation_gate` or writing throwaway records into the
+                // operation journal.
+                if workspace.is_none() {
+                    if let Some((root, prepared_project)) = &prepared {
+                        if let Ok(c) = service.catalog() {
+                            if let Some((existing, row)) =
+                                c.workspaces.iter().find(|(_, r)| &r.repo_root == root)
+                            {
+                                if c.ownership
+                                    .get(existing)
+                                    .is_some_and(|owner| owner.machine)
+                                {
+                                    context.check()?;
+                                    authorize(state, headers)?;
+                                    let mut p = prepared_project.clone();
+                                    p.workspace_id = existing.clone();
+                                    p.repo_root =
+                                        row.repo_root.to_str().ok_or("INVALID_PATH")?.into();
+                                    p.revision = c.revision;
+                                    return Ok(super::machine_operation_journal::Record {
+                                        device_id: device.clone(),
+                                        request_id: request.clone(),
+                                        kind: kind.into(),
+                                        digest: digest.clone(),
+                                        resource: existing.clone(),
+                                        created_at: 0,
+                                        completed_at: None,
+                                        status: 200,
+                                        outcome_summary: Some("project".into()),
+                                        operation: Operation::Completed {
+                                            request_id: request.clone(),
+                                            outcome: Box::new(OperationOutcome::Project {
+                                                project: p,
+                                            }),
+                                        },
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
                 let _gate = service
                     .mutation_gate
                     .try_lock_until(context.deadline)

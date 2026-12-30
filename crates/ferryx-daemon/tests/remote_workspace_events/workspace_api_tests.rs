@@ -414,13 +414,8 @@ fn a07_journal_restart_and_device_scope() {
     assert!(
         matches!(journal.begin("a", &id, "registerProject", "digest", "resource").unwrap(), Begin::Existing(r) if matches!(r.operation, Operation::Completed { .. }))
     );
+    journal.set_all_completed_at_for_test(0).unwrap();
     drop(journal);
-    let mut store: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    for record in store["records"].as_object_mut().unwrap().values_mut() {
-        record["completedAt"] = serde_json::json!(0);
-    }
-    std::fs::write(&path, serde_json::to_vec(&store).unwrap()).unwrap();
     let journal = MachineOperationJournal::open(path.clone());
     journal
         .begin(
@@ -1476,6 +1471,96 @@ async fn project_inventory_aliases_share_projection_with_distinct_ids() {
         catalog.completeness,
         super::machine_protocol::Completeness::Complete
     );
+    drop(state);
+    drop(server);
+    root.close().unwrap();
+}
+
+#[tokio::test]
+async fn session_reads_are_isolated_from_saturated_project_reads_and_worktree_gate_is_rwlock() {
+    use axum::{extract::State, http::HeaderMap};
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let server = DaemonServer::new_with_paths(
+        Some(root.path().join("data/config")),
+        Some(root.path().join("data/auth")),
+    );
+    let state = server.remote_state().clone();
+    let service = state.machine_services.as_ref().unwrap().workspaces.clone();
+    let ws = service.register_machine(repo.to_str().unwrap()).unwrap();
+    let pin = state
+        .auth_manager
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
+        .unwrap();
+    let (token, _) = state
+        .auth_manager
+        .exchange_pairing_code(&pin, "iso-read")
+        .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+
+    // 1) Saturate all 8 project_reads permits: GET /api/v1/sessions must still answer immediately.
+    let held_project_reads = service
+        .project_reads
+        .clone()
+        .acquire_many_owned(8)
+        .await
+        .unwrap();
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        crate::remote::session_api::list(
+            State(state.clone()),
+            headers.clone(),
+            "/api/v1/sessions".parse().unwrap(),
+        ),
+    )
+    .await
+    .expect("session list must not stall on saturated project_reads")
+    .expect("session list admitted");
+    assert_eq!(resp.status().as_u16(), 200);
+    drop(held_project_reads);
+
+    // 2) worktree_gate allows concurrent readers (worktrees::read + spawn) while excluding writes.
+    let gate = service.worktree_gate(&ws);
+    let r1 = gate.try_read().expect("first reader");
+    let r2 = gate.try_read().expect("concurrent second reader");
+    assert!(
+        gate.try_write().is_none(),
+        "writer must wait while readers hold worktree_gate"
+    );
+    drop(r1);
+    drop(r2);
+    let w1 = gate.try_write().expect("writer after readers released");
+    assert!(
+        gate.try_read().is_none(),
+        "reader must wait while writer holds worktree_gate"
+    );
+    drop(w1);
+
+    // 3) Idempotent registerProject for an already machine-owned repo writes zero new records.
+    let before_completed = service
+        .journal
+        .count_records_by_state_for_test("completed")
+        .unwrap();
+    let body = axum::body::Bytes::from(
+        serde_json::json!({
+            "requestId": uuid::Uuid::new_v4().to_string(),
+            "repoPath": repo.to_str().unwrap()
+        })
+        .to_string(),
+    );
+    let reg = super::workspace_api::register(State(state.clone()), headers, body).await;
+    assert_eq!(reg.status().as_u16(), 200);
+    assert_eq!(
+        service
+            .journal
+            .count_records_by_state_for_test("completed")
+            .unwrap(),
+        before_completed,
+        "idempotent machine-owned registerProject must not bloat records"
+    );
+
     drop(state);
     drop(server);
     root.close().unwrap();

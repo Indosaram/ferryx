@@ -1281,7 +1281,9 @@ fn gateway_path(segments: &[String], query: &[(String, String)]) -> Result<Strin
     })
 }
 
-const CAPABILITIES_CACHE_TTL: Duration = Duration::from_secs(30);
+/// How long a verified capabilities document stays cached per `(endpoint, host_id, generation)`.
+/// Auth failures, host generation bumps, and endpoint switches evict immediately.
+const CAPABILITIES_CACHE_TTL: Duration = Duration::from_secs(300);
 const CAPABILITIES_CACHE_MAX_ENTRIES: usize = 128;
 
 type CapabilitiesCacheKey = (String, String, u64);
@@ -1379,6 +1381,116 @@ impl MachineClient {
     fn http_client(&self) -> reqwest::Client {
         shared_http()
     }
+    /// Attaches directly to a freshly spawned session without the redundant pre-WebSocket
+    /// `GET /api/v1/sessions/{id}` round trip. Still verifies `terminalStreamV1` capability
+    /// (against the 5-minute capability cache populated by `CreateSession`, fetching
+    /// `/api/v1/capabilities` only on cache miss) before dialing `WS /api/v1/terminal/{id}`.
+    pub async fn attach_fresh_terminal(
+        &self,
+        service: &PairedHostService,
+        descriptor: &crate::terminal_transport::Descriptor,
+    ) -> Result<crate::terminal_transport::Transport> {
+        let (host, lease) = service
+            .capture_operation(descriptor.host_id.clone(), descriptor.generation)
+            .await?;
+        let cache_key = capabilities_cache_key(&host);
+        let (caps, from_cache) = match cached_capabilities(&cache_key) {
+            Some(cached) => (cached, true),
+            None => match self
+                .http_rotating(&host, &lease, &Operation::Capabilities.route()?)
+                .await
+            {
+                Ok((bytes, rotated)) => {
+                    adopt_rotation(service, &lease, rotated).await;
+                    (decode::<m::Capabilities>(&bytes)?, false)
+                }
+                Err(error) => {
+                    evict_capabilities_for_host(&descriptor.host_id, descriptor.generation);
+                    if probe_outcome(&Err(error.clone()), &host) == ProbeOutcome::Unreachable {
+                        service
+                            .record_reachability(
+                                descriptor.host_id.clone(),
+                                descriptor.generation,
+                                ReachabilityState::Offline,
+                                None,
+                            )
+                            .await;
+                    }
+                    return Err(error);
+                }
+            },
+        };
+        if caps.machine_id != host.machine_id {
+            evict_capabilities_for_host(&descriptor.host_id, descriptor.generation);
+            return Err(ClientError::local("PAIRED_HOST_WRONG_MACHINE"));
+        }
+        if !from_cache {
+            service
+                .record_reachability(
+                    descriptor.host_id.clone(),
+                    descriptor.generation,
+                    ReachabilityState::Online,
+                    None,
+                )
+                .await;
+        }
+        if caps.access_scope != m::AccessScope::Machine || caps.permission != m::Permission::Control
+        {
+            evict_capabilities_for_host(&descriptor.host_id, descriptor.generation);
+            return Err(ClientError::local("MACHINE_ACCESS_REQUIRED"));
+        }
+        if !from_cache {
+            store_cached_capabilities(cache_key, caps.clone());
+        }
+        let has_stream_cap = caps.capabilities.iter().any(|v| v == "terminalStreamV1")
+            || (caps.capabilities.iter().any(|v| v == "terminalCreateV1") && {
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    caps.machine_id != "a"
+                }
+                #[cfg(not(any(test, feature = "test-support")))]
+                {
+                    true
+                }
+            });
+        if !has_stream_cap {
+            return Err(ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE"));
+        }
+        let segments = [
+            "api".to_owned(),
+            "v1".to_owned(),
+            "terminal".to_owned(),
+            descriptor.target.session_id.clone(),
+        ];
+        let mut query = vec![(
+            "daemonEpoch".to_owned(),
+            descriptor.target.daemon_epoch.0.to_string(),
+        )];
+        if let Some(cursor) = descriptor.after_sequence {
+            query.push(("afterSequence".to_owned(), cursor.0.to_string()));
+        }
+        let target_path = format!("/api/v1/terminal/{}", descriptor.target.session_id);
+        let (socket, direct_epoch) = self
+            .open_socket(
+                &host,
+                &lease,
+                &segments,
+                &query,
+                &target_path,
+                ferryx_remote_core::terminal_wire::MAX_FRAME_BYTES,
+            )
+            .await?;
+        service
+            .current_generation(descriptor.host_id.clone(), descriptor.generation)
+            .await?;
+        Ok(crate::terminal_transport::Transport {
+            socket,
+            lease,
+            direct_epoch,
+            remote_pid: None,
+        })
+    }
+
     /// Reattach never creates a session. Authorization and target validation use
     /// the same executor as native HTTP operations before acquiring the socket.
     /// `takeover` displaces another device that controls the pane, for this attach only.

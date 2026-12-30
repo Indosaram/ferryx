@@ -149,6 +149,9 @@ pub struct Proxy {
     history_owed: HistoryOwed,
     /// The current socket replays from the start, so its first frame replaces the pane.
     restart_pending: bool,
+    /// True only on the first attach right after `CreateSession` so the proxy dials
+    /// `WS /api/v1/terminal/{id}` directly without a redundant `GET /api/v1/sessions/{id}`.
+    fresh_spawn: bool,
 }
 
 /// Whether the host offered a history this pane still lacks. Outlives the socket of the offer: an
@@ -243,7 +246,11 @@ impl Proxy {
             backfill: None,
             history_owed: HistoryOwed::No,
             restart_pending: false,
+            fresh_spawn: false,
         })
+    }
+    pub fn set_fresh_spawn(&mut self, fresh: bool) {
+        self.fresh_spawn = fresh;
     }
     pub fn set_agent_sink(&mut self, sink: Arc<dyn crate::remote::AgentStateSink>) {
         self.agent_sink = Some(sink);
@@ -449,7 +456,12 @@ impl Proxy {
         if restart {
             request.after_sequence = None;
         }
-        let mut transport = client.attach_terminal(service, &request, takeover).await?;
+        let fresh = std::mem::take(&mut self.fresh_spawn);
+        let mut transport = if fresh && !takeover && request.after_sequence.is_none() {
+            client.attach_fresh_terminal(service, &request).await?
+        } else {
+            client.attach_terminal(service, &request, takeover).await?
+        };
         let Message::Text(text) = transport.receive().await? else {
             return Err(invalid_response(
                 &self.id,

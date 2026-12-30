@@ -321,6 +321,7 @@ async fn mutation(
         Arc::new(tokio::sync::Notify::new()),
     );
     let cancelled = cancel.0.clone();
+    let device = admission.device.clone();
     let check: Arc<dyn Fn() -> Result<(), String> + Send + Sync> = Arc::new(move || {
         if *admission.revoked.borrow() {
             return Err("UNAUTHORIZED".into());
@@ -332,16 +333,6 @@ async fn mutation(
     });
     let id = operation_id.clone();
     let task = ferryx_foundation::task::spawn(async move {
-        let auth_state = state.clone();
-        let auth_headers = headers.clone();
-        let device = ferryx_foundation::blocking::run_blocking(move || {
-            Ok(
-                super::server::authenticate_machine_request(&auth_state, &auth_headers)
-                    .map_err(|response| *response),
-            )
-        })
-        .await
-        .map_err(|_| failure("MACHINE_SERVICE_UNAVAILABLE", &id))??;
         check().map_err(|e| failure(&e, &id))?;
         let services = state.machine_services.as_ref().expect("admitted");
         let kind = if close_id.is_some() {
@@ -428,6 +419,7 @@ async fn mutation(
             }
         }
         let epoch = crate::scoped_contracts::Epoch(state.daemon_epoch.load(Ordering::Acquire));
+        let mut created_session: Option<Session> = None;
         if let (Some(session_id), Some(close)) = (close_id, close) {
             if let Err(error) = services
                 .sessions
@@ -477,9 +469,9 @@ async fn mutation(
                 daemon_epoch: epoch,
                 session_id: uuid::Uuid::new_v4().to_string(),
             };
-            services
+            created_session = services
                 .sessions
-                .spawn_machine(
+                .spawn_machine_committed(
                     request,
                     device.id.clone(),
                     digest,
@@ -502,10 +494,15 @@ async fn mutation(
                 })?;
         }
         check().map_err(|e| failure(&e, &id))?;
-        let record = reconcile(services.workspaces.clone(), device.id.clone(), id.clone())
-            .await
-            .map_err(|e| failure(&e, &id))?
-            .ok_or_else(|| failure("OPERATION_OUTCOME_UNKNOWN", &id))?;
+        let response = if let Some(session) = created_session {
+            json(201, session)
+        } else {
+            let record = reconcile(services.workspaces.clone(), device.id.clone(), id.clone())
+                .await
+                .map_err(|e| failure(&e, &id))?
+                .ok_or_else(|| failure("OPERATION_OUTCOME_UNKNOWN", &id))?;
+            replay(record)
+        };
         #[cfg(any(test, feature = "test-support"))]
         {
             let probe = services.workspaces.transaction_probe.read().clone();
@@ -519,7 +516,7 @@ async fn mutation(
             }
         }
         check().map_err(|e| failure(&e, &id))?;
-        Ok(replay(record))
+        Ok(response)
     });
     tokio::select! {
         biased;
@@ -576,7 +573,13 @@ async fn read(
 ) -> Result<Response, Refusal> {
     let id = uuid::Uuid::new_v4().to_string();
     let token = super::server::extract_token(&headers);
-    let admission = workspace_api::admit(state.clone(), headers, false, &id).await?;
+    let admission = workspace_api::admit_class(
+        state.clone(),
+        headers,
+        workspace_api::AdmissionClass::SessionRead,
+        &id,
+    )
+    .await?;
     let path = path
         .transpose()
         .map_err(|_| failure("INVALID_REQUEST", &id))?;

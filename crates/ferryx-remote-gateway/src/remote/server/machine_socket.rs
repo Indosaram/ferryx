@@ -157,23 +157,10 @@ pub async fn machine_terminal_upgrade(
         let input_generation = services
             .sessions
             .machine_input_generation(&target.session_id);
-        let session = services.sessions.validate_machine_target(&target).await?;
-        services
+        let (session, attachment) = services
             .sessions
-            .validate_session_ssh_target(&target.session_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        let attachment = services
-            .sessions
-            .attach_machine_output(&target.session_id, query.after_sequence.map(|s| s.0))
-            .ok_or("SESSION_NOT_FOUND")?
-            .map_err(|_| "CAPACITY_EXCEEDED")?;
-        let attachment = if render_grid {
-            attachment.without_history()
-        } else {
-            attachment
-        };
-        services.sessions.validate_machine_target(&target).await?;
+            .admit_machine_terminal(&target, query.after_sequence.map(|s| s.0), render_grid)
+            .await?;
         let (mut controllers, _geometry) = loop {
             let controllers = services.sessions.machine_controllers().lock().await;
             let Some(controller) = controllers.get(&target.session_id) else {

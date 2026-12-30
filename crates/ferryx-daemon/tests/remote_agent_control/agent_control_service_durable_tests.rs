@@ -245,7 +245,8 @@ async fn a_dropped_generic_answer_caller_still_finishes_its_keys_and_keeps_the_r
     };
 
     let (landed, mut writes_landed) = tokio::sync::mpsc::unbounded_channel();
-    let watched = journal_path.clone();
+    let watched_sqlite = journal_root.join("machine-operations.v1.sqlite");
+    let watched_wal = journal_root.join("machine-operations.v1.sqlite-wal");
     let mut watcher =
         notify::recommended_watcher(move |event: Result<notify::Event, notify::Error>| {
             let Ok(event) = event else { return };
@@ -253,7 +254,12 @@ async fn a_dropped_generic_answer_caller_still_finishes_its_keys_and_keeps_the_r
                 event.kind,
                 notify::EventKind::Create(_) | notify::EventKind::Modify(_)
             );
-            if written && event.paths.iter().any(|path| path == &watched) {
+            if written
+                && event
+                    .paths
+                    .iter()
+                    .any(|path| path == &watched_sqlite || path == &watched_wal)
+            {
                 let _ = landed.send(());
             }
         })
@@ -318,11 +324,12 @@ async fn a_dropped_generic_answer_caller_still_finishes_its_keys_and_keeps_the_r
         "no key was attempted twice"
     );
 
-    // Each matching event is a write or rename of the journal itself, so its content is already
-    // atomic and complete. The claim persisted before the first key, so an event whose reopened row
-    // is still open is skipped; the loop stops on the write that settles this session's card.
+    // Each matching event is a SQLite or WAL commit on the journal itself, so its committed
+    // transactions are atomic and complete. The claim persisted before the first key, so an event
+    // whose reopened row is still open is skipped; the loop stops on the commit that settles this
+    // session's card.
     let mut settled = None;
-    for _ in 0..8 {
+    for _ in 0..64 {
         tokio::time::timeout(std::time::Duration::from_secs(10), writes_landed.recv())
             .await
             .expect("the receipt's journal write reached the disk")

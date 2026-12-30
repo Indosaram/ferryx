@@ -1689,6 +1689,32 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         )
     }
 
+    fn spawn_machine_committed<'a>(
+        &'a self,
+        request: crate::remote::machine_protocol::CreateSessionRequest,
+        device: String,
+        digest: String,
+        target: crate::remote::machine_protocol::RemoteTerminalTarget,
+        deadline: Instant,
+        check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<Option<crate::remote::machine_protocol::Session>, MachineSpawnFailure>,
+    > {
+        Box::pin(async move {
+            let session_id = self
+                .0
+                .spawn_machine_reporting(request, device, digest, target, deadline, check)
+                .await?;
+            Ok(self
+                .0
+                .session_metadata
+                .read()
+                .get(&session_id)
+                .and_then(|meta| meta.machine_session.clone()))
+        })
+    }
+
     fn close_machine<'a>(
         &'a self,
         close: MachineClose<'a>,
@@ -1782,6 +1808,27 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
     ) -> futures_util::future::BoxFuture<'a, Result<crate::remote::machine_protocol::Session, String>>
     {
         Box::pin(self.0.validate_machine_target(target))
+    }
+
+    fn admit_machine_terminal<'a>(
+        &'a self,
+        target: &'a crate::remote::machine_protocol::RemoteTerminalTarget,
+        after_sequence: Option<u64>,
+        render_grid: bool,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<
+            (
+                crate::remote::machine_protocol::Session,
+                crate::terminal::output_hub::machine_output::MachineAttachment,
+            ),
+            String,
+        >,
+    > {
+        Box::pin(
+            self.0
+                .admit_machine_terminal(target, after_sequence, render_grid),
+        )
     }
 
     fn validate_session_ssh_target<'a>(
@@ -3548,6 +3595,51 @@ impl DaemonSessionService {
         })
         .await
         .map_err(|error| format!("Machine target validation task failed: {error}"))?
+    }
+
+    /// Combines target validation, SSH target validation, output-hub attachment, and
+    /// post-subscribe re-validation into one blocking admission step so terminal WebSocket
+    /// upgrades pay one blocking hop instead of two while preserving exact error precedence.
+    pub async fn admit_machine_terminal(
+        self: &Arc<Self>,
+        target: &crate::remote::machine_protocol::RemoteTerminalTarget,
+        after_sequence: Option<u64>,
+        render_grid: bool,
+    ) -> Result<
+        (
+            crate::remote::machine_protocol::Session,
+            crate::terminal::output_hub::machine_output::MachineAttachment,
+        ),
+        String,
+    > {
+        let service = Arc::clone(self);
+        let target = target.clone();
+        ferryx_foundation::task::spawn_blocking(move || {
+            let session = service.validate_machine_target_blocking(&target)?;
+            let ssh_workspace = service
+                .session_metadata
+                .read()
+                .get(&target.session_id)
+                .map(|meta| meta.workspace_id.clone())
+                .filter(|ws| crate::ssh::projects::is_remote(ws));
+            if let Some(workspace_id) = ssh_workspace {
+                crate::ssh::projects::resolve(&service.ssh_store_path, &workspace_id)
+                    .map_err(|error| error.to_string())?;
+            }
+            let attachment = service
+                .attach_machine_output(&target.session_id, after_sequence)
+                .ok_or_else(|| "SESSION_NOT_FOUND".to_string())?
+                .map_err(|_| "CAPACITY_EXCEEDED".to_string())?;
+            let attachment = if render_grid {
+                attachment.without_history()
+            } else {
+                attachment
+            };
+            service.validate_machine_target_blocking(&target)?;
+            Ok((session, attachment))
+        })
+        .await
+        .map_err(|error| format!("Machine terminal admission task failed: {error}"))?
     }
 
     fn validate_machine_target_blocking(
@@ -6969,7 +7061,7 @@ impl DaemonSessionService {
                 .or_else(|| machine.as_ref().map(|m| m.deadline))
                 .unwrap_or_else(|| Instant::now() + LOCAL_SPAWN_GATE_BUDGET);
             let _workspace_gate = workspace_gate
-                .try_lock_until(deadline)
+                .try_read_until(deadline)
                 .ok_or_else(|| ferryx_foundation::ipc_error::IpcError::internal("TIMEOUT"))?;
             let mut catalog_gate = if split_deadline.is_some() {
                 None
@@ -7046,12 +7138,11 @@ impl DaemonSessionService {
                         external_worktree_verified = !default_cwd.starts_with(&canonical_repo_root);
                     }
                 }
-                // A local spawn needs the catalog stable only while it resolves its target; the
-                // worktree gate still excludes this workspace's own mutations until the PTY is
-                // published. Machine spawns keep it for their journal order.
-                if machine.is_none() {
-                    drop(catalog_gate.take());
-                }
+                // Both local and machine spawns only need the catalog stable while resolving their
+                // workspace target: `workspace_gate.read()` excludes `unregisterProject` and
+                // worktree removal on this workspace until the PTY is published, and SQLite WAL
+                // serializes journal commits independently without holding global `mutation_gate`.
+                drop(catalog_gate.take());
 
                 let cwd = if let Some(machine) = &machine {
                     if let Some(parent) = &machine.request.inherit_from_session_id {
@@ -7380,11 +7471,9 @@ impl DaemonSessionService {
                     if terminal_service.keeper_holds(&machine.target.session_id) {
                         return Err("REQUEST_CONFLICT".to_string().into());
                     }
-                    if terminal_service
-                        .list_sessions()
-                        .iter()
-                        .filter(|id| workspace_service.journal.owns_session(id))
-                        .count()
+                    if workspace_service
+                        .journal
+                        .count_owned_sessions(&terminal_service.list_sessions())
                         >= max_machine_sessions
                     {
                         return Err("CAPACITY_EXCEEDED".to_string().into());

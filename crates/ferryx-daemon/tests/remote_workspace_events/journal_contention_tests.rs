@@ -408,7 +408,7 @@ async fn contention(mutation: bool, revoke: bool, expire: bool) {
     let slots = if mutation {
         service.project_mutations.clone()
     } else {
-        service.project_reads.clone()
+        service.session_reads.clone()
     };
     let capacity = slots.available_permits();
     // The gateway stamps its admission deadline when a request is *admitted*

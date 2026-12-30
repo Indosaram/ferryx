@@ -906,6 +906,29 @@ impl Runtime {
         service: ferryx_paired_host_runtime::service::PairedHostService,
         geometry: Option<(u16, u16)>,
     ) -> Result<(String, Epoch), ferryx_paired_host_runtime::client::ClientError> {
+        self.get_or_rearm_inner(descriptor, hub, service, geometry, false)
+    }
+
+    /// Variant of [`Self::get_or_rearm`] for a freshly created remote session: marks the newly
+    /// installed proxy so its initial attach skips the redundant `GET /api/v1/sessions/{id}` probe.
+    pub fn get_or_rearm_fresh(
+        &self,
+        descriptor: super::paired_daemon::Descriptor,
+        hub: Arc<super::output_hub::TerminalOutputHub>,
+        service: ferryx_paired_host_runtime::service::PairedHostService,
+        geometry: Option<(u16, u16)>,
+    ) -> Result<(String, Epoch), ferryx_paired_host_runtime::client::ClientError> {
+        self.get_or_rearm_inner(descriptor, hub, service, geometry, true)
+    }
+
+    fn get_or_rearm_inner(
+        &self,
+        descriptor: super::paired_daemon::Descriptor,
+        hub: Arc<super::output_hub::TerminalOutputHub>,
+        service: ferryx_paired_host_runtime::service::PairedHostService,
+        geometry: Option<(u16, u16)>,
+        fresh_spawn: bool,
+    ) -> Result<(String, Epoch), ferryx_paired_host_runtime::client::ClientError> {
         let _installation = self.installation.lock();
         let id = ferryx_daemon_client::remote::machine_protocol::proxy_backend_id(
             &descriptor.host_id,
@@ -936,6 +959,7 @@ impl Runtime {
         let retained = self.descriptor(&id).unwrap_or(descriptor);
         let mut proxy = Proxy::new(retained, hub)?;
         proxy.set_recovery(service);
+        proxy.set_fresh_spawn(fresh_spawn);
         if let Some((cols, rows)) = geometry {
             proxy.remember_geometry(cols, rows);
         }

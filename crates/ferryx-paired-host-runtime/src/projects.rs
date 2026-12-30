@@ -93,12 +93,69 @@ pub fn read_stored_projects(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StoreFileStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+}
+
+impl StoreFileStamp {
+    fn of(path: &std::path::Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.modified().ok(),
+        })
+    }
+}
+
+/// Cached last-persisted `(file_stamp, project)` per `(data_dir, workspace_id)` so repeated
+/// paired spawns with identical project metadata skip reading, serializing, and fsyncing
+/// `paired_projects.json`.
+static SAVED_PROJECTS_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<
+        std::collections::HashMap<(std::path::PathBuf, String), (StoreFileStamp, Project)>,
+    >,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
 pub fn save_stored_project(data_dir: &std::path::Path, p: Project) -> Result<(), std::io::Error> {
     let _serialized = STORE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = store_path(data_dir);
+    let cache_key = (data_dir.to_path_buf(), p.metadata.workspace_id.clone());
+    if let Some(current_stamp) = StoreFileStamp::of(&path) {
+        let cache = SAVED_PROJECTS_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache
+            .get(&cache_key)
+            .is_some_and(|(stamp, cached)| *stamp == current_stamp && *cached == p)
+        {
+            return Ok(());
+        }
+    }
     let mut map = read_stored_projects(data_dir)?;
-    map.insert(p.metadata.workspace_id.clone(), p);
+    if map.get(&p.metadata.workspace_id) == Some(&p) {
+        if let Some(stamp) = StoreFileStamp::of(&path) {
+            SAVED_PROJECTS_CACHE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(cache_key, (stamp, p));
+        }
+        return Ok(());
+    }
+    map.insert(p.metadata.workspace_id.clone(), p.clone());
     let bytes = serde_json::to_vec_pretty(&map)?;
     std::fs::create_dir_all(data_dir)?;
     // Written beside the store and renamed over it, so a crash mid-write leaves the previous
@@ -106,9 +163,16 @@ pub fn save_stored_project(data_dir: &std::path::Path, p: Project) -> Result<(),
     let mut staged = tempfile::NamedTempFile::new_in(data_dir)?;
     std::io::Write::write_all(&mut staged, &bytes)?;
     staged.as_file().sync_all()?;
-    staged
-        .persist(store_path(data_dir))
-        .map_err(|error| error.error)?;
+    staged.persist(&path).map_err(|error| error.error)?;
+    if let Some(stamp) = StoreFileStamp::of(&path) {
+        let mut cache = SAVED_PROJECTS_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.len() >= 256 && !cache.contains_key(&cache_key) {
+            cache.clear();
+        }
+        cache.insert(cache_key, (stamp, p));
+    }
     Ok(())
 }
 

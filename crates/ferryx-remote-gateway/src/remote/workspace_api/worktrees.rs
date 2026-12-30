@@ -449,7 +449,7 @@ pub async fn read(
             let axum::extract::Query(query) = axum::extract::Query::<Query>::try_from_uri(&uri).map_err(|_| "INVALID_REQUEST")?;
             let service = &state.machine_services.as_ref().expect("services").workspaces;
             let gate = service.worktree_gate(&query.workspace_id);
-            let _gate = gate.try_lock_until(context.deadline).ok_or("TIMEOUT")?;
+            let _gate = gate.try_read_until(context.deadline).ok_or("TIMEOUT")?;
             context.check()?;
             let manager = service.worktree_manager(&query.workspace_id, false)?;
             let (revision, listed) = observed_rows(service, &query.workspace_id, &manager, context)?;
@@ -549,7 +549,7 @@ pub async fn owner_mutation(
                 let gate = service.worktree_gate(&workspace);
                 #[cfg(any(test, feature = "test-support"))]
                 probe(&state, "ownerWorktreeQueued");
-                let _gate = gate.try_lock_until(deadline).ok_or("TIMEOUT")?;
+                let _gate = gate.try_write_until(deadline).ok_or("TIMEOUT")?;
                 context.check()?;
                 // Keep domain errors typed for Local callers; machine HTTP projection is separate.
                 let typed = |error| crate::daemon::protocol::DaemonResponse::WorktreeError {
@@ -753,7 +753,7 @@ pub async fn legacy(
                     (p.workspace_id, p.worktree, p.base_ref, false)
                 };
                 let gate = service.worktree_gate(&workspace);
-                let _gate = gate.try_lock_until(deadline).ok_or("TIMEOUT")?;
+                let _gate = gate.try_write_until(deadline).ok_or("TIMEOUT")?;
                 context.check()?;
                 let manager = service.worktree_manager(&workspace, true)?;
                 let path = manager
@@ -907,7 +907,7 @@ pub async fn mutate_worktree(
                 let gate = service.worktree_gate(&payload.workspace_id);
                 #[cfg(any(test, feature = "test-support"))]
                 probe(state, "worktreeQueued");
-                let _worktree_gate = gate.try_lock_until(context.deadline).ok_or("TIMEOUT")?;
+                let _worktree_gate = gate.try_write_until(context.deadline).ok_or("TIMEOUT")?;
                 // Local spawn and unregister acquire this same workspace fence.
                 // The global publication gate is not held during Git execution.
                 context.check()?;
@@ -1228,7 +1228,7 @@ pub async fn restore_worktree(
                     .expect("services")
                     .workspaces;
                 let gate = service.worktree_gate(&workspace);
-                let _gate = gate.try_lock_until(context.deadline).ok_or("TIMEOUT")?;
+                let _gate = gate.try_write_until(context.deadline).ok_or("TIMEOUT")?;
                 context.check()?;
                 let manager = service.worktree_manager(&workspace, false)?;
                 let receipt = manager

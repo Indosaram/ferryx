@@ -969,6 +969,7 @@ pub fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::PairedHostPlatformList => "pairedHostPlatformList",
         DaemonRequest::PairedHostRouteList => "pairedHostRouteList",
         DaemonRequest::PairedTerminalReattach { .. } => "pairedTerminalReattach",
+        DaemonRequest::PairedTerminalAttachFresh { .. } => "pairedTerminalAttachFresh",
         DaemonRequest::PairedTerminalDetach { .. } => "pairedTerminalDetach",
         DaemonRequest::RetryPairedSession { .. } => "retryPairedSession",
         DaemonRequest::PairedRecoveryOutcome { .. } => "pairedRecoveryOutcome",
@@ -2426,7 +2427,10 @@ impl<L> DaemonClient<L> {
                     )
                     + std::time::Duration::from_secs(25)
             }
-            DaemonRequest::PairedTerminalReattach { .. } => Self::PAIRED_REATTACH_OUTER_TIMEOUT,
+            DaemonRequest::PairedTerminalReattach { .. }
+            | DaemonRequest::PairedTerminalAttachFresh { .. } => {
+                Self::PAIRED_REATTACH_OUTER_TIMEOUT
+            }
             // The daemon re-checks Capabilities before it revokes.
             DaemonRequest::PairedHostRevoke { .. } => Self::PAIRED_REVOKE_OUTER_TIMEOUT,
             DaemonRequest::RemoteWrite { .. } | DaemonRequest::RemoteResize { .. } => {
@@ -3304,6 +3308,33 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             } => Ok((session_id, generation)),
             DaemonResponse::PairedHostOperationError { error } => Err(error),
             _ => Err(ClientError::local("PAIRED_PROXY_UNAVAILABLE")),
+        }
+    }
+
+    /// Installs a paired terminal proxy for a freshly created session, skipping the pre-WebSocket
+    /// `GET /api/v1/sessions/{id}` round trip on its first attach. Falls back transparently to
+    /// [`Self::paired_terminal_reattach`] when talking to an older daemon.
+    pub async fn paired_terminal_attach_fresh(
+        &self,
+        descriptor: crate::terminal::paired_daemon::Descriptor,
+    ) -> Result<(String, crate::scoped_contracts::Epoch), crate::paired_host::client::ClientError>
+    {
+        use crate::paired_host::client::ClientError;
+        match self
+            .paired_host_request(DaemonRequest::PairedTerminalAttachFresh {
+                descriptor: descriptor.clone(),
+            })
+            .await
+        {
+            Ok(DaemonResponse::PairedTerminalReattachOk {
+                session_id,
+                generation,
+            }) => Ok((session_id, generation)),
+            Ok(DaemonResponse::PairedHostOperationError { error }) => Err(error),
+            Ok(DaemonResponse::Error { .. }) | Err(_) => {
+                self.paired_terminal_reattach(descriptor).await
+            }
+            Ok(_) => Err(ClientError::local("PAIRED_PROXY_UNAVAILABLE")),
         }
     }
 

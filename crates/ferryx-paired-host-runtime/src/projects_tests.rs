@@ -172,3 +172,27 @@ fn a_corrupt_store_is_an_error_and_is_left_untouched() {
         "a failed save must not replace the projects already stored"
     );
 }
+
+#[test]
+fn unchanged_save_skips_disk_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = stored("host-a", "ws-same");
+    save_stored_project(dir.path(), entry.clone()).unwrap();
+    let path = store_path(dir.path());
+    let before = std::fs::metadata(&path).unwrap();
+
+    save_stored_project(dir.path(), entry).unwrap();
+    let after = std::fs::metadata(&path).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            before.ino(),
+            after.ino(),
+            "unchanged save must not rewrite or rename paired_projects.json"
+        );
+    }
+    assert_eq!(before.len(), after.len());
+    assert_eq!(before.modified().ok(), after.modified().ok());
+}

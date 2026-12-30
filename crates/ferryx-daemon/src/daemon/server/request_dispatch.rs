@@ -2088,6 +2088,18 @@ impl DaemonServer {
                         Err(error) => DaemonResponse::PairedHostOperationError { error },
                     }
                 }
+                Ok(DaemonRequest::PairedTerminalAttachFresh { descriptor }) => {
+                    let geometry = crate::remote::machine_protocol::proxy_backend_id(&descriptor.host_id, &descriptor.target)
+                        .ok()
+                        .and_then(|id| self.desktop_geometry(&id));
+                    let result = self.terminal_service.paired().get_or_rearm_fresh(
+                        descriptor, self.terminal_service.output_hub().clone(), self.paired_hosts.clone(), geometry,
+                    );
+                    match result {
+                        Ok((session_id, generation)) => DaemonResponse::PairedTerminalReattachOk { session_id, generation },
+                        Err(error) => DaemonResponse::PairedHostOperationError { error },
+                    }
+                }
                 Ok(DaemonRequest::PairedTerminalDetach { session_id }) => match self.terminal_service.paired().detach(&session_id).await {
                     Ok(()) => DaemonResponse::CloseOk,
                     Err(message) => daemon_error(message),

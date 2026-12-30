@@ -1371,6 +1371,70 @@ async fn a_control_conflict_keeps_its_holder_and_only_a_takeover_attach_says_so(
     assert!(!seen[1].1.contains("takeover"), "{}", seen[1].1);
 }
 
+#[tokio::test]
+async fn fresh_attach_enforces_stream_capability_and_skips_session_detail_get() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    // 1) Create-only peer (lacking terminalStreamV1) is refused before dialing WS or GET /sessions/s.
+    let session_gets = Arc::new(AtomicUsize::new(0));
+    let ws_attempts = Arc::new(AtomicUsize::new(0));
+    let sg = session_gets.clone();
+    let wa = ws_attempts.clone();
+    let route = Router::new()
+        .route(
+            "/api/v1/sessions/s",
+            get(move || {
+                let sg = sg.clone();
+                async move {
+                    sg.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        )
+        .route(
+            "/api/v1/terminal/s",
+            get(move || {
+                let wa = wa.clone();
+                async move {
+                    wa.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::FORBIDDEN
+                }
+            }),
+        );
+    let (root, service, host, task) = provenance_fixture(route).await;
+    let descriptor = crate::terminal_transport::Descriptor {
+        host_id: host.host_id,
+        generation: host.generation,
+        target: m::RemoteTerminalTarget {
+            machine_id: "a".into(),
+            daemon_epoch: Epoch(1),
+            session_id: "s".into(),
+        },
+        after_sequence: None,
+    };
+    let result = MachineClient::new()
+        .attach_fresh_terminal(&service, &descriptor)
+        .await;
+    cleanup(root, task).await;
+    assert_eq!(
+        session_gets.load(Ordering::SeqCst),
+        0,
+        "fresh attach must not send GET /api/v1/sessions/{{id}}"
+    );
+    assert_eq!(
+        ws_attempts.load(Ordering::SeqCst),
+        0,
+        "create-only peer must not receive a WS dial"
+    );
+    let err = match result {
+        Err(err) => err,
+        Ok(_) => panic!("fresh attach must require terminalStreamV1"),
+    };
+    assert_eq!(err.code, "PAIRED_HOST_CAPABILITY_UNAVAILABLE");
+}
+
 /// A create that names a shell needs a host that reads `shell`; an older host is refused before
 /// anything is sent, instead of opening its default shell.
 #[test]

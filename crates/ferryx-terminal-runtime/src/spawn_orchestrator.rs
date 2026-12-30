@@ -5,7 +5,7 @@
 //! Tauri `AppHandle` and is generic over `L: DaemonLifecycle` (100% `tauri`- and
 //! `ferryx-daemon`-free).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ferryx_daemon_client::daemon::client::{DaemonClient, DaemonLifecycle, DaemonSpawnResult};
 use ferryx_daemon_client::daemon::protocol::{DaemonSessionDetails, TerminalStartup};
@@ -203,7 +203,18 @@ pub async fn spawn_terminal_headless<L: DaemonLifecycle>(
         let target_cwd = request.cwd.as_deref();
         let effective_repo_root = effective_paired_repo_root(&repo_root, target_cwd);
         let worktree_slug = infer_worktree_slug(request.worktree.as_ref(), target_cwd);
+        let resolved_inherit = match &request.inherit_from_session_id {
+            Some(id) if id.starts_with("daemon-session:") => {
+                match daemon_client.paired_terminal_descriptor(id.clone()).await {
+                    Ok(Some(d)) => Some(d.target.session_id),
+                    _ => None,
+                }
+            }
+            other => other.clone(),
+        };
+
         let mut preflight_projects_fetched = false;
+        let mut direct_external_worktree_path: Option<String> = None;
 
         let (target_workspace_id, create_worktree, cwd_relative): (
             String,
@@ -227,140 +238,27 @@ pub async fn spawn_terminal_headless<L: DaemonLifecycle>(
                 target_cwd,
                 worktree_slug.as_deref(),
             ) {
-                let inventory = daemon_client
-                    .paired_host_operation(OperationRequest {
-                        host_id: host_id.clone(),
-                        generation: host.generation,
-                        operation: Operation::Projects,
-                    })
-                    .await
-                    .map_err(|e| map_client_error(&e, Some(&host_id), Some(host.generation)))?;
-                let OperationResult::Projects(projects) = inventory.result else {
-                    return Err(IpcError::internal(
-                        "Unexpected paired project inventory response",
-                    ));
-                };
-                preflight_projects_fetched = true;
-                if let Some(current_id) = recover_remote_id(
-                    &projects,
-                    &host_id,
-                    &remote_workspace_id,
-                    &repo_root.to_string_lossy(),
-                ) {
-                    remote_workspace_id = current_id.to_owned();
-                }
-
-                let cached_id = projects
-                    .projects
-                    .iter()
-                    .find(|p| {
-                        p.metadata.repo_root == cwd_str
-                            && p.metadata.availability == machine_protocol::Availability::Ready
-                    })
-                    .map(|p| p.remote_workspace_id.clone());
-
-                if let Some(cached_id) = cached_id {
-                    tracing::info!(
-                        path = %cwd_path.display(),
-                        remote_ws = %cached_id,
-                        "Using cached worktree workspace on paired host"
-                    );
-                    (cached_id, None, None)
+                if resolved_inherit.is_none() {
+                    // External git worktree fast path (e.g. `ferryx-wt/<slug>`): try spawning
+                    // directly via `worktree_path` on the base workspace without fetching the
+                    // entire remote project inventory or registering an ephemeral workspace.
+                    // If the host rejects with `WORKTREE_NOT_FOUND` (not a linked worktree of this
+                    // repo), fall back below to `Operation::Projects` + `Operation::RegisterProject`.
+                    direct_external_worktree_path = Some(cwd_str.to_string());
+                    (remote_workspace_id.clone(), None, None)
                 } else {
-                    // External worktree or path outside repo_root:
-                    // Register the worktree path on the paired machine so it can serve as a workspace target.
-                    // The host journal dedups by request id, so a bounded resubmit after a transport-level
-                    // failure (malformed or lost response) is idempotent and keeps a transient tunnel
-                    // hiccup from failing the user's worktree open.
-                    let reg_request_id = uuid::Uuid::new_v4().to_string();
-                    let reg_op = || Operation::RegisterProject {
-                        request: machine_protocol::RegisterRequest {
-                            request_id: reg_request_id.clone(),
-                            repo_path: cwd_str.to_string(),
-                        },
-                    };
-                    let mut reg_resp = daemon_client
-                        .paired_host_operation(OperationRequest {
-                            host_id: host_id.clone(),
-                            generation: host.generation,
-                            operation: reg_op(),
-                        })
-                        .await;
-                    {
-                        let mut resubmits = 0;
-                        loop {
-                            let retryable = match &reg_resp {
-                                Err(e) => is_retryable_paired_transport_error(&e.code),
-                                Ok(_) => false,
-                            };
-                            if !retryable || resubmits >= 2 {
-                                break;
-                            }
-                            resubmits += 1;
-                            tokio::time::sleep(std::time::Duration::from_millis(300 * resubmits))
-                                .await;
-                            reg_resp = daemon_client
-                                .paired_host_operation(OperationRequest {
-                                    host_id: host_id.clone(),
-                                    generation: host.generation,
-                                    operation: reg_op(),
-                                })
-                                .await;
-                        }
-                    }
-                    match reg_resp {
-                        Ok(OperationResponse {
-                            result: OperationResult::RegisterProject(data),
-                            ..
-                        }) => {
-                            tracing::info!(
-                                path = %cwd_path.display(),
-                                remote_ws = %data.remote_workspace_id,
-                                "Registered worktree workspace on paired host"
-                            );
-                            (data.remote_workspace_id, None, None)
-                        }
-                        Ok(other) => {
-                            if matches!(
-                                request.startup,
-                                Some(
-                                    TerminalStartup::AgentResume { .. }
-                                        | TerminalStartup::AgentContinue { .. }
-                                        | TerminalStartup::AgentLaunch { .. }
-                                )
-                            ) {
-                                return Err(IpcError::internal("Remote agent workspace registration returned an unexpected response"));
-                            }
-                            tracing::warn!(
-                                path = %cwd_path.display(),
-                                response = ?other,
-                                "Remote machine rejected registration for worktree path, falling back to base remote workspace"
-                            );
-                            (remote_workspace_id.clone(), None, None)
-                        }
-                        Err(e) => {
-                            if matches!(
-                                request.startup,
-                                Some(
-                                    TerminalStartup::AgentResume { .. }
-                                        | TerminalStartup::AgentContinue { .. }
-                                        | TerminalStartup::AgentLaunch { .. }
-                                )
-                            ) {
-                                return Err(map_client_error(
-                                    &e,
-                                    Some(&host_id),
-                                    Some(host.generation),
-                                ));
-                            }
-                            tracing::warn!(
-                                path = %cwd_path.display(),
-                                error = %e.code,
-                                "Failed to register remote worktree path, falling back to base remote workspace"
-                            );
-                            (remote_workspace_id.clone(), None, None)
-                        }
-                    }
+                    let resolved = resolve_external_paired_workspace(
+                        daemon_client,
+                        &host_id,
+                        host.generation,
+                        &mut remote_workspace_id,
+                        &repo_root,
+                        cwd_path,
+                        request.startup.as_ref(),
+                    )
+                    .await?;
+                    preflight_projects_fetched = true;
+                    (resolved, None, None)
                 }
             } else if cwd_path.components().all(|c| {
                 matches!(
@@ -383,16 +281,6 @@ pub async fn spawn_terminal_headless<L: DaemonLifecycle>(
             (remote_workspace_id.clone(), None, None)
         };
 
-        let resolved_inherit = match &request.inherit_from_session_id {
-            Some(id) if id.starts_with("daemon-session:") => {
-                match daemon_client.paired_terminal_descriptor(id.clone()).await {
-                    Ok(Some(d)) => Some(d.target.session_id),
-                    _ => None,
-                }
-            }
-            other => other.clone(),
-        };
-
         let initial_cwd_relative = if resolved_inherit.is_some() {
             None
         } else {
@@ -407,7 +295,7 @@ pub async fn spawn_terminal_headless<L: DaemonLifecycle>(
             request_id: client_request_id.clone(),
             workspace_id: target_workspace_id.clone(),
             worktree: create_worktree.clone(),
-            worktree_path: None,
+            worktree_path: direct_external_worktree_path.clone(),
             cols,
             rows,
             inherit_from_session_id: resolved_inherit.clone(),
@@ -422,6 +310,42 @@ pub async fn spawn_terminal_headless<L: DaemonLifecycle>(
         let mut op_resp =
             send_paired_create_session(daemon_client, &host_id, host.generation, &create_request)
                 .await;
+
+        if let Err(ref e) = op_resp {
+            if !e.ambiguous
+                && matches!(
+                    e.code.as_str(),
+                    "WORKTREE_NOT_FOUND" | "INVALID_REQUEST" | "INVALID_PATH"
+                )
+            {
+                if let Some(external_path) = direct_external_worktree_path.take() {
+                    let external_cwd = Path::new(&external_path);
+                    let resolved_ws = resolve_external_paired_workspace(
+                        daemon_client,
+                        &host_id,
+                        host.generation,
+                        &mut remote_workspace_id,
+                        &repo_root,
+                        external_cwd,
+                        request.startup.as_ref(),
+                    )
+                    .await?;
+                    preflight_projects_fetched = true;
+                    let fallback_request_id = uuid::Uuid::new_v4().to_string();
+                    active_request_id = fallback_request_id.clone();
+                    create_request.request_id = fallback_request_id;
+                    create_request.workspace_id = resolved_ws;
+                    create_request.worktree_path = None;
+                    op_resp = send_paired_create_session(
+                        daemon_client,
+                        &host_id,
+                        host.generation,
+                        &create_request,
+                    )
+                    .await;
+                }
+            }
+        }
 
         if let Err(ref e) = op_resp {
             if should_attempt_paired_workspace_recovery(
@@ -610,7 +534,7 @@ pub async fn spawn_terminal_headless<L: DaemonLifecycle>(
 
         let watch = SessionWatch::before_attach(daemon_client, &descriptor).await;
         let (proxy_session_id, _gen) = match daemon_client
-            .paired_terminal_reattach(descriptor.clone())
+            .paired_terminal_attach_fresh(descriptor.clone())
             .await
         {
             Ok(result) => result,
@@ -901,6 +825,144 @@ pub async fn spawn_terminal_headless<L: DaemonLifecycle>(
                 );
                 Err(err)
             }
+        }
+    }
+}
+
+async fn resolve_external_paired_workspace<L: DaemonLifecycle>(
+    daemon_client: &DaemonClient<L>,
+    host_id: &str,
+    generation: Epoch,
+    remote_workspace_id: &mut String,
+    repo_root: &Path,
+    cwd_path: &Path,
+    startup: Option<&TerminalStartup>,
+) -> Result<String, IpcError> {
+    let cwd_str = cwd_path.to_string_lossy();
+    let inventory = daemon_client
+        .paired_host_operation(OperationRequest {
+            host_id: host_id.to_owned(),
+            generation,
+            operation: Operation::Projects,
+        })
+        .await
+        .map_err(|e| map_client_error(&e, Some(host_id), Some(generation)))?;
+    let OperationResult::Projects(projects) = inventory.result else {
+        return Err(IpcError::internal(
+            "Unexpected paired project inventory response",
+        ));
+    };
+    if let Some(current_id) = recover_remote_id(
+        &projects,
+        host_id,
+        remote_workspace_id,
+        &repo_root.to_string_lossy(),
+    ) {
+        *remote_workspace_id = current_id.to_owned();
+    }
+
+    let cached_id = projects
+        .projects
+        .iter()
+        .find(|p| {
+            p.metadata.repo_root == cwd_str
+                && p.metadata.availability == machine_protocol::Availability::Ready
+        })
+        .map(|p| p.remote_workspace_id.clone());
+
+    if let Some(cached_id) = cached_id {
+        tracing::info!(
+            path = %cwd_path.display(),
+            remote_ws = %cached_id,
+            "Using cached worktree workspace on paired host"
+        );
+        return Ok(cached_id);
+    }
+
+    let reg_request_id = uuid::Uuid::new_v4().to_string();
+    let reg_op = || Operation::RegisterProject {
+        request: machine_protocol::RegisterRequest {
+            request_id: reg_request_id.clone(),
+            repo_path: cwd_str.to_string(),
+        },
+    };
+    let mut reg_resp = daemon_client
+        .paired_host_operation(OperationRequest {
+            host_id: host_id.to_owned(),
+            generation,
+            operation: reg_op(),
+        })
+        .await;
+    {
+        let mut resubmits = 0;
+        loop {
+            let retryable = match &reg_resp {
+                Err(e) => is_retryable_paired_transport_error(&e.code),
+                Ok(_) => false,
+            };
+            if !retryable || resubmits >= 2 {
+                break;
+            }
+            resubmits += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(300 * resubmits)).await;
+            reg_resp = daemon_client
+                .paired_host_operation(OperationRequest {
+                    host_id: host_id.to_owned(),
+                    generation,
+                    operation: reg_op(),
+                })
+                .await;
+        }
+    }
+    match reg_resp {
+        Ok(OperationResponse {
+            result: OperationResult::RegisterProject(data),
+            ..
+        }) => {
+            tracing::info!(
+                path = %cwd_path.display(),
+                remote_ws = %data.remote_workspace_id,
+                "Registered worktree workspace on paired host"
+            );
+            Ok(data.remote_workspace_id)
+        }
+        Ok(other) => {
+            if matches!(
+                startup,
+                Some(
+                    TerminalStartup::AgentResume { .. }
+                        | TerminalStartup::AgentContinue { .. }
+                        | TerminalStartup::AgentLaunch { .. }
+                )
+            ) {
+                return Err(IpcError::internal(
+                    "Remote agent workspace registration returned an unexpected response",
+                ));
+            }
+            tracing::warn!(
+                path = %cwd_path.display(),
+                response = ?other,
+                "Remote machine rejected registration for worktree path, falling back to base remote workspace"
+            );
+            Ok(remote_workspace_id.clone())
+        }
+        Err(e) => {
+            if matches!(
+                startup,
+                Some(
+                    TerminalStartup::AgentResume { .. }
+                        | TerminalStartup::AgentContinue { .. }
+                        | TerminalStartup::AgentLaunch { .. }
+                )
+            ) {
+                return Err(map_client_error(&e, Some(host_id), Some(generation)));
+            }
+            tracing::warn!(
+                path = %cwd_path.display(),
+                error = %e.code,
+                "Failed to register remote worktree path, falling back to base remote workspace"
+            );
+            Ok(remote_workspace_id.clone())
         }
     }
 }

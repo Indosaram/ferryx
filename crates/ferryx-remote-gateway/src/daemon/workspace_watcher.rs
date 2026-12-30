@@ -19,14 +19,34 @@ enum GitAdminDepth {
 fn is_transient_git_entry(name: &str) -> bool {
     matches!(
         name,
-        "objects" | "logs" | "index" | "index.lock" | "FETCH_HEAD" | "COMMIT_EDITMSG" | "ORIG_HEAD"
+        "objects"
+            | "logs"
+            | "index"
+            | "index.lock"
+            | "FETCH_HEAD"
+            | "COMMIT_EDITMSG"
+            | "ORIG_HEAD"
+            | "MERGE_MSG"
     )
 }
 
-/// Build output, dependency trees and Git object/log churn never change inventory. Only the
-/// part below the deepest watched root is inspected, so a root whose own path contains such
-/// a name keeps reporting.
+/// Build output, dependency trees and Git index/object/log churn never change project inventory.
+/// Only the part below the deepest watched root is inspected, so a root whose own path contains
+/// such a name keeps reporting.
 fn is_noise_path(roots: &[PathBuf], path: &std::path::Path) -> bool {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if matches!(
+            name,
+            "index" | "index.lock" | "FETCH_HEAD" | "ORIG_HEAD" | "COMMIT_EDITMSG" | "MERGE_MSG"
+        ) && path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|parent| parent == ".git" || parent.ends_with(".git"))
+        {
+            return true;
+        }
+    }
     let Some(relative) = roots
         .iter()
         .filter_map(|root| path.strip_prefix(root).ok())
@@ -87,6 +107,48 @@ fn is_noise_path(roots: &[PathBuf], path: &std::path::Path) -> bool {
         }
     }
     false
+}
+
+/// Resolves `(git_dir, common_dir)` for a repository root without spawning a `git` subprocess.
+fn resolve_git_watch_dirs(repo_root: &std::path::Path) -> Option<(PathBuf, PathBuf)> {
+    let dot_git = repo_root.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else if dot_git.is_file() {
+        let raw = std::fs::read_to_string(&dot_git).ok()?;
+        let target = raw
+            .lines()
+            .next()?
+            .trim()
+            .strip_prefix("gitdir:")?
+            .trim();
+        if target.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(target);
+        let resolved = if path.is_absolute() {
+            path
+        } else {
+            repo_root.join(path)
+        };
+        std::fs::canonicalize(&resolved).unwrap_or(resolved)
+    } else {
+        return None;
+    };
+    if !git_dir.is_dir() {
+        return None;
+    }
+    let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
+        .ok()
+        .and_then(|raw| raw.lines().next().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+        .map(|rel| {
+            let p = PathBuf::from(rel);
+            let resolved = if p.is_absolute() { p } else { git_dir.join(p) };
+            std::fs::canonicalize(&resolved).unwrap_or(resolved)
+        })
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| git_dir.clone());
+    Some((git_dir, common_dir))
 }
 
 pub struct WorkspaceWatch {
@@ -161,12 +223,31 @@ impl WorkspaceWatch {
             for row in catalog.workspaces.values() {
                 // A registration can outlive its directories (temp or removed worktrees).
                 // The native backend refuses to watch a missing path, and one refusal fails
-                // the whole inventory snapshot, so only existing parents are watched.
+                // the whole inventory snapshot, so only existing directories are watched.
+                //
+                // Watch metadata paths only — never the full working tree recursively — so
+                // ordinary source edits never trigger full-catalog `inventoryInvalidated` storms:
+                // - parent dir (NonRecursive): detects repo rename/delete/recreate
+                // - repo root (NonRecursive): detects `.git` creation/removal
+                // - git_dir & common_dir (NonRecursive): detects HEAD/config/packed-refs changes
+                // - common_dir/refs/heads (Recursive): detects branch commits & checkouts
                 if let Some(parent) = row.repo_root.parent().filter(|parent| parent.is_dir()) {
                     paths.entry(parent.to_owned()).or_insert(false);
                 }
                 if row.repo_root.is_dir() {
-                    paths.insert(row.repo_root.clone(), true);
+                    paths.entry(row.repo_root.clone()).or_insert(false);
+                    if let Some((git_dir, common_dir)) = resolve_git_watch_dirs(&row.repo_root) {
+                        paths.entry(git_dir).or_insert(false);
+                        paths.entry(common_dir.clone()).or_insert(false);
+                        let refs_heads = common_dir.join("refs").join("heads");
+                        if refs_heads.is_dir() {
+                            paths.insert(refs_heads, true);
+                        }
+                        let worktrees_admin = common_dir.join("worktrees");
+                        if worktrees_admin.is_dir() {
+                            paths.insert(worktrees_admin, true);
+                        }
+                    }
                 }
             }
             if paths.len() > 2048 {
@@ -209,10 +290,11 @@ impl WorkspaceWatch {
                         })?;
                 }
             }
-            *self.noise_roots.write() = paths
-                .iter()
-                .filter(|(_, recursive)| **recursive)
-                .map(|(path, _)| path.clone())
+            *self.noise_roots.write() = catalog
+                .workspaces
+                .values()
+                .filter(|row| row.repo_root.is_dir())
+                .map(|row| row.repo_root.clone())
                 .collect();
             self.paths = paths;
             Ok(self)
@@ -249,32 +331,36 @@ mod tests {
     use crate::remote::{machine_protocol::Availability, workspace_catalog::CatalogRow};
 
     #[tokio::test]
-    async fn parent_watch_promoted_to_project_observes_nested_file() {
+    async fn parent_watch_promoted_to_project_observes_git_metadata_and_ignores_working_tree() {
         // Given a parent watched nonrecursively for one registered child.
-        let (root, service, parent, file) = ferryx_foundation::blocking::run_blocking(|| {
-            let root = tempfile::tempdir().unwrap();
-            let parent = root.path().join("parent");
-            std::fs::create_dir_all(parent.join("child")).unwrap();
-            std::fs::create_dir_all(parent.join("other/deep")).unwrap();
-            let parent = std::fs::canonicalize(parent).unwrap();
-            let file = parent.join("other/deep/proof");
-            std::fs::write(&file, b"before").unwrap();
-            let service = Arc::new(DaemonWorkspaceService::new(
-                crate::worktree::WorkspaceRegistry::new(),
-                root.path().join("data/catalog"),
-            ));
-            service.catalog.lock().as_mut().unwrap().workspaces.insert(
-                "child".into(),
-                CatalogRow {
-                    repo_root: parent.join("child"),
-                    mirror_exposed: false,
-                    availability: Availability::Ready,
-                },
-            );
-            Ok((root, service, parent, file))
-        })
-        .await
-        .unwrap();
+        let (root, service, parent, head_file, source_file) =
+            ferryx_foundation::blocking::run_blocking(|| {
+                let root = tempfile::tempdir().unwrap();
+                let parent = root.path().join("parent");
+                std::fs::create_dir_all(parent.join("child")).unwrap();
+                std::fs::create_dir_all(parent.join(".git/refs/heads")).unwrap();
+                std::fs::create_dir_all(parent.join("src/deep")).unwrap();
+                let parent = std::fs::canonicalize(parent).unwrap();
+                let head_file = parent.join(".git/HEAD");
+                let source_file = parent.join("src/deep/main.rs");
+                std::fs::write(&head_file, b"ref: refs/heads/main\n").unwrap();
+                std::fs::write(&source_file, b"fn main() {}\n").unwrap();
+                let service = Arc::new(DaemonWorkspaceService::new(
+                    crate::worktree::WorkspaceRegistry::new(),
+                    root.path().join("data/catalog"),
+                ));
+                service.catalog.lock().as_mut().unwrap().workspaces.insert(
+                    "child".into(),
+                    CatalogRow {
+                        repo_root: parent.join("child"),
+                        mirror_exposed: false,
+                        availability: Availability::Ready,
+                    },
+                );
+                Ok((root, service, parent, head_file, source_file))
+            })
+            .await
+            .unwrap();
         let (observed, mut events) = tokio::sync::mpsc::unbounded_channel();
         let mut watcher = WorkspaceWatch::new().unwrap();
         watcher.watcher = notify::recommended_watcher(move |event| {
@@ -285,16 +371,31 @@ mod tests {
         service.catalog.lock().as_mut().unwrap().workspaces.insert(
             "parent".into(),
             CatalogRow {
-                repo_root: parent,
+                repo_root: parent.clone(),
                 mirror_exposed: false,
                 availability: Availability::Ready,
             },
         );
-        // When that existing parent becomes a project, then a nested file changes.
+        // When that existing parent becomes a project:
         let watcher = watcher.refresh(service.clone()).await.unwrap();
-        let changed_file = file.clone();
+        assert_eq!(watcher.paths.get(&parent), Some(&false));
+        assert_eq!(watcher.paths.get(&parent.join(".git")), Some(&false));
+        assert_eq!(
+            watcher.paths.get(&parent.join(".git/refs/heads")),
+            Some(&true)
+        );
+        // 1) A deep working-tree file edit must NOT be in the watched set.
+        let edited_source = source_file.clone();
         ferryx_foundation::blocking::run_blocking(move || {
-            std::fs::write(changed_file, b"after").unwrap();
+            std::fs::write(edited_source, b"fn main() { println!(\"hi\"); }\n").unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        // 2) Updating `.git/HEAD` MUST be observed.
+        let changed_head = head_file.clone();
+        ferryx_foundation::blocking::run_blocking(move || {
+            std::fs::write(changed_head, b"ref: refs/heads/feature\n").unwrap();
             Ok(())
         })
         .await
@@ -302,7 +403,7 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(Ok(event)) = events.recv().await {
-                    if event.paths.contains(&file) {
+                    if event.paths.contains(&head_file) {
                         break;
                     }
                 }
@@ -324,7 +425,7 @@ mod tests {
         );
         assert!(
             result.is_ok(),
-            "promoted project watch missed nested file change"
+            "promoted project watch missed .git/HEAD change"
         );
     }
 
@@ -377,8 +478,8 @@ mod tests {
         })
         .await
         .unwrap();
-        // Then missing paths are skipped and the live project is still watched recursively.
-        assert_eq!(watched_live, Some(true), "live project must stay watched");
+        // Then missing paths are skipped and the live project root is watched non-recursively.
+        assert_eq!(watched_live, Some(false), "live project root must stay watched non-recursively");
         assert!(!watched_vanished, "a vanished parent must never be watched");
     }
 
@@ -427,6 +528,7 @@ mod tests {
             ".git/FETCH_HEAD",
             ".git/COMMIT_EDITMSG",
             ".git/ORIG_HEAD",
+            ".git/MERGE_MSG",
             ".git/worktrees/feat/index",
             ".git/worktrees/feat/index.lock",
             ".git/worktrees/feat/logs/HEAD",

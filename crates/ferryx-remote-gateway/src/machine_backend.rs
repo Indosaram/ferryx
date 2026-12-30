@@ -504,6 +504,24 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
         check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     ) -> BoxFuture<'a, Result<String, MachineSpawnFailure>>;
 
+    /// Spawns a machine session and returns the committed `Session` directly from memory when
+    /// available so HTTP `createSession` avoids a post-spawn `reconcile` blocking round trip.
+    fn spawn_machine_committed<'a>(
+        &'a self,
+        request: CreateSessionRequest,
+        device: String,
+        digest: String,
+        target: RemoteTerminalTarget,
+        deadline: Instant,
+        check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+    ) -> BoxFuture<'a, Result<Option<Session>, MachineSpawnFailure>> {
+        Box::pin(async move {
+            self.spawn_machine(request, device, digest, target, deadline, check)
+                .await?;
+            Ok(None)
+        })
+    }
+
     fn close_machine<'a>(&'a self, close: MachineClose<'a>) -> BoxFuture<'a, Result<(), String>>;
 
     fn retry_pane_restore<'a>(
@@ -559,6 +577,33 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
         &'a self,
         target: &'a RemoteTerminalTarget,
     ) -> BoxFuture<'a, Result<Session, String>>;
+
+    /// Combines target validation, output-hub attachment, and post-subscribe re-validation into
+    /// one blocking admission step to avoid two `spawn_blocking` hops on every WS upgrade.
+    fn admit_machine_terminal<'a>(
+        &'a self,
+        target: &'a RemoteTerminalTarget,
+        after_sequence: Option<u64>,
+        render_grid: bool,
+    ) -> BoxFuture<'a, Result<(Session, MachineAttachment), String>> {
+        Box::pin(async move {
+            let session = self.validate_machine_target(target).await?;
+            self.validate_session_ssh_target(&target.session_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            let attachment = self
+                .attach_machine_output(&target.session_id, after_sequence)
+                .ok_or_else(|| "SESSION_NOT_FOUND".to_string())?
+                .map_err(|_| "CAPACITY_EXCEEDED".to_string())?;
+            let attachment = if render_grid {
+                attachment.without_history()
+            } else {
+                attachment
+            };
+            self.validate_machine_target(target).await?;
+            Ok((session, attachment))
+        })
+    }
 
     fn validate_session_ssh_target<'a>(
         &'a self,

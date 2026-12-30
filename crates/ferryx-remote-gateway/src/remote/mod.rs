@@ -35,6 +35,7 @@ pub mod host_guard;
 pub mod input_ack;
 pub mod machine_events;
 pub mod machine_operation_journal;
+pub(crate) mod machine_operation_store;
 pub mod mail_api;
 pub mod push_actor;
 pub mod reference_chat;

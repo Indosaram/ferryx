@@ -342,6 +342,30 @@ pub fn gateway_identity_dir(state: &RemoteGatewayState) -> Result<std::path::Pat
 pub async fn load_gateway_identity(
     state: Arc<RemoteGatewayState>,
 ) -> Result<crate::remote::auth::MachineIdentity, Refusal> {
+    let bypass_cache = {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            state.identity_probe.read().is_some()
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            false
+        }
+    };
+    if !bypass_cache {
+        if let Ok(dir) = gateway_identity_dir(&state) {
+            if let Some(cached) = state
+                .identity_cache
+                .lock()
+                .as_ref()
+                .filter(|(cached_dir, _)| cached_dir == &dir)
+                .map(|(_, identity)| identity.clone())
+            {
+                return Ok(cached);
+            }
+        }
+    }
+    let cache_state = Arc::clone(&state);
     ferryx_foundation::blocking::run_blocking(move || {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(probe) = state.identity_probe.read().clone() {
@@ -349,8 +373,10 @@ pub async fn load_gateway_identity(
         }
         let dir = gateway_identity_dir(&state)
             .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
-        crate::remote::auth::load_or_generate_machine_identity(&dir)
-            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+        let identity = crate::remote::auth::load_or_generate_machine_identity(&dir)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
+        *cache_state.identity_cache.lock() = Some((dir, identity.clone()));
+        Ok(identity)
     })
     .await
     .map_err(|_| {

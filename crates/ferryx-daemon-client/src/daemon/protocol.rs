@@ -1429,6 +1429,11 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace_id: Option<String>,
     },
+    /// First attach immediately after `CreateSession`: installs the proxy with a hint to open
+    /// `WS /api/v1/terminal/{id}` directly without a redundant `GET /api/v1/sessions/{id}` probe.
+    PairedTerminalAttachFresh {
+        descriptor: crate::terminal::paired_daemon::Descriptor,
+    },
     PairedTerminalDetach {
         session_id: String,
     },

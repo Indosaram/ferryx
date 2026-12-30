@@ -23,6 +23,166 @@ pub struct WorktreeCommittedChange {
     pub revision: crate::scoped_contracts::Epoch,
 }
 
+/// File-metadata stamp used by [`ProjectInventoryCache`] to validate cached repo probes without
+/// spawning `git rev-parse`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FsStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    pub is_dir: bool,
+    mtime: Option<std::time::SystemTime>,
+}
+
+impl FsStamp {
+    pub fn of(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            len: meta.len(),
+            is_dir: meta.is_dir(),
+            mtime: meta.modified().ok(),
+        })
+    }
+}
+
+/// Stat fingerprint of a workspace root and its Git metadata files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectProbeFingerprint {
+    pub root: Option<FsStamp>,
+    pub dot_git: Option<FsStamp>,
+    pub head: Option<FsStamp>,
+    pub resolved_ref_path: Option<PathBuf>,
+    pub resolved_ref: Option<FsStamp>,
+    pub packed_refs: Option<FsStamp>,
+    pub config: Option<FsStamp>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedProjectProbe {
+    fingerprint: ProjectProbeFingerprint,
+    project: crate::remote::machine_protocol::Project,
+}
+
+type InflightInventoryRx =
+    tokio::sync::watch::Receiver<Option<Result<crate::remote::machine_protocol::Projects, String>>>;
+
+/// Daemon-wide stat-fingerprinted project probe cache + singleflight coalescer for
+/// `event_projects` / `project_inventory`.
+#[derive(Default)]
+pub struct ProjectInventoryCache {
+    entries: parking_lot::Mutex<std::collections::HashMap<PathBuf, CachedProjectProbe>>,
+    inflight: parking_lot::Mutex<std::collections::HashMap<(u64, u8), InflightInventoryRx>>,
+}
+
+pub struct InflightInventoryLeader {
+    cache: std::sync::Arc<ProjectInventoryCache>,
+    key: (u64, u8),
+    tx: Option<
+        tokio::sync::watch::Sender<
+            Option<Result<crate::remote::machine_protocol::Projects, String>>,
+        >,
+    >,
+}
+
+impl InflightInventoryLeader {
+    pub fn finish(mut self, result: Result<crate::remote::machine_protocol::Projects, String>) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+        self.cache.inflight.lock().remove(&self.key);
+    }
+}
+
+impl Drop for InflightInventoryLeader {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(Err("MACHINE_SERVICE_UNAVAILABLE".into())));
+        }
+        self.cache.inflight.lock().remove(&self.key);
+    }
+}
+
+pub enum SingleflightSlot {
+    Lead(InflightInventoryLeader),
+    Wait(InflightInventoryRx),
+}
+
+impl ProjectInventoryCache {
+    pub fn get(
+        &self,
+        root: &Path,
+        fingerprint: &ProjectProbeFingerprint,
+    ) -> Option<crate::remote::machine_protocol::Project> {
+        let entries = self.entries.lock();
+        entries
+            .get(root)
+            .filter(|cached| &cached.fingerprint == fingerprint)
+            .map(|cached| cached.project.clone())
+    }
+
+    pub fn insert(
+        &self,
+        root: PathBuf,
+        fingerprint: ProjectProbeFingerprint,
+        project: crate::remote::machine_protocol::Project,
+    ) {
+        let mut entries = self.entries.lock();
+        if entries.len() >= 512 && !entries.contains_key(&root) {
+            entries.clear();
+        }
+        entries.insert(root, CachedProjectProbe { fingerprint, project });
+    }
+
+    pub fn enter_singleflight(
+        self: &std::sync::Arc<Self>,
+        revision: u64,
+        scope_key: u8,
+    ) -> SingleflightSlot {
+        let key = (revision, scope_key);
+        let mut inflight = self.inflight.lock();
+        if let Some(rx) = inflight.get(&key) {
+            return SingleflightSlot::Wait(rx.clone());
+        }
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        inflight.insert(key, rx);
+        SingleflightSlot::Lead(InflightInventoryLeader {
+            cache: std::sync::Arc::clone(self),
+            key,
+            tx: Some(tx),
+        })
+    }
+}
+
+/// Returns `true` only when `path` is strictly nested inside an ephemeral OS temporary directory
+/// (never `/Volumes/...` or `$HOME/...`). Used to safely prune dead temp workspaces on boot
+/// without ever touching unmounted external drives or user project folders.
+pub fn is_ephemeral_temp_root(path: &Path) -> bool {
+    let mut temp_roots: Vec<PathBuf> = Vec::new();
+    let sys_temp = std::env::temp_dir();
+    temp_roots.push(sys_temp.clone());
+    if let Ok(canon) = fs::canonicalize(&sys_temp) {
+        temp_roots.push(canon);
+    }
+    #[cfg(unix)]
+    {
+        temp_roots.push(PathBuf::from("/tmp"));
+        temp_roots.push(PathBuf::from("/private/tmp"));
+        temp_roots.push(PathBuf::from("/private/var/folders"));
+        temp_roots.push(PathBuf::from("/var/folders"));
+    }
+    temp_roots
+        .iter()
+        .any(|base| path != base && path.starts_with(base))
+}
+
 /// Shared admission gate for daemon registry mutations and validated PTY spawn.
 pub struct DaemonWorkspaceService {
     pub machine_events: std::sync::Arc<crate::remote::machine_events::MachineEvents>,
@@ -34,13 +194,18 @@ pub struct DaemonWorkspaceService {
     pub catalog_path: PathBuf,
     pub sidebar: super::sidebar_snapshot::SidebarSnapshotStore,
     worktree_gates: parking_lot::Mutex<
-        std::collections::HashMap<String, std::sync::Weak<parking_lot::Mutex<()>>>,
+        std::collections::HashMap<String, std::sync::Weak<parking_lot::RwLock<()>>>,
     >,
     pub journal: crate::remote::machine_operation_journal::MachineOperationJournal,
     worktree_changes: tokio::sync::broadcast::Sender<WorktreeCommittedChange>,
 
     pub project_reads: std::sync::Arc<tokio::sync::Semaphore>,
     pub project_mutations: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Dedicated lightweight admission pool for in-memory/SQLite session reads
+    /// (`GET /api/v1/sessions*`) so heavy Git inventory scans never starve pane attaches.
+    pub session_reads: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Shared stat-fingerprinted project probe cache + singleflight coalescer.
+    pub project_inventory_cache: std::sync::Arc<ProjectInventoryCache>,
     /// Set by [`Self::load`] while catalog rows still carry their persisted availability.
     boot_scan_pending: std::sync::atomic::AtomicBool,
     /// Becomes true once no row is waiting for the boot scan.
@@ -124,6 +289,8 @@ impl DaemonWorkspaceService {
 
             project_reads: std::sync::Arc::new(tokio::sync::Semaphore::new(8)),
             project_mutations: std::sync::Arc::new(tokio::sync::Semaphore::new(8)),
+            session_reads: std::sync::Arc::new(tokio::sync::Semaphore::new(32)),
+            project_inventory_cache: std::sync::Arc::new(ProjectInventoryCache::default()),
             #[cfg(any(test, feature = "test-support"))]
             transaction_probe: parking_lot::RwLock::new(None),
             registry,
@@ -235,7 +402,16 @@ impl DaemonWorkspaceService {
             Err(_) => return,
         };
         let started = std::time::Instant::now();
-        let (mut ready, mut unavailable) = (0usize, 0usize);
+        let (mut ready, mut unavailable, mut pruned_temp) = (0usize, 0usize, 0usize);
+        let live_session_workspaces: std::collections::HashSet<String> = self
+            .journal
+            .sessions()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.exit.is_none() && s.session.running)
+            .map(|s| s.session.workspace_id)
+            .collect();
+        let mut temp_removals: Vec<(String, PathBuf)> = Vec::new();
         for (id, probed) in rows {
             let (availability, manager) = probe_catalog_row(&probed);
             let _gate = self.mutation_gate.lock();
@@ -249,6 +425,18 @@ impl DaemonWorkspaceService {
                 };
                 if row.repo_root != probed.repo_root || row.mirror_exposed != probed.mirror_exposed
                 {
+                    continue;
+                }
+                if availability == Availability::Missing
+                    && !row.mirror_exposed
+                    && catalog
+                        .ownership
+                        .get(&id)
+                        .is_some_and(|owner| owner.machine && !owner.desktop && !owner.legacy)
+                    && is_ephemeral_temp_root(&row.repo_root)
+                    && !live_session_workspaces.contains(&id)
+                {
+                    temp_removals.push((id.clone(), row.repo_root.clone()));
                     continue;
                 }
                 if availability == Availability::Ready {
@@ -274,9 +462,39 @@ impl DaemonWorkspaceService {
                 None => {}
             }
         }
+        if !temp_removals.is_empty() {
+            let _gate = self.mutation_gate.lock();
+            let mut state = self.catalog_state();
+            if let Ok(catalog) = state.as_mut() {
+                let mut candidate = catalog.clone();
+                let mut removed_any = false;
+                for (id, expected_root) in temp_removals {
+                    if candidate
+                        .workspaces
+                        .get(&id)
+                        .is_some_and(|row| row.repo_root == expected_root)
+                    {
+                        candidate.workspaces.remove(&id);
+                        candidate.ownership.remove(&id);
+                        candidate.worktree_observations.remove(&id);
+                        pruned_temp += 1;
+                        removed_any = true;
+                    }
+                }
+                if removed_any {
+                    if let Some(next_rev) = candidate.revision.0.checked_add(1) {
+                        candidate.revision.0 = next_rev;
+                        if workspace_catalog::persist(&self.catalog_path, &candidate).is_ok() {
+                            *catalog = candidate;
+                        }
+                    }
+                }
+            }
+        }
         tracing::info!(
             ready,
             unavailable,
+            pruned_temp,
             elapsed_ms = started.elapsed().as_millis() as u64,
             "Boot workspace scan resolved the catalog"
         );
@@ -352,7 +570,7 @@ impl DaemonWorkspaceService {
             revision,
         });
     }
-    pub fn worktree_gate(&self, workspace: &str) -> std::sync::Arc<parking_lot::Mutex<()>> {
+    pub fn worktree_gate(&self, workspace: &str) -> std::sync::Arc<parking_lot::RwLock<()>> {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(probe) = self.transaction_probe.read().clone() {
             probe("workspaceGateRequested");
@@ -362,7 +580,7 @@ impl DaemonWorkspaceService {
         if let Some(gate) = gates.get(workspace).and_then(std::sync::Weak::upgrade) {
             return gate;
         }
-        let gate = std::sync::Arc::new(parking_lot::Mutex::new(()));
+        let gate = std::sync::Arc::new(parking_lot::RwLock::new(()));
         gates.insert(workspace.to_owned(), std::sync::Arc::downgrade(&gate));
         gate
     }
@@ -468,7 +686,7 @@ impl DaemonWorkspaceService {
             return Ok(());
         }
         let workspace_gate = self.worktree_gate(gate_key);
-        let _workspace_gate = workspace_gate.lock();
+        let _workspace_gate = workspace_gate.write();
         let _gate = self.mutation_gate.lock();
         let manager = WorktreeManager::try_new(&canonical).map_err(|e| e.to_string())?;
         if manager.repo_root() != canonical {
@@ -770,7 +988,7 @@ impl DaemonWorkspaceService {
 
     pub fn unregister(&self, workspace_id: &str) -> Result<(), String> {
         let workspace_gate = self.worktree_gate(workspace_id);
-        let _workspace_gate = workspace_gate.lock();
+        let _workspace_gate = workspace_gate.write();
         let _gate = self.mutation_gate.lock();
         let workspace_id =
             WorkspaceRegistry::validate_workspace_id(workspace_id).map_err(|e| e.to_string())?;
@@ -1215,8 +1433,8 @@ mod catalog_tests {
         let worker_service = service.clone();
         ferryx_foundation::blocking::run_blocking(move || {
             let fence = worker_service.worktree_gate("busy");
-            let held = fence.lock();
-            assert!(worker_service.worktree_gate("busy").try_lock().is_none());
+            let held = fence.write();
+            assert!(worker_service.worktree_gate("busy").try_write().is_none());
             let (completed, progress) = std::sync::mpsc::sync_channel(1);
             let registering_service = worker_service.clone();
             let worker = std::thread::spawn(move || {
@@ -1264,7 +1482,7 @@ mod catalog_tests {
         let mut events = service.machine_events.subscribe();
 
         let workspace_gate = service.worktree_gate("ws");
-        let held_workspace = workspace_gate.lock();
+        let held_workspace = workspace_gate.write();
         let held_mutation = service.mutation_gate.lock();
         let (completed, result) = std::sync::mpsc::sync_channel(1);
         let worker_service = service.clone();

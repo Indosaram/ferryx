@@ -119,15 +119,24 @@ async fn final_machine_close_is_durable_before_predecessor_retires() {
     .await
     .expect("bounded predecessor retirement");
     assert!(exit.success());
-    let journal = std::fs::read_to_string(remote.join("machine-operations.v1.json"))
-        .expect("durable operation journal");
-    let journal: Value = serde_json::from_str(&journal).expect("journal JSON");
-    let key = serde_json::to_string(&("retirement", &request_id)).expect("journal key");
-    let record = &journal["records"][&key];
-    assert_eq!(record["status"], 204);
-    assert_eq!(record["operation"]["state"], "completed");
-    assert_eq!(record["operation"]["outcome"]["kind"], "noContent");
-    assert_eq!(journal["sessions"][id]["session"]["running"], false);
+    let journal = ferryx_lib::remote::machine_operation_journal::MachineOperationJournal::open(
+        remote.join("machine-operations.v1.json"),
+    );
+    let record = journal
+        .reconcile("retirement", &request_id)
+        .expect("reconcile close")
+        .expect("durable close record");
+    assert_eq!(record.status, 204);
+    assert!(matches!(
+        record.operation,
+        ferryx_lib::remote::machine_protocol::Operation::Completed { ref outcome, .. }
+            if matches!(outcome.as_ref(), ferryx_lib::remote::machine_protocol::OperationOutcome::NoContent)
+    ));
+    let stored_session = journal
+        .session(id)
+        .expect("load session")
+        .expect("durable exited session");
+    assert!(!stored_session.session.running);
     eprintln!("RETIREMENT durable close request={request_id} status204=true state=completed outcome=noContent owner={} shell={shell_pid}", daemons.pid(d1));
     let (status, operation) = http(
         &daemons.socket(),

@@ -142,12 +142,13 @@ async fn sixty_four_live_machine_sessions_are_the_admission_limit() {
 async fn local_split_reliability_journal_failure_retains_original_target() {
     let (root, owner, request) = fixture().await;
     let service = owner.session_service.clone();
-    let journal_path = root.path().join("machine-operations.v1.json");
-    let failed_path = journal_path.clone();
+    let journal_service = service.clone();
     *service.workspace_service.transaction_probe.write() = Some(Arc::new(move |phase| {
         if phase == "sessionSpawned" {
-            std::fs::remove_file(&failed_path).unwrap();
-            std::fs::create_dir(&failed_path).unwrap();
+            journal_service
+                .workspace_service
+                .journal
+                .inject_next_write_failure(2);
         }
     }));
     let original = target();
@@ -156,6 +157,7 @@ async fn local_split_reliability_journal_failure_retains_original_target() {
             Instant::now() + Duration::from_secs(10), Arc::new(|| Ok(()))).await;
         assert_eq!(created.unwrap_err(), "OPERATION_OUTCOME_UNKNOWN");
         *service.workspace_service.transaction_probe.write() = None;
+        service.workspace_service.journal.clear_injected_write_failures();
         assert!(service.terminal_service.get_session(&original.session_id).is_some());
         let retry = service.spawn_machine(request.clone(), "device".into(), "digest".into(), target(),
             Instant::now() + Duration::from_secs(10), Arc::new(|| Ok(()))).await;
@@ -183,9 +185,14 @@ async fn local_split_reliability_journal_failure_retains_original_target() {
 async fn local_split_reliability_journal_begin_failure_has_no_child() {
     let (root, owner, request) = fixture().await;
     let service = owner.session_service.clone();
-    let path = root.path().join("machine-operations.v1.json");
+    let journal_service = service.clone();
     *service.workspace_service.transaction_probe.write() = Some(Arc::new(move |phase| {
-        if phase == "sessionBeforeIntent" { std::fs::create_dir(&path).unwrap(); }
+        if phase == "sessionBeforeIntent" {
+            journal_service
+                .workspace_service
+                .journal
+                .inject_next_write_failure(1);
+        }
     }));
     let outcome = service.spawn_machine(request, "device".into(), "digest".into(), target(),
         Instant::now() + Duration::from_secs(10), Arc::new(|| Ok(()))).await;
@@ -206,8 +213,7 @@ async fn local_split_reliability_journal_exit_failure_retains_uncertain_capacity
     let service = owner.session_service.clone();
     let id = service.spawn_machine(request, "device".into(), "digest".into(), target(),
         Instant::now() + Duration::from_secs(10), Arc::new(|| Ok(()))).await.unwrap();
-    let path = root.path().join("machine-operations.v1.json");
-    ferryx_foundation::blocking::run_blocking(move || { std::fs::remove_file(&path).unwrap(); std::fs::create_dir(path).unwrap(); Ok(()) }).await.unwrap();
+    service.workspace_service.journal.inject_next_write_failure(1);
     let mut lifecycle = service.machine_lifecycles.lock().get(&id).unwrap().clone();
     let pty = service.terminal_service.get_session(&id).unwrap();
     service.terminal_service.close_session(&id).await.unwrap();
