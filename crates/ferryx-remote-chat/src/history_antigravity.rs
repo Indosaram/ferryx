@@ -362,15 +362,22 @@ fn user_request(content: &str) -> String {
 }
 
 /// The body of agy's `<SYSTEM_MESSAGE>` envelope (the last opening tag: the preamble names the tag
-/// once in prose before the envelope opens).
+/// once in prose before the envelope opens), without the delivery header of each message in it.
 fn system_message(content: &str) -> String {
-    match content.rsplit_once("<SYSTEM_MESSAGE>\n") {
+    let body = match content.rsplit_once("<SYSTEM_MESSAGE>\n") {
         Some((_, rest)) => rest
             .split_once("\n</SYSTEM_MESSAGE>")
-            .map_or(rest, |(body, _)| body)
-            .to_string(),
-        None => content.trim().to_string(),
-    }
+            .map_or(rest, |(body, _)| body),
+        None => content.trim(),
+    };
+    body.lines()
+        .map(|line| {
+            line.strip_prefix("[Message] timestamp=")
+                .and_then(|header| header.split_once(" content="))
+                .map_or(line, |(_, text)| text)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
@@ -451,7 +458,7 @@ mod tests {
         let ReferencePart::Notice { text, source, .. } = &turns[0].parts[0] else {
             panic!("a system message is a notice: {:?}", turns[0].parts);
         };
-        assert!(text.starts_with("[Message] timestamp="), "{text}");
+        assert!(text.starts_with("Generate an image and save it"), "{text}");
         assert!(!text.contains("not actually sent by the user"), "{text}");
         assert_eq!(source.as_deref(), Some("SYSTEM_MESSAGE"));
         assert!(matches!(

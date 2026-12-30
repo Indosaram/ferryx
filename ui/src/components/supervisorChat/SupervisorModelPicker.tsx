@@ -167,33 +167,6 @@ function EffortOptions({ efforts, effort, onEffortChange }: EffortProps) {
   );
 }
 
-/** The effort control on its own, opened from the effort button beside the model. */
-export function SupervisorEffortPicker({ mobile, ...props }: EffortProps & { readonly mobile: boolean }) {
-  if (mobile) {
-    return (
-      <div data-testid="chat-effort-picker" className="p-3">
-        <EffortOptions {...props} />
-      </div>
-    );
-  }
-  return (
-    <div
-      role="dialog"
-      aria-label="Choose the effort"
-      data-testid="chat-effort-picker"
-      className="flex flex-col gap-3 rounded-xl border border-chat-border bg-chat-surface p-3 text-chat-foreground shadow-[0_12px_32px_rgba(0,0,0,0.35)]"
-    >
-      <div className="flex items-baseline justify-between text-xs text-chat-foreground-tertiary">
-        <span>Effort</span>
-        <span aria-live="polite" className="text-[13px] font-semibold text-chat-foreground">
-          {effortLabel(props.effort)}
-        </span>
-      </div>
-      <EffortSlider {...props} orientation="horizontal" />
-    </div>
-  );
-}
-
 const FAVORITES = "favorites";
 
 type Row = { readonly harness: PickerHarness; readonly model: HarnessModelView | null };

@@ -6,6 +6,7 @@ import type { ChatAttachment } from "./MobileChatComponents";
 import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { isImeConfirmingKey } from "./imeKeys";
 import { ComposerSessionOptions } from "./composer/ComposerSessionOptions";
+import { ComposerSettingPills } from "./composer/ComposerSettingPills";
 import { ComposerCitationChips, ComposerQueueTray, ComposerStashMenu } from "./composer/ComposerQueueTray";
 import { ComposerSuggestionMenus } from "./composer/ComposerSuggestionMenus";
 import {
@@ -106,7 +107,7 @@ export const MobileChatComposer = React.forwardRef<
   onInterrupt,
   hostStt = null,
   harnessTrigger,
-  leftControls,
+  settings,
   cardHeader,
   cardNotice,
   cardOverlay,
@@ -389,7 +390,9 @@ export const MobileChatComposer = React.forwardRef<
 
   const toolButton = composerToolButtonClass(density);
   const stopButton = isRunning && !showsInterrupt ? <ComposerStopButton stopArmed={stopArmed} handleStop={handleStop} density={density} stopping={stopping} testId={stopTestId} /> : null;
-  const sessionOptions = (only?: "access" | "model") => (
+  const sessionOptions = (only?: "access" | "model") => settings ? (
+    <ComposerSettingPills only={only} {...settings} />
+  ) : (
     <ComposerSessionOptions
       only={only}
       // The harness trigger opens a sheet that picks the model, so a second model button would repeat it.
@@ -552,7 +555,6 @@ export const MobileChatComposer = React.forwardRef<
                   <Plus aria-hidden="true" className={dc.composerIcon} />
                 </button>
               ) : null}
-              {leftControls}
               {harnessTrigger}
               {sessionOptions(desktop ? "access" : undefined)}
             </div>

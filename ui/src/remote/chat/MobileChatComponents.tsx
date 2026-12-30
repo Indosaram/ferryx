@@ -72,6 +72,8 @@ export interface ActivityIndicatorProps {
   label?: string;
   /** The working agent: its logo leads the label. */
   agentType?: string | null;
+  /** When the working stretch began, epoch ms; without it the clock starts when this is first drawn. */
+  startedAt?: number | null;
   /** Look-delay in ms before visually revealing the shimmer (default 700; 0 shows immediately). */
   delayMs?: number;
   className?: string;
@@ -81,12 +83,13 @@ export const ActivityIndicator: React.FC<ActivityIndicatorProps> = ({
   state,
   label,
   agentType = null,
+  startedAt = null,
   delayMs = DEFAULT_THINKING_DELAY_MS,
   className,
 }) => {
   // One clock for the whole working stretch: thinking -> tool -> thinking keeps counting, and the
   // indicator unmounts (so the clock restarts) only when the turn goes idle.
-  const [startedAt] = useState(() => Date.now());
+  const [drawnAt] = useState(() => Date.now());
   if (state === "idle") return null;
 
   const config = {
@@ -104,7 +107,7 @@ export const ActivityIndicator: React.FC<ActivityIndicatorProps> = ({
         {config.working ? (
           <ThinkingLoader
             label={config.text}
-            startedAt={startedAt}
+            startedAt={startedAt ?? drawnAt}
             delayMs={delayMs}
             mark={agentType ? <HarnessLogo logo={agentType} className="size-5 shrink-0" /> : undefined}
           />

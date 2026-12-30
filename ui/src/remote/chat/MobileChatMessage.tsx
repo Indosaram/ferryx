@@ -62,6 +62,8 @@ export interface MobileChatMessageProps {
   activityState?: ActivityState;
   /** Optional label for the live activity indicator (e.g. active tool name). */
   activityLabel?: string;
+  /** When the live turn began, epoch ms. */
+  activityStartedAt?: number | null;
   /** The agent whose logo marks the live activity. */
   agentType?: string | null;
   /** True while this assistant turn is receiving live streaming deltas. */
@@ -177,6 +179,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
   toolCalls = [],
   activityState,
   activityLabel,
+  activityStartedAt,
   agentType,
   isStreaming = false,
   durationLabel: settledDurationLabel,
@@ -651,7 +654,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
 
           {activityState && activityState !== "idle" && (
             <div className="mt-2">
-              <ActivityIndicator state={activityState} label={activityLabel} agentType={agentType} />
+              <ActivityIndicator state={activityState} label={activityLabel} agentType={agentType} startedAt={activityStartedAt} />
             </div>
           )}
 

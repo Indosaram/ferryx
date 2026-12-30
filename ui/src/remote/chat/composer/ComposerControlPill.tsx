@@ -38,6 +38,9 @@ export interface ComposerControlPillProps {
   /** Said in the trigger while nothing is chosen; the label when absent. */
   readonly placeholder?: string;
   readonly badge?: boolean;
+  /** Said aloud after the label when the trigger shows no value. */
+  readonly valueText?: string;
+  readonly disabled?: boolean;
   /** Given with `onOpenChange`, the owner opens and closes the menu. */
   readonly open?: boolean;
   readonly onOpenChange?: (open: boolean) => void;
@@ -61,6 +64,8 @@ export function ComposerControlPill({
   badge = false,
   iconOnly = false,
   placeholder,
+  valueText,
+  disabled = false,
   align = "start",
   open: controlledOpen,
   onOpenChange,
@@ -76,9 +81,11 @@ export function ComposerControlPill({
   const panelRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const shown = sections.filter((section) => section.inTrigger !== false && section.value !== null);
-  const summary = shown
-    .map((section) => section.options.find((option) => option.value === section.value)?.label ?? section.value)
-    .join(" · ");
+  const summary =
+    valueText ??
+    shown
+      .map((section) => section.options.find((option) => option.value === section.value)?.label ?? section.value)
+      .join(" · ");
 
   const focusPanel = () => {
     const panel = panelRef.current;
@@ -170,13 +177,14 @@ export function ComposerControlPill({
       aria-expanded={open}
       aria-label={summary ? `${label}: ${summary}` : label}
       title={label}
+      disabled={disabled}
       onClick={(event) => {
         if (desktop) return;
         setSheetHost(event.currentTarget.closest(".remote-app-root"));
         setOpen(!open);
       }}
       className={cn(
-        "relative flex min-w-0 items-center gap-1 whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+        "relative flex min-w-0 items-center gap-1 whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
         dc.pill,
         open && "bg-chat-surface-hover text-chat-foreground",
       )}
