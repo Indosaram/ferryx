@@ -23,6 +23,8 @@
 // message text.
 
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -113,7 +115,9 @@ import {
 } from "../../../state/browserSessionHydration";
 import { remoteHostStore, selectHostList } from "../../../state/remoteHostStore";
 import { dispatchBrowserPaneTool } from "../../BrowserPane";
-import { RemoteBrowserPane } from "../../RemoteBrowserPane";
+const RemoteBrowserPane = lazy(() =>
+  import("../../RemoteBrowserPane").then((m) => ({ default: m.RemoteBrowserPane })),
+);
 import { MAC_TRAFFIC_LIGHT_OVERHANG } from "../../activity/DesktopActivityBar";
 import { toast } from "../../ui/sonner";
 import { BrowserModeCanvas } from "./BrowserModeCanvas";
@@ -1048,7 +1052,9 @@ export function useMahoBrowserShell({
 
   const renderRemoteBrowserPane = useCallback(
     (props: { hostId: string; browserId: string; visible: boolean }) => (
-      <RemoteBrowserPane {...props} />
+      <Suspense fallback={null}>
+        <RemoteBrowserPane {...props} />
+      </Suspense>
     ),
     [],
   );

@@ -24,7 +24,9 @@ import { Sidebar, type SidebarShortcutViewState } from "./components/Sidebar";
 import { SupervisorBotHost } from "./components/supervisorBots/SupervisorBotHost";
 import { ShortcutHints } from "./components/ShortcutHints";
 import { TerminalSplitView, type RenderChatPane } from "./components/TerminalSplitView";
-import { LocalChatPane } from "./components/LocalChatPane";
+const LocalChatPane = lazy(() =>
+  import("./components/LocalChatPane").then((m) => ({ default: m.LocalChatPane })),
+);
 import { MailPane } from "./components/MailPane";
 import { RemoteBrowserPickerDialog } from "./components/RemoteBrowserPickerDialog";
 import { RestartPaneDialog } from "./components/RestartPaneDialog";
@@ -1338,7 +1340,11 @@ export function deriveFocusedTerminal(
 
 /** No daemon judgment yet (or a store double without one): every pane uses groupOf's state mapping. */
 // Module-level so the split view's memoized panes see one identity across App renders.
-const renderLocalChatPane: RenderChatPane = (args) => <LocalChatPane {...args} />;
+const renderLocalChatPane: RenderChatPane = (args) => (
+  <Suspense fallback={null}>
+    <LocalChatPane {...args} />
+  </Suspense>
+);
 
 /*
  * WorkspaceApp subscribes to the workspace's structure only. Everything a title, activity or
