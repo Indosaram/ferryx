@@ -342,6 +342,8 @@ export interface ComposeEmailRequest {
   body_html?: string;
   read_receipt?: boolean;
   attachments?: ComposeAttachment[];
+  /** When true on draft update, backend keeps existing stored attachments unchanged. */
+  preserve_attachments?: boolean;
   in_reply_to?: string;
   references?: string;
 }

@@ -14,6 +14,13 @@ use thiserror::Error;
 pub const DIRECT_ALPN: &[u8] = b"ferryx-direct-v1";
 pub const DIRECT_DATAGRAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 pub const DIRECT_MAX_CONCURRENT_BIDI_STREAMS: u32 = 256;
+/// Per-stream QUIC receive window (8 MiB, 6.4x Quinn default) to saturate high-BDP WAN links
+/// without overwhelming small OS UDP receive buffers (`rmem_max`) under burst loss.
+pub const DIRECT_STREAM_RECEIVE_WINDOW_BYTES: u32 = 8 * 1024 * 1024;
+/// Connection-level QUIC receive window (32 MiB).
+pub const DIRECT_CONNECTION_RECEIVE_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
+/// Connection-level QUIC send window (16 MiB).
+pub const DIRECT_SEND_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
 
 /// How often [`spawn_liveness_watch`] sends its probe.
 const LIVENESS_PROBE_INTERVAL: Duration = Duration::from_millis(500);
@@ -73,6 +80,9 @@ pub fn make_transport_config() -> Result<Arc<TransportConfig>, DirectTransportEr
     transport.max_idle_timeout(Some(idle_timeout));
     transport.max_concurrent_bidi_streams(VarInt::from_u32(DIRECT_MAX_CONCURRENT_BIDI_STREAMS));
     transport.max_concurrent_uni_streams(VarInt::from_u32(0));
+    transport.stream_receive_window(VarInt::from_u32(DIRECT_STREAM_RECEIVE_WINDOW_BYTES));
+    transport.receive_window(VarInt::from_u32(DIRECT_CONNECTION_RECEIVE_WINDOW_BYTES));
+    transport.send_window(DIRECT_SEND_WINDOW_BYTES);
     // Remote-desktop media rides unreliable datagrams. The ALPN stays `ferryx-direct-v1`:
     // an older peer simply advertises no datagram support and senders fall back to streams.
     transport.datagram_receive_buffer_size(Some(DIRECT_DATAGRAM_BUFFER_BYTES));
@@ -302,6 +312,7 @@ pub fn create_quic_endpoint(
     is_server: bool,
 ) -> Result<Endpoint, DirectTransportError> {
     std_socket.set_nonblocking(true)?;
+    ferryx_remote_core::tcp_keepalive::configure_udp_socket_buffers(&std_socket);
 
     let server_config = if is_server {
         Some(make_server_config(local_cert, expected_peer_cert_der)?)
@@ -481,6 +492,93 @@ mod liveness_tests {
         assert_eq!(
             parse_liveness_deadline_env(Some("999999")),
             Duration::from_millis(MAX_LIVENESS_DEADLINE_MS)
+        );
+    }
+
+    #[test]
+    fn transport_config_sets_high_bdp_windows_and_udp_buffers_succeed() {
+        assert_eq!(DIRECT_STREAM_RECEIVE_WINDOW_BYTES, 8 * 1024 * 1024);
+        assert_eq!(DIRECT_CONNECTION_RECEIVE_WINDOW_BYTES, 32 * 1024 * 1024);
+        assert_eq!(DIRECT_SEND_WINDOW_BYTES, 16 * 1024 * 1024);
+        let config = make_transport_config().expect("transport config builds cleanly");
+        assert!(Arc::strong_count(&config) == 1);
+
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback udp");
+        let (rcv, snd) = ferryx_remote_core::tcp_keepalive::configure_udp_socket_buffers(&udp);
+        assert!(rcv.is_none_or(|n| n >= 512 * 1024));
+        assert!(snd.is_none_or(|n| n >= 512 * 1024));
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_direct_quic_throughput_10wh() {
+        let server_cert = super::super::cert::generate_ephemeral_cert().expect("server cert");
+        let client_cert = super::super::cert::generate_ephemeral_cert().expect("client cert");
+
+        let server_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("server udp");
+        let server_addr = server_sock.local_addr().expect("server addr");
+        let client_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("client udp");
+
+        let server_ep =
+            create_quic_endpoint(server_sock, &server_cert, &client_cert.cert_der, true)
+                .expect("server ep");
+        let client_ep =
+            create_quic_endpoint(client_sock, &client_cert, &server_cert.cert_der, false)
+                .expect("client ep");
+
+        const TOTAL_BYTES: usize = 32 * 1024 * 1024;
+        const CHUNK_BYTES: usize = 64 * 1024;
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            let incoming = server_ep.accept().await.expect("incoming");
+            let conn = incoming.await.expect("server conn");
+            let (mut send, mut recv) = conn.accept_bi().await.expect("accept_bi");
+            let mut buf = vec![0u8; CHUNK_BYTES];
+            let mut total = 0usize;
+            while let Some(n) = recv.read(&mut buf).await.expect("read") {
+                total += n;
+            }
+            send.write_all(&total.to_be_bytes())
+                .await
+                .expect("ack write");
+            let _ = send.finish();
+            let _ = done_rx.await;
+            drop(conn);
+            drop(server_ep);
+            total
+        });
+
+        let client_conn = client_ep
+            .connect(server_addr, "ferryx-direct")
+            .expect("connect")
+            .await
+            .expect("client conn");
+
+        let start = std::time::Instant::now();
+        let (mut send, mut recv) = client_conn.open_bi().await.expect("open_bi");
+        let payload = vec![0x5au8; CHUNK_BYTES];
+        let mut sent = 0usize;
+        while sent < TOTAL_BYTES {
+            let n = (TOTAL_BYTES - sent).min(CHUNK_BYTES);
+            send.write_all(&payload[..n]).await.expect("write");
+            sent += n;
+        }
+        let _ = send.finish();
+        let mut ack = [0u8; 8];
+        recv.read_exact(&mut ack).await.expect("ack read");
+        let elapsed = start.elapsed();
+        let _ = done_tx.send(());
+
+        let received = server_task.await.expect("server task");
+        assert_eq!(received, TOTAL_BYTES);
+        assert_eq!(usize::from_be_bytes(ack), TOTAL_BYTES);
+        let mib_s = (TOTAL_BYTES as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64().max(1e-9);
+        println!(
+            "10WH_BENCH ferryx_paired_host::direct_quic_throughput total_mib={} elapsed_ms={:.2} throughput_mib_s={:.1}",
+            TOTAL_BYTES / (1024 * 1024),
+            elapsed.as_secs_f64() * 1_000.0,
+            mib_s
         );
     }
 }

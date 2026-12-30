@@ -57,7 +57,7 @@ fn make_test_snapshot(cols: u16, rows: u16, text: &str) -> RenderSnapshot {
             wide_tail: false,
             visual_style: CursorVisualStyle::Block,
         },
-        grid,
+        grid: grid.into_iter().map(std::sync::Arc::new).collect(),
     }
 }
 
@@ -275,7 +275,7 @@ fn test_rendered_row_instances_honor_preference_theme_colors() {
     // The cursor is at col 0 with Block style, so col 0 glyph will have cursor_accent or fg_color.
     // Let's check non-cursor glyph on row 1 by putting 'B' on row 1:
     let mut snapshot_with_row1_glyph = snapshot.clone();
-    snapshot_with_row1_glyph.grid[1][0].text = "B".into();
+    std::sync::Arc::make_mut(&mut snapshot_with_row1_glyph.grid[1])[0].text = "B".into();
     let (_bg_1, glyph_1) = build_row_instances(
         1,
         &snapshot_with_row1_glyph,

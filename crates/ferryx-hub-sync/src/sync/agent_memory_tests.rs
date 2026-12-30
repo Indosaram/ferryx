@@ -1290,3 +1290,196 @@ async fn a_start_over_does_not_let_the_memory_into_another_group() {
 
     assert_eq!((report.stored, report.withheld), (0, 1));
 }
+
+async fn explain_memory_plan(store: &MemoryStore, sql: &str) -> Vec<String> {
+    sqlx::query_as::<_, (i64, i64, i64, String)>(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .fetch_all(store.pool())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(_, _, _, detail)| detail)
+        .collect()
+}
+
+#[tokio::test]
+async fn agent_memory_queries_use_partial_and_covering_indexes() {
+    let store = MemoryStore::in_memory().await.unwrap();
+
+    let pending_plan = explain_memory_plan(
+        &store,
+        "SELECT kind, row_key, revision FROM agent_memory
+          WHERE group_id = 'work' AND harness = 'mhc' AND identity_key = 'proj-1'
+            AND local_state = 'pending'
+          ORDER BY revision ASC",
+    )
+    .await;
+    assert!(
+        pending_plan
+            .iter()
+            .any(|d| d.contains("COVERING INDEX idx_agent_memory_pending")),
+        "pending_rows should use partial covering index: {pending_plan:?}"
+    );
+    assert!(
+        pending_plan.iter().all(|d| !d.contains("TEMP B-TREE")),
+        "pending_rows should not sort with temp B-tree: {pending_plan:?}"
+    );
+
+    let refused_plan = explain_memory_plan(
+        &store,
+        "UPDATE agent_memory SET local_state = 'pending'
+          WHERE group_id = 'work' AND harness = 'mhc'
+            AND local_state IN ('refused', 'declined')
+            AND local_state = 'refused'",
+    )
+    .await;
+    assert!(
+        refused_plan
+            .iter()
+            .any(|d| d.contains("idx_agent_memory_refused")),
+        "retry_refused(permanent=false) should use partial refused index: {refused_plan:?}"
+    );
+
+    let declined_plan = explain_memory_plan(
+        &store,
+        "UPDATE agent_memory SET local_state = 'pending'
+          WHERE group_id = 'work' AND harness = 'mhc'
+            AND local_state IN ('refused', 'declined')",
+    )
+    .await;
+    assert!(
+        declined_plan
+            .iter()
+            .any(|d| d.contains("idx_agent_memory_refused")),
+        "retry_refused(permanent=true) should use partial refused index: {declined_plan:?}"
+    );
+
+    let summary_plan = explain_memory_plan(
+        &store,
+        "SELECT harness, identity_key,
+                SUM(conflict = 0 AND deleted = 0) AS memories,
+                SUM(conflict) AS conflicts,
+                SUM(local_state = 'pending') AS pending,
+                SUM(local_state IN ('refused', 'declined')) AS refused,
+                0 AS withheld
+           FROM agent_memory WHERE group_id = 'work' GROUP BY harness, identity_key",
+    )
+    .await;
+    assert!(
+        summary_plan
+            .iter()
+            .any(|d| d.contains("COVERING INDEX idx_agent_memory_summary_cover")),
+        "summary should use covering index without touching content pages: {summary_plan:?}"
+    );
+}
+
+#[tokio::test]
+async fn retry_refused_respects_permanent_flag_with_partial_index() {
+    let a = Machine::new("a", "work").await;
+    let b = Machine::new("b", "work").await;
+    b.export(vec![
+        file("notes/temp.md", "temp", None, "b", 1),
+        file("notes/perm.md", "perm", None, "b", 2),
+    ])
+    .await;
+    sync(&a, &b).await;
+
+    let offered = a.pending().await;
+    assert_eq!(offered.len(), 2);
+    record_outcomes(
+        &a.store,
+        &a.group,
+        MHC,
+        &[
+            (offered[0].clone(), RowOutcome::Refused { permanent: false }),
+            (offered[1].clone(), RowOutcome::Refused { permanent: true }),
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(a.pending().await.is_empty());
+
+    retry_refused(&a.store, &a.group, MHC, false).await.unwrap();
+    let after_transient = a.pending().await;
+    assert_eq!(after_transient.len(), 1);
+    assert_eq!(after_transient[0].id.key, offered[0].id.key);
+
+    retry_refused(&a.store, &a.group, MHC, true).await.unwrap();
+    let after_permanent = a.pending().await;
+    assert_eq!(after_permanent.len(), 2);
+}
+
+#[tokio::test]
+#[ignore = "10WH benchmark"]
+async fn bench_10wh_agent_memory_pending_refused_summary_30k() {
+    let store = MemoryStore::in_memory().await.unwrap();
+    let group = bot("work");
+    let foreign = ForeignMemory::default();
+    let payload = "x".repeat(4_500);
+    let payload_sha = sha256_hex(&payload);
+
+    let mut tx = store.pool().begin().await.unwrap();
+    for i in 0..30_000usize {
+        let identity = format!("ident-{}", i % 163);
+        let row_key = format!("notes/{i:05}.md");
+        let state = if i < 12 {
+            "pending"
+        } else if i < 16 {
+            "refused"
+        } else if i < 20 {
+            "declined"
+        } else {
+            "offered"
+        };
+        sqlx::query(
+            "INSERT INTO agent_memory
+                (group_id, harness, identity_key, kind, row_key, content_sha256, deleted,
+                 content, parent_sha256, supersedes, origin_machine, hlc, conflict,
+                 local_state, revision, received_from)
+             VALUES (?, ?, ?, 'file', ?, ?, 0, ?, NULL, '[]', 'm1', ?, 0, ?, ?, NULL)",
+        )
+        .bind(group.as_str())
+        .bind(MHC)
+        .bind(&identity)
+        .bind(&row_key)
+        .bind(&payload_sha)
+        .bind(&payload)
+        .bind(format!("{i:013}.000000.m1"))
+        .bind(state)
+        .bind(i64::try_from(i + 1).unwrap())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let t0 = std::time::Instant::now();
+    let mut pending_total = 0usize;
+    for i in 0..163usize {
+        let rows = pending_rows(
+            &store,
+            &group,
+            MHC,
+            &format!("ident-{i}"),
+            &foreign,
+            100,
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+        pending_total += rows.len();
+    }
+    let pending_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let t1 = std::time::Instant::now();
+    retry_refused(&store, &group, MHC, false).await.unwrap();
+    let retry_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    let t2 = std::time::Instant::now();
+    let sums = summary(&store, &group).await.unwrap();
+    let summary_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+    eprintln!(
+        "10WH_BENCH ferryx-hub-sync agent_memory_30k pending_x163_ms={pending_ms:.3} pending_total={pending_total} retry_refused_ms={retry_ms:.3} summary_ms={summary_ms:.3} identities={}",
+        sums.len()
+    );
+}

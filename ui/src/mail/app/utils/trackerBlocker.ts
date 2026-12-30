@@ -55,6 +55,8 @@ export const KNOWN_TRACKER_DOMAINS: string[] = [
   'snov.io',
 ];
 
+const KNOWN_TRACKER_DOMAIN_SET = new Set<string>(KNOWN_TRACKER_DOMAINS);
+
 // 1x1 SVG data URI used as replacement for tracking images
 const TRANSPARENT_PIXEL_SVG = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='1'/%3E";
 
@@ -70,45 +72,29 @@ const TRACKING_PATH_PATTERNS = [
 ];
 
 /**
- * Extract domain from a URL string
- */
-function extractDomain(url: string): string | null {
-  try {
-    const urlObj = new URL(url);
-    return urlObj.hostname.toLowerCase();
-  } catch {
-    return null;
-  }
-}
-
-const KNOWN_TRACKER_DOMAIN_SET = new Set<string>(KNOWN_TRACKER_DOMAINS);
-
-/**
- * Check if a domain matches any known tracker domain using O(labels) Set suffix lookup.
+ * Check if a domain matches any known tracker domain via O(labels) Set suffix lookup.
  */
 export function isKnownTrackerDomain(domain: string): boolean {
   const lowerDomain = domain.toLowerCase();
   if (KNOWN_TRACKER_DOMAIN_SET.has(lowerDomain)) return true;
-  let dot = lowerDomain.indexOf('.');
+  let dot = lowerDomain.indexOf(".");
   while (dot !== -1) {
     const suffix = lowerDomain.slice(dot + 1);
     if (KNOWN_TRACKER_DOMAIN_SET.has(suffix)) return true;
-    dot = lowerDomain.indexOf('.', dot + 1);
+    dot = lowerDomain.indexOf(".", dot + 1);
   }
   return false;
 }
 
 /**
- * Check if a URL contains tracking patterns in its path
+ * Check if a parsed URL's path/query contains tracking patterns.
  */
-function hasTrackingPathPattern(url: string): boolean {
-  try {
-    const urlObj = new URL(url);
-    const pathAndQuery = urlObj.pathname + urlObj.search;
-    return TRACKING_PATH_PATTERNS.some(pattern => pattern.test(pathAndQuery));
-  } catch {
-    return false;
+function hasTrackingPathPatternFromUrl(urlObj: URL): boolean {
+  const pathAndQuery = urlObj.pathname + urlObj.search;
+  for (let i = 0; i < TRACKING_PATH_PATTERNS.length; i++) {
+    if (TRACKING_PATH_PATTERNS[i].test(pathAndQuery)) return true;
   }
+  return false;
 }
 
 /**
@@ -168,18 +154,14 @@ export interface BlockExternalResourcesOptions {
   blockTrackers?: boolean;
 }
 
-export function blockExternalResources(
-  html: string,
-  options: BlockExternalResourcesOptions = { blockImages: true, blockTrackers: true }
+export function blockExternalResourcesInDocument(
+  doc: Document,
+  options: BlockExternalResourcesOptions = { blockImages: true, blockTrackers: true },
 ): {
-  html: string;
   trackersBlocked: number;
   trackerDomains: string[];
   imagesBlocked: number;
 } {
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(html, "text/html");
-
   let trackersBlockedCount = 0;
   let imagesBlockedCount = 0;
   const trackerDomainsSet = new Set<string>();
@@ -196,12 +178,18 @@ export function blockExternalResources(
     if (!/^https?:\/\//i.test(trimmed)) {
       return { block: false, isTracker: false, domain: null };
     }
-    const domain = extractDomain(trimmed);
+    let urlObj: URL | null = null;
+    try {
+      urlObj = new URL(trimmed);
+    } catch {
+      urlObj = null;
+    }
+    const domain = urlObj ? urlObj.hostname.toLowerCase() : null;
     let isTracker = false;
-    if (blockTrackers) {
+    if (blockTrackers && urlObj) {
       if (domain && isKnownTrackerDomain(domain)) {
         isTracker = true;
-      } else if (hasTrackingPathPattern(trimmed)) {
+      } else if (hasTrackingPathPatternFromUrl(urlObj)) {
         isTracker = true;
       }
     }
@@ -214,6 +202,10 @@ export function blockExternalResources(
   }
 
   function processStyleString(style: string): { newStyle: string; blocked: boolean; isTracker: boolean; domains: string[] } {
+    const lower = style.toLowerCase();
+    if (!lower.includes("url(") && !lower.includes("@import")) {
+      return { newStyle: style, blocked: false, isTracker: false, domains: [] };
+    }
     let blocked = false;
     let isTracker = false;
     const domains: string[] = [];
@@ -452,6 +444,26 @@ export function blockExternalResources(
     }
   }
 
+  return {
+    trackersBlocked: trackersBlockedCount,
+    trackerDomains: Array.from(trackerDomainsSet),
+    imagesBlocked: imagesBlockedCount,
+  };
+}
+
+export function blockExternalResources(
+  html: string,
+  options: BlockExternalResourcesOptions = { blockImages: true, blockTrackers: true },
+): {
+  html: string;
+  trackersBlocked: number;
+  trackerDomains: string[];
+  imagesBlocked: number;
+} {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(html, "text/html");
+  const result = blockExternalResourcesInDocument(doc, options);
+
   const hasHtmlTag = /<html/i.test(html);
   const hasBodyTag = /<body/i.test(html);
 
@@ -466,9 +478,9 @@ export function blockExternalResources(
 
   return {
     html: finalHtml,
-    trackersBlocked: trackersBlockedCount,
-    trackerDomains: Array.from(trackerDomainsSet),
-    imagesBlocked: imagesBlockedCount
+    trackersBlocked: result.trackersBlocked,
+    trackerDomains: result.trackerDomains,
+    imagesBlocked: result.imagesBlocked,
   };
 }
 

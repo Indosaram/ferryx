@@ -23,7 +23,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use parking_lot::Mutex;
-use rusqlite::{Connection, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use tokio::sync::{mpsc, Notify, RwLock};
 use tokio::time::{interval_at, timeout, MissedTickBehavior};
 
@@ -35,8 +35,8 @@ use crate::account_gateway::{
 };
 use crate::relay_server::{home_relay_moved, RelayState};
 use ferryx_account::relay_routes::{
-    get_route, heartbeat_in, list_routes, verify_node_token, verify_route_epoch, NodeLoad,
-    RelayNodeRecord, RouteError,
+    get_route, heartbeat_in, verify_node_token, verify_route_epoch, NodeLoad, RelayNodeRecord,
+    RouteError,
 };
 use ferryx_account::service::{bearer, parse_json, ApiError};
 use ferryx_account::store::store_sqlite::{lease_read, READ_ONLY_ERROR_CODE};
@@ -729,6 +729,47 @@ async fn events(
         .on_upgrade(move |socket| async move { api.stream_events(node, socket).await })
 }
 
+/// Fetches routes only for the requested `machine_ids` via primary-key lookups instead of
+/// scanning and sorting the cluster-wide `machine_routes` table on every 5s refresh / 30s snapshot.
+pub(super) fn read_routes_for_machines(
+    conn: &Connection,
+    machine_ids: &HashSet<String>,
+) -> Result<HashMap<String, MachineRouteRecord>, RouteError> {
+    if machine_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT mr.machine_id, mr.node_id, mr.route_epoch, mr.updated_at, \
+             CASE WHEN mr.node_id = 'node-0' THEN NULL ELSE rn.origin END \
+             FROM machine_routes mr \
+             LEFT JOIN relay_nodes rn ON mr.node_id = rn.node_id \
+             WHERE mr.machine_id = ?1",
+        )
+        .map_err(|error| RouteError::Store(format!("Failed to prepare route lookup: {error}")))?;
+    let mut routes = HashMap::with_capacity(machine_ids.len());
+    for machine_id in machine_ids {
+        let route = stmt
+            .query_row(params![machine_id], |row| {
+                Ok(MachineRouteRecord {
+                    machine_id: row.get(0)?,
+                    node_id: row.get(1)?,
+                    route_epoch: row.get::<_, i64>(2)?.max(0) as u64,
+                    updated_at: row.get::<_, i64>(3)?.max(0) as u64,
+                    node_origin: row.get(4)?,
+                })
+            })
+            .optional()
+            .map_err(|error| {
+                RouteError::Store(format!("Failed to query machine_routes: {error}"))
+            })?;
+        if let Some(route) = route {
+            routes.insert(route.machine_id.clone(), route);
+        }
+    }
+    Ok(routes)
+}
+
 /// Control's store as one consistent read, for one node.
 struct StoreRead {
     node: RelayNodeRecord,
@@ -820,11 +861,7 @@ impl NodeApi {
             Ok(lease_read(&data_dir, |conn| {
                 let read = read_transaction(conn)?;
                 let node = verify_node_token(&read, &node.node_id, &node.token)?;
-                let routes = list_routes(&read)?
-                    .into_iter()
-                    .filter(|route| machine_ids.contains(&route.machine_id))
-                    .map(|route| (route.machine_id.clone(), route))
-                    .collect();
+                let routes = read_routes_for_machines(&read, &machine_ids)?;
                 let (enrollments, ended_sessions) = read_held_access(&read, machine_ids, sessions)?;
                 Ok::<_, RouteError>(StoreRead {
                     node,

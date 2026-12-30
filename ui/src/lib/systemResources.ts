@@ -321,7 +321,12 @@ export function groupSessionsByWorktree(
   const groups = new Map<string, SessionResourceUsage[]>();
   for (const session of sessions) {
     const key = session.worktreePath ?? "";
-    groups.set(key, [...(groups.get(key) ?? []), session]);
+    let bucket = groups.get(key);
+    if (!bucket) {
+      bucket = [];
+      groups.set(key, bucket);
+    }
+    bucket.push(session);
   }
   const order = compareBy(sort);
   return [...groups.entries()]

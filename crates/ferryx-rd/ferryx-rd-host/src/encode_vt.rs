@@ -772,11 +772,41 @@ mod vt {
         CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
         CMVideoFormatDescriptionGetHEVCParameterSetAtIndex,
     };
+    #[cfg(test)]
+    pub use objc2_core_video::CVPixelBufferCreate;
     pub use objc2_core_video::{
-        kCVPixelFormatType_32BGRA, CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddress,
+        kCVPixelFormatType_32BGRA, CVPixelBuffer, CVPixelBufferGetBaseAddress,
         CVPixelBufferGetBytesPerRow, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
         CVPixelBufferUnlockBaseAddress,
     };
+
+    #[repr(C)]
+    pub struct CVPixelBufferPoolOpaque {
+        _private: [u8; 0],
+    }
+    pub type CVPixelBufferPoolRef = *mut CVPixelBufferPoolOpaque;
+
+    #[link(name = "CoreVideo", kind = "framework")]
+    extern "C" {
+        pub static kCVPixelBufferPixelFormatTypeKey: *const CFString;
+        pub static kCVPixelBufferWidthKey: *const CFString;
+        pub static kCVPixelBufferHeightKey: *const CFString;
+
+        pub fn CVPixelBufferPoolCreate(
+            allocator: *const std::ffi::c_void,
+            pool_attributes: *const std::ffi::c_void,
+            pixel_buffer_attributes: *const std::ffi::c_void,
+            pool_out: *mut CVPixelBufferPoolRef,
+        ) -> i32;
+
+        pub fn CVPixelBufferPoolCreatePixelBuffer(
+            allocator: *const std::ffi::c_void,
+            pixel_buffer_pool: CVPixelBufferPoolRef,
+            pixel_buffer_out: *mut *mut CVPixelBuffer,
+        ) -> i32;
+
+        pub fn CVPixelBufferPoolRelease(pixel_buffer_pool: CVPixelBufferPoolRef);
+    }
     pub use objc2_video_toolbox::{
         kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
         kVTCompressionPropertyKey_DataRateLimits, kVTCompressionPropertyKey_ExpectedFrameRate,
@@ -1154,27 +1184,94 @@ impl Drop for Session {
     }
 }
 
-/// Copies a BGRA capture into a fresh CoreVideo buffer for VideoToolbox.
+/// Reusable CoreVideo BGRA pixel buffer pool keyed by `(width, height)`.
+/// Eliminates per-frame `CVPixelBufferCreate` 33+ MiB allocations at 4K.
+struct BgraPixelBufferPool {
+    width: u32,
+    height: u32,
+    pool: vt::CVPixelBufferPoolRef,
+}
+
+// SAFETY: CoreVideo's CVPixelBufferPool is thread-safe; EncoderWorker owns it exclusively.
+unsafe impl Send for BgraPixelBufferPool {}
+
+impl BgraPixelBufferPool {
+    fn new(width: u32, height: u32) -> Result<Self, EncodeError> {
+        let pixel_format = vt::CFNumber::new_i32(vt::kCVPixelFormatType_32BGRA as i32);
+        let cf_width = vt::CFNumber::new_i32(width as i32);
+        let cf_height = vt::CFNumber::new_i32(height as i32);
+        // SAFETY: CoreVideo exports these global CFStringRef constants for the process lifetime.
+        let (fmt_key, width_key, height_key): (&vt::CFString, &vt::CFString, &vt::CFString) = unsafe {
+            (
+                &*vt::kCVPixelBufferPixelFormatTypeKey,
+                &*vt::kCVPixelBufferWidthKey,
+                &*vt::kCVPixelBufferHeightKey,
+            )
+        };
+        let attrs = vt::CFDictionary::<vt::CFString, vt::CFType>::from_slices(
+            &[fmt_key, width_key, height_key],
+            &[pixel_format.as_ref(), cf_width.as_ref(), cf_height.as_ref()],
+        );
+        let mut raw_pool: vt::CVPixelBufferPoolRef = std::ptr::null_mut();
+        // SAFETY: `attrs` is a valid CFDictionary; `raw_pool` receives a +1 reference on success.
+        let status = unsafe {
+            vt::CVPixelBufferPoolCreate(
+                std::ptr::null(),
+                std::ptr::null(),
+                (attrs.as_opaque() as *const vt::CFDictionary).cast(),
+                &mut raw_pool,
+            )
+        };
+        if status != 0 || raw_pool.is_null() {
+            return Err(EncodeError::VideoToolbox(status));
+        }
+        Ok(Self {
+            width,
+            height,
+            pool: raw_pool,
+        })
+    }
+
+    fn create_pixel_buffer(&self) -> Result<crate::capture_macos::PixelBuffer, EncodeError> {
+        let mut raw: *mut vt::CVPixelBuffer = std::ptr::null_mut();
+        // SAFETY: `self.pool` is live; `raw` receives a +1 reference on success.
+        let status = unsafe {
+            vt::CVPixelBufferPoolCreatePixelBuffer(std::ptr::null(), self.pool, &mut raw)
+        };
+        let raw = std::ptr::NonNull::new(raw)
+            .filter(|_| status == 0)
+            .ok_or(EncodeError::VideoToolbox(status))?;
+        // SAFETY: CVPixelBufferPoolCreatePixelBuffer returned a +1 reference.
+        Ok(unsafe { crate::capture_macos::PixelBuffer::from_raw(raw) })
+    }
+}
+
+impl Drop for BgraPixelBufferPool {
+    fn drop(&mut self) {
+        if !self.pool.is_null() {
+            // SAFETY: `self.pool` owns a +1 reference from CVPixelBufferPoolCreate.
+            unsafe { vt::CVPixelBufferPoolRelease(self.pool) };
+            self.pool = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Copies a BGRA capture into a pooled CoreVideo buffer for VideoToolbox.
 fn bgra_pixel_buffer(
     frame: &CaptureFrame,
+    cached_pool: &mut Option<BgraPixelBufferPool>,
 ) -> Result<crate::capture_macos::PixelBuffer, EncodeError> {
-    let mut raw: *mut vt::CVPixelBuffer = std::ptr::null_mut();
-    // SAFETY: valid out-pointer; null attributes request defaults.
-    let status = unsafe {
-        vt::CVPixelBufferCreate(
-            None,
-            frame.width as usize,
-            frame.height as usize,
-            vt::kCVPixelFormatType_32BGRA,
-            None,
-            std::ptr::NonNull::from(&mut raw),
-        )
-    };
-    let raw = std::ptr::NonNull::new(raw)
-        .filter(|_| status == 0)
-        .ok_or(EncodeError::VideoToolbox(status))?;
-    // SAFETY: Create returned a +1 reference.
-    let buffer = unsafe { crate::capture_macos::PixelBuffer::from_raw(raw) };
+    let needs_pool = cached_pool.as_ref().map_or(true, |pool| {
+        pool.width != frame.width || pool.height != frame.height
+    });
+    if needs_pool {
+        *cached_pool = None;
+        *cached_pool = Some(BgraPixelBufferPool::new(frame.width, frame.height)?);
+    }
+    let buffer = cached_pool
+        .as_ref()
+        .expect("pool initialized above")
+        .create_pixel_buffer()?;
     let pixels = buffer.as_cv();
     let row_bytes = frame.width as usize * 4;
     // SAFETY: the buffer is locked while its rows are written, and every row
@@ -1183,12 +1280,20 @@ fn bgra_pixel_buffer(
         vt::CVPixelBufferLockBaseAddress(pixels, vt::CVPixelBufferLockFlags(0));
         let base = vt::CVPixelBufferGetBaseAddress(pixels).cast::<u8>();
         let stride = vt::CVPixelBufferGetBytesPerRow(pixels);
-        for row in 0..frame.height as usize {
+        if stride == frame.bytes_per_row && stride == row_bytes {
             std::ptr::copy_nonoverlapping(
-                frame.bgra.as_ptr().add(row * frame.bytes_per_row),
-                base.add(row * stride),
-                row_bytes,
+                frame.bgra.as_ptr(),
+                base,
+                row_bytes * frame.height as usize,
             );
+        } else {
+            for row in 0..frame.height as usize {
+                std::ptr::copy_nonoverlapping(
+                    frame.bgra.as_ptr().add(row * frame.bytes_per_row),
+                    base.add(row * stride),
+                    row_bytes,
+                );
+            }
         }
         vt::CVPixelBufferUnlockBaseAddress(pixels, vt::CVPixelBufferLockFlags(0));
     }
@@ -1202,6 +1307,7 @@ struct EncoderWorker {
     info: EncoderInfo,
     next_pts: i64,
     force_key_frame: bool,
+    bgra_pool: Option<BgraPixelBufferPool>,
 }
 
 impl EncoderWorker {
@@ -1249,6 +1355,7 @@ impl EncoderWorker {
             },
             next_pts: 0,
             force_key_frame: true,
+            bgra_pool: None,
         })
     }
 
@@ -1310,7 +1417,7 @@ impl EncoderWorker {
                     callback_at: frame.captured_at,
                     encode_started_at,
                 },
-                bgra_pixel_buffer(&frame)?,
+                bgra_pixel_buffer(&frame, &mut self.bgra_pool)?,
             ),
             FrameInput::Surface(frame) => (
                 FrameTiming {
@@ -2059,5 +2166,84 @@ mod tests {
         assert!(resized.is_key_frame);
         assert_eq!(encoder.applied_bitrate(), 500_000);
         encoder.stop();
+    }
+
+    #[test]
+    fn bgra_pixel_buffer_pool_reuses_buffers_and_rebuilds_cleanly_on_resize() {
+        let mut pool: Option<BgraPixelBufferPool> = None;
+        let frame_a = bgra_frame(320, 240);
+        let buf1 = bgra_pixel_buffer(&frame_a, &mut pool).unwrap();
+        let pool_ptr_1 = pool.as_ref().unwrap().pool;
+        drop(buf1);
+        let buf2 = bgra_pixel_buffer(&frame_a, &mut pool).unwrap();
+        assert_eq!(pool.as_ref().unwrap().pool, pool_ptr_1);
+        drop(buf2);
+
+        // Resize must destroy the old pool and create a fresh one for the new dimensions.
+        let frame_b = bgra_frame(640, 360);
+        let _buf3 = bgra_pixel_buffer(&frame_b, &mut pool).unwrap();
+        assert_eq!(pool.as_ref().unwrap().width, 640);
+        assert_eq!(pool.as_ref().unwrap().height, 360);
+    }
+
+    #[test]
+    fn non_blocking_update_bitrate_returns_immediately() {
+        let (encoder, _receiver) =
+            VideoToolboxEncoder::start(EncoderConfig::compatibility(320, 240, 30)).unwrap();
+        let started = Instant::now();
+        for rate in [400_000, 800_000, 1_200_000, 2_000_000] {
+            encoder.update_bitrate(rate).unwrap();
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "non-blocking update_bitrate took {:?}",
+            started.elapsed()
+        );
+        // Wait for the last update via the explicit confirmation API.
+        let applied = encoder
+            .update_bitrate_confirmed(2_000_000, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(applied, 2_000_000);
+        encoder.stop();
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_bgra_pixel_buffer_pool_vs_create() {
+        const FRAMES: usize = 60;
+        let frame = bgra_frame(1920, 1080);
+
+        let t0 = Instant::now();
+        for _ in 0..FRAMES {
+            let mut raw: *mut vt::CVPixelBuffer = std::ptr::null_mut();
+            let status = unsafe {
+                vt::CVPixelBufferCreate(
+                    None,
+                    frame.width as usize,
+                    frame.height as usize,
+                    vt::kCVPixelFormatType_32BGRA,
+                    None,
+                    std::ptr::NonNull::from(&mut raw),
+                )
+            };
+            assert_eq!(status, 0);
+            let raw = std::ptr::NonNull::new(raw).unwrap();
+            let buf = unsafe { crate::capture_macos::PixelBuffer::from_raw(raw) };
+            drop(buf);
+        }
+        let create_us = t0.elapsed().as_micros();
+
+        let mut pool: Option<BgraPixelBufferPool> = None;
+        // Warm up pool with 1 frame.
+        let _ = bgra_pixel_buffer(&frame, &mut pool).unwrap();
+        let t1 = Instant::now();
+        for _ in 0..FRAMES {
+            let buf = bgra_pixel_buffer(&frame, &mut pool).unwrap();
+            drop(buf);
+        }
+        let pool_us = t1.elapsed().as_micros();
+        println!(
+            "10WH_BENCH ferryx_rd_host::vt_pixel_buffer_pool frames={FRAMES} create_us={create_us} pool_us={pool_us}"
+        );
     }
 }

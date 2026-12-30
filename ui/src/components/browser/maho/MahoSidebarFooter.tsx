@@ -11,6 +11,7 @@ import {
   browserStore,
   isSpaceIdentityIcon,
   selectSpaceList,
+  shallowArrayEqual,
   useBrowserStore,
   type BrowserStore,
 } from "../../../state/browserStore";
@@ -28,7 +29,7 @@ export type MahoSidebarFooterProps = {
 };
 
 export function MahoSidebarFooter({ store = browserStore, libraryOpen = false, onToggleLibrary, onCreateSpace, creating: creatingProp }: MahoSidebarFooterProps) {
-  const spaces = useBrowserStore(selectSpaceList, store);
+  const spaces = useBrowserStore(selectSpaceList, store, shallowArrayEqual);
   const activeSpaceId = useBrowserStore((state) => state.activeSpaceId, store);
   const [creatingLocal, setCreatingLocal] = useState(false);
   const menuAbortRef = useRef<AbortController | null>(null);

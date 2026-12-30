@@ -85,7 +85,7 @@ pub async fn transcribe(wav: &[u8]) -> Result<String, String> {
         .map_err(|error| error.to_string())?;
     // A file-only body: the endpoint rejects unknown or duplicate multipart fields.
     let form = reqwest::multipart::Form::new().part("file", part);
-    let mut request = reqwest::Client::new()
+    let mut request = crate::voice::shared_http_client()
         .post(TRANSCRIBE_URL)
         .bearer_auth(&login.access_token)
         .multipart(form);

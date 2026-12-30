@@ -3,7 +3,10 @@ import { Paperclip, ExternalLink, Download } from "lucide-react";
 import type { EmailDetail } from "../../types";
 import { useSettings } from "../../hooks/useSettings";
 import { useAppDarkTheme } from "../../hooks/useAppDarkTheme";
-import { prepareIframeHtml } from "../../utils/emailHtmlProcessing";
+import {
+  applyIframeThemeAndFont,
+  prepareSanitizedIframeDocument,
+} from "../../utils/emailHtmlProcessing";
 import { isDangerousAttachment } from "../../utils/attachmentSafety";
 import { MAHO_SINK_MARKER } from "../../utils/sanitizeHtml";
 import { AttachmentPreview } from "./EmailContent";
@@ -16,6 +19,40 @@ import { formatFileSize } from "../ui/utils";
 import { openExternalUrl } from "../../utils/openExternal";
 import { useClipboard } from "../../hooks/useClipboard";
 import { MAIL_ERROR_CODES, mailErrorCode, mailErrorMessage } from "../../mail_errors";
+
+// Shared window.message router so mounting K expanded messages registers 1 listener instead of K.
+const resizeHandlers = new WeakMap<MessageEventSource, (height: number) => void>();
+let resizeListenerCount = 0;
+
+function routeIframeResizeMessage(event: MessageEvent) {
+  if (!event.source || !event.data || event.data.type !== "resize" || typeof event.data.height !== "number") {
+    return;
+  }
+  const handler = resizeHandlers.get(event.source);
+  if (!handler) return;
+  const clampedHeight = Math.min(Math.max(0, event.data.height), 50000);
+  handler(clampedHeight);
+}
+
+function registerIframeResizeHandler(
+  source: MessageEventSource,
+  handler: (height: number) => void,
+): () => void {
+  resizeHandlers.set(source, handler);
+  if (resizeListenerCount === 0) {
+    window.addEventListener("message", routeIframeResizeMessage);
+  }
+  resizeListenerCount += 1;
+  return () => {
+    if (resizeHandlers.get(source) === handler) {
+      resizeHandlers.delete(source);
+    }
+    resizeListenerCount = Math.max(0, resizeListenerCount - 1);
+    if (resizeListenerCount === 0) {
+      window.removeEventListener("message", routeIframeResizeMessage);
+    }
+  };
+}
 
 /** The first address of a `mailto:` URL, or null. */
 export function mailtoRecipient(url: URL): string | null {
@@ -73,6 +110,8 @@ export function EmailBodyView({
   const [htmlDarkOverride, setHtmlDarkOverride] = useState<boolean | null>(null);
   const htmlDarkMode = htmlDarkOverride ?? appDark;
   const setHtmlDarkMode = (next: boolean) => setHtmlDarkOverride(next === appDark ? null : next);
+  const htmlDarkModeRef = useRef(htmlDarkMode);
+  htmlDarkModeRef.current = htmlDarkMode;
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const [iframeHeight, setIframeHeight] = useState(400);
 
@@ -85,25 +124,33 @@ export function EmailBodyView({
   const shouldBlockImages = blockRemoteImages && imagesBlocked;
   const htmlToRender = (!showOriginalBody && translatedHtml) ? translatedHtml : email.body_html;
 
-  const processedHtmlInfo = useMemo(() => {
+  const sanitizedHtmlInfo = useMemo(() => {
     if (!htmlToRender) {
       return { html: "", blockedCount: 0, trackersBlocked: 0, trackerDomains: [] as string[] };
     }
-    return prepareIframeHtml(htmlToRender, {
+    return prepareSanitizedIframeDocument(htmlToRender, {
       blockImages: shouldBlockImages,
       blockTrackers: blockTrackers,
-      isDark: htmlDarkMode,
-      fontFamily: emailBodyFontFamily,
-      fontSize: emailBodyFontSize,
     });
-  }, [
-    htmlToRender,
-    shouldBlockImages,
-    blockTrackers,
-    htmlDarkMode,
-    emailBodyFontFamily,
-    emailBodyFontSize,
-  ]);
+  }, [htmlToRender, shouldBlockImages, blockTrackers]);
+
+  // Decouple dark-mode toggles from HTML sanitization/parsing and srcDoc rebuilds:
+  // seed the initial `dark` class from `htmlDarkModeRef.current` so first paint
+  // matches, then flip `documentElement.classList` in-place via the effect below
+  // (and on iframe load) without re-running DOMPurify/DOMParser or reloading `srcDoc`.
+  const processedHtmlInfo = useMemo(() => {
+    if (!sanitizedHtmlInfo.html) {
+      return sanitizedHtmlInfo;
+    }
+    return {
+      ...sanitizedHtmlInfo,
+      html: applyIframeThemeAndFont(sanitizedHtmlInfo.html, {
+        isDark: htmlDarkModeRef.current,
+        fontFamily: emailBodyFontFamily,
+        fontSize: emailBodyFontSize,
+      }),
+    };
+  }, [sanitizedHtmlInfo, emailBodyFontFamily, emailBodyFontSize]);
 
   // Toggle theme class on the iframe HTML element when htmlDarkMode changes
   useEffect(() => {
@@ -113,28 +160,25 @@ export function EmailBodyView({
     }
   }, [htmlDarkMode, processedHtmlInfo]);
 
-  // Handle postMessage events for iframe height resize (validated and clamped)
-  useEffect(() => {
-    const handleMessage = (event: MessageEvent) => {
-      if (event.source !== iframeRef.current?.contentWindow) {
-        return;
-      }
-      if (event.data && event.data.type === "resize" && typeof event.data.height === "number") {
-        const clampedHeight = Math.min(Math.max(0, event.data.height), 50000);
-        setIframeHeight(clampedHeight);
-      }
-    };
-    window.addEventListener("message", handleMessage);
-    return () => window.removeEventListener("message", handleMessage);
-  }, []);
-
   // Observe and adjust iframe height directly from parent (foolproof fallback)
+  // and register this iframe's contentWindow on the shared window.message router.
   useEffect(() => {
     const iframe = iframeRef.current;
     if (!iframe) return;
 
     let observer: ResizeObserver | null = null;
     let clickHandler: ((e: Event) => void) | null = null;
+    let unregisterResize: (() => void) | null = null;
+    let registeredSource: MessageEventSource | null = null;
+
+    const ensureResizeRegistered = () => {
+      const cw = iframe.contentWindow;
+      if (cw && cw !== registeredSource) {
+        if (unregisterResize) unregisterResize();
+        registeredSource = cw;
+        unregisterResize = registerIframeResizeHandler(cw, setIframeHeight);
+      }
+    };
 
     const updateHeight = () => {
       if (iframe.contentDocument && iframe.contentDocument.body) {
@@ -146,6 +190,10 @@ export function EmailBodyView({
     };
 
     const handleLoad = () => {
+      ensureResizeRegistered();
+      if (iframe.contentDocument && iframe.contentDocument.documentElement) {
+        iframe.contentDocument.documentElement.classList.toggle("dark", htmlDarkModeRef.current);
+      }
       updateHeight();
       if (iframe.contentDocument && iframe.contentDocument.body) {
         if (observer) {
@@ -196,6 +244,11 @@ export function EmailBodyView({
 
     return () => {
       iframe.removeEventListener("load", handleLoad);
+      if (unregisterResize) {
+        unregisterResize();
+        unregisterResize = null;
+        registeredSource = null;
+      }
       if (observer) {
         observer.disconnect();
       }

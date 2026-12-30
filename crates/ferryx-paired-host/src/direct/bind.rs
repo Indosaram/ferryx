@@ -47,7 +47,10 @@ pub fn parse_preferred_local_port(raw: Option<&str>) -> Option<u16> {
 pub async fn bind_direct_socket(preferred: Option<u16>) -> std::io::Result<UdpSocket> {
     if let Some(port) = preferred {
         match UdpSocket::bind(("0.0.0.0", port)).await {
-            Ok(socket) => return Ok(socket),
+            Ok(socket) => {
+                ferryx_remote_core::tcp_keepalive::configure_udp_socket_buffers(&socket);
+                return Ok(socket);
+            }
             Err(error) => {
                 // Warn, not debug: the configured port is what an operator forwards, so a
                 // silent fall back to an ephemeral port changes whether direct works at all.
@@ -59,7 +62,9 @@ pub async fn bind_direct_socket(preferred: Option<u16>) -> std::io::Result<UdpSo
             }
         }
     }
-    UdpSocket::bind("0.0.0.0:0").await
+    let socket = UdpSocket::bind("0.0.0.0:0").await?;
+    ferryx_remote_core::tcp_keepalive::configure_udp_socket_buffers(&socket);
+    Ok(socket)
 }
 
 #[cfg(test)]

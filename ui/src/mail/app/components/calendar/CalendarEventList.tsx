@@ -25,25 +25,29 @@ interface CalendarEventListProps {
 type DateGroup = "today" | "upcoming" | "past";
 
 const VIRTUALIZE_THRESHOLD = 50;
-const eventDayFormatterCache = new Map<string, Intl.DateTimeFormat>();
-const eventTimeFormatterCache = new Map<string, Intl.DateTimeFormat>();
 
-function getEventDayFormatter(locale: string): Intl.DateTimeFormat {
-  let formatter = eventDayFormatterCache.get(locale);
-  if (!formatter) {
-    formatter = new Intl.DateTimeFormat(locale, { weekday: "short", month: "short", day: "numeric" });
-    eventDayFormatterCache.set(locale, formatter);
-  }
-  return formatter;
-}
+const eventListFormatters = new Map<
+  string,
+  { day: Intl.DateTimeFormat; time: Intl.DateTimeFormat }
+>();
 
-function getEventTimeFormatter(locale: string): Intl.DateTimeFormat {
-  let formatter = eventTimeFormatterCache.get(locale);
-  if (!formatter) {
-    formatter = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" });
-    eventTimeFormatterCache.set(locale, formatter);
+function getEventListFormatters(locale: string) {
+  let entry = eventListFormatters.get(locale);
+  if (!entry) {
+    entry = {
+      day: new Intl.DateTimeFormat(locale, {
+        weekday: "short",
+        month: "short",
+        day: "numeric",
+      }),
+      time: new Intl.DateTimeFormat(locale, {
+        hour: "2-digit",
+        minute: "2-digit",
+      }),
+    };
+    eventListFormatters.set(locale, entry);
   }
-  return formatter;
+  return entry;
 }
 
 function getDateGroup(event: CalendarEvent, todayStartMs: number, todayEndMs: number): DateGroup {
@@ -54,15 +58,14 @@ function getDateGroup(event: CalendarEvent, todayStartMs: number, todayEndMs: nu
 }
 
 export function formatEventTime(event: CalendarEvent, group: DateGroup, allDayLabel: string): string {
-  const locale = mailIntlLocale();
+  const formatters = getEventListFormatters(mailIntlLocale());
   const start = event.all_day ? parseAllDayDate(event.dtstart) : new Date(event.dtstart);
   // Today's rows sit under "Today"; every other row needs its date to be readable.
-  const day = group === "today" ? "" : getEventDayFormatter(locale).format(start);
+  const day = group === "today" ? "" : formatters.day.format(start);
   if (event.all_day) return day ? `${day} · ${allDayLabel}` : allDayLabel;
-  const timeFmt = getEventTimeFormatter(locale);
-  const time = timeFmt.format(start);
+  const time = formatters.time.format(start);
   const range = event.dtend
-    ? `${time} – ${timeFmt.format(new Date(event.dtend))}`
+    ? `${time} – ${formatters.time.format(new Date(event.dtend))}`
     : time;
   return day ? `${day} · ${range}` : range;
 }
@@ -260,7 +263,6 @@ export function CalendarEventList({ accountId, provider, accounts, onSelectEvent
         }
       }),
   });
-
   if (loading) {
     return (
       <div className="flex h-full flex-col">

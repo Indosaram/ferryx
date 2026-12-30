@@ -641,6 +641,7 @@ fn stage_location_mutation(
     tx: &rusqlite::Connection,
     email_id: &str,
     relocation: Relocation<'_>,
+    touched_folders: &mut std::collections::HashSet<String>,
 ) -> Result<Option<ferryx_mail_core::services::offline_queue::PendingMutation>> {
     let location = get_email_location(tx, email_id)?;
     let target = match relocation {
@@ -678,9 +679,13 @@ fn stage_location_mutation(
         None
     };
     if let Some(target) = target {
-        ferryx_mail_core::services::email::move_email(tx, email_id, &target)?;
+        let [old_folder_id, target_folder_id] =
+            ferryx_mail_core::services::email::move_email_no_recount(tx, email_id, &target)?;
+        touched_folders.insert(old_folder_id);
+        touched_folders.insert(target_folder_id);
     } else {
-        ferryx_mail_core::services::email::delete_email(tx, email_id)?;
+        let folder_id = ferryx_mail_core::services::email::delete_email_no_recount(tx, email_id)?;
+        touched_folders.insert(folder_id);
     }
     Ok(pending)
 }
@@ -700,10 +705,16 @@ fn mutate_locations(
             ensure_trash_for_all_in_tx(&tx, email_ids)?;
         }
         let mut queued = Vec::with_capacity(email_ids.len());
+        let mut touched_folders = std::collections::HashSet::new();
         for email_id in email_ids {
-            if let Some(pending) = stage_location_mutation(&tx, email_id, relocation)? {
+            if let Some(pending) =
+                stage_location_mutation(&tx, email_id, relocation, &mut touched_folders)?
+            {
                 queued.push(pending);
             }
+        }
+        for folder_id in touched_folders {
+            ferryx_mail_core::services::email::recount_folder(&tx, &folder_id)?;
         }
         tx.commit()?;
         queued

@@ -415,12 +415,21 @@ async fn upsert_fts(
     content: &str,
     deleted: bool,
 ) -> Result<()> {
-    sqlx::query("DELETE FROM synced_memories_fts WHERE memory_id = ?")
-        .bind(memory_id)
+    let rowid: Option<i64> =
+        sqlx::query_scalar("SELECT rowid FROM synced_memories WHERE memory_id = ?")
+            .bind(memory_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let Some(rowid) = rowid else {
+        return Ok(());
+    };
+    sqlx::query("DELETE FROM synced_memories_fts WHERE rowid = ?")
+        .bind(rowid)
         .execute(&mut **tx)
         .await?;
     if !deleted && !content.trim().is_empty() {
-        sqlx::query("INSERT INTO synced_memories_fts (memory_id, content) VALUES (?, ?)")
+        sqlx::query("INSERT INTO synced_memories_fts (rowid, memory_id, content) VALUES (?, ?, ?)")
+            .bind(rowid)
             .bind(memory_id)
             .bind(content)
             .execute(&mut **tx)

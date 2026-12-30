@@ -175,3 +175,81 @@ fn pack_batches_stays_within_one_mib_across_multi_digit_batch_counts() {
         batch.verify(&sender.public).unwrap();
     }
 }
+
+#[test]
+fn pack_batches_exact_byte_limit_and_edge_sizes_1000_items() {
+    let sender = fixture("pack-1000-sender");
+    let make_record = |idx: usize, raw_len: usize| -> SyncItemRecord {
+        sealed_record(
+            SyncItemRecord {
+                id: ItemId::new().to_string(),
+                version: 1,
+                updated_at: idx as i64 + 1,
+                deleted: raw_len == 0,
+                blob_b64: if raw_len == 0 {
+                    String::new()
+                } else {
+                    BASE64.encode(vec![b'a' + (idx % 26) as u8; raw_len])
+                },
+                writer_device_id: sender.device_id(),
+                signature_b64: String::new(),
+                tombstone_blob_b64: None,
+                tombstone_signature_b64: None,
+            },
+            &sender,
+        )
+    };
+    let records: Vec<SyncItemRecord> = (0..1_000)
+        .map(|i| match i % 20 {
+            0 => make_record(i, 0),
+            19 => make_record(i, 10_000),
+            _ => make_record(i, 768),
+        })
+        .collect();
+    let total_input = records.len();
+    let batches = pack_batches(&sender.identity, records).unwrap();
+    assert!(batches.len() >= 2, "expected multiple packed batches");
+    let mut packed_count = 0usize;
+    for batch in &batches {
+        let wire_len = serde_json::to_vec(batch).unwrap().len();
+        assert!(
+            wire_len <= MAX_SYNC_BATCH_BYTES,
+            "packed batch exceeded 1 MiB: {wire_len}"
+        );
+        batch.verify(&sender.public).unwrap();
+        packed_count += batch.items.len();
+    }
+    assert_eq!(packed_count, total_input);
+}
+
+#[test]
+#[ignore = "10WH benchmark"]
+fn bench_10wh_vault_pack_batches_1000_items() {
+    let sender = fixture("pack-bench-sender");
+    let records: Vec<SyncItemRecord> = (0..1_000)
+        .map(|i| {
+            sealed_record(
+                SyncItemRecord {
+                    id: ItemId::new().to_string(),
+                    version: 1,
+                    updated_at: i as i64 + 1,
+                    deleted: false,
+                    blob_b64: BASE64.encode(vec![b'z'; 768]),
+                    writer_device_id: sender.device_id(),
+                    signature_b64: String::new(),
+                    tombstone_blob_b64: None,
+                    tombstone_signature_b64: None,
+                },
+                &sender,
+            )
+        })
+        .collect();
+    let start = std::time::Instant::now();
+    let batches = pack_batches(&sender.identity, records).unwrap();
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "10WH_BENCH vault_pack_batches_1000 total_ms={elapsed_ms:.3} batches={}",
+        batches.len()
+    );
+    assert!(!batches.is_empty());
+}
