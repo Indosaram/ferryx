@@ -5,11 +5,13 @@
 //!
 //! - **Read receipt and first answer.** The adapter reacts to the owner's message (an "eyes"
 //!   reaction, or Telegram's typing action where reactions are not available) and opens an
-//!   obligation. A message nothing answered within 60 seconds gets a holding line, at most three,
-//!   one a minute, inside the first 30 minutes.
+//!   obligation. A message nothing answered within 60 seconds gets a holding line inside the
+//!   first 30 minutes, and another only when the reason it waits changes (at most three); the
+//!   request is checked once a minute.
 //! - **Holding lines read like a person wrote them.** In the owner's language (detected from the
-//!   request; Korean by default), they say what is happening: the goal and the step it is at, or
-//!   that the supervisor is still thinking. Never a raw status name.
+//!   request; Korean by default), they say what is happening: the goal and the step it is at, why
+//!   the message is not typed yet in the words the app shows ([`crate::supervisor::wait_words`]),
+//!   or, once it is typed, that the supervisor is still thinking. Never a raw status name.
 //! - **Progress while work runs.** Once the holding lines are done (the owner was answered, or
 //!   all three went out) and the request admitted a goal that is still running, its thread gets
 //!   a progress line every 15 minutes until the goal settles, never more than one per 15
@@ -73,6 +75,8 @@ pub struct Obligation {
     pub request_text: String,
     pub continuations: i64,
     pub last_progress_at: Option<String>,
+    /// The last holding line posted.
+    pub holding_text: Option<String>,
 }
 
 impl Obligation {
@@ -500,17 +504,40 @@ pub async fn related_goal(
     }))
 }
 
-/// The holding line of `ob` as it stands now.
+/// The holding line of a message not typed into its turn yet: why it waits, in the app's words.
+pub fn waiting_line(language: OwnerLanguage, reason: &str) -> String {
+    let korean = language == OwnerLanguage::Korean;
+    let words = crate::supervisor::wait_words::words(reason, korean).trim_end_matches('.');
+    if korean {
+        format!("아직 에이전트에게 전달하지 않았어요: {words}.")
+    } else {
+        format!("Not given to the agent yet: {words}.")
+    }
+}
+
+/// The holding line of `ob` as it stands now. "Still thinking" only once its message is typed.
 async fn holding_text(pool: &SqlitePool, ob: &Obligation) -> String {
+    use crate::supervisor::messages::Waiting;
+    let language = OwnerLanguage::from_code(&ob.language);
     let goal = related_goal(pool, ob).await.unwrap_or_else(|error| {
         tracing::warn!(%error, "the goal of an owner request was not read for its holding line");
         None
     });
-    holding_line(
-        OwnerLanguage::from_code(&ob.language),
-        &ob.turn_status,
-        goal.as_ref(),
-    )
+    if goal.as_ref().is_some_and(|goal| !goal.title.trim().is_empty()) {
+        return holding_line(language, &ob.turn_status, goal.as_ref());
+    }
+    let waiting = crate::supervisor::messages::waiting_of(pool, &ob.source_message_id)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "an owner request's message was not read for its holding line");
+            None
+        });
+    match waiting {
+        Some(Waiting::Typed) => holding_line(language, "running", None),
+        Some(Waiting::Held(reason)) => waiting_line(language, &reason),
+        Some(Waiting::Queued) => holding_line(language, "queued", None),
+        None => holding_line(language, &ob.turn_status, None),
+    }
 }
 
 fn parse_time(raw: &str) -> crate::error::Result<DateTime<Utc>> {
@@ -528,12 +555,14 @@ pub async fn run_obligation_timer(
     run_progress(&pool, id, notifier.as_ref()).await
 }
 
-/// Up to three holding lines, one a minute, while nothing answered the request.
+/// Holding lines while nothing answered the request: checked once a minute, posted when the
+/// line differs from the last one posted (its message's reason changed), at most three.
 async fn run_holding(
     pool: &SqlitePool,
     id: i64,
     notifier: &dyn ObligationNotifier,
 ) -> crate::error::Result<()> {
+    let mut checked: Option<DateTime<Utc>> = None;
     loop {
         let Some(ob) = load(pool, id).await? else {
             return Ok(());
@@ -542,13 +571,13 @@ async fn run_holding(
             return Ok(());
         }
         let admitted = parse_time(&ob.admitted_at)?;
-        let mut deadline =
-            admitted + chrono::Duration::seconds(HOLDING_AFTER_SECS * (ob.reminded_count + 1));
-        if let Some(last) = &ob.last_reminded_at {
-            // A timer re-armed after a restart never posts the lines it missed in one burst.
-            deadline =
-                deadline.max(parse_time(last)? + chrono::Duration::seconds(HOLDING_AFTER_SECS));
-        }
+        let every = chrono::Duration::seconds(HOLDING_AFTER_SECS);
+        // A timer re-armed after a restart never posts the lines it missed in one burst.
+        let last = ob.last_reminded_at.as_deref().map(parse_time).transpose()?;
+        let deadline = [last, checked]
+            .into_iter()
+            .flatten()
+            .fold(admitted + every, |due, at| due.max(at + every));
         let cutoff = admitted + chrono::Duration::seconds(REMINDER_WINDOW_SECS);
         if deadline >= cutoff {
             return Ok(());
@@ -563,22 +592,35 @@ async fn run_holding(
         let Some(current) = load(pool, id).await? else {
             return Ok(());
         };
-        if !current.awaits_turn() {
+        if !current.awaits_turn() || current.reminded_count >= REMINDER_LIMIT {
             return Ok(());
         }
         let now = Utc::now();
         if now >= cutoff {
             return Ok(());
         }
-        // Claim the slot this timer waited for, not the one it reads after waking: an
-        // overlapping timer that already posted it has advanced the count, and claiming the
-        // advanced count would post the next line long before its deadline.
-        let claimed = sqlx::query("UPDATE owner_answer_obligations SET reminded_count = reminded_count + 1, last_reminded_at = ? WHERE id = ? AND answered_at IS NULL AND reminded_count = ?")
-            .bind(now.to_rfc3339()).bind(id).bind(ob.reminded_count).execute(pool).await?;
+        checked = Some(now);
+        let text = holding_text(pool, &current).await;
+        if current.holding_text.as_deref() == Some(text.as_str()) {
+            continue;
+        }
+        // Claimed against the line and count this timer read: an overlapping timer that posted
+        // first has changed them, and this one posts nothing.
+        let claimed = sqlx::query(
+            "UPDATE owner_answer_obligations
+                SET reminded_count = reminded_count + 1, last_reminded_at = ?, holding_text = ?
+              WHERE id = ? AND answered_at IS NULL AND reminded_count = ? AND holding_text IS ?",
+        )
+        .bind(now.to_rfc3339())
+        .bind(&text)
+        .bind(id)
+        .bind(current.reminded_count)
+        .bind(&current.holding_text)
+        .execute(pool)
+        .await?;
         if claimed.rows_affected() == 0 {
             return Ok(());
         }
-        let text = holding_text(pool, &current).await;
         if !notifier.send_holding(&current, &text).await? {
             return Ok(());
         }
@@ -632,12 +674,11 @@ async fn run_progress(
         let Some(ob) = load(pool, id).await? else {
             return Ok(());
         };
-        // Still in the holding phase: a message nobody answered that has holding lines left.
+        // Still in the holding phase: a message nobody answered, with holding lines left, inside
+        // its first 30 minutes.
         if ob.answered_at.is_none() && ob.reminded_count < REMINDER_LIMIT {
             let admitted = parse_time(&ob.admitted_at)?;
-            let next =
-                admitted + chrono::Duration::seconds(HOLDING_AFTER_SECS * (ob.reminded_count + 1));
-            if next < admitted + chrono::Duration::seconds(REMINDER_WINDOW_SECS) {
+            if Utc::now() < admitted + chrono::Duration::seconds(REMINDER_WINDOW_SECS) {
                 return Ok(());
             }
         }
@@ -805,11 +846,13 @@ pub async fn reconstruct_pending_obligations(
     let recent = (now - chrono::Duration::seconds(PROGRESS_REARM_SECS)).to_rfc3339();
     let progressing: Vec<Obligation> = sqlx::query_as(
         "SELECT * FROM owner_answer_obligations
-          WHERE (answered_at IS NOT NULL OR reminded_count >= ?)
+          WHERE (answered_at IS NOT NULL OR reminded_count >= ?
+                 OR julianday(admitted_at) <= julianday(?))
             AND julianday(admitted_at) > julianday(?)
           ORDER BY admitted_at",
     )
     .bind(REMINDER_LIMIT)
+    .bind((now - chrono::Duration::seconds(REMINDER_WINDOW_SECS)).to_rfc3339())
     .bind(recent)
     .fetch_all(pool)
     .await?;

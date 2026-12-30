@@ -17,7 +17,7 @@ pub const USAGE_LIMIT_FIRST_RESUME_MINUTES: i64 = 30;
 /// The longest usage-limit reset read from an error that the ladder waits for.
 const USAGE_RESET_CAP_HOURS: i64 = 24;
 /// What a resume's request id adds to the first message's: `<first>:resume:<n>`.
-const RESUME_SUFFIX: &str = ":resume:";
+pub(super) const RESUME_SUFFIX: &str = ":resume:";
 /// Sentinel at the head of a resume's text, as on origin/main.
 pub const RESUME_MARKER: &str = "[hub resume]";
 

@@ -83,6 +83,7 @@ pub mod spoken;
 pub mod system_work;
 pub mod transcript;
 pub mod undo;
+pub mod wait_words;
 pub mod wakes;
 pub mod work_call;
 pub mod work_list;

@@ -12,6 +12,7 @@ use crate::chat::turn_outcome;
 use crate::supervisor::admission::SubmitOutcome;
 use crate::supervisor::obligations;
 use crate::supervisor::turns::TurnRecord;
+use crate::supervisor::wait_words;
 
 /// What a fallback's request id adds to the failed message's.
 const FALLBACK_SUFFIX: &str = ":fallback";
@@ -22,6 +23,74 @@ const FALLBACK_KEY: &str = "pane-fallback:";
 pub(super) fn source_of(request_id: &str) -> &str {
     let first = resume::first_of(request_id);
     first.strip_suffix(FALLBACK_SUFFIX).unwrap_or(first)
+}
+
+/// Where an owner request stands for its holding line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Waiting {
+    /// Typed: its turn runs.
+    Typed,
+    /// Not typed, for this reason ([`crate::supervisor::wait_words`]); an empty or unknown one
+    /// reads as a plain wait.
+    Held(String),
+    /// Not typed, with nothing holding it but its turn to come.
+    Queued,
+}
+
+/// How the newest message of the request `source` stands, or `None` when the route holds no
+/// open one.
+pub async fn waiting_of(pool: &SqlitePool, source: &str) -> Result<Option<Waiting>, sqlx::Error> {
+    let row: Option<(String, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT request_id, state, detail, session FROM supervisor_messages
+          WHERE request_id = ?1 OR request_id = ?1 || ?2
+             OR substr(request_id, 1, length(?1) + length(?3)) = ?1 || ?3
+          ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(source)
+    .bind(FALLBACK_SUFFIX)
+    .bind(resume::RESUME_SUFFIX)
+    .fetch_optional(pool)
+    .await?;
+    let Some((request_id, state, detail, session)) = row else {
+        return Ok(None);
+    };
+    let state = MessageState::parse(&state);
+    if state == MessageState::Typed {
+        return Ok(Some(Waiting::Typed));
+    }
+    if !matches!(state, MessageState::Accepted | MessageState::Handed) {
+        return Ok(None);
+    }
+    if let Some(detail) = detail {
+        let code = detail.split(':').next().unwrap_or_default().trim();
+        let code = if wait_words::is_reason(code) { code } else { "" };
+        return Ok(Some(Waiting::Held(code.to_owned())));
+    }
+    if state == MessageState::Handed {
+        return Ok(Some(Waiting::Queued));
+    }
+    let busy: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM supervisor_messages
+                         WHERE session = ? AND request_id != ? AND joined IS NULL
+                           AND state IN ('handed', 'typed'))",
+    )
+    .bind(&session)
+    .bind(&request_id)
+    .fetch_one(pool)
+    .await?;
+    if busy {
+        return Ok(Some(Waiting::Held(wait_words::AGENT_BUSY.to_owned())));
+    }
+    let pane: Option<String> =
+        sqlx::query_scalar("SELECT state FROM supervisor_pane_sessions WHERE session = ?")
+            .bind(&session)
+            .fetch_optional(pool)
+            .await?;
+    Ok(Some(match pane.as_deref() {
+        Some("starting") => Waiting::Held(wait_words::AGENT_BOOTING.to_owned()),
+        Some("failing") => Waiting::Held(wait_words::NO_AGENT.to_owned()),
+        _ => Waiting::Queued,
+    }))
 }
 
 /// The owner's messenger conversation a row came from: its surface and chat.
