@@ -1983,6 +1983,8 @@ pub async fn sidebar(State(state): State<Arc<RemoteGatewayState>>, headers: Head
     .await
 }
 
+const PROJECT_INVENTORY_MAX_ATTEMPTS: usize = 3;
+
 async fn list_inventory(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
@@ -2003,7 +2005,21 @@ async fn list_inventory(
                 authorize(state, headers)?;
                 #[cfg(any(test, feature = "test-support"))]
                 probe(state, "listProbe");
-                project_inventory(&services.workspaces, context, scope)
+                for attempt in 0..PROJECT_INVENTORY_MAX_ATTEMPTS {
+                    match project_inventory(&services.workspaces, context, scope) {
+                        Ok(inventory) => return Ok(inventory),
+                        Err(code)
+                            if code == "STALE_REVISION"
+                                && attempt + 1 < PROJECT_INVENTORY_MAX_ATTEMPTS =>
+                        {
+                            context.check()?;
+                            authorize(state, headers)?;
+                            continue;
+                        }
+                        Err(code) => return Err(code),
+                    }
+                }
+                Err("STALE_REVISION".into())
             })();
             match result {
                 Ok(p) => response(200, p),
@@ -2177,7 +2193,7 @@ async fn mutate(
                     let mut c = service
                         .catalog()
                         .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE")?;
-                    let (code, outcome) = if let Some(workspace) = workspace {
+                    let (code, outcome, removed_wt_rev) = if let Some(workspace) = workspace {
                         if revision != Some(c.revision) {
                             return Err("STALE_REVISION".into());
                         }
@@ -2199,7 +2215,17 @@ async fn mutate(
                         })?;
                         authorize(state, headers)?;
                         c.workspaces.remove(&workspace);
-                        (204, OperationOutcome::NoContent)
+                        if let Some(projects) = &mut c.desktop_local_projects {
+                            projects.retain(|project| project.workspace_id != workspace);
+                        }
+                        c.ownership.remove(&workspace);
+                        let removed_wt_rev = c
+                            .worktree_observations
+                            .remove(&workspace)
+                            .and_then(|raw| {
+                                super::workspace_catalog::parse_worktree_observation(&raw).0
+                            });
+                        (204, OperationOutcome::NoContent, removed_wt_rev)
                     } else {
                         let (root, prepared_project) = prepared.expect("register projection");
                         if path(&crate::worktree::strip_verbatim_prefix(
@@ -2260,10 +2286,11 @@ async fn mutate(
                             p.revision = crate::scoped_contracts::Epoch(
                                 c.revision.0.checked_add(1).ok_or("CAPACITY_EXCEEDED")?,
                             );
-                            (201, OperationOutcome::Project { project: p })
+                            (201, OperationOutcome::Project { project: p }, None)
                         }
                     };
-                    c.revision.0 = c.revision.0.checked_add(1).ok_or("CAPACITY_EXCEEDED")?;
+                    let next_rev = c.revision.0.checked_add(1).ok_or("CAPACITY_EXCEEDED")?;
+                    c.revision.0 = removed_wt_rev.map_or(next_rev, |rev| next_rev.max(rev.0));
                     c.transaction = Some(service.journal.catalog_receipt(
                         &device,
                         &request,

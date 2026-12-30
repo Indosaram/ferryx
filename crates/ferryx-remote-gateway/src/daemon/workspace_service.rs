@@ -308,10 +308,13 @@ impl DaemonWorkspaceService {
         catalog_path: &Path,
         journal: &crate::remote::machine_operation_journal::MachineOperationJournal,
     ) -> Result<Catalog, String> {
-        let catalog = workspace_catalog::load(catalog_path)?;
+        let mut catalog = workspace_catalog::load(catalog_path)?;
         if let Some(receipt) = &catalog.transaction {
             journal.recover_catalog(receipt)?;
         }
+        // Pin legacy bare-digest entries in memory at the loaded revision so unchanged reads
+        // require no disk write and pre-read unrelated catalog bumps never shift legacy baselines.
+        catalog.pin_legacy_worktree_observations();
         Ok(catalog)
     }
 
@@ -468,6 +471,7 @@ impl DaemonWorkspaceService {
             if let Ok(catalog) = state.as_mut() {
                 let mut candidate = catalog.clone();
                 let mut removed_any = false;
+                let mut max_removed_wt_rev = 0u64;
                 for (id, expected_root) in temp_removals {
                     if candidate
                         .workspaces
@@ -476,14 +480,20 @@ impl DaemonWorkspaceService {
                     {
                         candidate.workspaces.remove(&id);
                         candidate.ownership.remove(&id);
-                        candidate.worktree_observations.remove(&id);
+                        if let Some(raw) = candidate.worktree_observations.remove(&id) {
+                            if let Some(rev) =
+                                workspace_catalog::parse_worktree_observation(&raw).0
+                            {
+                                max_removed_wt_rev = max_removed_wt_rev.max(rev.0);
+                            }
+                        }
                         pruned_temp += 1;
                         removed_any = true;
                     }
                 }
                 if removed_any {
                     if let Some(next_rev) = candidate.revision.0.checked_add(1) {
-                        candidate.revision.0 = next_rev;
+                        candidate.revision.0 = next_rev.max(max_removed_wt_rev);
                         if workspace_catalog::persist(&self.catalog_path, &candidate).is_ok() {
                             *catalog = candidate;
                         }
@@ -525,24 +535,53 @@ impl DaemonWorkspaceService {
         {
             return Err("PROJECT_NOT_FOUND".into());
         }
-        if catalog.worktree_observations.get(workspace) != Some(&digest) {
-            // Missing baselines (including old catalogs) invalidate old previews.
-            catalog.revision.0 = catalog
-                .revision
-                .0
-                .checked_add(1)
-                .ok_or("CAPACITY_EXCEEDED")?;
-            catalog
-                .worktree_observations
-                .insert(workspace.into(), digest);
+        let (stored_rev, stored_digest) = catalog
+            .worktree_observations
+            .get(workspace)
+            .map(|raw| workspace_catalog::parse_worktree_observation(raw))
+            .map_or((None, None), |(rev, d)| (rev, Some(d)));
+
+        let (next_rev, needs_persist, digest_changed) = match (stored_rev, stored_digest) {
+            // Unchanged observation (including in-memory pinned legacy entries): pure read, no disk I/O.
+            (Some(rev), Some(prev)) if prev == digest => (rev, false, false),
+            (None, Some(prev)) if prev == digest => (catalog.revision, false, false),
+            // Missing baseline or changed Git/dirty state: advance ONLY this workspace's
+            // per-workspace worktree revision without bumping machine-wide `catalog.revision`.
+            (Some(rev), _) => {
+                let next = crate::scoped_contracts::Epoch(
+                    rev.0
+                        .max(catalog.revision.0)
+                        .checked_add(1)
+                        .ok_or("CAPACITY_EXCEEDED")?,
+                );
+                (next, true, true)
+            }
+            (None, _) => {
+                let next = crate::scoped_contracts::Epoch(
+                    catalog
+                        .revision
+                        .0
+                        .checked_add(1)
+                        .ok_or("CAPACITY_EXCEEDED")?,
+                );
+                (next, true, true)
+            }
+        };
+        if needs_persist {
+            catalog.worktree_observations.insert(
+                workspace.into(),
+                workspace_catalog::encode_worktree_observation(next_rev, &digest),
+            );
             if workspace_catalog::persist(&self.catalog_path, &catalog).is_err() {
                 *self.catalog.lock() = Err("MACHINE_SERVICE_UNAVAILABLE".into());
                 return Err("OPERATION_OUTCOME_UNKNOWN".into());
             }
             *self.catalog.lock() = Ok(catalog);
-            self.registry.bump_revision();
+            if digest_changed {
+                self.registry.bump_revision();
+            }
         }
-        Ok(self.catalog()?.revision)
+        Ok(next_rev)
     }
     pub fn worktree_committed(
         &self,
@@ -1042,18 +1081,22 @@ impl DaemonWorkspaceService {
             removed |= projects.len() != before;
         }
         removed |= candidate.ownership.remove(workspace_id).is_some();
-        removed |= candidate
-            .worktree_observations
-            .remove(workspace_id)
-            .is_some();
+        let removed_observation = candidate.worktree_observations.remove(workspace_id);
+        let removed_wt_rev = removed_observation
+            .as_deref()
+            .and_then(|raw| workspace_catalog::parse_worktree_observation(raw).0);
+        removed |= removed_observation.is_some();
         if !removed {
             return Ok(());
         }
-        candidate.revision.0 = candidate
+        // Preserve the removed workspace's worktree-revision high-water mark so re-registering
+        // the same workspace_id later can never regress worktree revisions below prior previews.
+        let next_rev = candidate
             .revision
             .0
             .checked_add(1)
             .ok_or("Catalog revision exhausted")?;
+        candidate.revision.0 = removed_wt_rev.map_or(next_rev, |rev| next_rev.max(rev.0));
         if let Err(error) = workspace_catalog::persist(&self.catalog_path, &candidate) {
             *state = Err(format!(
                 "Catalog mutations disabled after persistence failure: {error}"
@@ -1593,5 +1636,144 @@ mod catalog_tests {
             receipt.display(),
             !receipt.exists()
         );
+    }
+
+    #[test]
+    fn observe_worktrees_isolates_per_workspace_revisions_from_catalog_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let ws_a = root.path().join("ws-a");
+        let ws_b = root.path().join("ws-b");
+        fs::create_dir(&ws_a).unwrap();
+        fs::create_dir(&ws_b).unwrap();
+        let path = root.path().join("data/machine-workspaces.v1.json");
+        let service = DaemonWorkspaceService::new(WorkspaceRegistry::new(), path.clone());
+        service.register("ws-a", ws_a.to_str().unwrap()).unwrap();
+        service.register("ws-b", ws_b.to_str().unwrap()).unwrap();
+        let catalog_rev_before = service.catalog().unwrap().revision;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+
+        let rev_a1 = service
+            .observe_worktrees("ws-a", "digest-a1".into(), deadline)
+            .unwrap();
+        assert!(rev_a1.0 > catalog_rev_before.0);
+        assert_eq!(service.catalog().unwrap().revision, catalog_rev_before);
+
+        let rev_a1_again = service
+            .observe_worktrees("ws-a", "digest-a1".into(), deadline)
+            .unwrap();
+        assert_eq!(rev_a1_again, rev_a1);
+
+        let rev_b1 = service
+            .observe_worktrees("ws-b", "digest-b1".into(), deadline)
+            .unwrap();
+        let rev_b2 = service
+            .observe_worktrees("ws-b", "digest-b2".into(), deadline)
+            .unwrap();
+        assert!(rev_b2.0 > rev_b1.0);
+        assert_eq!(service.catalog().unwrap().revision, catalog_rev_before);
+        assert_eq!(
+            service
+                .observe_worktrees("ws-a", "digest-a1".into(), deadline)
+                .unwrap(),
+            rev_a1
+        );
+
+        drop(service);
+        let restarted = DaemonWorkspaceService::new(WorkspaceRegistry::new(), path);
+        assert_eq!(restarted.catalog().unwrap().revision, catalog_rev_before);
+        assert_eq!(
+            restarted
+                .observe_worktrees("ws-a", "digest-a1".into(), deadline)
+                .unwrap(),
+            rev_a1
+        );
+        assert_eq!(
+            restarted
+                .observe_worktrees("ws-b", "digest-b2".into(), deadline)
+                .unwrap(),
+            rev_b2
+        );
+        drop(restarted);
+        root.close().unwrap();
+    }
+
+    #[test]
+    fn observe_worktrees_pins_legacy_bare_digest_without_bumping_catalog_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let ws_a = root.path().join("ws-a");
+        let ws_b = root.path().join("ws-b");
+        fs::create_dir(&ws_a).unwrap();
+        fs::create_dir(&ws_b).unwrap();
+        let ws_a_canon = fs::canonicalize(&ws_a).unwrap();
+        let path = root.path().join("data/machine-workspaces.v1.json");
+        let mut legacy = Catalog::default();
+        legacy.revision = crate::scoped_contracts::Epoch(7);
+        legacy.workspaces.insert(
+            "ws-a".into(),
+            CatalogRow {
+                repo_root: ws_a_canon,
+                mirror_exposed: true,
+                availability: Availability::Ready,
+            },
+        );
+        legacy
+            .worktree_observations
+            .insert("ws-a".into(), "legacyhex".into());
+        workspace_catalog::persist(&path, &legacy).unwrap();
+
+        let service = DaemonWorkspaceService::new(WorkspaceRegistry::new(), path.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+
+        service.register("ws-b", ws_b.to_str().unwrap()).unwrap();
+        assert_eq!(
+            service.catalog().unwrap().revision,
+            crate::scoped_contracts::Epoch(8)
+        );
+        let pinned = service
+            .observe_worktrees("ws-a", "legacyhex".into(), deadline)
+            .unwrap();
+        assert_eq!(pinned, crate::scoped_contracts::Epoch(7));
+        assert_eq!(
+            service.catalog().unwrap().revision,
+            crate::scoped_contracts::Epoch(8)
+        );
+        drop(service);
+        root.close().unwrap();
+    }
+
+    #[test]
+    fn unregister_preserves_worktree_revision_high_water_mark_across_reregister() {
+        let root = tempfile::tempdir().unwrap();
+        let ws_a = root.path().join("ws-a");
+        fs::create_dir(&ws_a).unwrap();
+        let path = root.path().join("data/machine-workspaces.v1.json");
+        let service = DaemonWorkspaceService::new(WorkspaceRegistry::new(), path);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+
+        service.register("ws-a", ws_a.to_str().unwrap()).unwrap();
+        let rev_1 = service
+            .observe_worktrees("ws-a", "d1".into(), deadline)
+            .unwrap();
+        let rev_2 = service
+            .observe_worktrees("ws-a", "d2".into(), deadline)
+            .unwrap();
+        let rev_3 = service
+            .observe_worktrees("ws-a", "d3".into(), deadline)
+            .unwrap();
+        assert!(rev_3.0 > rev_2.0 && rev_2.0 > rev_1.0);
+
+        service.unregister("ws-a").unwrap();
+        assert!(service.catalog().unwrap().revision.0 >= rev_3.0);
+
+        service.register("ws-a", ws_a.to_str().unwrap()).unwrap();
+        let rev_after = service
+            .observe_worktrees("ws-a", "d4".into(), deadline)
+            .unwrap();
+        assert!(
+            rev_after.0 > rev_3.0,
+            "re-registered workspace revision {rev_after:?} must stay strictly above prior {rev_3:?}"
+        );
+        drop(service);
+        root.close().unwrap();
     }
 }
