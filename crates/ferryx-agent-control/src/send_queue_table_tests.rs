@@ -125,6 +125,8 @@ struct Pane {
     typed: Mutex<Vec<Typed>>,
     /// The agent type the daemon's session records name (the gateway's `session_agent_type`).
     registry: Mutex<Option<String>>,
+    /// The gateway's look at the screen at each re-derivation: what it showed and since when.
+    look: Mutex<Option<(Screen, tokio::time::Instant)>>,
 }
 
 impl Pane {
@@ -276,10 +278,43 @@ impl SendDispatcher for Pane {
             delivery::PaneVerdict::Agent { .. }
         ) {
             delivery::Rederived::Held
-        } else if !self.transcript_known(&session_id) {
-            delivery::Rederived::Unreadable
         } else {
-            match *self.transcript.lock() {
+            let transcript = if self.transcript_known(&session_id) {
+                *self.transcript.lock()
+            } else {
+                Transcript::Unreadable
+            };
+            // No transcript: the screen decides, as the gateway does (6aa78e221). A busy reading
+            // or a revision that changed within the bound holds; an idle reading the same for a
+            // bound with no prompt is ready; a dialog or an unknown screen leaves nothing.
+            let screen = *self.screen.lock();
+            let now = tokio::time::Instant::now();
+            let since = {
+                let mut look = self.look.lock();
+                match *look {
+                    Some((seen, since)) if seen == screen => since,
+                    _ => {
+                        *look = Some((screen, now));
+                        now
+                    }
+                }
+            };
+            let quiet = now.duration_since(since) >= delivery::REDERIVE_BOUND;
+            let by_screen = match screen {
+                Screen::Idle if quiet => Transcript::Over,
+                Screen::Idle => Transcript::Open,
+                Screen::Streaming
+                | Screen::Tool
+                | Screen::Compacting
+                | Screen::Retrying
+                | Screen::Question
+                | Screen::Approval => Transcript::Open,
+                Screen::Trust | Screen::Login | Screen::Update | Screen::Unknown => {
+                    Transcript::Unreadable
+                }
+            };
+            let judged_by = if transcript == Transcript::Unreadable { by_screen } else { transcript };
+            match judged_by {
                 Transcript::Unreadable => delivery::Rederived::Unreadable,
                 Transcript::Open => delivery::Rederived::Held,
                 Transcript::Over => {
@@ -339,6 +374,7 @@ impl Rig {
             observer: Mutex::new(Observer::PromptsOnly),
             typed: Mutex::new(Vec::new()),
             registry: Mutex::new(Some("maho".into())),
+            look: Mutex::new(None),
         });
         // A running agent has named its conversation; rows that lose it say so.
         bus.set_provider_session_id(PANE, Some("conv-1"));
@@ -457,12 +493,7 @@ enum Want {
     Held(&'static [QueueReason]),
     /// Not typed; the row failed with this code.
     Failed(&'static str),
-    /// Not typed: by the bound the row waits naming a reason, and by the turn deadline it fails.
-    HeldThenFailed,
 }
-
-/// The hub's turn deadline: the longest any hold may last before the row fails with its reason.
-const DEADLINE: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone, Copy)]
 enum Case {
@@ -488,6 +519,7 @@ enum Case {
     ReloadSilentUnknownScreenUnreadableTranscript,
     SlashCommandByHandConversationLost,
     LongTurnTranscriptUnreadable { screen_busy: bool },
+    StaticBusyScreen,
     AnswerThenReporterSilent,
     IdentityNamedLate,
     IdentityNeverNamed,
@@ -618,7 +650,7 @@ async fn play(rig: &Rig, case: Case) -> Want {
             rig.unreported("maho");
             pane.show(Screen::Unknown);
             rig.submit("next").await;
-            Want::HeldThenFailed
+            Want::Failed(delivery::SCREEN_UNRECOGNIZED)
         }
         // sps-fix3 live run 4 (ebb6782e4, 7 min): a /reload typed by hand into the idle pane; the
         // reloaded agent has not named its conversation to the bus, its reporter is silent, and the
@@ -636,7 +668,7 @@ async fn play(rig: &Rig, case: Case) -> Want {
             rig.unreported("claude");
             pane.show(screen);
             rig.submit("next").await;
-            Want::HeldThenFailed
+            Want::Failed(delivery::SCREEN_UNRECOGNIZED)
         }
         // A question or approval is open: never typed into.
         Case::PromptOpen(screen) => {
@@ -696,7 +728,7 @@ async fn play(rig: &Rig, case: Case) -> Want {
             *pane.transcript.lock() = Transcript::Unreadable;
             pane.show(Screen::Unknown);
             rig.submit("next").await;
-            Want::HeldThenFailed
+            Want::Failed(delivery::SCREEN_UNRECOGNIZED)
         }
         // A turn runs ten minutes with its transcript unreadable, shown by the screen streaming
         // (silent reporter) or by a fresh working report (screen unknown), then ends: the row
@@ -731,6 +763,27 @@ async fn play(rig: &Rig, case: Case) -> Want {
                 pane.provider(AgentControlState::Idle);
             }
             *pane.transcript.lock() = Transcript::Unreadable;
+            Want::Typed
+        }
+        // A turn whose streaming screen does not change for five minutes, with no transcript and
+        // a silent reporter: a busy screen holds even when it stays the same. Typed once after it
+        // reads idle, never earlier.
+        Case::StaticBusyScreen => {
+            rig.typed_and_taken("before").await;
+            pane.reporter.store(false, SeqCst);
+            *pane.transcript.lock() = Transcript::Unreadable;
+            pane.show(Screen::Streaming);
+            rig.submit("next").await;
+            for minute in 1..=5 {
+                pass(Duration::from_secs(60)).await;
+                let status = rig.status("next");
+                rig.expect(
+                    rig.typed("next").is_empty()
+                        && matches!(status, SendStatus::Queued { reason: QueueReason::AgentBusy }),
+                    &format!("minute {minute} of a static busy screen: row {status:?}"),
+                );
+            }
+            pane.show(Screen::Idle);
             Want::Typed
         }
         // The question was answered with keys (the hub's "<row>-answer"), the turn went on and
@@ -801,12 +854,6 @@ fn verdict(rig: &Rig, want: Want) -> Option<String> {
             SendStatus::Queued { reason } if typed == 0 && reasons.contains(&reason) => {}
             other => problems.push(format!("want held {reasons:?}: typed {typed}x, row {other:?}")),
         },
-        Want::HeldThenFailed => match &status {
-            SendStatus::Failed { .. } if typed == 0 => {}
-            other => problems.push(format!(
-                "not failed by the deadline: typed {typed}x, row {other:?}"
-            )),
-        },
         Want::Failed(code) => match &status {
             SendStatus::Failed { code: got, .. } if typed == 0 && got == code => {}
             other => problems.push(format!("want failed {code}: typed {typed}x, row {other:?}")),
@@ -820,15 +867,6 @@ async fn run_case(case: Case) -> Option<String> {
     let want = play(&rig, case).await;
     pass(BOUND).await;
     settle().await;
-    if matches!(want, Want::HeldThenFailed) {
-        let status = rig.status("next");
-        rig.expect(
-            rig.typed("next").is_empty() && matches!(status, SendStatus::Queued { .. }),
-            &format!("by the bound the row must wait naming its reason: {status:?}"),
-        );
-        pass(DEADLINE).await;
-        settle().await;
-    }
     verdict(&rig, want).map(|problem| format!("{case:?}: {problem}"))
 }
 
@@ -862,6 +900,7 @@ const TABLE: &[Case] = &[
     Case::SlashCommandByHandConversationLost,
     Case::LongTurnTranscriptUnreadable { screen_busy: true },
     Case::LongTurnTranscriptUnreadable { screen_busy: false },
+    Case::StaticBusyScreen,
     Case::AnswerThenReporterSilent,
     Case::IdentityNamedLate,
     Case::IdentityNeverNamed,
@@ -959,8 +998,8 @@ async fn play_state(rig: &Rig, evidence: Evidence, shown: Shown, reporter: Repor
 /// The coordinator's ruling for every state, judged by the bound after the state played:
 /// - the screen reads idle: the screen wins, typed once;
 /// - the screen reads busy: held AGENT_BUSY; once the turn ends, typed once within a bound;
-/// - the screen is unknown with no readable transcript and no fresh report: held naming its
-///   reason, failed by the turn deadline, never typed;
+/// - the screen is unknown with no readable transcript and no fresh report: failed
+///   SCREEN_UNRECOGNIZED by the bound, never typed;
 /// - the screen is unknown with a readable transcript or a fresh report: typed once or failed.
 async fn judge_state(rig: &Rig, evidence: Evidence, shown: Shown, reporter: Reporter) -> Vec<String> {
     let pane = &rig.pane;
@@ -1004,20 +1043,13 @@ async fn judge_state(rig: &Rig, evidence: Evidence, shown: Shown, reporter: Repo
                 other => problems.push(format!("neither typed nor failed: {other:?}")),
             }
         }
-        Shown::Unknown => {
-            let status = rig.status("next");
-            if typed(rig) != 0 || !matches!(status, SendStatus::Queued { .. }) {
-                problems.push(format!("unknown screen: must wait naming its reason: {status:?}"));
-            }
-            pass(DEADLINE).await;
-            settle().await;
-            if typed(rig) != 0 || !matches!(rig.status("next"), SendStatus::Failed { .. }) {
-                problems.push(format!(
-                    "unknown screen: not failed by the deadline: {:?}",
-                    rig.status("next")
-                ));
-            }
-        }
+        Shown::Unknown => match rig.status("next") {
+            SendStatus::Failed { code, .. }
+                if typed(rig) == 0 && code == delivery::SCREEN_UNRECOGNIZED => {}
+            other => problems.push(format!(
+                "unknown screen: not failed SCREEN_UNRECOGNIZED by the bound: {other:?}"
+            )),
+        },
     }
     problems
 }
