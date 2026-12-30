@@ -1028,6 +1028,7 @@ pub fn read_conversation(
                     }
                     _ => {}
                 }
+                None
             } else if before.is_none()
                 && cached.can_incremental_append(&identity)
                 && (cached.has_all_messages || limit <= cached.window_capacity)
