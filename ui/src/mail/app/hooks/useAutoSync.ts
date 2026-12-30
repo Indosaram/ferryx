@@ -107,39 +107,43 @@ export function useAutoSync(options: UseAutoSyncOptions) {
 
     const setup = async () => {
       const o = () => optionsRef.current;
-      if (o().onNewEmails && !(await add<NewEmailsPayload>("new-emails", (p) => o().onNewEmails?.(p.account_id, p.message_ids)))) return;
-      if (o().onSyncStarted && !(await add<unknown>("sync-started", (p) => o().onSyncStarted?.(accountOf(p))))) return;
-      if (o().onSyncCompleted && !(await add<unknown>("sync-completed", (p) => o().onSyncCompleted?.(accountOf(p))))) return;
-      if (o().onSyncError && !(await add<SyncErrorPayload>("sync-error", (p) => o().onSyncError?.(normalizeSyncErrorPayload(p))))) return;
-      if (
-        o().onConnectionError &&
-        !(await add<{ account_id: string; error: string; error_type: string }>("connection-error", (p) =>
+      const subscriptions: Array<Promise<boolean>> = [];
+      const register = <T,>(name: string, onEvent: (payload: T) => void) => {
+        subscriptions.push(add<T>(name, onEvent).catch(() => false));
+      };
+
+      if (o().onNewEmails) register<NewEmailsPayload>("new-emails", (p) => o().onNewEmails?.(p.account_id, p.message_ids));
+      if (o().onSyncStarted) register<unknown>("sync-started", (p) => o().onSyncStarted?.(accountOf(p)));
+      if (o().onSyncCompleted) register<unknown>("sync-completed", (p) => o().onSyncCompleted?.(accountOf(p)));
+      if (o().onSyncError) register<SyncErrorPayload>("sync-error", (p) => o().onSyncError?.(normalizeSyncErrorPayload(p)));
+      if (o().onConnectionError) {
+        register<{ account_id: string; error: string; error_type: string }>("connection-error", (p) =>
           o().onConnectionError?.(p.account_id, p.error, p.error_type),
-        ))
-      ) return;
-      if (!(await add<string[]>("snooze-triggered", (p) => o().onSnoozeTriggered?.(p)))) return;
-      if (!(await add<Array<[string, string]>>("reminder-triggered", (p) => o().onReminderTriggered?.(p)))) return;
-      if (!(await add<string>("send-later-sent", (p) => o().onSendLaterSent?.(p)))) return;
-      if (!(await add<{ id: string; error: string }>("send-later-failed", (p) => o().onSendLaterFailed?.(p)))) return;
-      if (!(await add<ScheduledItemEvent>("send-later-uncertain", (p) => o().onSendLaterUncertain?.(p)))) return;
-      for (const [name, kind] of AGENT_SEND_EVENTS) {
-        if (!(await add<ScheduledItemEvent>(name, (p) => o().onAgentSendEvent?.(kind, p)))) return;
+        );
       }
-      if (!(await add<MutationFailedEvent>("mutation-failed", (p) => o().onMutationFailed?.(p)))) return;
+      register<string[]>("snooze-triggered", (p) => o().onSnoozeTriggered?.(p));
+      register<Array<[string, string]>>("reminder-triggered", (p) => o().onReminderTriggered?.(p));
+      register<string>("send-later-sent", (p) => o().onSendLaterSent?.(p));
+      register<{ id: string; error: string }>("send-later-failed", (p) => o().onSendLaterFailed?.(p));
+      register<ScheduledItemEvent>("send-later-uncertain", (p) => o().onSendLaterUncertain?.(p));
+      for (const [name, kind] of AGENT_SEND_EVENTS) {
+        register<ScheduledItemEvent>(name, (p) => o().onAgentSendEvent?.(kind, p));
+      }
+      register<MutationFailedEvent>("mutation-failed", (p) => o().onMutationFailed?.(p));
       if (o().onBackfillEvent) {
         for (const state of ["started", "progress", "completed", "error"] as const) {
-          if (
-            !(await add<BackfillProgressEvent>(`backfill-${state}`, (p) =>
-              o().onBackfillEvent?.({ ...p, state }),
-            ))
-          ) return;
+          register<BackfillProgressEvent>(`backfill-${state}`, (p) =>
+            o().onBackfillEvent?.({ ...p, state }),
+          );
         }
       }
       if (o().onOutboxEvent) {
         for (const kind of ["queued", "flushed", "failed"] as const) {
-          if (!(await add<OutboxStatusEvent>(`outbox-${kind}`, (p) => o().onOutboxEvent?.(kind, p)))) return;
+          register<OutboxStatusEvent>(`outbox-${kind}`, (p) => o().onOutboxEvent?.(kind, p));
         }
       }
+
+      await Promise.all(subscriptions);
     };
 
     void setup();

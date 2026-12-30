@@ -32,8 +32,15 @@ export type MailUpdateAction =
 
 export interface MailUpdatedPayload {
   emailId: string;
+  /** Present when a bulk operation updates multiple emails in one cross-window event. */
+  emailIds?: string[];
   action: MailUpdateAction;
   sourceLabel: string;
+}
+
+export function mailUpdatedIncludes(payload: MailUpdatedPayload, emailId: string): boolean {
+  if (payload.emailId === emailId) return true;
+  return Array.isArray(payload.emailIds) && payload.emailIds.includes(emailId);
 }
 
 export interface MailRollbackPayload {
@@ -85,6 +92,37 @@ interface PopoutMessage {
   payload: unknown;
 }
 
+let cachedEmitChannel: { ctor: typeof BroadcastChannel; channel: BroadcastChannel } | null = null;
+
+function getSharedEmitChannel(): BroadcastChannel | null {
+  if (typeof BroadcastChannel === "undefined") return null;
+  if (cachedEmitChannel && cachedEmitChannel.ctor === BroadcastChannel) {
+    return cachedEmitChannel.channel;
+  }
+  if (cachedEmitChannel) {
+    try {
+      cachedEmitChannel.channel.close();
+    } catch {
+      // Ignore close errors on stale/mocked channels.
+    }
+    cachedEmitChannel = null;
+  }
+  const channel = new BroadcastChannel(POPOUT_CHANNEL_NAME);
+  cachedEmitChannel = { ctor: BroadcastChannel, channel };
+  return channel;
+}
+
+/** Closes the lazily cached web BroadcastChannel (used on page unload and in test teardown). */
+export function resetPopoutEmitChannel(): void {
+  if (!cachedEmitChannel) return;
+  try {
+    cachedEmitChannel.channel.close();
+  } catch {
+    // Ignore close errors.
+  }
+  cachedEmitChannel = null;
+}
+
 function popoutEmit(event: string, payload: unknown): void {
   if (isDesktopRuntime()) {
     const tauriEvent =
@@ -96,10 +134,17 @@ function popoutEmit(event: string, payload: unknown): void {
     void emitTauri(tauriEvent, payload).catch(() => undefined);
     return;
   }
-  if (typeof BroadcastChannel === "undefined") return;
-  const channel = new BroadcastChannel(POPOUT_CHANNEL_NAME);
-  channel.postMessage({ event, payload } satisfies PopoutMessage);
-  channel.close();
+  const channel = getSharedEmitChannel();
+  if (!channel) return;
+  const message: PopoutMessage = { event, payload };
+  try {
+    channel.postMessage(message);
+  } catch {
+    // Channel may have been closed externally; recreate once and retry.
+    resetPopoutEmitChannel();
+    const fresh = getSharedEmitChannel();
+    fresh?.postMessage(message);
+  }
 }
 
 function popoutListen(
@@ -234,6 +279,33 @@ export async function emitMailUpdated(
 ): Promise<void> {
   const payload: MailUpdatedPayload = {
     emailId,
+    action,
+    sourceLabel: getWindowLabel(),
+  };
+  popoutEmit("mail-updated", payload);
+}
+
+/**
+ * Emits a single batched cross-window mail update event for bulk operations instead of
+ * firing N separate Tauri IPC or BroadcastChannel messages.
+ */
+export async function emitMailUpdatedBatch(
+  emailIds: readonly string[],
+  action: MailUpdateAction,
+): Promise<void> {
+  if (emailIds.length === 0) return;
+  if (emailIds.length === 1) {
+    const payload: MailUpdatedPayload = {
+      emailId: emailIds[0],
+      action,
+      sourceLabel: getWindowLabel(),
+    };
+    popoutEmit("mail-updated", payload);
+    return;
+  }
+  const payload: MailUpdatedPayload = {
+    emailId: emailIds[0],
+    emailIds: [...emailIds],
     action,
     sourceLabel: getWindowLabel(),
   };

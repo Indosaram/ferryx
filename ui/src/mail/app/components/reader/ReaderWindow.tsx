@@ -17,6 +17,7 @@ import { EmailDetailSkeleton } from "../ui/Skeleton";
 import { formatRelativeDate } from "../ui/utils";
 import {
   useMailUpdatedListener,
+  mailUpdatedIncludes,
   usePopoutWindow,
   emitMailUpdated,
   closeSelf,
@@ -99,7 +100,7 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
   }, [fetchEmail]);
 
   useMailUpdatedListener((payload) => {
-    if (payload.emailId === emailId) {
+    if (mailUpdatedIncludes(payload, emailId)) {
       void fetchEmail(true);
     }
   });

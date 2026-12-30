@@ -130,10 +130,16 @@ export const mailSettingsHandler = {
   mailReorderRules: (accountId: string, ruleIdsJson: string) => okOnly("ReorderMailRules", [accountId, ruleIdsJson]),
 
   mailGetCalendarPrefs: async (): Promise<Result> => {
+    const entries = Object.entries(CALENDAR_PREF_KEYS) as [keyof typeof CALENDAR_PREF_KEYS, string][];
+    const reads = await Promise.all(
+      entries.map(async ([field, key]) => {
+        const read = await callMail("GetAppSetting", [key]);
+        const value = read.ok ? decodeAppSetting(read.resultJson) : null;
+        return [field, value] as const;
+      }),
+    );
     const rows: Partial<Record<keyof typeof CALENDAR_PREF_KEYS, string>> = {};
-    for (const [field, key] of Object.entries(CALENDAR_PREF_KEYS) as [keyof typeof CALENDAR_PREF_KEYS, string][]) {
-      const read = await callMail("GetAppSetting", [key]);
-      const value = read.ok ? decodeAppSetting(read.resultJson) : null;
+    for (const [field, value] of reads) {
       if (value !== null) rows[field] = value;
     }
     return { ok: true, resultJson: JSON.stringify(calendarPrefs(rows)) };
@@ -145,13 +151,14 @@ export const mailSettingsHandler = {
     } catch {
       return { ok: false };
     }
+    const writes: Array<Promise<Result>> = [];
     for (const [field, key] of Object.entries(CALENDAR_PREF_KEYS)) {
       const value = prefs[field];
       if (value === undefined) continue;
-      const written = await callMail("SetAppSetting", [key, String(value)]);
-      if (!written.ok) return { ok: false };
+      writes.push(callMail("SetAppSetting", [key, String(value)]));
     }
-    return { ok: true };
+    const results = await Promise.all(writes);
+    return { ok: results.every((written) => written.ok) };
   },
   mailListAccountCalendars: (accountId: string): Promise<Result> => callMail("ListAccountCalendars", [accountId]),
   mailSetCalendarVisibility: (calendarRowId: string, visible: boolean) =>

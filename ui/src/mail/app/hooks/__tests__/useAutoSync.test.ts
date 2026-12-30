@@ -184,4 +184,48 @@ describe("useAutoSync", () => {
       expect(unlisten).toHaveBeenCalledTimes(1);
     }
   });
+
+  it("subscribes listeners in parallel, isolates failures, and cleans up mid-flight unmounts", async () => {
+    const { listen } = await import("../../events");
+    const pending: Array<{ event: string; resolve: (fn: () => void) => void; unlisten: ReturnType<typeof vi.fn<() => void>> }> = [];
+
+    vi.mocked(listen).mockImplementation((event: string) => {
+      if (event === "send-later-sent") {
+        return Promise.reject(new Error("transient listen error"));
+      }
+      const unlisten = vi.fn<() => void>();
+      return new Promise<() => void>((resolve) => {
+        pending.push({ event, resolve, unlisten });
+      });
+    });
+
+    const { unmount } = renderHook(() =>
+      useAutoSync({
+        onNewEmails: vi.fn(),
+        onSyncStarted: vi.fn(),
+        onSyncCompleted: vi.fn(),
+        onSyncError: vi.fn(),
+      }),
+    );
+
+    // All 14 listen() calls are initiated concurrently before any single promise resolves (1 rejected + 13 pending)
+    expect(listen).toHaveBeenCalledTimes(14);
+    expect(pending).toHaveLength(13);
+
+    // Unmount while all subscriptions are still in flight
+    unmount();
+
+    for (const item of pending) {
+      item.resolve(item.unlisten);
+    }
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Every resolved listener must be immediately unlistened with zero leaks
+    for (const item of pending) {
+      expect(item.unlisten).toHaveBeenCalledTimes(1);
+    }
+  });
 });

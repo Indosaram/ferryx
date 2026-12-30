@@ -6,9 +6,37 @@ import type { CalendarEvent, GoogleCalendarEntry, CalendarCategory, AccountSumma
 import { useToast } from "../components/ui/Toast";
 import { useMailToasterId } from "../pane_scope";
 import { useTranslation } from "react-i18next";
-import * as chrono from "chrono-node";
 import { listen } from "../events";
 import { mailIntlLocale } from "../components/ui/utils";
+
+type ChronoModule = typeof import("chrono-node");
+let chronoModulePromise: Promise<ChronoModule> | null = null;
+
+function loadChrono(): Promise<ChronoModule> {
+  if (!chronoModulePromise) {
+    chronoModulePromise = import("chrono-node").catch((err) => {
+      chronoModulePromise = null;
+      throw err;
+    });
+  }
+  return chronoModulePromise;
+}
+
+function compareDtstart(a: CalendarEvent, b: CalendarEvent): number {
+  return a.dtstart < b.dtstart ? -1 : a.dtstart > b.dtstart ? 1 : 0;
+}
+
+/** Merges restored events back into the list in O(N + S) without duplicate entries. */
+export function mergeRestoredCalendarEvents(
+  prev: CalendarEvent[],
+  removed: readonly CalendarEvent[],
+): CalendarEvent[] {
+  if (removed.length === 0) return prev;
+  const existingIds = new Set(prev.map((e) => e.id));
+  const missing = removed.filter((r) => !existingIds.has(r.id));
+  if (missing.length === 0) return prev;
+  return [...prev, ...missing].sort(compareDtstart);
+}
 
 interface UseCalendarClientProps {
   accountId: string;
@@ -131,16 +159,16 @@ export function useCalendarClient({
 
   const loadPreferences = useCallback(async () => {
     try {
-      const hw = await api.getAppSetting("calendar.hide_weekends");
+      const [hw, ws, whs, whe] = await Promise.all([
+        api.getAppSetting("calendar.hide_weekends"),
+        api.getAppSetting("calendar.week_start"),
+        api.getAppSetting("calendar.working_hours_start"),
+        api.getAppSetting("calendar.working_hours_end"),
+      ]);
       setHideWeekends(hw === "true");
-      
-      const ws = await api.getAppSetting("calendar.week_start");
       setWeekStart(ws || "0");
       localStorage.setItem(MAIL_CALENDAR_WEEK_START_STORAGE_KEY, ws || "0");
-
-      const whs = await api.getAppSetting("calendar.working_hours_start");
       if (whs) setWorkingHoursStart(whs);
-      const whe = await api.getAppSetting("calendar.working_hours_end");
       if (whe) setWorkingHoursEnd(whe);
     } catch (err) {
       console.error("Failed to load calendar preferences", err);
@@ -240,11 +268,7 @@ export function useCalendarClient({
       : [eventToDelete];
     const removedIds = new Set(removed.map(e => e.id));
     const restoreRemoved = () => {
-      setEvents(prev => {
-        const missing = removed.filter(r => !prev.some(e => e.id === r.id));
-        if (missing.length === 0) return prev;
-        return [...prev, ...missing].sort((a, b) => a.dtstart.localeCompare(b.dtstart));
-      });
+      setEvents(prev => mergeRestoredCalendarEvents(prev, removed));
     };
 
     setEvents(prev => prev.filter(e => !removedIds.has(e.id)));
@@ -304,7 +328,8 @@ export function useCalendarClient({
 
   const handleDeleteSelectedEvents = useCallback(() => {
     if (selectedEventIds.length === 0) return;
-    const eventsToDelete = events.filter(e => selectedEventIds.includes(e.id));
+    const selectedIdSet = new Set(selectedEventIds);
+    const eventsToDelete = events.filter(e => selectedIdSet.has(e.id));
     if (eventsToDelete.length === 0) return;
 
     // Clear cache
@@ -313,7 +338,7 @@ export function useCalendarClient({
     const ids = [...selectedEventIds];
     setSelectedEventIds([]);
 
-    setEvents(prev => prev.filter(e => !ids.includes(e.id)));
+    setEvents(prev => prev.filter(e => !selectedIdSet.has(e.id)));
 
     const timeoutId = setTimeout(async () => {
       try {
@@ -328,10 +353,7 @@ export function useCalendarClient({
         void reloadEvents();
       } catch (err) {
         toast("error", err instanceof Error ? err.message : String(err));
-        setEvents(prev => {
-          const toAdd = eventsToDelete.filter(e => !prev.some(x => x.id === e.id));
-          return [...prev, ...toAdd].sort((a, b) => a.dtstart.localeCompare(b.dtstart));
-        });
+        setEvents(prev => mergeRestoredCalendarEvents(prev, eventsToDelete));
       } finally {
         setLoading(false);
       }
@@ -351,10 +373,7 @@ export function useCalendarClient({
         label: t("common.undo"),
         onClick: () => {
           clearTimeout(timeoutId);
-          setEvents(prev => {
-            const toAdd = eventsToDelete.filter(e => !prev.some(x => x.id === e.id));
-            return [...prev, ...toAdd].sort((a, b) => a.dtstart.localeCompare(b.dtstart));
-          });
+          setEvents(prev => mergeRestoredCalendarEvents(prev, eventsToDelete));
           setPendingDeletions(prev => {
             const next = { ...prev };
             ids.forEach(id => delete next[id]);
@@ -368,8 +387,9 @@ export function useCalendarClient({
 
   const [quickAddPreview, setQuickAddPreview] = useState<any>(null);
 
-  const parseQuickAdd = useCallback((text: string) => {
+  const parseQuickAdd = useCallback(async (text: string) => {
     if (!text.trim()) return null;
+    const chrono = await loadChrono();
     const chronoAny: any = chrono;
     let parsed = chronoAny.ko ? chronoAny.ko.parse(text) : [];
     if (parsed.length === 0) {
@@ -430,21 +450,31 @@ export function useCalendarClient({
       setQuickAddPreview(null);
       return;
     }
+    let cancelled = false;
     const timer = setTimeout(() => {
-      const parsed = parseQuickAdd(quickAddText);
-      if (parsed) {
-        setQuickAddPreview({
-          summary: parsed.summary,
-          start: formatSlotLabel(parsed.start.getTime()),
-          end: formatSlotLabel(parsed.end.getTime()),
-          location: parsed.location,
-          isAssumed: parsed.isAssumed,
+      void parseQuickAdd(quickAddText)
+        .then((parsed) => {
+          if (cancelled) return;
+          if (parsed) {
+            setQuickAddPreview({
+              summary: parsed.summary,
+              start: formatSlotLabel(parsed.start.getTime()),
+              end: formatSlotLabel(parsed.end.getTime()),
+              location: parsed.location,
+              isAssumed: parsed.isAssumed,
+            });
+          } else {
+            setQuickAddPreview(null);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setQuickAddPreview(null);
         });
-      } else {
-        setQuickAddPreview(null);
-      }
     }, 200);
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [quickAddText, parseQuickAdd]);
 
   const handleQuickAdd = async (e: React.FormEvent) => {
@@ -452,7 +482,7 @@ export function useCalendarClient({
     if (!quickAddText.trim() || !effectiveAccountId) return;
 
     try {
-      const parsed = parseQuickAdd(quickAddText);
+      const parsed = await parseQuickAdd(quickAddText);
       if (!parsed) {
         toast("warning", "Couldn't parse exact time, opening full form");
         if (onCreateEvent) {

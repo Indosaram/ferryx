@@ -74,6 +74,7 @@ import { useTrayBadge } from "./hooks/useTrayBadge";
 import { useNetworkStatus } from "./hooks/useNetworkStatus";
 import {
   emitMailUpdated,
+  emitMailUpdatedBatch,
   useMailUpdatedListener,
   isPopout,
   getPopoutType,
@@ -564,6 +565,14 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
       folder.account_id === (selectedEmail?.account_id ?? mail.selectedAccountId)),
     [mail.folders, selectedEmail, mail.selectedAccountId]
   );
+  const archiveFolders = useMemo(
+    () => mail.folders.filter((folder) => folder.folder_type === "Archive"),
+    [mail.folders],
+  );
+  const spamFolders = useMemo(
+    () => mail.folders.filter((folder) => folder.folder_type === "Spam"),
+    [mail.folders],
+  );
   const composeOpen = showCompose;
   const modalsOpen = useMemo(
     () => composeOpen || showAddAccount || showCheatsheet || showCommandPalette,
@@ -878,7 +887,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     const source = pinMailApi(api);
     const commit = async () => {
       await deleteOrConfirmPermanent(source, ids, confirmNoTrashDelete);
-      for (const id of ids) void emitMailUpdated(id, "delete");
+      void emitMailUpdatedBatch(ids, "delete");
     };
     const fromTrash = emails.some((email) =>
       mail.folders.find((folder) => folder.id === email.folder_id)?.folder_type === "Trash");
@@ -1315,7 +1324,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
         if (committed.has(targetFolderId)) continue;
         await source.batchMove({ email_ids: [...ids], target_folder_id: targetFolderId });
         committed.add(targetFolderId);
-        for (const id of ids) void emitMailUpdated(id, "move");
+        void emitMailUpdatedBatch(ids, "move");
       }
     }, "app.failedToMoveEmail", onRestore, successMessage);
   };
@@ -2087,8 +2096,8 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
                 accountId={mail.selectedAccountId ?? undefined}
                 folderId={mail.selectedFolderId ?? undefined}
                 archiveFolderId={archiveFolder?.id}
-                archiveFolders={mail.folders.filter(folder => folder.folder_type === "Archive")}
-                spamFolders={mail.folders.filter(folder => folder.folder_type === "Spam")}
+                archiveFolders={archiveFolders}
+                spamFolders={spamFolders}
                 searchRequest={searchRequest}
                 onEmailsRemoved={handleEmailsRemoved}
                 onArchiveEmail={handleListArchive}

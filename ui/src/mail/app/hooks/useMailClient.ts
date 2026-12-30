@@ -209,20 +209,21 @@ export function useMailClient(onError?: (message: string) => void) {
     const generation = ++folderLoadGenerationRef.current;
     try {
       setError(null);
-      const results: AccountFolders[] = [];
-
-      for (const account of accounts) {
-        try {
-          const listResult = await api.listFolders(account.id);
-          const folders = Array.isArray(listResult) ? listResult : [];
-          results.push({ account, folders });
-        } catch (err) {
-          if (generation === folderLoadGenerationRef.current) {
-            reportError(i18next.t("app.errors.loadFoldersFor", { email: account.email }), err);
+      // Accounts load independently, so they run together while preserving account order and per-account error isolation.
+      const results: AccountFolders[] = await Promise.all(
+        accounts.map(async (account): Promise<AccountFolders> => {
+          try {
+            const listResult = await api.listFolders(account.id);
+            const folders = Array.isArray(listResult) ? listResult : [];
+            return { account, folders };
+          } catch (err) {
+            if (generation === folderLoadGenerationRef.current) {
+              reportError(i18next.t("app.errors.loadFoldersFor", { email: account.email }), err);
+            }
+            return { account, folders: [] };
           }
-          results.push({ account, folders: [] });
-        }
-      }
+        }),
+      );
 
       if (generation !== folderLoadGenerationRef.current) return;
       setAccountFolders(results);
