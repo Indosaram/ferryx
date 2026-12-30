@@ -14,12 +14,13 @@ use thiserror::Error;
 pub const DIRECT_ALPN: &[u8] = b"ferryx-direct-v1";
 pub const DIRECT_DATAGRAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 pub const DIRECT_MAX_CONCURRENT_BIDI_STREAMS: u32 = 256;
-/// Per-stream QUIC receive window (32 MiB) to keep high-BDP WAN links saturated.
-pub const DIRECT_STREAM_RECEIVE_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
-/// Connection-level QUIC receive window (64 MiB).
-pub const DIRECT_CONNECTION_RECEIVE_WINDOW_BYTES: u32 = 64 * 1024 * 1024;
-/// Connection-level QUIC send window (64 MiB).
-pub const DIRECT_SEND_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+/// Per-stream QUIC receive window (8 MiB, 6.4x Quinn default) to saturate high-BDP WAN links
+/// without overwhelming small OS UDP receive buffers (`rmem_max`) under burst loss.
+pub const DIRECT_STREAM_RECEIVE_WINDOW_BYTES: u32 = 8 * 1024 * 1024;
+/// Connection-level QUIC receive window (32 MiB).
+pub const DIRECT_CONNECTION_RECEIVE_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
+/// Connection-level QUIC send window (16 MiB).
+pub const DIRECT_SEND_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
 
 /// How often [`spawn_liveness_watch`] sends its probe.
 const LIVENESS_PROBE_INTERVAL: Duration = Duration::from_millis(500);
@@ -496,9 +497,9 @@ mod liveness_tests {
 
     #[test]
     fn transport_config_sets_high_bdp_windows_and_udp_buffers_succeed() {
-        assert_eq!(DIRECT_STREAM_RECEIVE_WINDOW_BYTES, 32 * 1024 * 1024);
-        assert_eq!(DIRECT_CONNECTION_RECEIVE_WINDOW_BYTES, 64 * 1024 * 1024);
-        assert_eq!(DIRECT_SEND_WINDOW_BYTES, 64 * 1024 * 1024);
+        assert_eq!(DIRECT_STREAM_RECEIVE_WINDOW_BYTES, 8 * 1024 * 1024);
+        assert_eq!(DIRECT_CONNECTION_RECEIVE_WINDOW_BYTES, 32 * 1024 * 1024);
+        assert_eq!(DIRECT_SEND_WINDOW_BYTES, 16 * 1024 * 1024);
         let config = make_transport_config().expect("transport config builds cleanly");
         assert!(Arc::strong_count(&config) == 1);
 
