@@ -50,6 +50,7 @@ import { AuthExpiredBanner } from "./components/common/AuthExpiredBanner";
 import { OutgoingQueuePanel } from "./components/common/OutgoingQueuePanel";
 import { ScheduledSendPrompt } from "./components/common/ScheduledSendPrompt";
 import { ScheduleHandoffPanel } from "./components/common/ScheduleHandoffPanel";
+import { ComposeModal } from "./components/compose/ComposeModal";
 
 import { AddAccountModal } from "./components/account/AddAccountModal";
 import type { ReplyContext, EmailSummary, ComposeEmailRequest, SmartCategory, CalendarEvent, ComposeAttachment, ComposeStateSnapshot, SendRequestedOptions } from "./types";
@@ -89,10 +90,8 @@ import { LiveRegion } from "./components/common/LiveRegion";
 import { CommandPalette } from "./components/ui/CommandPalette";
 
 // Heavy deferrable Mail modules loaded on demand via React.lazy so opening the
-// inbox does not eagerly parse compose, calendar, popout, or tour bundles.
-const ComposeModal = lazy(() =>
-  import("./components/compose/ComposeModal").then((m) => ({ default: m.ComposeModal })),
-);
+// inbox does not eagerly parse calendar, popout, or tour bundles.
+// ComposeModal stays statically imported so compose recovery/undo handlers bind synchronously.
 const ComposeWindow = lazy(() =>
   import("./components/compose/ComposeWindow").then((m) => ({ default: m.ComposeWindow })),
 );
