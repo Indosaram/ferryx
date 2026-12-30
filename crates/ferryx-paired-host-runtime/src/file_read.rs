@@ -248,6 +248,10 @@ pub fn admit_paired_cwd(
     Ok(cwd)
 }
 
+/// Maximum number of `FileRead` chunk RPCs kept in flight concurrently after chunk 0
+/// establishes the file's total length, version stamp, and chunk stride.
+const FILE_READ_PIPELINE_DEPTH: usize = 12;
+
 /// Pulls pages from `fetch(offset)` until eof and returns (resolved path, bytes). Every page
 /// must continue at the requested offset with a stable path and size within `max_bytes`.
 pub async fn read_all_chunks<F, Fut>(
@@ -258,36 +262,111 @@ where
     F: FnMut(u64) -> Fut,
     Fut: Future<Output = Result<m::FileReadResult, IpcError>>,
 {
-    let mut bytes = Vec::new();
-    let mut identity: Option<(String, u64, String)> = None;
+    use futures_util::stream::{self, StreamExt as _};
+
+    // Fetch page 0 first to validate the file size limit and discover the host's chunk stride.
+    let first = fetch(0).await?;
+    if first.offset != 0 {
+        return Err(invalid_response("paired host answered a different offset"));
+    }
+    ferryx_foundation::remote_file_cache::ensure_within_limit(
+        first.total_bytes as usize,
+        max_bytes,
+    )?;
+    let resolved_path = first.resolved_path;
+    let total = first.total_bytes;
+    let version = first.version;
+    let first_chunk = base64::engine::general_purpose::STANDARD
+        .decode(&first.data)
+        .map_err(|_| invalid_response("paired host sent invalid base64"))?;
+    if first_chunk.is_empty() && !first.eof {
+        return Err(invalid_response("paired host made no progress"));
+    }
+    if first_chunk.len() as u64 > total {
+        return Err(invalid_response(
+            "paired host sent more bytes than the file holds",
+        ));
+    }
+    if first.eof {
+        if first_chunk.len() as u64 != total {
+            return Err(invalid_response("paired file ended before its stated size"));
+        }
+        return Ok((resolved_path, first_chunk));
+    }
+
+    let stride = first_chunk.len() as u64;
+    let mut bytes = Vec::with_capacity(total as usize);
+    bytes.extend_from_slice(&first_chunk);
+
+    // Pipeline remaining offsets in order up to `FILE_READ_PIPELINE_DEPTH` concurrent requests.
+    let mut next_offset = bytes.len() as u64;
+    let mut offsets = Vec::new();
+    while next_offset < total {
+        offsets.push(next_offset);
+        next_offset = next_offset.saturating_add(stride);
+    }
+
+    {
+        let mut pipelined = stream::iter(offsets)
+            .map(|offset| {
+                let fut = fetch(offset);
+                async move { (offset, fut.await) }
+            })
+            .buffered(FILE_READ_PIPELINE_DEPTH);
+        while let Some((expected_offset, page_result)) = pipelined.next().await {
+            let page = page_result?;
+            if page.offset != expected_offset {
+                return Err(invalid_response("paired host answered a different offset"));
+            }
+            if page.resolved_path != resolved_path
+                || page.total_bytes != total
+                || page.version != version
+            {
+                return Err(invalid_response(
+                    "paired file changed while it was being read",
+                ));
+            }
+            let chunk = base64::engine::general_purpose::STANDARD
+                .decode(&page.data)
+                .map_err(|_| invalid_response("paired host sent invalid base64"))?;
+            if chunk.is_empty() && !page.eof {
+                return Err(invalid_response("paired host made no progress"));
+            }
+            bytes.extend_from_slice(&chunk);
+            if bytes.len() as u64 > total {
+                return Err(invalid_response(
+                    "paired host sent more bytes than the file holds",
+                ));
+            }
+            if page.eof {
+                if bytes.len() as u64 != total {
+                    return Err(invalid_response("paired file ended before its stated size"));
+                }
+                return Ok((resolved_path, bytes));
+            }
+            let expected_end = expected_offset.saturating_add(stride).min(total);
+            if bytes.len() as u64 != expected_end {
+                // A non-EOF page returned fewer bytes than the initial stride; drop the
+                // pre-scheduled pipeline and finish sequentially from the actual cursor.
+                break;
+            }
+        }
+    }
+
+    // Sequential fallback for variable-stride hosts or a final page that did not set `eof`.
     loop {
         let offset = bytes.len() as u64;
         let page = fetch(offset).await?;
         if page.offset != offset {
             return Err(invalid_response("paired host answered a different offset"));
         }
-        match &identity {
-            None => {
-                ferryx_foundation::remote_file_cache::ensure_within_limit(
-                    page.total_bytes as usize,
-                    max_bytes,
-                )?;
-                identity = Some((
-                    page.resolved_path.clone(),
-                    page.total_bytes,
-                    page.version.clone(),
-                ));
-            }
-            Some((path, total, version))
-                if *path != page.resolved_path
-                    || *total != page.total_bytes
-                    || *version != page.version =>
-            {
-                return Err(invalid_response(
-                    "paired file changed while it was being read",
-                ));
-            }
-            Some(_) => {}
+        if page.resolved_path != resolved_path
+            || page.total_bytes != total
+            || page.version != version
+        {
+            return Err(invalid_response(
+                "paired file changed while it was being read",
+            ));
         }
         let chunk = base64::engine::general_purpose::STANDARD
             .decode(&page.data)
@@ -296,7 +375,6 @@ where
             return Err(invalid_response("paired host made no progress"));
         }
         bytes.extend_from_slice(&chunk);
-        let total = identity.as_ref().map_or(0, |(_, t, _)| *t);
         if bytes.len() as u64 > total {
             return Err(invalid_response(
                 "paired host sent more bytes than the file holds",
@@ -306,8 +384,7 @@ where
             if bytes.len() as u64 != total {
                 return Err(invalid_response("paired file ended before its stated size"));
             }
-            let (path, _, _) = identity.expect("identity set on first page");
-            return Ok((path, bytes));
+            return Ok((resolved_path, bytes));
         }
     }
 }
@@ -1069,5 +1146,75 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    #[tokio::test]
+    async fn read_all_chunks_pipelines_multiple_requests_concurrently() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let chunk_size = 4usize;
+        let payload: Vec<u8> = (0..64u8).collect();
+        let total = payload.len() as u64;
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let payload = Arc::new(payload);
+
+        let (path, bytes) = read_all_chunks(
+            |offset| {
+                let in_flight = Arc::clone(&in_flight);
+                let max_in_flight = Arc::clone(&max_in_flight);
+                let payload = Arc::clone(&payload);
+                async move {
+                    let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(current, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    let start = offset as usize;
+                    let end = (start + chunk_size).min(payload.len());
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    Ok(page(
+                        "/h/pipelined.bin",
+                        total,
+                        offset,
+                        &payload[start..end],
+                        end == payload.len(),
+                    ))
+                }
+            },
+            1024,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(path, "/h/pipelined.bin");
+        assert_eq!(bytes, *payload);
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 4,
+            "expected pipelined concurrency >= 4, got {}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn read_all_chunks_falls_back_cleanly_on_variable_chunk_stride() {
+        let payload = b"0123456789abcdef";
+        let (path, bytes) = read_all_chunks(
+            |offset| async move {
+                // Page 0 returns 4 bytes, page at offset 4 returns only 2 bytes, then 4 bytes.
+                let len = if offset == 4 { 2 } else { 4 };
+                let start = offset as usize;
+                let end = (start + len).min(payload.len());
+                Ok(page(
+                    "/h/var.bin",
+                    payload.len() as u64,
+                    offset,
+                    &payload[start..end],
+                    end == payload.len(),
+                ))
+            },
+            1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(path, "/h/var.bin");
+        assert_eq!(bytes.as_slice(), payload.as_slice());
     }
 }
