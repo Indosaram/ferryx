@@ -321,7 +321,17 @@ export type BrowserStoreActions = {
     browserId: string,
     options?: { reason?: Exclude<BrowserArchiveReason, "cleared" | "remote-closed"> },
   ) => BrowserStoreResult<{ tab: BrowserStoreTab; archived: boolean }>;
+  /** Closes and archives multiple tabs in a single state commit and registry transaction. */
+  closeTabsBatch: (
+    browserIds: readonly string[],
+    options?: { reason?: Exclude<BrowserArchiveReason, "cleared" | "remote-closed"> },
+  ) => { closedIds: string[]; archivedCount: number };
   moveTab: (browserId: string, target: MoveTabTarget) => BrowserStoreResult<BrowserStoreTab>;
+  /** Creates/reuses pinned folders and moves grouped tabs in a single state commit and registry transaction. */
+  tidyTabsBatch: (
+    spaceId: string,
+    groups: ReadonlyArray<{ domain: string; browserIds: readonly string[] }>,
+  ) => { foldersCreated: BrowserFolder[]; moved: Array<{ browserId: string; folderId: string }> };
 
   createFolder: (input: CreateFolderInput) => BrowserStoreResult<BrowserFolder>;
   renameFolder: (folderId: string, name: string) => BrowserStoreResult<BrowserFolder>;
@@ -335,6 +345,8 @@ export type BrowserStoreActions = {
   /** Archives every Today tab of the Space. Returns how many tabs were archived. */
   clearToday: (spaceId?: string) => number;
   restoreFromArchive: (browserId: string) => BrowserStoreResult<BrowserStoreTab>;
+  /** Restores multiple archived tabs in a single state commit and registry transaction. */
+  restoreFromArchiveBatch: (browserIds: readonly string[]) => BrowserStoreTab[];
 
   touch: (browserId: string) => BrowserStoreResult<BrowserStoreTab>;
   openSplit: (spaceId?: string, browserId?: string) => string | null;
@@ -2062,6 +2074,95 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
       return success({ tab, archived });
     },
 
+    closeTabsBatch(browserIds, options) {
+      if (browserIds.length === 0) return { closedIds: [], archivedCount: 0 };
+      const prev = getState();
+      const reason = options?.reason ?? "closed";
+      const resolved: Array<{ tabKey: string; tab: BrowserStoreTab }> = [];
+      const removedIds = new Set<string>();
+      for (const browserId of browserIds) {
+        const tabKey = resolveTabKeyFromState(prev, browserId);
+        if (!tabKey || removedIds.has(tabKey)) continue;
+        const tab = prev.tabs[tabKey];
+        if (!tab) continue;
+        removedIds.add(tabKey);
+        resolved.push({ tabKey, tab });
+      }
+      if (resolved.length === 0) return { closedIds: [], archivedCount: 0 };
+
+      const stamp = now();
+      const tabs: Record<string, BrowserStoreTab> = {};
+      for (const tab of Object.values(prev.tabs)) {
+        if (!removedIds.has(tab.browserId)) tabs[tab.browserId] = tab;
+      }
+      const splitAttachments: Record<string, BrowserSplitAttachment> = {};
+      for (const [browserId, attachment] of Object.entries(prev.splitAttachments)) {
+        if (!removedIds.has(browserId)) splitAttachments[browserId] = attachment;
+      }
+      const activeBrowserIdBySpace: Record<string, string | null> = {};
+      for (const [spaceId, browserId] of Object.entries(prev.activeBrowserIdBySpace)) {
+        activeBrowserIdBySpace[spaceId] = browserId && removedIds.has(browserId) ? null : browserId;
+      }
+      const splitSecondaryBySpace = prev.splitSecondaryBySpace ? { ...prev.splitSecondaryBySpace } : undefined;
+      if (splitSecondaryBySpace) {
+        for (const [spaceId, browserId] of Object.entries(splitSecondaryBySpace)) {
+          if (browserId && removedIds.has(browserId)) splitSecondaryBySpace[spaceId] = null;
+        }
+      }
+      const focusedBrowserIdBySpace = prev.focusedBrowserIdBySpace ? { ...prev.focusedBrowserIdBySpace } : undefined;
+      if (focusedBrowserIdBySpace) {
+        for (const [spaceId, browserId] of Object.entries(focusedBrowserIdBySpace)) {
+          if (browserId && removedIds.has(browserId)) {
+            focusedBrowserIdBySpace[spaceId] = activeBrowserIdBySpace[spaceId] ?? null;
+          }
+        }
+      }
+      // Prepend in reverse order so archive[0] is the last-closed tab, matching sequential closeTab calls.
+      const archivedEntries: BrowserArchiveEntry[] = [];
+      for (let i = resolved.length - 1; i >= 0; i -= 1) {
+        const { tabKey, tab } = resolved[i];
+        const archived = !tab.private && !(reason === "host-closed" && prev.miniBrowserId === tabKey);
+        if (archived) {
+          archivedEntries.push({ tab: withoutLiveState(tab), archivedAt: stamp, reason });
+        }
+      }
+      commit({
+        ...prev,
+        tabs,
+        splitAttachments,
+        activeBrowserIdBySpace,
+        ...(splitSecondaryBySpace ? { splitSecondaryBySpace } : {}),
+        ...(focusedBrowserIdBySpace ? { focusedBrowserIdBySpace } : {}),
+        mru: prev.mru.filter((browserId) => !removedIds.has(browserId)),
+        miniBrowserId: prev.miniBrowserId && removedIds.has(prev.miniBrowserId) ? null : prev.miniBrowserId,
+        archive: archivedEntries.length > 0 ? [...archivedEntries, ...prev.archive] : prev.archive,
+      });
+      if (registryBridge) {
+        const closeIds = resolved
+          .filter(({ tabKey, tab }) => !isTabPrivate(tab) && syncedTabIds.has(tabKey))
+          .map(({ tabKey }) => tabKey);
+        if (closeIds.length > 0) {
+          for (const id of closeIds) locallyClosedTabIds.add(id);
+          enqueueRegistryTx(
+            prev,
+            closeIds.map((tabId) => ({ op: "closeTab" as const, tabId })),
+            {
+              onCommit: () => {
+                for (const id of closeIds) syncedTabIds.delete(id);
+              },
+              onRollback: () => {
+                for (const id of closeIds) locallyClosedTabIds.delete(id);
+              },
+            },
+          );
+        }
+      }
+      return {
+        closedIds: resolved.map(({ tabKey }) => tabKey),
+        archivedCount: archivedEntries.length,
+      };
+    },
+
     moveTab(browserId, target) {
       const prev = getState();
       const tabKey = resolveTabKeyFromState(prev, browserId);
@@ -2145,6 +2246,137 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
         }]);
       }
       return success(tabs[tabKey]);
+    },
+
+    tidyTabsBatch(spaceId, groups) {
+      const prev = getState();
+      if (!prev.spaces[spaceId] || groups.length === 0) {
+        return { foldersCreated: [], moved: [] };
+      }
+
+      const folders: Record<string, BrowserFolder> = { ...prev.folders };
+      const tabs: Record<string, BrowserStoreTab> = { ...prev.tabs };
+      const ops: BrowserRegistryOp[] = [];
+      const foldersCreated: BrowserFolder[] = [];
+      const moved: Array<{ browserId: string; folderId: string }> = [];
+
+      // Index existing folders in `spaceId` by lowercased trimmed name (preserving sorted order).
+      const sortedSpaceFolders = sortFolders(prev.folders).filter((f) => f.spaceId === spaceId);
+      const folderByName = new Map<string, BrowserFolder>();
+      for (const folder of sortedSpaceFolders) {
+        const key = folder.name.trim().toLowerCase();
+        if (!folderByName.has(key)) folderByName.set(key, folder);
+      }
+      const rootSiblings = sortedSpaceFolders.filter((f) => f.parentId === undefined);
+      let nextFolderOrder = rootSiblings.length;
+      let lastFolderRank = rootSiblings[rootSiblings.length - 1]?.rank;
+
+      // Track existing pinned tabs per folderId in one O(T) pass so each moved tab gets O(1) order & rank.
+      const folderTabsMap = new Map<string, BrowserStoreTab[]>();
+      for (const tab of Object.values(prev.tabs)) {
+        if (tab.spaceId === spaceId && tab.section === "pinned" && tab.folderId) {
+          const bucket = folderTabsMap.get(tab.folderId);
+          if (bucket) bucket.push(tab);
+          else folderTabsMap.set(tab.folderId, [tab]);
+        }
+      }
+      for (const bucket of folderTabsMap.values()) {
+        bucket.sort((a, b) => a.order - b.order || a.browserId.localeCompare(b.browserId));
+      }
+
+      const movedTabKeys = new Set<string>();
+      for (const group of groups) {
+        const trimmedName = group.domain.trim();
+        if (!trimmedName || group.browserIds.length === 0) continue;
+        const nameKey = trimmedName.toLowerCase();
+        let folder = folderByName.get(nameKey);
+        if (!folder) {
+          const rank = registryBridge ? rankBetweenOpt(lastFolderRank, null) : undefined;
+          if (rank) lastFolderRank = rank;
+          folder = {
+            id: allocateSharedId("folder"),
+            spaceId,
+            name: trimmedName,
+            order: nextFolderOrder,
+            ...(rank ? { rank } : {}),
+          };
+          nextFolderOrder += 1;
+          folders[folder.id] = folder;
+          folderByName.set(nameKey, folder);
+          foldersCreated.push(folder);
+          if (registryBridge) {
+            ops.push({
+              op: "createFolder",
+              folderId: folder.id,
+              spaceId,
+              name: trimmedName,
+              ...(rank ? { rank } : {}),
+            });
+          }
+        }
+
+        let targetBucket = folderTabsMap.get(folder.id);
+        if (!targetBucket) {
+          targetBucket = [];
+          folderTabsMap.set(folder.id, targetBucket);
+        }
+
+        for (const browserId of group.browserIds) {
+          const tabKey = resolveTabKeyFromState(prev, browserId);
+          if (!tabKey || movedTabKeys.has(tabKey)) continue;
+          const tab = tabs[tabKey];
+          if (!tab || tab.spaceId !== spaceId) continue;
+          movedTabKeys.add(tabKey);
+
+          const leftRank = targetBucket[targetBucket.length - 1]?.rank;
+          const nextRank = registryBridge ? rankBetweenOpt(leftRank, null) : tab.rank;
+          const updated: BrowserStoreTab = {
+            ...tab,
+            spaceId,
+            section: "pinned",
+            folderId: folder.id,
+            order: targetBucket.length,
+            ...(nextRank ? { rank: nextRank } : {}),
+          };
+          tabs[tabKey] = updated;
+          targetBucket.push(updated);
+          moved.push({ browserId: tabKey, folderId: folder.id });
+
+          if (registryBridge && !isTabPrivate(tab) && syncedTabIds.has(tabKey)) {
+            ops.push({
+              op: "moveTab",
+              tabId: tabKey,
+              spaceId,
+              ...(tab.profileId ? { profileId: tab.profileId } : {}),
+              section: "pinned",
+              folderId: folder.id,
+              ...(nextRank ? { rank: nextRank } : {}),
+            });
+          }
+        }
+      }
+
+      if (foldersCreated.length === 0 && moved.length === 0) {
+        return { foldersCreated: [], moved: [] };
+      }
+
+      // Renumber remaining Today tabs in `spaceId` once.
+      const remainingToday = sortTabs(
+        Object.values(tabs).filter(
+          (candidate) => candidate.spaceId === spaceId && candidate.section === "today" && !candidate.folderId,
+        ),
+      );
+      remainingToday.forEach((candidate, index) => {
+        if (candidate.order !== index) {
+          tabs[candidate.browserId] = { ...candidate, order: index };
+        }
+      });
+
+      commit({ ...prev, folders, tabs });
+      if (registryBridge && ops.length > 0) {
+        enqueueRegistryTx(prev, ops);
+      }
+      return { foldersCreated, moved };
     },
 
     createFolder(input) {
@@ -2449,6 +2681,113 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
         );
       }
       return success(restored);
+    },
+
+    restoreFromArchiveBatch(browserIds) {
+      if (browserIds.length === 0) return [];
+      const prev = getState();
+      const indexByBrowserId = new Map<string, number>();
+      for (let i = 0; i < prev.archive.length; i += 1) {
+        const id = prev.archive[i].tab.browserId;
+        if (!indexByBrowserId.has(id)) indexByBrowserId.set(id, i);
+      }
+
+      const matchedIndices = new Set<number>();
+      const entriesToRestore: BrowserArchiveEntry[] = [];
+      for (const browserId of browserIds) {
+        const idx = indexByBrowserId.get(browserId);
+        if (idx === undefined || matchedIndices.has(idx)) continue;
+        matchedIndices.add(idx);
+        entriesToRestore.push(prev.archive[idx]);
+      }
+      if (entriesToRestore.length === 0) return [];
+
+      const stamp = now();
+      const tabs: Record<string, BrowserStoreTab> = { ...prev.tabs };
+      const activeBrowserIdBySpace: Record<string, string | null> = { ...prev.activeBrowserIdBySpace };
+      const todayMetaBySpace = new Map<string, { count: number; lastRank: string | undefined }>();
+      const getSpaceTodayMeta = (spaceId: string) => {
+        let meta = todayMetaBySpace.get(spaceId);
+        if (!meta) {
+          const existing = tabsInGroup(prev, spaceId, "today", undefined);
+          meta = { count: existing.length, lastRank: existing[existing.length - 1]?.rank };
+          todayMetaBySpace.set(spaceId, meta);
+        }
+        return meta;
+      };
+
+      const restoredTabs: BrowserStoreTab[] = [];
+      const restoredIds: string[] = [];
+      const newlySyncedIds: string[] = [];
+      const openOps: BrowserRegistryOp[] = [];
+
+      for (const entry of entriesToRestore) {
+        const spaceId = prev.spaces[entry.tab.spaceId] ? entry.tab.spaceId : prev.activeSpaceId;
+        const meta = getSpaceTodayMeta(spaceId);
+        const reopenAsNewId = registryBridge !== null && !isTabPrivate(entry.tab) && isSyncableSharedTabUrl(entry.tab.url);
+        const restoredId = reopenAsNewId ? allocateSharedId("tab") : entry.tab.browserId;
+        const rank = reopenAsNewId ? rankBetweenOpt(meta.lastRank, null) : undefined;
+        if (rank) meta.lastRank = rank;
+        const restored: BrowserStoreTab = {
+          ...entry.tab,
+          browserId: restoredId,
+          ...(reopenAsNewId ? { tabId: restoredId, state: "asleep", suspended: true } : {}),
+          spaceId,
+          section: "today",
+          order: meta.count,
+          ...(rank ? { rank } : {}),
+          lastActiveAt: stamp,
+        };
+        meta.count += 1;
+        delete restored.folderId;
+        if (reopenAsNewId) delete restored.liveBrowserId;
+        tabs[restoredId] = restored;
+        activeBrowserIdBySpace[spaceId] = restoredId;
+        restoredTabs.push(restored);
+        restoredIds.push(restoredId);
+
+        if (reopenAsNewId && registryBridge) {
+          const safeFavicon = restored.faviconUrl && isSafeFaviconUrl(restored.faviconUrl) ? restored.faviconUrl : undefined;
+          newlySyncedIds.push(restoredId);
+          openOps.push({
+            op: "openTab",
+            tabId: restoredId,
+            spaceId,
+            ...(restored.profileId ? { profileId: restored.profileId } : {}),
+            section: "today",
+            ...(rank ? { rank } : {}),
+            url: restored.url,
+            title: restored.title,
+            ...(safeFavicon ? { faviconUrl: safeFavicon } : {}),
+            ...(restored.engine ? { engineHint: restored.engine } : {}),
+            ...(registryBridge.localDeviceId ? { originMachineId: registryBridge.localDeviceId } : {}),
+            isPrivate: false,
+          });
+        }
+      }
+
+      const archive = prev.archive.filter((_, index) => !matchedIndices.has(index));
+      const restoredIdSet = new Set(restoredIds);
+      // Last-restored tab ends up at index 0 of MRU, matching sequential restoreFromArchive calls.
+      const mruPrefix = [...restoredIds].reverse();
+      const mru = [...mruPrefix, ...prev.mru.filter((id) => !restoredIdSet.has(id))].slice(0, MAX_MRU_ENTRIES);
+
+      commit({
+        ...prev,
+        archive,
+        tabs,
+        mru,
+        activeBrowserIdBySpace,
+      });
+      if (registryBridge && openOps.length > 0) {
+        for (const id of newlySyncedIds) syncedTabIds.add(id);
+        enqueueRegistryTx(prev, openOps, {
+          onRollback: () => {
+            for (const id of newlySyncedIds) syncedTabIds.delete(id);
+          },
+        });
+      }
+      return restoredTabs;
     },
 
     touch(browserId) {

@@ -281,12 +281,24 @@ export function BrowserModeCanvas({
   ].filter((hint) => hint.keys !== "");
 
   const [ratio, setRatio] = useState<number>(() => readStoredSplitRatio());
+  const latestRatioRef = useRef(ratio);
+  latestRatioRef.current = ratio;
   const splitRowRef = useRef<HTMLDivElement | null>(null);
+  const dragRectRef = useRef<{ left: number; width: number } | null>(null);
+  const ratioRafRef = useRef<number | null>(null);
+  const pendingRatioRef = useRef<number | null>(null);
   const draggingRef = useRef(false);
   // A divider drag masks both pages, as a pane divider drag in the split view does: a native
   // page surface (a Chromium engine window above all) would otherwise paint over the moving
   // split and could take the pointer from the drag.
   const [dividerDragging, setDividerDragging] = useState(false);
+
+  useEffect(() => () => {
+    if (ratioRafRef.current !== null) {
+      cancelAnimationFrame(ratioRafRef.current);
+      ratioRafRef.current = null;
+    }
+  }, []);
 
   const secondaryBrowserId = selectSplitSecondaryId(state, targetSpaceId);
   const focusedBrowserId = selectFocusedBrowserId(state, targetSpaceId);
@@ -348,25 +360,58 @@ export function BrowserModeCanvas({
   );
 
   const applyRatio = useCallback((next: number) => {
-    setRatio(storeSplitRatio(next));
+    const persisted = storeSplitRatio(next);
+    latestRatioRef.current = persisted;
+    setRatio(persisted);
   }, []);
 
   const handleDividerPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     draggingRef.current = true;
+    const rect = splitRowRef.current?.getBoundingClientRect();
+    dragRectRef.current = rect && rect.width > 0 ? { left: rect.left, width: rect.width } : null;
     setDividerDragging(true);
     event.currentTarget.setPointerCapture(event.pointerId);
   };
 
   const handleDividerPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!draggingRef.current) return;
-    const rect = splitRowRef.current?.getBoundingClientRect();
-    if (!rect || rect.width <= 0) return;
-    applyRatio((event.clientX - rect.left) / rect.width);
+    let rect = dragRectRef.current;
+    if (!rect) {
+      const measured = splitRowRef.current?.getBoundingClientRect();
+      if (!measured || measured.width <= 0) return;
+      rect = { left: measured.left, width: measured.width };
+      dragRectRef.current = rect;
+    }
+    const clamped = clampSplitRatio((event.clientX - rect.left) / rect.width);
+    latestRatioRef.current = clamped;
+    pendingRatioRef.current = clamped;
+    if (ratioRafRef.current === null) {
+      ratioRafRef.current = requestAnimationFrame(() => {
+        ratioRafRef.current = null;
+        if (pendingRatioRef.current !== null) {
+          setRatio(pendingRatioRef.current);
+          pendingRatioRef.current = null;
+        }
+      });
+    }
   };
 
   const endDividerDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const wasDragging = draggingRef.current;
     draggingRef.current = false;
+    dragRectRef.current = null;
+    if (ratioRafRef.current !== null) {
+      cancelAnimationFrame(ratioRafRef.current);
+      ratioRafRef.current = null;
+    }
+    if (pendingRatioRef.current !== null) {
+      latestRatioRef.current = pendingRatioRef.current;
+      pendingRatioRef.current = null;
+    }
+    if (wasDragging) {
+      setRatio(storeSplitRatio(latestRatioRef.current));
+    }
     setDividerDragging(false);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);

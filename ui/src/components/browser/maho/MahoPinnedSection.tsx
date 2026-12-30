@@ -8,7 +8,7 @@
 import { useDndContext, useDroppable } from "@dnd-kit/core";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { FolderOpen, FolderPlus, Folder as FolderIcon, Palette, Trash2 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { handleContextMenuKeyDown, openContextMenu, type NativeMenuPoint } from "../../../lib/contextMenu";
 import {
   findRemoteLiveTabForTab,
@@ -22,12 +22,11 @@ import {
   SPACE_IDENTITY_ICONS,
   selectActiveBrowserId,
   selectFolders,
-  selectPinnedTabs,
   selectSpaceList,
-  selectTabsInSection,
   useBrowserStore,
   type BrowserFolder,
   type BrowserStore,
+  type BrowserStoreTab,
   type BrowserSpace,
 } from "../../../state/browserStore";
 import { MahoBrowserTabRow } from "./MahoBrowserTabRow";
@@ -151,8 +150,8 @@ function FolderRow({
   tabs,
   selectedBrowserId,
   onActivateTab,
+  onCloseTab,
   onOpenBesideTerminal,
-  onSessionClosed,
   localMachineId,
   localWorkspaceKeys,
   remoteLiveTabsByTabId,
@@ -163,9 +162,10 @@ function FolderRow({
   store: BrowserStore;
   collapsed: boolean;
   onToggleCollapsed: (folderId: string) => void;
-  tabs: ReturnType<typeof selectTabsInSection>;
+  tabs: readonly BrowserStoreTab[];
   selectedBrowserId: string | null;
   onActivateTab: (browserId: string) => void;
+  onCloseTab: (browserId: string) => void;
   onOpenBesideTerminal?: (browserId: string) => void;
   onSessionClosed?: (browserId: string) => void;
   localMachineId?: string;
@@ -179,6 +179,10 @@ function FolderRow({
   const menuAbortRef = useRef<AbortController | null>(null);
   useEffect(() => () => menuAbortRef.current?.abort(), []);
   const { setNodeRef, isOver } = useDroppable({ id: mahoDragId({ kind: "section", section: "pinned", folderId: folder.id }) });
+  const tabDragIds = useMemo(
+    () => tabs.map((tab) => mahoDragId({ kind: "tab", tabId: tab.browserId })),
+    [tabs],
+  );
 
   const commitName = () => {
     if (!store.renameFolder(folder.id, draftName).ok) setDraftName(folder.name);
@@ -288,7 +292,7 @@ function FolderRow({
             null
           ) : (
             <SortableContext
-              items={tabs.map((tab) => mahoDragId({ kind: "tab", tabId: tab.browserId }))}
+              items={tabDragIds}
               strategy={verticalListSortingStrategy}
             >
               {tabs.map((tab) => (
@@ -299,7 +303,7 @@ function FolderRow({
                   sectionLabel={`Pinned folder ${folder.name}`}
                   active={tab.browserId === selectedBrowserId}
                   onActivate={onActivateTab}
-                  onClose={(browserId) => closeMahoTabFromRow(store, browserId, onSessionClosed)}
+                  onClose={onCloseTab}
                   onOpenBesideTerminal={onOpenBesideTerminal}
                   localWorkspaceKeys={localWorkspaceKeys}
                   remoteLiveTab={findRemoteLiveTabForTab(tab, remoteLiveTabsByTabId, localMachineId)}
@@ -313,6 +317,12 @@ function FolderRow({
       )}
     </div>
   );
+}
+
+const EMPTY_FOLDER_TABS: readonly BrowserStoreTab[] = [];
+
+function compareTabOrder(left: BrowserStoreTab, right: BrowserStoreTab): number {
+  return left.order - right.order || left.browserId.localeCompare(right.browserId);
 }
 
 export function MahoPinnedSection({
@@ -334,8 +344,33 @@ export function MahoPinnedSection({
     () => selectSpaceList(state).find((candidate) => candidate.id === targetSpaceId) ?? selectSpaceList(state)[0],
     [state, targetSpaceId],
   );
-  const folders = selectFolders(state, targetSpaceId).filter((folder) => folder.parentId === undefined);
-  const pinnedTabs = selectPinnedTabs(state, targetSpaceId);
+  const folders = useMemo(
+    () => selectFolders(state, targetSpaceId).filter((folder) => folder.parentId === undefined),
+    [state, targetSpaceId],
+  );
+  const { pinnedTabs, tabsByFolder } = useMemo(() => {
+    const root: BrowserStoreTab[] = [];
+    const byFolder = new Map<string, BrowserStoreTab[]>();
+    for (const tab of Object.values(state.tabs)) {
+      if (tab.spaceId !== targetSpaceId || tab.section !== "pinned") continue;
+      if (tab.folderId === undefined) {
+        root.push(tab);
+      } else {
+        const bucket = byFolder.get(tab.folderId);
+        if (bucket) bucket.push(tab);
+        else byFolder.set(tab.folderId, [tab]);
+      }
+    }
+    root.sort(compareTabOrder);
+    for (const bucket of byFolder.values()) {
+      bucket.sort(compareTabOrder);
+    }
+    return { pinnedTabs: root, tabsByFolder: byFolder };
+  }, [state.tabs, targetSpaceId]);
+  const pinnedDragIds = useMemo(
+    () => pinnedTabs.map((tab) => mahoDragId({ kind: "tab", tabId: tab.browserId })),
+    [pinnedTabs],
+  );
   const selectedBrowserId = activeBrowserId ?? selectActiveBrowserId(state, targetSpaceId);
   const [collapsedFolders, setCollapsedFolders] = useState<Readonly<Record<string, boolean>>>({});
   const [creatingFolder, setCreatingFolder] = useState(false);
@@ -343,13 +378,26 @@ export function MahoPinnedSection({
   const { active } = useDndContext();
   const { setNodeRef, isOver } = useDroppable({ id: mahoDragId({ kind: "section", section: "pinned" }) });
 
-  const activate = (browserId: string) => {
-    if (onActivateTab) {
-      onActivateTab(browserId);
+  const onActivateTabRef = useRef(onActivateTab);
+  onActivateTabRef.current = onActivateTab;
+  const onSessionClosedRef = useRef(onSessionClosed);
+  onSessionClosedRef.current = onSessionClosed;
+
+  const activate = useCallback((browserId: string) => {
+    if (onActivateTabRef.current) {
+      onActivateTabRef.current(browserId);
       return;
     }
     store.touch(browserId);
-  };
+  }, [store]);
+
+  const handleCloseTab = useCallback((browserId: string) => {
+    closeMahoTabFromRow(store, browserId, onSessionClosedRef.current);
+  }, [store]);
+
+  const handleToggleCollapsed = useCallback((folderId: string) => {
+    setCollapsedFolders((current) => ({ ...current, [folderId]: current[folderId] !== true }));
+  }, []);
 
   const submitFolder = () => {
     const name = newFolderName.trim();
@@ -402,7 +450,7 @@ export function MahoPinnedSection({
       ) : null}
       <div ref={setNodeRef} className="maho-pinned__body" data-over={isOver ? "true" : undefined} data-drag-active={active ? "true" : undefined}>
         <SortableContext
-          items={pinnedTabs.map((tab) => mahoDragId({ kind: "tab", tabId: tab.browserId }))}
+          items={pinnedDragIds}
           strategy={verticalListSortingStrategy}
         >
           {pinnedTabs.map((tab) => (
@@ -413,7 +461,7 @@ export function MahoPinnedSection({
               sectionLabel="Pinned"
               active={tab.browserId === selectedBrowserId}
               onActivate={activate}
-              onClose={(browserId) => closeMahoTabFromRow(store, browserId, onSessionClosed)}
+              onClose={handleCloseTab}
               onOpenBesideTerminal={onOpenBesideTerminal}
               localWorkspaceKeys={localWorkspaceKeys}
               remoteLiveTab={findRemoteLiveTabForTab(tab, remoteLiveTabsByTabId, state.localMachineId)}
@@ -428,12 +476,11 @@ export function MahoPinnedSection({
             folder={folder}
             store={store}
             collapsed={collapsedFolders[folder.id] === true}
-            onToggleCollapsed={(folderId) =>
-              setCollapsedFolders((current) => ({ ...current, [folderId]: current[folderId] !== true }))
-            }
-            tabs={selectTabsInSection(state, targetSpaceId, "pinned", folder.id)}
+            onToggleCollapsed={handleToggleCollapsed}
+            tabs={tabsByFolder.get(folder.id) ?? EMPTY_FOLDER_TABS}
             selectedBrowserId={selectedBrowserId}
             onActivateTab={activate}
+            onCloseTab={handleCloseTab}
             onOpenBesideTerminal={onOpenBesideTerminal}
             onSessionClosed={onSessionClosed}
             localMachineId={state.localMachineId}

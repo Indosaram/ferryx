@@ -300,11 +300,16 @@ export function MahoMiniPane({
           y: Math.max(MINI_PANE_VIEWPORT_MARGIN, drag.base.y + dy),
         }
         : { ...drag.base, width: drag.base.width + dx, height: drag.base.height + dy };
-      const moveViewport = viewportSize();
-      const moveClampTarget = moveViewport && insetRight > 0 && moveViewport.width - insetRight - MINI_PANE_VIEWPORT_MARGIN * 2 >= MIN_MINI_PANE_WIDTH
-        ? { width: moveViewport.width - insetRight, height: moveViewport.height }
-        : moveViewport;
-      latest = clampMiniPaneGeometry(next, moveClampTarget);
+      const clamped = clampMiniPaneGeometry(next, dragViewport);
+      if (
+        clamped.x === latest.x
+        && clamped.y === latest.y
+        && clamped.width === latest.width
+        && clamped.height === latest.height
+      ) {
+        return;
+      }
+      latest = clamped;
       setGeometry(latest);
     };
     const onUp = () => {

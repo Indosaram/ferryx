@@ -168,9 +168,12 @@ function writePersistedSessionAgentTypes(map: Record<string, string>): void {
   }
 }
 
-function getKnownSessionAgentType(sessionId: string): string | undefined {
-  const persisted = readPersistedSessionAgentTypes();
-  return persisted?.[sessionId] ?? knownSessionAgentTypes.get(sessionId);
+function getKnownSessionAgentType(
+  sessionId: string,
+  persisted?: Record<string, string> | null,
+): string | undefined {
+  const resolved = persisted !== undefined ? persisted : readPersistedSessionAgentTypes();
+  return resolved?.[sessionId] ?? knownSessionAgentTypes.get(sessionId);
 }
 
 function recordKnownSessionAgentType(sessionId: string, agentType: string): void {
@@ -196,6 +199,7 @@ const inFlightBoots = new WeakMap<object, Promise<BootResult>>();
 function summaryToTerminalSession(
   summary: TerminalSessionSummary,
   workspace: BrowserWorkspaceInfo,
+  persistedAgentTypes?: Record<string, string> | null,
 ): TerminalSession {
   return {
     id: `browser-chat:${summary.sessionId}`,
@@ -205,7 +209,7 @@ function summaryToTerminalSession(
     backendSessionId: summary.sessionId,
     lifecycle: summary.running === false ? "exited" : "working",
     daemonEpoch: summary.daemonEpoch ?? summary.targetEpoch ?? undefined,
-    agentType: getKnownSessionAgentType(summary.sessionId),
+    agentType: getKnownSessionAgentType(summary.sessionId, persistedAgentTypes),
   };
 }
 
@@ -429,9 +433,10 @@ export function MahoBrowserChatPanel({
       );
 
       if (existing.length > 0) {
+        const persistedAgentTypes = readPersistedSessionAgentTypes();
         return {
           workspace: ws,
-          sessions: existing.map((summary) => summaryToTerminalSession(summary, ws)),
+          sessions: existing.map((summary) => summaryToTerminalSession(summary, ws, persistedAgentTypes)),
           noInstalledAgents: detectedZeroAgents,
           agentOptions: resolvedAgentOptions,
         };
