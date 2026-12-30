@@ -85,6 +85,9 @@ export function useComposeDraft({
   const draftIdRef = useRef<string | null>(initialDraftId ?? null);
   const isSavingRef = useRef(false);
   const versionRef = useRef(0);
+  const attachmentsVersionRef = useRef(0);
+  const lastSavedAttachmentsVersionRef = useRef(-1);
+  const lastSavedDraftIdRef = useRef<string | null>(null);
   const onDraftSavedRef = useRef(onDraftSaved);
   onDraftSavedRef.current = onDraftSaved;
 
@@ -116,6 +119,7 @@ export function useComposeDraft({
 
   useEffect(() => {
     attachmentsRef.current = attachments;
+    attachmentsVersionRef.current += 1;
     versionRef.current += 1;
   }, [attachments]);
 
@@ -139,9 +143,15 @@ export function useComposeDraft({
   }, [draftId]);
 
   // Build request from current ref values
-  const buildRequest = useCallback((): { request: ComposeEmailRequest; snapshot: DraftSnapshot } | null => {
+  const buildRequest = useCallback((): { request: ComposeEmailRequest; snapshot: DraftSnapshot; attachmentsVersion: number } | null => {
     if (!effectiveAccountId) return null;
     const currentVersion = versionRef.current;
+    const currentAttachmentsVersion = attachmentsVersionRef.current;
+    const currentDraftId = draftIdRef.current;
+    const preserveAttachments =
+      currentDraftId !== null &&
+      lastSavedDraftIdRef.current === currentDraftId &&
+      currentAttachmentsVersion === lastSavedAttachmentsVersionRef.current;
     const request: ComposeEmailRequest = {
       account_id: effectiveAccountId,
       to: parseRecipientsFn(toRef.current),
@@ -150,13 +160,17 @@ export function useComposeDraft({
       subject: subjectRef.current,
       body_text: bodyRef.current,
       body_html: bodyHtmlRef.current,
-      attachments: attachmentsRef.current.length > 0 ? attachmentsRef.current : undefined,
+      attachments:
+        preserveAttachments || attachmentsRef.current.length === 0
+          ? undefined
+          : attachmentsRef.current,
+      preserve_attachments: preserveAttachments ? true : undefined,
       read_receipt: requestReadReceiptRef.current ? true : undefined,
       in_reply_to: inReplyToRef.current,
       references: referencesRef.current,
     };
     const snapshot: DraftSnapshot = {
-      draftId: draftIdRef.current ?? "",
+      draftId: currentDraftId ?? "",
       accountId: effectiveAccountId,
       to: toRef.current,
       cc: ccRef.current,
@@ -170,7 +184,7 @@ export function useComposeDraft({
       references: referencesRef.current,
       version: currentVersion,
     };
-    return { request, snapshot };
+    return { request, snapshot, attachmentsVersion: currentAttachmentsVersion };
   }, [effectiveAccountId]);
 
   // Every save in flight (manual and auto); `whenSaved` waits for all of them (F10).
@@ -198,6 +212,7 @@ export function useComposeDraft({
 
     isSavingRef.current = true;
     const saveVersion = data.snapshot.version;
+    const saveAttachmentsVersion = data.attachmentsVersion;
     isDirtyRef.current = false;
 
     try {
@@ -210,6 +225,8 @@ export function useComposeDraft({
         savedId = newId;
         setDraftId(newId);
       }
+      lastSavedDraftIdRef.current = savedId;
+      lastSavedAttachmentsVersionRef.current = saveAttachmentsVersion;
       setDraftSavedAt(new Date().toLocaleTimeString(mailIntlLocale()));
 
       if (isDirtyRef.current || versionRef.current !== saveVersion) {
@@ -243,6 +260,7 @@ export function useComposeDraft({
 
       isSavingRef.current = true;
       const saveVersion = data.snapshot.version;
+      const saveAttachmentsVersion = data.attachmentsVersion;
       isDirtyRef.current = false;
 
       try {
@@ -255,6 +273,8 @@ export function useComposeDraft({
           savedId = newId;
           setDraftId(newId);
         }
+        lastSavedDraftIdRef.current = savedId;
+        lastSavedAttachmentsVersionRef.current = saveAttachmentsVersion;
         setDraftSavedAt(new Date().toLocaleTimeString(mailIntlLocale()));
 
         if (isDirtyRef.current || versionRef.current !== saveVersion) {

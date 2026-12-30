@@ -134,6 +134,14 @@ pub struct RelayFrame {
     pub payload: Vec<u8>,
 }
 
+/// Zero-copy view of a validated relay frame header and borrowed payload slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayFrameRef<'a> {
+    pub session_id: [u8; 16],
+    pub channel: u8,
+    pub payload: &'a [u8],
+}
+
 pub fn encode_relay_frame(
     session_id: &[u8; 16],
     channel: u8,
@@ -156,7 +164,8 @@ pub fn encode_relay_frame(
     Ok(out)
 }
 
-pub fn decode_relay_frame(input: &[u8]) -> Result<RelayFrame, CodecError> {
+/// Validates a relay frame and returns a borrowed view without copying the payload.
+pub fn decode_relay_frame_ref(input: &[u8]) -> Result<RelayFrameRef<'_>, CodecError> {
     if input.len() < RELAY_FRAME_HEADER_LEN {
         return Err(CodecError::Truncated {
             field: "relay frame header",
@@ -178,11 +187,19 @@ pub fn decode_relay_frame(input: &[u8]) -> Result<RelayFrame, CodecError> {
     }
     let mut session_id = [0u8; 16];
     session_id.copy_from_slice(&input[..16]);
-    let payload = input[RELAY_FRAME_HEADER_LEN..].to_vec();
-    Ok(RelayFrame {
+    Ok(RelayFrameRef {
         session_id,
         channel,
-        payload,
+        payload: &input[RELAY_FRAME_HEADER_LEN..],
+    })
+}
+
+pub fn decode_relay_frame(input: &[u8]) -> Result<RelayFrame, CodecError> {
+    let frame = decode_relay_frame_ref(input)?;
+    Ok(RelayFrame {
+        session_id: frame.session_id,
+        channel: frame.channel,
+        payload: frame.payload.to_vec(),
     })
 }
 
@@ -376,6 +393,33 @@ mod tests {
         ] {
             assert_eq!(RelayConnectCode::parse(invalid), None);
         }
+    }
+
+    #[test]
+    fn relay_frame_ref_roundtrip_borrows_payload_without_copy() {
+        let session_id = [99u8; 16];
+        let payload = b"zero-copy relay payload";
+
+        for channel in [RELAY_CHANNEL_TCP, RELAY_CHANNEL_UDP] {
+            let encoded = encode_relay_frame(&session_id, channel, payload).unwrap();
+            let borrowed = decode_relay_frame_ref(&encoded).unwrap();
+            let owned = decode_relay_frame(&encoded).unwrap();
+            assert_eq!(borrowed.session_id, owned.session_id);
+            assert_eq!(borrowed.channel, owned.channel);
+            assert_eq!(borrowed.payload, owned.payload.as_slice());
+            assert_eq!(
+                borrowed.payload.as_ptr(),
+                encoded[RELAY_FRAME_HEADER_LEN..].as_ptr()
+            );
+        }
+
+        assert!(decode_relay_frame_ref(&[0u8; 16]).is_err());
+        let mut bad_channel = vec![0u8; 17];
+        bad_channel[16] = 0x09;
+        assert!(decode_relay_frame_ref(&bad_channel).is_err());
+        let mut oversize = vec![0u8; RELAY_FRAME_HEADER_LEN + RELAY_MAX_PAYLOAD_LEN + 1];
+        oversize[16] = RELAY_CHANNEL_TCP;
+        assert!(decode_relay_frame_ref(&oversize).is_err());
     }
 
     #[test]

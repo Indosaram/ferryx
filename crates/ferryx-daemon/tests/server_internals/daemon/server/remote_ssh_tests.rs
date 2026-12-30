@@ -320,3 +320,165 @@ async fn regression_daemon_remote_spawn_3_close_with_unreachable_host_forgets_th
     // The pane can always be closed: a repeated close finds nothing left to stop.
     daemon.handle_close(session_id).await.unwrap();
 }
+
+fn synthetic_remote_session_entry(id: &str, terminal: bool) -> serde_json::Value {
+    let desc = serde_json::json!({
+        "backendSessionId": id,
+        "target": {
+            "hostId": "host-batch",
+            "ownerId": "owner",
+            "epoch": "1",
+            "backendSessionId": format!("target-{id}")
+        },
+        "config": {
+            "host": {
+                "id": "host-batch",
+                "label": "host",
+                "hostname": "127.0.0.1",
+                "port": 1,
+                "source": "manual",
+                "authMethod": "agent"
+            },
+            "environment": {
+                "platform": "posix",
+                "executor": "sh",
+                "version": "test",
+                "home": "/tmp",
+                "temp": "/tmp",
+                "git": true
+            },
+            "helper": { "executable": "/helper", "root": "/root" },
+            "projectId": "ssh:batch",
+            "projectPath": "/project",
+            "worktree": null,
+            "agentIdentity": null
+        },
+        "clientRequestId": format!("req-{id}"),
+        "remoteCursor": "1",
+        "cols": 80,
+        "rows": 24
+    });
+    serde_json::json!({
+        "descriptor": desc,
+        "metadata": null,
+        "terminal": terminal
+    })
+}
+
+#[tokio::test]
+async fn restore_remote_sessions_batch_prunes_stale_terminal_records_and_preserves_live_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let durable = dir.path().join("remote_sessions.json");
+
+    let mut entries = Vec::with_capacity(503);
+    for i in 0..500 {
+        entries.push(synthetic_remote_session_entry(
+            &format!("stale-terminal-{i:04}"),
+            true,
+        ));
+    }
+    for i in 0..3 {
+        entries.push(synthetic_remote_session_entry(
+            &format!("live-session-{i}"),
+            false,
+        ));
+    }
+
+    std::fs::write(
+        &durable,
+        serde_json::to_vec(&serde_json::json!({
+            "version": 3,
+            "timestamp": 0,
+            "activeWorkspaceId": "",
+            "workspaces": {},
+            "remoteSessions": entries
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let daemon = DaemonServer::new();
+    daemon
+        .restore_remote_sessions_at(durable.clone())
+        .await
+        .unwrap();
+
+    // All 3 live sessions must be restored; none of the 500 terminal sessions may be live.
+    for i in 0..3 {
+        let live_id = format!("live-session-{i}");
+        assert!(
+            daemon.terminal_service.remote().contains(&live_id),
+            "live session {live_id} must be restored"
+        );
+    }
+    assert!(
+        !daemon
+            .terminal_service
+            .remote()
+            .contains("stale-terminal-0000"),
+        "terminal session must not be restored as live"
+    );
+
+    // Persisted snapshot on disk must retain exactly the 3 live sessions and 0 terminal sessions.
+    let persisted: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&durable).unwrap()).unwrap();
+    let remaining = persisted["remoteSessions"].as_array().unwrap();
+    assert_eq!(remaining.len(), 3, "only the 3 live records must remain");
+    let remaining_ids: Vec<&str> = remaining
+        .iter()
+        .filter_map(|v| v["descriptor"]["backendSessionId"].as_str())
+        .collect();
+    assert_eq!(
+        remaining_ids,
+        vec!["live-session-0", "live-session-1", "live-session-2"]
+    );
+}
+
+#[tokio::test]
+#[ignore = "10WH benchmark"]
+async fn bench_10wh_restore_500_terminal_remote_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let durable = dir.path().join("remote_sessions.json");
+
+    let mut entries = Vec::with_capacity(503);
+    for i in 0..500 {
+        entries.push(synthetic_remote_session_entry(
+            &format!("bench-terminal-{i:04}"),
+            true,
+        ));
+    }
+    for i in 0..3 {
+        entries.push(synthetic_remote_session_entry(
+            &format!("bench-live-{i}"),
+            false,
+        ));
+    }
+    std::fs::write(
+        &durable,
+        serde_json::to_vec(&serde_json::json!({
+            "version": 3,
+            "timestamp": 0,
+            "activeWorkspaceId": "",
+            "workspaces": {},
+            "remoteSessions": entries
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let daemon = DaemonServer::new();
+    let start = std::time::Instant::now();
+    daemon
+        .restore_remote_sessions_at(durable.clone())
+        .await
+        .unwrap();
+    let elapsed = start.elapsed();
+
+    let persisted: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&durable).unwrap()).unwrap();
+    assert_eq!(persisted["remoteSessions"].as_array().unwrap().len(), 3);
+    println!(
+        "10WH_BENCH restore_remote_sessions_batch terminal_count=500 live_count=3 elapsed_ms={:.3}",
+        elapsed.as_secs_f64() * 1000.0
+    );
+}

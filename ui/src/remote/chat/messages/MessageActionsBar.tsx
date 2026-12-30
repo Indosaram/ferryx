@@ -7,13 +7,15 @@ import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 /**
  * The quiet row under a turn: its time and a copy button that morphs into a check. On a desktop
  * pane it stays out of the way until the turn is hovered or focused; on a phone it is always
- * there, with 44px targets.
+ * there, with 44px targets. A message the agent has received keeps its receipt in sight.
  */
 export const MessageActionsBar: React.FC<{
   /** Exactly what Copy puts on the clipboard. */
   copyText: string;
   formattedTime: string | null;
-}> = ({ copyText, formattedTime }) => {
+  /** The user's own message, already in the agent's transcript. */
+  received?: boolean;
+}> = ({ copyText, formattedTime, received = false }) => {
   const dc = chatDensityClasses(useChatDensity());
   const [copied, setCopied] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
@@ -45,15 +47,25 @@ export const MessageActionsBar: React.FC<{
       data-testid="message-actions-bar"
       className={cn(
         "flex items-center gap-1",
-        dc.messageActionsBar,
-        (copied || copyFailed) && dc.messageActionsPinned,
+        received ? "flex-row-reverse" : dc.messageActionsBar,
+        !received && (copied || copyFailed) && dc.messageActionsPinned,
       )}
     >
-      {formattedTime && (
+      {received ? (
+        <span data-testid="message-receipt" className="text-xs tabular-nums text-chat-foreground-tertiary select-none">
+          Read
+          {formattedTime ? (
+            <>
+              {" · "}
+              <span>{formattedTime}</span>
+            </>
+          ) : null}
+        </span>
+      ) : formattedTime ? (
         <span className="font-mono text-[11px] tabular-nums text-chat-foreground-tertiary select-none">
           {formattedTime}
         </span>
-      )}
+      ) : null}
       <button
         type="button"
         data-testid="message-copy-button"
@@ -63,6 +75,8 @@ export const MessageActionsBar: React.FC<{
         className={cn(
           "flex items-center justify-center rounded text-chat-foreground-secondary hover:text-chat-foreground transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
           dc.messageCopyButton,
+          received && dc.messageActionsBar,
+          received && (copied || copyFailed) && dc.messageActionsPinned,
         )}
       >
         {copied ? (

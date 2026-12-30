@@ -1546,9 +1546,7 @@ async fn state_load_on_tab(
         ));
     }
     if cef_engine::is_cef_tab(&tab) {
-        for cookie in &persistent_state.cookies {
-            cef_backend::set_cookie(&tab, cookie, &persistent_state.url).await?;
-        }
+        cef_backend::set_cookies(&tab, &persistent_state.cookies, &persistent_state.url).await?;
     }
     let mut script_parts = vec!["(() => {".to_string()];
     for (k, v) in &persistent_state.local_storage {

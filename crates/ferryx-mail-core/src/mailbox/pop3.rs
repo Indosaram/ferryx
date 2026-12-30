@@ -1,6 +1,8 @@
 //! POP3 for reading and SMTP for sending. POP3 has one mailbox and no server-side
 //! read state or folders, so only access and sending are offered.
 
+use std::collections::HashMap;
+
 use mail_parser::{Message, MimeHeaders};
 
 use super::{
@@ -20,6 +22,10 @@ pub struct Pop3Backend {
     client: Option<Pop3Client>,
     /// `(number, unique id)` of this session.
     listing: Vec<(u32, String)>,
+    /// O(1) index from UIDL -> first session message number.
+    uid_to_num: HashMap<String, u32>,
+    /// Whether the server advertised RFC 2449 `PIPELINING` via `CAPA`.
+    pipelining: bool,
 }
 
 impl Pop3Backend {
@@ -28,7 +34,18 @@ impl Pop3Backend {
             config,
             client: None,
             listing: Vec::new(),
+            uid_to_num: HashMap::new(),
+            pipelining: false,
         }
+    }
+
+    fn set_listing(&mut self, listing: Vec<(u32, String)>) {
+        self.uid_to_num.clear();
+        self.uid_to_num.reserve(listing.len());
+        for (number, uidl) in &listing {
+            self.uid_to_num.entry(uidl.clone()).or_insert(*number);
+        }
+        self.listing = listing;
     }
 
     fn client(&mut self) -> Result<&mut Pop3Client, AppError> {
@@ -39,7 +56,19 @@ impl Pop3Backend {
 
     #[cfg(test)]
     pub(crate) fn open_with(&mut self, mut client: Pop3Client) -> Result<(), AppError> {
-        self.listing = client.uidl()?;
+        let listing = client.uidl()?;
+        self.set_listing(listing);
+        self.pipelining = false;
+        self.client = Some(client);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_with_capa(&mut self, mut client: Pop3Client) -> Result<(), AppError> {
+        let caps = client.capa()?;
+        self.pipelining = Pop3Client::has_pipelining(&caps);
+        let listing = client.uidl()?;
+        self.set_listing(listing);
         self.client = Some(client);
         Ok(())
     }
@@ -54,10 +83,7 @@ impl Pop3Backend {
     }
 
     fn number(&self, uidl: &str) -> Option<u32> {
-        self.listing
-            .iter()
-            .find(|(_, id)| id == uidl)
-            .map(|(number, _)| *number)
+        self.uid_to_num.get(uidl).copied()
     }
 
     /// The whole message, or `None` when the server no longer has that unique id.
@@ -79,10 +105,10 @@ impl Pop3Backend {
     /// Deletes those of `uidls` the server still has and ends the session, which is
     /// what commits the deletion. A session lost before that keeps every message.
     pub fn delete_and_quit(&mut self, uidls: &[String]) -> Result<(), AppError> {
-        for uidl in uidls {
-            if let Some(number) = self.number(uidl) {
-                self.client()?.dele(number)?;
-            }
+        let numbers: Vec<u32> = uidls.iter().filter_map(|uidl| self.number(uidl)).collect();
+        if !numbers.is_empty() {
+            let pipelining = self.pipelining;
+            self.client()?.dele_batch(&numbers, pipelining)?;
         }
         self.disconnect()
     }
@@ -219,13 +245,18 @@ impl MailboxBackend for Pop3Backend {
             password,
             self.config.tls_pin_sha256.as_deref(),
         )?;
-        self.listing = client.uidl()?;
+        let caps = client.capa().unwrap_or_default();
+        self.pipelining = Pop3Client::has_pipelining(&caps);
+        let listing = client.uidl()?;
+        self.set_listing(listing);
         self.client = Some(client);
         Ok(())
     }
 
     fn disconnect(&mut self) -> Result<(), AppError> {
         self.listing.clear();
+        self.uid_to_num.clear();
+        self.pipelining = false;
         match self.client.take() {
             Some(mut client) if !client.is_broken() => client.quit(),
             _ => Ok(()),
@@ -269,9 +300,21 @@ impl MailboxBackend for Pop3Backend {
             .collect();
         let exists = self.listing.len() as u32;
         let mut messages = Vec::new();
-        for uidl in &new {
-            if let Some(raw) = self.retrieve(uidl)? {
-                messages.push(envelope(uidl, &raw)?);
+        if self.pipelining && new.len() > 1 {
+            let pairs: Vec<(String, u32)> = new
+                .iter()
+                .filter_map(|uidl| self.number(uidl).map(|num| (uidl.clone(), num)))
+                .collect();
+            let nums: Vec<u32> = pairs.iter().map(|(_, num)| *num).collect();
+            let raws = self.client()?.retr_batch(&nums, true)?;
+            for ((uidl, _), raw) in pairs.into_iter().zip(raws) {
+                messages.push(envelope(&uidl, &raw)?);
+            }
+        } else {
+            for uidl in &new {
+                if let Some(raw) = self.retrieve(uidl)? {
+                    messages.push(envelope(uidl, &raw)?);
+                }
             }
         }
         Ok(MessageList {
@@ -393,5 +436,88 @@ Content-Disposition: attachment; filename=a.txt\r\n\r\ndata\r\n--b--\r\n";
         );
         assert_eq!(attachment(MAIL.as_bytes(), "1").unwrap(), b"data");
         assert!(attachment(MAIL.as_bytes(), "2").is_err());
+    }
+
+    #[test]
+    fn twenty_thousand_uidls_resolve_in_o1_with_first_match_semantics() {
+        let mut mailbox = backend();
+        let mut listing: Vec<(u32, String)> = (1..=20_000u32)
+            .map(|n| (n, format!("uid-{n:06}")))
+            .collect();
+        // Duplicate UIDL must retain its first-seen message number.
+        listing.push((20_001, "uid-000042".to_string()));
+        mailbox.set_listing(listing);
+
+        assert_eq!(mailbox.number("uid-000001"), Some(1));
+        assert_eq!(mailbox.number("uid-000042"), Some(42));
+        assert_eq!(mailbox.number("uid-020000"), Some(20_000));
+        assert_eq!(mailbox.number("missing"), None);
+    }
+
+    #[test]
+    fn pipelining_is_used_when_advertised_and_falls_back_when_unsupported() {
+        // Server advertising PIPELINING in CAPA.
+        let mut replies = String::from(
+            "+OK Capability list follows\r\nTOP\r\nUIDL\r\nPIPELINING\r\n.\r\n\
+             +OK\r\n1 u1\r\n2 u2\r\n3 u3\r\n.\r\n",
+        );
+        // 3 RETR replies for list_messages, then 3 DELE replies + QUIT reply.
+        for _ in 0..3 {
+            replies.push_str("+OK\r\n");
+            replies.push_str(MAIL);
+            replies.push_str(".\r\n");
+        }
+        replies.push_str("+OK\r\n+OK\r\n+OK\r\n+OK bye\r\n");
+
+        let (pop, sent) = client(&replies);
+        let mut mailbox = backend();
+        mailbox.open_with_capa(pop).unwrap();
+        assert!(mailbox.pipelining);
+        let listed = mailbox.list_messages(POP3_INBOX, request(&[])).unwrap();
+        assert_eq!(listed.messages.len(), 3);
+        mailbox
+            .delete_and_quit(&["u1".into(), "u2".into(), "u3".into()])
+            .unwrap();
+        assert_eq!(
+            commands(&sent),
+            "CAPA\r\nUIDL\r\nRETR 1\r\nRETR 2\r\nRETR 3\r\nDELE 1\r\nDELE 2\r\nDELE 3\r\nQUIT\r\n"
+        );
+
+        // Legacy server refusing CAPA (-ERR) cleanly falls back to sequential mode.
+        let legacy_replies =
+            "-ERR unknown command\r\n+OK\r\n1 u1\r\n2 u2\r\n.\r\n+OK\r\n+OK\r\n+OK bye\r\n";
+        let (pop_legacy, sent_legacy) = client(legacy_replies);
+        let mut legacy_box = backend();
+        legacy_box.open_with_capa(pop_legacy).unwrap();
+        assert!(!legacy_box.pipelining);
+        legacy_box
+            .delete_and_quit(&["u1".into(), "u2".into()])
+            .unwrap();
+        assert_eq!(
+            commands(&sent_legacy),
+            "CAPA\r\nUIDL\r\nDELE 1\r\nDELE 2\r\nQUIT\r\n"
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_pop3_number_lookup_20k_uidls() {
+        use std::time::Instant;
+
+        let mut mailbox = backend();
+        let listing: Vec<(u32, String)> = (1..=20_000u32)
+            .map(|n| (n, format!("uid-{n:06}")))
+            .collect();
+        let queries: Vec<String> = listing.iter().map(|(_, u)| u.clone()).collect();
+        mailbox.set_listing(listing);
+
+        let t_fast = Instant::now();
+        let mut sum = 0u64;
+        for q in &queries {
+            sum += u64::from(mailbox.number(q).unwrap());
+        }
+        let fast_ms = t_fast.elapsed().as_secs_f64() * 1_000.0;
+        assert!(sum > 0);
+        println!("10WH_BENCH pop3_number_20k fast_ms={fast_ms:.3} queries=20000");
     }
 }

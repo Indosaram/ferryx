@@ -95,7 +95,7 @@ fn canonical_scenario() -> (RenderSnapshot, SelectionSnapshot) {
                 wide_tail: false,
                 visual_style: CursorVisualStyle::Block,
             },
-            grid,
+            grid: grid.into_iter().map(std::sync::Arc::new).collect(),
         },
         SelectionSnapshot {
             start_col: 0,
@@ -121,7 +121,7 @@ fn run_headless(output: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error
     let mut timings = Vec::with_capacity(iters);
     for i in 0..iters {
         snap.cursor.x = (10 + (i % 70)) as u16;
-        snap.grid[0][0].text = format!("{}", i % 10).into();
+        std::sync::Arc::make_mut(&mut snap.grid[0])[0].text = format!("{}", i % 10).into();
         let t0 = Instant::now();
         let frame = rend
             .render_snapshot(&snap, Some(&sel))

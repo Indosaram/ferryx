@@ -2774,4 +2774,109 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
     }
+
+    #[test]
+    fn render_snapshot_preserves_arc_row_sharing_across_clean_rows() {
+        let mut terminal = NativeTerminal::new(20, 6).expect("create native terminal");
+        terminal
+            .feed_str("row0\r\nrow1\r\nrow2\r\n\x1b[1;1H")
+            .unwrap();
+        let first = terminal.render_snapshot().unwrap();
+        // Mutate only row 0 with the cursor already on row 0 so rows 1..6 stay clean.
+        terminal.feed_str("\x1b[1;1HROW0").unwrap();
+        let second = terminal.render_snapshot().unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first.grid[0], &second.grid[0]));
+        for row in 1..6 {
+            assert!(
+                std::sync::Arc::ptr_eq(&first.grid[row], &second.grid[row]),
+                "clean row {row} should share Arc across snapshots"
+            );
+        }
+    }
+
+    #[test]
+    fn search_grid_prefilter_matches_unprefiltered_scan_across_edge_cases() {
+        let mut term = NativeTerminal::new(10, 6).expect("create NativeTerminal");
+        // Mix of soft-wrapped lines, CJK, Kelvin sign, Greek sigma, leading spaces, and blank rows.
+        term.feed_str("abcdefghijKLM\r\n  Error  \r\nΟΣΑ K 東京\r\nplain line\r\n\r\n")
+            .expect("feed");
+        let total_rows = term.total_rows().expect("total_rows");
+        let cols = term.cols().expect("cols");
+
+        let cases = [
+            ("ijKL", true),
+            ("ijkl", false),
+            ("Error", true),
+            ("  Error  ", true),
+            ("k", false),
+            ("K", true),
+            ("ος", false),
+            ("東京", false),
+            ("東京", true),
+            ("   ", true),
+            ("missing", false),
+            ("missing", true),
+        ];
+
+        for (query, case_sensitive) in cases {
+            let fast = term.search_grid(query, case_sensitive).unwrap();
+            let normalized = if case_sensitive {
+                query.to_owned()
+            } else {
+                query.to_lowercase()
+            };
+            let mut reference = Vec::new();
+            crate::search::search_grid_range(
+                term.handle,
+                cols,
+                0,
+                total_rows.min(usize::from(u16::MAX) + 1),
+                &normalized,
+                case_sensitive,
+                &mut reference,
+            )
+            .unwrap();
+            assert_eq!(
+                fast, reference,
+                "parity mismatch for query={query:?} case_sensitive={case_sensitive}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_search_grid_prefilter() {
+        let mut term = NativeTerminal::new(80, 24).expect("create NativeTerminal");
+        let mut payload = String::new();
+        for i in 0..2000 {
+            if i == 1500 {
+                payload.push_str("line 1500: CRITICAL_NEEDLE_k_東京 found here\r\n");
+            } else {
+                payload.push_str(&format!(
+                    "line {i:04}: normal application log output with steady status ok\r\n"
+                ));
+            }
+        }
+        term.feed_str(&payload).expect("feed");
+        let total_rows = term.total_rows().expect("total_rows");
+
+        let iters = 20usize;
+        let t0 = std::time::Instant::now();
+        let mut total_matches = 0usize;
+        for _ in 0..iters {
+            total_matches += term
+                .search_grid("CRITICAL_NEEDLE_k_東京", true)
+                .unwrap()
+                .len();
+        }
+        let elapsed = t0.elapsed();
+        assert_eq!(total_matches, iters);
+        println!(
+            "10WH_BENCH search_grid rows={} iters={} total_ms={:.2} per_iter_us={:.1}",
+            total_rows,
+            iters,
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1_000_000.0 / iters as f64
+        );
+    }
 }

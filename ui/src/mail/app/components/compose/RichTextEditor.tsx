@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
@@ -24,6 +24,12 @@ import { useToast } from "../ui/Toast";
 import { Input } from "../ui/Input";
 import { cn } from "../../lib/utils";
 import { isMobile } from "../../utils/platform";
+
+export const RICH_TEXT_DEBOUNCE_MS = 150;
+
+export interface RichTextEditorHandle {
+  flush: () => { html: string; text: string } | null;
+}
 
 interface RichTextEditorProps {
   content: string;
@@ -62,13 +68,53 @@ function ToolbarButton({
   );
 }
 
-export function RichTextEditor({ content, onChange, placeholder, ariaLabel, autoFocus }: RichTextEditorProps) {
+export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorProps>(function RichTextEditor(
+  { content, onChange, placeholder, ariaLabel, autoFocus },
+  ref,
+) {
   const { t } = useTranslation();
   const { toast } = useToast();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const mobile = isMobile();
   const [showLinkInput, setShowLinkInput] = useState(false);
   const [linkValue, setLinkValue] = useState("");
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+  const lastEmittedHtmlRef = useRef<string | null>(content);
+  const dirtyRef = useRef(false);
+  const debounceTimerRef = useRef<number | null>(null);
+  const editorInstanceRef = useRef<ReturnType<typeof useEditor> | null>(null);
+
+  const flush = useCallback((): { html: string; text: string } | null => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    const ed = editorInstanceRef.current;
+    if (!dirtyRef.current || !ed) return null;
+    dirtyRef.current = false;
+    const html = ed.getHTML();
+    const text = ed.getText();
+    lastEmittedHtmlRef.current = html;
+    onChangeRef.current(html, text);
+    return { html, text };
+  }, []);
+
+  useImperativeHandle(ref, () => ({ flush }), [flush]);
+
+  const scheduleEmit = useCallback(() => {
+    dirtyRef.current = true;
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+    }
+    debounceTimerRef.current = window.setTimeout(flush, RICH_TEXT_DEBOUNCE_MS);
+  }, [flush]);
+
+  useEffect(() => {
+    return () => {
+      flush();
+    };
+  }, [flush]);
 
   useEffect(() => {
     if (!showLinkInput) return;
@@ -96,8 +142,11 @@ export function RichTextEditor({ content, onChange, placeholder, ariaLabel, auto
       ...mahoComposeMarkers,
     ],
     content,
-    onUpdate: ({ editor }) => {
-      onChange(editor.getHTML(), editor.getText());
+    onUpdate: () => {
+      scheduleEmit();
+    },
+    onBlur: () => {
+      flush();
     },
     editorProps: {
       attributes: {
@@ -111,13 +160,18 @@ export function RichTextEditor({ content, onChange, placeholder, ariaLabel, auto
       },
     },
   });
+  editorInstanceRef.current = editor;
 
   useEffect(() => {
     if (!editor) return;
+    if (content === lastEmittedHtmlRef.current) return;
 
     const currentHtml = editor.getHTML();
     if (currentHtml !== content) {
+      lastEmittedHtmlRef.current = content;
       editor.commands.setContent(content, { emitUpdate: false });
+    } else {
+      lastEmittedHtmlRef.current = currentHtml;
     }
   }, [content, editor]);
 
@@ -312,4 +366,4 @@ export function RichTextEditor({ content, onChange, placeholder, ariaLabel, auto
       </div>
     </div>
   );
-}
+});

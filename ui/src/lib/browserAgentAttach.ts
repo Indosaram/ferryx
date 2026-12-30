@@ -12,7 +12,7 @@
 //
 // IPC failures stay structured `{ code, message, details }`; nothing here matches message text.
 
-import { useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 
 import {
   attachBrowserAgentController,
@@ -247,36 +247,74 @@ type Listener = () => void;
 function createAttachmentStore() {
   let attachments: Readonly<Record<string, BrowserAgentAttachment>> = {};
   const listeners = new Set<Listener>();
-  const emit = () => {
+  const listenersByBrowserId = new Map<string, Set<Listener>>();
+  const emitGlobal = () => {
     for (const listener of listeners) listener();
+  };
+  const emitTab = (browserId: string) => {
+    const tabListeners = listenersByBrowserId.get(browserId);
+    if (!tabListeners) return;
+    for (const listener of tabListeners) listener();
   };
   return {
     get: (): Readonly<Record<string, BrowserAgentAttachment>> => attachments,
+    getTab(browserId: string): BrowserAgentAttachment | null {
+      return attachments[browserId] ?? null;
+    },
     set(attachment: BrowserAgentAttachment) {
       attachments = { ...attachments, [attachment.browserId]: attachment };
-      emit();
+      emitTab(attachment.browserId);
+      emitGlobal();
     },
     remove(browserId: string) {
       if (!attachments[browserId]) return;
       const next = { ...attachments };
       delete next[browserId];
       attachments = next;
-      emit();
+      emitTab(browserId);
+      emitGlobal();
     },
     /** Drops every attachment whose controller was revoked (elsewhere, e.g. in Settings). */
     dropControllers(revokedControllerIds: ReadonlySet<string>) {
-      const kept = Object.values(attachments).filter((attachment) => !revokedControllerIds.has(attachment.controllerId));
-      if (kept.length === Object.keys(attachments).length) return;
+      const removedIds: string[] = [];
+      const kept: BrowserAgentAttachment[] = [];
+      for (const attachment of Object.values(attachments)) {
+        if (revokedControllerIds.has(attachment.controllerId)) {
+          removedIds.push(attachment.browserId);
+        } else {
+          kept.push(attachment);
+        }
+      }
+      if (removedIds.length === 0) return;
       attachments = Object.fromEntries(kept.map((attachment) => [attachment.browserId, attachment]));
-      emit();
+      for (const browserId of removedIds) emitTab(browserId);
+      emitGlobal();
     },
     subscribe(listener: Listener) {
       listeners.add(listener);
-      return () => listeners.delete(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    subscribeTab(browserId: string, listener: Listener) {
+      let set = listenersByBrowserId.get(browserId);
+      if (!set) {
+        set = new Set<Listener>();
+        listenersByBrowserId.set(browserId, set);
+      }
+      set.add(listener);
+      return () => {
+        const current = listenersByBrowserId.get(browserId);
+        if (!current) return;
+        current.delete(listener);
+        if (current.size === 0) listenersByBrowserId.delete(browserId);
+      };
     },
     reset() {
+      const prevIds = Object.keys(attachments);
       attachments = {};
-      emit();
+      for (const browserId of prevIds) emitTab(browserId);
+      emitGlobal();
     },
   };
 }
@@ -284,12 +322,21 @@ function createAttachmentStore() {
 export const browserAgentAttachments = createAttachmentStore();
 export type BrowserAgentAttachmentStore = typeof browserAgentAttachments;
 
+const NOOP_UNSUBSCRIBE = () => {};
+
 export function useBrowserAgentAttachment(
   browserId: string | null | undefined,
   store: BrowserAgentAttachmentStore = browserAgentAttachments,
 ): BrowserAgentAttachment | null {
-  const all = useSyncExternalStore(store.subscribe, store.get, store.get);
-  return browserId ? all[browserId] ?? null : null;
+  const subscribe = useCallback(
+    (onStoreChange: Listener) => (browserId ? store.subscribeTab(browserId, onStoreChange) : NOOP_UNSUBSCRIBE),
+    [browserId, store],
+  );
+  const getSnapshot = useCallback(
+    () => (browserId ? store.getTab(browserId) : null),
+    [browserId, store],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
 // ---- Orchestration ---------------------------------------------------------------------------

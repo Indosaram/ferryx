@@ -292,7 +292,7 @@ impl FakeBox {
         );
         let client = upstream_client().resolve("bound.test", upstream);
         let proxy = CredentialProxy::new(vec![credential], client.build().unwrap()).unwrap();
-        let (mut io, host) = tokio::io::duplex(1 << 20);
+        let (mut io, host) = tokio::io::duplex(4 * WINDOW_BYTES);
         let (reader, writer) = tokio::io::split(host);
         let spec = RunSpec {
             argv: vec!["true".into()],
@@ -364,9 +364,16 @@ async fn a_forged_open_is_refused_and_a_flood_ends_the_session() {
         );
     }
     assert_eq!(fake.open(99, "bound.test", port).await, OPENED);
-    for _ in 0..8 {
-        fake.send(DATA, 99, &vec![b'x'; CHUNK * 2]).await;
+    let flood_chunks = WINDOW_BYTES / MAX_FRAME + 2;
+    let mut flood_buf = Vec::with_capacity(flood_chunks * (9 + MAX_FRAME));
+    let payload = vec![b'x'; MAX_FRAME];
+    for _ in 0..flood_chunks {
+        flood_buf.push(DATA);
+        flood_buf.extend_from_slice(&99u32.to_be_bytes());
+        flood_buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        flood_buf.extend_from_slice(&payload);
     }
+    let _ = fake.io.write_all(&flood_buf).await;
     let error = fake.run.await.unwrap().unwrap_err();
     assert!(error.contains("window"), "{error}");
 }
@@ -431,4 +438,33 @@ async fn a_stalled_stream_does_not_block_another() {
         }
     }
     assert!(String::from_utf8(reply).unwrap().contains("small"));
+}
+
+#[tokio::test]
+async fn coalesced_window_acks_sustain_multi_window_transfer_without_deadlock() {
+    let (_listener, address) = listener().await;
+    // Transfer 5 MiB (> 2x the 2 MiB WINDOW_BYTES) to verify coalesced WINDOW replenishment.
+    let script = "head -c 5242880 /dev/zero | tr '\\0' y; exit 0";
+    let session = Session::start(address, upstream_client(), &["sh", "-c", script], None).await;
+    let (outcome, text) = session.finish().await;
+    assert_eq!(outcome, Outcome::Exited(0));
+    assert_eq!(text.len(), 5_242_880);
+}
+
+#[tokio::test]
+#[ignore = "10WH benchmark"]
+async fn bench_proxy_tunnel_multi_window_throughput() {
+    let (_listener, address) = listener().await;
+    let bytes = 8 * 1024 * 1024usize;
+    let script = format!("head -c {bytes} /dev/zero | tr '\\0' z; exit 0");
+    let started = std::time::Instant::now();
+    let session = Session::start(address, upstream_client(), &["sh", "-c", &script], None).await;
+    let (outcome, text) = session.finish().await;
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(outcome, Outcome::Exited(0));
+    assert_eq!(text.len(), bytes);
+    let mib_per_sec = (bytes as f64 / (1024.0 * 1024.0)) / (elapsed_ms / 1000.0);
+    println!(
+        "10WH_BENCH proxy_tunnel::throughput bytes={bytes} window={WINDOW_BYTES} chunk={CHUNK} elapsed_ms={elapsed_ms:.2} mib_per_sec={mib_per_sec:.2}"
+    );
 }

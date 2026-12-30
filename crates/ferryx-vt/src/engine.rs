@@ -65,15 +65,34 @@ struct Anchor {
     y: u32,
 }
 
+/// Reusable stack scratch buffers for cell extraction so `read_cell` avoids
+/// zero-filling 2 KiB of URI buffer + 256 B of grapheme buffer per cell.
+struct CellReadScratch {
+    cps: [u32; 64],
+    ubuf: [u8; URI_MAX],
+}
+
+impl CellReadScratch {
+    fn new() -> Self {
+        Self {
+            cps: [0u32; 64],
+            ubuf: [0u8; URI_MAX],
+        }
+    }
+}
+
 pub struct VtEngine {
     term: Terminal,
     render: RenderState,
+    row_iter: RowIterator,
     sink: Box<Sink>,
     sb_rows: usize,
     cols: u16,
     rows: u16,
     screen: c_int,
     anchor: Option<Anchor>,
+    #[cfg(test)]
+    last_screen_rows_read: usize,
 }
 
 unsafe impl Send for VtEngine {}
@@ -209,6 +228,7 @@ impl VtEngine {
         let (cols, rows) = normalize_size(cols, rows);
         let mut term: Terminal = ptr::null_mut();
         let mut render: RenderState = ptr::null_mut();
+        let mut row_iter: RowIterator = ptr::null_mut();
         unsafe {
             check(
                 ghostty_terminal_new(ptr::null(), &mut term, cols, rows),
@@ -217,6 +237,10 @@ impl VtEngine {
             check(
                 ghostty_render_state_new(ptr::null(), &mut render),
                 "render_state_new",
+            );
+            check(
+                ghostty_render_state_row_iterator_new(ptr::null(), &mut row_iter),
+                "render_state_row_iterator_new",
             );
         }
         let mut sink = Box::new(Sink {
@@ -291,12 +315,15 @@ impl VtEngine {
         let mut e = VtEngine {
             term,
             render,
+            row_iter,
             sink,
             sb_rows: 0,
             cols,
             rows,
             screen: 0,
             anchor: None,
+            #[cfg(test)]
+            last_screen_rows_read: 0,
         };
         e.arm();
         e
@@ -413,6 +440,7 @@ impl VtEngine {
             self.get_ok(DATA_ACTIVE_SCREEN),
         );
         let sb: usize = self.get_ok(DATA_SCROLLBACK_ROWS);
+        let mut keep_anchor_y: Option<u32> = None;
         let step = if cols != self.cols || rows != self.rows || screen != self.screen {
             Step::Rewritten
         } else {
@@ -437,20 +465,49 @@ impl VtEngine {
                         {
                             Step::Rewritten
                         } else {
-                            Step::Appended {
-                                evicted,
-                                appended: sb + evicted - before,
+                            let appended = sb + evicted - before;
+                            if appended == 0 && sb > 0 && c.y == (sb - 1) as u32 {
+                                keep_anchor_y = Some(c.y);
                             }
+                            Step::Appended { evicted, appended }
                         }
                     }
                 }
             }
         };
+        if let Some(y) = keep_anchor_y {
+            if let Some(a) = self.anchor.as_mut() {
+                a.y = y;
+            }
+            self.sb_rows = sb;
+            return step;
+        }
+        if matches!(step, Step::Appended { appended: 0, .. })
+            && sb == 0
+            && self.anchor.is_none()
+            && cols == self.cols
+            && rows == self.rows
+            && screen == self.screen
+        {
+            return step;
+        }
         self.arm();
         step
     }
 
     fn read_row(&self, tag: c_int, y: u32, cols: u16, links: &mut LinkTable) -> RowData {
+        let mut scratch = CellReadScratch::new();
+        self.read_row_with_scratch(tag, y, cols, links, &mut scratch)
+    }
+
+    fn read_row_with_scratch(
+        &self,
+        tag: c_int,
+        y: u32,
+        cols: u16,
+        links: &mut LinkTable,
+        scratch: &mut CellReadScratch,
+    ) -> RowData {
         let mut gref = GridRef::default();
         unsafe {
             check(
@@ -469,18 +526,25 @@ impl VtEngine {
         };
         let mut cells = Vec::with_capacity(cols as usize);
         for x in 0..cols {
-            unsafe {
-                check(
-                    ghostty_terminal_grid_ref(self.term, Point::new(tag, x, y), &mut gref),
-                    "grid_ref",
-                )
-            };
-            cells.push(self.read_cell(&gref, links));
+            if x > 0 {
+                unsafe {
+                    check(
+                        ghostty_terminal_grid_ref(self.term, Point::new(tag, x, y), &mut gref),
+                        "grid_ref",
+                    )
+                };
+            }
+            cells.push(self.read_cell_with_scratch(&gref, links, scratch));
         }
         RowData { wrapped, cells }
     }
 
-    fn read_cell(&self, gref: &GridRef, links: &mut LinkTable) -> Cell {
+    fn read_cell_with_scratch(
+        &self,
+        gref: &GridRef,
+        links: &mut LinkTable,
+        scratch: &mut CellReadScratch,
+    ) -> Cell {
         let mut raw: sys::Cell = 0;
         unsafe { check(ghostty_grid_ref_cell(gref, &mut raw), "grid_ref_cell") };
         let mut wide: u32 = 0;
@@ -490,18 +554,19 @@ impl VtEngine {
                 "cell wide",
             )
         };
-        let mut cps = [0u32; 64];
         let mut n = 0usize;
-        let r = unsafe { ghostty_grid_ref_graphemes(gref, cps.as_mut_ptr(), cps.len(), &mut n) };
+        let r = unsafe {
+            ghostty_grid_ref_graphemes(gref, scratch.cps.as_mut_ptr(), scratch.cps.len(), &mut n)
+        };
         if r == OUT_OF_SPACE {
-            n = cps.len();
+            n = scratch.cps.len();
         } else {
             check(r, "graphemes");
         }
-        let codepoint = if n > 0 { cps[0] } else { 0 };
+        let codepoint = if n > 0 { scratch.cps[0] } else { 0 };
         let grapheme_extra = (n > 1).then(|| {
             let mut s = String::new();
-            for cp in &cps[1..n] {
+            for cp in &scratch.cps[1..n] {
                 if let Some(ch) = char::from_u32(*cp) {
                     if s.len() + ch.len_utf8() > GRAPHEME_EXTRA_MAX {
                         break;
@@ -539,13 +604,17 @@ impl VtEngine {
         set(st.invisible, 8, &mut attrs);
         set(st.strikethrough, 9, &mut attrs);
         set(st.overline, 10, &mut attrs);
-        let mut ubuf = [0u8; URI_MAX];
         let mut ulen = 0usize;
         let hr = unsafe {
-            ghostty_grid_ref_hyperlink_uri(gref, ubuf.as_mut_ptr(), ubuf.len(), &mut ulen)
+            ghostty_grid_ref_hyperlink_uri(
+                gref,
+                scratch.ubuf.as_mut_ptr(),
+                scratch.ubuf.len(),
+                &mut ulen,
+            )
         };
         let hyperlink_id = if hr == SUCCESS && ulen > 0 {
-            std::str::from_utf8(&ubuf[..ulen])
+            std::str::from_utf8(&scratch.ubuf[..ulen])
                 .ok()
                 .map_or(0, |u| links.intern(u))
         } else {
@@ -658,13 +727,7 @@ impl VtEngine {
         }
     }
 
-    fn cursor(&self) -> Cursor {
-        unsafe {
-            check(
-                ghostty_render_state_update(self.render, self.term),
-                "render_state_update",
-            )
-        };
+    fn cursor_from_render_state(&self) -> Cursor {
         let (mut style, mut visible, mut blinking): (c_int, bool, bool) = (1, true, false);
         unsafe {
             ghostty_render_state_get(
@@ -698,6 +761,16 @@ impl VtEngine {
         }
     }
 
+    fn cursor(&self) -> Cursor {
+        unsafe {
+            check(
+                ghostty_render_state_update(self.render, self.term),
+                "render_state_update",
+            )
+        };
+        self.cursor_from_render_state()
+    }
+
     fn title(&self) -> String {
         let mut s = GString::default();
         if self.get(DATA_TITLE, &mut s) != SUCCESS {
@@ -712,18 +785,198 @@ impl VtEngine {
     }
 
     pub fn read_screen(&self, links: &mut LinkTable) -> ScreenState {
+        let mut scratch = CellReadScratch::new();
         let screen = (0..self.rows as u32)
-            .map(|y| self.read_row(POINT_ACTIVE, y, self.cols, links))
+            .map(|y| self.read_row_with_scratch(POINT_ACTIVE, y, self.cols, links, &mut scratch))
             .collect();
+        let cursor = self.cursor();
+        unsafe {
+            check(
+                ghostty_render_state_clean(self.render),
+                "render_state_clean",
+            )
+        };
         ScreenState {
             cols: self.cols,
             rows: self.rows,
             screen,
-            cursor: self.cursor(),
+            cursor,
             modes: self.modes(),
             palette: self.palette(),
             title: self.title(),
         }
+    }
+
+    /// Incrementally updates `screen` in place using libghostty-vt's dirty row
+    /// tracking (`RS_DIRTY` / `RS_ROW_DIRTY`), reading only rows that changed
+    /// since the previous `read_screen` or `apply_dirty_screen_rows` call.
+    fn apply_dirty_screen_rows(
+        &mut self,
+        links: &mut LinkTable,
+        screen: &mut Vec<RowData>,
+        screen_row_bytes: &mut Vec<usize>,
+        screen_bytes: &mut usize,
+    ) -> (Vec<(u16, RowData)>, Cursor) {
+        unsafe {
+            check(
+                ghostty_render_state_update(self.render, self.term),
+                "render_state_update",
+            )
+        };
+        let cursor = self.cursor_from_render_state();
+        let mut dirty: c_int = 2;
+        unsafe {
+            check(
+                ghostty_render_state_get(
+                    self.render,
+                    RS_DIRTY,
+                    &mut dirty as *mut c_int as *mut c_void,
+                ),
+                "render_state_get(dirty)",
+            )
+        };
+
+        let row_count = self.rows as usize;
+        let same_len = screen.len() == row_count && screen_row_bytes.len() == row_count;
+        let mut dirty_rows = Vec::new();
+        #[cfg(test)]
+        let mut rows_read = 0usize;
+
+        if same_len && dirty == 0 {
+            // Fast path: Ghostty reports zero dirty rows on the active screen.
+        } else if same_len && dirty == 1 {
+            let mut row_iter_slot = self.row_iter;
+            unsafe {
+                check(
+                    ghostty_render_state_get(
+                        self.render,
+                        RS_ROW_ITERATOR,
+                        &mut row_iter_slot as *mut RowIterator as *mut c_void,
+                    ),
+                    "render_state_get(row_iterator)",
+                )
+            };
+            if !row_iter_slot.is_null() {
+                self.row_iter = row_iter_slot;
+            }
+            let mut scratch = CellReadScratch::new();
+            let mut y = 0usize;
+            while y < row_count
+                && unsafe { ghostty_render_state_row_iterator_next(self.row_iter) } != 0
+            {
+                let mut row_dirty: u8 = 1;
+                unsafe {
+                    check(
+                        ghostty_render_state_row_get(
+                            self.row_iter,
+                            RS_ROW_DIRTY,
+                            &mut row_dirty as *mut u8 as *mut c_void,
+                        ),
+                        "render_state_row_get(dirty)",
+                    )
+                };
+                if row_dirty != 0 {
+                    let new_row = self.read_row_with_scratch(
+                        POINT_ACTIVE,
+                        y as u32,
+                        self.cols,
+                        links,
+                        &mut scratch,
+                    );
+                    #[cfg(test)]
+                    {
+                        rows_read += 1;
+                    }
+                    if screen[y] != new_row {
+                        let new_len = row_encoded_len(&new_row);
+                        *screen_bytes = *screen_bytes - screen_row_bytes[y] + new_len;
+                        screen_row_bytes[y] = new_len;
+                        dirty_rows.push((y as u16, new_row.clone()));
+                        screen[y] = new_row;
+                    }
+                }
+                y += 1;
+            }
+            while y < row_count {
+                let new_row = self.read_row_with_scratch(
+                    POINT_ACTIVE,
+                    y as u32,
+                    self.cols,
+                    links,
+                    &mut scratch,
+                );
+                #[cfg(test)]
+                {
+                    rows_read += 1;
+                }
+                if screen[y] != new_row {
+                    let new_len = row_encoded_len(&new_row);
+                    *screen_bytes = *screen_bytes - screen_row_bytes[y] + new_len;
+                    screen_row_bytes[y] = new_len;
+                    dirty_rows.push((y as u16, new_row.clone()));
+                    screen[y] = new_row;
+                }
+                y += 1;
+            }
+        } else {
+            let mut scratch = CellReadScratch::new();
+            if same_len {
+                for y in 0..row_count {
+                    let new_row = self.read_row_with_scratch(
+                        POINT_ACTIVE,
+                        y as u32,
+                        self.cols,
+                        links,
+                        &mut scratch,
+                    );
+                    #[cfg(test)]
+                    {
+                        rows_read += 1;
+                    }
+                    if screen[y] != new_row {
+                        let new_len = row_encoded_len(&new_row);
+                        *screen_bytes = *screen_bytes - screen_row_bytes[y] + new_len;
+                        screen_row_bytes[y] = new_len;
+                        dirty_rows.push((y as u16, new_row.clone()));
+                        screen[y] = new_row;
+                    }
+                }
+            } else {
+                let mut new_screen = Vec::with_capacity(row_count);
+                for y in 0..row_count {
+                    let new_row = self.read_row_with_scratch(
+                        POINT_ACTIVE,
+                        y as u32,
+                        self.cols,
+                        links,
+                        &mut scratch,
+                    );
+                    #[cfg(test)]
+                    {
+                        rows_read += 1;
+                    }
+                    if screen.get(y) != Some(&new_row) {
+                        dirty_rows.push((y as u16, new_row.clone()));
+                    }
+                    new_screen.push(new_row);
+                }
+                *screen_row_bytes = new_screen.iter().map(row_encoded_len).collect();
+                *screen_bytes = screen_row_bytes.iter().sum();
+                *screen = new_screen;
+            }
+        }
+
+        unsafe {
+            check(
+                ghostty_render_state_clean(self.render),
+                "render_state_clean",
+            )
+        };
+        #[cfg(test)]
+        {
+            self.last_screen_rows_read = rows_read;
+        }
+        (dirty_rows, cursor)
     }
 
     pub fn scrollback_rows(&self) -> usize {
@@ -783,8 +1036,11 @@ impl VtEngine {
     }
 
     pub fn read_scrollback(&self, from: usize, links: &mut LinkTable) -> Vec<RowData> {
+        let mut scratch = CellReadScratch::new();
         (from..self.sb_rows)
-            .map(|y| self.read_row(POINT_HISTORY, y as u32, self.cols, links))
+            .map(|y| {
+                self.read_row_with_scratch(POINT_HISTORY, y as u32, self.cols, links, &mut scratch)
+            })
             .collect()
     }
 }
@@ -795,6 +1051,7 @@ impl Drop for VtEngine {
             unsafe { ghostty_tracked_grid_ref_free(a.tracked) };
         }
         unsafe {
+            ghostty_render_state_row_iterator_free(self.row_iter);
             ghostty_render_state_free(self.render);
             ghostty_terminal_free(self.term);
         }
@@ -1013,39 +1270,25 @@ impl HostTerminal {
     }
 
     fn apply_screen_diff(&mut self) -> ScreenDiff {
-        let s = self.engine.read_screen(&mut self.links);
-        let mut dirty_rows = Vec::new();
-        let same_len = self.replica.screen.len() == s.screen.len()
-            && self.screen_row_bytes.len() == s.screen.len();
-        if same_len {
-            for (i, new_row) in s.screen.iter().enumerate() {
-                if &self.replica.screen[i] != new_row {
-                    let new_len = row_encoded_len(new_row);
-                    self.screen_bytes = self.screen_bytes - self.screen_row_bytes[i] + new_len;
-                    self.screen_row_bytes[i] = new_len;
-                    dirty_rows.push((i as u16, new_row.clone()));
-                }
-            }
-        } else {
-            for (i, new_row) in s.screen.iter().enumerate() {
-                if self.replica.screen.get(i) != Some(new_row) {
-                    dirty_rows.push((i as u16, new_row.clone()));
-                }
-            }
-            self.screen_row_bytes = s.screen.iter().map(row_encoded_len).collect();
-            self.screen_bytes = self.screen_row_bytes.iter().sum();
-        }
-        let cursor = (self.replica.cursor != s.cursor).then(|| s.cursor.clone());
-        let modes = (self.replica.modes != s.modes).then(|| s.modes.clone());
-        let palette = (self.replica.palette != s.palette).then(|| s.palette.clone());
-        let title = (self.replica.title != s.title).then(|| s.title.clone());
-        self.replica.cols = s.cols;
-        self.replica.rows = s.rows;
-        self.replica.screen = s.screen;
-        self.replica.cursor = s.cursor;
-        self.replica.modes = s.modes;
-        self.replica.palette = s.palette;
-        self.replica.title = s.title;
+        let (dirty_rows, new_cursor) = self.engine.apply_dirty_screen_rows(
+            &mut self.links,
+            &mut self.replica.screen,
+            &mut self.screen_row_bytes,
+            &mut self.screen_bytes,
+        );
+        let new_modes = self.engine.modes();
+        let new_palette = self.engine.palette();
+        let new_title = self.engine.title();
+        let cursor = (self.replica.cursor != new_cursor).then(|| new_cursor.clone());
+        let modes = (self.replica.modes != new_modes).then(|| new_modes.clone());
+        let palette = (self.replica.palette != new_palette).then(|| new_palette.clone());
+        let title = (self.replica.title != new_title).then(|| new_title.clone());
+        self.replica.cols = self.engine.cols();
+        self.replica.rows = self.engine.rows();
+        self.replica.cursor = new_cursor;
+        self.replica.modes = new_modes;
+        self.replica.palette = new_palette;
+        self.replica.title = new_title;
         if !self.links.uris.is_empty() {
             let referenced = self.replica.referenced_links();
             self.links.retain_referenced(&referenced);
@@ -1261,5 +1504,93 @@ mod tests {
         // Zero cell metrics safely fall back to defaults (8, 16).
         let _ = t.resize_with_cell_metrics(80, 24, Some((0, 0)));
         assert_eq!(t.cell_metrics(), (8, 16));
+    }
+
+    #[test]
+    fn dirty_row_fast_path_reads_only_changed_rows_and_matches_full_screen() {
+        let mut t = HostTerminal::new(80, 24, 200);
+        // No-op feed must read zero screen rows.
+        let noop = t.feed(b"");
+        assert!(!noop.changed);
+        assert_eq!(t.engine.last_screen_rows_read, 0);
+
+        // Single-line update on 24-row screen should read far fewer than all 24 rows.
+        let adv = t.feed(b"hello world");
+        assert!(adv.changed);
+        assert!(
+            t.engine.last_screen_rows_read <= 2,
+            "expected <= 2 dirty rows read, got {}",
+            t.engine.last_screen_rows_read
+        );
+
+        // Verify exact parity with a fresh full read_screen across hyperlinks, CJK, graphemes,
+        // scrolling, alt-screen switch, and resize.
+        let sequences: &[&[u8]] = &[
+            b"\r\n\x1b]8;;https://example.com/a\x1b\\link-a\x1b]8;;\x1b\\ e\xcc\x81 \xe6\x9d\xb1\xe4\xba\xac",
+            b"\x1b[5;10Hrow5-edit",
+            b"\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\nscrolled-line",
+            b"\x1b[?1049halt-screen-content",
+            b"\x1b[?1049lback-to-primary",
+        ];
+        for seq in sequences {
+            let _ = t.feed(seq);
+            let mut full_links = LinkTable::default();
+            let full = t.engine.read_screen(&mut full_links);
+            assert_eq!(t.replica.screen.len(), full.screen.len());
+            for (y, (inc_row, full_row)) in
+                t.replica.screen.iter().zip(full.screen.iter()).enumerate()
+            {
+                assert_eq!(inc_row.wrapped, full_row.wrapped, "row {y} wrap mismatch");
+                assert_eq!(
+                    inc_row.cells.len(),
+                    full_row.cells.len(),
+                    "row {y} col count mismatch"
+                );
+                for (x, (ic, fc)) in inc_row.cells.iter().zip(full_row.cells.iter()).enumerate() {
+                    assert_eq!(ic.codepoint, fc.codepoint, "({x},{y}) codepoint mismatch");
+                    assert_eq!(
+                        ic.grapheme_extra, fc.grapheme_extra,
+                        "({x},{y}) grapheme mismatch"
+                    );
+                    assert_eq!(ic.width, fc.width, "({x},{y}) width mismatch");
+                    assert_eq!(ic.fg, fc.fg, "({x},{y}) fg mismatch");
+                    assert_eq!(ic.bg, fc.bg, "({x},{y}) bg mismatch");
+                    assert_eq!(ic.attrs, fc.attrs, "({x},{y}) attrs mismatch");
+                    assert_eq!(
+                        t.links.uris.get(&ic.hyperlink_id),
+                        full_links.uris.get(&fc.hyperlink_id),
+                        "({x},{y}) hyperlink URI mismatch"
+                    );
+                }
+            }
+            assert_eq!(
+                t.non_scrollback_len(),
+                reference_non_scrollback_len(&t.replica)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_host_terminal_feed() {
+        let mut t = HostTerminal::new(240, 80, 1000);
+        // Prime scrollback so anchor observe() path is active.
+        for i in 0..100 {
+            t.feed(format!("bootstrap line {i}\r\n").as_bytes());
+        }
+        let iters = 500usize;
+        let t0 = std::time::Instant::now();
+        for i in 0..iters {
+            let chunk = format!("\x1b[1;1Htick {i:04} status=ok");
+            let adv = t.feed(chunk.as_bytes());
+            assert!(adv.changed);
+        }
+        let elapsed = t0.elapsed();
+        println!(
+            "10WH_BENCH host_terminal_feed grid=240x80 iters={} total_ms={:.2} per_iter_us={:.1}",
+            iters,
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1_000_000.0 / iters as f64
+        );
     }
 }

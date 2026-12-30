@@ -45,5 +45,14 @@ describe("scanTerminalOscTitles", () => {
 
   it("ignores non-title escape sequences and ordinary output", () => {
     expect(scanTerminalOscTitles("\x1b[31mred\x1b[0m zsh /repo")).toEqual({ titles: [], carry: "" });
+    expect(scanTerminalOscTitles("plain stdout line with no escape byte\r\n")).toEqual({ titles: [], carry: "" });
+    expect(scanTerminalOscTitles("", "")).toEqual({ titles: [], carry: "" });
+  });
+
+  it("picks the earliest terminator among BEL, ESC \\, and C1 ST", () => {
+    expect(scanTerminalOscTitles("\x1b]0;first\x1b\\mid\x1b]2;second\x9cmid\x1b]1;third\x07end")).toEqual({
+      titles: ["first", "second", "third"],
+      carry: "",
+    });
   });
 });

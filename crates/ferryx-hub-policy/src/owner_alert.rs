@@ -8,6 +8,8 @@ use crate::error::Result;
 use crate::storage::WriteTx;
 
 pub const OBLIGATION_PREFIX: &str = "obl:owner-alert:";
+/// Exclusive upper bound matching [`OBLIGATION_PREFIX`] (`':'` + 1 == `';'`) for B-tree range seeks.
+const OBLIGATION_PREFIX_END: &str = "obl:owner-alert;";
 /// Retry window: older undelivered owner alerts are cancelled and explicitly suppressed.
 pub const MAX_ALERT_AGE_HOURS: i64 = 24;
 pub const MAX_ALERTS_PER_SWEEP: i64 = 10;
@@ -887,18 +889,23 @@ pub async fn alert_missing_full_disk_access(
 pub async fn reconcile(pool: &SqlitePool) -> Result<u64> {
     let updated = sqlx::query(
         "UPDATE delivery_obligations SET state = 'delivered', updated_at = ?
-          WHERE id LIKE ? || '%'
+          WHERE id >= ? AND id < ?
             AND state = 'pending'
-            AND EXISTS (
-                SELECT 1 FROM chat_outbox o
-                WHERE o.delivered_at IS NOT NULL AND o.cancelled_at IS NULL
-                  AND ((delivery_obligations.report_id IS NOT NULL AND EXISTS (
-                      SELECT 1 FROM report_delivery_parts p
-                      WHERE p.outbox_id = o.id AND p.report_id = delivery_obligations.report_id))
-                    OR (delivery_obligations.report_id IS NULL AND o.text = delivery_obligations.body)))",
+            AND (
+                (delivery_obligations.report_id IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM report_delivery_parts p
+                    JOIN chat_outbox o ON o.id = p.outbox_id
+                    WHERE p.report_id = delivery_obligations.report_id
+                      AND o.delivered_at IS NOT NULL AND o.cancelled_at IS NULL))
+                OR (delivery_obligations.report_id IS NULL AND EXISTS (
+                    SELECT 1 FROM chat_outbox o
+                    WHERE o.text = delivery_obligations.body
+                      AND o.delivered_at IS NOT NULL AND o.cancelled_at IS NULL))
+            )",
     )
     .bind(crate::storage::now_rfc3339())
     .bind(OBLIGATION_PREFIX)
+    .bind(OBLIGATION_PREFIX_END)
     .execute(pool)
     .await?;
     Ok(updated.rows_affected())
@@ -919,36 +926,53 @@ pub async fn repair_orphaned_obligations(
         "UPDATE chat_outbox SET cancelled_at = ?
           WHERE delivered_at IS NULL AND cancelled_at IS NULL
             AND julianday(created_at) < julianday(?)
-            AND EXISTS (SELECT 1 FROM delivery_obligations d
-                WHERE d.id LIKE ? || '%'
-                  AND ((d.report_id IS NOT NULL AND EXISTS (
-                      SELECT 1 FROM report_delivery_parts p
-                      WHERE p.outbox_id = chat_outbox.id AND p.report_id = d.report_id))
-                    OR (d.report_id IS NULL AND d.body = chat_outbox.text)))",
+            AND (
+                EXISTS (
+                    SELECT 1 FROM report_delivery_parts p
+                    JOIN delivery_obligations d ON d.report_id = p.report_id
+                    WHERE p.outbox_id = chat_outbox.id
+                      AND d.id >= ? AND d.id < ?)
+                OR EXISTS (
+                    SELECT 1 FROM delivery_obligations d
+                    WHERE d.id >= ? AND d.id < ?
+                      AND d.report_id IS NULL AND d.body = chat_outbox.text)
+            )",
     )
     .bind(&stamp)
     .bind(&cutoff)
     .bind(OBLIGATION_PREFIX)
+    .bind(OBLIGATION_PREFIX_END)
+    .bind(OBLIGATION_PREFIX)
+    .bind(OBLIGATION_PREFIX_END)
     .execute(&mut *tx)
     .await?
     .rows_affected();
     let settled = sqlx::query(
         "UPDATE delivery_obligations SET state = 'suppressed', updated_at = ?
-          WHERE state = 'pending' AND id LIKE ? || '%'
+          WHERE state = 'pending' AND id >= ? AND id < ?
             -- A report still waiting in the daily digest is not orphaned: its line is queued
             -- at the digest hour, and its obligation settles through reconcile once that line
             -- goes out. Suppressing it here would report the item as never delivered.
             AND NOT EXISTS (SELECT 1 FROM report_digest_pending g
                              WHERE g.report_id = delivery_obligations.report_id)
-            AND NOT EXISTS (SELECT 1 FROM chat_outbox o
-                WHERE ((delivery_obligations.report_id IS NOT NULL AND EXISTS (
+            AND NOT (
+                (delivery_obligations.report_id IS NOT NULL AND EXISTS (
                     SELECT 1 FROM report_delivery_parts p
-                    WHERE p.outbox_id = o.id AND p.report_id = delivery_obligations.report_id))
-                  OR (delivery_obligations.report_id IS NULL AND o.text = delivery_obligations.body))
-                  AND (o.delivered_at IS NOT NULL OR o.cancelled_at IS NULL))",
+                    JOIN chat_outbox o ON o.id = p.outbox_id
+                    WHERE p.report_id = delivery_obligations.report_id
+                      AND (o.delivered_at IS NOT NULL OR o.cancelled_at IS NULL)))
+                OR (delivery_obligations.report_id IS NULL AND EXISTS (
+                    SELECT 1 FROM chat_outbox o
+                    WHERE o.text = delivery_obligations.body
+                      AND (o.delivered_at IS NOT NULL OR o.cancelled_at IS NULL)))
+            )",
     )
-    .bind(&stamp).bind(OBLIGATION_PREFIX)
-    .execute(&mut *tx).await?.rows_affected();
+    .bind(&stamp)
+    .bind(OBLIGATION_PREFIX)
+    .bind(OBLIGATION_PREFIX_END)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
     if terminated > 0 {
         let platform = crate::chat::session::SessionKey::from_storage_key(owner_session)
             .map_or_else(|_| default_home().id().to_owned(), |key| key.platform);
@@ -1072,10 +1096,11 @@ pub async fn repair_misrouted(
     let rows: Vec<(i64, String, String)> = sqlx::query_as(
         "SELECT id, session_key, text FROM chat_outbox
           WHERE delivered_at IS NULL AND cancelled_at IS NULL AND julianday(created_at) >= julianday(?)
-            AND text IN (SELECT body FROM delivery_obligations WHERE id LIKE ? || '%')",
+            AND text IN (SELECT body FROM delivery_obligations WHERE id >= ? AND id < ?)",
     )
     .bind(&since)
     .bind(OBLIGATION_PREFIX)
+    .bind(OBLIGATION_PREFIX_END)
     .fetch_all(pool)
     .await?;
     let mut repaired = 0u64;
@@ -1089,10 +1114,12 @@ pub async fn repair_misrouted(
             .execute(pool)
             .await?;
         sqlx::query(
-            "UPDATE delivery_obligations SET state = 'pending', updated_at = ? WHERE id LIKE ? || '%' AND body = ? AND state = 'delivered'",
+            "UPDATE delivery_obligations SET state = 'pending', updated_at = ?
+              WHERE id >= ? AND id < ? AND body = ? AND state = 'delivered'",
         )
         .bind(now.to_rfc3339())
         .bind(OBLIGATION_PREFIX)
+        .bind(OBLIGATION_PREFIX_END)
         .bind(&text)
         .execute(pool)
         .await?;
@@ -2758,5 +2785,338 @@ mod tests {
         };
         let salience = alert_salience(&read, None, &no_rules());
         assert_eq!(salience, crate::report_gate::Salience::Fyi);
+    }
+
+    async fn explain_details(pool: &SqlitePool, sql: &str) -> Vec<String> {
+        sqlx::query_as::<_, (i64, i64, i64, String)>(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .fetch_all(pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, _, _, detail)| detail)
+            .collect()
+    }
+
+    fn assert_no_full_scan(label: &str, plan: &[String]) {
+        assert!(
+            plan.iter()
+                .all(|line| !line.starts_with("SCAN ") || line.starts_with("SCAN CONSTANT ROW")),
+            "{label} unexpectedly performed a full-table SCAN: {plan:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sql_0961_accepts_literal_now_and_uses_indexes_without_full_scans() {
+        let pool = crate::storage::memory().await.unwrap();
+        // Verify literal 'now' inserts succeed across every indexed timestamp column.
+        sqlx::query(
+            "INSERT INTO chat_outbox(session_key, platform, text, created_at, posted_channel, posted_ts)
+             VALUES('s', 'slack', 't', 'now', 'C1', '1.1')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO delivery_obligations(id, state, body, updated_at, report_id)
+             VALUES('obl:owner-alert:now', 'pending', 't', 'now', 'r-now')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO supervisor_model_calls(cause, role, prompt_bytes, outcome, ms, created_at)
+             VALUES('test', 'decision', 1, 'ok', 1, 'now')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO lane_events(lane_key, lead_session_key, kind, body, created_at, release_at, delivery_reason)
+             VALUES(NULL, 's', 'owner_reply_failed', 'b', 'now', 'now', 'guest_resume_pending')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO outbound_sent(platform, channel, thread, sent_at)
+             VALUES('slack', 'C1', NULL, 'now')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let checks = [
+            (
+                "reconcile",
+                "UPDATE delivery_obligations SET state = 'delivered', updated_at = '2026-12-30T00:00:00+00:00'
+                 WHERE id >= 'obl:owner-alert:' AND id < 'obl:owner-alert;' AND state = 'pending'
+                   AND ((delivery_obligations.report_id IS NOT NULL AND EXISTS (
+                           SELECT 1 FROM report_delivery_parts p JOIN chat_outbox o ON o.id = p.outbox_id
+                           WHERE p.report_id = delivery_obligations.report_id
+                             AND o.delivered_at IS NOT NULL AND o.cancelled_at IS NULL))
+                        OR (delivery_obligations.report_id IS NULL AND EXISTS (
+                           SELECT 1 FROM chat_outbox o
+                           WHERE o.text = delivery_obligations.body
+                             AND o.delivered_at IS NOT NULL AND o.cancelled_at IS NULL)))",
+            ),
+            (
+                "repair_orphaned_settle",
+                "UPDATE delivery_obligations SET state = 'suppressed', updated_at = '2026-12-30T00:00:00+00:00'
+                 WHERE state = 'pending' AND id >= 'obl:owner-alert:' AND id < 'obl:owner-alert;'
+                   AND NOT EXISTS (SELECT 1 FROM report_digest_pending g WHERE g.report_id = delivery_obligations.report_id)
+                   AND NOT ((delivery_obligations.report_id IS NOT NULL AND EXISTS (
+                               SELECT 1 FROM report_delivery_parts p JOIN chat_outbox o ON o.id = p.outbox_id
+                               WHERE p.report_id = delivery_obligations.report_id
+                                 AND (o.delivered_at IS NOT NULL OR o.cancelled_at IS NULL)))
+                            OR (delivery_obligations.report_id IS NULL AND EXISTS (
+                               SELECT 1 FROM chat_outbox o
+                               WHERE o.text = delivery_obligations.body
+                                 AND (o.delivered_at IS NOT NULL OR o.cancelled_at IS NULL))))",
+            ),
+            (
+                "recent_identical",
+                "SELECT EXISTS(SELECT 1 FROM chat_outbox
+                  WHERE session_key = 's' AND text = 't'
+                    AND cancelled_at IS NULL AND created_at >= '2026-12-30T00:00:00+00:00')",
+            ),
+            (
+                "role_health_last_ok",
+                "SELECT created_at FROM supervisor_model_calls
+                  WHERE role = 'decision' AND outcome = 'ok'
+                  ORDER BY created_at DESC, id DESC LIMIT 1",
+            ),
+            (
+                "role_health_failures",
+                "SELECT COUNT(*), MIN(created_at) FROM supervisor_model_calls
+                  WHERE role = 'decision' AND created_at > '2026-12-09T08:00:00+00:00'
+                    AND outcome <> 'ok' AND outcome NOT IN ('cancelled','MHC_CANCELLED')",
+            ),
+            (
+                "action_proposals_active",
+                "SELECT id FROM action_proposals
+                  WHERE state IN ('pending', 'approved', 'auto_allowed') ORDER BY id",
+            ),
+            (
+                "outbound_sent_prune",
+                "DELETE FROM outbound_sent WHERE sent_at <= '2026-12-30T00:00:00+00:00'",
+            ),
+        ];
+        for (label, sql) in checks {
+            let plan = explain_details(&pool, sql).await;
+            assert_no_full_scan(label, &plan);
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_and_repair_orphaned_preserve_legacy_modern_and_digest_obligations() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = Utc::now();
+        let stamp = now.to_rfc3339();
+        let mut tx = pool.begin_write().await.unwrap();
+        for i in 0..500 {
+            sqlx::query(
+                "INSERT INTO chat_outbox(session_key, platform, text, created_at, delivered_at)
+                 VALUES('owner-dm', 'slack', ?, ?, ?)",
+            )
+            .bind(format!("noise-{i}"))
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        // Modern obligation linked via report_delivery_parts to a delivered outbox row.
+        let modern_outbox: i64 = sqlx::query_scalar(
+            "INSERT INTO chat_outbox(session_key, platform, text, created_at, delivered_at)
+             VALUES('owner-dm', 'slack', 'modern-body', ?, ?) RETURNING id",
+        )
+        .bind(&stamp)
+        .bind(&stamp)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO report_delivery_parts(outbox_id, report_id, report_json)
+             VALUES(?, 'rep-modern', '{}')",
+        )
+        .bind(modern_outbox)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO delivery_obligations(id, state, body, updated_at, report_id)
+             VALUES('obl:owner-alert:modern', 'pending', 'modern-body', ?, 'rep-modern')",
+        )
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+        // Legacy obligation (report_id IS NULL) matched by text.
+        sqlx::query(
+            "INSERT INTO chat_outbox(session_key, platform, text, created_at, delivered_at)
+             VALUES('owner-dm', 'slack', 'legacy-body', ?, ?)",
+        )
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO delivery_obligations(id, state, body, updated_at, report_id)
+             VALUES('obl:owner-alert:legacy', 'pending', 'legacy-body', ?, NULL)",
+        )
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+        // Digest-pending obligation (must NOT be suppressed as orphaned).
+        sqlx::query(
+            "INSERT INTO report_digest_pending(topic_key, report_id, source, body, state_hash, created_at)
+             VALUES('topic:digest', 'rep-digest', 'mail', 'digest-body', 'h', ?)",
+        )
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO delivery_obligations(id, state, body, updated_at, report_id)
+             VALUES('obl:owner-alert:digest', 'pending', 'digest-body', ?, 'rep-digest')",
+        )
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+        // Truly orphaned obligation (no outbox row, not in digest).
+        sqlx::query(
+            "INSERT INTO delivery_obligations(id, state, body, updated_at, report_id)
+             VALUES('obl:owner-alert:orphan', 'pending', 'orphan-body', ?, 'rep-orphan')",
+        )
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        assert_eq!(reconcile(&pool).await.unwrap(), 2);
+        assert_eq!(
+            repair_orphaned_obligations(&pool, "owner-dm", now)
+                .await
+                .unwrap(),
+            1
+        );
+
+        let states: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, state FROM delivery_obligations WHERE id >= ? AND id < ? ORDER BY id",
+        )
+        .bind(OBLIGATION_PREFIX)
+        .bind(OBLIGATION_PREFIX_END)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            states,
+            vec![
+                ("obl:owner-alert:digest".to_owned(), "pending".to_owned()),
+                ("obl:owner-alert:legacy".to_owned(), "delivered".to_owned()),
+                ("obl:owner-alert:modern".to_owned(), "delivered".to_owned()),
+                ("obl:owner-alert:orphan".to_owned(), "suppressed".to_owned()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    #[allow(clippy::print_stdout)]
+    async fn bench_10wh_owner_alert_and_role_health() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = Utc::now();
+        let stamp = now.to_rfc3339();
+        let mut tx = pool.begin_write().await.unwrap();
+        for i in 0..5_000_i64 {
+            let outbox_id: i64 = sqlx::query_scalar(
+                "INSERT INTO chat_outbox(session_key, platform, text, created_at, delivered_at)
+                 VALUES('owner-dm', 'slack', ?, ?, ?) RETURNING id",
+            )
+            .bind(format!("alert-body-{i}"))
+            .bind(&stamp)
+            .bind(&stamp)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO report_delivery_parts(outbox_id, report_id, report_json)
+                 VALUES(?, ?, '{}')",
+            )
+            .bind(outbox_id)
+            .bind(format!("rep-{i}"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            if i < 2_000 {
+                let state = if i < 50 { "pending" } else { "delivered" };
+                sqlx::query(
+                    "INSERT INTO delivery_obligations(id, state, body, updated_at, report_id)
+                     VALUES(?, ?, ?, ?, ?)",
+                )
+                .bind(format!("{OBLIGATION_PREFIX}{i}"))
+                .bind(state)
+                .bind(format!("alert-body-{i}"))
+                .bind(&stamp)
+                .bind(format!("rep-{i}"))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            }
+        }
+        for i in 0..10_000_i64 {
+            let role_name = crate::supervisor::role_health::ROLES[(i as usize) % 4];
+            let ts = (now - Duration::seconds(10_000 - i)).to_rfc3339();
+            sqlx::query(
+                "INSERT INTO supervisor_model_calls(cause, role, prompt_bytes, outcome, ms, created_at)
+                 VALUES('bench', ?, 128, 'ok', 10, ?)",
+            )
+            .bind(role_name)
+            .bind(ts)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let t0 = std::time::Instant::now();
+        let reconciled = reconcile(&pool).await.unwrap();
+        let reconcile_us = t0.elapsed().as_micros();
+
+        let t1 = std::time::Instant::now();
+        let settled = repair_orphaned_obligations(&pool, "owner-dm", now)
+            .await
+            .unwrap();
+        let repair_us = t1.elapsed().as_micros();
+
+        let t2 = std::time::Instant::now();
+        let recent = crate::report_gate::recent_identical(
+            &pool,
+            "owner-dm",
+            "alert-body-4999",
+            Duration::minutes(10),
+        )
+        .await
+        .unwrap();
+        let recent_us = t2.elapsed().as_micros();
+
+        let t3 = std::time::Instant::now();
+        let all_roles = crate::supervisor::role_health::roles(&pool).await.unwrap();
+        let roles_us = t3.elapsed().as_micros();
+
+        assert_eq!(reconciled, 50);
+        assert_eq!(settled, 0);
+        assert!(recent);
+        assert_eq!(all_roles.len(), 4);
+        println!(
+            "10WH_BENCH hub_policy reconcile_us={reconcile_us} repair_orphaned_us={repair_us} recent_identical_us={recent_us} role_health_roles_us={roles_us}"
+        );
     }
 }

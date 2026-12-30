@@ -7,7 +7,7 @@
 //! [`VirtualMicSink`]. The pacing thread and the sink exist only while at least
 //! one guest is active, so a host nobody talks to runs nothing.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -518,29 +518,34 @@ fn run_pacer(shared: Arc<Shared>, previous: Option<JoinHandle<()>>) {
     let mut reopen_at = Instant::now() + REOPEN_INTERVAL;
     shared.publish_sink_state(sink.state());
     let mut decoders: HashMap<u64, VoiceDecoder> = HashMap::new();
+    let mut slots: Vec<Arc<Slot>> = Vec::new();
+    let mut active_ids: HashSet<u64> = HashSet::new();
+    let mut played: Vec<(usize, VoiceStats)> = Vec::new();
     let mut next = Instant::now();
     loop {
-        let slots: Vec<Arc<Slot>> = {
+        slots.clear();
+        active_ids.clear();
+        {
             let mut control = shared.lock();
             if shared.active.load(Ordering::Acquire) == 0 {
                 control.running = false;
                 break;
             }
-            control
-                .slots
-                .iter()
-                .filter(|slot| slot.active.load(Ordering::Acquire))
-                .cloned()
-                .collect()
-        };
-        decoders.retain(|id, _| slots.iter().any(|slot| slot.id == *id));
+            for slot in &control.slots {
+                if slot.active.load(Ordering::Acquire) {
+                    active_ids.insert(slot.id);
+                    slots.push(Arc::clone(slot));
+                }
+            }
+        }
+        decoders.retain(|id, _| active_ids.contains(id));
         let now = Instant::now();
         let state = sink.state();
         shared.publish_sink_state(state);
         if state == MicSinkState::Ready {
             let mut mix = [0.0f32; MIC_BLOCK_SAMPLES];
-            let mut played = Vec::with_capacity(slots.len());
-            for slot in &slots {
+            played.clear();
+            for (slot_index, slot) in slots.iter().enumerate() {
                 let decoder = match decoders.entry(slot.id) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => match VoiceDecoder::new() {
@@ -564,7 +569,7 @@ fn run_pacer(shared: Arc<Shared>, previous: Option<JoinHandle<()>>) {
                 for (out, sample) in mix.iter_mut().zip(decoder.pull_10ms()) {
                     *out += sample;
                 }
-                played.push((slot, decoder.stats()));
+                played.push((slot_index, decoder.stats()));
             }
             for sample in &mut mix {
                 *sample = soft_clip(*sample);
@@ -572,8 +577,11 @@ fn run_pacer(shared: Arc<Shared>, previous: Option<JoinHandle<()>>) {
             let queued = sink.queued();
             sink.write_10ms(&mix);
             let played_at = Instant::now() + queued;
-            for (slot, stats) in played {
-                let mut playout = slot.playout.lock().expect("mic playout poisoned");
+            for &(slot_index, stats) in &played {
+                let mut playout = slots[slot_index]
+                    .playout
+                    .lock()
+                    .expect("mic playout poisoned");
                 // `stats` names the last frame decoded from its own packet.
                 // While concealing or silent that frame is an old one, so its
                 // playout time stays the one it was really played at.
@@ -598,6 +606,8 @@ fn run_pacer(shared: Arc<Shared>, previous: Option<JoinHandle<()>>) {
                 shared.publish_sink_state(sink.state());
             }
         }
+        // Release cloned `Arc<Slot>` handles before sleeping while keeping capacity warm.
+        slots.clear();
         next += TICK;
         let now = Instant::now();
         if now > next + MAX_LAG {
@@ -1123,5 +1133,97 @@ mod tests {
             .recv_timeout(BOUND)
             .expect("the late answer is signalled");
         assert_eq!(hub.sink_state(), MicSinkState::NotInstalled);
+    }
+
+    #[test]
+    fn mic_hub_churning_many_guests_mixes_and_cleans_up_cleanly() {
+        let log = Log::new();
+        let hub = recording_hub(&log, MicSinkState::Ready);
+        let frames = tone_frames(20, 0.15);
+        let mut guests: Vec<MicGuest> = (0..16).map(|i| hub.join(format!("guest-{i}"))).collect();
+        for guest in &mut guests {
+            guest.set_active(true);
+        }
+        // Push frames for all 16 active guests, then deactivate half mid-stream.
+        for tick in 0..8 {
+            if tick == 4 {
+                for guest in guests.iter_mut().skip(8) {
+                    guest.set_active(false);
+                }
+            }
+            let active_slice = if tick < 4 {
+                &mut guests[..]
+            } else {
+                &mut guests[..8]
+            };
+            for guest in active_slice {
+                assert_eq!(
+                    guest.push(frames[tick].clone(), Instant::now()),
+                    MicPush::Accepted
+                );
+            }
+            log.wait("churning mix block", |recorded| {
+                recorded.blocks.len() > tick
+            });
+        }
+        assert_eq!(hub.active_guests(), 8);
+        for guest in guests.iter().skip(8) {
+            assert!(guest.playout().is_none());
+        }
+        drop(guests);
+        log.wait("sink closes once all guests drop", |recorded| {
+            recorded.closed == 1
+        });
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_mic_hub_pacer_active_set_retain() {
+        const TICKS: usize = 10_000;
+        const GUESTS: usize = 64;
+        let all_slots: Vec<Arc<Slot>> = (0..GUESTS as u64)
+            .map(|id| {
+                Arc::new(Slot {
+                    id,
+                    label: format!("guest-{id}"),
+                    active: AtomicBool::new(true),
+                    inbox: Mutex::new(VecDeque::new()),
+                    playout: Mutex::new(None),
+                })
+            })
+            .collect();
+        let mut decoders: HashMap<u64, u64> = (0..GUESTS as u64).map(|id| (id, id)).collect();
+        let mut slots: Vec<Arc<Slot>> = Vec::with_capacity(GUESTS);
+        let mut active_ids: HashSet<u64> = HashSet::with_capacity(GUESTS);
+        let mut played: Vec<(usize, u64)> = Vec::with_capacity(GUESTS);
+        let initial_caps = (slots.capacity(), active_ids.capacity(), played.capacity());
+        let start = Instant::now();
+        for _ in 0..TICKS {
+            slots.clear();
+            active_ids.clear();
+            played.clear();
+            for slot in &all_slots {
+                if slot.active.load(Ordering::Acquire) {
+                    active_ids.insert(slot.id);
+                    slots.push(Arc::clone(slot));
+                }
+            }
+            decoders.retain(|id, _| active_ids.contains(id));
+            for (idx, slot) in slots.iter().enumerate() {
+                played.push((idx, slot.id));
+            }
+            slots.clear();
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(
+            (slots.capacity(), active_ids.capacity(), played.capacity()),
+            initial_caps
+        );
+        println!(
+            "10WH_BENCH mic_hub_pacer_active_set_retain ticks={} guests={} elapsed_ms={:.3}",
+            TICKS,
+            GUESTS,
+            elapsed.as_secs_f64() * 1000.0
+        );
     }
 }

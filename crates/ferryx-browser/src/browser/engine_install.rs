@@ -779,6 +779,23 @@ pub fn remove_all(data_dir: &Path) -> Result<(), InstallError> {
     Ok(())
 }
 
+const UNPACK_COPY_BUF_BYTES: usize = 256 * 1024;
+
+fn copy_with_buf(
+    reader: &mut impl Read,
+    writer: &mut impl std::io::Write,
+    buf: &mut [u8],
+) -> std::io::Result<()> {
+    loop {
+        match reader.read(buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => writer.write_all(&buf[..n])?,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn unpack_into(
     reader: impl Read + std::io::Seek,
     staging: &Path,
@@ -791,6 +808,9 @@ fn unpack_into(
     std::fs::create_dir_all(staging)?;
     // Links are made after every other entry, so no entry is written through one.
     let mut links = Vec::new();
+    // Single reusable 256 KiB copy buffer avoids 8 KiB syscall storms and per-file allocations;
+    // durability is anchored once on COMPLETE_MARKER + staging dir sync below.
+    let mut copy_buf = vec![0u8; UNPACK_COPY_BUF_BYTES];
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(bad)?;
         let relative = safe_relative(entry.name()).ok_or_else(|| InstallError::BadArchive {
@@ -816,14 +836,13 @@ fn unpack_into(
             std::fs::create_dir_all(parent)?;
         }
         let mut out = std::fs::File::create(&path)?;
-        std::io::copy(&mut entry, &mut out)?;
+        copy_with_buf(&mut entry, &mut out, &mut copy_buf)?;
         // The engine and its helper apps must stay executable on Unix.
         #[cfg(unix)]
         if let Some(mode) = entry.unix_mode() {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode & 0o777))?;
         }
-        out.sync_all()?;
     }
     for (relative, target) in links {
         restore_link(staging, &relative, &target)?;
@@ -2328,5 +2347,59 @@ mod tests {
         };
         assert_eq!(mode("engine"), 0o755);
         assert_eq!(mode("data.pak"), 0o644);
+    }
+
+    #[test]
+    fn unpack_buffered_handles_multi_chunk_payload_and_writes_complete_marker() {
+        let large_payload: Vec<u8> = (0..(UNPACK_COPY_BUF_BYTES * 2 + 137))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let bytes = zip_of(&[
+            ("engine.exe", b"bin"),
+            ("resources/large.pak", &large_payload),
+            ("locales/en-US.pak", b"locale-en"),
+        ]);
+        let data = tempfile::tempdir().expect("tempdir");
+        let dir = unpack(&bytes, data.path(), "engine.exe").expect("unpack");
+        assert!(dir.join(COMPLETE_MARKER).is_file());
+        assert_eq!(
+            std::fs::read(dir.join("resources/large.pak")).expect("read large"),
+            large_payload
+        );
+        assert_eq!(
+            std::fs::read(dir.join("locales/en-US.pak")).expect("read locale"),
+            b"locale-en"
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_engine_unpack_500_files() {
+        let mut out = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(&mut out);
+        let opts = zip::write::SimpleFileOptions::default();
+        writer.start_file("engine.exe", opts).expect("exe");
+        let big = vec![0xABu8; 4 * 1024 * 1024];
+        writer.write_all(&big).expect("write exe");
+        let small = vec![0x42u8; 16 * 1024];
+        for i in 0..499usize {
+            writer
+                .start_file(format!("locales/pack-{i:04}.pak"), opts)
+                .expect("pak");
+            writer.write_all(&small).expect("write pak");
+        }
+        writer.finish().expect("finish zip");
+        let archive_bytes = out.into_inner();
+
+        let data = tempfile::tempdir().expect("tempdir");
+        let staging = data.path().join("staging");
+        let t0 = std::time::Instant::now();
+        unpack_into(std::io::Cursor::new(&archive_bytes), &staging, "engine.exe").expect("unpack");
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(staging.join(COMPLETE_MARKER).is_file());
+        println!(
+            "10WH_BENCH engine_install_unpack files=500 archive_bytes={} elapsed_ms={elapsed_ms:.2}",
+            archive_bytes.len()
+        );
     }
 }

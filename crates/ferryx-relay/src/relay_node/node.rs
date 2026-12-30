@@ -140,6 +140,9 @@ struct Admitted {
 #[derive(Default)]
 struct Memory {
     grants: HashMap<GrantKey, Grant>,
+    /// Secondary index from `machine_id` to its grant keys so `apply_standing` and
+    /// `evict_machine` run in O(deg(machine)) instead of scanning all grants.
+    grants_by_machine: HashMap<String, HashSet<GrantKey>>,
     machines: HashMap<String, Admitted>,
     /// Why control last refused a machine. Answers for control only while it gives no answer.
     refusals: HashMap<String, AccountRefusal>,
@@ -162,13 +165,125 @@ impl Memory {
         !self.control_answers && !self.stream_open
     }
 
+    fn insert_grant(&mut self, key: GrantKey, grant: Grant) {
+        let machine_id = key.machine_id().to_owned();
+        self.grants_by_machine
+            .entry(machine_id)
+            .or_default()
+            .insert(key.clone());
+        self.grants.insert(key, grant);
+    }
+
+    fn remove_grant(&mut self, key: &GrantKey) -> Option<Grant> {
+        let removed = self.grants.remove(key)?;
+        if let Some(keys) = self.grants_by_machine.get_mut(key.machine_id()) {
+            keys.remove(key);
+            if keys.is_empty() {
+                self.grants_by_machine.remove(key.machine_id());
+            }
+        }
+        Some(removed)
+    }
+
+    fn retain_grants(&mut self, mut keep: impl FnMut(&GrantKey, &mut Grant) -> bool) {
+        let grants_by_machine = &mut self.grants_by_machine;
+        self.grants.retain(|key, grant| {
+            if keep(key, grant) {
+                true
+            } else {
+                let machine_id = key.machine_id();
+                if let Some(keys) = grants_by_machine.get_mut(machine_id) {
+                    keys.remove(key);
+                    if keys.is_empty() {
+                        grants_by_machine.remove(machine_id);
+                    }
+                }
+                false
+            }
+        });
+    }
+
     fn evict(&mut self, gone: impl Fn(&GrantKey) -> bool) {
         self.evictions += 1;
-        self.grants.retain(|key, _| !gone(key));
+        self.retain_grants(|key, _| !gone(key));
     }
 
     fn evict_machine(&mut self, machine_id: &str) {
-        self.evict(|key| key.machine_id() == machine_id);
+        self.evictions += 1;
+        if let Some(keys) = self.grants_by_machine.remove(machine_id) {
+            for key in keys {
+                self.grants.remove(&key);
+            }
+        }
+    }
+
+    /// Evicts grants for `machine_id` matching `gone` in O(deg(machine)). Only bumps
+    /// `evictions` when at least one grant is actually removed.
+    fn evict_machine_where(
+        &mut self,
+        machine_id: &str,
+        mut gone: impl FnMut(&GrantKey) -> bool,
+    ) -> bool {
+        let mut removed = Vec::new();
+        if let Some(keys) = self.grants_by_machine.get_mut(machine_id) {
+            keys.retain(|key| {
+                if gone(key) {
+                    removed.push(key.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if keys.is_empty() {
+                self.grants_by_machine.remove(machine_id);
+            }
+        }
+        if removed.is_empty() {
+            return false;
+        }
+        self.evictions += 1;
+        for key in removed {
+            self.grants.remove(&key);
+        }
+        true
+    }
+
+    fn renew_machine_admissions(
+        &mut self,
+        machine_id: &str,
+        asked_at: Instant,
+        ends_in_secs: Option<u64>,
+        enrollment_id: &Option<String>,
+    ) {
+        if let Some(keys) = self.grants_by_machine.get(machine_id) {
+            for key in keys {
+                if matches!(key, GrantKey::Admission { .. }) {
+                    if let Some(grant) = self.grants.get_mut(key) {
+                        *grant = Grant::new(asked_at, ends_in_secs, enrollment_id.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn assert_grant_index_consistent(&self) {
+        let mut indexed = 0usize;
+        for (machine_id, keys) in &self.grants_by_machine {
+            assert!(
+                !keys.is_empty(),
+                "grants_by_machine must not retain empty sets for {machine_id}"
+            );
+            for key in keys {
+                assert_eq!(key.machine_id(), machine_id);
+                assert!(
+                    self.grants.contains_key(key),
+                    "indexed key missing from grants for {machine_id}"
+                );
+                indexed += 1;
+            }
+        }
+        assert_eq!(indexed, self.grants.len());
     }
 
     fn grant(&self, key: &GrantKey, now: Instant, limit: Duration) -> Option<Grant> {
@@ -362,7 +477,7 @@ impl RemoteAccountGateway {
                             memory.evict_machine(key.machine_id());
                         }
                         _ => {
-                            memory.grants.remove(&key);
+                            memory.remove_grant(&key);
                         }
                     }
                     return Err(AccountGatewayError::Refused(refusal));
@@ -370,7 +485,7 @@ impl RemoteAccountGateway {
                 Ok(NodeAnswer::Ok(value)) => match read(value) {
                     Ok((ends_in_secs, subject)) => Grant::new(asked_at, ends_in_secs, subject),
                     Err(other) => {
-                        memory.grants.remove(&key);
+                        memory.remove_grant(&key);
                         return Ok(Err(other));
                     }
                 },
@@ -378,7 +493,7 @@ impl RemoteAccountGateway {
             memory.refusals.remove(key.machine_id());
             // Control sends news only about machines it knows are here.
             if !reuse || memory.machines.contains_key(key.machine_id()) {
-                memory.grants.insert(key, granted.clone());
+                memory.insert_grant(key, granted.clone());
             }
             return Ok(Ok(granted));
         }
@@ -426,26 +541,22 @@ impl RemoteAccountGateway {
                 memory.refusals.remove(&id);
                 let route_epoch = standing.route.map(|route| route.route_epoch);
                 // Another epoch is another admission.
-                let stale = |key: &GrantKey| {
-                    matches!(key, GrantKey::Admission { machine_id, route_epoch: held, .. }
-                        if *machine_id == id && Some(*held) != route_epoch)
-                };
-                if memory.grants.keys().any(stale) {
-                    memory.evict(stale);
-                }
+                memory.evict_machine_where(&id, |key| {
+                    matches!(key, GrantKey::Admission { route_epoch: held, .. }
+                        if Some(*held) != route_epoch)
+                });
                 if let Some(admitted) = memory.machines.get_mut(&id) {
                     admitted.enrollment_id.clone_from(&standing.enrollment_id);
                 }
                 if let Some(asked_at) = asked_at {
                     let machine = Grant::new(asked_at, ends_in_secs, None);
-                    for (key, grant) in &mut memory.grants {
-                        if matches!(key, GrantKey::Admission { machine_id, .. } if *machine_id == id)
-                        {
-                            let subject = standing.enrollment_id.clone();
-                            *grant = Grant::new(asked_at, ends_in_secs, subject);
-                        }
-                    }
-                    memory.grants.insert(GrantKey::Machine(id), machine);
+                    memory.renew_machine_admissions(
+                        &id,
+                        asked_at,
+                        ends_in_secs,
+                        &standing.enrollment_id,
+                    );
+                    memory.insert_grant(GrantKey::Machine(id), machine);
                 }
                 None
             }
@@ -555,15 +666,12 @@ impl RemoteAccountGateway {
         let asked_at = Instant::now();
         let (request, admissions, evictions) = {
             let mut memory = self.memory.lock();
-            memory
-                .grants
-                .retain(|_, grant| grant.holds(asked_at, OUTAGE_LIMIT));
+            memory.retain_grants(|_, grant| grant.holds(asked_at, OUTAGE_LIMIT));
             // A machine without a channel can come back during an outage, so for as long as an
             // outage is bridged its grants are kept, and control watches it. One that moved or was
             // suspended has none.
-            let granted: HashSet<&str> = memory.grants.keys().map(GrantKey::machine_id).collect();
             let may_return = |machine_id: &String, admitted: &Admitted| {
-                granted.contains(machine_id.as_str())
+                memory.grants_by_machine.contains_key(machine_id)
                     && admitted
                         .lost_at
                         .is_some_and(|at| asked_at.duration_since(at) < OUTAGE_LIMIT)

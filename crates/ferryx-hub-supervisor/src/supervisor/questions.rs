@@ -568,20 +568,43 @@ async fn settle_source(
         .await?;
     } else {
         // Also one the turn asked and answered itself (a taken recommendation) without work.
-        sqlx::query(
-            "DELETE FROM supervisor_questions
-              WHERE json_extract(draft_json, '$.asked_by') = ?1
-                AND json_extract(draft_json, '$.delivered') IS NULL
-                AND (status = 'open'
-                     OR (status = 'answered' AND answered_by = ?1
-                         AND NOT EXISTS (
-                             SELECT 1 FROM supervisor_requests r
-                              WHERE r.owner_principal = supervisor_questions.owner_principal
-                                AND r.source_adapter || ':' || r.source_message_id = ?1)))",
-        )
-        .bind(source)
-        .execute(&mut *conn)
-        .await?;
+        match source.split_once(':') {
+            Some((src_adapter, src_message_id)) => {
+                sqlx::query(
+                    "DELETE FROM supervisor_questions
+                      WHERE json_extract(draft_json, '$.asked_by') = ?1
+                        AND json_extract(draft_json, '$.delivered') IS NULL
+                        AND (status = 'open'
+                             OR (status = 'answered' AND answered_by = ?1
+                                 AND NOT EXISTS (
+                                     SELECT 1 FROM supervisor_requests r
+                                      WHERE r.owner_principal = supervisor_questions.owner_principal
+                                        AND r.source_adapter = ?2
+                                        AND r.source_message_id = ?3)))",
+                )
+                .bind(source)
+                .bind(src_adapter)
+                .bind(src_message_id)
+                .execute(&mut *conn)
+                .await?;
+            }
+            None => {
+                sqlx::query(
+                    "DELETE FROM supervisor_questions
+                      WHERE json_extract(draft_json, '$.asked_by') = ?1
+                        AND json_extract(draft_json, '$.delivered') IS NULL
+                        AND (status = 'open'
+                             OR (status = 'answered' AND answered_by = ?1
+                                 AND NOT EXISTS (
+                                     SELECT 1 FROM supervisor_requests r
+                                      WHERE r.owner_principal = supervisor_questions.owner_principal
+                                        AND r.source_adapter || ':' || r.source_message_id = ?1)))",
+                )
+                .bind(source)
+                .execute(&mut *conn)
+                .await?;
+            }
+        }
     }
     if ended != TurnEnded::RunsAgain {
         reopen_answer(conn, source, ended).await?;
@@ -598,29 +621,64 @@ async fn reopen_answer(
     source: &str,
     ended: TurnEnded,
 ) -> sqlx::Result<()> {
-    sqlx::query(
-        "UPDATE supervisor_questions
-            SET status = 'open', answered_at = NULL, answered_by = NULL, answered_body = NULL,
-                answered_option = NULL,
-                draft_json = json_set(draft_json, '$.reopened', ?4, '$.unseen', ?5)
-          WHERE status = 'answered' AND answered_by = ?1
-            AND NOT (?2 AND missing = ?3)
-            AND NOT EXISTS (
-                SELECT 1 FROM supervisor_requests r
-                 WHERE r.owner_principal = supervisor_questions.owner_principal
-                   AND r.source_adapter || ':' || r.source_message_id = ?1)
-            AND NOT EXISTS (
-                SELECT 1 FROM supervisor_questions next
-                 WHERE next.question_id <> supervisor_questions.question_id
-                   AND json_extract(next.draft_json, '$.asked_by') = ?1)",
-    )
-    .bind(source)
-    .bind(ended == TurnEnded::Completed)
-    .bind(CORE_QUESTION)
-    .bind(chrono::Utc::now().to_rfc3339())
-    .bind((ended == TurnEnded::Stopped).then_some(source))
-    .execute(conn)
-    .await?;
+    let completed = ended == TurnEnded::Completed;
+    let reopened_at = chrono::Utc::now().to_rfc3339();
+    let unseen = (ended == TurnEnded::Stopped).then_some(source);
+    match source.split_once(':') {
+        Some((src_adapter, src_message_id)) => {
+            sqlx::query(
+                "UPDATE supervisor_questions
+                    SET status = 'open', answered_at = NULL, answered_by = NULL, answered_body = NULL,
+                        answered_option = NULL,
+                        draft_json = json_set(draft_json, '$.reopened', ?4, '$.unseen', ?5)
+                  WHERE status = 'answered' AND answered_by = ?1
+                    AND NOT (?2 AND missing = ?3)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM supervisor_requests r
+                         WHERE r.owner_principal = supervisor_questions.owner_principal
+                           AND r.source_adapter = ?6
+                           AND r.source_message_id = ?7)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM supervisor_questions next
+                         WHERE next.question_id <> supervisor_questions.question_id
+                           AND json_extract(next.draft_json, '$.asked_by') = ?1)",
+            )
+            .bind(source)
+            .bind(completed)
+            .bind(CORE_QUESTION)
+            .bind(reopened_at)
+            .bind(unseen)
+            .bind(src_adapter)
+            .bind(src_message_id)
+            .execute(conn)
+            .await?;
+        }
+        None => {
+            sqlx::query(
+                "UPDATE supervisor_questions
+                    SET status = 'open', answered_at = NULL, answered_by = NULL, answered_body = NULL,
+                        answered_option = NULL,
+                        draft_json = json_set(draft_json, '$.reopened', ?4, '$.unseen', ?5)
+                  WHERE status = 'answered' AND answered_by = ?1
+                    AND NOT (?2 AND missing = ?3)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM supervisor_requests r
+                         WHERE r.owner_principal = supervisor_questions.owner_principal
+                           AND r.source_adapter || ':' || r.source_message_id = ?1)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM supervisor_questions next
+                         WHERE next.question_id <> supervisor_questions.question_id
+                           AND json_extract(next.draft_json, '$.asked_by') = ?1)",
+            )
+            .bind(source)
+            .bind(completed)
+            .bind(CORE_QUESTION)
+            .bind(reopened_at)
+            .bind(unseen)
+            .execute(conn)
+            .await?;
+        }
+    }
     Ok(())
 }
 

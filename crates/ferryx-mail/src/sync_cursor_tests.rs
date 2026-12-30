@@ -325,6 +325,7 @@ async fn a_bounded_pass_finishes_a_first_listing_and_announces_mail_received_mea
         deadline,
         &resolved,
         inbox,
+        None,
         connect.clone(),
         &mut outcome,
     )
@@ -346,6 +347,7 @@ async fn a_bounded_pass_finishes_a_first_listing_and_announces_mail_received_mea
             deadline,
             &resolved,
             inbox,
+            None,
             connect.clone(),
             &mut outcome,
         )

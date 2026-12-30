@@ -7,6 +7,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { copyTextToClipboard } from "../lib/clipboard";
 import { cn } from "../lib/cn";
 import { findPreviewMatches, splitPreviewLines } from "../lib/previewMarkdown";
+import { useLineWindow } from "../lib/useLineWindow";
 import { extractMarkdownHeadingIndex } from "../lib/markdownToc";
 import { resolveMarkdownDocumentPath } from "../lib/markdownDocLink";
 import type { FilePreviewKind, FilePreviewPayload } from "../lib/filePreviewTypes";
@@ -48,6 +49,13 @@ import { useEdgeSwipeBack } from "./home/useEdgeSwipeBack";
 import { userFacingCode, userFacingError } from "./userFacingError";
 
 export const WORKTREE_FILE_READ_ROUTE = "/api/v1/workspace/worktree-file-read";
+
+/** Remote text files above this line count mount only the visible window plus overscan. */
+export const REMOTE_FILE_WINDOW_THRESHOLD = 500;
+const REMOTE_LINE_HEIGHT = 19;
+const REMOTE_ASYNC_HIGHLIGHT_LINE_THRESHOLD = 600;
+const REMOTE_ASYNC_HIGHLIGHT_BYTE_THRESHOLD = 32 * 1024;
+const REMOTE_INITIAL_HIGHLIGHT_WINDOW = 160;
 
 const MAX_LINE_U32 = 0xffff_ffff;
 const COPY_FEEDBACK_MS = 2_000;
@@ -203,7 +211,25 @@ function documentLines(text: string): string[] {
   return lines;
 }
 
-function useHighlightedLines(file: ViewerFile | null, lineCount: number): readonly string[] | null {
+type HighlightedFileState = {
+  readonly full: readonly string[] | null;
+  readonly partialStart: number;
+  readonly partial: readonly string[] | null;
+  readonly hasHighlight: boolean;
+};
+
+const EMPTY_HIGHLIGHT_STATE: HighlightedFileState = {
+  full: null,
+  partialStart: 0,
+  partial: null,
+  hasHighlight: false,
+};
+
+function useHighlightedLines(
+  file: ViewerFile | null,
+  lines: readonly string[],
+  focusLine: number | null,
+): HighlightedFileState {
   const [loaded, setLoaded] = useState(isHighlightLoaded);
   const tooLarge = file !== null && isCodeBlockTooLarge(file.text);
   useEffect(() => {
@@ -217,35 +243,130 @@ function useHighlightedLines(file: ViewerFile | null, lineCount: number): readon
     };
   }, [file, tooLarge, loaded]);
 
-  return useMemo(() => {
-    if (!file || tooLarge || !loaded || lineCount === 0) return null;
-    const lang = (file.language && highlighterLanguageOf(file.language)) || languageForPathSync(file.relPath);
-    if (!lang) return null;
-    const { lines } = highlightLinesSync(file.text, lang);
-    return lines ? lines.slice(0, lineCount) : null;
-  }, [file, tooLarge, loaded, lineCount]);
+  const lang = useMemo(() => {
+    if (!file || tooLarge || !loaded || lines.length === 0) return null;
+    return (file.language && highlighterLanguageOf(file.language)) || languageForPathSync(file.relPath);
+  }, [file, tooLarge, loaded, lines.length]);
+
+  const shouldDeferFull =
+    file !== null &&
+    lang !== null &&
+    (lines.length > REMOTE_ASYNC_HIGHLIGHT_LINE_THRESHOLD || file.text.length > REMOTE_ASYNC_HIGHLIGHT_BYTE_THRESHOLD);
+
+  const deferredFocusIndex = shouldDeferFull && focusLine !== null ? Math.max(0, focusLine - 1) : 0;
+
+  const syncState = useMemo<{
+    readonly full: readonly string[] | null;
+    readonly partialStart: number;
+    readonly partial: readonly string[] | null;
+  }>(() => {
+    if (!file || !lang) return { full: null, partialStart: 0, partial: null };
+    if (!shouldDeferFull) {
+      const { lines: highlighted } = highlightLinesSync(file.text, lang);
+      return { full: highlighted ? highlighted.slice(0, lines.length) : null, partialStart: 0, partial: null };
+    }
+    const partialStart = Math.max(0, deferredFocusIndex - 60);
+    const partialEnd = Math.min(lines.length, partialStart + REMOTE_INITIAL_HIGHLIGHT_WINDOW);
+    const sliceText = lines.slice(partialStart, partialEnd).join("\n");
+    const { lines: highlighted } = highlightLinesSync(sliceText, lang);
+    return {
+      full: null,
+      partialStart,
+      partial: highlighted ? highlighted.slice(0, partialEnd - partialStart) : null,
+    };
+  }, [file, lang, lines, shouldDeferFull, deferredFocusIndex]);
+
+  const [asyncFull, setAsyncFull] = useState<{
+    readonly file: ViewerFile;
+    readonly lang: string;
+    readonly lines: readonly string[] | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!shouldDeferFull || !file || !lang) return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      if (cancelled) return;
+      const { lines: highlighted } = highlightLinesSync(file.text, lang);
+      if (!cancelled) {
+        setAsyncFull({
+          file,
+          lang,
+          lines: highlighted ? highlighted.slice(0, lines.length) : null,
+        });
+      }
+    }, 0);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [shouldDeferFull, file, lang, lines.length]);
+
+  const full =
+    syncState.full ??
+    (asyncFull && asyncFull.file === file && asyncFull.lang === lang ? asyncFull.lines : null);
+
+  if (!full && !syncState.partial) return EMPTY_HIGHLIGHT_STATE;
+  return {
+    full,
+    partialStart: syncState.partialStart,
+    partial: syncState.partial,
+    hasHighlight: true,
+  };
 }
 
 function FileLines({ file, focusLine }: { file: ViewerFile; focusLine: number | null }) {
   const lines = useMemo(() => documentLines(file.text), [file.text]);
-  const highlighted = useHighlightedLines(file, lines.length);
+  const highlighted = useHighlightedLines(file, lines, focusLine);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const emptyRef = useRef<HTMLParagraphElement | null>(null);
   const targetRef = useRef<HTMLDivElement | null>(null);
   const gutter = `calc(${String(Math.max(lines.length, 1)).length}ch + 1.25rem)`;
 
-  // Jump once per opened file, before the first paint; reset horizontal/vertical scroll so a
-  // newly opened file never inherits the previous file's position.
+  const lineWindow = useLineWindow({
+    count: lines.length,
+    enabled: lines.length > REMOTE_FILE_WINDOW_THRESHOLD,
+    estimatedRowHeight: REMOTE_LINE_HEIGHT,
+    contentKey: `${file.relPath}:${file.text.length}`,
+  });
+  const { scrollRef: setWindowScroller, scrollToIndex, active: windowed, start: windowStart, end: windowEnd } = lineWindow;
+  const setScrollerElement = useCallback(
+    (element: HTMLDivElement | null) => {
+      scrollerRef.current = element;
+      const verticalScroller =
+        element?.closest<HTMLElement>('[data-testid="file-viewer-sheet-body"]') ?? element;
+      setWindowScroller(verticalScroller);
+    },
+    [setWindowScroller],
+  );
+
+  const pendingFocusRef = useRef<{ index: number; attempted: boolean } | null>(null);
   useLayoutEffect(() => {
     const scroller = scrollerRef.current;
     if (scroller) scroller.scrollLeft = 0;
-    if (targetRef.current) {
-      targetRef.current.scrollIntoView({ block: "center", inline: "nearest" });
+    if (focusLine !== null) {
+      pendingFocusRef.current = { index: Math.max(0, Math.min(lines.length - 1, focusLine - 1)), attempted: false };
     } else {
+      pendingFocusRef.current = null;
       const sheetBody = (scroller ?? emptyRef.current)?.closest('[data-testid="file-viewer-sheet-body"]');
       if (sheetBody instanceof HTMLElement) sheetBody.scrollTop = 0;
     }
-  }, [file, focusLine]);
+  }, [file, focusLine, lines.length]);
+
+  // Jump once per opened file/focusLine, before the first paint (retrying once if the window
+  // needs to seek to mount the target row).
+  useLayoutEffect(() => {
+    const pending = pendingFocusRef.current;
+    if (!pending) return;
+    if (targetRef.current) {
+      targetRef.current.scrollIntoView({ block: "center", inline: "nearest" });
+      pendingFocusRef.current = null;
+    } else if (windowed && !pending.attempted) {
+      pending.attempted = scrollToIndex(pending.index, "center");
+    } else {
+      pendingFocusRef.current = null;
+    }
+  }, [file, focusLine, windowed, windowStart, windowEnd, scrollToIndex]);
 
   if (lines.length === 0) {
     return (
@@ -262,22 +383,38 @@ function FileLines({ file, focusLine }: { file: ViewerFile; focusLine: number | 
 
   return (
     <div
-      ref={scrollerRef}
+      ref={setScrollerElement}
       role="region"
       aria-label={`Contents of ${file.relPath}`}
       data-testid="file-viewer-code"
-      data-highlighted={highlighted ? "true" : "false"}
+      data-highlighted={highlighted.hasHighlight ? "true" : "false"}
+      data-windowed={windowed ? "true" : undefined}
       className="overflow-x-auto scrollbar-sleek"
     >
-      <div className={cn("min-w-full w-max py-1 font-mono text-[13px] leading-[19px] text-chat-foreground", highlighted && "hljs")}>
-        {lines.map((text, index) => {
+      <div
+        ref={lineWindow.listRef}
+        className={cn("min-w-full w-max py-1 font-mono text-[13px] leading-[19px] text-chat-foreground", highlighted.hasHighlight && "hljs")}
+      >
+        {lineWindow.padTop > 0 ? (
+          <div aria-hidden="true" data-testid="file-viewer-window-spacer-top" style={{ height: lineWindow.padTop }} />
+        ) : null}
+        {lines.slice(windowStart, windowEnd).map((text, offset) => {
+          const index = windowStart + offset;
           const number = index + 1;
           const current = number === focusLine;
+          const html = highlighted.full
+            ? highlighted.full[index]
+            : highlighted.partial &&
+                index >= highlighted.partialStart &&
+                index < highlighted.partialStart + highlighted.partial.length
+              ? highlighted.partial[index - highlighted.partialStart]
+              : undefined;
           return (
             <div
               key={index}
               ref={current ? targetRef : undefined}
               data-line={number}
+              data-line-window-row=""
               aria-current={current ? "location" : undefined}
               data-testid={current ? "file-viewer-current-line" : undefined}
               className={cn(
@@ -299,14 +436,17 @@ function FileLines({ file, focusLine }: { file: ViewerFile; focusLine: number | 
                   {number}
                 </span>
               </span>
-              {highlighted ? (
-                <span className="whitespace-pre pr-4" dangerouslySetInnerHTML={{ __html: highlighted[index] ?? "" }} />
+              {html !== undefined ? (
+                <span className="whitespace-pre pr-4" dangerouslySetInnerHTML={{ __html: html }} />
               ) : (
                 <span className="whitespace-pre pr-4">{text.length > 0 ? text : " "}</span>
               )}
             </div>
           );
         })}
+        {lineWindow.padBottom > 0 ? (
+          <div aria-hidden="true" data-testid="file-viewer-window-spacer-bottom" style={{ height: lineWindow.padBottom }} />
+        ) : null}
       </div>
     </div>
   );

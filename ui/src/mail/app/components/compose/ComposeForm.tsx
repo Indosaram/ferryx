@@ -12,7 +12,7 @@ import { useToast } from "../ui/Toast";
 import { useConfirm } from "../ui/ConfirmDialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/Tooltip";
 import { formatFileSize } from "../ui/utils";
-import { RichTextEditor } from "./RichTextEditor";
+import { RichTextEditor, type RichTextEditorHandle } from "./RichTextEditor";
 import { SchedulePicker } from "../common/SchedulePicker";
 import { announceScheduleChanged, phoneScheduleNotice, scheduleMode } from "../../scheduled_confirm";
 import { ContactAutocomplete } from "./ContactAutocomplete";
@@ -441,6 +441,7 @@ export function ComposeForm({
     },
   });
   const composeRootRef = useRef<HTMLDivElement>(null);
+  const richTextRef = useRef<RichTextEditorHandle>(null);
   const handleEscapeCloseRef = useRef(handleEscapeClose);
   handleEscapeCloseRef.current = handleEscapeClose;
   const handleSendRef = useRef(handleSend);
@@ -807,6 +808,9 @@ export function ComposeForm({
 
   async function handleSend(scheduledAt?: string) {
     if (submitRef.current || pendingSend || attach.readingRef.current || loadingAttachments || attachmentLoadError) return;
+    const flushed = richTextRef.current?.flush();
+    const effectiveBody = flushed ? flushed.text : body;
+    const effectiveBodyHtml = flushed ? flushed.html : bodyHtml;
     // Only this form's recipient inputs: the browser address bar is a combobox too, and it keeps its value on blur.
     const autocompleteInputs = composeRootRef.current?.querySelectorAll('input[role="combobox"]') ?? [];
     let blurredAny = false;
@@ -867,15 +871,15 @@ export function ComposeForm({
       cc: cc ? recipients.parseRecipients(cc) : undefined,
       bcc: bcc ? recipients.parseRecipients(bcc) : undefined,
       subject,
-      body_text: body,
-      body_html: bodyHtml,
+      body_text: effectiveBody,
+      body_html: effectiveBodyHtml,
       attachments: attach.attachments.length > 0 ? attach.attachments : undefined,
       read_receipt: security.requestReadReceipt ? true : undefined,
       in_reply_to: initialInReplyTo ?? replyTo?.original_message_id ?? undefined,
       references: initialReferences ?? replyTo?.original_references ?? replyTo?.original_message_id ?? undefined,
     };
 
-    let currentBody = body;
+    let currentBody = effectiveBody;
 
     if (security.pgpEncrypt) {
       try {
@@ -1118,6 +1122,9 @@ export function ComposeForm({
 
   async function handleSaveDraft() {
     if (attach.readingRef.current || submitRef.current || loadingAttachments || attachmentLoadError) return;
+    const flushed = richTextRef.current?.flush();
+    const effectiveBody = flushed ? flushed.text : body;
+    const effectiveBodyHtml = flushed ? flushed.html : bodyHtml;
     if (!effectiveAccountId) {
       setSendError(t("compose.selectAccountDraft"));
       return;
@@ -1138,8 +1145,8 @@ export function ComposeForm({
         cc: cc ? recipients.parseRecipients(cc) : undefined,
         bcc: bcc ? recipients.parseRecipients(bcc) : undefined,
         subject,
-        body_text: body,
-        body_html: bodyHtml,
+        body_text: effectiveBody,
+        body_html: effectiveBodyHtml,
         attachments: attach.attachments.length > 0 ? attach.attachments : undefined,
         read_receipt: security.requestReadReceipt ? true : undefined,
         in_reply_to: initialInReplyTo ?? replyTo?.original_message_id ?? undefined,
@@ -1464,6 +1471,7 @@ export function ComposeForm({
         <div className="flex-1 min-h-[250px] flex flex-col">
           {editorMode === "rich" ? (
             <RichTextEditor
+              ref={richTextRef}
               content={bodyHtml}
               onChange={(html, text) => {
                 userHasTypedRef.current = true;

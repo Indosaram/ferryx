@@ -17,7 +17,7 @@ const MAX_OSC_TITLE_CHARS = 8 * 1024;
 const TERMINAL_OUTPUT_FRAME_FIXED_BYTES = 20;
 const TERMINAL_OUTPUT_FRAME_VERSIONS = [1, 2];
 const OSC_TITLE_START_RE = /\u001b\](?:0|1|2);/g;
-const OSC_PARTIAL_PREFIXES = ["\u001b", "\u001b]", "\u001b]0", "\u001b]1", "\u001b]2"] as const;
+const OSC_PARTIAL_PREFIXES_DESC = ["\u001b]0", "\u001b]1", "\u001b]2", "\u001b]", "\u001b"] as const;
 
 export type TerminalOutputChunk = Uint8Array | string;
 type OutputListener = (
@@ -66,7 +66,10 @@ export type OscTitleScanResult = {
  * still produce activity title updates.
  */
 export function scanTerminalOscTitles(text: string, carry = ""): OscTitleScanResult {
-  const source = `${carry}${text}`;
+  if (carry.length === 0 && text.indexOf("\u001b") === -1) {
+    return { titles: [], carry: "" };
+  }
+  const source = carry.length === 0 ? text : `${carry}${text}`;
   const titles: string[] = [];
   let searchFrom = 0;
 
@@ -93,17 +96,31 @@ export function scanTerminalOscTitles(text: string, carry = ""): OscTitleScanRes
 }
 
 function findOscTerminator(source: string, from: number): { index: number; length: number } | null {
-  const candidates = [
-    { index: source.indexOf("\u0007", from), length: 1 },
-    { index: source.indexOf("\u001b\\", from), length: 2 },
-    { index: source.indexOf("\u009c", from), length: 1 },
-  ].filter((candidate) => candidate.index >= 0);
-  if (candidates.length === 0) return null;
-  return candidates.reduce((earliest, candidate) => candidate.index < earliest.index ? candidate : earliest);
+  const belIndex = source.indexOf("\u0007", from);
+  const stEscIndex = source.indexOf("\u001b\\", from);
+  const stC1Index = source.indexOf("\u009c", from);
+
+  let bestIndex = -1;
+  let bestLength = 0;
+  if (belIndex >= 0) {
+    bestIndex = belIndex;
+    bestLength = 1;
+  }
+  if (stEscIndex >= 0 && (bestIndex < 0 || stEscIndex < bestIndex)) {
+    bestIndex = stEscIndex;
+    bestLength = 2;
+  }
+  if (stC1Index >= 0 && (bestIndex < 0 || stC1Index < bestIndex)) {
+    bestIndex = stC1Index;
+    bestLength = 1;
+  }
+  return bestIndex >= 0 ? { index: bestIndex, length: bestLength } : null;
 }
 
 function findPartialOscPrefix(source: string): string {
-  for (const prefix of [...OSC_PARTIAL_PREFIXES].sort((a, b) => b.length - a.length)) {
+  if (source.length === 0) return "";
+  for (let index = 0; index < OSC_PARTIAL_PREFIXES_DESC.length; index += 1) {
+    const prefix = OSC_PARTIAL_PREFIXES_DESC[index];
     if (source.endsWith(prefix)) return prefix;
   }
   return "";

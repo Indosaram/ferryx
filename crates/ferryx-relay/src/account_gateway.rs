@@ -769,22 +769,17 @@ impl LocalAccountGateway {
         let account = Arc::clone(&self.account);
         store_task(move || {
             let now = ferryx_account::billing::routes::billing_now();
-            ferryx_account::billing::routes::evaluate_in_store(&account, |store| {
-                owner_user_ids
-                    .into_iter()
-                    .map(|owner| {
-                        let entitlement =
-                            ferryx_account::billing::routes::entitlement_for_user_in_store(
-                                store, &owner, now,
-                            );
-                        let access = remote_access(&entitlement, || {
-                            ferryx_account::service::owner_stopped_at_in_store(store, &owner)
-                        });
-                        (owner, access.map(grace_left))
-                    })
-                    .collect()
-            })
-            .map_err(refused)
+            let owners: Vec<String> = owner_user_ids.into_iter().collect();
+            let evaluated =
+                ferryx_account::billing::routes::evaluate_owners_batch(&account, &owners, now)
+                    .map_err(refused)?;
+            Ok(evaluated
+                .into_iter()
+                .map(|(owner, (entitlement, stopped_at))| {
+                    let access = remote_access(&entitlement, || stopped_at);
+                    (owner, access.map(grace_left))
+                })
+                .collect())
         })
         .await
     }
@@ -1027,16 +1022,31 @@ impl AccountGateway for LocalAccountGateway {
 /// days still counts; a relay restart forgets every contact until each machine speaks again.
 pub const LEASE_CONTACT_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 
+/// Interval between amortized full-table sweeps of [`LeaseContacts`].
+const LEASE_CONTACT_SWEEP_INTERVAL_SECS: u64 = 60;
+
+#[derive(Default)]
+struct BotContactsState {
+    by_bot: HashMap<(String, String), HashMap<String, u64>>,
+    last_sweep: u64,
+}
+
+#[derive(Default)]
+struct MachineContactsState {
+    by_user: HashMap<String, HashMap<String, u64>>,
+    last_sweep: u64,
+}
+
 /// Machines that spoke the lease protocol to this relay. In memory only.
 #[derive(Default)]
 struct LeaseContacts {
-    /// Keyed by account, supervisor bot and relay machine id: the relay-clock time of the
-    /// machine's last enrolled lease request for that bot.
-    bots: Mutex<HashMap<(String, String, String), u64>>,
-    /// Keyed by account and relay machine id: the machine's last enrolled lease or bot registry
-    /// request. Speaking the protocol is about the machine, which may run any bot or none; every
-    /// daemon with bots reports what it hosts when its relay session opens.
-    machines: Mutex<HashMap<(String, String), u64>>,
+    /// Keyed by `(account, supervisor bot)` -> `relay machine id -> last_seen_at`: the
+    /// relay-clock time of the machine's last enrolled lease request for that bot.
+    bots: Mutex<BotContactsState>,
+    /// Keyed by `account` -> `relay machine id -> last_seen_at`: the machine's last enrolled
+    /// lease or bot registry request. Speaking the protocol is about the machine, which may run
+    /// any bot or none; every daemon with bots reports what it hosts when its relay session opens.
+    machines: Mutex<MachineContactsState>,
 }
 
 impl LeaseContacts {
@@ -1044,21 +1054,25 @@ impl LeaseContacts {
     /// machines seen for that bot of the account within [`LEASE_CONTACT_WINDOW_SECS`], sorted;
     /// contacts past the window are dropped.
     fn note(&self, user_id: &str, supervisor_id: &str, machine_id: &str, now: u64) -> Vec<String> {
-        let mut contacts = self.bots.lock();
-        contacts.retain(|_, seen| now.saturating_sub(*seen) <= LEASE_CONTACT_WINDOW_SECS);
-        let seen = contacts
-            .entry((
-                user_id.to_owned(),
-                supervisor_id.to_owned(),
-                machine_id.to_owned(),
-            ))
-            .or_insert(now);
+        let mut state = self.bots.lock();
+        if state.last_sweep == 0
+            || now < state.last_sweep
+            || now.saturating_sub(state.last_sweep) >= LEASE_CONTACT_SWEEP_INTERVAL_SECS
+        {
+            state.by_bot.retain(|_, inner| {
+                inner.retain(|_, seen| now.saturating_sub(*seen) <= LEASE_CONTACT_WINDOW_SECS);
+                !inner.is_empty()
+            });
+            state.last_sweep = now;
+        }
+        let inner = state
+            .by_bot
+            .entry((user_id.to_owned(), supervisor_id.to_owned()))
+            .or_default();
+        inner.retain(|_, seen| now.saturating_sub(*seen) <= LEASE_CONTACT_WINDOW_SECS);
+        let seen = inner.entry(machine_id.to_owned()).or_insert(now);
         *seen = (*seen).max(now);
-        let mut machines: Vec<String> = contacts
-            .keys()
-            .filter(|(user, bot, _)| user == user_id && bot == supervisor_id)
-            .map(|(_, _, machine)| machine.clone())
-            .collect();
+        let mut machines: Vec<String> = inner.keys().cloned().collect();
         machines.sort();
         machines
     }
@@ -1066,17 +1080,22 @@ impl LeaseContacts {
     /// Records that `machine_id` spoke at `now` and returns the account's machines that did
     /// within [`LEASE_CONTACT_WINDOW_SECS`], sorted; contacts past the window are dropped.
     fn note_machine(&self, user_id: &str, machine_id: &str, now: u64) -> Vec<String> {
-        let mut contacts = self.machines.lock();
-        contacts.retain(|_, seen| now.saturating_sub(*seen) <= LEASE_CONTACT_WINDOW_SECS);
-        let seen = contacts
-            .entry((user_id.to_owned(), machine_id.to_owned()))
-            .or_insert(now);
+        let mut state = self.machines.lock();
+        if state.last_sweep == 0
+            || now < state.last_sweep
+            || now.saturating_sub(state.last_sweep) >= LEASE_CONTACT_SWEEP_INTERVAL_SECS
+        {
+            state.by_user.retain(|_, inner| {
+                inner.retain(|_, seen| now.saturating_sub(*seen) <= LEASE_CONTACT_WINDOW_SECS);
+                !inner.is_empty()
+            });
+            state.last_sweep = now;
+        }
+        let inner = state.by_user.entry(user_id.to_owned()).or_default();
+        inner.retain(|_, seen| now.saturating_sub(*seen) <= LEASE_CONTACT_WINDOW_SECS);
+        let seen = inner.entry(machine_id.to_owned()).or_insert(now);
         *seen = (*seen).max(now);
-        let mut machines: Vec<String> = contacts
-            .keys()
-            .filter(|(user, _)| user == user_id)
-            .map(|(_, machine)| machine.clone())
-            .collect();
+        let mut machines: Vec<String> = inner.keys().cloned().collect();
         machines.sort();
         machines
     }
@@ -1829,8 +1848,8 @@ fn answer_supervisor_bot(
 
 /// Blocking half of [`AccountGateway::suspension_targets`]: resolves every candidate machine
 /// to its account record, evaluates each distinct owner once at `now`, and returns the
-/// machines owned by an owner whose grace period has ended. All of it is one store transaction,
-/// however many machines this relay and its data nodes hold.
+/// machines owned by an owner whose grace period has ended. Uses targeted indexed SQL and
+/// writes ONLY `billing_states` rows that transitioned (zero writes when steady).
 ///
 /// A store read error is never defaulted to healthy: the next tick retries.
 fn suspension_targets(
@@ -1838,28 +1857,10 @@ fn suspension_targets(
     candidates: &[String],
     now: u64,
 ) -> Result<SuspensionTargets, ferryx_account::service::ApiError> {
-    ferryx_account::billing::routes::evaluate_in_store(account, |store| {
-        let store = std::cell::RefCell::new(store);
-        suspension_targets_with(
-            candidates,
-            |machine_id| {
-                let store = store.borrow();
-                let mut records = store.machines.values();
-                Ok(records
-                    .find(|record| record.machine_id == machine_id)
-                    .map(|record| (record.machine_id.clone(), record.owner_user_id.clone())))
-            },
-            |owner_user_id| {
-                let entitlement = ferryx_account::billing::routes::entitlement_for_user_in_store(
-                    &mut store.borrow_mut(),
-                    owner_user_id,
-                    now,
-                );
-                Ok(entitlement.status
-                    == ferryx_remote_core::billing::entitlement::EntitlementStatus::Stopped)
-            },
-        )
-    })
+    let (owners, machines) = ferryx_account::billing::routes::evaluate_machines_for_suspension(
+        account, candidates, now,
+    )?;
+    Ok(SuspensionTargets { owners, machines })
 }
 
 /// [`suspension_targets`] over injected reads: `machine` resolves a candidate to its
@@ -2126,5 +2127,69 @@ mod tests {
             AccountGatewayError::Unavailable { ref code, .. }
                 if code == ACCOUNT_ENTITLEMENT_UNAVAILABLE_CODE
         ));
+    }
+
+    #[test]
+    fn lease_contacts_nested_index_tracks_and_expires_entries() {
+        let contacts = LeaseContacts::default();
+        let base = 1_000_000;
+        assert_eq!(
+            contacts.note("u1", "bot-a", "m2", base),
+            vec!["m2".to_string()]
+        );
+        assert_eq!(
+            contacts.note("u1", "bot-a", "m1", base + 5),
+            vec!["m1".to_string(), "m2".to_string()]
+        );
+        assert_eq!(
+            contacts.note("u1", "bot-b", "m3", base + 5),
+            vec!["m3".to_string()]
+        );
+        assert_eq!(
+            contacts.note("u2", "bot-a", "m9", base + 5),
+            vec!["m9".to_string()]
+        );
+        // After window elapses, stale contacts for that bot are pruned immediately.
+        let later = base + LEASE_CONTACT_WINDOW_SECS + 1;
+        assert_eq!(
+            contacts.note("u1", "bot-a", "m1", later),
+            vec!["m1".to_string()]
+        );
+        // Machine-level index mirrors the same expiry semantics.
+        assert_eq!(
+            contacts.note_machine("u1", "m2", base),
+            vec!["m2".to_string()]
+        );
+        assert_eq!(
+            contacts.note_machine("u1", "m1", later),
+            vec!["m1".to_string()]
+        );
+        // Clock rewind triggers clean sweep without panic.
+        assert_eq!(
+            contacts.note("u1", "bot-a", "m1", base + 10),
+            vec!["m1".to_string()]
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_lease_contacts_10k_bots() {
+        let contacts = LeaseContacts::default();
+        let base = 1_700_000_000u64;
+        for i in 0..10_000usize {
+            let user = format!("u-{}", i / 20);
+            let bot = format!("bot-{i}");
+            let machine = format!("m-{}", i % 5);
+            let _ = contacts.note(&user, &bot, &machine, base);
+        }
+        let start = std::time::Instant::now();
+        for i in 0..1000usize {
+            let user = format!("u-{}", i / 20);
+            let bot = format!("bot-{i}");
+            let machine = format!("m-{}", i % 5);
+            let _ = contacts.note(&user, &bot, &machine, base + 10);
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!("10WH_BENCH lease_contacts_1k_at_10k_bots ms={elapsed_ms:.3}");
     }
 }

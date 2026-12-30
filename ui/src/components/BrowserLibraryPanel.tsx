@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { Folder, FolderPlus, Globe, Pencil, Trash2, X } from "lucide-react";
 
 import {
@@ -51,7 +52,11 @@ const LIBRARY_ROW_HEIGHT = 32;
 const LIBRARY_WINDOW_THRESHOLD = 40;
 const LIBRARY_WINDOW_OVERSCAN = 8;
 const LIBRARY_DEFAULT_VIEWPORT_HEIGHT = 480;
-const INLINE_MOVE_OPTIONS_FOLDER_LIMIT = 16;
+const VIRTUALIZE_THRESHOLD = 60;
+const LAZY_FOLDER_PICKER_THRESHOLD = 40;
+const BOOKMARK_ROW_HEIGHT = 32;
+const DOWNLOAD_ROW_HEIGHT = 56;
+const VIRTUAL_FALLBACK_LIMIT = 40;
 
 const HISTORY_DATE_FORMAT = (() => {
   try {
@@ -123,8 +128,32 @@ function DownloadsPage() {
   const { missingFileIds, actionErrors, handleCancel, handlePause, handleOpen, handleReveal } =
     useBrowserDownloadActions();
   const sorted = useMemo(() => [...downloads].sort((a, b) => b.createdAtMs - a.createdAtMs), [downloads]);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const virtualize = sorted.length > VIRTUALIZE_THRESHOLD;
+  const virtualizer = useVirtualizer({
+    count: sorted.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => DOWNLOAD_ROW_HEIGHT,
+    overscan: 8,
+    enabled: virtualize,
+  });
+  const virtualItems = virtualize ? virtualizer.getVirtualItems() : [];
+  const useFallbackWindow = virtualize && virtualItems.length === 0;
+
+  const renderRow = (record: (typeof sorted)[number]) => (
+    <BrowserDownloadRow
+      record={record}
+      missing={missingFileIds.has(record.id)}
+      actionError={actionErrors[record.id]}
+      onCancel={(id) => void handleCancel(id)}
+      onPause={(id, pause) => void handlePause(id, pause)}
+      onOpen={(item) => void handleOpen(item)}
+      onReveal={(item) => void handleReveal(item)}
+    />
+  );
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto p-3" data-testid="browser-library-downloads">
+    <div ref={scrollRef} className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto p-3" data-testid="browser-library-downloads">
       {loadErrorCode ? (
         <div className="rounded border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive">
           Could not read the download list. {browserErrorText(loadErrorCode)}
@@ -133,42 +162,63 @@ function DownloadsPage() {
       {sorted.length === 0 && !loading && !loadErrorCode ? (
         <div className="py-6 text-center text-muted-foreground">No downloads yet.</div>
       ) : null}
-      <div role="list" aria-label="Downloads" className="flex flex-col gap-1.5">
-        {sorted.map((record) => (
-          <div role="listitem" key={record.id}>
-            <BrowserDownloadRow
-              record={record}
-              missing={missingFileIds.has(record.id)}
-              actionError={actionErrors[record.id]}
-              onCancel={(id) => void handleCancel(id)}
-              onPause={(id, pause) => void handlePause(id, pause)}
-              onOpen={(item) => void handleOpen(item)}
-              onReveal={(item) => void handleReveal(item)}
-            />
-          </div>
-        ))}
-      </div>
+      {virtualize && !useFallbackWindow ? (
+        <div
+          role="list"
+          aria-label="Downloads"
+          className="relative w-full"
+          style={{ height: `${virtualizer.getTotalSize()}px` }}
+        >
+          {virtualItems.map((virtualItem) => {
+            const record = sorted[virtualItem.index];
+            return (
+              <div
+                role="listitem"
+                key={record.id}
+                data-index={virtualItem.index}
+                ref={virtualizer.measureElement}
+                className="absolute left-0 top-0 w-full pb-1.5"
+                style={{ transform: `translateY(${virtualItem.start}px)` }}
+              >
+                {renderRow(record)}
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div role="list" aria-label="Downloads" className="flex flex-col gap-1.5">
+          {(useFallbackWindow ? sorted.slice(0, VIRTUAL_FALLBACK_LIMIT) : sorted).map((record) => (
+            <div role="listitem" key={record.id}>
+              {renderRow(record)}
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
 
-function folderOptions(tree: BookmarkTree): Array<{ id: string; label: string }> {
-  const byParent = new Map<string, BookmarkTree["folders"]>();
+/** O(F) Map-indexed DFS flatten of bookmark folders for picker dropdowns. */
+export function folderOptions(tree: BookmarkTree): Array<{ id: string; label: string }> {
+  const byParent = new Map<string, typeof tree.folders>();
   for (const folder of tree.folders) {
-    const bucket = byParent.get(folder.parentId);
-    if (bucket) bucket.push(folder);
-    else byParent.set(folder.parentId, [folder]);
+    let bucket = byParent.get(folder.parentId);
+    if (!bucket) {
+      bucket = [];
+      byParent.set(folder.parentId, bucket);
+    }
+    bucket.push(folder);
   }
   for (const bucket of byParent.values()) {
-    bucket.sort((a, b) => a.position - b.position);
+    if (bucket.length > 1) bucket.sort((a, b) => a.position - b.position);
   }
   const out: Array<{ id: string; label: string }> = [];
   const walk = (parentId: string, depth: number) => {
     const children = byParent.get(parentId);
     if (!children) return;
-    const prefix = "  ".repeat(depth);
+    const indent = "  ".repeat(depth);
     for (const folder of children) {
-      out.push({ id: folder.id, label: `${prefix}${folder.name}` });
+      out.push({ id: folder.id, label: `${indent}${folder.name}` });
       walk(folder.id, depth + 1);
     }
   };
@@ -179,76 +229,165 @@ function folderOptions(tree: BookmarkTree): Array<{ id: string; label: string }>
   return out;
 }
 
-function BookmarksManager({ onOpen }: { onOpen: (url: string) => void }) {
-  const { tree, error: loadError } = useBookmarks();
-  const [folderId, setFolderId] = useState(BOOKMARK_BAR_ROOT);
-  const [query, setQuery] = useState("");
-  const [editing, setEditing] = useState<{ id: string; title: string; url: string | null } | null>(null);
-  const [activeMoveId, setActiveMoveId] = useState<string | null>(null);
+const NewFolderControls = memo(function NewFolderControls({
+  onSubmit,
+}: {
+  onSubmit: (name: string) => void;
+}) {
   const [newFolderName, setNewFolderName] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const listRef = useRef<HTMLUListElement | null>(null);
-  const [scrollTop, setScrollTop] = useState(0);
-  const [viewportHeight, setViewportHeight] = useState(LIBRARY_DEFAULT_VIEWPORT_HEIGHT);
-  const folders = useMemo(() => folderOptions(tree), [tree]);
-  const inlineMoveOptions = folders.length <= INLINE_MOVE_OPTIONS_FOLDER_LIMIT;
-
-  const run = (action: () => Promise<unknown>, label: string) => {
-    void action().then(() => setError(null)).catch((err: unknown) => setError(`${label} failed: ${errorCode(err)}`));
-  };
 
   // Inline editor instead of window.prompt, which WKWebView (wry) answers with null.
   const submitNewFolder = () => {
     const name = newFolderName?.trim();
     if (!name) return;
     setNewFolderName(null);
-    run(() => createBookmarkFolder(name, folderId), "New folder");
+    onSubmit(name);
   };
 
-  const terms = useMemo(
-    () => query.trim().toLowerCase().split(/\s+/).filter(Boolean),
-    [query],
+  if (newFolderName === null) {
+    return (
+      <button
+        type="button"
+        onClick={() => setNewFolderName("")}
+        className="flex items-center gap-1 rounded border border-border px-2 py-1 hover:bg-accent"
+      >
+        <FolderPlus className="size-3.5" /> New folder
+      </button>
+    );
+  }
+
+  return (
+    <>
+      <input
+        aria-label="New folder name"
+        placeholder="Folder name"
+        autoFocus
+        value={newFolderName}
+        onChange={(event) => setNewFolderName(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            submitNewFolder();
+          } else if (event.key === "Escape") {
+            event.preventDefault();
+            setNewFolderName(null);
+          }
+        }}
+        className="h-7 min-w-32 rounded border border-border bg-background px-2 outline-none focus:border-ring"
+      />
+      <button type="button" onClick={submitNewFolder} className="rounded border border-border px-2 py-1 hover:bg-accent">Create</button>
+      <button type="button" onClick={() => setNewFolderName(null)} className="rounded border border-border px-2 py-1 hover:bg-accent">Cancel</button>
+    </>
   );
+});
+
+function BookmarksManager({ onOpen }: { onOpen: (url: string) => void }) {
+  const { tree, error: loadError } = useBookmarks();
+  const [folderId, setFolderId] = useState(BOOKMARK_BAR_ROOT);
+  const [query, setQuery] = useState("");
+  const [editing, setEditing] = useState<{ id: string; title: string; url: string | null } | null>(null);
+  const [activeMoveRowId, setActiveMoveRowId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const listRef = useRef<HTMLUListElement>(null);
+  const folders = useMemo(() => folderOptions(tree), [tree]);
+  const folderById = useMemo(() => {
+    const map = new Map<string, (typeof tree.folders)[number]>();
+    for (const folder of tree.folders) map.set(folder.id, folder);
+    return map;
+  }, [tree.folders]);
+
+  const run = useCallback((action: () => Promise<unknown>, label: string) => {
+    void action().then(() => setError(null)).catch((err: unknown) => setError(`${label} failed: ${errorCode(err)}`));
+  }, []);
+
+  const handleCreateFolder = useCallback((name: string) => {
+    run(() => createBookmarkFolder(name, folderId), "New folder");
+  }, [folderId, run]);
+
+  const terms = useMemo(() => query.trim().toLowerCase().split(/\s+/).filter(Boolean), [query]);
   const rows = useMemo(
-    () =>
-      terms.length > 0
-        ? tree.bookmarks
-          .filter((b) => {
-            const haystack = `${b.title} ${b.url}`.toLowerCase();
-            return terms.every((term) => haystack.includes(term));
-          })
-          .map((item) => ({ kind: "bookmark" as const, item }))
-        : bookmarkChildren(tree, folderId),
+    () => (terms.length > 0
+      ? tree.bookmarks
+        .filter((b) => terms.every((term) => `${b.title} ${b.url}`.toLowerCase().includes(term)))
+        .map((item) => ({ kind: "bookmark" as const, item }))
+      : bookmarkChildren(tree, folderId)),
     [folderId, terms, tree],
   );
 
   const breadcrumb = useMemo(() => {
-    const folderById = new Map(tree.folders.map((f) => [f.id, f]));
-    const crumbs: Array<{ id: string; name: string }> = [];
+    const out: Array<{ id: string; name: string }> = [];
     let cursor: string | undefined = folderId;
-    const seen = new Set<string>();
-    while (cursor && !seen.has(cursor)) {
-      seen.add(cursor);
+    while (cursor) {
       const folder = folderById.get(cursor);
       if (!folder) {
-        crumbs.unshift({ id: cursor, name: cursor === BOOKMARK_OTHER_ROOT ? "Other bookmarks" : "Bookmarks bar" });
+        out.unshift({ id: cursor, name: cursor === BOOKMARK_OTHER_ROOT ? "Other bookmarks" : "Bookmarks bar" });
         break;
       }
-      crumbs.unshift({ id: folder.id, name: folder.name });
+      out.unshift({ id: folder.id, name: folder.name });
       cursor = folder.parentId;
     }
-    return crumbs;
-  }, [folderId, tree.folders]);
+    return out;
+  }, [folderById, folderId]);
 
-  useEffect(() => {
-    setScrollTop(0);
-    if (listRef.current) listRef.current.scrollTop = 0;
-  }, [folderId, query]);
+  const virtualize = rows.length > VIRTUALIZE_THRESHOLD;
+  const lazyFolderPicker = folders.length > LAZY_FOLDER_PICKER_THRESHOLD || rows.length > VIRTUALIZE_THRESHOLD;
+  const virtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => listRef.current,
+    estimateSize: () => BOOKMARK_ROW_HEIGHT,
+    overscan: 8,
+    enabled: virtualize,
+  });
+  const virtualItems = virtualize ? virtualizer.getVirtualItems() : [];
+  const useFallbackWindow = virtualize && virtualItems.length === 0;
 
-  const { start: windowStart, end: windowEnd } = computeWindowRange(rows.length, scrollTop, viewportHeight);
-  const visibleRows = rows.length > LIBRARY_WINDOW_THRESHOLD ? rows.slice(windowStart, windowEnd) : rows;
-  const topSpacerHeight = rows.length > LIBRARY_WINDOW_THRESHOLD ? windowStart * LIBRARY_ROW_HEIGHT : 0;
-  const bottomSpacerHeight = rows.length > LIBRARY_WINDOW_THRESHOLD ? (rows.length - windowEnd) * LIBRARY_ROW_HEIGHT : 0;
+  const renderRow = (row: (typeof rows)[number], style?: React.CSSProperties) => {
+    const isFolder = row.kind === "folder";
+    const id = row.item.id;
+    const title = isFolder ? row.item.name : row.item.title;
+    const url = row.kind === "bookmark" ? row.item.url : null;
+    if (editing?.id === id) {
+      return (
+        <li key={id} style={style} className="flex items-center gap-1 rounded px-2 py-1">
+          <input aria-label="Bookmark name" value={editing.title} onChange={(event) => setEditing({ ...editing, title: event.target.value })} className="h-7 flex-1 rounded border border-border bg-background px-2" />
+          {editing.url !== null ? (
+            <input aria-label="Bookmark URL" value={editing.url} onChange={(event) => setEditing({ ...editing, url: event.target.value })} className="h-7 flex-1 rounded border border-border bg-background px-2 font-mono" />
+          ) : null}
+          <button type="button" onClick={() => { const edit = editing; setEditing(null); run(() => updateBookmark(edit.id, { title: edit.title, url: edit.url ?? undefined }), "Save"); }} className="rounded border border-border px-2 py-1 hover:bg-accent">Save</button>
+          <button type="button" onClick={() => setEditing(null)} className="rounded px-2 py-1 hover:bg-accent">Cancel</button>
+        </li>
+      );
+    }
+    const populateOptions = !lazyFolderPicker || activeMoveRowId === id;
+    return (
+      <li key={id} style={style} className="group flex items-center gap-2 rounded px-2 py-1 hover:bg-accent/60">
+        {isFolder ? <Folder className="size-3.5 shrink-0 text-muted-foreground" /> : <Globe className="size-3.5 shrink-0 text-muted-foreground" />}
+        <button type="button" onClick={() => (isFolder ? setFolderId(id) : url && onOpen(url))} className="min-w-0 flex-1 truncate text-left">
+          {title}
+          {url ? <span className="ml-2 font-mono text-[10px] text-muted-foreground">{url}</span> : null}
+        </button>
+        <select
+          aria-label={`Move ${title}`}
+          value=""
+          onFocus={lazyFolderPicker ? () => setActiveMoveRowId(id) : undefined}
+          onPointerDown={lazyFolderPicker ? () => setActiveMoveRowId(id) : undefined}
+          onKeyDown={lazyFolderPicker ? () => setActiveMoveRowId(id) : undefined}
+          onChange={(event) => {
+            const target = event.target.value;
+            if (target) run(() => moveBookmark(id, target), "Move");
+          }}
+          className="h-6 w-24 rounded border border-border bg-background text-[10px]"
+        >
+          <option value="">Move to…</option>
+          {populateOptions
+            ? folders.filter((folder) => folder.id !== id).map((folder) => <option key={folder.id} value={folder.id}>{folder.label}</option>)
+            : null}
+        </select>
+        <button type="button" aria-label={`Edit ${title}`} onClick={() => setEditing({ id, title, url })} className="rounded p-1 hover:bg-accent"><Pencil className="size-3" /></button>
+        <button type="button" aria-label={`Delete ${title}`} onClick={() => run(() => deleteBookmark(id), "Delete")} className="rounded p-1 hover:bg-accent"><Trash2 className="size-3" /></button>
+      </li>
+    );
+  };
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -263,37 +402,7 @@ function BookmarksManager({ onOpen }: { onOpen: (url: string) => void }) {
         <select aria-label="Folder" value={folderId} onChange={(event) => setFolderId(event.target.value)} className="h-7 rounded border border-border bg-background px-1">
           {folders.map((folder) => <option key={folder.id} value={folder.id}>{folder.label}</option>)}
         </select>
-        {newFolderName === null ? (
-          <button
-            type="button"
-            onClick={() => setNewFolderName("")}
-            className="flex items-center gap-1 rounded border border-border px-2 py-1 hover:bg-accent"
-          >
-            <FolderPlus className="size-3.5" /> New folder
-          </button>
-        ) : (
-          <>
-            <input
-              aria-label="New folder name"
-              placeholder="Folder name"
-              autoFocus
-              value={newFolderName}
-              onChange={(event) => setNewFolderName(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  submitNewFolder();
-                } else if (event.key === "Escape") {
-                  event.preventDefault();
-                  setNewFolderName(null);
-                }
-              }}
-              className="h-7 min-w-32 rounded border border-border bg-background px-2 outline-none focus:border-ring"
-            />
-            <button type="button" onClick={submitNewFolder} className="rounded border border-border px-2 py-1 hover:bg-accent">Create</button>
-            <button type="button" onClick={() => setNewFolderName(null)} className="rounded border border-border px-2 py-1 hover:bg-accent">Cancel</button>
-          </>
-        )}
+        <NewFolderControls onSubmit={handleCreateFolder} />
       </div>
       {!terms.length ? (
         <nav aria-label="Folder path" className="flex gap-1 px-3 py-1 text-[11px] text-muted-foreground">
@@ -305,69 +414,26 @@ function BookmarksManager({ onOpen }: { onOpen: (url: string) => void }) {
         </nav>
       ) : null}
       {error || loadError ? <div role="alert" className="px-3 py-1 text-[11px] text-destructive">{error ?? `Bookmarks: ${loadError}`}</div> : null}
-      <ul
-        ref={listRef}
-        aria-label="Bookmarks"
-        onScroll={(event) => {
-          const el = event.currentTarget;
-          if (el.clientHeight > 0 && el.clientHeight !== viewportHeight) {
-            setViewportHeight(el.clientHeight);
-          }
-          setScrollTop(el.scrollTop);
-        }}
-        className="min-h-0 flex-1 overflow-y-auto px-2 py-1"
-      >
+      <ul ref={listRef} aria-label="Bookmarks" className="min-h-0 flex-1 overflow-y-auto px-2 py-1">
         {rows.length === 0 ? <li className="px-2 py-4 text-center text-muted-foreground">No bookmarks here.</li> : null}
-        {topSpacerHeight > 0 ? <li aria-hidden="true" style={{ height: topSpacerHeight }} /> : null}
-        {visibleRows.map((row) => {
-          const isFolder = row.kind === "folder";
-          const id = row.item.id;
-          const title = isFolder ? row.item.name : row.item.title;
-          const url = row.kind === "bookmark" ? row.item.url : null;
-          if (editing?.id === id) {
-            return (
-              <li key={id} className="flex items-center gap-1 rounded px-2 py-1">
-                <input aria-label="Bookmark name" value={editing.title} onChange={(event) => setEditing({ ...editing, title: event.target.value })} className="h-7 flex-1 rounded border border-border bg-background px-2" />
-                {editing.url !== null ? (
-                  <input aria-label="Bookmark URL" value={editing.url} onChange={(event) => setEditing({ ...editing, url: event.target.value })} className="h-7 flex-1 rounded border border-border bg-background px-2 font-mono" />
-                ) : null}
-                <button type="button" onClick={() => { const edit = editing; setEditing(null); run(() => updateBookmark(edit.id, { title: edit.title, url: edit.url ?? undefined }), "Save"); }} className="rounded border border-border px-2 py-1 hover:bg-accent">Save</button>
-                <button type="button" onClick={() => setEditing(null)} className="rounded px-2 py-1 hover:bg-accent">Cancel</button>
-              </li>
-            );
-          }
-          const populateMoveOptions = inlineMoveOptions || activeMoveId === id;
-          return (
-            <li key={id} className="group flex items-center gap-2 rounded px-2 py-1 hover:bg-accent/60">
-              {isFolder ? <Folder className="size-3.5 shrink-0 text-muted-foreground" /> : <Globe className="size-3.5 shrink-0 text-muted-foreground" />}
-              <button type="button" onClick={() => (isFolder ? setFolderId(id) : url && onOpen(url))} className="min-w-0 flex-1 truncate text-left">
-                {title}
-                {url ? <span className="ml-2 font-mono text-[10px] text-muted-foreground">{url}</span> : null}
-              </button>
-              <select
-                aria-label={`Move ${title}`}
-                value=""
-                onFocus={() => setActiveMoveId(id)}
-                onMouseDown={() => setActiveMoveId(id)}
-                onBlur={() => setActiveMoveId((current) => (current === id ? null : current))}
-                onChange={(event) => {
-                  const target = event.target.value;
-                  setActiveMoveId(null);
-                  if (target) run(() => moveBookmark(id, target), "Move");
-                }}
-                className="h-6 w-24 rounded border border-border bg-background text-[10px]"
-              >
-                <option value="">Move to…</option>
-                {populateMoveOptions
-                  ? folders.map((folder) => (folder.id !== id ? <option key={folder.id} value={folder.id}>{folder.label}</option> : null))
-                  : null}
-              </select>
-              <button type="button" aria-label={`Edit ${title}`} onClick={() => setEditing({ id, title, url })} className="rounded p-1 hover:bg-accent"><Pencil className="size-3" /></button>
-              <button type="button" aria-label={`Delete ${title}`} onClick={() => run(() => deleteBookmark(id), "Delete")} className="rounded p-1 hover:bg-accent"><Trash2 className="size-3" /></button>
-            </li>
-          );
-        })}
-        {bottomSpacerHeight > 0 ? <li aria-hidden="true" style={{ height: bottomSpacerHeight }} /> : null}
+        {virtualize && !useFallbackWindow ? (
+          <li role="presentation" className="relative w-full list-none" style={{ height: `${virtualizer.getTotalSize()}px` }}>
+            <ul className="m-0 list-none p-0">
+              {virtualItems.map((virtualItem) => {
+                const row = rows[virtualItem.index];
+                return renderRow(row, {
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  width: "100%",
+                  transform: `translateY(${virtualItem.start}px)`,
+                });
+              })}
+            </ul>
+          </li>
+        ) : (
+          (useFallbackWindow ? rows.slice(0, VIRTUAL_FALLBACK_LIMIT) : rows).map((row) => renderRow(row))
+        )}
       </ul>
     </div>
   );

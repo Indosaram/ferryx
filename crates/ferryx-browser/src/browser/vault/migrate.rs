@@ -17,12 +17,13 @@
 //! - The rename to `vault.json.migrated-<ts>` (mode 0400 on unix) is the "migrated" marker and
 //!   happens ONLY after verification. `vault.json` and its OS keystore key are never deleted.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::keystore::KeyStore;
 use super::legacy::LegacyStore;
 use super::legacy_io::{decrypt_all_strict, LegacyRecord};
-use super::owner_client::OwnerTransport;
+use super::owner_client::{OwnerLogin, OwnerTransport};
 use super::store::{validate, NewLogin, VaultError, VaultStore, STORE_FILE};
 
 /// Stable error code reported whenever migration aborts and falls back to the legacy store.
@@ -127,11 +128,16 @@ fn import_and_verify(store: &VaultStore, records: &[LegacyRecord]) -> Result<(),
         )));
     }
     let live = store.broker_logins()?;
+    verify_all_present(&live, records)
+}
+
+fn verify_all_present(live: &[OwnerLogin], records: &[LegacyRecord]) -> Result<(), VaultError> {
+    let mut present_set: HashSet<(&str, &str)> = HashSet::with_capacity(live.len());
+    for login in live {
+        present_set.insert((login.origin.as_str(), login.username.as_str()));
+    }
     for record in records {
-        let present = live.iter().any(|login| {
-            login.origin == record.origin && login.username == record.username.as_str()
-        });
-        if !present {
+        if !present_set.contains(&(record.origin.as_str(), record.username.as_str())) {
             return Err(VaultError::MigrationFailed(format!(
                 "migrated login {} is missing from the vault",
                 record.id
@@ -217,4 +223,78 @@ fn rename_legacy_to_backup(legacy_path: &Path) -> Result<PathBuf, VaultError> {
         std::fs::set_permissions(&backup, permissions)?;
     }
     Ok(backup)
+}
+
+#[cfg(test)]
+mod verify_tests {
+    use super::*;
+    use crate::browser::vault::origin::canonicalize_origin;
+    use zeroize::Zeroizing;
+
+    fn make_record(id: &str, origin: &str, username: &str) -> LegacyRecord {
+        LegacyRecord {
+            id: id.to_string(),
+            origin: canonicalize_origin(origin).expect("valid origin"),
+            username: Zeroizing::new(username.to_string()),
+            password: Zeroizing::new("secret".to_string()),
+        }
+    }
+
+    fn make_live(id: &str, origin: &str, username: &str) -> OwnerLogin {
+        OwnerLogin {
+            id: id.to_string(),
+            origin: canonicalize_origin(origin).expect("valid origin"),
+            username: username.to_string(),
+            version: 1,
+        }
+    }
+
+    #[test]
+    fn verify_all_present_matches_exact_origin_and_username_pairs() {
+        let live = vec![
+            make_live("l1", "https://example.com", "alice"),
+            make_live("l2", "https://example.com", "bob"),
+            make_live("l3", "https://other.example", "alice"),
+        ];
+        let records = vec![
+            make_record("r1", "https://other.example", "alice"),
+            make_record("r2", "https://example.com", "bob"),
+            make_record("r3", "https://example.com", "alice"),
+        ];
+        verify_all_present(&live, &records).expect("all records present");
+    }
+
+    #[test]
+    fn verify_all_present_rejects_missing_or_mismatched_username() {
+        let live = vec![make_live("l1", "https://example.com", "alice")];
+        let records = vec![
+            make_record("r-ok", "https://example.com", "alice"),
+            make_record("r-missing", "https://example.com", "bob"),
+        ];
+        let err = verify_all_present(&live, &records).unwrap_err();
+        assert!(
+            matches!(err, VaultError::MigrationFailed(ref msg) if msg.contains("r-missing")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_vault_migrate_verify_10k() {
+        let count = 10_000usize;
+        let mut records = Vec::with_capacity(count);
+        let mut live = Vec::with_capacity(count);
+        for i in 0..count {
+            let origin = format!("https://site-{i:05}.example.com");
+            let user = format!("user-{i:05}@example.com");
+            records.push(make_record(&format!("rec-{i:05}"), &origin, &user));
+            live.push(make_live(&format!("live-{i:05}"), &origin, &user));
+        }
+        live.reverse();
+
+        let t0 = std::time::Instant::now();
+        verify_all_present(&live, &records).expect("all 10k logins present");
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!("10WH_BENCH vault_migrate_verify n={count} elapsed_ms={elapsed_ms:.3}");
+    }
 }
