@@ -2,10 +2,8 @@
 //! everything / Resume. It travels the same route as every supervisor request, so the desktop, a
 //! phone and a standby all reach the lease holder's hub.
 
-use std::sync::Arc;
-
 use ferryx_hub::goals::SqlitePool;
-use ferryx_hub::supervisor::orchestration::{AgentAccounts, AgentHost, HarnessInfo};
+use ferryx_hub::supervisor::orchestration::{AgentAccounts, HarnessInfo};
 use ferryx_hub::supervisor::orchestration_view::{self, OwnerChange};
 use ferryx_hub::supervisor::owner_commands;
 use ferryx_hub::supervisor::request::RequestFailure;
@@ -18,13 +16,6 @@ use crate::agent_accounts::AgentAccountStore;
 use crate::remote::state::RemoteGatewayState;
 
 pub(super) const ORCHESTRATION_ACTION: &str = "orchestration";
-
-/// Gives "stop everything" the harness host, which alone can stop a run an earlier build started
-/// on it. The owner's views list the agents that run in panes ([`harnesses`]), not this host's
-/// harnesses.
-pub fn install_orchestration_host(host: Arc<dyn AgentHost>) {
-    owner_commands::install_agent_host(host);
-}
 
 /// This computer's account profiles, for the runs that name one.
 pub(super) struct StoredAccounts;

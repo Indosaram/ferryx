@@ -813,7 +813,7 @@ const NOTICE_POST_PREFIX: &str = "spend_notice_post:";
 /// is no event: it is never kept, only its post and, emptied, that it was told on that day.
 const WAIT_NOTICE: &str = "wait:";
 /// `hub_meta` key prefix of a check that no core could do and that is asked for again by itself:
-/// its day and why, with a space between. The id of the task it grades follows, or nothing.
+/// its day and why, with a space between.
 const HELD_CHECK: &str = "spend_held_check:";
 /// How long a line whose post failed for good, refused or out of time, waits to be posted again:
 /// the owner may have unblocked the bot or connected a messenger since.
@@ -1163,8 +1163,6 @@ pub async fn tell_resume_overruled(conn: &mut sqlx::SqliteConnection, resume: &s
 
 /// What becomes of a check that no core can do now.
 enum MissedCheck {
-    /// The grading of this task, which is asked for again until it is answered.
-    Grading(String),
     /// Whoever asked for it asks again.
     Later,
     /// It is not asked for again.
@@ -1188,10 +1186,6 @@ fn missed_check() -> Option<MissedCheck> {
         _ => {}
     }
     match cause.purpose.as_deref().and_then(Purpose::parse) {
-        Some(Purpose::GapAssess | Purpose::ConvergenceCheck) => Some(match cause.goal_id {
-            Some(goal) => MissedCheck::Grading(goal),
-            None => MissedCheck::Later,
-        }),
         Some(Purpose::InboxClass) => Some(MissedCheck::Later),
         None if role.is_none() => None,
         _ => Some(MissedCheck::Lost),
@@ -1202,25 +1196,22 @@ fn missed_check() -> Option<MissedCheck> {
 /// for it, so that nothing holds it now. A check that is not asked for again is an event.
 pub async fn note_check(pool: &SqlitePool, missed: Option<&str>) -> Result<()> {
     let Some(why) = missed else {
-        let goal = crate::usage::current_cause().and_then(|cause| cause.goal_id);
-        sqlx::query("DELETE FROM hub_meta WHERE key IN (?1, ?1 || ?2)")
+        sqlx::query("DELETE FROM hub_meta WHERE key = ?")
             .bind(HELD_CHECK)
-            .bind(goal.unwrap_or_default())
             .execute(pool)
             .await?;
         return Ok(());
     };
-    let goal = match missed_check() {
+    match missed_check() {
         None => return Ok(()),
         Some(MissedCheck::Lost) => return tell_check_lost(pool, why).await,
-        Some(MissedCheck::Grading(goal)) => goal,
-        Some(MissedCheck::Later) => String::new(),
-    };
+        Some(MissedCheck::Later) => {}
+    }
     sqlx::query(
         "INSERT INTO hub_meta(key, value) VALUES(?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
     )
-    .bind(format!("{HELD_CHECK}{goal}"))
+    .bind(HELD_CHECK)
     .bind(format!("{} {why}", chrono::Utc::now().date_naive()))
     .execute(pool)
     .await?;
@@ -1237,7 +1228,7 @@ async fn forget_held_checks(conn: &mut sqlx::SqliteConnection) -> Result<()> {
 }
 
 /// What waits on this computer now because a limit, a fence or a missing agent holds it, as
-/// `(key, line)`: each task that is to run, to be reviewed or to be graded, each job that runs
+/// `(key, line)`: each task that is to run or to be reviewed, each job that runs
 /// once, and the other checks that are tried again. All of it still happens by itself; what never
 /// does is an event ([`tell_owner`]). Read again at each pass, so a line is only posted while it is
 /// true. It is told once for the day in its key. Under a stop the owner asked for there is nothing
@@ -1269,27 +1260,6 @@ pub async fn waits(conn: &mut sqlx::SqliteConnection) -> Result<Vec<(String, Str
         let line = crate::locale::text(
             &format!("\"{title}\" 작업이 기다리는 중입니다: {why}"),
             &format!("The task \"{title}\" is waiting: {why}"),
-        );
-        waiting.push((format!("goal:{goal}"), why, line));
-    }
-    let gradings: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT g.goal_id, l.title, substr(c.value, length(?2) + 2)
-           FROM supervisor_goals g JOIN lanes l ON l.key = g.lane_key
-           JOIN hub_meta c ON c.key = ?1 || g.goal_id
-          WHERE g.run_state = 'verifying' AND g.verify_judge_retry_at_ms IS NOT NULL
-            AND instr(c.value, ?2) = 1 AND instr(COALESCE(l.queued_reason, ''), ?3) <> 1
-            AND NOT EXISTS (SELECT 1 FROM lane_pauses p
-                             WHERE p.lane_key = l.key AND p.resumed_at IS NULL)",
-    )
-    .bind(HELD_CHECK)
-    .bind(&today)
-    .bind(RUN_HELD)
-    .fetch_all(&mut *conn)
-    .await?;
-    for (goal, title, why) in gradings {
-        let line = crate::locale::text(
-            &format!("\"{title}\" 작업이 확인을 기다리는 중입니다: {why}\n나중에 자동으로 다시 확인합니다."),
-            &format!("The task \"{title}\" is waiting to be checked: {why}\nIt is checked again automatically."),
         );
         waiting.push((format!("goal:{goal}"), why, line));
     }
@@ -1642,14 +1612,14 @@ pub async fn tell_run_unconfirmed(
 /// Tells the owner, once per run, that the update to this version cut off run `run_id` of goal
 /// `goal_id` while an earlier version worked on it, `asked` being what it was doing: it may be
 /// partly done, so it never starts again by itself; approving the goal goes on with it once, and
-/// cancelling drops it. `stopped` is false when its thread could not be stopped from here. The
-/// key is the one of [`tell_run_unconfirmed`], so a run is told about once.
+/// cancelling drops it. Its thread ran on a harness host this version no longer has, so the owner
+/// checks that it no longer runs. The key is the one of [`tell_run_unconfirmed`], so a run is told
+/// about once.
 pub async fn tell_run_cut_off(
     pool: &SqlitePool,
     goal_id: &str,
     run_id: &str,
     asked: Option<&str>,
-    stopped: bool,
 ) -> Result<()> {
     const QUOTED: usize = 200;
     let asked = asked.unwrap_or_default().trim();
@@ -1661,13 +1631,11 @@ pub async fn tell_run_cut_off(
         &format!("업데이트로 목표 {goal_id}의 작업 단계가 처리 도중 끊겼습니다. 요청: \"{quoted}\"\n일부만 처리됐을 수 있어 저절로 다시 시작하지 않습니다. 이어서 하려면 앱에서 이 목표를 승인하세요. 한 번 이어서 진행하며, 이미 된 부분부터 확인합니다. 필요 없으면 `cancel goal {goal_id}`로 취소하세요."),
         &format!("The update cut off a step of goal {goal_id} while it was handled. It asked: \"{quoted}\"\nIt may be partly done, so it never starts again by itself. To go on, approve the goal in the app: it continues once and checks first what is already done. If it is no longer needed, cancel it with `cancel goal {goal_id}`."),
     );
-    if !stopped {
-        text.push(' ');
-        text.push_str(&crate::locale::text(
-            "이전 버전의 작업자를 멈추지 못했으니, 아직 실행 중인지 먼저 확인하세요.",
-            "Its worker in the earlier version could not be stopped from here, so check first that it no longer runs.",
-        ));
-    }
+    text.push(' ');
+    text.push_str(&crate::locale::text(
+        "이전 버전의 작업자를 멈추지 못했으니, 아직 실행 중인지 먼저 확인하세요.",
+        "Its worker in the earlier version could not be stopped from here, so check first that it no longer runs.",
+    ));
     tell_owner(pool, &format!("unconfirmed-run:{run_id}"), &text).await
 }
 

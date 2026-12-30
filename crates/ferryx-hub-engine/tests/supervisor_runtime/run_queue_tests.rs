@@ -743,7 +743,6 @@ async fn a_step_main_started_is_held_and_told_once_never_started_again_silently(
     let bot = ferryx_hub_core::running_bot::BotScope::open(Default::default(), None);
     bot.scope(async {
         let mut f = fixture().await;
-        ferryx_hub_engine::supervisor::owner_commands::install_agent_host(f.host.clone());
         let goal = admit_with(&f.pool, "m-1", "Append READY to log.txt.").await;
         let (request, _events) = start(&mut f, "thread-1").await;
         drop(f.dispatcher);
@@ -763,7 +762,8 @@ async fn a_step_main_started_is_held_and_told_once_never_started_again_silently(
         // A second start of the new version finds nothing more to settle.
         f.queue.recover().await.unwrap();
 
-        assert_eq!(*f.host.stopped.lock().unwrap(), ["main-thread"]);
+        // This version has no harness host, so it cannot reach that thread to stop it.
+        assert!(f.host.stopped.lock().unwrap().is_empty());
         let (state, failure): (String, Option<String>) = sqlx::query_as(
             "SELECT state, failure FROM supervisor_goal_runs WHERE run_id = ?",
         )

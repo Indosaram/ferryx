@@ -7,7 +7,6 @@
 #
 # Environment:
 #   FERRYX_E2E_CLI        ferryx-cli built with the hub, as a debug build in this checkout:
-#                           bun scripts/fetch-fap.mjs
 #                           cargo build --manifest-path src-tauri/Cargo.toml --bin ferryx-cli \
 #                             --no-default-features --features cli-full
 #   FERRYX_E2E_AGENT_DIR  mhc agent folder with a login (auth.json). It is copied into the run and

@@ -134,7 +134,7 @@ impl Generation {
         }
         // No pane session credential or turn outlives the generation that issued it.
         ferryx_hub::supervisor::pane_tools::end_generation(self.supervisor.id()).await;
-        ferryx_hub::supervisor::core_agent::stop(self.supervisor.id()).await;
+        ferryx_hub::supervisor::core_agent::stop(self.supervisor.id());
     }
 }
 
@@ -346,7 +346,7 @@ pub fn spawn_supervisor_wakes(
 ) -> tokio::task::JoinHandle<()> {
     let pool = launch.hub.pool.clone();
     // Settled runs are verified from their durable receipts: the deterministic state moves,
-    // then the contract's assessment and blind convergence check on fresh evidence.
+    // then fresh checks and the supervisor's verdict on them.
     // Without a pool the configured supervisor budget is not enforced and no judge_calls rows
     // are written.
     let judge = std::sync::Arc::new(
@@ -691,24 +691,15 @@ pub async fn spawn_generation(
         }
         conversion_done.send_replace(true);
     })));
-    // The harness host and the core conversation on it, for one-shot judgment and the model
-    // catalog; delegated work, reviews and jobs run in panes without it. A hub that cannot start
-    // it still runs, and the core watchdog tells the owner.
+    // The core for one-line judgments, which run the installed harness's one-shot mode with
+    // every tool off; conversations, delegated work, reviews and jobs run in panes. A hub that
+    // cannot start it still runs, and the core watchdog tells the owner.
     let data_dir = ferryx_hub::supervisor_home::supervisor_home_in(&home_dir(), &bot);
-    match ferryx_hub::supervisor::core_agent::start(
-        &launch.hub.pool,
-        &data_dir,
-        Arc::clone(&supervisor),
-        Some(Arc::new(super::orchestration::StoredAccounts)),
-    )
-    .await
+    if let Err(error) =
+        ferryx_hub::supervisor::core_agent::start(&launch.hub.pool, &data_dir, Arc::clone(&supervisor))
+            .await
     {
-        Ok(host) => {
-            super::install_orchestration_host(host);
-        }
-        Err(error) => {
-            tracing::error!(%error, "the supervisor core did not start");
-        }
+        tracing::error!(%error, "the supervisor core did not start");
     }
     tasks.push(spawn_supervisor_dispatcher(
         launch,
@@ -725,11 +716,6 @@ pub async fn spawn_generation(
     tasks.push(super::spawn_goal_report_push(
         launch.server.remote_state(),
         &supervisor,
-    ));
-    tasks.push(spawn_supervisor_wakes(
-        launch,
-        &supervisor,
-        launch.hub.pool.clone(),
     ));
     tasks.push(spawn_claim_due_driver(launch, &supervisor));
     if let Some(autonomy) = panel_autonomy::installed_for(&launch.hub) {
@@ -874,6 +860,13 @@ pub async fn spawn_generation(
             tracing::error!(code = %failure.code, message = %failure.message, "the pane session tools did not start; the supervisor's pane sessions do not run");
         }
     }
+    // After the pane sessions: a goal waiting for its verdict asks through their message route,
+    // and one that finds no route is held for the owner.
+    tasks.push(spawn_supervisor_wakes(
+        launch,
+        &supervisor,
+        launch.hub.pool.clone(),
+    ));
     // Owner memory seeding runs as this generation's task: only on
     // the lease holder, and a stand-down ends it with the generation.
     tasks.push(ferryx_foundation::task::spawn(

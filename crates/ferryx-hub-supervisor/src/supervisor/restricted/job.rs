@@ -47,9 +47,8 @@ async fn job_agent(pool: &SqlitePool) -> Result<Option<String>> {
 }
 
 /// The harness id and program of the agent jobs run on, for a script that calls an agent: the
-/// owner's program for it, or the shipped program installed on this computer (mhc on PATH), else
-/// the agent's command on the hub's PATH; nothing is downloaded. It reads only the saved choice and the registered programs, so it
-/// does not wait for any agent host. The harness id is the one scripts were written against
+/// owner's program for it, else the one installed on this computer
+/// ([`crate::supervisor::core_agent::owner_program`]); nothing is downloaded. The harness id is the one scripts were written against
 /// ([`ferryx_hub_proto::harness::host_harness`]).
 pub async fn job_program(pool: &SqlitePool) -> Option<(String, String)> {
     let agent = match job_agent(pool).await {
@@ -60,20 +59,13 @@ pub async fn job_program(pool: &SqlitePool) -> Option<(String, String)> {
         }
     };
     let harness = ferryx_hub_proto::harness::host_harness(&agent);
-    let registered = match crate::supervisor::harness_bins::current_bins(pool).await {
-        Ok(bins) => bins.get(&harness).cloned(),
+    match crate::supervisor::core_agent::owner_program(pool, &harness).await {
+        Ok(program) => Some((harness, program?)),
         Err(error) => {
-            tracing::warn!(%error, "the registered agent programs were not read");
+            tracing::warn!(%error, "the agent program of scripted jobs was not found");
             None
         }
-    };
-    let program = registered.or_else(|| {
-        [agent.as_str(), harness.as_str()]
-            .into_iter()
-            .find_map(crate::child_env::which)
-            .map(|path| path.to_string_lossy().into_owned())
-    })?;
-    Some((harness, program))
+    }
 }
 
 /// Why a job on `agent` may not run now (a stop, a limit, a pinned model it lacks), else the

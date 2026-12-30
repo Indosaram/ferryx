@@ -4,6 +4,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::supervisor::admission::OperationClass;
+use crate::supervisor::goal_verdict::Verdict;
 use crate::supervisor::memory::MemoryCall;
 use crate::supervisor::panel_contract::SessionRef;
 use crate::supervisor::scope::ConversationScope;
@@ -117,6 +119,15 @@ pub enum WorkToolCall {
         cancel: bool,
         answer: bool,
         reason: Option<String>,
+    },
+    /// The supervisor's verdict on `attempt` (a settled run) of `goal_id`, accepted only in the
+    /// turn Ferryx asked for it ([`crate::supervisor::goal_verdict`]).
+    GoalVerdict {
+        goal_id: String,
+        attempt: String,
+        verdict: Verdict,
+        reason: String,
+        operations: Vec<OperationClass>,
     },
 }
 
@@ -354,6 +365,25 @@ pub fn parse_work_call(data: &Value) -> Result<WorkToolCall, WorkToolRejection> 
                 reason: payload.reason,
             })
         }
+        Some("goal_verdict") => {
+            let payload: GoalVerdictPayload = serde_json::from_value(payload).map_err(invalid)?;
+            if [&payload.goal_id, &payload.attempt, &payload.reason]
+                .iter()
+                .any(|field| field.trim().is_empty())
+            {
+                return Err(WorkToolRejection::new(
+                    "SUPERVISOR_WORK_INVALID",
+                    "goal_verdict needs a goalId, an attempt and a reason",
+                ));
+            }
+            Ok(WorkToolCall::GoalVerdict {
+                goal_id: payload.goal_id.trim().to_owned(),
+                attempt: payload.attempt.trim().to_owned(),
+                verdict: payload.verdict,
+                reason: payload.reason.trim().to_owned(),
+                operations: payload.operations,
+            })
+        }
         _ => Err(WorkToolRejection::new(
             "SUPERVISOR_WORK_UNKNOWN_ACTION",
             "the work request names no known action",
@@ -460,6 +490,17 @@ struct CorrectPayload {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct CancelPayload {
     goal_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct GoalVerdictPayload {
+    goal_id: String,
+    attempt: String,
+    verdict: Verdict,
+    reason: String,
+    #[serde(default)]
+    operations: Vec<OperationClass>,
 }
 
 #[derive(Deserialize)]

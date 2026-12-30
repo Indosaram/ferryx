@@ -107,7 +107,6 @@ pub use gateway_bridge::{
 pub use lease::*;
 pub use lifecycle::*;
 pub use mcp::*;
-pub use orchestration::install_orchestration_host;
 pub use panel::*;
 
 pub use observer::*;

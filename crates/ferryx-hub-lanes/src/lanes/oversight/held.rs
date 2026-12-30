@@ -11,16 +11,14 @@ use crate::supervisor::RUN_HELD;
 use ferryx_hub_proto::supervisor::recovery::CARD_PREFIX;
 
 /// Whether `lane`'s run is held by something other than its agent: a run's clocks go on only
-/// while its agent could work or its grading could run. It reads what each gate leaves behind when
+/// while its agent could work or its verdict could be given. It reads what each gate leaves behind when
 /// it refuses, so a gate's own rule stays where it is:
 ///
 /// - the owner's "stop" or pause of everything, his pause of the goal and a held lane;
 /// - a goal that is neither running nor graded: its instruction is not sent yet (a limit, a
 ///   fence, a full or unreachable host, no free slot), or it waits for the owner, a part or an
 ///   event;
-/// - a grading that was refused or failed, which leaves a time to ask again: a limit, a fence, a
-///   pin or a missing agent ([`crate::spend_guard::hold`]); a held review ([`RUN_HELD`]); parts
-///   that are not finished; the quota block of the lane.
+/// - a held review ([`RUN_HELD`]); parts that are not finished; the quota block of the lane.
 ///
 /// The usage limit or outage of the agent itself is in its reading
 /// ([`super::LaneReading::waits_for_provider`]) and in the open incident of [`recovering`].
@@ -59,8 +57,7 @@ pub(super) async fn held_by_us(
         AgentState::Idle | AgentState::Unknown => {}
     }
     let goal: Option<(String, bool)> = sqlx::query_as(
-        "SELECT g.run_state, g.verify_judge_retry_at_ms IS NOT NULL
-                OR instr(COALESCE(l.queued_reason, ''), ?) = 1
+        "SELECT g.run_state, instr(COALESCE(l.queued_reason, ''), ?) = 1
                 OR EXISTS(SELECT 1 FROM supervisor_goal_parts p
                      JOIN supervisor_goals c ON c.goal_id = p.child_goal_id
                     WHERE p.parent_goal_id = g.goal_id

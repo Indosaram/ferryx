@@ -18,10 +18,6 @@
 //!   that its TCC identity is path-based.
 //! - Linux: `<root>/<key>/ferryx` (source: the AppImage path when running from one).
 //! - Windows: `<root>\\<key>\\ferryx-daemon.exe`.
-//!
-//! Next to the executable, every generation also carries a copy of the app's bundled Bun and
-//! fap-drivers (`<key>/fap/<triple>`), so the staged daemon never reaches back into the app install
-//! for them.
 
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
@@ -363,30 +359,8 @@ pub fn stage_runtime(root: &Path, source_exe: &Path) -> Result<StagedRuntime, Ru
              Reinstall ferryx-cli from a darwin .tar.gz bundle to use {MACOS_DAEMON_BUNDLE_ID}."
         );
     }
-    let generation = root.join(&staged.key);
-    #[cfg(feature = "hub")]
-    {
-        // The running process is the app being staged (or a staged generation of it); an AppImage
-        // `source_exe` sits outside its mounted image, so look next to the live executable first.
-        let bundled_fap = std::env::current_exe()
-            .ok()
-            .and_then(|exe| ferryx_hub::supervisor::fap_assets::bundled_fap_dir_near(&exe))
-            .or_else(|| ferryx_hub::supervisor::fap_assets::bundled_fap_dir_near(source_exe));
-        match bundled_fap {
-            Some(fap) => {
-                if let Err(error) = ensure_bundled_fap(&generation, &fap) {
-                    tracing::warn!(%error, generation = %staged.key, "Could not stage the bundled Bun and fap-drivers; agent runs from this daemon are unavailable once the app is replaced");
-                }
-            }
-            None => {
-                tracing::info!(source = %source_exe.display(), "No bundled Bun and fap-drivers next to the daemon source");
-            }
-        }
-    }
-    #[cfg(not(any(feature = "hub", feature = "remote-desktop")))]
-    let _ = &generation;
     #[cfg(feature = "remote-desktop")]
-    stage_ffmpeg(&generation, source_exe, &staged.key);
+    stage_ffmpeg(&root.join(&staged.key), source_exe, &staged.key);
     Ok(staged)
 }
 
@@ -596,63 +570,6 @@ pub fn ensure_ffmpeg(
         remove_tmp_dir(&tmp);
     }
     result
-}
-
-/// Copies this platform's bundled Bun and fap-drivers (`<fap>/<host triple>`) into
-/// `<generation>/fap/<host triple>` unless they are already there, so the staged daemon's hub keeps
-/// them when the app is replaced. Files are hard-linked when the generation shares a volume with
-/// the install and copied otherwise. The copy lands complete (temp dir, then rename) and an
-/// existing one is never overwritten.
-#[cfg(feature = "hub")]
-pub fn ensure_bundled_fap(generation: &Path, fap: &Path) -> Result<(), RuntimeStageError> {
-    use ferryx_hub::supervisor::fap_assets::{fap_assets_in, BUNDLED_FAP_DIR};
-    let present = |dir: &Path| fap_assets_in(dir).is_some();
-    let triple = ferryx_hub::meta::supervisor::host_triple();
-    let parent = generation.join(BUNDLED_FAP_DIR);
-    let destination = parent.join(triple);
-    if present(&parent) {
-        return Ok(());
-    }
-    fs::create_dir_all(&parent).map_err(io_error(format!("create {}", parent.display())))?;
-    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-    let tmp = parent.join(format!(
-        "{triple}{TMP_MARKER}{}-{}",
-        std::process::id(),
-        NEXT_TMP.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = link_or_copy_tree(&fap.join(triple), &tmp)
-        .and_then(|()| sync_dir(&tmp).map_err(io_error(format!("sync {}", tmp.display()))))
-        .and_then(|()| match fs::rename(&tmp, &destination) {
-            Ok(()) => sync_dir(&parent).map_err(io_error(format!("sync {}", parent.display()))),
-            // Another stager won the rename.
-            Err(_) if present(&parent) => Ok(()),
-            Err(error) => Err(io_error(format!(
-                "rename {} to {}",
-                tmp.display(),
-                destination.display()
-            ))(error)),
-        });
-    if tmp.exists() {
-        remove_tmp_dir(&tmp);
-    }
-    result
-}
-
-/// Recursive copy that hard-links each file first and copies only when linking fails.
-fn link_or_copy_tree(source: &Path, destination: &Path) -> Result<(), RuntimeStageError> {
-    fs::create_dir_all(destination)
-        .map_err(io_error(format!("create {}", destination.display())))?;
-    for entry in fs::read_dir(source).map_err(io_error(format!("read {}", source.display())))? {
-        let entry = entry.map_err(io_error(format!("read {}", source.display())))?;
-        let target = destination.join(entry.file_name());
-        if entry.path().is_dir() {
-            link_or_copy_tree(&entry.path(), &target)?;
-        } else if fs::hard_link(entry.path(), &target).is_err() {
-            fs::copy(entry.path(), &target)
-                .map_err(io_error(format!("copy {}", entry.path().display())))?;
-        }
-    }
-    Ok(())
 }
 
 /// The key [`stage_runtime`] gives `source_exe`'s generation, without staging it. Blocking

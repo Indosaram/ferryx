@@ -30,10 +30,6 @@ impl SupervisorCore for Failing {
         })
     }
 
-    async fn models(&self) -> Result<Vec<String>> {
-        Ok(Vec::new())
-    }
-
     async fn readiness(&self) -> Result<CoreStatus> {
         Ok(CoreStatus::default())
     }

@@ -17,7 +17,6 @@ use super::admission::ActorContext;
 use super::autonomy_rules::{self, Action, Decision};
 use super::delivery_report;
 use super::goal_delivery::{self, Mode};
-use super::orchestration::AgentHost;
 use super::owner_decision::{self, OwnerDecision};
 use super::questions;
 use super::run_queue::{RunQueue, RUN_UNCONFIRMED};
@@ -29,7 +28,6 @@ use crate::error::{HubError, Result};
 use crate::running_bot::BotSlot;
 use crate::storage::{now_rfc3339, WriteTx};
 
-static HOST: BotSlot<Arc<dyn AgentHost>> = BotSlot::new();
 static CONTROL: BotSlot<Arc<dyn AgentControl>> = BotSlot::new();
 static QUEUE: BotSlot<RunQueue> = BotSlot::new();
 
@@ -55,20 +53,6 @@ async fn settled(turns: Vec<crate::chat::turns::StoppedTurn>) -> usize {
     #[cfg(any(test, feature = "test-support"))]
     let within = SETTLE_WITHIN.try_with(|wait| *wait).unwrap_or(within);
     crate::chat::turns::settled(turns, within).await
-}
-
-/// Gives "stop everything" the host whose runs it must stop.
-pub fn install_agent_host(host: Arc<dyn AgentHost>) {
-    HOST.set(host);
-}
-
-/// Stops the harness thread of a run an earlier build started before work moved to panes. Only
-/// the old harness host can stop one; without it the run is named, never guessed stopped.
-pub(super) async fn stop_harness_thread(thread: &str) -> std::result::Result<(), String> {
-    match HOST.get() {
-        Some(host) => host.stop(thread).await.map_err(|error| error.to_string()),
-        None => Err("no agent host is running".to_owned()),
-    }
 }
 
 /// Gives "stop everything" the control that stops workers running in terminal panes.
@@ -378,9 +362,6 @@ async fn end_live_work(pool: &SqlitePool) -> Result<Stopped> {
     // A bot turn already under way is work too.
     let turns = crate::chat::turns::stop_all(crate::chat::turns::current_key().as_deref());
     outcome.stopped += turns.len();
-    if let Some(core) = super::core_agent::installed() {
-        outcome.failed.extend(core.stop_running_turns().await);
-    }
     // The supervisor sessions' turns get the same stop as the single Stop.
     if let Some(messages) = super::messages::installed() {
         // Boxed as a `dyn Future + Send`: every messenger loop awaits owner commands, and the
@@ -397,13 +378,16 @@ async fn end_live_work(pool: &SqlitePool) -> Result<Stopped> {
     let queue = QUEUE.get();
     for (run_id, thread, in_pane) in runs {
         // A run without a session never reached its agent; marking it stopped is all. A worker
-        // pane gets its interrupt and then exits; a thread of an earlier build is stopped on its
-        // harness.
+        // pane gets its interrupt and then exits. A thread an earlier build started on its own
+        // harness host cannot be reached from this version: it is named, never guessed stopped.
         let result = match (thread, in_pane, &queue) {
             (None, ..) => Ok(()),
             (Some(session), true, Some(queue)) => queue.stop_pane(&session).await,
             (Some(_), true, None) => Err("no run queue is running".to_owned()),
-            (Some(thread), false, _) => stop_harness_thread(&thread).await,
+            (Some(_), false, _) => Err(
+                "it ran on the harness host of an earlier version, which this version cannot stop"
+                    .to_owned(),
+            ),
         };
         match result {
             Ok(()) => outcome.stopped += 1,

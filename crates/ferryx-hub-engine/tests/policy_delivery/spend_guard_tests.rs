@@ -628,44 +628,6 @@ async fn ask_check(
         .unwrap();
 }
 
-/// The grading of a task is repeated by itself: the line names the task and is true only while
-/// the grading waits. Nothing is kept as missed.
-#[tokio::test]
-async fn a_held_grading_waits_with_its_task() {
-    use ferryx_hub_engine::judge::Purpose;
-    let pool = ferryx_hub_core::storage::memory().await.unwrap();
-    let goal = pinned_goal(&pool, "provider/large").await;
-    let cause = ferryx_hub_engine::usage::CallCause::new("wake:turn_settled").goal(&goal, None);
-    let held = |why| ask_check(&pool, cause.clone(), Purpose::GapAssess, why);
-    for over in [
-        None,
-        Some("UPDATE supervisor_goals SET verify_judge_retry_at_ms = NULL"),
-        Some("UPDATE supervisor_goals SET run_state = 'running'"),
-    ] {
-        sqlx::raw_sql(
-            "UPDATE supervisor_goals SET run_state = 'verifying';
-             UPDATE supervisor_goals SET verify_judge_retry_at_ms = 1",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        held(Some("over the limit")).await;
-        let waiting = waiting_here(&pool).await;
-        assert_eq!(waiting.len(), 1, "{waiting:?}");
-        assert!(waiting[0].0.starts_with(&format!("wait:goal:{goal}:")));
-        assert!(waiting[0].1.contains("ledger"), "{waiting:?}");
-        assert!(waiting[0].1.contains("over the limit"), "{waiting:?}");
-        assert!(waiting_notices(&pool).await.unwrap().is_empty());
-        match over {
-            None => held(None).await,
-            Some(over) => {
-                sqlx::raw_sql(over).execute(&pool).await.unwrap();
-            }
-        }
-        assert!(waiting_here(&pool).await.is_empty(), "{over:?}");
-    }
-}
-
 /// A check that nobody repeats is an event even when it was asked for a task. The owner's own
 /// question is answered with the error.
 #[tokio::test]
@@ -998,7 +960,7 @@ async fn a_later_check_that_succeeds_lifts_the_quota_block_of_its_lane() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let goal = pinned_goal(&pool, "provider/large").await;
     set_pinned_model(&pool, "ledger", None).await.unwrap();
-    let (core, _, _data) = ferryx_hub_engine::supervisor::fake_core_host::core(&pool).await;
+    let (core, _, _data) = ferryx_hub_engine::supervisor::fake_one_shot::core(&pool).await;
     let check = async |cause: CallCause, prompt: &str| {
         let asked = core.decide(prompt, std::time::Duration::from_secs(30));
         ferryx_hub_engine::usage::with_cause(cause, asked)

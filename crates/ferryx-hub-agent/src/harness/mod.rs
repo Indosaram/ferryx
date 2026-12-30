@@ -6,7 +6,6 @@
 
 mod discovery;
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -15,7 +14,6 @@ use sqlx::SqlitePool;
 use crate::error::{HubError, Result};
 use crate::storage::{now_rfc3339, WriteTx};
 use crate::supervisor::core_agent::{self, SupervisorCore};
-use crate::supervisor::fap_host::ListedModel;
 use crate::supervisor::memory_import::looks_like_secret;
 use crate::supervisor::orchestration::HarnessInfo;
 
@@ -116,19 +114,6 @@ pub struct HarnessModel {
     pub default_effort: Option<String>,
 }
 
-impl HarnessModel {
-    fn listed(model: ListedModel, images: bool) -> Self {
-        Self {
-            id: model.id,
-            name: model.label,
-            context_tokens: 0,
-            images,
-            efforts: model.efforts,
-            default_effort: None,
-        }
-    }
-}
-
 impl HarnessProfile {
     /// The key the profile's turns are handed, and whether it is set here.
     fn byok(&self) -> ByokStatus {
@@ -143,12 +128,9 @@ impl HarnessProfile {
         }
     }
 
-    fn view(
-        &self,
-        available: bool,
-        models: Vec<HarnessModel>,
-        info: Option<&HarnessInfo>,
-    ) -> HarnessView {
+    /// No harness lists its models to the hub any more, so `models` stays empty: a model is typed
+    /// and checked when it is chosen.
+    fn view(&self, available: bool, info: Option<&HarnessInfo>) -> HarnessView {
         let label = match (&self.kind, info) {
             (HarnessKind::Custom, _) => self.name.clone(),
             (_, Some(info)) => info.label.clone(),
@@ -163,7 +145,7 @@ impl HarnessProfile {
             command: self.command.clone(),
             args: self.args.clone(),
             default_model: self.default_model.clone(),
-            models,
+            models: Vec::new(),
             byok: self.byok(),
             permission_mode: self.permission_mode,
             permission_modes,
@@ -194,62 +176,62 @@ fn permission_modes(kind: &HarnessKind, info: &HarnessInfo) -> Vec<PermissionMod
     .collect()
 }
 
-/// The harnesses the supervisor can be put on, each with its models.
+/// The harnesses the supervisor can be put on: the agents that run in panes here. No harness
+/// lists its models to the hub, so only the configured model is named.
 async fn core_harnesses(
     core: &core_agent::AgentCore,
     listed: &[HarnessInfo],
 ) -> Result<Vec<CoreHarness>> {
     let configured = core.settings().await?.core;
-    let ids: Vec<String> = listed
+    let configured_agent = ferryx_hub_proto::harness::pane_agent(&configured.harness);
+    let mut offered: Vec<CoreHarness> = listed
         .iter()
-        .filter(|info| info.available)
-        .map(|info| info.id.clone())
-        .collect();
-    let mut catalogs = core.catalogs(&ids).await;
-    let host = core.host();
-    let mut offered = Vec::with_capacity(listed.len());
-    for info in listed {
-        let own = configured
-            .model
-            .clone()
-            .filter(|_| info.id == configured.harness);
-        let default_model = match own {
-            Some(model) => Some(model),
-            None => host.default_model(&info.id).await,
-        };
-        offered.push(CoreHarness {
+        .map(|info| CoreHarness {
             id: info.id.clone(),
             label: info.label.clone(),
             available: info.available,
             unavailable_reason: info.unavailable_reason.clone(),
-            default_model,
-            models: catalogs
-                .remove(&info.id)
-                .into_iter()
-                .flatten()
-                .map(|model| HarnessModel::listed(model, info.images))
-                .collect(),
+            default_model: configured
+                .model
+                .clone()
+                .filter(|_| info.id == configured_agent),
+            models: Vec::new(),
             permission_modes: HarnessKind::parse(&info.id)
                 .map(|kind| permission_modes(&kind, info))
                 .unwrap_or_default(),
             images: info.images,
-        });
-    }
-    offered.sort_by_key(|harness| (!harness.available, harness.id != configured.harness));
+        })
+        .collect();
+    offered.sort_by_key(|harness| (!harness.available, harness.id != configured_agent));
     Ok(offered)
+}
+
+/// The agents that run in panes on this computer; empty, with a warning, when no pane host runs.
+async fn pane_agents() -> Result<Vec<HarnessInfo>> {
+    use crate::supervisor::pane_host;
+    let launcher = pane_host::installed()
+        .or_else(pane_host::job_launcher)
+        .ok_or_else(|| HubError::Agent {
+        code: core_agent::CORE_STOPPED,
+        message: "no pane host runs in this hub".to_owned(),
+    })?;
+    launcher
+        .host()
+        .agents()
+        .await
+        .map_err(|error| HubError::message(error.to_string()))
 }
 
 /// The views of `profiles`, each with what its harness reports now.
 pub async fn views(profiles: Vec<HarnessProfile>) -> Result<Vec<HarnessView>> {
     let core = core_agent::installed();
-    let mut listed: Vec<HarnessInfo> = Vec::new();
-    if let Some(core) = &core {
-        match core.host().listing().await {
-            Ok(rows) => listed = rows,
-            Err(error) => tracing::warn!(%error, "the harnesses were not listed"),
+    let listed = match pane_agents().await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "the harnesses were not listed");
+            Vec::new()
         }
-    }
-    let mut catalogs: HashMap<String, Vec<HarnessModel>> = HashMap::new();
+    };
     let core_harness = match &core {
         Some(core) => core
             .readiness()
@@ -267,40 +249,24 @@ pub async fn views(profiles: Vec<HarnessProfile>) -> Result<Vec<HarnessView>> {
         } else {
             Some(profile.kind.as_str())
         };
-        let info = listed.iter().find(|info| Some(info.id.as_str()) == harness);
-        let (available, models) = match (&profile.kind, &core) {
+        let agent = harness.map(ferryx_hub_proto::harness::pane_agent);
+        let info = listed.iter().find(|info| Some(&info.id) == agent.as_ref());
+        let available = match (&profile.kind, &core) {
             (kind, _) if kind.one_shot().is_some() => {
                 let command = profile.command.clone();
                 // A PATH lookup: filesystem work, off the async workers.
                 let found = crate::running_bot::spawn_blocking(move || command_exists(&command))
                     .await
                     .map_err(|error| HubError::message(format!("harness view: {error}")))?;
-                (found, Vec::new())
+                found
             }
-            (_, None) | (HarnessKind::Custom, _) => (false, Vec::new()),
-            (kind, Some(core)) if kind.is_core() => match &core_harness {
-                Some(status) => (
-                    status.available,
-                    core_models(core, status.harness.as_deref()).await,
-                ),
-                None => (false, Vec::new()),
-            },
-            (HarnessKind::Registered(id), Some(core)) => match info {
-                Some(info) if info.available => {
-                    if !catalogs.contains_key(id) {
-                        let models = core.host().catalog(id).await;
-                        let models = models
-                            .into_iter()
-                            .map(|model| HarnessModel::listed(model, info.images))
-                            .collect();
-                        catalogs.insert(id.clone(), models);
-                    }
-                    (true, catalogs[id].clone())
-                }
-                _ => (false, Vec::new()),
-            },
+            (_, None) | (HarnessKind::Custom, _) => false,
+            (kind, Some(_)) if kind.is_core() => {
+                core_harness.as_ref().is_some_and(|status| status.available)
+            }
+            (HarnessKind::Registered(_), Some(_)) => info.is_some_and(|info| info.available),
         };
-        let mut view = profile.view(available, models, info);
+        let mut view = profile.view(available, info);
         if let (true, Some(core)) = (view.core, &core) {
             match core_harnesses(core, &listed).await {
                 Ok(harnesses) => view.core_harnesses = harnesses,
@@ -320,25 +286,10 @@ pub async fn view(profile: HarnessProfile) -> Result<HarnessView> {
         .ok_or_else(|| HubError::message("the harness has no view"))
 }
 
-/// The models the core's harness lists, for an app that does not know `coreHarnesses`.
-async fn core_models(core: &core_agent::AgentCore, harness: Option<&str>) -> Vec<HarnessModel> {
-    let Some(harness) = harness else {
-        return Vec::new();
-    };
-    let mut catalogs = core.catalogs(&[harness.to_owned()]).await;
-    catalogs
-        .remove(harness)
-        .into_iter()
-        .flatten()
-        // The core answers for what its harness takes, so images are not ruled out here.
-        .map(|model| HarnessModel::listed(model, true))
-        .collect()
-}
-
-/// The harnesses the host runs on this machine, to register as profiles.
+/// The agents that run in panes on this machine, to register as profiles.
 pub async fn discover_local_harnesses() -> Result<Vec<DiscoveredHarness>> {
     let core = core_agent::installed().ok_or_else(core_stopped)?;
-    let listed = core.host().listing().await?;
+    let listed = pane_agents().await?;
     // The supervisor core is offered beside the harnesses it could run on.
     let core_kind = HarnessKind::core();
     let status = core.readiness().await?;
