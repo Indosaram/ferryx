@@ -527,6 +527,7 @@ mod liveness_tests {
 
         const TOTAL_BYTES: usize = 32 * 1024 * 1024;
         const CHUNK_BYTES: usize = 64 * 1024;
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
 
         let server_task = tokio::spawn(async move {
             let incoming = server_ep.accept().await.expect("incoming");
@@ -541,6 +542,9 @@ mod liveness_tests {
                 .await
                 .expect("ack write");
             let _ = send.finish();
+            let _ = done_rx.await;
+            drop(conn);
+            drop(server_ep);
             total
         });
 
@@ -563,6 +567,7 @@ mod liveness_tests {
         let mut ack = [0u8; 8];
         recv.read_exact(&mut ack).await.expect("ack read");
         let elapsed = start.elapsed();
+        let _ = done_tx.send(());
 
         let received = server_task.await.expect("server task");
         assert_eq!(received, TOTAL_BYTES);
