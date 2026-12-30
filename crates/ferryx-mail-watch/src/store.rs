@@ -367,15 +367,6 @@ impl Store {
         Ok((counts, dirty))
     }
 
-    /// Handles whose `last_checkin` is strictly older than `cutoff`, using `idx_watches_last_checkin`
-    /// without reading or deserializing `position`.
-    pub fn expired_handles(&self, cutoff: u64) -> rusqlite::Result<Vec<String>> {
-        let conn = self.0.lock();
-        let mut stmt = conn.prepare("SELECT handle FROM watches WHERE last_checkin < ?1")?;
-        let rows = stmt.query_map(params![cutoff as i64], |r| r.get(0))?;
-        rows.collect()
-    }
-
     /// Applies one answer of the relay in one transaction: deletes what it deleted, takes over its
     /// check-ins and marks the records whose state it has wrong. Rows that stay the same are not
     /// written. Returns the mailboxes it believes watched that have no record.
@@ -393,10 +384,6 @@ impl Store {
             for deletion in deletions {
                 delete.execute(params![deletion.mailbox_handle])?;
             }
-            let deleted_handles: HashSet<&str> = deletions
-                .iter()
-                .map(|d| d.mailbox_handle.as_str())
-                .collect();
             let mut check_in = tx.prepare(
                 "UPDATE watches
                  SET last_checkin = MAX(last_checkin, ?2), dirty = MAX(dirty, state <> ?3)

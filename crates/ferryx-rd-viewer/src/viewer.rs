@@ -1937,7 +1937,6 @@ fn decode_loop(context: DecodeContext) {
                 signals.viewer_closed.store(true, Ordering::SeqCst);
                 break;
             }
-            Some(Presented::Skipped) => {}
             None => {
                 if signals.viewer_closed.load(Ordering::SeqCst) {
                     break;

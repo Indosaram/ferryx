@@ -3132,8 +3132,18 @@ mod perf_v67_migration_tests {
             "SELECT COUNT(*) FROM emails WHERE folder_id = 'fold1' AND is_read = 0",
         );
         assert!(
-            plan_folder.contains("COVERING INDEX idx_emails_folder_read"),
-            "expected covering index idx_emails_folder_read, got:\n{plan_folder}"
+            plan_folder.contains("COVERING INDEX idx_emails_folder_read")
+                || plan_folder.contains("COVERING INDEX idx_emails_folder_unread_count"),
+            "expected covering folder/is_read index, got:\n{plan_folder}"
+        );
+
+        let plan_folder_draft = explain_plan(
+            &conn,
+            "SELECT COUNT(*) FROM emails WHERE folder_id = 'fold1' AND is_read = 0 AND is_draft = 0",
+        );
+        assert!(
+            plan_folder_draft.contains("COVERING INDEX idx_emails_folder_read"),
+            "expected covering index idx_emails_folder_read, got:\n{plan_folder_draft}"
         );
 
         let plan_unread = explain_plan(
