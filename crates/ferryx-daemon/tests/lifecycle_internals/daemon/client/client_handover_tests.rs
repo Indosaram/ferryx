@@ -450,8 +450,11 @@ async fn an_upgrade_refused_for_now_stays_retriable() {
 /// retried). Any other recorded code ends the attempt after one request. The control daemon here
 /// records the outcome before it answers UpgradeAccepted, and answers Hello as the new generation
 /// after a second request, so nothing waits on time.
+static DEFERRED_BANNER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn a_commit_refused_handover_busy_is_requested_again() {
+    let _banner_guard = DEFERRED_BANNER_LOCK.lock().await;
     use crate::daemon::control::{self, ControlReply, HelloReply};
     use crate::daemon::handover_request::{write_outcome, CandidateOutcome, OUTCOME_ABORTED};
     use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -569,8 +572,110 @@ async fn a_commit_refused_handover_busy_is_requested_again() {
             expected_requests == 2,
             "{first_code}"
         );
+        if first_code == crate::daemon::handover::HANDOVER_BUSY {
+            assert_eq!(
+                crate::daemon::client::deferred_upgrade_banner(),
+                None,
+                "deferred banner clears once the handover takes over"
+            );
+        }
         server.abort();
     }
+}
+
+/// When every retry is refused HANDOVER_BUSY, the process records a deferred-upgrade banner so
+/// the desktop shell can tell the owner the update is waiting instead of staying silent.
+#[tokio::test]
+async fn deferred_upgrade_banner_stands_when_handover_busy_exhausts_retries() {
+    let _banner_guard = DEFERRED_BANNER_LOCK.lock().await;
+    use crate::daemon::control::{self, ControlReply, HelloReply};
+    use crate::daemon::handover_request::{write_outcome, CandidateOutcome};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let daemon = FakeDaemon::start(Arc::new(
+        |_: usize, request: &DaemonRequest| match request {
+            DaemonRequest::Handshake { .. } => Reply::Send(Box::new(handshake_ok())),
+            _ => Reply::Close,
+        },
+    ));
+    let control_dir = daemon.socket.parent().unwrap().to_path_buf();
+    let listener = UnixListener::bind(control_dir.join(control::CONTROL_SOCKET_FILE)).unwrap();
+    let server = {
+        let dir = control_dir.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let dir = dir.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let reply = match control::decode_request(&line).unwrap() {
+                            control::ControlRequest::Hello => ControlReply::Hello(HelloReply {
+                                daemon_version: "2026.1.1".into(),
+                                protocol_version: DAEMON_PROTOCOL_VERSION,
+                                pid: 1,
+                                start_time: 1,
+                                generation_key: Some("gen-old".into()),
+                                epoch: 1,
+                                ops: ["Hello", "RequestUpgrade", "handover-v1"]
+                                    .map(String::from)
+                                    .to_vec(),
+                            }),
+                            control::ControlRequest::RequestUpgrade { .. } => {
+                                write_outcome(
+                                    &dir,
+                                    &CandidateOutcome {
+                                        generation_key: "gen-new".into(),
+                                        code: crate::daemon::handover::HANDOVER_BUSY.into(),
+                                        request_expires_at_unix_ms:
+                                            crate::daemon::owner_admission::unix_now_ms() + 30_000,
+                                    },
+                                )
+                                .unwrap();
+                                ControlReply::UpgradeAccepted
+                            }
+                            _ => ControlReply::Failed(control::ControlFailure::code(
+                                control::CODE_BAD_REQUEST,
+                            )),
+                        };
+                        let frame = control::to_line(&control::encode_reply(&reply));
+                        write.write_all(frame.as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        })
+    };
+    let client = daemon.client();
+    assert!(client.admit_upgrade_attempt());
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        DaemonClient::run_upgrade_attempt(
+            client.upgrade_rpc_client(),
+            client.clone(),
+            control_dir,
+            StaleDaemon {
+                version: Some("2026.1.1".into()),
+                ..StaleDaemon::default()
+            },
+            || async {
+                Ok(crate::daemon::runtime_stage::StagedRuntime {
+                    key: "gen-new".into(),
+                    executable: PathBuf::from("/staged/gen-new/ferryx"),
+                })
+            },
+            UpgradeRetryPolicy {
+                busy_retry_delays: &[Duration::ZERO],
+                result_window: Duration::from_secs(5),
+            },
+        ),
+    )
+    .await
+    .expect("upgrade attempt settles");
+    assert_eq!(
+        crate::daemon::client::deferred_upgrade_banner().as_deref(),
+        Some(crate::daemon::client::DEFERRED_UPGRADE_BUSY_BANNER)
+    );
+    server.abort();
 }
 
 #[tokio::test]

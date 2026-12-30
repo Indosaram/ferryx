@@ -679,6 +679,73 @@ pub fn register_generation_with(
     Ok(rewritten)
 }
 
+/// Removes idle (`inactive` or `failed`) older generation unit files of `base` in `unit_dir`
+/// other than `newest` and reloads systemd when any file was removed. Active, activating,
+/// reloading, deactivating, or unverifiable older units keep their files untouched, and no unit
+/// is ever stopped, restarted, or killed. Returns the unit names whose files were removed so
+/// callers can also clean up their secret env files and let runtime garbage collection prune
+/// their staged `daemon-runtime` directories.
+pub fn retire_older_generations_with(
+    systemctl: &dyn Systemctl,
+    unit_dir: &Path,
+    base: &str,
+    newest: &str,
+) -> Vec<String> {
+    let mut removed = Vec::new();
+    for (older, older_path) in generation_units_in(unit_dir, base) {
+        if older == newest {
+            continue;
+        }
+        match unit_is_busy(systemctl, &older) {
+            Ok(false) => match fs::remove_file(&older_path) {
+                Ok(()) => removed.push(older),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        unit = %older,
+                        path = %older_path.display(),
+                        "Could not remove idle older daemon generation unit file"
+                    );
+                }
+            },
+            Ok(true) => {}
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    unit = %older,
+                    "Could not verify whether older daemon generation unit is idle; keeping its unit file"
+                );
+            }
+        }
+    }
+    if !removed.is_empty() {
+        if let Err(error) = systemctl.run(&["daemon-reload"]) {
+            tracing::warn!(
+                %error,
+                ?removed,
+                "Could not reload systemd after retiring idle older daemon generation units"
+            );
+        }
+    }
+    removed
+}
+
+/// [`retire_older_generations_with`] for the real user manager; also removes each retired unit's
+/// secret env file.
+#[cfg(target_os = "linux")]
+pub(crate) fn retire_older_generations(base: &str, newest: &str, unit_dir: &Path) {
+    for older in retire_older_generations_with(&UserSystemctl, unit_dir, base, newest) {
+        if let Err(error) = remove_secret_env(&older) {
+            tracing::warn!(
+                %error,
+                unit = %older,
+                "Could not remove retired daemon generation secret env file"
+            );
+        }
+    }
+}
+
 /// [`ensure_generation_with`] for the real user manager, keeping the unit's secret env file in sync
 /// first.
 #[cfg(target_os = "linux")]

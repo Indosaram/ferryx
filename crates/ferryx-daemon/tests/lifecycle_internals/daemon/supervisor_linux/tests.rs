@@ -836,6 +836,69 @@ fn older_generation_gets_disable_without_now() {
     );
 }
 
+#[test]
+fn retire_older_generations_removes_idle_units_and_keeps_active_and_unverifiable() {
+    let dir = tempfile::tempdir().unwrap();
+    let newest = generation_unit_name(DEFAULT_UNIT_NAME, KEY).unwrap();
+    let idle_old = generation_unit_name(DEFAULT_UNIT_NAME, "2026.1010.1-11111111").unwrap();
+    let failed_old = generation_unit_name(DEFAULT_UNIT_NAME, "2026.1011.1-22222222").unwrap();
+    let active_old = generation_unit_name(DEFAULT_UNIT_NAME, OLDER_KEY).unwrap();
+    let unknown_old = generation_unit_name(DEFAULT_UNIT_NAME, "2026.1013.1-33333333").unwrap();
+
+    let newest_exe = "/home/u/.local/share/ferryx/daemon-runtime/2026.1013.1-a1b2c3d4/ferryx";
+    let idle_exe = "/home/u/.local/share/ferryx/daemon-runtime/2026.1010.1-11111111/ferryx";
+    let failed_exe = "/home/u/.local/share/ferryx/daemon-runtime/2026.1011.1-22222222/ferryx";
+    let active_exe = "/home/u/.local/share/ferryx/daemon-runtime/2026.1012.1-ffee0011/ferryx";
+    let unknown_exe = "/home/u/.local/share/ferryx/daemon-runtime/2026.1013.1-33333333/ferryx";
+
+    for (name, exe) in [
+        (&newest, newest_exe),
+        (&idle_old, idle_exe),
+        (&failed_old, failed_exe),
+        (&active_old, active_exe),
+        (&unknown_old, unknown_exe),
+    ] {
+        fs::write(dir.path().join(format!("{name}.service")), render(exe)).unwrap();
+    }
+
+    // ActiveState for unknown_old is not seeded -> FakeSystemctl returns Err (unverifiable).
+    let systemctl = FakeSystemctl::with_states(&[
+        (&idle_old, "inactive"),
+        (&failed_old, "failed"),
+        (&active_old, "active"),
+    ]);
+    let mut removed =
+        retire_older_generations_with(&systemctl, dir.path(), DEFAULT_UNIT_NAME, &newest);
+    removed.sort();
+    let mut expected = vec![idle_old.clone(), failed_old.clone()];
+    expected.sort();
+    assert_eq!(removed, expected);
+
+    assert!(dir.path().join(format!("{newest}.service")).exists());
+    assert!(!dir.path().join(format!("{idle_old}.service")).exists());
+    assert!(!dir.path().join(format!("{failed_old}.service")).exists());
+    assert!(dir.path().join(format!("{active_old}.service")).exists());
+    assert!(dir.path().join(format!("{unknown_old}.service")).exists());
+
+    let calls = systemctl.calls();
+    assert!(
+        calls.contains(&call(&["daemon-reload"])),
+        "systemd must be reloaded after removing retired unit files: {calls:?}"
+    );
+    for c in &calls {
+        for forbidden in ["stop", "restart", "kill", "--now", "disable"] {
+            assert!(!c.iter().any(|arg| arg == forbidden), "{c:?}");
+        }
+    }
+
+    let registered = registered_job_executables(dir.path());
+    assert!(!registered.contains(&PathBuf::from(idle_exe)));
+    assert!(!registered.contains(&PathBuf::from(failed_exe)));
+    assert!(registered.contains(&PathBuf::from(newest_exe)));
+    assert!(registered.contains(&PathBuf::from(active_exe)));
+    assert!(registered.contains(&PathBuf::from(unknown_exe)));
+}
+
 /// Opt-out disables every generation and the legacy unit, never with `--now` and never with
 /// `stop`/`restart`/`kill`, and leaves every unit file in place (a running daemon keeps its
 /// definition). A unit with no file (no legacy unit) is not touched.

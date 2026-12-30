@@ -218,6 +218,29 @@ pub fn upgrade_route(hello: Option<&crate::daemon::control::HelloReply>) -> Upgr
     }
 }
 
+/// User-facing notice while a background daemon upgrade is deferred because the running daemon
+/// refused commit (`HANDOVER_BUSY` or `UPGRADE_REFUSED`). Cleared once the upgrade succeeds or
+/// settles on a non-busy outcome.
+fn deferred_upgrade_slot() -> &'static parking_lot::Mutex<Option<String>> {
+    static NOTICE: std::sync::OnceLock<parking_lot::Mutex<Option<String>>> =
+        std::sync::OnceLock::new();
+    NOTICE.get_or_init(|| parking_lot::Mutex::new(None))
+}
+
+/// The active deferred-upgrade notice for this process, if an automatic handover upgrade is
+/// waiting for the running daemon to finish busy work.
+pub fn deferred_upgrade_banner() -> Option<String> {
+    deferred_upgrade_slot().lock().clone()
+}
+
+pub(crate) fn set_deferred_upgrade_banner(message: Option<String>) {
+    *deferred_upgrade_slot().lock() = message;
+}
+
+/// The notice shown while a handover upgrade is deferred because the running daemon is busy.
+pub const DEFERRED_UPGRADE_BUSY_BANNER: &str =
+    "Update waiting: active supervisor or terminal work is still finishing. Ferryx will complete the background service update automatically at the next quiet moment.";
+
 /// How long a GUI waits before it asks again after an upgrade attempt that could not reach a
 /// definitive answer.
 const UPGRADE_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
@@ -1003,6 +1026,7 @@ impl DaemonOwner for DaemonClient {
                         handover_retry_delay(&result, busy_retries, policy.busy_retry_delays)
                     {
                         busy_retries += 1;
+                        set_deferred_upgrade_banner(Some(DEFERRED_UPGRADE_BUSY_BANNER.to_string()));
                         tracing::warn!(
                             ?result,
                             retry = busy_retries,
@@ -1013,6 +1037,7 @@ impl DaemonOwner for DaemonClient {
                         // A late commit or another GUI may have completed this handover during
                         // the delay; asking again would only hand over to the same generation.
                         if control_reports_generation(&control_dir, &generation_key).await {
+                            set_deferred_upgrade_banner(None);
                             tracing::info!(
                                 busy_retries,
                                 "Requested daemon generation took over; no retry needed"
@@ -1027,15 +1052,20 @@ impl DaemonOwner for DaemonClient {
                     // instead of cancelling it for the rest of this run (sps-fix3-queue).
                     if matches!(&result, HandoverResult::Aborted(code) if code == crate::daemon::handover::HANDOVER_BUSY)
                     {
+                        set_deferred_upgrade_banner(Some(DEFERRED_UPGRADE_BUSY_BANNER.to_string()));
                         target_client.release_upgrade_latch_after_transient_failure();
+                    } else if matches!(&result, HandoverResult::TookOver) {
+                        set_deferred_upgrade_banner(None);
                     }
                 }
                 Ok(ControlUpgradeOutcome::LegacyDaemonLeftAlone) => {
+                    set_deferred_upgrade_banner(None);
                     tracing::info!(
                         "Running daemon predates the control channel; it is left running and is replaced only after it exits on its own."
                     );
                 }
                 Ok(ControlUpgradeOutcome::Unsupported) => {
+                    set_deferred_upgrade_banner(None);
                     tracing::info!(
                         "Running daemon offers no handover upgrade on this platform. Suppressing further upgrade requests."
                     );
@@ -1045,6 +1075,7 @@ impl DaemonOwner for DaemonClient {
                     // UPGRADE_REFUSED means "not now" (an in-flight spawn holds the gate, a handover is
                     // already prepared, the successor job is busy): ask again after the cooldown.
                     if code == crate::daemon::control::CODE_UPGRADE_REFUSED {
+                        set_deferred_upgrade_banner(Some(DEFERRED_UPGRADE_BUSY_BANNER.to_string()));
                         target_client.release_upgrade_latch_after_transient_failure();
                     }
                 }
