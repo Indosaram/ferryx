@@ -420,7 +420,7 @@ async fn check_identity(target_hub_dir: &Path, incoming: Option<&str>) -> Result
             .await
     }
     .await;
-    pool.close().await;
+    close_single_connection_pool(&pool).await;
     match held?
         .into_iter()
         .find(|target| Some(target.as_str()) != incoming)
@@ -431,6 +431,16 @@ async fn check_identity(target_hub_dir: &Path, incoming: Option<&str>) -> Result
         }),
         None => Ok(()),
     }
+}
+
+/// Closes a single-connection SQLite pool deterministically so sqlx's worker thread has released
+/// the OS file handle before callers rename or delete the file (Windows `Os { code: 32 }`).
+async fn close_single_connection_pool(pool: &SqlitePool) {
+    use sqlx::Connection as _;
+    if let Ok(conn) = pool.acquire().await {
+        let _ = conn.detach().close().await;
+    }
+    crate::storage::close_fully(pool).await;
 }
 
 /// Opens a staged database file as one connection in rollback-journal mode, so the result
@@ -1070,7 +1080,7 @@ async fn stage_database(
         Err(error) => Err(error),
     };
     // The promotion seals this staged file next; no connection may keep it open.
-    crate::storage::close_fully(&pool).await;
+    close_single_connection_pool(&pool).await;
     pane_reset?;
     pinned?;
     Ok(mapped?)
@@ -1515,7 +1525,7 @@ mod tests {
         request.memory_root = Some(memory_root);
         request.provider = provider;
         let exported = export(&pool, &request).await.unwrap();
-        pool.close().await;
+        crate::storage::close_fully(&pool).await;
         Fixture {
             root,
             archive,
@@ -1622,7 +1632,7 @@ mod tests {
             host_of(&pool, "lanes", "key", "lane-a").await,
             LOCAL_HOST_ID
         );
-        pool.close().await;
+        crate::storage::close_fully(&pool).await;
 
         let repo = memory_repo(&fx.root);
         assert!(repo.ends_with("ferryx-supervisor-d08240e6/repo"));
@@ -1663,7 +1673,7 @@ mod tests {
             .collect();
         expected.sort();
         assert_eq!(rows, expected);
-        pool.close().await;
+        crate::storage::close_fully(&pool).await;
         fs::remove_dir_all(&fx.root).unwrap();
     }
 
@@ -1744,7 +1754,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(cached, ["local", "paired-b"]);
-        pool.close().await;
+        crate::storage::close_fully(&pool).await;
 
         // On machine-b: 'local' of machine-a becomes b's pairing of a, and b's own rows local.
         let (root_b, hub_b) = (fx.root.join("b"), fx.root.join("hub-b"));
@@ -1769,7 +1779,7 @@ mod tests {
             host_of(&pool, "supervisor_execution_bindings", "goal_id", G2).await,
             "local"
         );
-        pool.close().await;
+        crate::storage::close_fully(&pool).await;
         fs::remove_dir_all(&fx.root).unwrap();
     }
 
@@ -1883,7 +1893,7 @@ mod tests {
                 .unwrap();
         assert_eq!(restored, ("ready".to_owned(), None));
         assert_eq!(host_of(&pool, "lanes", "key", "lane-c").await, "paired-c");
-        pool.close().await;
+        crate::storage::close_fully(&pool).await;
         fs::remove_dir_all(&fx.root).unwrap();
     }
 
@@ -1894,7 +1904,7 @@ mod tests {
         fs::create_dir_all(&hub).unwrap();
         let pool = crate::storage::connect(&hub.join(LIVE_DB)).await.unwrap();
         seed_identity(&pool, OTHER_SUP).await;
-        pool.close().await;
+        crate::storage::close_fully(&pool).await;
 
         let error = import(
             &fx.archive,
@@ -1916,7 +1926,7 @@ mod tests {
         fs::create_dir_all(&same).unwrap();
         let pool = crate::storage::connect(&same.join(LIVE_DB)).await.unwrap();
         seed_identity(&pool, SUP).await;
-        pool.close().await;
+        crate::storage::close_fully(&pool).await;
         import(
             &fx.archive,
             &same,
@@ -2080,7 +2090,7 @@ mod tests {
         fs::create_dir_all(&hub).unwrap();
         let pool = crate::storage::connect(&hub.join(LIVE_DB)).await.unwrap();
         seed_identity(&pool, SUP).await;
-        pool.close().await;
+        crate::storage::close_fully(&pool).await;
         import(
             &fx.archive,
             &hub,
@@ -2102,7 +2112,7 @@ mod tests {
         // Import left the live database's content alone.
         let pool = crate::storage::connect(&live).await.unwrap();
         assert_eq!(hub_rows(&pool).await, (vec![SUP.to_owned()], Vec::new()));
-        pool.close().await;
+        crate::storage::close_fully(&pool).await;
 
         let pool = open_with_staged_swap(&live, 1_800_000_050).await.unwrap();
         assert_eq!(
@@ -2110,7 +2120,7 @@ mod tests {
             (vec![SUP.to_owned()], vec![G1.to_owned()]),
             "the imported database is live after the open"
         );
-        pool.close().await;
+        crate::storage::close_fully(&pool).await;
         assert!(!hub.join(INCOMING_DB).exists());
         let kept = hub.join("hub.sqlite.pre-move-1800000050");
         assert!(kept.exists(), "the old database is kept");
@@ -2244,7 +2254,7 @@ mod tests {
         let staged = fs::read(hub.join(INCOMING_DB)).unwrap();
         let pool = crate::storage::connect(&hub.join(LIVE_DB)).await.unwrap();
         assert_eq!(hub_rows(&pool).await, (vec![SUP.to_owned()], Vec::new()));
-        pool.close().await;
+        crate::storage::close_fully(&pool).await;
         assert_eq!(
             fs::read(hub.join(INCOMING_DB)).unwrap(),
             staged,
@@ -2490,7 +2500,7 @@ mod tests {
             }
         }
         assert_eq!(replies, 0);
-        pool.close().await;
+        crate::storage::close_fully(&pool).await;
         fs::remove_dir_all(&fx.root).unwrap();
     }
 
@@ -2819,7 +2829,7 @@ mod tests {
         fs::create_dir_all(&other).unwrap();
         let pool = crate::storage::connect(&other.join(LIVE_DB)).await.unwrap();
         seed_identity(&pool, OTHER_SUP).await;
-        pool.close().await;
+        crate::storage::close_fully(&pool).await;
         let error = preflight(&fx.archive, &other, ImportKind::Handoff)
             .await
             .unwrap_err();

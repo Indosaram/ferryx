@@ -33,15 +33,19 @@ pub async fn cmd_daemon_update_pending_status(
 #[serde(rename_all = "camelCase")]
 pub struct DaemonSupervisionStatus {
     pub banner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deferred_update_banner: Option<String>,
 }
 
-/// The newest crash-supervisor refusal from `daemon-crash.log`. Not routed through the daemon: the
-/// daemon is down exactly when this is needed.
+/// The newest crash-supervisor refusal from `daemon-crash.log`, plus any active deferred-upgrade
+/// notice while a handover is waiting for busy work to finish. Not routed through the daemon: the
+/// daemon is down exactly when crash supervision status is needed.
 #[tauri::command]
 pub async fn cmd_daemon_supervision_status() -> Result<DaemonSupervisionStatus, IpcError> {
     crate::ipc::run_blocking(|| {
         Ok(DaemonSupervisionStatus {
             banner: RestartLog::for_runtime().and_then(|log| log.latest_banner()),
+            deferred_update_banner: crate::daemon::client::deferred_upgrade_banner(),
         })
     })
     .await

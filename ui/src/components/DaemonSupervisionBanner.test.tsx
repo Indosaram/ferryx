@@ -71,4 +71,27 @@ describe("DaemonSupervisionBanner", () => {
     await waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(1));
     expect(screen.queryByTestId("daemon-supervision-banner")).toBeNull();
   });
+
+  it("renders the deferred update notice when no crash refusal stands and lets crash refusal take precedence", async () => {
+    invokeMock
+      .mockResolvedValueOnce({
+        banner: null,
+        deferredUpdateBanner: "Update waiting: active supervisor work is still finishing.",
+      })
+      .mockResolvedValueOnce({
+        banner: "Restart budget exhausted.",
+        deferredUpdateBanner: "Update waiting: active supervisor work is still finishing.",
+      });
+
+    const { rerender } = render(<DaemonSupervisionBanner refreshKey="busy:1" />);
+    const notice = await screen.findByTestId("daemon-deferred-update-banner");
+    expect(notice.getAttribute("role")).toBe("status");
+    expect(notice.textContent).toContain("Update waiting: active supervisor work is still finishing.");
+    expect(screen.queryByTestId("daemon-supervision-banner")).toBeNull();
+
+    rerender(<DaemonSupervisionBanner refreshKey="crash:2" />);
+    const alert = await screen.findByTestId("daemon-supervision-banner");
+    expect(alert.textContent).toContain("Restart budget exhausted.");
+    expect(screen.queryByTestId("daemon-deferred-update-banner")).toBeNull();
+  });
 });
