@@ -5203,6 +5203,21 @@ impl DaemonSessionService {
         lock: Arc<tokio::sync::Mutex<()>>,
         session_id: String,
     ) -> Result<(), String> {
+        Self::remove_persisted_remote_records_batch(path, lock, vec![session_id]).await
+    }
+
+    /// Batched durable-record removal used during startup recovery.
+    /// Acquires the persistence lock and file lock once, parses the snapshot once,
+    /// prunes all requested session IDs in a single pass, and performs at most one
+    /// atomic write + `sync_all` regardless of how many terminal records are pruned.
+    pub async fn remove_persisted_remote_records_batch(
+        path: PathBuf,
+        lock: Arc<tokio::sync::Mutex<()>>,
+        session_ids: Vec<String>,
+    ) -> Result<(), String> {
+        if session_ids.is_empty() {
+            return Ok(());
+        }
         let _guard = lock.lock().await;
         let sidecar = path.with_extension("lock");
         ferryx_foundation::blocking::run_blocking(move || {
@@ -5223,8 +5238,12 @@ impl DaemonSessionService {
                         "durable remote snapshot failed to decode: {error}"
                     ))
                 })?;
+            let ids_to_remove: std::collections::HashSet<&str> =
+                session_ids.iter().map(String::as_str).collect();
             let before = records.len();
-            records.retain(|record| record.descriptor.backend_session_id != session_id);
+            records.retain(|record| {
+                !ids_to_remove.contains(record.descriptor.backend_session_id.as_str())
+            });
             if records.len() == before {
                 return Ok(());
             }
@@ -5271,6 +5290,7 @@ impl DaemonSessionService {
             })
             .await
             .map_err(|e| e.to_string())?;
+        let mut terminal_ids_to_remove: Vec<String> = Vec::new();
         for mut record in records {
             if self
                 .terminal_service
@@ -5299,16 +5319,9 @@ impl DaemonSessionService {
                         pid: None,
                     },
                 );
-                // Cleanup may fail again; retained terminal evidence must never restore.
-                if let Err(error) = Self::remove_persisted_remote_record(
-                    path.clone(),
-                    Arc::clone(&self.remote_persistence_lock),
-                    record.descriptor.backend_session_id,
-                )
-                .await
-                {
-                    tracing::warn!(%error, "Retaining terminal remote cleanup obligation");
-                }
+                // Defer disk deletion to a single batched rewrite after the loop so N
+                // terminal records incur 1 flock + 1 JSON rewrite + 1 sync_all instead of N.
+                terminal_ids_to_remove.push(record.descriptor.backend_session_id);
                 continue;
             }
             // A new daemon has no hub backlog. Replay retained remote output from zero;
@@ -5354,6 +5367,18 @@ impl DaemonSessionService {
             }
             self.watch_remote_session_with_baseline(&id, Some(baseline))?;
             self.watch_agent_session(&id);
+        }
+        if !terminal_ids_to_remove.is_empty() {
+            // Cleanup may fail again; retained terminal evidence must never restore.
+            if let Err(error) = Self::remove_persisted_remote_records_batch(
+                path.clone(),
+                Arc::clone(&self.remote_persistence_lock),
+                terminal_ids_to_remove,
+            )
+            .await
+            {
+                tracing::warn!(%error, "Retaining terminal remote cleanup obligation");
+            }
         }
         // Covers the legacy migration and the terminal record removals above.
         self.remote_sessions_stamper().stamp().await;
