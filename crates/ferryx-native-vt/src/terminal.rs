@@ -2778,9 +2778,11 @@ mod tests {
     #[test]
     fn render_snapshot_preserves_arc_row_sharing_across_clean_rows() {
         let mut terminal = NativeTerminal::new(20, 6).expect("create native terminal");
-        terminal.feed_str("row0\r\nrow1\r\nrow2\r\n").unwrap();
+        terminal
+            .feed_str("row0\r\nrow1\r\nrow2\r\n\x1b[1;1H")
+            .unwrap();
         let first = terminal.render_snapshot().unwrap();
-        // Mutate only row 0 via CUP.
+        // Mutate only row 0 with the cursor already on row 0 so rows 1..6 stay clean.
         terminal.feed_str("\x1b[1;1HROW0").unwrap();
         let second = terminal.render_snapshot().unwrap();
         assert!(!std::sync::Arc::ptr_eq(&first.grid[0], &second.grid[0]));
