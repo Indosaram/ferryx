@@ -10,10 +10,18 @@ CREATE INDEX IF NOT EXISTS idx_inbox_decisions_status_class
     ON inbox_decisions(status, class, item_id);
 
 CREATE INDEX IF NOT EXISTS idx_inbox_items_source_thread_received_jd
-    ON inbox_items(source, thread_ref, julianday(received_at), id);
+    ON inbox_items(
+        source,
+        thread_ref,
+        CASE WHEN lower(trim(received_at)) = 'now' THEN NULL ELSE julianday(received_at) END,
+        id
+    );
 
 CREATE INDEX IF NOT EXISTS idx_inbox_items_received_jd
-    ON inbox_items(julianday(received_at), id);
+    ON inbox_items(
+        CASE WHEN lower(trim(received_at)) = 'now' THEN NULL ELSE julianday(received_at) END,
+        id
+    );
 
 CREATE INDEX IF NOT EXISTS idx_supervisor_memory_owner_kind
     ON supervisor_memory(kind)

@@ -485,8 +485,9 @@ async fn earlier_in_thread(
 ) -> Result<Vec<(Option<String>, String)>> {
     let mut rows: Vec<(Option<String>, String)> = sqlx::query_as(
         "SELECT author, snippet FROM inbox_items
-         WHERE source = ? AND thread_ref = ? AND id != ? AND julianday(received_at) <= julianday(?)
-         ORDER BY julianday(received_at) DESC, id DESC LIMIT ?",
+         WHERE source = ? AND thread_ref = ? AND id != ?
+           AND CASE WHEN lower(trim(received_at)) = 'now' THEN NULL ELSE julianday(received_at) END <= julianday(?)
+         ORDER BY CASE WHEN lower(trim(received_at)) = 'now' THEN NULL ELSE julianday(received_at) END DESC, id DESC LIMIT ?",
     )
     .bind(source)
     .bind(thread_ref)
@@ -512,7 +513,8 @@ async fn supersede_in_thread(
         "UPDATE inbox_decisions SET status = 'dismissed'
          WHERE status = 'open' AND class = 'owner' AND item_id != ? AND item_id IN (
              SELECT id FROM inbox_items
-             WHERE source = ? AND thread_ref = ? AND julianday(received_at) <= julianday(?))",
+             WHERE source = ? AND thread_ref = ?
+               AND CASE WHEN lower(trim(received_at)) = 'now' THEN NULL ELSE julianday(received_at) END <= julianday(?))",
     )
     .bind(id)
     .bind(source)
@@ -525,7 +527,7 @@ async fn supersede_in_thread(
          WHERE item_id = ? AND status = 'open' AND EXISTS (
              SELECT 1 FROM inbox_items i JOIN inbox_decisions d ON d.item_id = i.id
              WHERE d.status = 'open' AND d.class = 'owner' AND i.source = ? AND i.thread_ref = ?
-               AND julianday(i.received_at) > julianday(?))",
+               AND CASE WHEN lower(trim(i.received_at)) = 'now' THEN NULL ELSE julianday(i.received_at) END > julianday(?))",
     )
     .bind(id)
     .bind(source)
@@ -547,8 +549,11 @@ pub async fn reconcile_owner_threads(pool: &SqlitePool) -> Result<u64> {
                SELECT 1 FROM inbox_items j JOIN inbox_decisions e ON e.item_id = j.id
                WHERE e.status = 'open' AND e.class = 'owner'
                  AND j.source = i.source AND j.thread_ref = i.thread_ref
-                 AND (julianday(j.received_at) > julianday(i.received_at)
-                      OR (julianday(j.received_at) = julianday(i.received_at) AND j.id > i.id)))",
+                 AND (CASE WHEN lower(trim(j.received_at)) = 'now' THEN NULL ELSE julianday(j.received_at) END
+                        > CASE WHEN lower(trim(i.received_at)) = 'now' THEN NULL ELSE julianday(i.received_at) END
+                      OR (CASE WHEN lower(trim(j.received_at)) = 'now' THEN NULL ELSE julianday(j.received_at) END
+                            = CASE WHEN lower(trim(i.received_at)) = 'now' THEN NULL ELSE julianday(i.received_at) END
+                          AND j.id > i.id)))",
     )
     .fetch_all(&mut *tx)
     .await?;
@@ -601,7 +606,7 @@ where
     let rows: Vec<PendingRow> = sqlx::query_as(
         "SELECT id, source, snippet, title, received_at, thread_ref, author FROM inbox_items
          WHERE id NOT IN (SELECT item_id FROM inbox_decisions)
-         ORDER BY julianday(received_at), id",
+         ORDER BY CASE WHEN lower(trim(received_at)) = 'now' THEN NULL ELSE julianday(received_at) END, id",
     )
     .fetch_all(pool)
     .await?;
@@ -839,7 +844,9 @@ pub async fn settle_digest_items(pool: &SqlitePool, now: DateTime<Utc>) -> Resul
         "UPDATE inbox_decisions SET status = 'dismissed', reason = reason || ?1
           WHERE class = 'bot' AND status IN ('open', 'proposed')
             AND julianday(decided_at) < julianday(?2)
-            AND item_id IN (SELECT id FROM inbox_items WHERE julianday(received_at) < julianday(?2))",
+            AND item_id IN (
+                SELECT id FROM inbox_items
+                 WHERE CASE WHEN lower(trim(received_at)) = 'now' THEN NULL ELSE julianday(received_at) END < julianday(?2))",
     )
     .bind(BOT_EXPIRED_SUFFIX)
     .bind(&cutoff)
@@ -1301,17 +1308,20 @@ async fn digest_owner_rows(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<
            FROM inbox_decisions d JOIN inbox_items i ON i.id = d.item_id
           WHERE d.class = 'owner' AND d.status = 'open'
             AND NOT (d.digest_listed >= ?4 AND d.digest_listed_key IS ", digest_item_key!(), ")
-            AND (julianday(i.received_at) >= julianday(?1)
+            AND (CASE WHEN lower(trim(i.received_at)) = 'now' THEN NULL ELSE julianday(i.received_at) END >= julianday(?1)
                  OR (d.due_at IS NOT NULL AND julianday(d.due_at) >= julianday(?2)))
             AND NOT EXISTS (
                 SELECT 1 FROM inbox_items j JOIN inbox_decisions e ON e.item_id = j.id
                  WHERE i.thread_ref IS NOT NULL AND j.source = i.source AND j.thread_ref = i.thread_ref
-                   AND j.id != i.id AND julianday(j.received_at) >= julianday(i.received_at)
+                   AND j.id != i.id
+                   AND CASE WHEN lower(trim(j.received_at)) = 'now' THEN NULL ELSE julianday(j.received_at) END
+                       >= CASE WHEN lower(trim(i.received_at)) = 'now' THEN NULL ELSE julianday(i.received_at) END
                    AND e.status IN ('done', 'approved'))
             AND NOT (i.source = 'github' AND EXISTS (
                 SELECT 1 FROM inbox_items j
                  WHERE j.source = 'github' AND j.thread_ref = i.thread_ref
-                   AND julianday(j.received_at) > julianday(i.received_at)
+                   AND CASE WHEN lower(trim(j.received_at)) = 'now' THEN NULL ELSE julianday(j.received_at) END
+                       > CASE WHEN lower(trim(i.received_at)) = 'now' THEN NULL ELSE julianday(i.received_at) END
                    AND (j.snippet LIKE '[CI recovered]%' OR j.snippet LIKE '[merged]%'
                         OR j.snippet LIKE '[closed%')))
             AND (i.source != 'cron' OR i.id NOT LIKE 'cron:job:%' OR (
@@ -1321,7 +1331,7 @@ async fn digest_owner_rows(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<
                           AND p.status != 'ignored' AND p.kind != '' AND p.updated_at IS NOT NULL
                           AND julianday(p.updated_at) >= julianday(?3)
                           AND julianday(p.updated_at) <= julianday(?2))))
-          ORDER BY julianday(i.received_at) DESC, i.id",
+          ORDER BY CASE WHEN lower(trim(i.received_at)) = 'now' THEN NULL ELSE julianday(i.received_at) END DESC, i.id",
     ))
     .bind(fresh)
     .bind(now.to_rfc3339())
@@ -1370,8 +1380,8 @@ pub async fn build_scheduled_digest(
                 i.source, i.author, i.title, i.snippet, i.link, d.proposed_action AS action, d.due_at
            FROM inbox_decisions d JOIN inbox_items i ON i.id = d.item_id
           WHERE d.class = 'bot' AND d.status = 'open'
-            AND julianday(i.received_at) >= julianday(?)
-          ORDER BY julianday(i.received_at) DESC, i.id",
+            AND CASE WHEN lower(trim(i.received_at)) = 'now' THEN NULL ELSE julianday(i.received_at) END >= julianday(?)
+          ORDER BY CASE WHEN lower(trim(i.received_at)) = 'now' THEN NULL ELSE julianday(i.received_at) END DESC, i.id",
     ))
     .bind((now - TimeDelta::hours(DIGEST_BOT_HOURS)).to_rfc3339())
     .fetch_all(pool)
@@ -3262,8 +3272,8 @@ mod urgent {
             &pool,
             "SELECT author, snippet FROM inbox_items
              WHERE source = 'kakao' AND thread_ref = 'room-1' AND id != 'i1'
-               AND julianday(received_at) <= julianday('2026-12-30T00:00:00Z')
-             ORDER BY julianday(received_at) DESC, id DESC LIMIT 6",
+               AND CASE WHEN lower(trim(received_at)) = 'now' THEN NULL ELSE julianday(received_at) END <= julianday('2026-12-30T00:00:00Z')
+             ORDER BY CASE WHEN lower(trim(received_at)) = 'now' THEN NULL ELSE julianday(received_at) END DESC, id DESC LIMIT 6",
         )
         .await;
         assert!(
@@ -3285,8 +3295,11 @@ mod urgent {
                    SELECT 1 FROM inbox_items j JOIN inbox_decisions e ON e.item_id = j.id
                    WHERE e.status = 'open' AND e.class = 'owner'
                      AND j.source = i.source AND j.thread_ref = i.thread_ref
-                     AND (julianday(j.received_at) > julianday(i.received_at)
-                          OR (julianday(j.received_at) = julianday(i.received_at) AND j.id > i.id)))",
+                     AND (CASE WHEN lower(trim(j.received_at)) = 'now' THEN NULL ELSE julianday(j.received_at) END
+                            > CASE WHEN lower(trim(i.received_at)) = 'now' THEN NULL ELSE julianday(i.received_at) END
+                          OR (CASE WHEN lower(trim(j.received_at)) = 'now' THEN NULL ELSE julianday(j.received_at) END
+                                = CASE WHEN lower(trim(i.received_at)) = 'now' THEN NULL ELSE julianday(i.received_at) END
+                              AND j.id > i.id)))",
         )
         .await;
         assert!(
@@ -3311,14 +3324,16 @@ mod urgent {
             "SELECT d.item_id AS id, i.source, i.author, i.title, i.snippet, i.link, d.proposed_action, d.due_at
                FROM inbox_decisions d JOIN inbox_items i ON i.id = d.item_id
               WHERE d.class = 'owner' AND d.status = 'open'
-                AND (julianday(i.received_at) >= julianday('2026-12-27T00:00:00Z')
+                AND (CASE WHEN lower(trim(i.received_at)) = 'now' THEN NULL ELSE julianday(i.received_at) END >= julianday('2026-12-27T00:00:00Z')
                      OR (d.due_at IS NOT NULL AND julianday(d.due_at) >= julianday('2026-12-30T00:00:00Z')))
                 AND NOT EXISTS (
                     SELECT 1 FROM inbox_items j JOIN inbox_decisions e ON e.item_id = j.id
                      WHERE i.thread_ref IS NOT NULL AND j.source = i.source AND j.thread_ref = i.thread_ref
-                       AND j.id != i.id AND julianday(j.received_at) >= julianday(i.received_at)
+                       AND j.id != i.id
+                       AND CASE WHEN lower(trim(j.received_at)) = 'now' THEN NULL ELSE julianday(j.received_at) END
+                           >= CASE WHEN lower(trim(i.received_at)) = 'now' THEN NULL ELSE julianday(i.received_at) END
                        AND e.status IN ('done', 'approved'))
-              ORDER BY julianday(i.received_at) DESC, i.id",
+              ORDER BY CASE WHEN lower(trim(i.received_at)) = 'now' THEN NULL ELSE julianday(i.received_at) END DESC, i.id",
         )
         .await;
         assert!(
@@ -3342,7 +3357,7 @@ mod urgent {
             &pool,
             "SELECT id, source, snippet, title, received_at, thread_ref, author FROM inbox_items
              WHERE id NOT IN (SELECT item_id FROM inbox_decisions)
-             ORDER BY julianday(received_at), id",
+             ORDER BY CASE WHEN lower(trim(received_at)) = 'now' THEN NULL ELSE julianday(received_at) END, id",
         )
         .await;
         assert!(
@@ -3412,6 +3427,37 @@ mod urgent {
         .await
         .unwrap();
         assert_eq!(open, vec!["tz-3"]);
+    }
+
+    #[tokio::test]
+    async fn inbox_items_accepts_literal_now_received_at_with_expression_indexes() {
+        let pool = crate::storage::memory().await.unwrap();
+        for (id, source_ref, received_at) in [
+            ("telegram:now-lower", "chat:1", "now"),
+            ("telegram:now-upper", "chat:2", "NOW"),
+            ("telegram:now-padded", "chat:3", " now "),
+        ] {
+            sqlx::query(
+                "INSERT INTO inbox_items(id, source, source_ref, snippet, received_at, raw_hash, collected_at, room_type)
+                 VALUES(?, 'telegram', ?, 'x', ?, 'h', 'now', 'DirectChat')",
+            )
+            .bind(id)
+            .bind(source_ref)
+            .bind(received_at)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|err| {
+                panic!("INSERT with received_at={received_at:?} should succeed after migration 0960: {err}")
+            });
+        }
+
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM inbox_items WHERE id IN ('telegram:now-lower', 'telegram:now-upper', 'telegram:now-padded')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 3);
     }
 
     #[tokio::test]
