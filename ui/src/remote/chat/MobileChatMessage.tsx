@@ -47,7 +47,9 @@ import type {
   ReferenceTurnMeta,
   ReferenceTurnSource,
 } from "./referenceTypes";
+import { CHAT_COPY } from "./chatCopy";
 
+import { tr } from "../../mail/app/i18n/language";
 export interface MobileChatMessageProps {
   id: string;
   role: "user" | "assistant" | "system";
@@ -73,6 +75,8 @@ export interface MobileChatMessageProps {
   durationStartedAt?: number;
   /** The user's message is on its way to the host and not yet in the transcript. */
   pending?: boolean;
+  /** What a pending message says instead of "Sending…" (a message held on this device). */
+  pendingLabel?: string;
   className?: string;
   /**
    * Herdr reference rich parts (plan task 5). When present they are the turn's body:
@@ -115,6 +119,8 @@ export interface MobileChatMessageProps {
   headerSlot?: React.ReactNode;
   /** Optional footer rendered below the turn body and action bar (e.g. runtime stamp, turn error). */
   footerSlot?: React.ReactNode;
+  /** The hub messages this row was typed for. */
+  requestIds?: readonly string[];
   /** Optional test id for the outer turn element. */
   turnTestId?: string;
   /** Optional status attribute on the outer turn element (e.g. running/completed/error). */
@@ -185,6 +191,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
   durationLabel: settledDurationLabel,
   durationStartedAt,
   pending = false,
+  pendingLabel,
   referenceParts,
   referenceAbandoned,
   referenceSource,
@@ -280,7 +287,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
     const controller = new AbortController();
     menuAbortRef.current = controller;
     const items: NativeMenuEntry[] = [
-      { kind: "item", id: "copy", label: "Copy Message" },
+      { kind: "item", id: "copy", get label() { return tr("Copy Message", "메시지 복사"); } },
     ];
     void openContextMenu(
       "cmd_native_popup_menu",
@@ -289,7 +296,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
       (actionId) => {
         if (actionId === "copy") void copyTextToClipboard(copyText);
       },
-      { signal: controller.signal, ariaLabel: "Message actions" },
+      { signal: controller.signal, get ariaLabel() { return tr("Message actions", "메시지 메뉴"); } },
     ).catch(() => undefined);
   };
 
@@ -322,7 +329,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
   );
 
   const turnLabel = [
-    isRuntime ? "Runtime message" : isUser ? "You" : role === "system" ? "System" : "Assistant",
+    isRuntime ? CHAT_COPY.runtimeMessage : isUser ? CHAT_COPY.you : role === "system" ? CHAT_COPY.system : CHAT_COPY.assistant,
     formattedTime,
   ]
     .filter(Boolean)
@@ -371,7 +378,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
     } else if (activityState) {
       const statusText =
         activityState === "waiting_for_input"
-          ? "Waiting for you"
+          ? tr("Waiting for you", "내 답변 대기 중")
           : activityState === "thinking"
             ? "Thinking"
             : "Working";
@@ -479,7 +486,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
                   className="mt-1 flex items-center gap-1.5 text-xs text-chat-foreground-secondary"
                 >
                   <Loader2 aria-hidden="true" className="size-3 animate-spin motion-reduce:animate-none" />
-                  Sending…
+                  {pendingLabel ?? tr("Sending…", "보내는 중…")}
                 </span>
               )}
               {attachments.length > 0 && (
@@ -575,7 +582,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
                   workExpanded && "rotate-90",
                 )}
               />
-              <span>Worked for <WorkedDuration startedAt={durationStartedAt} fallback={settledDurationLabel} /></span>
+              <span>{CHAT_COPY.workedFor} <WorkedDuration startedAt={durationStartedAt} fallback={settledDurationLabel} /></span>
             </button>
           )}
 

@@ -29,6 +29,8 @@ export interface PromptActionControlsProps {
     context: { sessionId: string | null },
   ) => Promise<PromptActionRespondResult> | PromptActionRespondResult;
   onReviewPlan?: (planTitle: string) => void;
+  /** Opens the pane that asked, for a prompt that can only be answered in its terminal. */
+  readonly onOpenPane?: () => void;
   onSettled?: (episodeId: string, sessionId: string | null) => void;
   className?: string;
 }
@@ -44,6 +46,7 @@ export function PromptActionControls({
   sessionId = null,
   onRespond,
   onReviewPlan,
+  onOpenPane,
   onSettled,
   className,
 }: PromptActionControlsProps) {
@@ -102,23 +105,13 @@ export function PromptActionControls({
             <span className="shrink-0 font-semibold text-status-warning">{action.toolName}</span>
             <span className="min-w-0 truncate text-muted-foreground">{action.summary}</span>
           </div>
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              disabled={disabled}
-              onClick={() => void dispatch("approve")}
-              className="rounded border border-border bg-muted px-2 py-0.5 text-[11px] font-medium text-status-success transition-colors hover:bg-accent disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              Approve
-            </button>
-            <button
-              type="button"
-              disabled={disabled}
-              onClick={() => void dispatch("deny")}
-              className="rounded border border-border bg-muted px-2 py-0.5 text-[11px] font-medium text-destructive transition-colors hover:bg-accent disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              Deny
-            </button>
+          <div className="flex items-center gap-2">
+            <p className="text-[11px] text-muted-foreground">Look at the terminal to answer.</p>
+            {onOpenPane ? (
+              <button type="button" onClick={onOpenPane} className="text-[11px] font-semibold text-foreground underline">
+                Open pane
+              </button>
+            ) : null}
           </div>
         </>
       ) : null}
@@ -128,23 +121,13 @@ export function PromptActionControls({
           <div className="text-[11px] text-muted-foreground">
             Permission scope: <span className="font-medium text-foreground">{action.scope}</span>
           </div>
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              disabled={disabled}
-              onClick={() => void dispatch("approve")}
-              className="rounded border border-border bg-muted px-2 py-0.5 text-[11px] font-medium text-status-success transition-colors hover:bg-accent disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              Approve
-            </button>
-            <button
-              type="button"
-              disabled={disabled}
-              onClick={() => void dispatch("deny")}
-              className="rounded border border-border bg-muted px-2 py-0.5 text-[11px] font-medium text-destructive transition-colors hover:bg-accent disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              Deny
-            </button>
+          <div className="flex items-center gap-2">
+            <p className="text-[11px] text-muted-foreground">Look at the terminal to answer.</p>
+            {onOpenPane ? (
+              <button type="button" onClick={onOpenPane} className="text-[11px] font-semibold text-foreground underline">
+                Open pane
+              </button>
+            ) : null}
           </div>
         </>
       ) : null}

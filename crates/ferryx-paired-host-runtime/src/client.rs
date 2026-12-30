@@ -87,6 +87,7 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "WORKSPACE_ID_MISMATCH"
         | "WORKTREE_NOT_FOUND"
         | "WORKTREE_BUSY"
+        | "WORKTREE_SUPERVISOR_WORK"
         | "WORKTREE_EXISTS"
         | "WORKTREE_LOCKED"
         | "DIRTY_WORKTREE"

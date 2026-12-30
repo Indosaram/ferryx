@@ -532,6 +532,18 @@ describe("ReferencePromptCard existing shells and disclosures", () => {
       "Answer it in the terminal",
     );
   });
+
+  it("opens the terminal from a card that can only be answered there", () => {
+    const onOpenTerminal = vi.fn();
+    renderCard({
+      prompt: prompt({ fallback: true, options: [], answerStatus: "terminalOnly", title: "holder words", question: "holder words" }),
+      onOpenTerminal,
+    });
+    expect(screen.getByText("Answer this dialog in the terminal")).toBeInTheDocument();
+    expect(screen.queryByText("holder words")).toBeNull();
+    fireEvent.click(screen.getByTestId("reference-prompt-open-terminal"));
+    expect(onOpenTerminal).toHaveBeenCalledOnce();
+  });
 });
 
 describe("ReferencePromptCard ambiguous dismissal without a handler", () => {

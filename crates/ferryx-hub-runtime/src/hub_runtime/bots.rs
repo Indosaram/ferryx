@@ -177,6 +177,12 @@ async fn run_action(
         SupervisorBotsAction::Move { supervisor_id, to } => {
             move_bot(state, parse(&supervisor_id)?, &to, by).await
         }
+        SupervisorBotsAction::StopSession { supervisor_id } => {
+            owner_session(supervisor_id.as_deref(), true, by).await
+        }
+        SupervisorBotsAction::StartSession { supervisor_id } => {
+            owner_session(supervisor_id.as_deref(), false, by).await
+        }
         SupervisorBotsAction::SyncGroup { supervisor_id } => {
             let group = supervisor_id.as_deref().map(parse).transpose()?;
             if let Some(bot) = &group {
@@ -194,6 +200,61 @@ async fn run_action(
             request,
         } => forward(state, parse(&supervisor_id)?, *request).await,
     }
+}
+
+/// The bot's supervisor session is not running on this machine: it hosts another bot, holds no
+/// lease, or no hub generation runs.
+pub const SUPERVISOR_NOT_RUNNING: &str = "SUPERVISOR_UNAVAILABLE";
+
+/// Stops (`stop`) or starts the supervisor's own pane session for the owner, through the message
+/// route of the running hub generation (`Messages::stop_session` / `start_session`), which keeps a
+/// stopped session stopped until the owner starts it or writes to it. The caller was admitted as
+/// the owner: the owner socket, or a Control device of this machine. Answers the session's status.
+async fn owner_session(
+    supervisor_id: Option<&str>,
+    stop: bool,
+    by: &str,
+) -> Result<Value, RequestFailure> {
+    use ferryx_hub::supervisor::messages::{self, SenderIn};
+    use ferryx_hub::supervisor::pane_session::DEFAULT_SESSION;
+    let not_running = || {
+        RequestFailure::new(
+            SUPERVISOR_NOT_RUNNING,
+            "the supervisor is not running on this computer",
+        )
+    };
+    if let Some(bot) = supervisor_id.map(parse).transpose()? {
+        if !super::is_bot_hosted(&bot) {
+            return Err(not_running());
+        }
+    }
+    let (Some(route), Some((hub, _))) = (messages::installed(), super::supervisor_view()) else {
+        return Err(not_running());
+    };
+    let owner = ferryx_hub::supervisor::admission::installation_owner(&hub.pool)
+        .await
+        .map_err(|error| RequestFailure::new(error.code(), error.to_string()))?;
+    let owner = SenderIn::Person(owner);
+    let done = if stop {
+        route.stop_session(DEFAULT_SESSION, &owner).await
+    } else {
+        route
+            .start_session(DEFAULT_SESSION, &owner)
+            .await
+            .map(|_| ())
+    };
+    done.map_err(|error| RequestFailure::new(&error.code, error.message))?;
+    tracing::info!(
+        by,
+        stop,
+        "supervisor session stopped or started by the owner"
+    );
+    let status = route
+        .sessions()
+        .status(DEFAULT_SESSION)
+        .await
+        .map_err(|error| RequestFailure::new(&error.code, error.message))?;
+    Ok(json!({ "session": status }))
 }
 
 /// What a switch still owes the relay for the bot it `left`: `null` once the relay recorded the
@@ -243,8 +304,11 @@ async fn lease_settled() {
         let mut answered = handle.state().subscribe_first_answer();
         let _ = answered.wait_for(|answered| *answered).await;
         if handle.current_fence() != 0 && handle.is_holder_now() {
+            let target = handle.current_fence();
             let mut followed = super::lease_followed().subscribe();
-            let _ = followed.wait_for(|followed| *followed).await;
+            let _ = followed
+                .wait_for(|done| done.is_some_and(|fence| fence >= target))
+                .await;
         }
     };
     let _ = tokio::time::timeout(LEASE_SETTLE_WAIT, settled).await;
@@ -253,14 +317,21 @@ async fn lease_settled() {
 /// Whether the lease follower still works on a lease this machine holds: the hub runs only after it
 /// imported the recorded state.
 fn hub_starting() -> bool {
-    let holds = super::lease_handle()
-        .is_some_and(|handle| handle.current_fence() != 0 && handle.is_holder_now());
-    let Some((_, running)) = super::supervisor_view().filter(|_| holds) else {
+    let Some(fence) = super::lease_handle()
+        .filter(|handle| handle.current_fence() != 0 && handle.is_holder_now())
+        .map(|handle| handle.current_fence())
+    else {
+        return false;
+    };
+    let Some((_, running)) = super::supervisor_view() else {
         return false;
     };
     // The slot is locked while a generation starts.
     let started = running.try_lock().is_ok_and(|slot| slot.is_some());
-    !started && !*super::lease_followed().borrow()
+    !started
+        && !super::lease_followed()
+            .borrow()
+            .is_some_and(|done| done >= fence)
 }
 
 /// Reports what this machine hosts and tells how `bot`, which it was just asked to run, stands:

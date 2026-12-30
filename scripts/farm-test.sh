@@ -120,7 +120,7 @@ infer_mode() {
                 ferryx-hub-voice|ferryx-mail|ferryx-mail-core|ferryx-mail-proto|\
                 ferryx-notify|ferryx-paired-host|ferryx-power|ferryx-ptykeeper|ferryx-relay|\
                 ferryx-remote-chat|ferryx-remote-core|ferryx-remote-push|ferryx-terminal-types|\
-                ferryx-theme|fxsh|session-core) cm=pure-rust ;;
+                ferryx-theme|fxsh|keyferryx|keyferryx-core|session-core) cm=pure-rust ;;
                 ferryx-agent-accounts|ferryx-agent-control|ferryx-browser-host|ferryx-cloud-host|\
                 ferryx-daemon-client|ferryx-dag|ferryx-file-preview|ferryx-mcp-server|ferryx-native-vt|\
                 ferryx-paired-host-runtime|ferryx-reference-chat|ferryx-remote-direct|\

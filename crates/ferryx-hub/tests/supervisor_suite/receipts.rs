@@ -12,8 +12,8 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use ferryx_hub::agent_control::{
-    pty_run_id, AgentControl, AgentOp, Delivery, FixedLauncher, ReceiptScript, RecordingControl,
-    StartReceipt, WorkerSend, LOCAL_HOST_ID, OBSERVER_CAPABILITY_MISSING, RECEIPT_MISMATCH,
+    pty_run_id, AgentControl, AgentOp, Delivery, ReceiptScript, RecordingControl, StartReceipt,
+    WorkerSend, LOCAL_HOST_ID, OBSERVER_CAPABILITY_MISSING, RECEIPT_MISMATCH,
 };
 use ferryx_hub::goals::contract::RequirementSpec;
 use ferryx_hub::goals::types::SendOutcome;
@@ -28,7 +28,7 @@ use ferryx_hub::supervisor::receipts::{
 };
 use ferryx_hub::supervisor::{
     attach_session, bind_project_host, create_project, ensure_identity, execution_binding_of,
-    goal_of, ChannelProvider, DispatchState, ExecutionKind, RunState,
+    goal_of, DispatchState, ExecutionKind, RunState,
 };
 
 const OWNER: &str = "slack:T1:U-owner";
@@ -89,7 +89,9 @@ fn work(kind: Option<ExecutionKind>, instruction: &str) -> SubmitWork {
     }
 }
 
-/// Admits one goal and returns (goal id, dispatch request id).
+/// Admits one goal and returns (goal id, dispatch request id). A terminal goal is bound to
+/// `PANE`, as an owner's pane choice binds it: the receipts are those of a typed pane, and a
+/// local goal without one runs in the run queue (`run_queue_tests`).
 async fn admit(
     pool: &SqlitePool,
     kind: Option<ExecutionKind>,
@@ -104,7 +106,16 @@ async fn admit(
     .await
     .unwrap()
     {
-        SubmitOutcome::Admitted(work) => (work.receipt.goal_id, work.receipt.dispatch_request_id),
+        SubmitOutcome::Admitted(work) => {
+            let (goal_id, request_id) = (work.receipt.goal_id, work.receipt.dispatch_request_id);
+            if kind != Some(ExecutionKind::Mhc) {
+                let binding = execution_binding_of(pool, &goal_id).await.unwrap().unwrap();
+                attach_session(pool, &goal_id, binding.generation, PANE)
+                    .await
+                    .unwrap();
+            }
+            (goal_id, request_id)
+        }
         other => panic!("expected an admitted goal, got {other:?}"),
     }
 }
@@ -114,7 +125,10 @@ fn pty_dispatcher(pool: &SqlitePool, control: Arc<RecordingControl>) -> Dispatch
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         control,
-        Arc::new(FixedLauncher::new(PANE)),
+        ferryx_hub::supervisor::run_queue::RunQueue::new(
+            pool.clone(),
+            ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        ),
         HOST,
     )
 }
@@ -459,7 +473,10 @@ async fn an_idle_reading_before_the_start_commits_still_settles_the_run() {
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
-        Arc::new(FixedLauncher::new(PANE)),
+        ferryx_hub::supervisor::run_queue::RunQueue::new(
+            pool.clone(),
+            ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        ),
         HOST,
     )
     .with_idle_ledger(idle)
@@ -610,7 +627,10 @@ async fn a_paired_host_run_settles_from_a_wait_on_that_host() {
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
-        Arc::new(FixedLauncher::new(PANE)),
+        ferryx_hub::supervisor::run_queue::RunQueue::new(
+            pool.clone(),
+            ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        ),
         LOCAL_HOST_ID,
     )
     .with_settle_probe(probe_tx);
@@ -657,7 +677,10 @@ async fn a_dropped_dispatcher_ends_its_paired_settle_watches() {
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
-        Arc::new(FixedLauncher::new(PANE)),
+        ferryx_hub::supervisor::run_queue::RunQueue::new(
+            pool.clone(),
+            ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        ),
         LOCAL_HOST_ID,
     )
     .with_settle_probe(probe_tx);
@@ -702,7 +725,10 @@ async fn a_paired_host_run_whose_end_cannot_be_observed_holds_its_goal() {
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
-        Arc::new(FixedLauncher::new(PANE)),
+        ferryx_hub::supervisor::run_queue::RunQueue::new(
+            pool.clone(),
+            ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        ),
         LOCAL_HOST_ID,
     )
     .with_pty_worker(Arc::new(worker))

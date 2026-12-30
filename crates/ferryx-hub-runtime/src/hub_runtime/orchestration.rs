@@ -2,11 +2,8 @@
 //! everything / Resume. It travels the same route as every supervisor request, so the desktop, a
 //! phone and a standby all reach the lease holder's hub.
 
-use std::sync::Arc;
-
 use ferryx_hub::goals::SqlitePool;
-use ferryx_hub::running_bot::BotSlot;
-use ferryx_hub::supervisor::orchestration::{AgentAccounts, AgentHost, HarnessInfo};
+use ferryx_hub::supervisor::orchestration::{AgentAccounts, HarnessInfo};
 use ferryx_hub::supervisor::orchestration_view::{self, OwnerChange};
 use ferryx_hub::supervisor::owner_commands;
 use ferryx_hub::supervisor::request::RequestFailure;
@@ -20,14 +17,6 @@ use crate::remote::state::RemoteGatewayState;
 
 pub(super) const ORCHESTRATION_ACTION: &str = "orchestration";
 
-static HOST: BotSlot<Arc<dyn AgentHost>> = BotSlot::new();
-
-/// Gives the owner's views the harness list, and "stop everything" the runs' host.
-pub fn install_orchestration_host(host: Arc<dyn AgentHost>) {
-    owner_commands::install_agent_host(host.clone());
-    HOST.set(host);
-}
-
 /// This computer's account profiles, for the runs that name one.
 pub(super) struct StoredAccounts;
 
@@ -38,31 +27,45 @@ impl AgentAccounts for StoredAccounts {
     }
 }
 
-/// The variables that sign `harness` in as `account`. A provider's harnesses carry its name
-/// (`claude`, `claude-acp`) and read the same home.
+/// The variables that sign `harness` in as `account`. A provider's agent carries its name
+/// (`claude`; `claude-acp` of the earlier host reads as it) and reads the same home. An account
+/// whose last check stopped at a sign-in screen is named as not signed in before any run.
 fn account_env(
     store: &AgentAccountStore,
     harness: &str,
     account: &str,
 ) -> Result<Vec<(String, String)>, String> {
-    let provider = harness.split('-').next().unwrap_or(harness);
-    let usable: Vec<String> = store
+    use crate::agent_accounts::probe_claude::INTERACTIVE_PROMPT_REQUIRED;
+    use crate::agent_accounts::QuotaStatus;
+    let provider = ferryx_hub_proto::harness::pane_agent(harness);
+    let usable: Vec<_> = store
         .load()
         .map_err(|error| error.to_string())?
         .profiles
         .into_iter()
         .filter(|profile| profile.enabled && profile.provider.as_str() == provider)
-        .map(|profile| profile.id)
         .collect();
-    if !usable.iter().any(|id| id == account) {
+    let Some(profile) = usable.iter().find(|profile| profile.id == account) else {
         let known = if usable.is_empty() {
             "it has none".to_owned()
         } else {
-            format!("it has {}", usable.join(", "))
+            let ids: Vec<&str> = usable.iter().map(|profile| profile.id.as_str()).collect();
+            format!("it has {}", ids.join(", "))
         };
         return Err(format!(
             "harness {harness} has no enabled account {account}; {known}"
         ));
+    };
+    if let Some(QuotaStatus::ProbeBlocked { reason }) =
+        profile.last_quota.as_ref().map(|quota| &quota.status)
+    {
+        if reason == INTERACTIVE_PROMPT_REQUIRED {
+            return Err(format!(
+                "account {account} of {provider} is not signed in (login required): its last \
+                 check stopped at a sign-in, trust or consent screen; open {provider} with it \
+                 once and finish that screen"
+            ));
+        }
     }
     let home = store
         .resolve_account_home(account)
@@ -97,11 +100,18 @@ pub(super) fn admit(caller: &SupervisorCaller, envelope: &Value) -> Result<(), R
     Ok(())
 }
 
+/// The agents delegated work, reviews and jobs run on: the same list, from the same pane host,
+/// that the run queue chooses from, so the ids the owner sees are the ids that run.
 async fn harnesses() -> Result<Vec<HarnessInfo>, String> {
-    match HOST.get() {
-        Some(host) => host.harnesses().await.map_err(|error| error.to_string()),
-        None => Err("no agent host runs in this hub".to_owned()),
-    }
+    use ferryx_hub::supervisor::pane_host;
+    let launcher = pane_host::installed()
+        .or_else(pane_host::job_launcher)
+        .ok_or_else(|| "no pane host runs in this hub".to_owned())?;
+    launcher
+        .host()
+        .agents()
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// Serves one admitted envelope and answers with the view after it.
@@ -174,6 +184,37 @@ mod tests {
             .contains("it has work"));
         store.set_enabled("work", false).unwrap();
         assert!(account_env(&store, "claude", "work").is_err());
+    }
+
+    #[test]
+    fn an_account_stopped_at_a_sign_in_screen_is_named_before_a_run() {
+        use crate::agent_accounts::probe_claude::INTERACTIVE_PROMPT_REQUIRED;
+        use crate::agent_accounts::{
+            AccountProvider, QuotaSnapshot, QuotaStatus, UpsertAccountRequest,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = AgentAccountStore::new(dir.path());
+        let account = UpsertAccountRequest {
+            id: "work".into(),
+            provider: AccountProvider::Claude,
+            label: None,
+            enabled: None,
+            claude_usage_probe_opt_in: None,
+        };
+        store.upsert(account, 1).unwrap();
+        let blocked = QuotaStatus::ProbeBlocked {
+            reason: INTERACTIVE_PROMPT_REQUIRED.into(),
+        };
+        store
+            .record_quota("work", QuotaSnapshot::without_numbers(blocked, 2))
+            .unwrap();
+        let why = account_env(&store, "claude", "work").unwrap_err();
+        assert!(why.contains("not signed in"), "{why}");
+        assert!(ferryx_hub::supervisor::fault::is_sign_in(&why), "{why}");
+        store
+            .record_quota("work", QuotaSnapshot::unknown(3))
+            .unwrap();
+        assert!(account_env(&store, "claude", "work").is_ok());
     }
 
     #[test]

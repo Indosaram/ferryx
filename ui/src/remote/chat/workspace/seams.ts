@@ -45,6 +45,8 @@ export interface ComposerSeams {
   readonly onRemoveQueued?: (id: string) => void;
   /** Send one queued follow-up now, into the running turn when there is one. */
   readonly onSendQueuedNow?: (id: string) => void;
+  /** Send an unconfirmed follow-up again. */
+  readonly onRetryQueued?: (id: string) => void;
   /** Interrupt what a queued follow-up is waiting on. */
   readonly onInterruptQueued?: (id: string) => void;
 }

@@ -300,7 +300,7 @@ async fn sessions_list_snapshots_and_the_board_and_actions_reach_the_pane() {
     let control = Arc::new(RecordingControl::default());
     *control.result.lock().unwrap() = json!({
         "sessions": [{"sessionId": "a", "agent": "claude", "cwd": "/work/a", "state": "working", "detail": "editing"}],
-        "session": {"sessionId": "a", "pending": {"id": "prompt-1"}, "screenRevision": "r9"},
+        "session": {"sessionId": "a", "pending": {"id": "prompt-1", "options": [{"label": "Allow"}, {"label": "Deny"}]}, "screenRevision": "r9"},
     });
     let app = router_with(pool.clone(), Some(control.clone() as Arc<dyn AgentControl>));
     let (status, body) = call(&app, "GET", "/sessions?refresh=1", "").await;
@@ -349,13 +349,19 @@ async fn sessions_list_snapshots_and_the_board_and_actions_reach_the_pane() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, _) = call(&app, "POST", "/sessions/local/a/interrupt", "").await;
     assert_eq!(status, StatusCode::OK);
-    let (status, _) = call(&app, "POST", "/sessions/local/a/answer", r#"{"text":"2"}"#).await;
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/sessions/local/a/answer",
+        r#"{"text":"2","request":"prompt-1","screenRevision":"r9"}"#,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let (status, _) = call(
         &app,
         "POST",
         "/sessions/local/a/answer",
-        r#"{"text":"use main","request":"prompt-7"}"#,
+        r#"{"text":"use main","request":"prompt-1"}"#,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -375,7 +381,7 @@ async fn sessions_list_snapshots_and_the_board_and_actions_reach_the_pane() {
         if prompt_id == "prompt-1" && screen_revision == "r9" && answer == &json!({"optionIndex": 1}))
     );
     assert!(matches!(&ops[5], AgentOp::Answer { prompt_id, answer, .. }
-        if prompt_id == "prompt-7" && answer == &json!({"customText": "use main"})));
+        if prompt_id == "prompt-1" && answer == &json!({"customText": "use main"})));
 }
 
 #[tokio::test]

@@ -1,6 +1,8 @@
 import { ChevronDown, LoaderCircle, MailPlus, Plus } from "lucide-react";
+import { turnWithoutHubContext } from "../lib/hubContext";
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Toaster } from "../components/ui/sonner";
+import { StopSupervisorDialog } from "../components/StopSupervisorDialog";
 import { createCoalescedRunner } from "./coalescedRunner";
 import {
   createEndpointRefreshController,
@@ -17,6 +19,7 @@ import {
 } from "../lib/directPathUpgrade";
 import { classifySchemaCompatibility } from "../lib/canonicalOutcome";
 import { cn } from "../lib/cn";
+import { usePaneToOpen } from "./usePaneToOpen";
 import { SCHEMA_MAJOR, type SchemaCompatibility, type SchemaGate } from "../lib/scopedContracts";
 import { plainLaneWorkspaceId } from "../lib/sidebarPersistence";
 import {
@@ -133,15 +136,17 @@ import { applyReferenceControl, REFERENCE_CONTROL_EFFORT_ID } from "./chat/refer
 import { referenceDrafts } from "./chat/referenceDraft";
 import { TerminalLineDrafts } from "./terminalLineDrafts";
 import { referenceQueues, type HeldMessage } from "./chat/referenceQueue";
-import { FOLLOW_UP_DROPPED_NOTICE, referenceFollowUps, type FollowUpMessage } from "./chat/referenceFollowUp";
 import {
-  advanceFollowUpIdleClock,
-  followUpIdleMayDeliver,
-  followUpHistoryAnswerKey,
-  followUpNewestTurnKey,
-  referenceChatObservedIdle,
-  type FollowUpIdleClock,
-} from "./chat/referenceFollowUpIdle";
+  SEND_QUEUE_CAPABILITY,
+  SEND_QUEUE_UNSUPPORTED,
+  legacyFollowUpTargets,
+  pendingEnqueue,
+  queuedNothing,
+  useLegacyFollowUpMigration,
+  useSendQueue,
+  type SendQueueCall,
+  type SendQueueParams,
+} from "./chat/scheduledSendQueue";
 import { ReferencePromptCard } from "./chat/ReferencePromptCard";
 import { referenceAnswerAttachmentStore } from "./chat/promptAttach/referencePromptAttach";
 import { answerAttachSeam, composerControlsFromCapabilities } from "./chat/workspace/seams";
@@ -389,7 +394,7 @@ import {
   panelSessionTarget,
   pickSetupHost,
   pinPanelHost,
-  readReferenceHostId,
+  readPanelHost,
   SEVERAL_HUB_HOSTS_MESSAGE,
 } from "./supervisorPanel/panelHost";
 import { PhoneSupervisorSettings } from "./supervisorPanel/PhoneSupervisorSettings";
@@ -428,6 +433,7 @@ import {
 import { userFacingError } from "./userFacingError";
 import { CHAT_ALLOW_RESEND_LABEL } from "../lib/desktopChat";
 import { CHAT_NO_AGENT, CHAT_NO_READER as CHAT_NO_READER_WARNING, chatRefusedWithoutAgent } from "../lib/chatHostRefusal";
+import { tr } from "../mail/app/i18n/language";
 import { checkoutBadges, checkoutProjectLabel } from "./chat/checkoutBadges";
 import { uploadTerminalImage } from "./terminalImagePaste";
 import { tunnelSupervisorFetch } from "./home/machineSupervisorSources";
@@ -1620,10 +1626,9 @@ const CHAT_ROW_OUTCOME_UNKNOWN_WARNING =
   "That message may have reached the session, but your computer didn't confirm it. It is still in the list by the message box and won't be sent again on its own.";
 const CHAT_STOP_REFUSED_WARNING =
   "Stop isn't available for this agent here, so nothing was sent. Open the terminal and press Ctrl-C to interrupt it.";
+const CHAT_QUEUE_POLL_MS = 2_000;
 const CHAT_STOP_FAILED_WARNING = "The stop request was not delivered.";
 const CHAT_HELD_WARNING = "Not sent: answer with one of the options above.";
-const CHAT_QUEUE_BUSY_WARNING =
-  "Not sent yet: another message is still on its way or not confirmed. This one stays queued.";
 const CHAT_AMBIGUOUS_ANSWER_WARNING = "That answer did not name exactly one option, so it was not sent.";
 const CHAT_NO_SESSION_WARNING = "This session is not attached yet, so nothing was sent.";
 const CHAT_PANE_STARTING_WARNING = "This terminal is still starting, so nothing was sent. Try again in a moment.";
@@ -1733,7 +1738,7 @@ function chatSlideJoin(previous: readonly MobileChatMessageProps[], next: readon
  * abandoned disclosure left for the page to compose. No assistant turn is ever invented.
  */
 function mapReferenceTurns(page: ReferenceHistoryPage): MobileChatMessageProps[] {
-  return page.turns.map((turn) => {
+  return page.turns.map(turnWithoutHubContext).map((turn) => {
     const seed = chatTurnSeed(turn);
     // The agent's own failed requests arrive as `Error: ...` text; they are notices, not prose.
     const parts = turn.role === "assistant" ? collapseAgentFailures(turn.parts) : turn.parts;
@@ -1866,7 +1871,7 @@ export function parseChatPrompt(raw: unknown): ReferencePrompt | null {
     ...(typeof prompt.customOptionIndex === "number" ? { customOptionIndex: prompt.customOptionIndex } : {}),
     ...(prompt.queued === "open" || prompt.queued === "collapsed" ? { queued: prompt.queued } : {}),
     ...(prompt.fallback === true ? { fallback: true } : {}),
-    ...(prompt.answerStatus === "outcomeUnknown" ? { answerStatus: "outcomeUnknown" as const } : {}),
+    ...(prompt.answerStatus === "outcomeUnknown" || prompt.answerStatus === "terminalOnly" ? { answerStatus: prompt.answerStatus } : {}),
     ...(steps !== null ? { steps } : {}),
   };
 }
@@ -2361,7 +2366,6 @@ export const RemoteHostConnection: React.FC<{
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [chatPreferencesOpen, setChatPreferencesOpen] = useState(false);
   const [findOpenRequest, setFindOpenRequest] = useState(0);
-  const [directLaunchPollNonce, setDirectLaunchPollNonce] = useState(0);
   const handleMachineAgentStateFrameRef = useRef<(raw: string) => void>(() => {});
   const [creationError, setCreationError] = useState<string | null>(null);
   const [signedOutNotice, setSignedOutNotice] = useState<string | null>(null);
@@ -2412,26 +2416,21 @@ export const RemoteHostConnection: React.FC<{
   // re-enables the first, and a settled row never re-enables one still in flight.
   const [chatHeldSendingIds, setChatHeldSendingIds] = useState<readonly string[]>([]);
   const chatHeldSendingRef = useRef<Set<string>>(new Set());
-  const [chatQueued, setChatQueued] = useState<readonly FollowUpMessage[]>([]);
-  const followUpDrainRef = useRef(false);
-  const followUpDrainAgainRef = useRef(false);
-  const followUpMuteRef = useRef(0);
-  const chatFollowUpIdleRef = useRef(false);
-  const followUpIdleClockRef = useRef<FollowUpIdleClock>({ seq: 0, wasIdle: false, targetKey: null, answeredKey: null });
-  const followUpIdleConsumedRef = useRef(0);
-  const followUpIdleDeliveredTurnRef = useRef<string | null>(null);
   const launchPendingSessionsRef = useRef<Set<string>>(new Set());
   /** Chats this screen started and nobody has written to: choosing another agent may replace one. */
   const unusedLaunchedChatsRef = useRef<Set<string>>(new Set());
-  const pendingLaunchDeliveryRef = useRef<{ readonly sessionId: string; readonly text: string } | null>(null);
+  const [directLaunchPollNonce, setDirectLaunchPollNonce] = useState(0);
+  /** A new chat's first message, kept until its pane has a target the queue can address. */
+  const pendingLaunchDeliveryRef = useRef<{
+    readonly sessionId: string;
+    readonly agentType: HarnessId;
+    readonly text: string;
+  } | null>(null);
+  const launchAgentsRef = useRef<Map<string, HarnessId>>(new Map());
   const preserveLaunchFailureOnceRef = useRef(false);
-  const chatFollowUpQueueRef = useRef(false);
   const chatActivityRef = useRef<string | null>(null);
   const chatPromptRef = useRef<ReferencePrompt | null>(null);
   const chatPageRef = useRef<ReferenceHistoryPage | null>(null);
-  const sendChatMessageRef = useRef<
-    ((text: string, heldId?: string, followUp?: { id: string; requestId: string }) => Promise<boolean>) | null
-  >(null);
   // Older pages, kept apart from the newest page so the newest-page poll never overwrites them.
   const [chatOlderMessages, setChatOlderMessages] = useState<MobileChatMessageProps[]>([]);
   const [chatOlderLoading, setChatOlderLoading] = useState(false);
@@ -3440,7 +3439,7 @@ export const RemoteHostConnection: React.FC<{
       ? target
       : { ...target, target: { ...target.target, backendSessionId } };
   }, []);
-  /** Moves the pane's draft, held rows and queued rows, once the computer's identity is known. */
+  /** Moves the pane's draft and held rows, once the computer's identity is known. */
   const moveChatRows = useCallback(() => {
     const gateway = chatGatewayRef.current;
     const ownerId = gateway?.referenceOwnerId;
@@ -3454,18 +3453,13 @@ export const RemoteHostConnection: React.FC<{
           backendSessionId,
         },
       });
-      // Muted: a queued row must not be delivered halfway through the move.
-      followUpMuteRef.current += 1;
       referenceDrafts.move(paneOf(from), paneOf(to));
       referenceQueues.move(paneOf(from), paneOf(to));
-      referenceFollowUps.move(paneOf(from), paneOf(to));
-      followUpMuteRef.current -= 1;
       movedPanesRef.current.set(from, to);
       const shown = chatTargetRef.current?.target.backendSessionId;
       if (shown === from || shown === to) {
         setChatDraftText(referenceDrafts.read(paneOf(to)).text);
         setChatHeld([...referenceQueues.read(paneOf(to))]);
-        setChatQueued([...referenceFollowUps.read(paneOf(to))]);
       }
     }
   }, []);
@@ -5431,24 +5425,28 @@ export const RemoteHostConnection: React.FC<{
   const panelFetch = panelHostId ? phoneBots.fetchFor(panelHostId) : null;
   // Supervisor chat on the account's machines: the phone panel routes to the lease holder, or to a
   // reachable standby that queues the send.
-  const servingKey = JSON.stringify([phoneBots.scope, panelHostId, panelFetch !== null]);
   const phoneChat = useMemo<PhoneChatInputs | null>(
     () => supervisorFeedEnabled
-      ? { machines: phoneBots.chatMachines, holderMachineId: phoneBots.chatHolderId, fetchFor: phoneBots.fetchFor, bus: supervisorBus, botId: phoneBots.bot?.id ?? null, serving: { botId: phoneBots.chatBotId, key: servingKey } }
+      ? { machines: phoneBots.chatMachines, holderMachineId: phoneBots.chatHolderId, fetchFor: phoneBots.fetchFor, bus: supervisorBus, botId: phoneBots.bot?.id ?? null }
       : null,
-    [supervisorFeedEnabled, phoneBots.chatMachines, phoneBots.chatHolderId, phoneBots.fetchFor, supervisorBus, phoneBots.bot?.id, phoneBots.chatBotId, servingKey],
+    [supervisorFeedEnabled, phoneBots.chatMachines, phoneBots.chatHolderId, phoneBots.fetchFor, supervisorBus, phoneBots.bot?.id],
   );
   // A panel sessionRef's host part is that machine's own reference host id (`referenceHostId`
   // from /api/v1/capabilities), never its account machineId; until it answers, no ref resolves.
-  const [panelReferenceHost, setPanelReferenceHost] = useState<{ machineId: string; referenceHostId: string | null } | null>(null);
+  // The same document says whether its decision cards take a written reply.
+  const [panelReferenceHost, setPanelReferenceHost] = useState<{
+    machineId: string;
+    referenceHostId: string | null;
+    decisionReply: boolean;
+  } | null>(null);
   useEffect(() => {
     if (!supervisorFeedEnabled || !panelHostId || !panelFetch) {
       setPanelReferenceHost(null);
       return;
     }
     let cancelled = false;
-    void readReferenceHostId(panelFetch).then((referenceHostId) => {
-      if (!cancelled) setPanelReferenceHost({ machineId: panelHostId, referenceHostId });
+    void readPanelHost(panelFetch).then((host) => {
+      if (!cancelled) setPanelReferenceHost({ machineId: panelHostId, ...host });
     });
     return () => {
       cancelled = true;
@@ -5461,6 +5459,7 @@ export const RemoteHostConnection: React.FC<{
     bus: supervisorBus,
     enabled: supervisorFeedEnabled,
     scope: phoneBots.scope,
+    decisionReply: panelReferenceHost?.machineId === panelHostId && panelReferenceHost.decisionReply,
   });
   // Done / Snooze / Undo, inbox answers (sealed secrets included) and held-draft clears go to the
   // pinned panel host's team route through its authenticated request function; `mutation.failed`
@@ -5890,6 +5889,14 @@ export const RemoteHostConnection: React.FC<{
   const openPhoneSessionRef = useRef<(option: AccountWorktreeOption) => void>(() => {});
   const mobileNewChatRef = useRef<() => void>(() => undefined);
   const openPanelSessionRef = useRef<(sessionRef: string) => void>(() => {});
+  /* A pane the supervisor's computer opened for the owner (a continued History chat) opens once
+     its computer lists it. */
+  const openListedPaneRef = useRef<(sessionId: string) => boolean>(() => false);
+  usePaneToOpen(
+    accountDiscovery.accountOptions,
+    (sessionId) => openListedPaneRef.current(sessionId),
+    () => toast.info("The pane opened on its computer but is not in its list yet. Open it from that computer's sessions."),
+  );
   const phoneSessionLost = phoneHome && phoneNav.screen.kind === "session" && !token && !initialAccountTarget && phoneOpening === null;
   // A selection backed out of on the Session screen ("Back to Worktrees") leaves no session to
   // show, so the screen returns to the home it came from.
@@ -6146,21 +6153,18 @@ export const RemoteHostConnection: React.FC<{
   // Existing panes treat omitted activityState as idle; a freshly launched pane waits for an
   // explicit idle/done mark so its first message is never typed before the agent finishes starting.
   const chatIsRunning = chatActivity === "working" || chatPrompt !== null;
-  const hasLaunchQueuedMessage = chatQueued.some(
-    (row) => row.phase === "queued" && row.requireExplicitIdle === true,
-  );
-  const chatRequiresExplicitIdle =
-    (effectiveSessionId !== null && launchPendingSessionsRef.current.has(effectiveSessionId)) ||
-    hasLaunchQueuedMessage ||
-    (chatReferenceTarget !== null && referenceFollowUps.requiresExplicitIdle(chatReferenceTarget));
-  const chatObservedIdle = referenceChatObservedIdle({
-    tabPresent: activeObservedTab != null,
-    activity: chatActivity,
-    promptPresent: chatPrompt !== null,
-    promptKnown: chatPromptKnown,
-    requireExplicitIdle: chatRequiresExplicitIdle,
-  });
-  if (chatObservedIdle && effectiveSessionId !== null && launchPendingSessionsRef.current.has(effectiveSessionId)) {
+  // A freshly launched pane is settled once it is explicitly idle or done with no prompt open,
+  // or once it has started working or opened an interactive prompt.
+  const chatObservedIdle =
+    activeObservedTab != null &&
+    chatPrompt === null &&
+    chatPromptKnown &&
+    (chatActivity === "idle" || chatActivity === "done");
+  if (
+    effectiveSessionId !== null &&
+    launchPendingSessionsRef.current.has(effectiveSessionId) &&
+    (chatObservedIdle || chatActivity === "working" || chatPrompt !== null)
+  ) {
     launchPendingSessionsRef.current.delete(effectiveSessionId);
   }
   useEffect(() => {
@@ -6176,10 +6180,6 @@ export const RemoteHostConnection: React.FC<{
     }, 1_500);
     return () => clearInterval(timer);
   }, [activeTunnelConnection, chatObservedIdle, directLaunchPollNonce, token]);
-  const chatFollowUpQueue = chatPage?.composer?.followUp.queue === true;
-  const canDrainFollowUps = !paneLostAgent && (chatFollowUpQueue || hasLaunchQueuedMessage);
-  chatFollowUpIdleRef.current = chatObservedIdle;
-  chatFollowUpQueueRef.current = canDrainFollowUps;
   chatActivityRef.current = chatActivity;
   chatPromptRef.current = chatPrompt;
   chatPageRef.current = chatPage;
@@ -6192,22 +6192,100 @@ export const RemoteHostConnection: React.FC<{
   // web client has no native save dialog, so the save is a download of the same URL and the copy
   // is the async clipboard, which is what a browser can hand another app.
   const chatImageActions = useMemo(() => imageActionHandlers(), []);
-  const historyAnswerKey = followUpHistoryAnswerKey(chatPage?.turns);
-  const freshHistoryAnswerKey =
-    historyAnswerKey !== null && historyAnswerKey !== followUpIdleDeliveredTurnRef.current
-      ? historyAnswerKey
-      : null;
-  followUpIdleClockRef.current = advanceFollowUpIdleClock(
-    followUpIdleClockRef.current,
-    chatObservedIdle,
-    chatTargetKey,
-    freshHistoryAnswerKey,
-  );
-  const followUpIdleSeq = followUpIdleClockRef.current.seq;
-
   // Read through refs so a poll closure never runs against a pane it was not started for.
   const chatTargetRef = useRef<ReferenceTargetRef | null>(null);
   chatTargetRef.current = chatReferenceTarget;
+
+  const chatQueueCall = useCallback<SendQueueCall>(async (target, params, requestId) => {
+    const bearer = chatTokenRef.current;
+    if (!bearer) return { ok: false, code: "UNAUTHORIZED", message: CHAT_NO_SESSION_WARNING };
+    // A launch prompt names its agent itself: the pane may not be detected yet.
+    const sessionId = target.target.backendSessionId;
+    const agentType = launchAgentsRef.current.get(sessionId)
+      ?? (sessionId === chatSessionIdRef.current
+        ? chatAgentTypeRef.current
+        : modelRef.current.context.terminalTabs?.find((tab) => tab.sessionId === sessionId)?.agentType);
+    return postChatMutation(
+      chatBaseUrlRef.current,
+      target.target.backendSessionId,
+      bearer,
+      "queue",
+      {
+        requestId,
+        target: target.target,
+        ...(target.providerSessionId != null ? { providerSessionId: target.providerSessionId } : {}),
+        ...(agentType ? { registryId: canonicalReferenceRegistryId(agentType) } : {}),
+        params,
+      },
+      undefined,
+      chatTransportRef.current,
+    );
+  }, []);
+  const { rows: chatQueued, run: runChatQueue } = useSendQueue({
+    target: chatReferenceTarget,
+    call: chatQueueCall,
+    // Also outside the chat view and on an exited pane: an unknown or failed row must stay shown.
+    enabled: chatGateway?.capabilities.includes(SEND_QUEUE_CAPABILITY) === true,
+    pollMs: CHAT_QUEUE_POLL_MS,
+    onMigrationRefused: (_at, message) => setChatWarnings((prev) => withChatWarning(prev, message)),
+  });
+  // Every pane of this host with an on-device queue has it moved on connect, shown or not.
+  const chatMigrationTargets: ReferenceTargetRef[] =
+    chatGateway?.referenceOwnerId && chatGateway.daemonEpoch
+      ? legacyFollowUpTargets({
+          hostId: chatGateway.referenceHostId ?? REFERENCE_CHAT_DEFAULT_HOST_ID,
+          ownerId: chatGateway.referenceOwnerId,
+          epoch: chatGateway.daemonEpoch,
+        })
+      : [];
+  // Rows of the open pane move through the lane above; this covers all the others.
+  useLegacyFollowUpMigration({
+    targets: chatMigrationTargets,
+    call: chatQueueCall,
+    enabled: chatGateway?.capabilities.includes(SEND_QUEUE_CAPABILITY) === true,
+    onRefused: (message) => setChatWarnings((prev) => withChatWarning(prev, message)),
+  });
+  /** Runs one queue request and says why when the host refuses it. */
+  const requestChatQueue = useCallback(async (
+    target: ReferenceTargetRef,
+    params: SendQueueParams,
+    requestId?: string,
+  ) => {
+    const reply = await runChatQueue(target, params, requestId);
+    if (!reply.ok) {
+      const refusal =
+        reply.code === "FORBIDDEN"
+          ? CHAT_VIEW_ONLY_WARNING
+          : reply.message;
+      setChatWarnings((prev) => withChatWarning(prev, refusal));
+    }
+    return reply;
+  }, [runChatQueue]);
+  /** Queues a new chat's first message; the host types it once the agent is first idle. */
+  const deliverLaunchPrompt = useCallback((target: ReferenceTargetRef, agentType: HarnessId, text: string) => {
+    const keepInComposer = () => {
+      // No launch prompt is held in the host queue; unblock the composer so the person can send it.
+      launchPendingSessionsRef.current.delete(target.target.backendSessionId);
+      const current = referenceDrafts.read(target).text;
+      if (current.length === 0) referenceDrafts.set(target, text);
+      else if (!current.startsWith(text)) referenceDrafts.set(target, `${text}\n${current}`);
+      if (chatTargetRef.current && sameReferenceTarget(chatTargetRef.current, target)) {
+        setChatDraftText(referenceDrafts.read(target).text);
+      }
+    };
+    // A host without a queue still starts the chat; the person sends the first message.
+    if (chatGatewayRef.current?.capabilities.includes(SEND_QUEUE_CAPABILITY) !== true) {
+      keepInComposer();
+      setChatWarnings((prev) => withChatWarning(prev, SEND_QUEUE_UNSUPPORTED));
+      return;
+    }
+    launchAgentsRef.current.set(target.target.backendSessionId, agentType);
+    // Back in the composer only when the host certainly queued nothing: after an unknown
+    // outcome the message may be queued, and sending it again would type it twice.
+    void requestChatQueue(target, { action: "enqueue", text }).then((reply) => {
+      if (queuedNothing(reply)) keepInComposer();
+    });
+  }, [requestChatQueue]);
   const chatSessionIdRef = useRef<string | null>(null);
   chatSessionIdRef.current = effectiveSessionId;
   const chatBaseUrlRef = useRef(transportBaseUrl);
@@ -6689,15 +6767,11 @@ export const RemoteHostConnection: React.FC<{
     referenceQueues.refresh(chatReferenceTarget);
     setChatDraftText(referenceDrafts.read(chatReferenceTarget).text);
     setChatHeld([...referenceQueues.read(chatReferenceTarget)]);
-    referenceFollowUps.refresh(chatReferenceTarget);
-    const droppedFollowUps = referenceFollowUps.dropStale(chatReferenceTarget);
-    if (pendingLaunchDeliveryRef.current?.sessionId === chatReferenceTarget.target.backendSessionId) {
-      const pendingLaunch = pendingLaunchDeliveryRef.current;
+    const pendingLaunch = pendingLaunchDeliveryRef.current;
+    if (pendingLaunch?.sessionId === chatReferenceTarget.target.backendSessionId) {
       pendingLaunchDeliveryRef.current = null;
-      referenceFollowUps.admit(chatReferenceTarget, pendingLaunch.text, { requireExplicitIdle: true });
+      deliverLaunchPrompt(chatReferenceTarget, pendingLaunch.agentType, pendingLaunch.text);
     }
-    setChatQueued([...referenceFollowUps.read(chatReferenceTarget)]);
-    if (droppedFollowUps.length > 0) setChatComposerNotice(FOLLOW_UP_DROPPED_NOTICE);
     // Files the owning host still holds staged for this pane - an upload whose response was lost
     // to an abort, or a reload - come back into the lane, so they can be seen and released
     // instead of holding the per-turn slots until the host's TTL.
@@ -7228,27 +7302,18 @@ export const RemoteHostConnection: React.FC<{
    * assistant turn — and a send that was not accepted puts the text back in the box.
    */
   const sendChatMessage = useCallback(
-    async (rawText: string, heldId?: string, followUp?: { id: string; requestId: string }, fromBox = true): Promise<boolean> => {
+    async (rawText: string, heldId?: string, fromBox = true): Promise<boolean> => {
       const target = chatTargetRef.current;
       const sessionId = chatSessionIdRef.current;
       const bearer = chatTokenRef.current;
       const text = rawText.trim();
-      const releaseFollowUpLock = (): void => {
-        if (followUp === undefined || !target) return;
-        if (referenceDrafts.read(target).sending) referenceDrafts.end(target);
-      };
-      if (!text) {
-        releaseFollowUpLock();
-        return false;
-      }
+      if (!text) return false;
       if (sessionId) unusedLaunchedChatsRef.current.delete(sessionId);
       if (!target || !sessionId || !bearer) {
-        releaseFollowUpLock();
         setChatWarnings((prev) => withChatWarning(prev, CHAT_NO_SESSION_WARNING));
         return false;
       }
       if (text.length > REFERENCE_SUBMIT_MAX_CHARS) {
-        releaseFollowUpLock();
         setChatWarnings((prev) => withChatWarning(prev, CHAT_SUBMIT_TOO_LONG_WARNING));
         return false;
       }
@@ -7261,8 +7326,8 @@ export const RemoteHostConnection: React.FC<{
         if (heldId === undefined || !chatHeldSendingRef.current.delete(heldId)) return;
         setChatHeldSendingIds([...chatHeldSendingRef.current]);
       };
-      // One id for the echo and the POST. A queued follow-up reuses the id its begin allocated.
-      const requestId = followUp?.requestId ?? newChatRequestId();
+      // One id for the echo and the POST.
+      const requestId = newChatRequestId();
       setChatControlNotice((prev) => (prev?.status === "applied" ? null : prev));
       const pending: MobileChatMessageProps = {
         id: `pending-${requestId}`,
@@ -7369,7 +7434,7 @@ export const RemoteHostConnection: React.FC<{
                 warning !== CHAT_SEND_FAILED_WARNING &&
                 warning !== CHAT_NO_AGENT &&
                 warning !== CHAT_OUTCOME_UNKNOWN_WARNING &&
-                warning !== CHAT_QUEUE_BUSY_WARNING &&
+                warning !== SEND_QUEUE_UNSUPPORTED &&
                 warning !== CHAT_VIEW_ONLY_WARNING &&
                 warning !== CHAT_ROW_SEND_FAILED_WARNING &&
                 warning !== CHAT_ROW_NO_AGENT_WARNING &&
@@ -7379,18 +7444,12 @@ export const RemoteHostConnection: React.FC<{
           );
         }
         if (heldId === undefined) {
-          if (followUp !== undefined) {
-            referenceFollowUps.complete(home, followUp.id);
-            referenceDrafts.end(home);
-            if (stillCurrent) setChatQueued([...referenceFollowUps.read(home)]);
-          } else {
           // the acknowledgement settles the SENT PREFIX only: an edit made while it was in
           // flight survives, and so does everything typed after it. Text that never was in the
           // box has no prefix there to clear.
           if (fromBox) referenceDrafts.settle(home, text);
           referenceDrafts.end(home, text);
           if (stillCurrent) setChatDraftText(referenceDrafts.read(home).text);
-          }
         } else {
           referenceQueues.remove(home, heldId);
           endHeldSend();
@@ -7406,31 +7465,8 @@ export const RemoteHostConnection: React.FC<{
       const restoreUnsentDraft = (): void =>
         referenceDrafts.set(home, (current) => (current.length === 0 ? text : `${text}\n${current}`));
       // Unknown stays held on the durable draft: do not end it, or a later begin would mint a
-      // new operation. A settled rejection ends so an explicit retry can. A queued follow-up
-      // holds its own row instead, so a later idle observation cannot post it again.
-      if (unknown && heldId === undefined && followUp === undefined) referenceDrafts.holdUnknown(home);
-      if (followUp !== undefined) {
-        if (unknown) referenceFollowUps.holdUnknown(home, followUp.id);
-        else referenceFollowUps.complete(home, followUp.id);
-        referenceDrafts.end(home);
-        // The row is gone, so its own pane's draft takes the text back, also when another pane is on screen.
-        if (!unknown) restoreUnsentDraft();
-        if (stillCurrent) {
-          setChatQueued([...referenceFollowUps.read(home)]);
-          setChatMessages((prev) => prev.filter((message) => message.id !== pending.id));
-          if (!unknown) setChatDraftText(referenceDrafts.read(home).text);
-          const refusal = unknown
-            ? "A queued message may have reached the session, but your computer didn't confirm it. It will not be sent again on its own."
-            : outcome.code === "FORBIDDEN"
-              ? CHAT_VIEW_ONLY_WARNING
-              : chatRefusedWithoutAgent(outcome)
-                ? CHAT_NO_AGENT
-                : CHAT_SEND_FAILED_WARNING;
-          setChatComposerNotice(refusal);
-          setChatWarnings((prev) => withChatWarning(prev.filter((warning) => warning !== CHAT_QUEUE_BUSY_WARNING), refusal));
-        }
-        return false;
-      }
+      // new operation. A settled rejection ends so an explicit retry can.
+      if (unknown && heldId === undefined) referenceDrafts.holdUnknown(home);
       if (!stillCurrent) {
         endHeldSend();
         if (heldId === undefined) {
@@ -7460,10 +7496,7 @@ export const RemoteHostConnection: React.FC<{
         // Unknown too: the row waits for the person to send it again or remove it.
         endHeldSend();
       }
-      // The send that held the queued rows is over, unless its outcome is still open.
-      setChatWarnings((prev) =>
-        withChatWarning(unknown ? prev : prev.filter((warning) => warning !== CHAT_QUEUE_BUSY_WARNING), refusal),
-      );
+      setChatWarnings((prev) => withChatWarning(prev, refusal));
       return false;
     },
     [chatTargetIsCurrent, paneHome, releaseStagedChatFiles],
@@ -7750,7 +7783,7 @@ export const RemoteHostConnection: React.FC<{
     if (!target) return;
     referenceDrafts.end(target);
     setChatComposerNotice(null);
-    setChatWarnings((prev) => prev.filter((warning) => warning !== CHAT_OUTCOME_UNKNOWN_WARNING && warning !== CHAT_QUEUE_BUSY_WARNING));
+    setChatWarnings((prev) => prev.filter((warning) => warning !== CHAT_OUTCOME_UNKNOWN_WARNING));
   }, []);
 
   /** Hold a message the prompt's menu cannot take, for the user to send later. */
@@ -7880,25 +7913,55 @@ export const RemoteHostConnection: React.FC<{
         setChatHeld([...referenceQueues.read(target)]);
         setChatComposerNotice(null);
       }
-      void sendChatMessage(text, undefined, undefined, fromBox);
+      void sendChatMessage(text, undefined, fromBox);
       return true;
     },
     [answerChatPrompt, chatPrompt, chatScreenRevision, chatTargetIsCurrent, holdChatMessage, paneHome, sendChatMessage],
   );
-  sendChatMessageRef.current = sendChatMessage;
-
+  /** The ids of messages whose enqueue was not confirmed, so queuing one again cannot double it. */
+  const pendingEnqueues = useRef(new Map<string, string>());
   const queueChatFollowUp = useCallback((text: string): boolean => {
     const target = chatTargetRef.current;
     const trimmed = text.trim();
     if (!target || !trimmed) return false;
     if (chatPageRef.current?.composer?.followUp.queue !== true) return false;
     if (chatActivityRef.current !== "working" || chatPromptRef.current !== null) return false;
-    referenceFollowUps.admit(target, trimmed);
-    referenceDrafts.set(target, "");
-    setChatDraftText("");
-    setChatQueued([...referenceFollowUps.read(target)]);
-    return true;
-  }, []);
+    if (trimmed.length > REFERENCE_SUBMIT_MAX_CHARS) {
+      setChatWarnings((prev) => withChatWarning(prev, CHAT_SUBMIT_TOO_LONG_WARNING));
+      return false;
+    }
+    if (chatGatewayRef.current?.capabilities.includes(SEND_QUEUE_CAPABILITY) !== true) {
+      setChatWarnings((prev) => withChatWarning(prev, SEND_QUEUE_UNSUPPORTED));
+      return false;
+    }
+    if (!referenceDrafts.begin(target, trimmed)) return false;
+    const pending = pendingEnqueue(pendingEnqueues.current, referenceTargetKey(target), trimmed);
+    void requestChatQueue(target, { action: "enqueue", text: trimmed }, pending.id).then((reply) => {
+      // The text leaves the composer only once the host holds the row.
+      if (reply.ok) {
+        pending.settle();
+        const settled = referenceDrafts.settle(target, trimmed);
+        if (chatTargetIsCurrent(target)) {
+          const mentioned = (entry: ReferenceFileReceipt) => trimmed.includes(entry.mentionText.trimEnd());
+          chatStagedFilesRef.current = chatStagedFilesRef.current.filter((entry) => !mentioned(entry));
+          setChatStagedFiles((prev) => prev.filter((entry) => !mentioned(entry)));
+          setChatDraftText(settled.text);
+        }
+        referenceDrafts.end(target, trimmed);
+        return;
+      }
+      if (queuedNothing(reply)) {
+        pending.settle();
+        referenceDrafts.end(target, trimmed);
+        return;
+      }
+      // Ambiguous enqueue (e.g. OPERATION_OUTCOME_UNKNOWN): keep the draft held so a follow-up
+      // send cannot mint a fresh requestId and deliver the same message twice.
+      referenceDrafts.holdUnknown(target);
+      if (chatTargetIsCurrent(target)) setChatDraftText(referenceDrafts.read(target).text);
+    });
+    return false;
+  }, [chatTargetIsCurrent, requestChatQueue]);
 
   const steerChatMessage = useCallback((text: string): boolean => {
     if (chatPageRef.current?.composer?.followUp.steer !== true) return false;
@@ -7906,42 +7969,24 @@ export const RemoteHostConnection: React.FC<{
     return handleChatComposerSend(text);
   }, [handleChatComposerSend]);
 
-  const cancelChatFollowUp = useCallback((id: string) => {
+  const actOnChatQueued = useCallback((params: SendQueueParams) => {
     const target = chatTargetRef.current;
-    if (!target) return;
-    if (!referenceFollowUps.cancel(target, id)) return;
-    setChatQueued([...referenceFollowUps.read(target)]);
-  }, []);
-
+    if (target) void requestChatQueue(target, params);
+  }, [requestChatQueue]);
+  const cancelChatFollowUp = useCallback((id: string) => actOnChatQueued({ action: "remove", id }), [actOnChatQueued]);
   const editChatQueued = useCallback((id: string, text: string) => {
-    const target = chatTargetRef.current;
     const trimmed = text.trim();
-    if (!target || !trimmed) return;
-    if (!referenceFollowUps.edit(target, id, trimmed)) return;
-    setChatQueued([...referenceFollowUps.read(target)]);
-  }, []);
-
+    if (trimmed) actOnChatQueued({ action: "edit", id, text: trimmed });
+  }, [actOnChatQueued]);
+  const retryChatQueued = useCallback((id: string) => actOnChatQueued({ action: "retry", id }), [actOnChatQueued]);
   const sendChatQueuedNow = useCallback((id: string) => {
-    const target = chatTargetRef.current;
-    if (!target) return;
-    const row = referenceFollowUps.read(target).find((item) => item.id === id);
-    if (row?.phase !== "queued") return;
     // Queued text was not written for the open question, so it never answers one.
     if (chatPromptRef.current !== null) {
       setChatWarnings((prev) => withChatWarning(prev, CHAT_HELD_WARNING));
       return;
     }
-    // The composer shows these states on its own button; the queue row has nothing to show them.
-    if (referenceDrafts.read(target).sending || referenceDrafts.isUnknownHeld(target)) {
-      setChatWarnings((prev) => withChatWarning(prev, CHAT_QUEUE_BUSY_WARNING));
-      return;
-    }
-    // Send first: a refused send keeps the row and its place. An accepted one holds the draft
-    // lock, so the drain cannot deliver the row before it is cancelled here.
-    if (!handleChatComposerSend(row.text, false)) return;
-    referenceFollowUps.cancel(target, id);
-    setChatQueued([...referenceFollowUps.read(target)]);
-  }, [handleChatComposerSend]);
+    actOnChatQueued({ action: "sendNow", id });
+  }, [actOnChatQueued]);
 
   const [chatLaunchingAgent, setChatLaunchingAgent] = useState<HarnessId | null>(null);
   const [chatLaunchFailure, setChatLaunchFailure] = useState<{
@@ -8026,7 +8071,8 @@ export const RemoteHostConnection: React.FC<{
     if (!selectedSessionEntry.running) return selectedSessionRestoring ? "starting" : "ended";
     if (paneLostAgent) return "noAgent";
     // The first message still waits for the agent; a second one must not overtake it.
-    return hasLaunchQueuedMessage && !chatObservedIdle && chatActivity !== "working" && chatPrompt === null
+    return effectiveSessionId !== null && launchPendingSessionsRef.current.has(effectiveSessionId)
+      && !chatObservedIdle && chatActivity !== "working" && chatPrompt === null
       ? "starting"
       : null;
   })();
@@ -8094,81 +8140,6 @@ export const RemoteHostConnection: React.FC<{
     }
     return ids.length > 0 ? ids : undefined;
   }, [chatGateway?.installedAgents, runningChatHarnessId]);
-
-  useEffect(() => referenceFollowUps.subscribe(() => {
-    const target = chatTargetRef.current;
-    if (!target) return;
-    setChatQueued([...referenceFollowUps.read(target)]);
-  }), []);
-
-  useEffect(() => {
-    const target = chatReferenceTarget;
-    if (!target || !chatObservedIdle || !canDrainFollowUps) return;
-    const observation = followUpIdleSeq;
-    let stopped = false;
-    const drain = async () => {
-      if (followUpDrainRef.current) {
-        followUpDrainAgainRef.current = true;
-        return;
-      }
-      followUpDrainRef.current = true;
-      try {
-        while (!stopped && chatTargetIsCurrent(target) && chatFollowUpIdleRef.current && chatFollowUpQueueRef.current) {
-          const observedAt = followUpIdleClockRef.current.seq;
-          if (observedAt < observation) break;
-          if (!followUpIdleMayDeliver(observedAt, followUpIdleConsumedRef.current, chatFollowUpIdleRef.current)) break;
-          if (referenceFollowUps.heldUnknown(target) || referenceDrafts.isUnknownHeld(target)) break;
-          followUpMuteRef.current += 1;
-          const locked = referenceDrafts.begin(target);
-          followUpMuteRef.current -= 1;
-          if (!locked) break;
-          followUpMuteRef.current += 1;
-          const item = referenceFollowUps.beginDelivery(target, newChatRequestId);
-          followUpMuteRef.current -= 1;
-          if (!item?.requestId) {
-            followUpMuteRef.current += 1;
-            referenceDrafts.end(target);
-            followUpMuteRef.current -= 1;
-            break;
-          }
-          const send = sendChatMessageRef.current;
-          const turns = chatPageRef.current?.turns;
-          const deliveredTurnKey = followUpNewestTurnKey(turns?.[turns.length - 1] ?? null);
-          const ok = send === null
-            ? false
-            : await send(item.text, undefined, { id: item.id, requestId: item.requestId });
-          if (referenceDrafts.read(target).sending) referenceDrafts.end(target);
-          // Any attempted send consumes this observation. A settled rejection returns its row to
-          // the draft, and the next row must not overtake it on the same observation.
-          followUpIdleConsumedRef.current = Math.max(followUpIdleConsumedRef.current, observedAt);
-          if (ok) followUpIdleDeliveredTurnRef.current = deliveredTurnKey;
-          // One row per idle observation. A later row waits for a newer observation than this delivery.
-          break;
-        }
-      } finally {
-        followUpDrainRef.current = false;
-        if (followUpDrainAgainRef.current && !stopped) {
-          followUpDrainAgainRef.current = false;
-          void drain();
-        }
-      }
-    };
-    const kick = () => {
-      if (stopped || followUpMuteRef.current > 0) return;
-      void drain();
-    };
-    kick();
-    const stopDraft = referenceDrafts.subscribe(() => {
-      if (referenceDrafts.read(target).sending) return;
-      kick();
-    });
-    const stopQueue = referenceFollowUps.subscribe(kick);
-    return () => {
-      stopped = true;
-      stopDraft();
-      stopQueue();
-    };
-  }, [canDrainFollowUps, chatObservedIdle, chatReferenceTarget, chatTargetIsCurrent, followUpIdleSeq]);
 
   const payloadCapable = chatGateway?.capabilities.includes(REFERENCE_PAYLOAD_V1) === true;
   const imageCapable = chatGateway?.capabilities.includes(REFERENCE_IMAGE_V1) === true;
@@ -8550,12 +8521,13 @@ export const RemoteHostConnection: React.FC<{
           if (toMessageBox) chatComposerRef.current?.focus();
         }}
         onTypedAnswerDone={() => setChatTypedAnswer(null)}
+        onOpenTerminal={() => setViewMode("terminal")}
         /* Lane G6 parity with DesktopChatPane: the card keys its answer set by this pane's own
            target, and stages through the owning host's files route. */
         {...answerAttachSeam(attachChatAnswerFiles, chatTargetKey)}
       />
     );
-  }, [answerChatPrompt, attachChatAnswerFiles, chatPrompt, chatPromptError, chatScreenRevision, chatTargetKey, chatTypedAnswer]);
+  }, [answerChatPrompt, attachChatAnswerFiles, chatPrompt, chatPromptError, chatScreenRevision, chatTargetKey, chatTypedAnswer, setViewMode]);
 
   // The pane's requests resolved: the answer sets staged under it belong to a question the thread
   // has moved past, so they are pruned rather than kept for a card that will not return.
@@ -9090,7 +9062,7 @@ export const RemoteHostConnection: React.FC<{
   );
   // A chat push opens its thread in the chat panel of whichever surface is in use.
   const chatThreadId = decisionFocus.focus?.panel === "chat" ? (decisionFocus.focus.threadId ?? null) : null;
-  const supervisorSettings = panelFetch ? <PhoneSupervisorSettings key={servingKey} fetchLike={panelFetch} /> : null;
+  const supervisorSettings = panelFetch ? <PhoneSupervisorSettings key={JSON.stringify([phoneBots.scope, panelHostId])} fetchLike={panelFetch} /> : null;
   const panelBody = (
     <WidePanel
       // Keyed by the shown bot: nothing typed or read for another one survives a switch.
@@ -9952,10 +9924,13 @@ export const RemoteHostConnection: React.FC<{
       startup,
       requestId,
       onCreatedSession: (created) => {
-        launchPendingSessionsRef.current.add(created.sessionId);
-        if (trimmedPrompt === null) unusedLaunchedChatsRef.current.add(created.sessionId);
+        if (trimmedPrompt !== null) {
+          launchPendingSessionsRef.current.add(created.sessionId);
+          setDirectLaunchPollNonce((nonce) => nonce + 1);
+        } else {
+          unusedLaunchedChatsRef.current.add(created.sessionId);
+        }
         replacementReady = true;
-        setDirectLaunchPollNonce((n) => n + 1);
         if (created.daemonEpoch) {
           sessionEpochsRef.current.set(created.sessionId, created.daemonEpoch);
           setSessionEpochs((prev) =>
@@ -9979,7 +9954,9 @@ export const RemoteHostConnection: React.FC<{
         if (trimmedPrompt !== null) {
           const gw = chatGatewayRef.current;
           const resolvedEpoch = created.daemonEpoch ?? gw?.daemonEpoch ?? null;
-          if (gw?.referenceOwnerId && resolvedEpoch && !routingToAccountTarget) {
+          // Without a queue the message goes to the composer, after the lane has switched panes.
+          const queues = gw?.capabilities.includes(SEND_QUEUE_CAPABILITY) === true;
+          if (queues && gw?.referenceOwnerId && resolvedEpoch && !routingToAccountTarget) {
             const newTarget: ReferenceTargetRef = {
               target: {
                 hostId: gw.referenceHostId ?? REFERENCE_CHAT_DEFAULT_HOST_ID,
@@ -9988,10 +9965,10 @@ export const RemoteHostConnection: React.FC<{
                 backendSessionId: created.sessionId,
               },
             };
-            referenceFollowUps.admit(newTarget, trimmedPrompt, { requireExplicitIdle: true });
             pendingLaunchDeliveryRef.current = null;
+            deliverLaunchPrompt(newTarget, agentType, trimmedPrompt);
           } else {
-            pendingLaunchDeliveryRef.current = { sessionId: created.sessionId, text: trimmedPrompt };
+            pendingLaunchDeliveryRef.current = { sessionId: created.sessionId, agentType, text: trimmedPrompt };
           }
           if (previousTarget !== null) referenceDrafts.set(previousTarget, "");
           setChatDraftText("");
@@ -10178,6 +10155,13 @@ export const RemoteHostConnection: React.FC<{
     else void selectAccountOption(option);
   };
   openPanelSessionRef.current = openPanelSession;
+  openListedPaneRef.current = (sessionId) => {
+    const option = accountDiscovery.accountOptions.find((candidate) => candidate.sessionId === sessionId && !candidate.unavailable);
+    if (!option) return false;
+    if (phoneHome) openPhoneSession(option);
+    else void selectAccountOption(option);
+    return true;
+  };
   const activeSupervisorSnapshot = phoneHome && activeMachineId
     ? phoneSupervisor.machines.find((machine) => machine.machineId === activeMachineId)?.snapshot ?? null
     : null;
@@ -10432,6 +10416,7 @@ export const RemoteHostConnection: React.FC<{
     <SessionMuteContext.Provider value={sessionMute}>
     <div className="flex h-[100dvh] min-h-0 min-w-0 flex-col overflow-hidden remote-app-root bg-background text-foreground" style={visualViewportBox ? { position: "fixed", insetInline: 0, top: visualViewportBox.top, height: visualViewportBox.height } : undefined}>
       <Toaster />
+      <StopSupervisorDialog />
       {dueSendPrompt(localMailShown, pairedMail?.takesSchedules ? pairedMail : null)}
       {showPhoneHome ? (
         <PhoneHomeView
@@ -10988,7 +10973,7 @@ export const RemoteHostConnection: React.FC<{
                   <button
                     type="button"
                     data-testid="composer-harness-trigger"
-                    aria-label={`Model and reasoning (${[activeHarness.label, runningModelName].filter(Boolean).join(", ")})`}
+                    aria-label={`${tr("Model and reasoning", "모델과 추론")} (${[activeHarness.label, runningModelName].filter(Boolean).join(", ")})`}
                     title={`${activeHarness.label} · ${runningModelName ?? effortLabel}`}
                     onClick={openModelSheet}
                     className="inline-flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
@@ -11094,9 +11079,18 @@ export const RemoteHostConnection: React.FC<{
                   setChatRefused(refused ? { sessionId: effectiveSessionId, keptInRow: true } : null);
                   if (!refused) sendChatQueuedNow(id);
                 }}
+                onRetryQueued={retryChatQueued}
                 onInterruptQueued={() => void stopChatExecution()}
-                onQueueMessage={queueChatFollowUp}
-                onSteerMessage={steerChatMessage}
+                onQueueMessage={(text) => {
+                  const refused = chatPaneBlock === "noAgent" || chatPaneBlock === "ended";
+                  setChatRefused(refused ? { sessionId: effectiveSessionId, keptInRow: false } : null);
+                  return refused ? false : queueChatFollowUp(text);
+                }}
+                onSteerMessage={(text) => {
+                  const refused = chatPaneBlock === "noAgent" || chatPaneBlock === "ended";
+                  setChatRefused(refused ? { sessionId: effectiveSessionId, keptInRow: false } : null);
+                  return refused ? false : steerChatMessage(text);
+                }}
                 onEditHeld={editChatHeld}
                 onSendHeld={(id) => {
                   if (chatHeldSendingRef.current.has(id)) return;
@@ -11461,11 +11455,11 @@ export const RemoteHostConnection: React.FC<{
               } else if (runningChatHarnessId && runningChatHarnessId !== nextHarness && !replaceableChat) {
                 // The open chat keeps its agent, so without a word the choice would look ignored.
                 const agentLabel = getChatAgentLaunchCapabilities(nextHarness)?.label ?? nextHarness;
-                toast(`Your next chat uses ${agentLabel}`, {
+                toast(tr(`Your next chat uses ${agentLabel}`, `다음 대화는 ${agentLabel}을(를) 사용합니다`), {
                   id: "next-chat-agent",
-                  description: "This chat keeps its agent.",
+                  description: tr("This chat keeps its agent.", "이 대화는 지금 에이전트를 그대로 씁니다."),
                   ...(hostSupportsAgentLaunch
-                    ? { action: { label: "New chat", onClick: () => mobileNewChatRef.current() } }
+                    ? { action: { label: tr("New chat", "새 대화"), onClick: () => mobileNewChatRef.current() } }
                     : {}),
                 });
               }

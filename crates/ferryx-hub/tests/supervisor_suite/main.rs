@@ -34,6 +34,7 @@ mod lifecycle;
 mod memory;
 mod memory_import;
 mod paired_lane;
+mod pane_dispatch;
 mod receipts;
 mod recovery;
 mod request;

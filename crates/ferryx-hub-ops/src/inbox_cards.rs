@@ -416,7 +416,8 @@ async fn matching_precedent(
 /// Queues the card through the report gate (mute/digest/duplicate rules apply; a deferred
 /// digest card keeps its buttons) and records on the proposal, in the same transaction, that
 /// its card reached the gate. Nothing is recorded when the transaction fails, so
-/// [`present_ready`] retries it.
+/// [`present_ready`] retries it. The buttons go only to the owner's DM: a shared `channel`
+/// gets a pointer to the app or the DM, and the proposal stays open in the app.
 pub async fn post_slack(
     pool: &SqlitePool,
     channel: &str,
@@ -432,18 +433,37 @@ pub async fn post_slack(
         None::<String>,
         "inbox",
     );
-    let text = format!("{}\n{}", report.body, ask.reason);
-    let blocks = approval::card_blocks(ask.proposal_id, &ask.command, &text, ask.allow_always);
+    let card = format!("{}\n{}", report.body, ask.reason);
     let mut tx = pool.begin_write().await?;
-    let (decision, outbox) = crate::report_gate::queue_card_in(
-        &mut tx,
-        &session.storage_key(),
-        report,
-        stale,
-        &text,
-        &blocks,
-    )
-    .await?;
+    let (text, (decision, outbox)) = if owner_dm(channel) {
+        let blocks = approval::card_blocks(ask.proposal_id, &ask.command, &card, ask.allow_always);
+        let queued = crate::report_gate::queue_card_in(
+            &mut tx,
+            &session.storage_key(),
+            report,
+            stale,
+            &card,
+            &blocks,
+        )
+        .await?;
+        (card, queued)
+    } else {
+        let pointer = format!(
+            "{}\n{}",
+            report.body,
+            crate::chat::notice::answer_in_app_or_dm()
+        );
+        let queued = crate::report_gate::queue_delivery_in(
+            &mut tx,
+            &session.storage_key(),
+            report,
+            stale,
+            &pointer,
+            None,
+        )
+        .await?;
+        (pointer, queued)
+    };
     let receipt = match outbox {
         Some(id) => format!("outbox:{id}"),
         None => format!("gate:{}", decision.as_str()),
@@ -460,6 +480,12 @@ pub async fn post_slack(
         crate::owner_alert::post_queued(pool, id, &session.storage_key(), &text).await?;
     }
     Ok(decision)
+}
+
+/// Whether the Slack conversation `channel` is the owner's alone: a direct message (`D...`), or
+/// a user id, which Slack posts to as that user's DM.
+fn owner_dm(channel: &str) -> bool {
+    channel.starts_with(['D', 'U', 'W'])
 }
 
 #[cfg(test)]

@@ -147,6 +147,34 @@ interface Harness {
   readonly whenCalled: (fragment: string, timeoutMs?: number, method?: string) => Promise<HarnessCall>;
 }
 
+interface HostRow { id: string; text: string; state: "queued" | "unknown" }
+
+/** The host's send queue, as `POST /reference-chat/{id}/queue` answers it. */
+function hostQueue(initial: HostRow[] = []) {
+  let rows = [...initial];
+  return {
+    rows: () => rows,
+    reply(body: unknown): Response {
+      const { requestId, params } = body as { requestId: string; params: { action: string; id?: string; text?: string } };
+      if (params.action === "enqueue") rows = [...rows, { id: requestId, text: params.text!, state: "queued" }];
+      if (params.action === "edit") rows = rows.map((row) => (row.id === params.id ? { ...row, text: params.text! } : row));
+      if (params.action === "remove") rows = rows.filter((row) => row.id !== params.id);
+      if (params.action === "retry") {
+        rows = rows.map((row) => (row.id === params.id ? { id: requestId, text: row.text, state: "queued" } : row));
+      }
+      return jsonResponse({ ok: true, data: { rows }, requestId });
+    },
+  };
+}
+
+/** Every queue request of one kind, in order. */
+function queuePosts(calls: readonly HarnessCall[], action: string) {
+  return calls
+    .filter((call) => call.url.includes("/queue"))
+    .map((call) => call.body as { requestId: string; providerSessionId?: string; registryId?: string; params: { action: string; id?: string; text?: string; unconfirmed?: boolean } })
+    .filter((body) => body.params.action === action);
+}
+
 function installFetch(options: {
   page?: (registryId: string) => unknown;
   prompt?: () => unknown;
@@ -201,6 +229,7 @@ function installFetch(options: {
       waiters.push({ fragment, method, resolve, timer });
     });
   };
+  const queue = hostQueue();
   const impl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input);
     const method = (init?.method ?? "GET").toUpperCase();
@@ -255,6 +284,7 @@ function installFetch(options: {
     if (url.includes("/reference-chat/") && url.includes("/submit")) {
       return jsonResponse((options.submit ?? (() => ({ ok: true, data: { receipt: { requestId: "r1", target: {}, stage: "accepted" } }, requestId: "r1" })))());
     }
+    if (url.includes("/reference-chat/") && url.includes("/queue")) return queue.reply(parsed);
     if (url.includes("/reference-chat/") && url.includes("/stop")) {
       return jsonResponse((options.stop ?? (() => ({ ok: true, data: { receipt: { requestId: "r2", target: {}, stage: "accepted" } }, requestId: "r2" })))());
     }
@@ -4258,561 +4288,147 @@ describe("reference chat lane review fixes", () => {
     expect(screen.getByTestId("stop-button")).toBeInTheDocument();
   });
 
-  it("T10: queued rows deliver once, in order, when the target is idle", async () => {
-    const posted: HarnessCall[] = [];
-    let activity = "idle";
-    const first = deferred<HarnessCall>();
-    const second = deferred<HarnessCall>();
-    seedFollowUps([
-      { id: "q1", text: "first", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-      { id: "q2", text: "second", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-    ]);
-    installLane((call) => {
+  /** A lane on a host that keeps a send queue. */
+  function installQueueLane(activity: string, queue: ReturnType<typeof hostQueue>, route: LaneRoute = () => undefined) {
+    return installLane((call) => {
+      if (call.url.includes("/api/v1/capabilities")) {
+        return jsonResponse({
+          apiVersion: 1,
+          machineId: "mach-1",
+          daemonEpoch: DAEMON_EPOCH,
+          referenceOwnerId: REFERENCE_OWNER_ID,
+          capabilities: ["sendQueueV1"],
+        });
+      }
+      const routed = route(call);
+      if (routed) return routed;
       if (call.url.includes("/workspace/state")) return jsonResponse(workingState(activity));
       if (call.url.includes("/history") && call.url.includes(SESSION_ID)) {
         return jsonResponse(nativePage({ composer: followUpComposer(true, false) }));
       }
-      if (call.url.includes("/submit")) {
-        posted.push(call);
-        if (posted.length === 1) first.resolve(call);
-        if (posted.length === 2) second.resolve(call);
-        return okSubmit();
-      }
+      if (call.url.includes("/queue")) return queue.reply(call.body);
       return undefined;
-    });
-    render(<RemoteApp />);
-    await first.promise;
-    await drainSettledResponses();
-    // The post-send observation is still the idle read that admitted q1. q2 must not ride it.
-    expect(posted).toHaveLength(1);
-    expect((posted[0]?.body as { params: { text: string } }).params.text).toBe("first");
-
-    await waitFor(() => {
-      expect(StubWebSocket.instances.some((socket) => socket.url.includes("/events") && socket.onmessage)).toBe(true);
-    });
-    const publishActivity = async (next: string) => {
-      activity = next;
-      await act(async () => {
-        for (const socket of StubWebSocket.instances) {
-          if (!socket.url.includes("/events") || !socket.onmessage) continue;
-          socket.onmessage({
-            data: JSON.stringify({
-              event: "remote_active_selection_changed",
-              payload: { workspaceId: "ferryx", worktreeSlug: "main", tabId: "tab-main" },
-            }),
-          } as MessageEvent);
-        }
-      });
-    };
-
-    await publishActivity("waiting");
-    expect(await screen.findByText("Needs approval")).toBeInTheDocument();
-    await drainSettledResponses();
-    expect(posted).toHaveLength(1);
-
-    await publishActivity("working");
-    expect(await screen.findByText("Working")).toBeInTheDocument();
-    await drainSettledResponses();
-    expect(posted).toHaveLength(1);
-
-    await publishActivity("idle");
-    await second.promise;
-    const bodies = posted.map((call) => (call.body as { requestId: string; params: { text: string } }));
-    expect(bodies.map((body) => body.params.text)).toEqual(["first", "second"]);
-    expect(new Set(bodies.map((body) => body.requestId)).size).toBe(2);
-    await drainSettledResponses();
-    expect(posted).toHaveLength(2);
-  });
-
-  it("T10: a waiting pane holds the queue", async () => {
-    const calls = installLane((call) => {
-      if (call.url.includes("/workspace/state")) return jsonResponse(workingState("waiting"));
-      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) {
-        return jsonResponse(nativePage({ composer: followUpComposer(true, false) }));
-      }
-      return undefined;
-    });
-    seedFollowUps([
-      { id: "q1", text: "held while waiting", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-    ]);
-    render(<RemoteApp />);
-    expect(await screen.findByText("Needs approval")).toBeInTheDocument();
-    await laneReady();
-    await drainSettledResponses();
-    expect(calls.some((call) => call.url.includes("/submit"))).toBe(false);
-    expect(screen.getByTestId("queued-follow-up-q1")).toHaveTextContent("held while waiting");
-  });
-
-  async function republishHistory(): Promise<void> {
-    await act(async () => {
-      document.dispatchEvent(new Event("visibilitychange"));
     });
   }
 
-  it("T10: a closed assistant tail releases the next row while activity stays idle", async () => {
-    const posted: HarnessCall[] = [];
-    const first = deferred<HarnessCall>();
-    const second = deferred<HarnessCall>();
-    let history = nativePage({ composer: followUpComposer(true, false) });
-    seedFollowUps([
-      { id: "q1", text: "first", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-      { id: "q2", text: "second", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-    ]);
-    installLane((call) => {
-      if (call.url.includes("/workspace/state")) return jsonResponse(workingState("idle"));
-      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) return jsonResponse(history);
-      if (call.url.includes("/submit")) {
-        posted.push(call);
-        if (posted.length === 1) first.resolve(call);
-        if (posted.length === 2) second.resolve(call);
-        return okSubmit();
-      }
-      return undefined;
-    });
-    render(<RemoteApp />);
-    await first.promise;
-    await drainSettledResponses();
-    expect(posted).toHaveLength(1);
-
-    history = nativePage({
-      composer: followUpComposer(true, false),
-      turns: [
-        { id: "u-q1", role: "user", parts: [{ kind: "text", text: "first" }], startedAt: "2026-10-06T00:00:02Z" },
-        {
-          id: "a-answered",
-          role: "assistant",
-          parts: [
-            {
-              kind: "tool",
-              name: "read",
-              summary: "Read the queued file",
-              input: "",
-              output: "done",
-              callId: "c-answered",
-              status: "completed",
-            },
-            { kind: "text", text: "Answered the first queued turn" },
-          ],
-          startedAt: "2026-10-06T00:00:03Z",
+  it("moves the queue of a pane whose chat was never opened", async () => {
+    const queue = hostQueue();
+    localStorage.setItem(
+      "ferryx.referenceChat.followUp:local|sess-unopened",
+      JSON.stringify({ version: 1, messages: [{ id: "q1", text: "later", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued" }] }),
+    );
+    const calls = installQueueLane("idle", queue, (call) => {
+      if (!call.url.includes("/workspace/state")) return undefined;
+      const state = workingState("idle");
+      return jsonResponse({
+        activeContext: {
+          ...state.activeContext,
+          terminalTabs: [...state.activeContext.terminalTabs, { id: "tab-other", sessionId: "sess-unopened", label: "other" }],
         },
-      ],
+      });
     });
-    await republishHistory();
-    expect(await screen.findByText("Answered the first queued turn")).toBeInTheDocument();
-    await second.promise;
-    await drainSettledResponses();
-    expect(posted.map((call) => (call.body as { params: { text: string } }).params.text)).toEqual(["first", "second"]);
-    expect(posted).toHaveLength(2);
+    render(<RemoteApp />);
+    await waitFor(() => expect(queuePosts(calls, "enqueue").map((body) => body.requestId)).toEqual(["q1"]));
+    expect(calls.some((call) => call.url.includes("/reference-chat/sess-unopened/queue"))).toBe(true);
   });
 
-  it("T10: an assistant tail that ends in a tool result does not release the next row", async () => {
-    const posted: HarnessCall[] = [];
-    const first = deferred<HarnessCall>();
-    let history = nativePage({ composer: followUpComposer(true, false) });
+  it("moves the on-device queue into the host's once, in order, and never submits it itself", async () => {
+    const queue = hostQueue();
     seedFollowUps([
-      { id: "q1", text: "first", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
+      { id: "q1", text: "first", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "unknown", requestId: "r1" },
       { id: "q2", text: "second", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
     ]);
-    installLane((call) => {
-      if (call.url.includes("/workspace/state")) return jsonResponse(workingState("idle"));
-      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) return jsonResponse(history);
-      if (call.url.includes("/submit")) {
-        posted.push(call);
-        if (posted.length === 1) first.resolve(call);
-        return okSubmit();
-      }
-      return undefined;
-    });
+    const calls = installQueueLane("idle", queue);
     render(<RemoteApp />);
-    await first.promise;
-    await drainSettledResponses();
-    expect(posted).toHaveLength(1);
-
-    history = nativePage({
-      composer: followUpComposer(true, false),
-      turns: [
-        { id: "u-q1", role: "user", parts: [{ kind: "text", text: "first" }], startedAt: "2026-10-06T00:00:02Z" },
-        {
-          id: "a-between-calls",
-          role: "assistant",
-          parts: [{
-            kind: "tool",
-            name: "read",
-            summary: "Read between model calls",
-            input: "",
-            output: "partial",
-            callId: "c-between",
-            status: "completed",
-          }],
-          startedAt: "2026-10-06T00:00:03Z",
-        },
-      ],
-    });
-    await republishHistory();
-    expect(await screen.findByText("Read between model calls")).toBeInTheDocument();
-    await drainSettledResponses();
-    expect(posted).toHaveLength(1);
-    expect(screen.getByTestId("queued-follow-up-q2")).toHaveTextContent("second");
-  });
-
-  it("T10: a rejected row does not let the next row go first on the same observation", async () => {
-    const posted: HarnessCall[] = [];
-    const first = deferred<HarnessCall>();
-    seedFollowUps([
-      { id: "q1", text: "first", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-      { id: "q2", text: "second", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
+    await screen.findByTestId("queued-follow-up-q2");
+    cleanup();
+    render(<RemoteApp />);
+    await screen.findByTestId("queued-follow-up-q2");
+    expect(queuePosts(calls, "enqueue").map((body) => [body.requestId, body.params.unconfirmed])).toEqual([
+      ["r1", true],
+      ["q2", false],
     ]);
-    installLane((call) => {
-      if (call.url.includes("/workspace/state")) return jsonResponse(workingState("idle"));
-      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) {
-        return jsonResponse(nativePage({ composer: followUpComposer(true, false) }));
-      }
-      if (call.url.includes("/submit")) {
-        posted.push(call);
-        if (posted.length === 1) first.resolve(call);
-        return jsonResponse({ ok: false, error: { code: "INVALID_REQUEST", message: "no", retryable: false } }, false, 400);
-      }
-      return undefined;
-    });
-    render(<RemoteApp />);
-    await first.promise;
-    await waitFor(() => {
-      expect((screen.getByTestId("chat-composer-textarea") as HTMLTextAreaElement).value).toBe("first");
-    });
-    await drainSettledResponses();
-    await drainSettledResponses();
-    expect(posted).toHaveLength(1);
-    expect(screen.getByTestId("queued-follow-up-q2")).toHaveTextContent("second");
-  });
-
-  it("T10: a row refused after a pane switch returns to its own pane's draft, ahead of what was typed there", async () => {
-    const submit = deferred<Response>();
-    const posted = deferred<void>();
-    const desktop = followingDesktop();
-    seedFollowUps([
-      { id: "q1", text: "and", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-    ]);
-    installLane((call) => {
-      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) {
-        return jsonResponse(nativePage({ composer: followUpComposer(true, false) }));
-      }
-      if (call.url.includes("/submit")) {
-        posted.resolve();
-        return submit.promise;
-      }
-      return desktop(call);
-    });
-    render(<RemoteApp />);
-    await posted.promise;
-    // Typed while the row is on its way; it only happens to begin with the row's text.
-    fireEvent.change(screen.getByTestId("chat-composer-textarea"), { target: { value: "android next" } });
-    await switchToSecondTab();
-    await act(async () => {
-      submit.resolve(jsonResponse({ ok: false, error: { code: "INVALID_REQUEST", message: "no", retryable: false } }, false, 400));
-    });
-    await drainSettledResponses();
-    expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("");
-
-    await switchBackToFirstTab();
-    await waitFor(() => {
-      expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("and\nandroid next");
-    });
-    expect(screen.queryByTestId("queued-follow-up-q1")).not.toBeInTheDocument();
-  });
-
-  it.each([
-    ["FORBIDDEN", undefined, "This phone can only view this session, so that message wasn't sent. "],
-    ["UNSUPPORTED", { cause: "noAgent" }, "No agent is running in this terminal, so that message wasn't sent. "],
-    ["INVALID_REQUEST", undefined, "That message was not delivered. "],
-  ])("says that a held message refused with %s %o stays in its row", async (code, details, reason) => {
-    installLane(({ url }) => {
-      if (url.includes("/prompt")) return jsonResponse(promptBody("P", false));
-      if (url.includes("/submit")) {
-        return jsonResponse({ ok: false, error: { code, message: "no", retryable: false, details } }, false, 400);
-      }
-      return undefined;
-    });
-    render(<RemoteApp />);
-    await screen.findByText("Question P");
-    const box = screen.getByTestId("chat-composer-textarea");
-    fireEvent.change(box, { target: { value: "note one" } });
-    await act(async () => { fireEvent.click(screen.getByTestId("send-button")); });
-    fireEvent.change(box, { target: { value: "" } });
-    await act(async () => { fireEvent.click(screen.getByTestId(/^held-message-send-/)); });
-
-    await waitFor(() => {
-      expect(screen.getByTestId("chat-composer-warning"))
-        .toHaveTextContent(`${reason}It is still in the list by the message box.`);
-    });
-    expect(screen.getByTestId("chat-composer-held")).toHaveTextContent("note one");
-    expect(box).toHaveValue("");
-  });
-
-  it("T10: a submitted user tail does not release the next row while activity stays idle", async () => {
-    const posted: HarnessCall[] = [];
-    const first = deferred<HarnessCall>();
-    let history = nativePage({ composer: followUpComposer(true, false) });
-    seedFollowUps([
-      { id: "q1", text: "first", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-      { id: "q2", text: "second", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-    ]);
-    installLane((call) => {
-      if (call.url.includes("/workspace/state")) return jsonResponse(workingState("idle"));
-      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) return jsonResponse(history);
-      if (call.url.includes("/submit")) {
-        posted.push(call);
-        if (posted.length === 1) first.resolve(call);
-        return okSubmit();
-      }
-      return undefined;
-    });
-    render(<RemoteApp />);
-    await first.promise;
-    await drainSettledResponses();
-    expect(posted).toHaveLength(1);
-
-    history = nativePage({
-      composer: followUpComposer(true, false),
-      turns: [
-        {
-          id: "u-submitted",
-          role: "user",
-          parts: [{ kind: "text", text: "submitted and unanswered" }],
-          startedAt: "2026-10-06T00:00:04Z",
-        },
-      ],
-    });
-    await republishHistory();
-    expect(await screen.findByText("submitted and unanswered")).toBeInTheDocument();
-    await waitFor(() => {
-      expect(screen.queryByText("The parser now streams line by line.")).not.toBeInTheDocument();
-    });
-    await drainSettledResponses();
-    expect(posted).toHaveLength(1);
-    expect(screen.getByTestId("queued-follow-up-q2")).toHaveTextContent("second");
-  });
-
-  it("T10: cancel before delivery removes the row and does not post it", async () => {
-    const history = deferred<Response>();
-    const calls = installLane((call) => {
-      if (call.url.includes("/workspace/state")) return jsonResponse(workingState("idle"));
-      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) return history.promise;
-      return undefined;
-    });
-    seedFollowUps([
-      { id: "q1", text: "do not send", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-    ]);
-    render(<RemoteApp />);
-    fireEvent.click(await screen.findByTestId("queued-follow-up-cancel-q1"));
-    expect(screen.queryByTestId("queued-follow-up-q1")).not.toBeInTheDocument();
-    history.resolve(jsonResponse(nativePage({ composer: followUpComposer(true, false) })));
-    await laneReady();
-    await drainSettledResponses();
+    expect(localStorage.getItem(`ferryx.referenceChat.followUp:local|${SESSION_ID}`)).toBeNull();
     expect(calls.some((call) => call.url.includes("/submit"))).toBe(false);
   });
 
-  it("T10: Send now keeps the queued row while a question is open", async () => {
-    const calls = installLane((call) => {
-      if (call.url.includes("/workspace/state")) return jsonResponse(workingState("working"));
-      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) {
-        return jsonResponse(nativePage({ composer: followUpComposer(true, false) }));
-      }
-      if (call.url.includes("/prompt")) return jsonResponse(promptBody("Q", false));
-      return undefined;
-    });
-    seedFollowUps([
-      { id: "q1", text: "not an answer", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-      // The number of an option: sent through the composer it would answer the question.
-      { id: "q2", text: "2", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-    ]);
-    render(<RemoteApp />);
-    await screen.findByText("Question Q");
-    for (const id of ["q1", "q2"]) {
-      await act(async () => {
-        fireEvent.click(screen.getByTestId(`queued-follow-up-send-now-${id}`));
-      });
-    }
-    await drainSettledResponses();
-    expect(screen.getByTestId("queued-follow-up-q1")).toHaveTextContent("not an answer");
-    expect(screen.getByTestId("queued-follow-up-q2")).toHaveTextContent("Queued");
-    expect(screen.queryAllByTestId(/^held-message-send-/)).toHaveLength(0);
-    expect(calls.some((call) => call.url.includes("/submit") || call.url.includes("/answer"))).toBe(false);
-  });
-
-  it("T10: Send now posts the row once and removes only that row", async () => {
-    const calls = installLane((call) => {
-      if (call.url.includes("/workspace/state")) return jsonResponse(workingState("working"));
-      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) {
-        return jsonResponse(nativePage({ composer: followUpComposer(true, false) }));
-      }
-      return undefined;
-    });
-    seedFollowUps([
-      { id: "q1", text: "first", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-      { id: "q2", text: "second", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-    ]);
+  it("queues, edits, sends now and removes through the host queue", async () => {
+    const queue = hostQueue([{ id: "q1", text: "first", state: "queued" }]);
+    const calls = installQueueLane("working", queue);
     render(<RemoteApp />);
     await laneReady();
+    await screen.findByTestId("queued-follow-up-q1");
+    fireEvent.change(screen.getByTestId("chat-composer-textarea"), { target: { value: "second" } });
     await act(async () => {
-      fireEvent.click(screen.getByTestId("queued-follow-up-send-now-q2"));
+      fireEvent.click(screen.getByTestId("queue-follow-up-button"));
     });
-    await drainSettledResponses();
-    const posted = calls.filter((call) => call.url.includes("/submit"));
-    expect(posted.map((call) => (call.body as { params: { text: string } }).params.text)).toEqual(["second"]);
-    expect(screen.queryByTestId("queued-follow-up-q2")).not.toBeInTheDocument();
-    expect(screen.getByTestId("queued-follow-up-q1")).toHaveTextContent("first");
-  });
+    expect(queuePosts(calls, "enqueue").map((body) => body.params.text)).toEqual(["second"]);
+    expect((screen.getByTestId("chat-composer-textarea") as HTMLTextAreaElement).value).toBe("");
 
-  it("T10: a refused Send now puts its text in front of a draft that begins with the same words", async () => {
-    installLane((call) => {
-      if (call.url.includes("/workspace/state")) return jsonResponse(workingState("working"));
-      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) {
-        return jsonResponse(nativePage({ composer: followUpComposer(true, false) }));
-      }
-      if (call.url.includes("/submit")) {
-        return jsonResponse({ ok: false, error: { code: "INVALID_REQUEST", message: "no", retryable: false } }, false, 400);
-      }
-      return undefined;
-    });
-    seedFollowUps([
-      { id: "q1", text: "and", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-    ]);
-    render(<RemoteApp />);
-    await laneReady();
-    fireEvent.change(screen.getByTestId("chat-composer-textarea"), { target: { value: "android next" } });
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("queued-follow-up-send-now-q1"));
-    });
-
-    await waitFor(() => {
-      expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("and\nandroid next");
-    });
-    expect(screen.queryByTestId("queued-follow-up-q1")).not.toBeInTheDocument();
-  });
-
-  it("T10: an accepted Send now leaves a draft that begins with the same words whole", async () => {
-    const submit = deferred<Response>();
-    installLane((call) => {
-      if (call.url.includes("/workspace/state")) return jsonResponse(workingState("working"));
-      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) {
-        return jsonResponse(nativePage({ composer: followUpComposer(true, false) }));
-      }
-      if (call.url.includes("/submit")) return submit.promise;
-      return undefined;
-    });
-    seedFollowUps([
-      { id: "q1", text: "and", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-    ]);
-    render(<RemoteApp />);
-    await laneReady();
-    fireEvent.change(screen.getByTestId("chat-composer-textarea"), { target: { value: "android next" } });
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("queued-follow-up-send-now-q1"));
-    });
-    const target: ReferenceTargetRef = {
-      target: { hostId: "local", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, backendSessionId: SESSION_ID },
-    };
-    expect(referenceDrafts.read(target).sending).toBe(true);
-    await act(async () => {
-      submit.resolve(okSubmit());
-    });
-
-    await waitFor(() => expect(referenceDrafts.read(target).sending).toBe(false));
-    expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("android next");
-    expect(screen.queryByTestId("queued-follow-up-q1")).not.toBeInTheDocument();
-  });
-
-  it("T10: Send now says why a row waits while another message is on its way", async () => {
-    const submit = deferred<Response>();
-    const calls = installLane((call) => {
-      if (call.url.includes("/workspace/state")) return jsonResponse(workingState("working"));
-      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) {
-        return jsonResponse(nativePage({ composer: followUpComposer(true, false) }));
-      }
-      if (call.url.includes("/submit")) return submit.promise;
-      return undefined;
-    });
-    seedFollowUps([
-      { id: "q1", text: "first", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-      { id: "q2", text: "second", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-    ]);
-    render(<RemoteApp />);
-    await laneReady();
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("queued-follow-up-send-now-q1"));
-    });
-    const warning = () => screen.queryByTestId("chat-history-warning")?.textContent ?? "";
-    const before = warning();
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("queued-follow-up-send-now-q2"));
-    });
-    expect(warning()).not.toBe(before);
-    expect(screen.getByTestId("queued-follow-up-q2")).toHaveTextContent("second");
-
-    await act(async () => {
-      submit.resolve(okSubmit());
-    });
-    await waitFor(() => expect(warning()).toBe(before));
-    expect(screen.getByTestId("queued-follow-up-q2")).toHaveTextContent("second");
-    expect(calls.filter((call) => call.url.includes("/submit"))).toHaveLength(1);
-  });
-
-  it("T10: the reason a row waits goes away when the other message is refused", async () => {
-    const submit = deferred<Response>();
-    installLane((call) => {
-      if (call.url.includes("/workspace/state")) return jsonResponse(workingState("working"));
-      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) {
-        return jsonResponse(nativePage({ composer: followUpComposer(true, false) }));
-      }
-      if (call.url.includes("/submit")) return submit.promise;
-      return undefined;
-    });
-    seedFollowUps([
-      { id: "q1", text: "first", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-      { id: "q2", text: "second", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-    ]);
-    render(<RemoteApp />);
-    await laneReady();
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("queued-follow-up-send-now-q1"));
-    });
-    const warning = () => screen.queryByTestId("chat-history-warning")?.textContent ?? "";
-    const before = warning();
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("queued-follow-up-send-now-q2"));
-    });
-    const busy = warning().slice(before.length).trim();
-    expect(busy).not.toBe("");
-
-    await act(async () => {
-      submit.resolve(jsonResponse({ ok: false, error: { code: "FORBIDDEN", message: "no", retryable: false } }, false, 403));
-    });
-    await waitFor(() => expect(warning()).not.toContain(busy));
-    expect(warning()).not.toBe(before);
-    expect(screen.getByTestId("queued-follow-up-q2")).toHaveTextContent("second");
-  });
-
-  it("T10: editing a queued row keeps its place", async () => {
-    installLane((call) => {
-      if (call.url.includes("/workspace/state")) return jsonResponse(workingState("working"));
-      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) {
-        return jsonResponse(nativePage({ composer: followUpComposer(true, false) }));
-      }
-      return undefined;
-    });
-    seedFollowUps([
-      { id: "q1", text: "first", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-      { id: "q2", text: "second", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-    ]);
-    render(<RemoteApp />);
-    await laneReady();
     fireEvent.click(screen.getByTestId("queued-follow-up-edit-q1"));
     fireEvent.change(screen.getByTestId("chat-composer-textarea"), { target: { value: "first, edited" } });
-    fireEvent.click(screen.getByTestId("queued-follow-up-save-q1"));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("queued-follow-up-save-q1"));
+    });
     const rows = [...screen.getByTestId("queued-follow-up-list").children];
-    expect(rows).toHaveLength(2);
     expect(rows[0]).toHaveTextContent("first, edited");
     expect(rows[1]).toHaveTextContent("second");
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("queued-follow-up-send-now-q1"));
+    });
+    expect(queuePosts(calls, "sendNow").map((body) => body.params.id)).toEqual(["q1"]);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("queued-follow-up-cancel-q1"));
+    });
+    expect(screen.queryByTestId("queued-follow-up-q1")).not.toBeInTheDocument();
+    expect(calls.some((call) => call.url.includes("/submit"))).toBe(false);
+  });
+
+  it("keeps a queued row while a question is open instead of sending it now", async () => {
+    const queue = hostQueue([{ id: "q1", text: "2", state: "queued" }]);
+    const calls = installQueueLane("working", queue, (call) =>
+      call.url.includes("/prompt") ? jsonResponse(promptBody("Q", false)) : undefined);
+    render(<RemoteApp />);
+    await screen.findByText("Question Q");
+    await act(async () => {
+      fireEvent.click(await screen.findByTestId("queued-follow-up-send-now-q1"));
+    });
+    expect(queuePosts(calls, "sendNow")).toHaveLength(0);
+    expect(calls.some((call) => call.url.includes("/answer"))).toBe(false);
+    expect(screen.getByTestId("queued-follow-up-q1")).toHaveTextContent("Queued");
+  });
+
+  it("sends an unconfirmed row again only when the person presses Retry", async () => {
+    const queue = hostQueue([{ id: "q1", text: "maybe", state: "unknown" }]);
+    const calls = installQueueLane("idle", queue);
+    render(<RemoteApp />);
+    expect(await screen.findByTestId("queued-follow-up-q1")).toHaveTextContent("Not confirmed");
+    await drainSettledResponses();
+    expect(queuePosts(calls, "retry")).toHaveLength(0);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("queued-follow-up-retry-q1"));
+    });
+    expect(queuePosts(calls, "retry").map((body) => body.params.id)).toEqual(["q1"]);
+    expect(calls.some((call) => call.url.includes("/submit"))).toBe(false);
+  });
+
+  it("keeps the text in the composer on a host too old for the queue", async () => {
+    const calls = installLane((call) => {
+      if (call.url.includes("/workspace/state")) return jsonResponse(workingState("working"));
+      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) {
+        return jsonResponse(nativePage({ composer: followUpComposer(true, false) }));
+      }
+      return undefined;
+    });
+    render(<RemoteApp />);
+    await laneReady();
+    fireEvent.change(screen.getByTestId("chat-composer-textarea"), { target: { value: "later" } });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("queue-follow-up-button"));
+    });
+    expect((screen.getByTestId("chat-composer-textarea") as HTMLTextAreaElement).value).toBe("later");
+    expect(screen.getByText(/to queue messages/)).toBeInTheDocument();
+    expect(calls.some((call) => call.url.includes("/queue"))).toBe(false);
   });
 
   it("the model sheet of a running chat shows that chat's model, not one picked in another chat", async () => {
@@ -4830,7 +4446,7 @@ describe("reference chat lane review fixes", () => {
           machineId: "mach-1",
           daemonEpoch: DAEMON_EPOCH,
           referenceOwnerId: REFERENCE_OWNER_ID,
-          capabilities: ["sessionAgentLaunchV1"],
+          capabilities: ["sessionAgentLaunchV1", "sendQueueV1"],
         });
       }
       if (call.url.includes("/control")) {
@@ -4864,65 +4480,6 @@ describe("reference chat lane review fixes", () => {
     const named = (label: string) => within(sheet).queryAllByText(label).filter((node) => !list.contains(node));
     expect(named("Haiku")).toHaveLength(1);
     expect(named("Opus")).toHaveLength(0);
-  });
-
-  it("T10: an unknown queued delivery holds the queue and is not posted again", async () => {
-    const first = deferred<HarnessCall>();
-    let posts = 0;
-    installLane((call) => {
-      if (call.url.includes("/workspace/state")) return jsonResponse(workingState("idle"));
-      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) {
-        return jsonResponse(nativePage({ composer: followUpComposer(true, true) }));
-      }
-      if (call.url.includes("/submit")) {
-        posts += 1;
-        if (posts === 1) first.resolve(call);
-        return jsonResponse(
-          { ok: false, error: { code: "OPERATION_OUTCOME_UNKNOWN", message: "lost", retryable: false } },
-          false,
-          409,
-        );
-      }
-      return undefined;
-    });
-    seedFollowUps([
-      { id: "q1", text: "maybe", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-      { id: "q2", text: "later", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-    ]);
-    const seen = first.promise;
-    render(<RemoteApp />);
-    await seen;
-    const held = whenComposer(
-      () => screen.queryByTestId("queued-follow-up-q1")?.textContent?.includes("Not confirmed") === true,
-      "unknown queued row was not held",
-    );
-    await held;
-    cleanup();
-    render(<RemoteApp />);
-    await laneReady();
-    await drainSettledResponses();
-    expect(posts).toBe(1);
-    expect(screen.getByTestId("queued-follow-up-q1")).toHaveTextContent("Not confirmed");
-    expect(screen.getByTestId("queued-follow-up-q2")).toHaveTextContent("later");
-  });
-
-  it("T10: an owner change drops queued rows and says so", async () => {
-    const calls = installLane((call) => {
-      if (call.url.includes("/workspace/state")) return jsonResponse(workingState("idle"));
-      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) {
-        return jsonResponse(nativePage({ composer: followUpComposer(true, false) }));
-      }
-      return undefined;
-    });
-    seedFollowUps([
-      { id: "q1", text: "stale", ownerId: "owner-old", epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
-    ]);
-    render(<RemoteApp />);
-    expect(await screen.findByText("Queued messages were dropped because this session changed owner.")).toBeInTheDocument();
-    await laneReady();
-    await drainSettledResponses();
-    expect(screen.queryByTestId("queued-follow-up-q1")).not.toBeInTheDocument();
-    expect(calls.some((call) => call.url.includes("/submit"))).toBe(false);
   });
 
   it("T10: steer posts once through submit when it is advertised", async () => {
@@ -5811,7 +5368,6 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
     let launchedActivity: string | undefined;
     let trustPromptVisible = true;
     let created = false;
-    const submittedBodies: unknown[] = [];
 
     const publishState = async () => {
       await act(async () => {
@@ -5834,7 +5390,7 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
         daemonEpoch: DAEMON_EPOCH,
         referenceOwnerId: REFERENCE_OWNER_ID,
         platform: "linux",
-        capabilities: ["sessionAgentLaunchV1"],
+        capabilities: ["sessionAgentLaunchV1", "sendQueueV1"],
       },
       state: () => ({
         activeContext: {
@@ -5899,11 +5455,6 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
               rows: 24,
             }
           : { prompt: null, screenRevision: "rev-idle", cols: 80, rows: 24 },
-      submit: () => {
-        const last = harness.calls.filter((c) => c.url.includes("/submit")).at(-1);
-        if (last) submittedBodies.push(last.body);
-        return { ok: true, data: { receipt: { requestId: "r-first", target: {}, stage: "accepted" } }, requestId: "r-first" };
-      },
     });
 
     render(<RemoteApp />);
@@ -5936,39 +5487,14 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
     expect("args" in createBody.startup).toBe(false);
     expect("argv" in createBody.startup).toBe(false);
 
-    // Waiting on startup + trust prompt: must NOT submit yet while activity is missing or waiting.
-    await harness.whenCalled(`/reference-chat/${launchedSessionId}/prompt`);
-    expect(harness.calls.filter((c) => c.url.includes("/submit"))).toHaveLength(0);
-
-    await waitFor(() => {
-      expect(StubWebSocket.instances.some((s) => s.url.includes("/events") && s.onmessage)).toBe(true);
-    });
-    launchedActivity = "waiting";
-    await publishState();
-    expect(harness.calls.filter((c) => c.url.includes("/submit"))).toHaveLength(0);
-
-    // Trust prompt answered, explicit idle arrives -> delivers exactly once even while history is notStarted.
-    trustPromptVisible = false;
+    // The phone queues it at once; the host types it when the agent is first idle.
+    await harness.whenCalled(`/reference-chat/${launchedSessionId}/queue`);
     launchedActivity = "idle";
-    const submitCalled = harness.whenCalled(`/reference-chat/${launchedSessionId}/submit`, 2000, "POST");
-    await act(async () => {
-      for (const socket of StubWebSocket.instances) {
-        if (!socket.url.includes("/events") || !socket.onmessage) continue;
-        socket.onmessage({
-          data: JSON.stringify({
-            type: "agentPromptChanged",
-            sessionId: launchedSessionId,
-          }),
-        } as MessageEvent);
-      }
-    });
+    trustPromptVisible = false;
     await publishState();
-    await settleRequest(submitCalled);
-
-    const submits = harness.calls.filter((c) => c.url.includes(`/reference-chat/${launchedSessionId}/submit`));
-    expect(submits).toHaveLength(1);
-    expect((submits[0]?.body as { params: { text: string } }).params.text).toBe("explain this repo");
-    expect(submittedBodies).toHaveLength(1);
+    const enqueued = queuePosts(harness.calls, "enqueue");
+    expect(enqueued.map((body) => [body.params.text, body.registryId])).toEqual([["explain this repo", "claude"]]);
+    expect(harness.calls.filter((c) => c.url.includes("/submit"))).toHaveLength(0);
   });
 
   it("keeps composer text and offers Retry and View terminal on launch failure, and never auto-resends on unknown outcome", async () => {
@@ -5981,7 +5507,7 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
         daemonEpoch: DAEMON_EPOCH,
         referenceOwnerId: REFERENCE_OWNER_ID,
         platform: "linux",
-        capabilities: ["sessionAgentLaunchV1"],
+        capabilities: ["sessionAgentLaunchV1", "sendQueueV1"],
       },
       state: () => ({
         activeContext: {
@@ -6080,7 +5606,7 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
         daemonEpoch: DAEMON_EPOCH,
         referenceOwnerId: REFERENCE_OWNER_ID,
         platform: "linux",
-        capabilities: ["sessionAgentLaunchV1"],
+        capabilities: ["sessionAgentLaunchV1", "sendQueueV1"],
       },
     });
 
@@ -6190,27 +5716,12 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
     expect(Object.keys(cached)).toEqual([expect.stringMatching(/claude$/)]);
   });
 
-  it("preserves and delivers the queued first message when POST /api/v1/sessions returns a fresher epoch than cached capabilities", async () => {
+  it("queues the first message when POST /api/v1/sessions returns a fresher epoch than cached capabilities", async () => {
     localStorage.setItem("ferryx.mobile.preferredHarness.v1", "claude");
     const staleEpoch = "1";
     const freshEpoch = "2";
     const launchedSessionId = "sess-fresh-epoch-1";
     let created = false;
-    let launchedActivity: string | undefined;
-
-    const publishState = async () => {
-      await act(async () => {
-        for (const socket of StubWebSocket.instances) {
-          if (!socket.url.includes("/events") || !socket.onmessage) continue;
-          socket.onmessage({
-            data: JSON.stringify({
-              event: "remote_active_selection_changed",
-              payload: { workspaceId: "ferryx", worktreeSlug: "main", tabId: "tab-launched" },
-            }),
-          } as MessageEvent);
-        }
-      });
-    };
 
     const harness = installFetch({
       capabilities: {
@@ -6219,7 +5730,7 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
         daemonEpoch: staleEpoch,
         referenceOwnerId: REFERENCE_OWNER_ID,
         platform: "linux",
-        capabilities: ["sessionAgentLaunchV1"],
+        capabilities: ["sessionAgentLaunchV1", "sendQueueV1"],
       },
       sessions: () => [
         { sessionId: SESSION_ID, daemonEpoch: staleEpoch, running: true },
@@ -6240,7 +5751,6 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
                     agentType: "claude",
                     worktreeLabel: "main",
                     daemonEpoch: freshEpoch,
-                    ...(launchedActivity ? { activityState: launchedActivity } : {}),
                   },
                 ]
               : []),
@@ -6291,16 +5801,98 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
     );
     expect(screen.queryByTestId("chat-composer-warning")?.textContent ?? "").not.toMatch(/dropped/i);
 
-    await waitFor(() => {
-      expect(StubWebSocket.instances.some((s) => s.url.includes("/events") && s.onmessage)).toBe(true);
+    const enqueue = await harness.whenCalled(`/reference-chat/${launchedSessionId}/queue`);
+    expect((enqueue.body as { target: { epoch: string } }).target.epoch).toBe(freshEpoch);
+    await waitFor(() => expect(queuePosts(harness.calls, "enqueue")).toHaveLength(1));
+    expect(queuePosts(harness.calls, "enqueue").map((body) => body.params.text)).toEqual(["first message on fresh epoch"]);
+  });
+
+  it("starts the chat on a host without a queue and leaves the first message in the composer", async () => {
+    localStorage.setItem("ferryx.mobile.preferredHarness.v1", "claude");
+    const staleEpoch = "1";
+    const freshEpoch = "2";
+    const launchedSessionId = "sess-fresh-epoch-1";
+    let created = false;
+
+    const harness = installFetch({
+      capabilities: {
+        apiVersion: 1,
+        machineId: "mach-1",
+        daemonEpoch: staleEpoch,
+        referenceOwnerId: REFERENCE_OWNER_ID,
+        platform: "linux",
+        capabilities: ["sessionAgentLaunchV1"],
+      },
+      sessions: () => [
+        { sessionId: SESSION_ID, daemonEpoch: staleEpoch, running: true },
+        ...(created ? [{ sessionId: launchedSessionId, daemonEpoch: freshEpoch, running: true }] : []),
+      ],
+      state: () => ({
+        activeContext: {
+          ...remoteState.activeContext,
+          activeTerminal: { sessionId: SESSION_ID, title: "zsh", running: true },
+          terminalTabs: [
+            { id: "tab-shell", sessionId: SESSION_ID, label: "zsh", activityState: "idle", worktreeLabel: "main" },
+            ...(created
+              ? [
+                  {
+                    id: "tab-launched",
+                    sessionId: launchedSessionId,
+                    label: "Claude",
+                    agentType: "claude",
+                    worktreeLabel: "main",
+                    daemonEpoch: freshEpoch,
+                  },
+                ]
+              : []),
+          ],
+          activeTabId: "tab-shell",
+        },
+      }),
+      createSession: () => {
+        created = true;
+        return {
+          status: 200,
+          body: {
+            sessionId: launchedSessionId,
+            daemonEpoch: freshEpoch,
+            workspaceId: "ferryx",
+            running: true,
+            title: "Claude",
+            agentType: "claude",
+          },
+        };
+      },
+      page: () => ({
+        source: "claude-transcript",
+        availability: "notStarted",
+        turns: [],
+        cursor: null,
+        hasMore: false,
+        generation: "gen-not-started",
+        unavailableReason: "This session has not written a turn yet.",
+        composer: null,
+      }),
     });
-    launchedActivity = "idle";
-    const submitCalled = harness.whenCalled(`/reference-chat/${launchedSessionId}/submit`, 2000, "POST");
-    await publishState();
-    const submitReq = await settleRequest(submitCalled);
-    const submitBody = submitReq.body as { target: { epoch: string }; params: { text: string } };
-    expect(submitBody.target.epoch).toBe(freshEpoch);
-    expect(submitBody.params.text).toBe("first message on fresh epoch");
+
+    render(<RemoteApp />);
+    await harness.whenCalled("/api/v1/capabilities");
+    const textarea = await screen.findByTestId("chat-composer-textarea");
+    await waitFor(() => {
+      expect(screen.getByTestId("remote-chat-open-model-sheet")).toBeInTheDocument();
+    });
+
+    fireEvent.change(textarea, { target: { value: "first message on fresh epoch" } });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("send-button"));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("first message on fresh epoch");
+      expect(screen.getByText(/to queue messages/)).toBeInTheDocument();
+    });
+    expect(harness.calls.filter((c) => c.url.includes("/api/v1/sessions") && c.method === "POST")).toHaveLength(1);
+    expect(harness.calls.filter((c) => c.url.includes("/queue") || c.url.includes("/submit"))).toHaveLength(0);
   });
 
   it("refuses plain-shell chat submit on an older host without sessionAgentLaunchV1 instead of POSTing /submit to the shell", async () => {
@@ -6344,8 +5936,6 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
   it("keeps a freshly launched direct-mode pane active across an early /workspace/state refresh before desktop adopts it", async () => {
     localStorage.setItem("ferryx.mobile.preferredHarness.v1", "claude");
     const launchedSessionId = "sess-unadopted-1";
-    let adopted = false;
-    let launchedActivity: string | undefined;
 
     const publishState = async () => {
       await act(async () => {
@@ -6354,7 +5944,7 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
           socket.onmessage({
             data: JSON.stringify({
               event: "remote_active_selection_changed",
-              payload: { workspaceId: "ferryx", worktreeSlug: "main", tabId: adopted ? "tab-launched" : "tab-shell" },
+              payload: { workspaceId: "ferryx", worktreeSlug: "main", tabId: "tab-shell" },
             }),
           } as MessageEvent);
         }
@@ -6368,7 +5958,7 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
         daemonEpoch: DAEMON_EPOCH,
         referenceOwnerId: REFERENCE_OWNER_ID,
         platform: "linux",
-        capabilities: ["sessionAgentLaunchV1"],
+        capabilities: ["sessionAgentLaunchV1", "sendQueueV1"],
       },
       state: () => ({
         activeContext: {
@@ -6376,18 +5966,6 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
           activeTerminal: { sessionId: SESSION_ID, title: "zsh", running: true },
           terminalTabs: [
             { id: "tab-shell", sessionId: SESSION_ID, label: "zsh", activityState: "idle", worktreeLabel: "main" },
-            ...(adopted
-              ? [
-                  {
-                    id: "tab-launched",
-                    sessionId: launchedSessionId,
-                    label: "Claude",
-                    agentType: "claude",
-                    worktreeLabel: "main",
-                    ...(launchedActivity ? { activityState: launchedActivity } : {}),
-                  },
-                ]
-              : []),
           ],
           activeTabId: "tab-shell",
         },
@@ -6442,35 +6020,13 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
     });
     expect(screen.getByTestId("queued-follow-up-list")).toHaveTextContent("survive early refresh");
     expect(harness.calls.filter((c) => c.url.includes("/submit"))).toHaveLength(0);
-
-    // Once desktop adopts the pane and marks it idle, the queued message delivers cleanly.
-    adopted = true;
-    launchedActivity = "idle";
-    const submitCalled = harness.whenCalled(`/reference-chat/${launchedSessionId}/submit`, 2000, "POST");
-    await publishState();
-    const submitReq = await settleRequest(submitCalled);
-    expect((submitReq.body as { params: { text: string } }).params.text).toBe("survive early refresh");
+    expect(queuePosts(harness.calls, "enqueue")).toHaveLength(1);
   });
 
-  it("editing a launch-queued first message while notStarted preserves requireExplicitIdle and delivers on idle", async () => {
+  it("edits a launch-queued first message in the host queue while the agent is still starting", async () => {
     localStorage.setItem("ferryx.mobile.preferredHarness.v1", "claude");
     const launchedSessionId = "sess-edit-queued-1";
     let created = false;
-    let launchedActivity: string | undefined;
-
-    const publishState = async () => {
-      await act(async () => {
-        for (const socket of StubWebSocket.instances) {
-          if (!socket.url.includes("/events") || !socket.onmessage) continue;
-          socket.onmessage({
-            data: JSON.stringify({
-              event: "remote_active_selection_changed",
-              payload: { workspaceId: "ferryx", worktreeSlug: "main", tabId: "tab-launched" },
-            }),
-          } as MessageEvent);
-        }
-      });
-    };
 
     const harness = installFetch({
       capabilities: {
@@ -6479,7 +6035,7 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
         daemonEpoch: DAEMON_EPOCH,
         referenceOwnerId: REFERENCE_OWNER_ID,
         platform: "linux",
-        capabilities: ["sessionAgentLaunchV1"],
+        capabilities: ["sessionAgentLaunchV1", "sendQueueV1"],
       },
       state: () => ({
         activeContext: {
@@ -6495,7 +6051,6 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
                     label: "Claude",
                     agentType: "claude",
                     worktreeLabel: "main",
-                    ...(launchedActivity ? { activityState: launchedActivity } : {}),
                   },
                 ]
               : []),
@@ -6554,19 +6109,13 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
       .getByTestId("queued-follow-up-list")
       .querySelector<HTMLButtonElement>('[data-testid^="queued-follow-up-save-"]');
     expect(saveBtn).not.toBeNull();
-    fireEvent.click(saveBtn!);
+    await act(async () => {
+      fireEvent.click(saveBtn!);
+    });
 
     expect(screen.getByTestId("queued-follow-up-list")).toHaveTextContent("edited first prompt");
+    expect(queuePosts(harness.calls, "edit").map((body) => body.params.text)).toEqual(["edited first prompt"]);
     expect(harness.calls.filter((c) => c.url.includes("/submit"))).toHaveLength(0);
-
-    await waitFor(() => {
-      expect(StubWebSocket.instances.some((s) => s.url.includes("/events") && s.onmessage)).toBe(true);
-    });
-    launchedActivity = "idle";
-    const submitCalled = harness.whenCalled(`/reference-chat/${launchedSessionId}/submit`, 2000, "POST");
-    await publishState();
-    const submitReq = await settleRequest(submitCalled);
-    expect((submitReq.body as { params: { text: string } }).params.text).toBe("edited first prompt");
   });
 
   it("switching harnesses in ModelReasoningSheet clears preferredModelId so the next launch uses the new agent's default", async () => {
@@ -6578,7 +6127,7 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
         daemonEpoch: DAEMON_EPOCH,
         referenceOwnerId: REFERENCE_OWNER_ID,
         platform: "linux",
-        capabilities: ["sessionAgentLaunchV1"],
+        capabilities: ["sessionAgentLaunchV1", "sendQueueV1"],
       },
       page: () =>
         nativePage({
@@ -6654,7 +6203,7 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
         daemonEpoch: DAEMON_EPOCH,
         referenceOwnerId: REFERENCE_OWNER_ID,
         platform: "linux",
-        capabilities: ["sessionAgentLaunchV1"],
+        capabilities: ["sessionAgentLaunchV1", "sendQueueV1"],
       },
       state: () => ({
         activeContext: {
@@ -6813,7 +6362,7 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
         daemonEpoch: DAEMON_EPOCH,
         referenceOwnerId: REFERENCE_OWNER_ID,
         platform: "linux",
-        capabilities: ["sessionAgentLaunchV1"],
+        capabilities: ["sessionAgentLaunchV1", "sendQueueV1"],
       },
       state: () => ({
         activeContext: {
@@ -6864,7 +6413,7 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
         daemonEpoch: DAEMON_EPOCH,
         referenceOwnerId: REFERENCE_OWNER_ID,
         platform: "linux",
-        capabilities: ["sessionAgentLaunchV1"],
+        capabilities: ["sessionAgentLaunchV1", "sendQueueV1"],
       },
       state: () => ({
         activeContext: {
@@ -6914,89 +6463,6 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
     expect(list.querySelectorAll('[data-testid^="queued-follow-up-remove-"]')).toHaveLength(0);
   });
 
-  it("handles direct-mode agent_state frames on /api/v1/events to unblock a newly launched chat's queued first prompt", async () => {
-    localStorage.setItem("ferryx.mobile.preferredHarness.v1", "claude");
-    const launchedSessionId = "sess-direct-agent-state-1";
-    const harness = installFetch({
-      capabilities: {
-        apiVersion: 1,
-        machineId: "mach-1",
-        daemonEpoch: DAEMON_EPOCH,
-        referenceOwnerId: REFERENCE_OWNER_ID,
-        platform: "linux",
-        capabilities: ["sessionAgentLaunchV1"],
-      },
-      state: () => ({
-        activeContext: {
-          ...remoteState.activeContext,
-          activeTerminal: { sessionId: SESSION_ID, title: "zsh", running: true },
-          terminalTabs: [
-            { id: "tab-shell", sessionId: SESSION_ID, label: "zsh", activityState: "idle", worktreeLabel: "main" },
-          ],
-          activeTabId: "tab-shell",
-        },
-      }),
-      createSession: () => ({
-        status: 200,
-        body: {
-          sessionId: launchedSessionId,
-          daemonEpoch: DAEMON_EPOCH,
-          workspaceId: "ferryx",
-          running: true,
-          title: "Claude",
-          agentType: "claude",
-        },
-      }),
-      page: () => ({
-        source: "claude-transcript",
-        availability: "notStarted",
-        turns: [],
-        cursor: null,
-        hasMore: false,
-        generation: "gen-agent-state",
-        unavailableReason: "This session has not written a turn yet.",
-        composer: null,
-      }),
-    });
-
-    render(<RemoteApp />);
-    await harness.whenCalled("/api/v1/capabilities");
-    const textarea = await screen.findByTestId("chat-composer-textarea");
-    await waitFor(() => {
-      expect(screen.getByTestId("remote-chat-open-model-sheet")).toBeInTheDocument();
-    });
-
-    fireEvent.change(textarea, { target: { value: "deliver via agent_state" } });
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("send-button"));
-    });
-
-    expect(await screen.findByTestId("queued-follow-up-list")).toHaveTextContent("deliver via agent_state");
-    await harness.whenCalled(`/reference-chat/${launchedSessionId}/prompt`);
-    expect(harness.calls.filter((c) => c.url.includes("/submit"))).toHaveLength(0);
-
-    await waitFor(() => {
-      expect(StubWebSocket.instances.some((s) => s.url.includes("/events") && s.onmessage)).toBe(true);
-    });
-    const submitCalled = harness.whenCalled(`/reference-chat/${launchedSessionId}/submit`, 2000, "POST");
-    await act(async () => {
-      for (const socket of StubWebSocket.instances) {
-        if (!socket.url.includes("/events") || !socket.onmessage) continue;
-        socket.onmessage({
-          data: JSON.stringify({
-            type: "agent_state",
-            target: { sessionId: launchedSessionId, daemonEpoch: DAEMON_EPOCH },
-            state: "idle",
-            agent: "claude",
-          }),
-        } as MessageEvent);
-      }
-    });
-
-    const submitReq = await settleRequest(submitCalled);
-    expect((submitReq.body as { params: { text: string } }).params.text).toBe("deliver via agent_state");
-  });
-
   it("defaults ModelReasoningSheet to the active chat agent, filters availableHarnesses, applies live effort/permission controls, and populates pre-launch models", async () => {
     localStorage.setItem("ferryx.mobile.preferredHarness.v1", "omo");
     const controlBodies: Array<{ controlId: string; valueId: string }> = [];
@@ -7007,7 +6473,7 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
         daemonEpoch: DAEMON_EPOCH,
         referenceOwnerId: REFERENCE_OWNER_ID,
         platform: "linux",
-        capabilities: ["sessionAgentLaunchV1"],
+        capabilities: ["sessionAgentLaunchV1", "sendQueueV1"],
         installedAgents: ["claude", "codex", "pi"],
         agentModels: {
           codex: [{ id: "o3", label: "o3", efforts: ["low", "high"] }],

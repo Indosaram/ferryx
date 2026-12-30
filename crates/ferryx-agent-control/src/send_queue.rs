@@ -19,6 +19,7 @@
 //! Every store method is blocking; async callers go through `ferryx_foundation::blocking::run_blocking`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -67,6 +68,19 @@ pub enum QueueReason {
     ScheduledTime,
     AwaitingNextWake,
     OfflineOrThrottled,
+    /// A question or an approval is open, which "Send now" never types over.
+    PromptOpen,
+    /// The pane reports another conversation than the one this row was bound to.
+    ConversationChanged,
+    /// No agent runs in the pane: the message waits for one instead of reaching a shell.
+    NoAgent,
+    /// The agent is still starting and accepts no input yet.
+    AgentBooting,
+    /// The pane's process is stopped and reads nothing.
+    Suspended,
+    /// The agent's screen has shown nothing Ferryx recognises as ready for input for
+    /// [`delivery::UNRECOGNIZED_SCREEN_BOUND`]: the owner is told, and nothing is typed blind.
+    ScreenUnrecognized,
 }
 
 impl QueueReason {
@@ -79,6 +93,38 @@ impl QueueReason {
             Self::ScheduledTime => "SCHEDULED_TIME",
             Self::AwaitingNextWake => "AWAITING_NEXT_WAKE",
             Self::OfflineOrThrottled => "OFFLINE_OR_THROTTLED",
+            Self::PromptOpen => "PROMPT_OPEN",
+            Self::ConversationChanged => "CONVERSATION_CHANGED",
+            Self::NoAgent => "NO_AGENT",
+            Self::AgentBooting => "AGENT_BOOTING",
+            Self::Suspended => "PANE_SUSPENDED",
+            Self::ScreenUnrecognized => delivery::SCREEN_UNRECOGNIZED,
+        }
+    }
+
+    /// The hold a typing-gate refusal names, from its `refusalCode`.
+    fn of_gate_code(code: &str) -> Option<Self> {
+        match code {
+            delivery::AGENT_BUSY => Some(Self::AgentBusy),
+            delivery::PROMPT_OPEN => Some(Self::PromptOpen),
+            delivery::AGENT_BOOTING => Some(Self::AgentBooting),
+            delivery::PANE_SUSPENDED => Some(Self::Suspended),
+            delivery::NO_AGENT => Some(Self::NoAgent),
+            delivery::SCREEN_UNRECOGNIZED => Some(Self::ScreenUnrecognized),
+            _ => None,
+        }
+    }
+
+    /// The hold the pane verdict imposes on a row.
+    fn of_gate(refusal: &delivery::GateRefusal) -> Self {
+        match refusal {
+            delivery::GateRefusal::Busy => Self::AgentBusy,
+            delivery::GateRefusal::PromptOpen(_) => Self::PromptOpen,
+            delivery::GateRefusal::Booting => Self::AgentBooting,
+            delivery::GateRefusal::Suspended => Self::Suspended,
+            delivery::GateRefusal::Unrecognized => Self::ScreenUnrecognized,
+            // A gone pane is failed by the next drain, which asks `alive` first.
+            delivery::GateRefusal::Shell | delivery::GateRefusal::Exited => Self::NoAgent,
         }
     }
 
@@ -193,6 +239,141 @@ pub struct QueuedSend {
     /// interrupting/delivering from the queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_conversation_id: Option<String>,
+    /// Staged file attachment ids kept with the row until it settles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_ids: Vec<String>,
+    /// The directories of those files on this machine, emptied once they are removed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged_dirs: Vec<PathBuf>,
+    /// Queued from a pane's chat: a paired device's needs the permission that typing in chat
+    /// needs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat: bool,
+    /// "Send now" or a [`SendMode::Now`] send: typed without waiting for the pane to be idle,
+    /// through the gates of a person's own send.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub immediate: bool,
+    /// The conversation was not known when this was queued and was bound to the first one the
+    /// pane reported: while the pane reports another, the row is held instead of failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub late_bound: bool,
+    /// The agent that held the pane when the row was written ([`AgentEventBus::agent_mark`]).
+    /// An unbound row is never typed to another agent: its conversation started after the row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_mark: Option<String>,
+    /// The agent the sender named for the pane, for a pane whose agent this host cannot see.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_id: Option<String>,
+}
+
+/// One pane-chat message to queue.
+pub struct ChatSend {
+    pub request_id: String,
+    pub session_id: String,
+    pub text: String,
+    pub expected_conversation_id: Option<String>,
+    /// The agent the sender named for the pane.
+    pub registry_id: Option<String>,
+    pub attachment_ids: Vec<String>,
+    pub staged_dirs: Vec<PathBuf>,
+    /// An earlier attempt may have typed it: it is held for the person and never sent by itself.
+    pub unconfirmed: bool,
+    /// The agent holding the pane as it was queued ([`AgentEventBus::agent_mark`]).
+    pub agent_mark: Option<String>,
+}
+
+/// How long a row held on an unrecognised screen may still wait: until the screen has read as
+/// nothing known for [`delivery::UNRECOGNIZED_SCREEN_BOUND`], or, when the bus keeps no time for
+/// that screen, until the row has waited that long.
+fn unrecognized_left(bus: &AgentEventBus, row: &QueuedSend, now: u64) -> Duration {
+    delivery::unrecognized_due_in(bus, &row.session_id).unwrap_or_else(|| {
+        delivery::UNRECOGNIZED_SCREEN_BOUND
+            .saturating_sub(Duration::from_millis(now.saturating_sub(row.created_at_ms)))
+    })
+}
+
+fn valid_text(text: &str) -> bool {
+    !text.trim().is_empty() && !text.contains('\0') && text.len() <= TEXT_MAX_BYTES
+}
+
+fn valid_request_id(request_id: &str) -> bool {
+    !request_id.trim().is_empty() && request_id.len() <= 200
+}
+
+fn interrupted_dispatch() -> SendStatus {
+    SendStatus::Unknown {
+        code: ferryx_hub_proto::agent_control::OPERATION_OUTCOME_UNKNOWN.into(),
+        message: "the send was being typed when it was interrupted; it may have reached the pane"
+            .into(),
+    }
+}
+
+fn unconfirmed_status() -> SendStatus {
+    SendStatus::Unknown {
+        code: ferryx_hub_proto::agent_control::OPERATION_OUTCOME_UNKNOWN.into(),
+        message: "an earlier attempt may already have typed this message".into(),
+    }
+}
+
+/// Whether the worker still has to look at this row: it waits, is being typed, holds the chat
+/// rows behind it, or still keeps files on disk.
+fn needs_drain(row: &QueuedSend) -> bool {
+    match row.status {
+        SendStatus::Queued { .. } | SendStatus::Dispatching { .. } => true,
+        // An unknown outcome holds every row of its pane until the person resolves it.
+        SendStatus::Unknown { .. } => true,
+        SendStatus::Sent { .. } | SendStatus::Failed { .. } | SendStatus::Cancelled => {
+            !row.staged_dirs.is_empty()
+        }
+    }
+}
+
+/// Whether a late-bound row waits for its conversation to come back to the pane.
+/// Whether the conversation a row was meant for is gone: a late-bound row's pane reports another
+/// conversation, or an unbound row's pane is held by an agent that arrived after it was queued
+/// (its conversation started after the row, so the row was never meant for it).
+fn conversation_changed(row: &QueuedSend, current: Option<&str>, agent: Option<&str>) -> bool {
+    let rebound =
+        row.late_bound && current.is_some() && row.expected_conversation_id.as_deref() != current;
+    let new_agent = row.expected_conversation_id.is_none()
+        && match (row.agent_mark.as_deref(), agent) {
+            (Some(queued), Some(now)) => same_run(queued, now) && queued != now,
+            _ => false,
+        };
+    rebound || new_agent
+}
+
+/// Whether two agent marks (`instance:arrival`) were counted by the same daemon run. Arrivals
+/// of different runs cannot be compared: a row queued before a restart or handover is not held
+/// for an agent that merely is the same one counted again.
+fn same_run(queued: &str, now: &str) -> bool {
+    queued.rsplit_once(':').map(|(run, _)| run) == now.rsplit_once(':').map(|(run, _)| run)
+}
+
+/// Whether a row that is no longer waiting on anything may lose its files.
+fn abandoned(status: &SendStatus) -> bool {
+    matches!(status, SendStatus::Failed { .. } | SendStatus::Cancelled)
+}
+
+/// The row to type next: the oldest queued one, except that a row held for another conversation
+/// is passed over. A send whose outcome is unknown holds the pane's whole queue, whatever its
+/// place and kind ("Send now" included), until the person resolves it: what is typed next could
+/// otherwise land on top of it.
+fn next_queued<'a>(
+    rows: &'a [QueuedSend],
+    current: Option<&str>,
+    agent: Option<&str>,
+) -> Option<&'a QueuedSend> {
+    if rows
+        .iter()
+        .any(|row| matches!(row.status, SendStatus::Unknown { .. }))
+    {
+        return None;
+    }
+    rows.iter().find(|row| {
+        matches!(row.status, SendStatus::Queued { .. })
+            && !conversation_changed(row, current, agent)
+    })
 }
 
 /// What one dispatch learned, already folded into what the row becomes.
@@ -318,7 +499,9 @@ fn initial_reason(mode: SendMode, now_ms: u64) -> QueueReason {
     match mode {
         SendMode::AtMs(at) if at > now_ms => QueueReason::ScheduledTime,
         SendMode::NextWake => QueueReason::AwaitingNextWake,
-        SendMode::AtMs(_) | SendMode::Interrupt | SendMode::AfterTurn => QueueReason::AgentBusy,
+        SendMode::AtMs(_) | SendMode::Interrupt | SendMode::AfterTurn | SendMode::Now => {
+            QueueReason::AgentBusy
+        }
     }
 }
 
@@ -378,13 +561,7 @@ impl SendQueueStore {
             mode,
             expected_conversation_id,
         } = payload;
-        if request_id.trim().is_empty()
-            || request_id.len() > 200
-            || session_id.trim().is_empty()
-            || text.trim().is_empty()
-            || text.contains('\0')
-            || text.len() > TEXT_MAX_BYTES
-        {
+        if !valid_request_id(request_id) || session_id.trim().is_empty() || !valid_text(text) {
             return Err(SendQueueError::InvalidRequest);
         }
         let expected_conversation_id = match expected_conversation_id.as_deref() {
@@ -407,7 +584,9 @@ impl SendQueueStore {
             created_at_ms: now_ms,
             deliver_after_ms: match mode {
                 SendMode::AtMs(at) => Some(*at),
-                SendMode::Interrupt | SendMode::AfterTurn | SendMode::NextWake => None,
+                SendMode::Interrupt | SendMode::AfterTurn | SendMode::Now | SendMode::NextWake => {
+                    None
+                }
             },
             next_wake_epoch: (*mode == SendMode::NextWake).then_some(wake_epoch),
             attempts: 0,
@@ -415,6 +594,13 @@ impl SendQueueStore {
             interrupt_dispatched_at_ms: None,
             submitted_by_device_id,
             expected_conversation_id,
+            attachment_ids: Vec::new(),
+            staged_dirs: Vec::new(),
+            chat: false,
+            immediate: *mode == SendMode::Now,
+            late_bound: false,
+            agent_mark: None,
+            registry_id: None,
         };
         let row = self.store.update(now_ms, |state| {
             if let Some(slot) = state
@@ -422,17 +608,60 @@ impl SendQueueStore {
                 .get(&format!("{ROW_PREFIX}{request_id}"))
             {
                 let held = decode(slot)?;
-                let same = held.session_id == row.session_id
-                    && held.text == row.text
-                    && held.mode == row.mode
-                    && held.submitted_by_device_id == row.submitted_by_device_id
-                    && held.expected_conversation_id == row.expected_conversation_id;
-                return Ok(same.then_some(held));
+                // A `Now` send its pane could not take typed nothing and was handed back to its
+                // sender, who sends the same request again once the pane can take it.
+                let declined =
+                    held.mode == SendMode::Now && matches!(held.status, SendStatus::Failed { .. });
+                if !declined {
+                    let same_conversation = match (
+                        held.expected_conversation_id.as_deref(),
+                        row.expected_conversation_id.as_deref(),
+                    ) {
+                        (Some(a), Some(b)) => a == b,
+                        // A send queued before the pane reported its conversation (or replayed
+                        // without one) is still the same send once the conversation is known.
+                        _ => true,
+                    };
+                    let same = held.session_id == row.session_id
+                        && held.text == row.text
+                        && held.mode == row.mode
+                        && held.submitted_by_device_id == row.submitted_by_device_id
+                        && same_conversation;
+                    return Ok(same.then_some(held));
+                }
             }
             save(state, &row, now_ms)?;
             Ok(Some(row))
         })?;
         row.ok_or(SendQueueError::RequestConflict)
+    }
+
+    /// Fails a [`SendMode::Now`] row its pane could not take at once, with the reason, instead
+    /// of keeping it here: it typed nothing, and its sender keeps it as a message of its own. A
+    /// `Now` row left waiting would be typed later into whatever the pane does then, a turn
+    /// nobody follows. `None` when the row is not a waiting `Now` row.
+    pub fn decline_now(
+        &self,
+        request_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<QueuedSend>, SendQueueError> {
+        let mut declined = false;
+        let row = self.edit(request_id, now_ms, |row| {
+            let reason = match &row.status {
+                SendStatus::Queued { reason } if row.mode == SendMode::Now => *reason,
+                _ => return false,
+            };
+            row.status = SendStatus::Failed {
+                code: reason.wire().into(),
+                message: format!(
+                    "the agent cannot take this message now ({}); nothing was typed",
+                    reason.wire()
+                ),
+            };
+            declined = true;
+            true
+        })?;
+        Ok(row.filter(|_| declined))
     }
 
     /// Queues the answer of one inbox question for its pane, once.
@@ -488,6 +717,13 @@ impl SendQueueStore {
             interrupt_dispatched_at_ms: None,
             submitted_by_device_id: None,
             expected_conversation_id: None,
+            attachment_ids: Vec::new(),
+            staged_dirs: Vec::new(),
+            chat: false,
+            immediate: false,
+            late_bound: false,
+            agent_mark: None,
+            registry_id: None,
         };
         let row = self.store.update(now_ms, |state| {
             let mailed = rows_of(state)?.into_iter().find(|held| {
@@ -604,7 +840,9 @@ impl SendQueueStore {
         })
     }
 
-    /// Fails every queued row of a pane that is gone. Returns the rows it failed.
+    /// Settles every unsettled row of a pane that is gone: a waiting row fails, and a row that
+    /// was being typed when the pane went becomes unknown (its bytes may have gone out). Returns
+    /// the rows it failed.
     pub fn fail_session(
         &self,
         session_id: &str,
@@ -613,17 +851,43 @@ impl SendQueueStore {
         Ok(self.store.update(now_ms, |state| {
             let mut failed = Vec::new();
             for mut row in rows_of(state)? {
-                if row.session_id == session_id && matches!(row.status, SendStatus::Queued { .. }) {
-                    row.status = SendStatus::Failed {
-                        code: SESSION_EXITED.into(),
-                        message: "the pane exited before the send was typed".into(),
-                    };
-                    save(state, &row, now_ms)?;
-                    failed.push(row);
+                if row.session_id != session_id {
+                    continue;
+                }
+                match row.status {
+                    SendStatus::Queued { .. } => {
+                        row.status = SendStatus::Failed {
+                            code: SESSION_EXITED.into(),
+                            message: "the pane exited before the send was typed".into(),
+                        };
+                        save(state, &row, now_ms)?;
+                        failed.push(row);
+                    }
+                    SendStatus::Dispatching { .. } => {
+                        row.status = interrupted_dispatch();
+                        save(state, &row, now_ms)?;
+                    }
+                    _ => {}
                 }
             }
             Ok(failed)
         })?)
+    }
+
+    /// A row left `Dispatching` by a dispatch that never finished (its task was dropped): its
+    /// bytes may have gone out, so it becomes unknown. Any other row is left alone.
+    pub fn abandon_dispatch(
+        &self,
+        request_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<QueuedSend>, SendQueueError> {
+        self.edit(request_id, now_ms, |row| {
+            if !matches!(row.status, SendStatus::Dispatching { .. }) {
+                return false;
+            }
+            row.status = interrupted_dispatch();
+            true
+        })
     }
 
     /// Resolves a send held with an unknown outcome: the person decided it. Types nothing.
@@ -639,6 +903,297 @@ impl SendQueueStore {
             row.status = SendStatus::Cancelled;
             true
         })
+    }
+
+    /// Queues one pane-chat message after every row the pane already holds. A request id this
+    /// pane already queued with the same text returns that row unchanged, whatever became of it,
+    /// so a caller that lost the answer can ask again without queueing the message twice. The
+    /// same id with other text, or for another pane, is a conflict.
+    pub fn enqueue_chat(
+        &self,
+        send: ChatSend,
+        submitted_by_device_id: Option<String>,
+        now_ms: u64,
+    ) -> Result<QueuedSend, SendQueueError> {
+        if !valid_request_id(&send.request_id)
+            || send.session_id.trim().is_empty()
+            || !valid_text(&send.text)
+        {
+            return Err(SendQueueError::InvalidRequest);
+        }
+        let expected_conversation_id = match send.expected_conversation_id.as_deref() {
+            Some(raw) => Some(
+                super::validate_expected_conversation_id(raw)
+                    .map_err(|_| SendQueueError::InvalidRequest)?
+                    .to_string(),
+            ),
+            None => None,
+        };
+        let mut row = QueuedSend {
+            request_id: send.request_id,
+            session_id: send.session_id,
+            kind: SendKind::UserMessage,
+            text: send.text,
+            mode: SendMode::AfterTurn,
+            status: if send.unconfirmed {
+                unconfirmed_status()
+            } else {
+                SendStatus::Queued {
+                    reason: QueueReason::AgentBusy,
+                }
+            },
+            created_at_ms: now_ms,
+            deliver_after_ms: None,
+            next_wake_epoch: None,
+            attempts: 0,
+            last_reason: None,
+            interrupt_dispatched_at_ms: None,
+            submitted_by_device_id,
+            expected_conversation_id,
+            attachment_ids: send.attachment_ids,
+            staged_dirs: send.staged_dirs,
+            chat: true,
+            immediate: false,
+            late_bound: false,
+            agent_mark: send.agent_mark,
+            registry_id: send.registry_id,
+        };
+        let queued = self.store.update(now_ms, |state| {
+            if let Some(slot) = state
+                .pending_sends
+                .get(&format!("{ROW_PREFIX}{}", row.request_id))
+            {
+                let held = decode(slot)?;
+                return Ok(
+                    (held.session_id == row.session_id && held.text == row.text).then_some(held)
+                );
+            }
+            // Strictly after the newest row, so messages queued within one millisecond keep
+            // their order.
+            if let Some(newest) = rows_of(state)?
+                .iter()
+                .filter(|held| held.session_id == row.session_id)
+                .map(|held| held.created_at_ms)
+                .max()
+            {
+                row.created_at_ms = row.created_at_ms.max(newest.saturating_add(1));
+            }
+            save(state, &row, now_ms)?;
+            Ok(Some(row.clone()))
+        })?;
+        queued.ok_or(SendQueueError::RequestConflict)
+    }
+
+    /// Applies `edit` to one row of `session_id`. `None` when the pane has no such row or
+    /// `edit` refused it.
+    fn change(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        now_ms: u64,
+        edit: impl FnOnce(&mut QueuedSend) -> bool,
+    ) -> Result<Option<QueuedSend>, SendQueueError> {
+        let mut changed = false;
+        let row = self.edit(request_id, now_ms, |row| {
+            changed = row.session_id == session_id && edit(row);
+            changed
+        })?;
+        Ok(row.filter(|_| changed))
+    }
+
+    /// Replaces the text of a `Queued` row, keeping the files it already holds and adding the
+    /// newly mentioned ones.
+    pub fn edit_text(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        text: &str,
+        added: Vec<(String, PathBuf)>,
+        now_ms: u64,
+    ) -> Result<Option<QueuedSend>, SendQueueError> {
+        if !valid_text(text) {
+            return Err(SendQueueError::InvalidRequest);
+        }
+        self.change(session_id, request_id, now_ms, |row| {
+            if !matches!(row.status, SendStatus::Queued { .. }) {
+                return false;
+            }
+            row.text = text.to_string();
+            for (id, dir) in added {
+                row.attachment_ids.push(id);
+                row.staged_dirs.push(dir);
+            }
+            true
+        })
+    }
+
+    /// Withdraws a row the person can still decide on: waiting, unconfirmed or failed.
+    pub fn cancel(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<QueuedSend>, SendQueueError> {
+        self.change(session_id, request_id, now_ms, |row| {
+            if !matches!(
+                row.status,
+                SendStatus::Queued { .. } | SendStatus::Unknown { .. } | SendStatus::Failed { .. }
+            ) {
+                return false;
+            }
+            row.status = SendStatus::Cancelled;
+            true
+        })
+    }
+
+    /// Moves a `Queued` row to the front of its pane and lets it be typed while the pane is
+    /// busy, as sending from the composer would. It never passes a send whose outcome is unknown:
+    /// that row still holds the whole queue (see [`next_queued`]).
+    pub fn send_now(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<QueuedSend>, SendQueueError> {
+        let front = self
+            .rows()?
+            .iter()
+            .filter(|row| row.session_id == session_id)
+            .map(|row| row.created_at_ms)
+            .min()
+            .unwrap_or(now_ms)
+            .saturating_sub(1);
+        self.change(session_id, request_id, now_ms, |row| {
+            if !matches!(row.status, SendStatus::Queued { .. }) {
+                return false;
+            }
+            row.mode = SendMode::AfterTurn;
+            row.deliver_after_ms = None;
+            row.next_wake_epoch = None;
+            row.created_at_ms = front;
+            row.immediate = true;
+            true
+        })
+    }
+
+    /// The person's retry of an unconfirmed row: the same message, in the same place and for the
+    /// same conversation, under `new_request_id`. One store write, so the message is never lost
+    /// or doubled between the two.
+    pub fn retry_unknown(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        new_request_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<QueuedSend>, SendQueueError> {
+        if !valid_request_id(new_request_id) {
+            return Err(SendQueueError::InvalidRequest);
+        }
+        Ok(self.store.update(now_ms, |state| {
+            if state
+                .pending_sends
+                .contains_key(&format!("{ROW_PREFIX}{new_request_id}"))
+            {
+                return Ok(None);
+            }
+            let Some(slot) = state
+                .pending_sends
+                .get(&format!("{ROW_PREFIX}{request_id}"))
+            else {
+                return Ok(None);
+            };
+            let mut old = decode(slot)?;
+            if old.session_id != session_id || !matches!(old.status, SendStatus::Unknown { .. }) {
+                return Ok(None);
+            }
+            let mut row = old.clone();
+            row.request_id = new_request_id.to_string();
+            row.status = SendStatus::Queued {
+                reason: QueueReason::AgentBusy,
+            };
+            // The conversation it was meant for stays: a retry never re-binds it to whatever the
+            // pane shows now.
+            row.last_reason = None;
+            row.attempts = 0;
+            // A retried "Send now" waits for idle like a new message; a `Now` send stays one.
+            row.immediate = row.mode == SendMode::Now;
+            // The new row owns the files now.
+            old.status = SendStatus::Cancelled;
+            old.staged_dirs = Vec::new();
+            save(state, &old, now_ms)?;
+            save(state, &row, now_ms)?;
+            Ok(Some(row))
+        })?)
+    }
+
+    /// Removes the files of a row and forgets them. A file another unsettled row still lists is
+    /// left to that row. A directory that cannot be removed stays on the row for the next drain.
+    pub fn release_files(&self, request_id: &str, now_ms: u64) -> Result<(), SendQueueError> {
+        let rows = self.rows()?;
+        let Some(row) = rows.iter().find(|row| row.request_id == request_id) else {
+            return Ok(());
+        };
+        let mut kept = Vec::new();
+        for dir in &row.staged_dirs {
+            let shared = rows.iter().any(|other| {
+                other.request_id != request_id
+                    && !abandoned(&other.status)
+                    && other.staged_dirs.contains(dir)
+            });
+            if shared {
+                continue;
+            }
+            match std::fs::remove_dir_all(dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::warn!(dir = %dir.display(), %error, "a settled send's file stays");
+                    kept.push(dir.clone());
+                }
+            }
+        }
+        self.edit(request_id, now_ms, |row| {
+            row.staged_dirs = kept;
+            true
+        })?;
+        Ok(())
+    }
+
+    /// The staged directories some row that may still be typed lists.
+    pub fn dirs_in_use(&self) -> Result<HashSet<PathBuf>, SendQueueError> {
+        Ok(self
+            .rows()?
+            .into_iter()
+            .filter(|row| !abandoned(&row.status))
+            .flat_map(|row| row.staged_dirs)
+            .collect())
+    }
+
+    /// Binds the pane's waiting chat rows that name no conversation to the one it reports.
+    pub fn bind_conversation(
+        &self,
+        session_id: &str,
+        conversation: &str,
+        agent: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), SendQueueError> {
+        Ok(self.store.update(now_ms, |state| {
+            for mut row in rows_of(state)? {
+                // A row queued under another agent is not this conversation's to take.
+                let same_agent = row.agent_mark.is_none() || row.agent_mark.as_deref() == agent;
+                if row.session_id == session_id
+                    && row.chat
+                    && row.expected_conversation_id.is_none()
+                    && same_agent
+                    && matches!(row.status, SendStatus::Queued { .. })
+                {
+                    row.expected_conversation_id = Some(conversation.to_string());
+                    row.late_bound = true;
+                    save(state, &row, now_ms)?;
+                }
+            }
+            Ok(())
+        })?)
     }
 
     /// Startup recovery. A `Dispatching` row may have typed: it becomes `Unknown` and is never sent
@@ -719,6 +1274,10 @@ fn classify_refusal(error: &ScopeError) -> DispatchOutcome {
         code: code.into(),
         message: error.message.clone(),
     };
+    let gate = delivery::GateRefusal::of_error(error);
+    if let Some(reason) = gate.and_then(QueueReason::of_gate_code) {
+        return DispatchOutcome::NotReady(reason);
+    }
     match error.code {
         ScopeErrorCode::ControlConflict => DispatchOutcome::NotReady(
             error
@@ -760,12 +1319,29 @@ pub trait SendDispatcher: Send + Sync {
     fn draft_hold(&self, session_id: &str) -> Option<QueueReason>;
     /// Whether the pane still exists.
     fn alive(&self, session_id: String) -> BoxFuture<'static, bool>;
+    /// Who holds the pane now, for the pane verdict. `named_registry` is the agent the sender
+    /// named for it.
+    fn occupant(&self, session_id: &str, named_registry: Option<&str>) -> delivery::PaneOccupant;
     /// A queued send that the host accepted and then failed for good; clients roll it back.
     fn mutation_failed(&self, event: MutationFailedEvent);
     /// Optional fallback lookup for the session's active `provider_session_id` when the
     /// `AgentEventBus` has not yet recorded one.
     fn provider_session_id(&self, _session_id: &str) -> Option<String> {
         None
+    }
+    /// Re-derives a pane that read busy for [`delivery::REDERIVE_BOUND`] from its own evidence
+    /// (its agent's transcript shows the newest turn over with nothing typed after it, no prompt
+    /// is open, the agent process holds the pane). On `Ready` it has already told the bus
+    /// ([`crate::events::AgentEventBus::settle_input`], `note_turn_over`).
+    fn rederive_busy(&self, _session_id: String) -> BoxFuture<'static, delivery::Rederived> {
+        Box::pin(async { delivery::Rederived::Held })
+    }
+    /// Whether the pane's agent transcript shows a turn still open (something typed or a
+    /// background notice after its newest final text). Asked right before waiting text is typed
+    /// into a pane that reads ready: a duplicated or adopted idle reading is not believed over
+    /// it. `false` when the transcript says nothing either way.
+    fn turn_open(&self, _session_id: String) -> BoxFuture<'static, bool> {
+        Box::pin(async { false })
     }
 }
 
@@ -781,6 +1357,15 @@ struct WorkerState {
     wakes: HashMap<String, u64>,
     /// The last observed state of each session, to see edges.
     last_state: HashMap<String, AgentControlState>,
+    /// Sessions whose last reading showed a question or an approval.
+    prompted: HashSet<String>,
+    /// The last conversation each session reported.
+    conversations: HashMap<String, String>,
+    /// When each session's busy hold was last re-derived from its evidence: once per bound.
+    rederived: HashMap<String, tokio::time::Instant>,
+    /// When a row first found its agent ready (booted, idle) while it had not yet named the
+    /// conversation the row expects (worker clock, ms): the identity wait counts from there.
+    identity_since: HashMap<String, u64>,
     /// Per-session drain step, so one pane never has two rows in flight.
     steps: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Cached earliest scheduled `AtMs` deadline (epoch ms) from the last queue snapshot.
@@ -803,6 +1388,10 @@ pub struct SendQueueWorker {
 }
 
 /// When a row should be looked at again, if a timer is what makes it due.
+/// How long after the quiet time a booting row is judged again, so the screen's quiet time has
+/// passed by the bus's own clock too.
+const BOOT_QUIET_MARGIN: Duration = Duration::from_millis(250);
+
 fn timer_of(row: &QueuedSend, now_ms: u64) -> Option<u64> {
     match (row.mode, &row.status) {
         (SendMode::AtMs(at), SendStatus::Queued { .. }) if at > now_ms => Some(at),
@@ -842,6 +1431,38 @@ impl SendQueueWorker {
         (self.clock)()
     }
 
+    /// How long `row` may still wait for its ready agent to name the conversation it expects.
+    /// `start` begins the wait when the row first finds the agent ready.
+    fn identity_due_in(&self, row: &QueuedSend, now: u64, start: bool) -> Duration {
+        let mut state = self.state.lock();
+        let since = if start {
+            Some(
+                *state
+                    .identity_since
+                    .entry(row.request_id.clone())
+                    .or_insert(now),
+            )
+        } else {
+            state.identity_since.get(&row.request_id).copied()
+        };
+        // Not yet ready: the start's own hold and timers wake the row.
+        let Some(since) = since else {
+            return delivery::REDERIVE_BOUND;
+        };
+        delivery::REDERIVE_BOUND.saturating_sub(Duration::from_millis(now.saturating_sub(since)))
+    }
+
+    /// How long until `session_id`'s busy hold is re-derived: the bound, and at most once per
+    /// bound, so evidence that showed a turn running is asked again only a bound later.
+    fn rederive_due_in(&self, session_id: &str) -> Option<Duration> {
+        let due = delivery::rederive_due_in(&self.bus, session_id)?;
+        let last = self.state.lock().rederived.get(session_id).copied();
+        let again = last.map_or(Duration::ZERO, |at| {
+            delivery::REDERIVE_BOUND.saturating_sub(at.elapsed())
+        });
+        Some(due.max(again))
+    }
+
     /// Looks at `session_id` on the next drain.
     pub fn poke(&self, session_id: &str) {
         self.state.lock().dirty.insert(session_id.to_string());
@@ -863,10 +1484,19 @@ impl SendQueueWorker {
         self.poke(session_id);
     }
 
-    /// The pane is gone; its queued rows fail on the next drain.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The pane is gone; on the next drain its queued rows fail and every row's files go.
     pub fn session_exited(&self, session_id: &str) {
         self.poke(session_id);
+    }
+
+    /// Looks at every pane with a row left, after exit notices were missed.
+    pub fn poke_pending(&self) {
+        {
+            let mut state = self.state.lock();
+            let pending: Vec<String> = state.pending.iter().cloned().collect();
+            state.dirty.extend(pending);
+        }
+        self.wake.notify_one();
     }
 
     /// The wake epoch a `NextWake` row enqueued now waits past.
@@ -883,8 +1513,9 @@ impl SendQueueWorker {
     /// Folds one observer reading into the edges the queue drains on.
     fn observe(&self, observation: &AgentObservation) {
         let now = self.now();
-        let mut state = self.state.lock();
         let session = observation.session_id.clone();
+        let conversation = self.bus.provider_session_id(&session);
+        let mut state = self.state.lock();
         let previous = state.last_state.insert(session.clone(), observation.state);
         // A pane read for the first time, or back from unknown, woke.
         if observation.state != AgentControlState::Unknown
@@ -893,17 +1524,36 @@ impl SendQueueWorker {
             state.wakes.insert(session.clone(), now);
             state.dirty.insert(session.clone());
         }
-        let idle = observation.state == AgentControlState::Idle && observation.prompt_id.is_none();
-        if idle && previous != Some(AgentControlState::Idle) {
+        // A working report of a turn its transcript showed over counts as idle here too.
+        let idle = delivery::reads_idle(&self.bus, &observation);
+        if idle
+            && (previous != Some(AgentControlState::Idle)
+                || self.bus.turn_over_covers(&observation))
+        {
             state.mail_scan.insert(session.clone());
+            state.dirty.insert(session.clone());
+        }
+        // A prompt that closed lets a "Send now" row go; a new conversation binds or holds rows.
+        let answered =
+            if observation.state == AgentControlState::Blocked || observation.prompt_id.is_some() {
+                state.prompted.insert(session.clone());
+                false
+            } else {
+                state.prompted.remove(&session)
+            };
+        let moved = conversation.is_some_and(|current| {
+            state.conversations.insert(session.clone(), current.clone()) != Some(current)
+        });
+        if (answered || moved) && state.pending.contains(&session) {
             state.dirty.insert(session.clone());
         }
         // Any idle reading may be the one that covers the pane's newest input; an unknown one
         // may be an exit. Only a pane with queued rows is drained for them.
-        if (idle || observation.state == AgentControlState::Unknown)
-            && state.pending.contains(&session)
-        {
-            state.dirty.insert(session);
+        if state.pending.contains(&session) {
+            state.timer_dirty = true;
+            if idle || observation.state == AgentControlState::Unknown {
+                state.dirty.insert(session);
+            }
         }
     }
 
@@ -938,10 +1588,73 @@ impl SendQueueWorker {
         let now = self.now();
         let pending = rows
             .iter()
-            .filter(|row| matches!(row.status, SendStatus::Queued { .. }))
+            .filter(|row| needs_drain(row))
             .map(|row| row.session_id.clone())
             .collect();
-        let next_timer_ms = rows.iter().filter_map(|row| timer_of(row, now)).min();
+        let after_to_ms =
+            |d: Duration| now.saturating_add(u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let scheduled = rows.iter().filter_map(|row| timer_of(row, now)).min();
+        let booting = rows
+            .iter()
+            .any(|row| {
+                row.status
+                    == SendStatus::Queued {
+                        reason: QueueReason::AgentBooting,
+                    }
+                    && self
+                        .bus
+                        .unreported_agent_noted_ms(&row.session_id)
+                        .is_some()
+            })
+            .then(|| after_to_ms(delivery::UNVERIFIED_BOOT_QUIET + BOOT_QUIET_MARGIN));
+        // A screen that reads as nothing known publishes no further reading either: the row is
+        // judged again when it reaches the bound, so the owner is told.
+        let unrecognized = rows
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.status,
+                    SendStatus::Queued {
+                        reason: QueueReason::AgentBusy | QueueReason::AgentBooting
+                    }
+                )
+            })
+            .filter_map(|row| delivery::unrecognized_due_in(&self.bus, &row.session_id))
+            .filter(|left| !left.is_zero())
+            .map(|left| after_to_ms(left + BOOT_QUIET_MARGIN))
+            .min();
+        // A busy hold no reading ends is re-derived at the bound; a row waiting for its agent to
+        // name its conversation is told at the bound.
+        let rederive = rows
+            .iter()
+            .filter_map(|row| match row.status {
+                SendStatus::Queued {
+                    reason: QueueReason::AgentBusy | QueueReason::PromptOpen,
+                } => self
+                    .rederive_due_in(&row.session_id)
+                    .or(Some(delivery::REDERIVE_BOUND)),
+                SendStatus::Queued {
+                    reason: QueueReason::AgentBooting,
+                } if row.expected_conversation_id.is_some() => {
+                    Some(self.identity_due_in(row, now, false))
+                }
+                SendStatus::Queued {
+                    reason: QueueReason::ScreenUnrecognized,
+                } => Some(unrecognized_left(&self.bus, row, now)),
+                // A draft cleared or a pane resumed may publish no edge: judged again each bound.
+                SendStatus::Queued {
+                    reason: QueueReason::HumanDraftPresent | QueueReason::Suspended,
+                } => Some(delivery::REDERIVE_BOUND),
+                _ => None,
+            })
+            .map(|left| after_to_ms(left + BOOT_QUIET_MARGIN))
+            .min();
+        let next_timer_ms = scheduled
+            .into_iter()
+            .chain(booting)
+            .chain(unrecognized)
+            .chain(rederive)
+            .min();
         let mut state = self.state.lock();
         state.pending = pending;
         state.next_timer_ms = next_timer_ms;
@@ -957,7 +1670,7 @@ impl SendQueueWorker {
         let mut state = self.state.lock();
         state.dirty.extend(
             rows.iter()
-                .filter(|row| !row.status.is_terminal())
+                .filter(|row| needs_drain(row))
                 .map(|row| row.session_id.clone()),
         );
         Ok(promoted)
@@ -975,10 +1688,17 @@ impl SendQueueWorker {
         let epoch = self.wake_epoch(&payload.session_id);
         let request_id = payload.request_id.clone();
         let session_id = payload.session_id.clone();
+        let now_mode = payload.mode == SendMode::Now;
         self.blocking(move |queue| queue.enqueue(&payload, submitted_by_device_id, epoch, now))
             .await?;
         self.drain_sessions([session_id].into_iter().collect())
             .await;
+        if now_mode {
+            let id = request_id.clone();
+            let now = self.now();
+            self.blocking(move |queue| queue.decline_now(&id, now))
+                .await?;
+        }
         // The loop re-arms its timer for a scheduled row.
         self.wake.notify_one();
         self.blocking(move |queue| queue.get(&request_id))
@@ -1056,7 +1776,7 @@ impl SendQueueWorker {
             }
         };
         let mut by_session: BTreeMap<String, Vec<QueuedSend>> = BTreeMap::new();
-        for row in rows.iter().filter(|row| !row.status.is_terminal()) {
+        for row in rows.iter().filter(|row| needs_drain(row)) {
             by_session
                 .entry(row.session_id.clone())
                 .or_default()
@@ -1091,6 +1811,38 @@ impl SendQueueWorker {
 
     /// The reason the row still waits, or `None` when it is due now. An interrupt row that has
     /// not issued its interrupt is due: the interrupt is what makes the pane ready.
+    /// Fails `row` with `code` before anything is typed, and reports it.
+    async fn refuse(
+        &self,
+        row: &QueuedSend,
+        code: &str,
+        message: String,
+        now: u64,
+    ) -> std::result::Result<(), SendQueueError> {
+        let id = row.request_id.clone();
+        if self
+            .blocking(move |queue| queue.begin_dispatch(&id, now))
+            .await?
+            .is_none()
+        {
+            return Ok(());
+        }
+        let id = row.request_id.clone();
+        let outcome = DispatchOutcome::Refused {
+            code: code.to_string(),
+            message,
+        };
+        if let Some(finished) = self
+            .blocking(move |queue| queue.finish(&id, outcome, now))
+            .await?
+        {
+            if matches!(finished.status, SendStatus::Failed { .. }) {
+                self.report_failed(&finished);
+            }
+        }
+        Ok(())
+    }
+
     fn hold_reason(&self, row: &QueuedSend, now: u64) -> Option<QueueReason> {
         if row.deliver_after_ms.is_some_and(|at| now < at) {
             return Some(QueueReason::ScheduledTime);
@@ -1107,7 +1859,51 @@ impl SendQueueWorker {
         if let Some(draft) = self.dispatcher.draft_hold(&row.session_id) {
             return Some(draft);
         }
-        (!delivery::pane_ready(&self.bus, &row.session_id)).then_some(QueueReason::AgentBusy)
+        // "Send now" may type while the agent works; everything else waits for idle. Nothing ever
+        // types into a shell, a booting or stopped agent, or an open prompt.
+        let mode = if row.immediate {
+            delivery::TypingMode::Explicit
+        } else {
+            delivery::TypingMode::WhenIdle
+        };
+        self.verdict(row)
+            .refusal(mode)
+            .map(|refusal| QueueReason::of_gate(&refusal))
+    }
+
+    fn verdict(&self, row: &QueuedSend) -> delivery::PaneVerdict {
+        delivery::pane_verdict(
+            &self.bus,
+            &row.session_id,
+            &self
+                .dispatcher
+                .occupant(&row.session_id, row.registry_id.as_deref()),
+        )
+    }
+
+    /// Removes the files of settled rows. A sent message's files stay until the pane has been
+    /// idle again (the agent reads them during that turn).
+    async fn release_settled(
+        &self,
+        session_id: &str,
+        rows: &[QueuedSend],
+    ) -> std::result::Result<(), SendQueueError> {
+        for row in rows.iter().filter(|row| !row.staged_dirs.is_empty()) {
+            let settled = match row.status {
+                SendStatus::Failed { .. } | SendStatus::Cancelled => true,
+                SendStatus::Sent { .. } => delivery::pane_ready(&self.bus, session_id),
+                SendStatus::Queued { .. }
+                | SendStatus::Dispatching { .. }
+                | SendStatus::Unknown { .. } => false,
+            };
+            if settled {
+                let id = row.request_id.clone();
+                let now = self.now();
+                self.blocking(move |queue| queue.release_files(&id, now))
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn drain_session(
@@ -1115,32 +1911,120 @@ impl SendQueueWorker {
         session_id: &str,
         rows: &[QueuedSend],
     ) -> std::result::Result<(), SendQueueError> {
-        // A row already in flight finishes before the next one is looked at.
-        if rows
-            .iter()
-            .any(|row| matches!(row.status, SendStatus::Dispatching { .. }))
-        {
+        self.release_settled(session_id, rows).await?;
+        // A pane the daemon will resume is not gone: its rows wait until it runs again, or fail
+        // once it will not come back.
+        if crate::resume_hold::is_held(session_id) {
             return Ok(());
         }
-        let Some(row) = rows
+        if !self.dispatcher.alive(session_id.to_string()).await {
+            return self.drain_exited(session_id).await;
+        }
+        // Dispatches run inline under this pane's step, which this drain holds: a row still
+        // `Dispatching` here belongs to a dispatch that was dropped mid-way. It may have typed.
+        let mut abandoned = false;
+        for stale in rows
             .iter()
-            .find(|row| matches!(row.status, SendStatus::Queued { .. }))
-        else {
+            .filter(|row| matches!(row.status, SendStatus::Dispatching { .. }))
+        {
+            let id = stale.request_id.clone();
+            let now = self.now();
+            self.blocking(move |queue| queue.abandon_dispatch(&id, now))
+                .await?;
+            abandoned = true;
+        }
+        if abandoned {
+            return Ok(());
+        }
+        // The verdict refreshes which agent holds the pane (and drops the conversation of one
+        // that left) before anything is bound to it.
+        delivery::pane_verdict(
+            &self.bus,
+            session_id,
+            &self.dispatcher.occupant(session_id, None),
+        );
+        let agent = self.bus.agent_mark(session_id);
+        let current = self
+            .bus
+            .provider_session_id(session_id)
+            .or_else(|| self.dispatcher.provider_session_id(session_id));
+        let bound;
+        let mut rows = rows;
+        if let Some(conversation) = current.clone() {
+            if rows
+                .iter()
+                .any(|row| row.chat && row.expected_conversation_id.is_none())
+            {
+                let session = session_id.to_string();
+                let now = self.now();
+                let mark = agent.clone();
+                self.blocking(move |queue| {
+                    queue.bind_conversation(&session, &conversation, mark.as_deref(), now)
+                })
+                .await?;
+                let mut fresh = self.blocking(|queue| queue.rows()).await?;
+                fresh.retain(|row| row.session_id == session_id && needs_drain(row));
+                bound = fresh;
+                rows = &bound;
+            }
+        }
+        for held in rows.iter().filter(|row| {
+            matches!(row.status, SendStatus::Queued { .. })
+                && conversation_changed(row, current.as_deref(), agent.as_deref())
+        }) {
+            let id = held.request_id.clone();
+            let now = self.now();
+            self.blocking(move |queue| queue.hold(&id, QueueReason::ConversationChanged, now))
+                .await?;
+        }
+        let Some(row) = next_queued(rows, current.as_deref(), agent.as_deref()) else {
             return Ok(());
         };
-        if !self.dispatcher.alive(session_id.to_string()).await {
-            let now = self.now();
-            let session = session_id.to_string();
-            for failed in self
-                .blocking(move |queue| queue.fail_session(&session, now))
-                .await?
-            {
-                self.report_failed(&failed);
-            }
+        let now = self.now();
+        let mut held = self.hold_reason(row, now);
+        // The one re-derivation of a busy hold: past the bound, the pane's own evidence decides
+        // instead of a reading it may never publish (a reload, a stalled reporter, an answer).
+        if matches!(held, Some(QueueReason::AgentBusy | QueueReason::PromptOpen))
+            && self.rederive_due_in(session_id) == Some(Duration::ZERO)
+        {
+            self.state
+                .lock()
+                .rederived
+                .insert(session_id.to_string(), tokio::time::Instant::now());
+            held = match self.dispatcher.rederive_busy(session_id.to_string()).await {
+                delivery::Rederived::Held => held,
+                delivery::Rederived::Ready => self.hold_reason(row, now),
+                // Nothing to judge by: the row fails with the reason, having typed nothing,
+                // instead of waiting for evidence that may never come.
+                delivery::Rederived::Unreadable => {
+                    let message = "the agent's state could not be read from its transcript or \
+                                   screen; nothing was typed, send it again";
+                    self.refuse(row, delivery::SCREEN_UNRECOGNIZED, message.into(), now)
+                        .await?;
+                    return Ok(());
+                }
+            };
+        }
+        // A screen that reads as nothing known (a trust, login or update screen, an unknown
+        // dialog) is never typed into, and the row does not wait for it past its bound either.
+        if held == Some(QueueReason::ScreenUnrecognized)
+            && unrecognized_left(&self.bus, row, now).is_zero()
+        {
+            let message = delivery::GateRefusal::Unrecognized.message();
+            self.refuse(row, delivery::SCREEN_UNRECOGNIZED, message, now)
+                .await?;
             return Ok(());
         }
-        let now = self.now();
-        if let Some(reason) = self.hold_reason(row, now) {
+        // A ready reading is checked against the transcript before waiting text goes in: a
+        // duplicated idle or one adopted over a handover must not type into a running turn.
+        if held.is_none()
+            && !row.immediate
+            && row.mode != SendMode::Interrupt
+            && self.dispatcher.turn_open(session_id.to_string()).await
+        {
+            held = Some(QueueReason::AgentBusy);
+        }
+        if let Some(reason) = held {
             let id = row.request_id.clone();
             self.blocking(move |queue| queue.hold(&id, reason, now))
                 .await?;
@@ -1152,30 +2036,34 @@ impl SendQueueWorker {
                 self.bus
                     .check_expected_conversation_id(session_id, expected, fallback.as_deref())
             {
-                let id = row.request_id.clone();
-                if self
-                    .blocking(move |queue| queue.begin_dispatch(&id, now))
-                    .await?
-                    .is_some()
+                // A starting agent names its conversation a little after it is ready (LiveA2:
+                // 25 s to start). A booting agent is held above for its whole start; from the
+                // moment it reads ready the row waits up to the bound, then the sender is told.
+                if matches!(
+                    guard_err,
+                    crate::events::ConversationGuardError::IdentityUnknown { .. }
+                ) && self.identity_due_in(row, now, true) > Duration::ZERO
                 {
                     let id = row.request_id.clone();
-                    let outcome = DispatchOutcome::Refused {
-                        code: guard_err.code().to_string(),
-                        message: guard_err.message(),
-                    };
-                    if let Some(finished) = self
-                        .blocking(move |queue| queue.finish(&id, outcome, now))
-                        .await?
-                    {
-                        if matches!(finished.status, SendStatus::Failed { .. }) {
-                            self.report_failed(&finished);
-                        }
-                    }
+                    self.blocking(move |queue| queue.hold(&id, QueueReason::AgentBooting, now))
+                        .await?;
+                    return Ok(());
                 }
+                self.refuse(row, guard_err.code(), guard_err.message(), now)
+                    .await?;
                 return Ok(());
             }
         }
         if row.mode == SendMode::Interrupt && row.interrupt_dispatched_at_ms.is_none() {
+            // The interrupt key goes only to an agent that can take it: never to a shell, a
+            // booting or stopped agent, or over an open prompt.
+            if let Some(refusal) = self.verdict(row).refusal(delivery::TypingMode::Explicit) {
+                let id = row.request_id.clone();
+                let reason = QueueReason::of_gate(&refusal);
+                self.blocking(move |queue| queue.hold(&id, reason, now))
+                    .await?;
+                return Ok(());
+            }
             let id = row.request_id.clone();
             // Durable before the key goes out, so a restart never interrupts twice.
             if self
@@ -1193,7 +2081,9 @@ impl SendQueueWorker {
             }
             let now = self.now();
             let held = self.dispatcher.draft_hold(session_id).or_else(|| {
-                (!delivery::pane_ready(&self.bus, session_id)).then_some(QueueReason::AgentBusy)
+                self.verdict(row)
+                    .refusal(delivery::TypingMode::WhenIdle)
+                    .map(|refusal| QueueReason::of_gate(&refusal))
             });
             if let Some(reason) = held {
                 let id = row.request_id.clone();
@@ -1224,6 +2114,32 @@ impl SendQueueWorker {
         Ok(())
     }
 
+    /// A pane that is gone: its waiting rows fail and every row's files are removed. An
+    /// unconfirmed row stays, with its text, for the person to discard.
+    async fn drain_exited(&self, session_id: &str) -> std::result::Result<(), SendQueueError> {
+        let now = self.now();
+        let session = session_id.to_string();
+        for failed in self
+            .blocking(move |queue| queue.fail_session(&session, now))
+            .await?
+        {
+            self.report_failed(&failed);
+        }
+        let holding: Vec<String> = self
+            .blocking(|queue| queue.rows())
+            .await?
+            .into_iter()
+            .filter(|row| row.session_id == session_id && !row.staged_dirs.is_empty())
+            .map(|row| row.request_id)
+            .collect();
+        for id in holding {
+            let now = self.now();
+            self.blocking(move |queue| queue.release_files(&id, now))
+                .await?;
+        }
+        Ok(())
+    }
+
     fn report_failed(&self, row: &QueuedSend) {
         if let SendStatus::Failed { code, message } = &row.status {
             self.dispatcher.mutation_failed(MutationFailedEvent {
@@ -1239,7 +2155,13 @@ impl SendQueueWorker {
         }
     }
 
-    /// The earliest scheduled row, as a timer deadline.
+    /// The earliest scheduled row, as a timer deadline; or, sooner, the moment a row held while its
+    /// pane's screen reads as nothing known reaches [`delivery::UNRECOGNIZED_SCREEN_BOUND`]; or the
+    /// moment a row held while its
+    /// pane's agent starts may be due. An agent that does not report its own state is up once its
+    /// idle screen stayed quiet for [`delivery::UNVERIFIED_BOOT_QUIET`], and a quiet screen
+    /// publishes no further reading, so no edge would ever judge that row again (row 6 of the
+    /// sps-iv2 live run: a worker's task stayed queued for the agent's start until the run ended).
     async fn next_timer(&self) -> Option<tokio::time::Instant> {
         let (dirty, cached) = {
             let state = self.state.lock();
@@ -1262,6 +2184,8 @@ impl SendQueueWorker {
     /// polling interval: with nothing due and nothing scheduled it only waits.
     pub async fn run(self: Arc<Self>) {
         let mut observations = self.bus.subscribe();
+        let mut removals = self.bus.subscribe_removals();
+        let mut resumes = crate::resume_hold::holds().subscribe();
         if let Err(error) = self.recover().await {
             tracing::warn!(%error, "the send queue was not recovered");
         }
@@ -1283,6 +2207,17 @@ impl SendQueueWorker {
                         state.dirty.extend(pending);
                         state.timer_dirty = true;
                     }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                },
+                removed = removals.recv() => match removed {
+                    Ok((session_id, _)) => self.session_exited(&session_id),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => self.poke_pending(),
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                },
+                released = resumes.recv() => match released {
+                    Ok(crate::resume_hold::Released::Session(session_id)) => self.poke(&session_id),
+                    Ok(crate::resume_hold::Released::All)
+                    | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => self.poke_pending(),
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 },
                 () = self.wake.notified() => {}
@@ -1334,10 +2269,18 @@ mod tests {
         interrupts: AtomicUsize,
         draft: Mutex<Option<QueueReason>>,
         alive: AtomicBool,
+        occupant: Mutex<delivery::PaneOccupant>,
         failed: Mutex<Vec<MutationFailedEvent>>,
+        /// What the pane's evidence says once a busy hold is re-derived.
+        rederived: Mutex<Option<delivery::Rederived>>,
     }
 
     impl SendDispatcher for Fake {
+        fn rederive_busy(&self, _session_id: String) -> BoxFuture<'static, delivery::Rederived> {
+            let rederived = self.rederived.lock().unwrap_or(delivery::Rederived::Held);
+            Box::pin(async move { rederived })
+        }
+
         fn deliver(&self, row: QueuedSend) -> BoxFuture<'static, DispatchOutcome> {
             self.texts.lock().push(row.text.clone());
             let _ = self.delivered.send(row.request_id.clone());
@@ -1372,6 +2315,14 @@ mod tests {
             Box::pin(async move { alive })
         }
 
+        fn occupant(
+            &self,
+            _session_id: &str,
+            _named_registry: Option<&str>,
+        ) -> delivery::PaneOccupant {
+            self.occupant.lock().clone()
+        }
+
         fn mutation_failed(&self, event: MutationFailedEvent) {
             self.failed.lock().push(event);
         }
@@ -1403,7 +2354,12 @@ mod tests {
                 interrupts: AtomicUsize::new(0),
                 draft: Mutex::new(None),
                 alive: AtomicBool::new(true),
+                occupant: Mutex::new(delivery::PaneOccupant::Agent {
+                    registry: "claude".into(),
+                    reported: true,
+                }),
                 failed: Mutex::new(Vec::new()),
+                rederived: Mutex::new(None),
             });
             let worker = SendQueueWorker::new(
                 SendQueueStore::new(store),
@@ -1801,6 +2757,37 @@ mod tests {
     }
 
     #[test]
+    fn a_replay_after_conversation_is_learned_returns_the_existing_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = SendQueueStore::new(Arc::new(
+            CompanionStateStore::open(dir.path().join("state.json")).unwrap(),
+        ));
+        let first = queue
+            .enqueue(&send("r-learn", SendMode::AfterTurn), None, 0, 10)
+            .unwrap();
+        let mut with_conv = send("r-learn", SendMode::AfterTurn);
+        with_conv.expected_conversation_id = Some("conv-1".into());
+        let replayed = queue.enqueue(&with_conv, None, 0, 11).unwrap();
+        assert_eq!(replayed.created_at_ms, first.created_at_ms);
+
+        let mut bound = send("r-bound", SendMode::AfterTurn);
+        bound.expected_conversation_id = Some("conv-1".into());
+        queue.enqueue(&bound, None, 0, 12).unwrap();
+        assert!(
+            queue
+                .enqueue(&send("r-bound", SendMode::AfterTurn), None, 0, 13)
+                .is_ok(),
+            "replay without conversation matches the bound row"
+        );
+        let mut other_conv = send("r-bound", SendMode::AfterTurn);
+        other_conv.expected_conversation_id = Some("conv-2".into());
+        assert!(matches!(
+            queue.enqueue(&other_conv, None, 0, 14),
+            Err(SendQueueError::RequestConflict)
+        ));
+    }
+
+    #[test]
     fn every_delivery_answer_maps_to_one_row_transition() {
         let refusal = |code: ScopeErrorCode, details: serde_json::Value| {
             Err(ScopeError {
@@ -2169,5 +3156,708 @@ mod tests {
             "10WH_BENCH send_queue_next_timer_2000_ticks elapsed_ms={elapsed_ms:.3} disk_reads={disk_reads}"
         );
         assert_eq!(disk_reads, 0);
+    }
+
+    /// LiveA2: an agent that takes 25 s (or 90 s) to start names its conversation only once it
+    /// runs. The message waits through the whole start, then up to the bound for the name, and
+    /// is typed once; a ready agent that never names it gets CONVERSATION_IDENTITY_UNKNOWN.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_start_holds_a_message_for_its_conversation_name_then_types_it_once() {
+        for start_ms in [25_000_u64, 90_000] {
+            let now = clock();
+            let mut fx = Fixture::at(&now);
+            *fx.fake.occupant.lock() = delivery::PaneOccupant::Agent {
+                registry: "omo".into(),
+                reported: false,
+            };
+            fx.read(AgentControlState::Idle);
+            let mut payload = send("slow", SendMode::AfterTurn);
+            payload.expected_conversation_id = Some("conv-A".into());
+            fx.worker.submit(payload, None).await.unwrap();
+            fx.worker
+                .drain_sessions([SESSION.to_string()].into_iter().collect())
+                .await;
+            assert_eq!(
+                fx.row("slow").status,
+                SendStatus::Queued {
+                    reason: QueueReason::AgentBooting
+                },
+                "held while the agent starts"
+            );
+            now.fetch_add(start_ms, SeqCst);
+            tokio::time::advance(Duration::from_millis(start_ms)).await;
+            fx.read(AgentControlState::Idle);
+            // The agent's screen stays quiet after its idle reading: it is up.
+            tokio::time::advance(delivery::UNVERIFIED_BOOT_QUIET * 2).await;
+            fx.worker
+                .drain_sessions([SESSION.to_string()].into_iter().collect())
+                .await;
+            assert!(
+                fx.deliveries().is_empty(),
+                "ready, but its conversation is not named yet"
+            );
+            assert!(matches!(fx.row("slow").status, SendStatus::Queued { .. }));
+            now.fetch_add(5_000, SeqCst);
+            tokio::time::advance(Duration::from_secs(5)).await;
+            fx.bus.set_provider_session_id(SESSION, Some("conv-A"));
+            fx.read(AgentControlState::Idle);
+            // The agent's screen stays quiet after its idle reading: it is up.
+            tokio::time::advance(delivery::UNVERIFIED_BOOT_QUIET * 2).await;
+            fx.worker
+                .drain_sessions([SESSION.to_string()].into_iter().collect())
+                .await;
+            assert_eq!(fx.deliveries(), ["slow"], "start {start_ms} ms");
+            fx.worker
+                .drain_sessions([SESSION.to_string()].into_iter().collect())
+                .await;
+            assert!(fx.deliveries().is_empty(), "typed once");
+        }
+
+        let now = clock();
+        let mut fx = Fixture::at(&now);
+        fx.read(AgentControlState::Idle);
+        let mut payload = send("never", SendMode::AfterTurn);
+        payload.expected_conversation_id = Some("conv-A".into());
+        fx.worker.submit(payload, None).await.unwrap();
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        fx.read(AgentControlState::Idle);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert!(matches!(fx.row("never").status, SendStatus::Queued { .. }));
+        now.fetch_add(delivery::REDERIVE_BOUND.as_millis() as u64, SeqCst);
+        tokio::time::advance(delivery::REDERIVE_BOUND).await;
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert!(fx.deliveries().is_empty());
+        assert!(
+            matches!(&fx.row("never").status, SendStatus::Failed { code, .. } if code == crate::CONVERSATION_IDENTITY_UNKNOWN_CODE),
+            "the sender is told: {:?}",
+            fx.row("never").status
+        );
+    }
+
+    /// A message sent while a real turn runs for 10 min into an agent whose transcript cannot be
+    /// read (its screen keeps changing) waits for the turn's end and is typed once; it is not
+    /// failed at the bound.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_turn_with_an_unreadable_transcript_holds_the_message_until_it_ends() {
+        let now = clock();
+        let mut fx = Fixture::at(&now);
+        // No transcript; the gateway reads the screen: it keeps changing, a running turn.
+        *fx.fake.rederived.lock() = Some(delivery::Rederived::Held);
+        fx.read(AgentControlState::Working);
+        fx.worker
+            .submit(send("long", SendMode::AfterTurn), None)
+            .await
+            .unwrap();
+        fx.worker.drain().await;
+        for _ in 0..30 {
+            now.fetch_add(20_000, SeqCst);
+            tokio::time::advance(Duration::from_secs(20)).await;
+            fx.worker.drain().await;
+        }
+        assert!(fx.deliveries().is_empty());
+        assert_eq!(
+            fx.row("long").status,
+            SendStatus::Queued {
+                reason: QueueReason::AgentBusy
+            },
+            "a running turn holds it, transcript or not"
+        );
+        fx.read(AgentControlState::Idle);
+        fx.worker.drain().await;
+        assert_eq!(fx.deliveries(), ["long"]);
+        fx.worker.drain().await;
+        assert!(fx.deliveries().is_empty(), "typed once");
+    }
+
+    fn chat(request_id: &str, text: &str) -> ChatSend {
+        ChatSend {
+            request_id: request_id.into(),
+            session_id: SESSION.into(),
+            text: text.into(),
+            expected_conversation_id: None,
+            registry_id: None,
+            attachment_ids: Vec::new(),
+            staged_dirs: Vec::new(),
+            unconfirmed: false,
+            agent_mark: None,
+        }
+    }
+
+    #[test]
+    fn chat_messages_keep_their_order_and_a_repeated_request_id_adds_nothing() {
+        let fx = Fixture::at(&clock());
+        let queue = fx.worker.store();
+        for id in ["c-2", "c-1"] {
+            queue.enqueue_chat(chat(id, id), None, 10).unwrap();
+        }
+        // The same message again adds nothing; the same id with other words is another message.
+        let again = queue.enqueue_chat(chat("c-2", "c-2"), None, 99).unwrap();
+        assert_eq!(again.created_at_ms, 10);
+        assert!(matches!(
+            queue.enqueue_chat(chat("c-2", "other words"), None, 99),
+            Err(SendQueueError::RequestConflict)
+        ));
+        let ids: Vec<String> = queue
+            .rows()
+            .unwrap()
+            .into_iter()
+            .map(|row| row.request_id)
+            .collect();
+        assert_eq!(ids, ["c-2", "c-1"]);
+    }
+
+    #[test]
+    fn a_waiting_row_is_edited_and_removed_only_by_its_own_pane() {
+        let fx = Fixture::at(&clock());
+        let queue = fx.worker.store();
+        queue.enqueue_chat(chat("c-1", "first"), None, 10).unwrap();
+        assert!(queue
+            .edit_text("another-pane", "c-1", "stolen", Vec::new(), 11)
+            .unwrap()
+            .is_none());
+        queue
+            .edit_text(SESSION, "c-1", "second", Vec::new(), 11)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fx.row("c-1").text, "second");
+        assert!(queue.cancel("another-pane", "c-1", 12).unwrap().is_none());
+        queue.cancel(SESSION, "c-1", 12).unwrap().unwrap();
+        assert_eq!(fx.row("c-1").status, SendStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_chat_row_is_never_typed_and_holds_later_ones_until_retried() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        let mut held = chat("c-old", "maybe typed");
+        held.unconfirmed = true;
+        queue.enqueue_chat(held, None, 10).unwrap();
+        queue
+            .enqueue_chat(chat("c-next", "after it"), None, 11)
+            .unwrap();
+        fx.read(AgentControlState::Idle);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert!(fx.deliveries().is_empty());
+
+        queue
+            .retry_unknown(SESSION, "c-old", "c-retry", 12)
+            .unwrap()
+            .unwrap();
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert_eq!(fx.deliveries(), ["c-retry"]);
+        assert_eq!(fx.row("c-old").status, SendStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_row_holds_every_row_of_its_pane_send_now_included() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        let mut held = chat("c-old", "maybe typed");
+        held.unconfirmed = true;
+        queue.enqueue_chat(held, None, 10).unwrap();
+        queue
+            .enqueue_chat(chat("c-now", "urgent"), None, 11)
+            .unwrap();
+        queue.send_now(SESSION, "c-now", 12).unwrap().unwrap();
+        fx.read(AgentControlState::Working);
+        fx.worker
+            .submit(send("r-scheduled", SendMode::AfterTurn), None)
+            .await
+            .unwrap();
+        fx.read(AgentControlState::Idle);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert!(fx.deliveries().is_empty());
+        assert!(matches!(fx.row("c-now").status, SendStatus::Queued { .. }));
+        assert!(matches!(
+            fx.row("r-scheduled").status,
+            SendStatus::Queued { .. }
+        ));
+        // Resolving it releases the queue, "Send now" first.
+        queue.resolve_unknown("c-old", 13).unwrap().unwrap();
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert_eq!(fx.deliveries(), ["c-now"]);
+    }
+
+    #[tokio::test]
+    async fn a_row_being_typed_when_its_pane_exits_becomes_unknown() {
+        let fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        queue.enqueue_chat(chat("c-1", "typing"), None, 10).unwrap();
+        queue
+            .enqueue_chat(chat("c-2", "waiting"), None, 11)
+            .unwrap();
+        queue.begin_dispatch("c-1", 12).unwrap().unwrap();
+        fx.fake.alive.store(false, SeqCst);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert!(matches!(fx.row("c-1").status, SendStatus::Unknown { .. }));
+        assert!(matches!(fx.row("c-2").status, SendStatus::Failed { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_dropped_mid_way_becomes_unknown_and_holds_the_queue() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        queue.enqueue_chat(chat("c-1", "typing"), None, 10).unwrap();
+        queue.enqueue_chat(chat("c-2", "after"), None, 11).unwrap();
+        queue.begin_dispatch("c-1", 12).unwrap().unwrap();
+        fx.read(AgentControlState::Idle);
+        for _ in 0..2 {
+            fx.worker
+                .drain_sessions([SESSION.to_string()].into_iter().collect())
+                .await;
+        }
+        assert!(matches!(fx.row("c-1").status, SendStatus::Unknown { .. }));
+        assert!(fx.deliveries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn drain_refuses_a_pane_whose_agent_returned_to_shell() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        queue.enqueue_chat(chat("c-1", "hello"), None, 10).unwrap();
+        *fx.fake.occupant.lock() = delivery::PaneOccupant::Shell;
+        fx.read(AgentControlState::Idle);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert!(fx.deliveries().is_empty());
+        assert_eq!(
+            fx.row("c-1").status,
+            SendStatus::Queued {
+                reason: QueueReason::NoAgent
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn immediate_send_waits_for_the_typing_gate() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        queue.enqueue_chat(chat("c-1", "now"), None, 10).unwrap();
+        queue.send_now(SESSION, "c-1", 11).unwrap().unwrap();
+        // "Send now" may type while the agent works, never over an open prompt.
+        let mut blocked = reading(SESSION, AgentControlState::Blocked);
+        blocked.prompt_id = Some("permission".into());
+        let observation = fx.bus.publish(blocked);
+        fx.worker.observe(&observation);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert!(fx.deliveries().is_empty());
+        assert_eq!(
+            fx.row("c-1").status,
+            SendStatus::Queued {
+                reason: QueueReason::PromptOpen
+            }
+        );
+        fx.read(AgentControlState::Working);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert_eq!(fx.deliveries(), ["c-1"]);
+    }
+
+    /// D13: the interrupt key goes only to an agent that can take it, and the message after it
+    /// only into the pane once that agent reads idle.
+    #[tokio::test]
+    async fn an_interrupt_row_never_keys_a_shell_or_an_open_prompt() {
+        let mut fx = Fixture::at(&clock());
+        let mut blocked = reading(SESSION, AgentControlState::Blocked);
+        blocked.prompt_id = Some("permission".into());
+        let observation = fx.bus.publish(blocked);
+        fx.worker.observe(&observation);
+        let row = fx
+            .worker
+            .submit(send("r-int", SendMode::Interrupt), None)
+            .await
+            .unwrap();
+        assert_eq!(fx.fake.interrupts.load(SeqCst), 0);
+        assert!(row.interrupt_dispatched_at_ms.is_none());
+        assert_eq!(
+            row.status,
+            SendStatus::Queued {
+                reason: QueueReason::PromptOpen
+            }
+        );
+
+        // The prompt closes and the same agent works on: now the key may go.
+        fx.read(AgentControlState::Working);
+        fx.worker.drain().await;
+        assert_eq!(fx.fake.interrupts.load(SeqCst), 1);
+        assert_eq!(fx.deliveries(), ["r-int"]);
+
+        // A pane whose agent returned to its shell gets no interrupt key at all. (An agent that
+        // starts there afterwards is a new run, which a row queued for the old one never reaches.)
+        let mut fx = Fixture::at(&clock());
+        *fx.fake.occupant.lock() = delivery::PaneOccupant::Shell;
+        fx.read(AgentControlState::Working);
+        fx.worker
+            .submit(send("r-shell", SendMode::Interrupt), None)
+            .await
+            .unwrap();
+        fx.worker.drain().await;
+        assert_eq!(fx.fake.interrupts.load(SeqCst), 0);
+        assert!(fx.deliveries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn launch_prompt_waits_for_explicit_idle_after_boot() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        // An agent without its own hook: only an idle reading after it arrived proves it booted.
+        *fx.fake.occupant.lock() = delivery::PaneOccupant::Agent {
+            registry: "omo".into(),
+            reported: false,
+        };
+        fx.read(AgentControlState::Idle);
+        queue
+            .enqueue_chat(chat("c-1", "first prompt"), None, 10)
+            .unwrap();
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert!(fx.deliveries().is_empty());
+        assert_eq!(
+            fx.row("c-1").status,
+            SendStatus::Queued {
+                reason: QueueReason::AgentBooting
+            }
+        );
+        fx.read(AgentControlState::Idle);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert_eq!(fx.deliveries(), ["c-1"]);
+    }
+
+    /// Row 6 of the sps-iv2 live run: the worker's task was queued while its agent started; the
+    /// agent (no hook of its own) went idle and its quiet screen published no further reading, so
+    /// the row stayed queued for good. The worker's own loop now judges it again once the screen
+    /// stayed quiet. On b4dce5be4 nothing woke the loop and this times out.
+    #[tokio::test]
+    async fn a_prompt_held_for_a_quiet_booted_agent_is_delivered_without_another_reading() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        *fx.fake.occupant.lock() = delivery::PaneOccupant::Agent {
+            registry: "maho".into(),
+            reported: false,
+        };
+        fx.read(AgentControlState::Idle);
+        queue
+            .enqueue_chat(chat("task", "the worker's task"), None, 10)
+            .unwrap();
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert_eq!(
+            fx.row("task").status,
+            SendStatus::Queued {
+                reason: QueueReason::AgentBooting
+            }
+        );
+        let running = tokio::spawn(Arc::clone(&fx.worker).run());
+        let delivered =
+            tokio::time::timeout(delivery::UNVERIFIED_BOOT_QUIET * 5, fx.delivered.recv()).await;
+        running.abort();
+        assert_eq!(
+            delivered.expect("the task is typed once the screen stayed quiet"),
+            Some("task".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn late_bound_row_does_not_bind_to_a_conversation_started_after_enqueue() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        fx.bus.note_agent(SESSION, true, true);
+        let mut send = chat("c-1", "for the first agent");
+        send.agent_mark = fx.bus.agent_mark(SESSION);
+        queue.enqueue_chat(send, None, 10).unwrap();
+        // The agent quits and another starts a new conversation in the same pane.
+        fx.bus.agent_left(SESSION);
+        fx.bus.note_agent(SESSION, true, true);
+        fx.bus.set_provider_session_id(SESSION, Some("conv-new"));
+        fx.read(AgentControlState::Idle);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert!(fx.deliveries().is_empty());
+        let row = fx.row("c-1");
+        assert_eq!(row.expected_conversation_id, None);
+        assert_eq!(
+            row.status,
+            SendStatus::Queued {
+                reason: QueueReason::ConversationChanged
+            }
+        );
+    }
+
+    /// I8: a row queued before a restart or handover is not held for the agent of the new run.
+    #[tokio::test]
+    async fn a_row_queued_by_an_earlier_daemon_run_is_not_held_for_a_new_agent() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        let mut send = chat("c-1", "queued before the update");
+        send.agent_mark = Some("earlier-run:1".into());
+        queue.enqueue_chat(send, None, 10).unwrap();
+        fx.bus.note_agent(SESSION, true, true);
+        fx.read(AgentControlState::Idle);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert_eq!(fx.deliveries(), ["c-1"]);
+    }
+
+    #[test]
+    fn a_retry_keeps_the_conversation_the_message_was_meant_for() {
+        let fx = Fixture::at(&clock());
+        let queue = fx.worker.store();
+        let mut held = chat("c-old", "maybe typed");
+        held.unconfirmed = true;
+        held.expected_conversation_id = Some("conv-a".into());
+        queue.enqueue_chat(held, None, 10).unwrap();
+        let retried = queue
+            .retry_unknown(SESSION, "c-old", "c-retry", 11)
+            .unwrap()
+            .unwrap();
+        assert_eq!(retried.expected_conversation_id.as_deref(), Some("conv-a"));
+    }
+
+    #[tokio::test]
+    async fn a_queued_image_reaches_the_agent_and_is_removed_after_its_turn() {
+        let mut fx = Fixture::at(&clock());
+        let staged = tempfile::tempdir().unwrap();
+        let dir = staged.path().join("image");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("shot.png"), b"png").unwrap();
+        let mut send = chat("c-image", "look at @shot.png");
+        send.attachment_ids = vec!["image".into()];
+        send.staged_dirs = vec![dir.clone()];
+        // The client is gone after this: only the worker touches the row.
+        fx.worker.store().enqueue_chat(send, None, 10).unwrap();
+        fx.read(AgentControlState::Idle);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert_eq!(fx.deliveries(), ["c-image"]);
+        assert!(
+            dir.join("shot.png").exists(),
+            "the agent still has to read it"
+        );
+
+        fx.read(AgentControlState::Working);
+        fx.read(AgentControlState::Idle);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert!(!dir.exists());
+        assert!(fx.row("c-image").staged_dirs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_chat_row_for_a_changed_conversation_fails_without_typing() {
+        let mut fx = Fixture::at(&clock());
+        let mut send = chat("c-conv", "for the old conversation");
+        send.expected_conversation_id = Some("conv-A".into());
+        fx.worker.store().enqueue_chat(send, None, 10).unwrap();
+        fx.bus.set_provider_session_id(SESSION, Some("conv-B"));
+        fx.read(AgentControlState::Idle);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert!(fx.deliveries().is_empty());
+        assert!(matches!(fx.row("c-conv").status, SendStatus::Failed { .. }));
+    }
+
+    async fn drain(fx: &Fixture) {
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+    }
+
+    fn staged_image(root: &std::path::Path) -> PathBuf {
+        let dir = root.join("image");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("shot.png"), b"png").unwrap();
+        dir
+    }
+
+    fn chat_with_image(request_id: &str, dir: &std::path::Path) -> ChatSend {
+        let mut send = chat(request_id, "look at @shot.png");
+        send.attachment_ids = vec!["image".into()];
+        send.staged_dirs = vec![dir.to_path_buf()];
+        send
+    }
+
+    #[tokio::test]
+    async fn two_chat_rows_are_typed_one_per_idle_edge() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        queue.enqueue_chat(chat("c-1", "one"), None, 10).unwrap();
+        queue.enqueue_chat(chat("c-2", "two"), None, 11).unwrap();
+
+        fx.read(AgentControlState::Idle);
+        drain(&fx).await;
+        assert_eq!(fx.deliveries(), ["c-1"]);
+
+        fx.read(AgentControlState::Working);
+        drain(&fx).await;
+        assert!(fx.deliveries().is_empty());
+
+        fx.read(AgentControlState::Idle);
+        drain(&fx).await;
+        assert_eq!(fx.deliveries(), ["c-2"]);
+    }
+
+    #[tokio::test]
+    async fn a_restart_leaves_a_typing_chat_row_unconfirmed_and_holds_the_next() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        queue.enqueue_chat(chat("c-1", "one"), None, 10).unwrap();
+        queue.enqueue_chat(chat("c-2", "two"), None, 11).unwrap();
+        queue.begin_dispatch("c-1", 12).unwrap().unwrap();
+
+        fx.worker.recover().await.unwrap();
+        fx.read(AgentControlState::Idle);
+        drain(&fx).await;
+
+        assert!(matches!(fx.row("c-1").status, SendStatus::Unknown { .. }));
+        assert!(matches!(fx.row("c-2").status, SendStatus::Queued { .. }));
+        assert!(fx.deliveries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_now_waits_while_a_prompt_is_open() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        queue.enqueue_chat(chat("c-1", "one"), None, 10).unwrap();
+        queue.send_now(SESSION, "c-1", 11).unwrap().unwrap();
+        let mut prompted = reading(SESSION, AgentControlState::Blocked);
+        prompted.prompt_id = Some("prompt-1".into());
+        let observation = fx.bus.publish(prompted);
+        fx.worker.observe(&observation);
+        drain(&fx).await;
+
+        assert!(fx.deliveries().is_empty());
+        assert!(matches!(
+            fx.row("c-1").status,
+            SendStatus::Queued {
+                reason: QueueReason::PromptOpen
+            }
+        ));
+
+        fx.read(AgentControlState::Working);
+        drain(&fx).await;
+        assert_eq!(fx.deliveries(), ["c-1"]);
+    }
+
+    #[tokio::test]
+    async fn a_pane_exit_fails_waiting_rows_and_removes_every_rows_files() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        let staged = tempfile::tempdir().unwrap();
+        let dir = staged_image(staged.path());
+        let mut unconfirmed = chat_with_image("c-old", &dir);
+        unconfirmed.unconfirmed = true;
+        queue.enqueue_chat(unconfirmed, None, 10).unwrap();
+        queue
+            .enqueue_chat(chat("c-next", "after it"), None, 11)
+            .unwrap();
+
+        fx.fake.alive.store(false, SeqCst);
+        fx.worker.session_exited(SESSION);
+        drain(&fx).await;
+
+        assert!(!dir.exists());
+        assert!(matches!(fx.row("c-old").status, SendStatus::Unknown { .. }));
+        assert!(matches!(fx.row("c-next").status, SendStatus::Failed { .. }));
+        assert!(fx.deliveries().is_empty());
+    }
+
+    #[test]
+    fn a_file_two_rows_mention_stays_until_neither_needs_it() {
+        let fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        let staged = tempfile::tempdir().unwrap();
+        let dir = staged_image(staged.path());
+        queue
+            .enqueue_chat(chat_with_image("c-1", &dir), None, 10)
+            .unwrap();
+        queue
+            .enqueue_chat(chat_with_image("c-2", &dir), None, 11)
+            .unwrap();
+
+        queue.cancel(SESSION, "c-1", 12).unwrap().unwrap();
+        queue.release_files("c-1", 13).unwrap();
+        assert!(dir.exists());
+
+        queue.cancel(SESSION, "c-2", 14).unwrap().unwrap();
+        queue.release_files("c-2", 15).unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn an_unguarded_row_binds_to_the_first_conversation_and_waits_out_another() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        queue.enqueue_chat(chat("c-1", "one"), None, 10).unwrap();
+        fx.bus.set_provider_session_id(SESSION, Some("conv-A"));
+        fx.read(AgentControlState::Working);
+        drain(&fx).await;
+        assert_eq!(
+            fx.row("c-1").expected_conversation_id.as_deref(),
+            Some("conv-A")
+        );
+
+        fx.bus.set_provider_session_id(SESSION, Some("conv-B"));
+        fx.read(AgentControlState::Idle);
+        drain(&fx).await;
+        assert!(fx.deliveries().is_empty());
+        assert!(matches!(
+            fx.row("c-1").status,
+            SendStatus::Queued {
+                reason: QueueReason::ConversationChanged
+            }
+        ));
+
+        fx.bus.set_provider_session_id(SESSION, Some("conv-A"));
+        fx.read(AgentControlState::Idle);
+        drain(&fx).await;
+        assert_eq!(fx.deliveries(), ["c-1"]);
+    }
+
+    #[test]
+    fn an_ordinary_row_is_written_without_the_chat_fields() {
+        let fx = Fixture::at(&clock());
+        fx.worker
+            .store()
+            .enqueue(&send("r-1", SendMode::AfterTurn), None, 0, 10)
+            .unwrap();
+        let written = serde_json::to_value(fx.row("r-1")).unwrap();
+        for field in [
+            "chat",
+            "immediate",
+            "lateBound",
+            "attachmentIds",
+            "stagedDirs",
+        ] {
+            assert!(written.get(field).is_none(), "{field}");
+        }
     }
 }

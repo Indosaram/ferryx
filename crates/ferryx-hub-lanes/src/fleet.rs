@@ -803,6 +803,7 @@ mod tests {
         let escalation = Escalation {
             session_ref: SessionRef::new("mac", "s1"),
             prompt: PendingPrompt {
+                custom_option_index: None,
                 origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
                 replace_key: None,
                 blocking: false,
@@ -814,7 +815,7 @@ mod tests {
                 options: vec!["Allow".into(), "Deny".into()],
                 screen_revision: None,
             },
-            recommended_index: 1,
+            recommended_index: Some(1),
             reason: "non-local database".into(),
             created_at_ms: 3,
         };
@@ -1052,6 +1053,7 @@ mod tests {
         let escalation = Escalation {
             session_ref: SessionRef::new("mac", "s1"),
             prompt: PendingPrompt {
+                custom_option_index: None,
                 origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
                 replace_key: None,
                 blocking: false,
@@ -1063,7 +1065,7 @@ mod tests {
                 options: Vec::new(),
                 screen_revision: None,
             },
-            recommended_index: 0,
+            recommended_index: Some(0),
             reason: "r".into(),
             created_at_ms: 1,
         };
@@ -1244,6 +1246,7 @@ mod tests {
         let escalations = vec![Escalation {
             session_ref: SessionRef::new("mac", "s2"),
             prompt: PendingPrompt {
+                custom_option_index: None,
                 prompt_id: "p2".into(),
                 kind: "question".into(),
                 question: "Continue?".into(),
@@ -1255,7 +1258,7 @@ mod tests {
                 blocking: false,
                 secret_meta: None,
             },
-            recommended_index: 0,
+            recommended_index: Some(0),
             reason: "needs owner".into(),
             created_at_ms: 1,
         }];

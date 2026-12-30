@@ -866,6 +866,7 @@ async fn agent_resume_startup_validation_failure_before_pty_spawn() {
                 id: "--new".to_string(),
                 transcript_path: None,
             },
+            profile: None,
         }),
     };
 
@@ -911,6 +912,7 @@ async fn agent_resume_startup_validation_failure_before_pty_spawn() {
                 id: "sess-valid-id".to_string(),
                 transcript_path: None,
             },
+            profile: None,
         }),
     };
 
@@ -987,6 +989,7 @@ async fn agent_resume_startup_cwd_jail_enforcement() {
                 id: "sess-valid-id".to_string(),
                 transcript_path: None,
             },
+            profile: None,
         }),
     };
 
@@ -1040,6 +1043,7 @@ fn test_spawn_terminal_request_serde_camelcase_roundtrip() {
         Some(TerminalStartup::AgentResume {
             agent_type,
             provider_session,
+            ..
         }) => {
             assert_eq!(agent_type, "omo");
             assert_eq!(provider_session.key, AgentProviderSessionKey::SessionId);
@@ -1311,11 +1315,13 @@ async fn remote_terminal_spawn_admits_only_agent_resume_as_explicit_startup() {
             command: "/opt/custom/claude".into(),
             args: Vec::new(),
             account_id: None,
+            profile: None,
         },
         TerminalStartup::AgentLaunch {
             command: "claude".into(),
             args: vec!["--append-system-prompt".into(), "custom".into()],
             account_id: None,
+            profile: None,
         },
         TerminalStartup::SetupCommand {
             command: "npm ci".into(),
@@ -1350,6 +1356,7 @@ async fn remote_terminal_spawn_admits_only_agent_resume_as_explicit_startup() {
             command: "claude".into(),
             args: Vec::new(),
             account_id: None,
+            profile: None,
         }),
     )
     .await
@@ -1370,6 +1377,7 @@ async fn remote_terminal_spawn_admits_only_agent_resume_as_explicit_startup() {
             id: "sess-1".into(),
             transcript_path: None,
         },
+        profile: None,
     };
     let err = cmd_terminal_spawn(
         app.handle().clone(),

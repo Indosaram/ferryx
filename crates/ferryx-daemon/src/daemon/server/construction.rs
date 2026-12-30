@@ -217,9 +217,15 @@ impl DaemonServer {
             remote_sessions_path: durable_dir.join("remote_sessions.json"),
             pane_records: Arc::new(crate::daemon::pane_continuity::records::PaneRecorder::new(
                 Arc::clone(&pane_continuity),
+                crate::daemon::role_panes::RolePanes::beside(
+                    &durable_dir.join("remote_sessions.json"),
+                ),
             )),
             pane_continuity,
             recovery: Default::default(),
+            launch_profiles_watched: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "test-support")]
+            launch_capability_override: Mutex::new(None),
             ssh_store_path: isolated_dir
                 .clone()
                 .map(|p| p.join("ssh_hosts.json"))
@@ -278,9 +284,17 @@ impl DaemonServer {
             .output_hub()
             .set_program_status_publisher(program_status_publisher);
         let alert_tx = remote_event_tx.clone();
+        let alert_sessions = Arc::downgrade(&session_service);
         terminal_service
             .output_hub()
             .set_terminal_alert_publisher(Arc::new(move |session_id, alerts| {
+                // Hidden supervisor/worker/job panes never raise bells or OS notifications.
+                if alert_sessions
+                    .upgrade()
+                    .is_some_and(|sessions| !sessions.shown_to_people(&session_id))
+                {
+                    return;
+                }
                 if alerts.bell_count > 0 {
                     let _ = alert_tx.send(DaemonRemoteEvent {
                         event: crate::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL.to_owned(),
@@ -547,46 +561,52 @@ impl DaemonServer {
                                     break;
                                 }
                             }
-                            if let Some(state) = panel_state.upgrade() {
-                                let record = state
-                                    .agent_events
-                                    .attention_record(&observation.session_id);
-                                let triage = state.agent_events.triage(&observation.session_id);
-                                let bus_outcome =
-                                    state.agent_events.outcome(&observation.session_id);
-                                let turn_duration_ms = state
-                                    .agent_events
-                                    .turn_duration_ms(&observation.session_id);
-                                let prompt_action = state
-                                    .agent_events
-                                    .prompt_action(&observation.session_id)
-                                    .map(|(_, action)| action);
-                                let report = state.machine_services.as_ref().and_then(|services| {
-                                    services
-                                        .sessions
-                                        .agent_control_report(&observation.session_id)
-                                });
-                                let delta = crate::daemon::protocol::AgentAttentionDeltaPayload {
-                                    sequence: observation.sequence,
-                                    session_id: observation.session_id.clone(),
-                                    state: observation.state,
-                                    state_source: observation.state_source,
-                                    agent: report.as_ref().and_then(|r| r.agent.clone()),
-                                    episode_id: record.episode_id,
-                                    prompt_id: observation.prompt_id.clone(),
-                                    kind: observation.kind.clone(),
-                                    outcome: bus_outcome.or_else(|| report.and_then(|r| r.outcome)),
-                                    read: observation.read,
-                                    completed_at_ms: observation.completed_at_ms,
-                                    state_since_ms: observation.state_since_ms,
-                                    settled_at_ms: triage.settled_at_ms,
-                                    snooze_until_ms: triage.snooze_until_ms,
-                                    triage_revision: triage.triage_revision,
-                                    prompt_action,
-                                };
-                                let previous = last_deltas.get(&observation.session_id);
-                                let moved = previous
-                                    .is_none_or(|(prev, prev_turn, _)| {
+                            let visible = prune_sessions
+                                .upgrade()
+                                .is_none_or(|sessions| sessions.shown_to_people(&observation.session_id));
+                            if visible {
+                                if let Some(state) = panel_state.upgrade() {
+                                    let record = state
+                                        .agent_events
+                                        .attention_record(&observation.session_id);
+                                    let triage = state.agent_events.triage(&observation.session_id);
+                                    let bus_outcome =
+                                        state.agent_events.outcome(&observation.session_id);
+                                    let turn_duration_ms = state
+                                        .agent_events
+                                        .turn_duration_ms(&observation.session_id);
+                                    let prompt_action = state
+                                        .agent_events
+                                        .prompt_action(&observation.session_id)
+                                        .map(|(_, action)| action);
+                                    let report =
+                                        state.machine_services.as_ref().and_then(|services| {
+                                            services
+                                                .sessions
+                                                .agent_control_report(&observation.session_id)
+                                        });
+                                    let delta =
+                                        crate::daemon::protocol::AgentAttentionDeltaPayload {
+                                            sequence: observation.sequence,
+                                            session_id: observation.session_id.clone(),
+                                            state: observation.state,
+                                            state_source: observation.state_source,
+                                            agent: report.as_ref().and_then(|r| r.agent.clone()),
+                                            episode_id: record.episode_id,
+                                            prompt_id: observation.prompt_id.clone(),
+                                            kind: observation.kind.clone(),
+                                            outcome: bus_outcome
+                                                .or_else(|| report.and_then(|r| r.outcome)),
+                                            read: observation.read,
+                                            completed_at_ms: observation.completed_at_ms,
+                                            state_since_ms: observation.state_since_ms,
+                                            settled_at_ms: triage.settled_at_ms,
+                                            snooze_until_ms: triage.snooze_until_ms,
+                                            triage_revision: triage.triage_revision,
+                                            prompt_action,
+                                        };
+                                    let previous = last_deltas.get(&observation.session_id);
+                                    let moved = previous.is_none_or(|(prev, prev_turn, _)| {
                                         prev.state != delta.state
                                             || prev.state_source != delta.state_source
                                             || prev.agent != delta.agent
@@ -601,59 +621,63 @@ impl DaemonServer {
                                             || prev.prompt_action != delta.prompt_action
                                             || *prev_turn != turn_duration_ms
                                     });
-                                // Repaints of a working pane arrive constantly; the ownership
-                                // lookup reads the hub store, so they keep the last answer.
-                                let previous_owned = previous.map(|(_, _, owned)| *owned);
-                                let supervisor_owned = match previous_owned {
-                                    Some(owned)
-                                        if !moved
-                                            && observation.state
-                                                == crate::agent_control::AgentControlState::Working =>
-                                    {
-                                        owned
-                                    }
-                                    _ => {
-                                        session_is_supervisor_owned(&state, &observation.session_id)
+                                    // Repaints of a working pane arrive constantly; the ownership
+                                    // lookup reads the hub store, so they keep the last answer.
+                                    let previous_owned = previous.map(|(_, _, owned)| *owned);
+                                    let supervisor_owned = match previous_owned {
+                                        Some(owned)
+                                            if !moved
+                                                && observation.state
+                                                    == crate::agent_control::AgentControlState::Working =>
+                                        {
+                                            owned
+                                        }
+                                        _ => {
+                                            session_is_supervisor_owned(
+                                                &state,
+                                                &observation.session_id,
+                                            )
                                             .await
-                                    }
-                                };
-                                if moved || previous_owned != Some(supervisor_owned) {
-                                    if let Ok(mut payload) = serde_json::to_value(&delta) {
-                                        if let Some(obj) = payload.as_object_mut() {
-                                            if let Some(turn_ms) = turn_duration_ms {
+                                        }
+                                    };
+                                    if moved || previous_owned != Some(supervisor_owned) {
+                                        if let Ok(mut payload) = serde_json::to_value(&delta) {
+                                            if let Some(obj) = payload.as_object_mut() {
+                                                if let Some(turn_ms) = turn_duration_ms {
+                                                    obj.insert(
+                                                        "turnDurationMs".to_owned(),
+                                                        serde_json::json!(turn_ms),
+                                                    );
+                                                }
                                                 obj.insert(
-                                                    "turnDurationMs".to_owned(),
-                                                    serde_json::json!(turn_ms),
+                                                    "supervisorOwned".to_owned(),
+                                                    serde_json::json!(supervisor_owned),
                                                 );
                                             }
-                                            obj.insert(
-                                                "supervisorOwned".to_owned(),
-                                                serde_json::json!(supervisor_owned),
-                                            );
+                                            let _ = prompt_tx.send(DaemonRemoteEvent {
+                                                event: crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                                                    .to_owned(),
+                                                payload,
+                                            });
                                         }
-                                        let _ = prompt_tx.send(DaemonRemoteEvent {
-                                            event: crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
-                                                .to_owned(),
-                                            payload,
-                                        });
+                                        last_deltas.insert(
+                                            observation.session_id.clone(),
+                                            (delta, turn_duration_ms, supervisor_owned),
+                                        );
                                     }
-                                    last_deltas.insert(
-                                        observation.session_id.clone(),
-                                        (delta, turn_duration_ms, supervisor_owned),
-                                    );
                                 }
-                            }
-                            if !crate::terminal::paired_runtime::Runtime::owns(
-                                &observation.session_id,
-                            ) && panel.lock().moved(&observation)
-                            {
-                                if let Some(state) = panel_state.upgrade() {
-                                    ferryx_foundation::task::spawn(relay_panel_session(
-                                        state,
-                                        observation.session_id.clone(),
-                                        session_tx.clone(),
-                                        panel.clone(),
-                                    ));
+                                if !crate::terminal::paired_runtime::Runtime::owns(
+                                    &observation.session_id,
+                                ) && panel.lock().moved(&observation)
+                                {
+                                    if let Some(state) = panel_state.upgrade() {
+                                        ferryx_foundation::task::spawn(relay_panel_session(
+                                            state,
+                                            observation.session_id.clone(),
+                                            session_tx.clone(),
+                                            panel.clone(),
+                                        ));
+                                    }
                                 }
                             }
                             // The desktop re-reads a row's prompt on a push, so a repaint that keeps
@@ -769,6 +793,15 @@ impl DaemonServer {
                 remote_state_cb.clear_active_selection();
                 *remote_state_cb.is_running.write() = false;
                 *remote_state_cb.bound_address.write() = None;
+            });
+        }
+        // A request waiting only for the supervisor's reply is not in-flight work: the commit's
+        // gate ends its wait before the drain, and an aborted commit lets it wait again.
+        #[cfg(feature = "hub")]
+        {
+            let remote_state_gate = Arc::clone(&remote_state);
+            handover_manager.on_accept_gate(move |closed| {
+                crate::hub_runtime::release_reply_waits(&remote_state_gate, closed);
             });
         }
 

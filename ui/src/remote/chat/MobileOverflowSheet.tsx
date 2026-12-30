@@ -17,6 +17,7 @@ import {
 import { MobileSheet, MobileSheetItem } from "./MobileSheet";
 import { formatMailUnread, remoteMailLabels } from "../RemoteMailSurface";
 
+import { tr } from "../../mail/app/i18n/language";
 /**
  * Phone overflow action sheet (plan todo 7f): exposes secondary actions like new terminal,
  * new worktree, host switcher or sign out, plus connection info.
@@ -94,14 +95,14 @@ export function MobileOverflowSheet({
     <MobileSheet
       open={open}
       onOpenChange={changeOpen}
-      title="Actions"
+      title={tr("Actions", "메뉴")}
       ariaLabel="Actions"
       testId="mobile-overflow-sheet"
     >
       {onOpenSearch ? (
         <MobileSheetItem
           icon={Search}
-          label="Search"
+          label={tr("Search", "검색")}
           onSelect={() => {
             onOpenSearch();
             changeOpen(false);
@@ -113,7 +114,7 @@ export function MobileOverflowSheet({
       {onOpenFindInThread ? (
         <MobileSheetItem
           icon={Search}
-          label="Find in thread"
+          label={tr("Find in thread", "대화에서 찾기")}
           onSelect={() => {
             onOpenFindInThread();
             changeOpen(false);
@@ -125,7 +126,7 @@ export function MobileOverflowSheet({
       {onOpenSwitcher ? (
         <MobileSheetItem
           icon={ArrowLeftRight}
-          label="Switch session"
+          label={tr("Switch session", "세션 전환")}
           onSelect={() => {
             onOpenSwitcher();
             changeOpen(false);
@@ -137,7 +138,7 @@ export function MobileOverflowSheet({
             {onOpenChat ? (
         <MobileSheetItem
           icon={MessageSquare}
-          label="Back to chat"
+          label={tr("Back to chat", "채팅으로 돌아가기")}
           onSelect={() => {
             onOpenChat();
             changeOpen(false);
@@ -149,7 +150,7 @@ export function MobileOverflowSheet({
       {onOpenTerminal ? (
         <MobileSheetItem
           icon={SquareTerminal}
-          label="Open terminal"
+          label={tr("Open terminal", "터미널 열기")}
           onSelect={() => {
             onOpenTerminal();
             changeOpen(false);
@@ -163,7 +164,7 @@ export function MobileOverflowSheet({
       {onNewTerminal ? (
         <MobileSheetItem
           icon={Plus}
-          label="New terminal"
+          label={tr("New terminal", "새 터미널")}
           disabled={disabled}
           onSelect={() => {
             onNewTerminal();
@@ -176,7 +177,7 @@ export function MobileOverflowSheet({
       {onNewWorktree ? (
         <MobileSheetItem
           icon={GitBranch}
-          label="New worktree"
+          label={tr("New worktree", "새 워크트리")}
           disabled={disabled}
           onSelect={() => {
             onNewWorktree();
@@ -189,7 +190,7 @@ export function MobileOverflowSheet({
       {onOpenMachines ? (
         <MobileSheetItem
           icon={Server}
-          label="Computers"
+          label={tr("Computers", "컴퓨터")}
           onSelect={() => {
             onOpenMachines();
             changeOpen(false);
@@ -201,7 +202,7 @@ export function MobileOverflowSheet({
       {onOpenBrowser ? (
         <MobileSheetItem
           icon={Globe}
-          label="Open browser"
+          label={tr("Open browser", "브라우저 열기")}
           onSelect={() => {
             onOpenBrowser();
             changeOpen(false);
@@ -243,7 +244,7 @@ export function MobileOverflowSheet({
       {onOpenPhoneAlerts ? (
         <MobileSheetItem
           icon={Bell}
-          label="Phone alerts"
+          label={tr("Phone alerts", "휴대폰 알림")}
           onSelect={() => {
             onOpenPhoneAlerts();
             changeOpen(false);
@@ -255,7 +256,7 @@ export function MobileOverflowSheet({
       {onOpenPreview ? (
         <MobileSheetItem
           icon={Eye}
-          label="Preview dev server"
+          label={tr("Preview dev server", "개발 서버 미리보기")}
           onSelect={() => {
             onOpenPreview();
             changeOpen(false);
@@ -267,7 +268,7 @@ export function MobileOverflowSheet({
       {onOpenAppearance ? (
         <MobileSheetItem
           icon={Palette}
-          label="Settings"
+          label={tr("Settings", "설정")}
           onSelect={() => {
             onOpenAppearance();
             changeOpen(false);
@@ -279,7 +280,7 @@ export function MobileOverflowSheet({
       {onOpenChatPreferences ? (
         <MobileSheetItem
           icon={MessageSquare}
-          label="Chat preferences"
+          label={tr("Chat preferences", "채팅 설정")}
           onSelect={() => {
             onOpenChatPreferences();
             changeOpen(false);
@@ -292,8 +293,8 @@ export function MobileOverflowSheet({
         <div className="mt-1 border-t border-chat-border pt-1">
           <MobileSheetItem
             icon={LogOut}
-            label={confirmingSignOut ? "Tap again to sign out" : "Sign out"}
-            description={confirmingSignOut ? "You'll need to sign in again on this phone." : undefined}
+            label={confirmingSignOut ? tr("Tap again to sign out", "한 번 더 탭하면 로그아웃합니다") : tr("Sign out", "로그아웃")}
+            description={confirmingSignOut ? tr("You'll need to sign in again on this phone.", "이 휴대폰에서 다시 로그인해야 합니다.") : undefined}
             danger
             onSelect={() => {
               if (!confirmingSignOut) {

@@ -509,7 +509,7 @@ pub async fn run_payload(
     let model_id = job_model(payload);
     let script = script_from_payload(payload);
     let script_output = if let Some(script) = script.as_deref() {
-        Some(job_script(payload, script, cwd.as_deref(), model_id.as_deref()).await?)
+        Some(job_script(pool, payload, script, cwd.as_deref(), model_id.as_deref()).await?)
     } else {
         None
     };
@@ -618,8 +618,22 @@ pub async fn run_payload(
         })
         .unwrap_or_default();
     let scripted = script_output.is_some() || payload.get("monitor_script").is_some();
+    let run_id = CRON_RUN.try_with(Clone::clone).ok();
+    let job = crate::supervisor::model_turn::JobTurn {
+        job_id,
+        run_id: run_id.as_deref(),
+        prompt: &task,
+        model: model_id.as_deref(),
+        toolsets: &toolsets,
+        cwd: cwd.as_deref(),
+        timeout: payload
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .filter(|secs| *secs > 0)
+            .map(std::time::Duration::from_secs),
+    };
     let output = model
-        .complete_with(&task, model_id.as_deref(), &toolsets)
+        .complete_job(&job)
         .await
         .map_err(|error| match scripted {
             true => cut_short(error),
@@ -734,7 +748,7 @@ async fn monitor_hash(
     let Some(script) = script else {
         return Ok(Monitor::Absent);
     };
-    let output = job_script(payload, script, cwd, model).await?;
+    let output = job_script(pool, payload, script, cwd, model).await?;
     let hash = format!("{:x}", Sha256::digest(output.as_bytes()));
     let previous: Option<String> =
         sqlx::query_scalar("SELECT last_hash FROM cron_monitor_states WHERE job_id = ?")
@@ -799,6 +813,7 @@ fn run_on(payload: &Value) -> Option<&str> {
 /// A host that cannot be asked fails the run with its own reason; the script never falls back
 /// to this machine, which may lack what the job needs.
 async fn job_script(
+    pool: &sqlx::SqlitePool,
     payload: &Value,
     script: &str,
     cwd: Option<&Path>,
@@ -806,7 +821,7 @@ async fn job_script(
 ) -> Result<String> {
     let timeout = timeout_secs(payload);
     let Some(name) = run_on(payload) else {
-        return run_script(script, timeout, cwd, model).await;
+        return run_script(script, timeout, cwd, model, llm_program(pool).await).await;
     };
     let transport = crate::paired_lane::current();
     let host = transport
@@ -814,7 +829,7 @@ async fn job_script(
         .await
         .map_err(|refusal| HubError::message(format!("cron run_on {name}: {refusal}")))?;
     let Some(host) = host else {
-        return run_script(script, timeout, cwd, model).await;
+        return run_script(script, timeout, cwd, model, llm_program(pool).await).await;
     };
     let run_cwd = payload.get("run_cwd").and_then(Value::as_str).unwrap_or("");
     let aside_login = crate::hub_env::var_os(CRON_ASIDE_LOGIN_ENV)
@@ -892,11 +907,22 @@ pub fn split_script_failure(error: &str) -> Option<(&str, &str)> {
     })
 }
 
+/// The agent program a script here calls through [`CRON_LLM_BIN_ENV`], unless the environment
+/// names one already.
+async fn llm_program(pool: &sqlx::SqlitePool) -> Option<(String, String)> {
+    if crate::hub_env::var_os(CRON_LLM_BIN_ENV).is_some() {
+        return None;
+    }
+    crate::supervisor::restricted::job_program(pool).await
+}
+
+/// `llm` is the harness id and program of the agent jobs run on ([`llm_program`]).
 async fn run_script(
     script: &str,
     timeout_secs: u64,
     cwd: Option<&Path>,
     model: Option<&str>,
+    llm: Option<(String, String)>,
 ) -> Result<String> {
     let mut command = crate::child_env::command("sh");
     command.arg("-c").arg(script);
@@ -907,16 +933,9 @@ async fn run_script(
     if let Some(run) = exported_run() {
         command.env(CRON_RUN_ENV, run);
     }
-    if crate::hub_env::var_os(CRON_LLM_BIN_ENV).is_none() {
-        let core = crate::supervisor::core_agent::installed();
-        let program = match core {
-            Some(core) => core.program().await,
-            None => None,
-        };
-        if let Some((harness, bin)) = program {
-            command.env(CRON_LLM_BIN_ENV, bin);
-            command.env(CRON_LLM_HARNESS_ENV, harness);
-        }
+    if let Some((harness, bin)) = llm {
+        command.env(CRON_LLM_BIN_ENV, bin);
+        command.env(CRON_LLM_HARNESS_ENV, harness);
     }
     if crate::hub_env::var_os(CRON_ASIDE_BIN_ENV).is_none() {
         if let Some(bin) = crate::child_env::which("aside") {
@@ -1149,7 +1168,7 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("fx-cron-env-{}", uuid::Uuid::new_v4().simple()));
         let gone = root.join("gateway");
-        let error = run_script("printf hi", 10, Some(&gone), None)
+        let error = run_script("printf hi", 10, Some(&gone), None, None)
             .await
             .unwrap_err()
             .to_string();
@@ -1162,7 +1181,7 @@ mod tests {
         std::fs::create_dir_all(&gone).unwrap();
         assert!(fault.resolved());
         assert_eq!(
-            run_script("printf hi", 10, Some(&gone), None)
+            run_script("printf hi", 10, Some(&gone), None, None)
                 .await
                 .unwrap(),
             "hi"
@@ -1175,14 +1194,14 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("fx-cron-env-{}", uuid::Uuid::new_v4().simple()));
         let script = root.join("jobs/collect.sh");
-        let error = run_script(&format!("sh {}", script.display()), 10, None, None)
+        let error = run_script(&format!("sh {}", script.display()), 10, None, None, None)
             .await
             .unwrap_err()
             .to_string();
         let fault = EnvironmentFault::parse(&error).unwrap_or_else(|| panic!("{error}"));
         assert_eq!(fault.missing, MissingKind::Directory);
         assert_eq!(fault.path, root.to_string_lossy());
-        let bug = run_script("echo 'KeyError: x' 1>&2; exit 2", 10, None, None)
+        let bug = run_script("echo 'KeyError: x' 1>&2; exit 2", 10, None, None, None)
             .await
             .unwrap_err()
             .to_string();
@@ -1201,12 +1220,12 @@ mod tests {
         let script = "printf %s \"$FERRYX_CRON_RUN_ID\"";
         let rerun = with_incident(
             "run-failed",
-            with_run("run-rerun", run_script(script, 10, None, None)),
+            with_run("run-rerun", run_script(script, 10, None, None, None)),
         )
         .await
         .unwrap();
         assert_eq!(rerun, "run-failed");
-        let plain = with_run("run-1", run_script(script, 10, None, None))
+        let plain = with_run("run-1", run_script(script, 10, None, None, None))
             .await
             .unwrap();
         assert_eq!(plain, "run-1");
@@ -1227,6 +1246,40 @@ mod tests {
         assert!(missing_command_line("sh: 1: bun: not found").is_some());
     }
 
+    /// A script is handed the program of the agent jobs run on, named under the harness id
+    /// scripts were written against, with no core running.
+    #[tokio::test]
+    async fn a_script_gets_the_job_agent_s_program_without_a_core() {
+        let pool = crate::storage::memory().await.unwrap();
+        let settings = crate::supervisor::core_agent::CoreSettings {
+            core: crate::supervisor::core_agent::CoreChoice {
+                harness: "claude-acp".to_owned(),
+                model: None,
+            },
+            fallback: None,
+        };
+        crate::supervisor::core_agent::save_settings(&pool, &settings)
+            .await
+            .unwrap();
+        let program = std::env::current_exe().unwrap();
+        let program = program.to_str().unwrap();
+        crate::supervisor::core_agent::set_owner_bin(&pool, "claude", Some(program.to_owned()))
+            .await
+            .unwrap();
+        let llm = crate::supervisor::restricted::job_program(&pool).await;
+        assert_eq!(llm, Some(("claude".to_owned(), program.to_owned())));
+        let printed = run_script(
+            &format!("printf '%s %s' \"${CRON_LLM_HARNESS_ENV}\" \"${CRON_LLM_BIN_ENV}\""),
+            10,
+            None,
+            None,
+            llm,
+        )
+        .await
+        .unwrap();
+        assert_eq!(printed, format!("claude {program}"));
+    }
+
     #[tokio::test]
     async fn a_script_that_hides_a_missing_command_behind_exit_zero_fails() {
         let error = run_script(
@@ -1234,12 +1287,15 @@ mod tests {
             10,
             None,
             None,
+            None,
         )
         .await
         .unwrap_err();
         assert!(error.to_string().contains("missing command"), "{error}");
         assert_eq!(
-            run_script("printf fine", 10, None, None).await.unwrap(),
+            run_script("printf fine", 10, None, None, None)
+                .await
+                .unwrap(),
             "fine"
         );
     }
@@ -1419,7 +1475,7 @@ mod tests {
         // its pid, so the file proves whether the grandchild outlived the timeout.
         let script = format!("sleep 60 & echo $! > {} ; wait", marker.display());
         let started = std::time::Instant::now();
-        let error = run_script(&script, 1, None, None).await.unwrap_err();
+        let error = run_script(&script, 1, None, None, None).await.unwrap_err();
         assert!(error.to_string().contains("timed out"), "{error}");
         assert!(started.elapsed() < std::time::Duration::from_secs(30));
         let pid: i32 = std::fs::read_to_string(&marker)

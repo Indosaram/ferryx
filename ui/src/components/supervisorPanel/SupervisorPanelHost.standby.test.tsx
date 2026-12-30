@@ -8,7 +8,6 @@ import type { PanelEvent, PanelSnapshot, WorkItem } from "../../lib/supervisorPa
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import { createFakeChatTransport } from "../../lib/supervisorChatFake";
 import { createSupervisorChatClient } from "../../lib/supervisorChat";
-import type { OutboxEntry } from "../../lib/supervisorChatTypes";
 import { holderFailureText } from "./HolderBanner";
 import { localTimeLabel } from "./PanelSurface";
 import { SupervisorPanelHost, watchClientHolderFailures, type SupervisorPanelHostProps } from "./SupervisorPanelHost";
@@ -97,11 +96,16 @@ const MOVE_LABEL = ["Move", "supervisor", "here"].join(" ");
 const MOVE_TEST_ID = ["supervisor", "move", "here"].join("-");
 const UNREACHABLE: SupervisorHubState["holderView"] = { reachedAtMs: NOW - 300_000, error: { code: "SUPERVISOR_UNAVAILABLE", message: "" } };
 
-function outboxEntry(requestId: string, state: OutboxEntry["state"] = "queued"): OutboxEntry {
-  return { requestId, threadId: "thread-1", prompt: "ship it", originMachineId: "mach-fake", createdAt: "2026-12-16T00:00:00Z", state };
-}
+const HELD_KEY = "ferryx.supervisorPane.outbox.default";
+const heldRow = (requestId: string, reason?: string) => ({
+  session: "default",
+  text: "ship it",
+  request: { kind: "submit", requestId, params: { text: "ship it" } },
+  ...(reason ? { reason } : {}),
+});
 const composer = () => screen.getByRole("textbox", { name: "Tell the supervisor anything" });
-const chatComposer = () => screen.getByRole("textbox", { name: "Message Supervisor" });
+// The supervisor chat is the ordinary pane chat; its composer is the pane chat's message box.
+const chatComposer = () => screen.getByTestId("chat-composer-textarea");
 
 /** The workspace is the chat; the holder's work list sits in its Details sheet. */
 async function openWorkspaceDetails() {
@@ -165,9 +169,10 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     if (layout === "sidebar") {
       expect(composer()).toBeDisabled();
     } else {
-      // Sends in open chats queue here; only a new chat waits for the holder.
-      expect(screen.getByTestId("chat-new-thread")).toBeDisabled();
-      expect(screen.getByTestId("chat-new-thread-reason")).toHaveTextContent("unreachable");
+      // Sends in open sessions are held here; only a new session waits for the holder.
+      expect(screen.getByTestId("chat-new-session")).toBeDisabled();
+      expect(await screen.findByTestId("chat-composer-textarea")).toBeEnabled();
+      expect(screen.queryByTestId("chat-readonly")).toBeNull();
     }
     expect(screen.getAllByRole("button", { name: "Allow" })[0]).toBeDisabled();
     await act(async () => fireEvent.click(screen.getByTestId("supervisor-holder-retry")));
@@ -175,30 +180,32 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     expect(load).toHaveBeenCalledTimes(2);
   });
 
-  it.each(LAYOUTS)("counts this machine's queued sends while the holder is unreachable and follows outbox changes (%s)", async (layout) => {
+  it.each(LAYOUTS)("counts the supervisor chat's held messages while the holder is unreachable, not the failed ones (%s)", async (layout) => {
     setHub(standbyHub({ holderView: UNREACHABLE }));
-    const transport = createFakeChatTransport();
-    transport.state.outbox = [outboxEntry("req-1"), outboxEntry("req-2"), outboxEntry("req-3", "failed")];
-    renderHost(layout, { chatClient: createSupervisorChatClient(transport) });
-    const outbox = await within(await screen.findByTestId("supervisor-holder-banner")).findByTestId("supervisor-holder-outbox");
-    expect(outbox).toHaveTextContent("2 messages are queued here.");
-    transport.state.outbox = [...transport.state.outbox, outboxEntry("req-4")];
-    await act(async () => transport.emit({ kind: "outboxChanged", machineId: "mach-fake", queued: 3, failed: 1 }));
-    await waitFor(() => expect(within(banner()).getByTestId("supervisor-holder-outbox")).toHaveTextContent("3 messages are queued here."));
+    window.localStorage.setItem(HELD_KEY, JSON.stringify([heldRow("h1"), heldRow("h2"), heldRow("h3", "refused")]));
+    try {
+      renderHost(layout, { chatClient: createSupervisorChatClient(createFakeChatTransport()) });
+      const held = await within(await screen.findByTestId("supervisor-holder-banner")).findByTestId("supervisor-holder-held");
+      await waitFor(() => expect(held.dataset.count).toBe("2"));
+      expect(held).toHaveTextContent("2 messages are queued here.");
+    } finally {
+      window.localStorage.removeItem(HELD_KEY);
+    }
   });
 
-  it("shows no holder outbox count while the holder answers in sidebar chat", async () => {
+  it("shows no held count while the holder answers in sidebar chat", async () => {
     setHub(standbyHub());
-    const transport = createFakeChatTransport();
-    transport.state.outbox = [outboxEntry("req-1")];
-    renderHost("sidebar", { chatClient: createSupervisorChatClient(transport) });
-    const shelf = await screen.findByTestId("decision-shelf");
-    expect(within(shelf).getByTestId("decision-card")).toBeInTheDocument();
-    expect(within(shelf).getByTestId("decision-shelf-pager")).toHaveTextContent("1 of 2");
-    expect(banner().dataset.state).toBe("live");
-    expect(screen.queryByTestId("supervisor-holder-outbox")).toBeNull();
-    // Only the chat surface reads its thread outbox once on mount; the live holder banner does not poll it.
-    expect(transport.calls.filter((op) => op.op === "outboxList")).toHaveLength(1);
+    window.localStorage.setItem(HELD_KEY, JSON.stringify([heldRow("h1")]));
+    try {
+      renderHost("sidebar", { chatClient: createSupervisorChatClient(createFakeChatTransport()) });
+      const shelf = await screen.findByTestId("decision-shelf");
+      expect(within(shelf).getByTestId("decision-card")).toBeInTheDocument();
+      expect(within(shelf).getByTestId("decision-shelf-pager")).toHaveTextContent("1 of 2");
+      expect(banner().dataset.state).toBe("live");
+      expect(screen.queryByTestId("supervisor-holder-held")).toBeNull();
+    } finally {
+      window.localStorage.removeItem(HELD_KEY);
+    }
   });
 
   it("keeps the last panel read when a later read is refused because the holder is unreachable", async () => {
@@ -307,13 +314,13 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     const { refreshHub } = renderHost("workspace", {}, { setPaused });
     await openWorkspaceDetails();
     expect(banner().dataset.state).toBe("live");
-    expect(screen.getByTestId("chat-new-thread")).toBeEnabled();
+    expect(screen.getByTestId("chat-new-session")).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "More supervisor actions" }));
     await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "Pause supervisor" })));
     expect(setPaused).toHaveBeenCalledWith(true);
     expect(banner().dataset.state).toBe("offline");
     expect(refreshHub).toHaveBeenCalledTimes(1);
-    expect(screen.getByTestId("chat-new-thread")).toBeDisabled();
+    expect(screen.getByTestId("chat-new-session")).toBeDisabled();
     expect(screen.getAllByRole("button", { name: "Allow" })[0]).toBeDisabled();
   });
 

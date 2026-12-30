@@ -642,21 +642,21 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                                 format!("browser tab `{browser_id}` not found"),
                             )
                         })?;
-                    let (leased, reclaimed) = crate::browser::agent::service::with_state(|state| {
-                        (
-                            state
-                                .lease_holder(&browser_id, std::time::Instant::now())
-                                .is_some(),
-                            state.is_reclaimed(&browser_id),
-                        )
-                    });
-                    let status = if reclaimed { "pending" } else { "idle" };
+                    // The persisted reclaims must be loaded before the state is read.
+                    crate::browser::agent::service::ensure_loaded()
+                        .await
+                        .map_err(ipc_to_mcp)?;
+                    let now = std::time::Instant::now();
+                    let (status, agent_controlled) =
+                        crate::browser::agent::runtime::with_state(|state| {
+                            handoff_status(state, &browser_id, now)
+                        });
                     Ok(McpToolCallResult::ok_json(&json!({
                         "browserId": session.browser_id,
                         "status": status,
                         "title": session.title,
                         "url": session.url,
-                        "agentControlled": leased && !reclaimed,
+                        "agentControlled": agent_controlled,
                     })))
                 }
 
@@ -1389,6 +1389,55 @@ pub async fn cmd_mcp_audit_list(
 pub async fn cmd_mcp_audit_clear(manager: State<'_, McpManager>) -> Result<(), IpcError> {
     manager.audit_clear();
     Ok(())
+}
+
+/// A tab's handoff status and whether an agent controls it now: a tab the user reclaimed waits
+/// for the user (`pending`) and no agent controls it, whatever lease it had; otherwise it is
+/// `idle`, controlled while an agent holds an unexpired lease on it.
+fn handoff_status(
+    state: &crate::browser::agent::authority::AuthorityState,
+    browser_id: &str,
+    now: std::time::Instant,
+) -> (&'static str, bool) {
+    if state.is_reclaimed(browser_id) {
+        return ("pending", false);
+    }
+    ("idle", state.lease_holder(browser_id, now).is_some())
+}
+
+#[cfg(test)]
+mod handoff_status_tests {
+    use super::handoff_status;
+    use crate::browser::agent::authority::AuthorityState;
+    use crate::browser::agent::{ApprovalResolution, ControllerId};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_reclaimed_tab_waits_for_the_user_and_only_an_unexpired_lease_controls_a_tab() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let id = ControllerId::generate();
+        let pairing = state
+            .request_pairing(id, "handoff", "0123456789abcdef0123456789abcdef", now)
+            .expect("pairing request");
+        state
+            .resolve(pairing, ApprovalResolution::ApproveOnce, now)
+            .expect("pairing approved");
+
+        assert_eq!(handoff_status(&state, "tab-1", now), ("idle", false));
+        let (_, life) = state.claim_tab_lease(id, "tab-1", now).expect("lease");
+        assert_eq!(handoff_status(&state, "tab-1", now), ("idle", true));
+        // A lease that ran out controls nothing, even before anything pruned it.
+        assert_eq!(
+            handoff_status(&state, "tab-1", now + life + Duration::from_millis(1)),
+            ("idle", false)
+        );
+
+        state.reclaim("tab-1");
+        assert_eq!(handoff_status(&state, "tab-1", now), ("pending", false));
+        state.resume("tab-1");
+        assert_eq!(handoff_status(&state, "tab-1", now), ("idle", false));
+    }
 }
 
 #[cfg(test)]

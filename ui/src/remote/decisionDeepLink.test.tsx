@@ -340,10 +340,14 @@ describe("supervisor chat links", () => {
     expect(parseDecisionLink(CHAT, ORIGIN)).toEqual({ sessionRef: null, panel: "chat", threadId: "thr-123" });
     // push_policy::supervisor_chat_deep_link form-encodes a caller-chosen id.
     expect(parseDecisionLink("/?panel=chat&thread=thr+a%2Fb", ORIGIN)).toEqual({ sessionRef: null, panel: "chat", threadId: "thr a/b" });
+    // A pane reply names its session (and message) instead of a thread.
+    expect(parseDecisionLink("/?panel=chat&session=mac%3As1", ORIGIN)).toEqual({ sessionRef: null, panel: "chat", threadId: "pane:mac:s1/" });
     for (const bad of [
       "/?panel=chat",
       "/?panel=chat&thread=",
-      "/?panel=chat&session=mac%3As1",
+      "/?panel=chat&session=",
+      "/?panel=chat&session=s%0A1",
+      "/?panel=chat&session=s1&message=r%E2%80%AE1",
       "/?panel=chat&thread=%20thr-1",
       "/?panel=chat&thread=thr%0A1",
       "/?panel=chat&thread=thr%E2%80%AE1",

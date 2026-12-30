@@ -199,10 +199,90 @@ pub async fn control_socket_answers(control: &Path) -> bool {
     tokio::net::UnixStream::connect(control).await.is_ok()
 }
 
+/// The code `hub status` shows while another daemon's hub listens on this HOME's control socket.
+pub const CONTROL_SOCKET_HELD: &str = "CONTROL_SOCKET_HELD";
+
+/// A live listener on `control.sock` that is not this daemon's own handover predecessor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlSocketHeld {
+    /// The listener's process, when its peer credentials could be read.
+    pub pid: Option<u32>,
+}
+
+impl std::fmt::Display for ControlSocketHeld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let holder = self.pid.map_or_else(
+            || "a process whose pid cannot be read".to_owned(),
+            |pid| format!("process {pid}"),
+        );
+        write!(
+            f,
+            "{CONTROL_SOCKET_HELD}: the hub control socket is served by {holder}, another Ferryx daemon sharing this HOME and not this daemon's handover predecessor; it is left alone"
+        )
+    }
+}
+
+/// The pid of the process listening on the unix socket `control`; `None` when nothing answers
+/// (no path, or a dead socket that refuses the connection). The probe sends nothing, which the
+/// hub's control listener treats as a liveness check.
+#[cfg(unix)]
+async fn control_socket_listener(control: &Path) -> Option<Option<u32>> {
+    let stream = tokio::net::UnixStream::connect(control).await.ok()?;
+    Some(
+        stream
+            .peer_cred()
+            .ok()
+            .and_then(|cred| cred.pid())
+            .and_then(|pid| u32::try_from(pid).ok()),
+    )
+}
+
+/// Whether this daemon may take over `control.sock`: nobody answers it, or the listener is
+/// `predecessor`, the daemon this one succeeds in a handover (positive evidence: the socket's
+/// peer pid is that daemon's pid). Any other live listener, or one whose pid cannot be read,
+/// belongs to another daemon instance that shares this HOME and is never replaced or stopped.
+#[cfg(unix)]
+pub async fn control_socket_takeover(
+    control: &Path,
+    predecessor: Option<u32>,
+) -> std::result::Result<(), ControlSocketHeld> {
+    match control_socket_listener(control).await {
+        None => Ok(()),
+        Some(pid) if pid.is_some() && pid == predecessor => Ok(()),
+        Some(pid) => Err(ControlSocketHeld { pid }),
+    }
+}
+
+/// The name a control socket is bound under before it is moved to its path: a sibling folder.
+#[cfg(unix)]
+fn control_staging(parent: &Path) -> std::path::PathBuf {
+    let compact = uuid::Uuid::new_v4().to_string().replace('-', "");
+    parent.join(format!(".ctl{}", &compact[..8]))
+}
+
+/// Why `path` can never be a control socket: a socket address holds 104 bytes on macOS and 108 on
+/// Linux, and the socket is bound under a staging name next to it ([`bind_control_socket`]) and
+/// reached by its own path. `None` when both fit.
+#[cfg(unix)]
+pub fn control_socket_too_long(path: &Path) -> Option<String> {
+    let staged = control_staging(path.parent().unwrap_or_else(|| Path::new("."))).join("s");
+    for candidate in [path, staged.as_path()] {
+        if let Err(error) = std::os::unix::net::SocketAddr::from_pathname(candidate) {
+            return Some(format!(
+                "{} is {} bytes, longer than this system allows a socket ({error})",
+                candidate.display(),
+                candidate.as_os_str().len()
+            ));
+        }
+    }
+    None
+}
+
 /// Binds `control.sock` for the daemon that owns the hub. A live listener at the path belongs
 /// to a draining predecessor (preempted above); its path is replaced atomically, so later
 /// `ferryx hub start|stop` calls reach this daemon. The old listener keeps its unlinked inode
-/// and nobody new can reach it.
+/// and nobody new can reach it. The caller checks [`control_socket_takeover`] first: no other
+/// daemon's listener is ever replaced.
 #[cfg(unix)]
 pub async fn bind_control_socket(path: &Path) -> Result<tokio::net::UnixListener> {
     use std::os::unix::fs::PermissionsExt;
@@ -210,8 +290,7 @@ pub async fn bind_control_socket(path: &Path) -> Result<tokio::net::UnixListener
     tokio::fs::create_dir_all(parent)
         .await
         .map_err(|error| HubError::message(error.to_string()))?;
-    let compact = uuid::Uuid::new_v4().to_string().replace('-', "");
-    let staging = parent.join(format!(".ctl{}", &compact[..8]));
+    let staging = control_staging(parent);
     tokio::fs::create_dir(&staging)
         .await
         .map_err(|error| HubError::message(error.to_string()))?;
@@ -277,6 +356,55 @@ pub async fn rerun_on_change<T, K, R, F, Fut>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A successor may take over the control socket only from its own predecessor (the
+    /// listener's peer pid is the predecessor's) or when nobody answers it; a live listener of
+    /// any other daemon sharing the HOME is left alone (the QA successor cut the owner's).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_the_own_predecessor_or_a_dead_socket_is_taken_over() {
+        let dir = std::env::temp_dir().join(format!(
+            "fxcs-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let control = dir.join("control.sock");
+        assert_eq!(control_socket_takeover(&control, None).await, Ok(()));
+
+        let listener = tokio::net::UnixListener::bind(&control).unwrap();
+        let me = std::process::id();
+        let other = me.wrapping_add(1);
+        assert_eq!(
+            control_socket_takeover(&control, Some(other)).await,
+            Err(ControlSocketHeld { pid: Some(me) }),
+            "another instance's live listener is not this daemon's predecessor"
+        );
+        assert_eq!(
+            control_socket_takeover(&control, None).await,
+            Err(ControlSocketHeld { pid: Some(me) }),
+            "a daemon that succeeds nobody takes over no live listener"
+        );
+        assert_eq!(control_socket_takeover(&control, Some(me)).await, Ok(()));
+
+        drop(listener);
+        assert!(control.exists(), "a dead socket keeps its path");
+        assert_eq!(control_socket_takeover(&control, Some(other)).await, Ok(()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A home too deep for a socket address is named with its length before anything is bound;
+    /// an ordinary one fits.
+    #[cfg(unix)]
+    #[test]
+    fn a_control_socket_path_too_long_for_the_system_is_named_with_its_length() {
+        let ordinary = Path::new("/Users/someone/.ferryx/hub/control.sock");
+        assert_eq!(control_socket_too_long(ordinary), None);
+        let deep = Path::new("/tmp")
+            .join("d".repeat(120))
+            .join(".ferryx/hub/control.sock");
+        let why = control_socket_too_long(&deep).expect("too long");
+        assert!(why.contains("bytes"), "{why}");
+    }
 
     #[tokio::test]
     async fn a_change_before_ready_runs_once_ready_and_repeats_are_skipped() {

@@ -10,6 +10,7 @@ import {
   verifiedContinuationModes,
 } from "./agentResume";
 import { isPairedWorkspaceId, isRemoteWorkspaceId } from "./remoteProject";
+import { LAUNCH_PROFILE_HUB_ONLY } from "./rolePanes";
 import { isStandbyBackendSessionId } from "./sessionLifecycle";
 import type { AgentContinueMode, AgentContinueStartup } from "./tauri";
 import type {
@@ -35,6 +36,8 @@ export type AgentReconnectStatus =
   | "conflict"
   | "unsupported"
   | "missing_reference"
+  /** A supervisor, channel or job conversation: only the supervisor's hub resumes it. */
+  | "hub_only"
   | "none";
 
 export type AgentReconnectAffordance = {
@@ -132,6 +135,13 @@ export function getAgentReconnectAffordance(
 ): AgentReconnectAffordance {
   if (typeof session.agentType !== "string" || session.agentType.trim() === "") {
     return affordance("none", session, { reason: "Not an agent session", agentType: null, canReconnect: false });
+  }
+
+  // Only the hub resumes a supervisor, channel or job conversation (the daemon refuses anyone else
+  // with LAUNCH_PROFILE_HUB_ONLY): once refused, no resume is offered or tried again.
+  const exitedHere = session.lifecycle === "exited" && !hasLiveBackend(session);
+  if (exitedHere && session.reconnectError?.code === LAUNCH_PROFILE_HUB_ONLY) {
+    return affordance("hub_only", session, { reason: "Only the supervisor's hub resumes this conversation" });
   }
 
   const agentType = session.agentType.trim();

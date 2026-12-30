@@ -4,5 +4,5 @@ pub mod paired_runtime;
 pub mod remote;
 
 pub use ferryx_terminal::{
-    foreground, output_hub, shell, RemoteFailure, RemoteFailureKind, TerminalSignal,
+    foreground, output_hub, shell, ClosePurpose, RemoteFailure, RemoteFailureKind, TerminalSignal,
 };

@@ -74,6 +74,38 @@ pub async fn queue_and_post(
     Ok(post_queued(pool, id, session).await)
 }
 
+/// The text of a supervisor reply as a messenger shows it: report-claim markers, reasoning tags
+/// and agent scaffolding (banners, the handoff block, `[SILENT]` tags) are removed; secrets are
+/// redacted by [`enqueue`]. `None` when nothing is left to say, such as a reply that is only
+/// `[SILENT]`. The stored result keeps the full text for the owner's app.
+pub fn outgoing_text(text: &str) -> Option<String> {
+    if super::turn_outcome::is_explicit_silence(text) {
+        return None;
+    }
+    let stripped = if super::claims::report_claims_enabled() {
+        super::claims::strip_and_extract_claims(text).0
+    } else {
+        text.to_owned()
+    };
+    let shown = crate::outbound_redact::strip_scaffolding(&super::turn_outcome::filter_reasoning(
+        &stripped,
+    ));
+    (!shown.trim().is_empty()).then_some(shown)
+}
+
+/// Queues a supervisor reply or notice through [`outgoing_text`]: the one way the message route
+/// puts text into the outbox. `None` when the filtered text is empty and nothing was queued.
+pub async fn enqueue_reply(
+    conn: &mut sqlx::SqliteConnection,
+    session: &SessionKey,
+    text: &str,
+) -> Result<Option<i64>> {
+    match outgoing_text(text) {
+        Some(shown) => Ok(Some(enqueue(conn, session, &shown, true).await?)),
+        None => Ok(None),
+    }
+}
+
 /// Adds one row to the ledger. `direct` marks a line of a conversation with the owner: the
 /// outbound rate cap never holds it and it is not mirrored back as the hub's own notice.
 pub async fn enqueue(
@@ -843,6 +875,22 @@ pub struct OutboxOutbound {
 impl Outbound for OutboxOutbound {
     async fn send(&self, _session: &SessionKey, _text: &str) -> Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod outgoing_tests {
+    use super::outgoing_text;
+
+    #[test]
+    fn a_reply_loses_markers_reasoning_and_scaffolding_and_silence_posts_nothing() {
+        assert_eq!(
+            outgoing_text("<think>plan</think>Ok. [[measure [\"uptime\"] expect~\"up\"]]")
+                .as_deref(),
+            Some("Ok.")
+        );
+        assert_eq!(outgoing_text("[SILENT]"), None);
+        assert_eq!(outgoing_text("<think>only thinking</think>"), None);
     }
 }
 

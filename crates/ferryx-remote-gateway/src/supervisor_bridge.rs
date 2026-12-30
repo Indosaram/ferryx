@@ -145,6 +145,13 @@ pub async fn default_local_fleet_session(
     state: &Arc<RemoteGatewayState>,
     session_id: &str,
 ) -> Option<FleetSession> {
+    if state
+        .machine_services
+        .as_ref()
+        .is_some_and(|services| !services.sessions.shown_to_people(session_id))
+    {
+        return None;
+    }
     let read = crate::remote::server::agent_control_service::handle(
         state,
         AgentControlOp::Read {

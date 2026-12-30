@@ -84,6 +84,8 @@ members = [
     "crates/ferryx-vault",
     "crates/ferryx-worktree",
     "crates/fxsh",
+    "crates/keyferryx-core",
+    "crates/keyferryx",
     "crates/session-core",
 ]
 default-members = ["src-tauri"]

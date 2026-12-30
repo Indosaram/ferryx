@@ -19,6 +19,7 @@ pub fn resolve_agent_resume_cwd(startup: Option<&TerminalStartup>) -> io::Result
         Some(TerminalStartup::AgentResume {
             agent_type,
             provider_session,
+            ..
         })
         | Some(TerminalStartup::AgentContinue {
             agent_type,
@@ -137,6 +138,7 @@ pub fn verify_machine_resume_cwd(
         let startup = TerminalStartup::AgentResume {
             agent_type: agent.into(),
             provider_session: provider.clone(),
+            profile: None,
         };
         resolve_agent_resume_cwd(Some(&startup))
             .map_err(|_| "AGENT_TRANSCRIPT_UNVERIFIED")
@@ -627,6 +629,7 @@ mod tests {
         let startup = TerminalStartup::AgentResume {
             agent_type: "claude".to_string(),
             provider_session: provider(None),
+            profile: None,
         };
         assert_eq!(resolve_agent_resume_cwd(Some(&startup)).unwrap(), None);
     }
@@ -717,6 +720,7 @@ mod tests {
         TerminalStartup::AgentResume {
             agent_type: agent.to_string(),
             provider_session,
+            profile: None,
         }
     }
 
@@ -919,6 +923,7 @@ mod tests {
         let startup = TerminalStartup::AgentResume {
             agent_type: "omo".to_string(),
             provider_session: provider(Some(&path)),
+            profile: None,
         };
         let _env = ResumeEnv::new(home.path());
         let resolved = resolve_agent_resume_cwd(Some(&startup)).unwrap().unwrap();

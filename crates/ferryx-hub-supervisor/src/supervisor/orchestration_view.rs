@@ -21,6 +21,7 @@ use super::orchestration::HarnessInfo;
 use super::usage_limits::{self, Scope};
 use super::{owner_commands, SupervisorError, SupervisorRuntime};
 use crate::error::{HubError, Result};
+use ferryx_hub_proto::harness::{host_harness, pane_agent};
 
 /// Parent goals listed: open ones first, then the latest ended ones.
 const MAX_PARENTS: i64 = 30;
@@ -105,6 +106,38 @@ fn registered<'a>(harnesses: &'a [HarnessInfo], id: &str) -> Result<&'a HarnessI
         .iter()
         .find(|harness| harness.id == id)
         .ok_or_else(|| HubError::config(format!("harness {id} is not registered")))
+}
+
+/// Removes the limits of `agent` for `account`, also those saved under an earlier harness id that
+/// reads as `agent` ([`pane_agent`]).
+async fn remove_limits(pool: &SqlitePool, agent: &str, account: &str) -> Result<()> {
+    let stored: Vec<String> =
+        sqlx::query_scalar("SELECT harness_id FROM supervisor_harness_limits WHERE account_id = ?")
+            .bind(account)
+            .fetch_all(pool)
+            .await?;
+    for harness in stored
+        .into_iter()
+        .filter(|harness| pane_agent(harness) == agent)
+    {
+        sqlx::query(
+            "DELETE FROM supervisor_harness_limits WHERE harness_id = ? AND account_id = ?",
+        )
+        .bind(&harness)
+        .bind(account)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// `settings` with each harness read as the pane agent it runs as.
+fn as_pane_agents(mut settings: CoreSettings) -> CoreSettings {
+    settings.core.harness = pane_agent(&settings.core.harness);
+    if let Some(fallback) = settings.fallback.as_mut() {
+        fallback.harness = pane_agent(&fallback.harness);
+    }
+    settings
 }
 
 /// A refusal is the caller's to read; a storage failure stays one.
@@ -196,16 +229,26 @@ pub async fn apply(
                           model: Option<String>,
                           was: Option<CoreChoice>|
              -> Result<CoreChoice> {
-                let kept = was.is_some_and(|was| was.harness == id);
-                if !kept && !registered(harnesses, &id)?.available {
-                    return Err(HubError::config(format!("harness {id} is not available")));
+                let kept = was.is_some_and(|was| pane_agent(&was.harness) == id);
+                if !kept {
+                    let info = registered(harnesses, &id)?;
+                    if !info.available {
+                        return Err(HubError::config(format!("harness {id} is not available")));
+                    }
                 }
-                Ok(CoreChoice {
-                    harness: id,
-                    model: model
-                        .map(|model| model.trim().to_owned())
-                        .filter(|model| !model.is_empty()),
-                })
+                let model = model
+                    .map(|model| model.trim().to_owned())
+                    .filter(|model| !model.is_empty());
+                // M-3: a model the agent cannot be started on is refused when it is chosen, not
+                // when the core or its fallback first has to run.
+                if let Some(model) = &model {
+                    if super::lane_launch::model_args(&pane_agent(&id), model).is_none() {
+                        return Err(HubError::config(format!(
+                            "{id} cannot be started on the model {model}: Ferryx knows no model flag for it, so leave its model empty"
+                        )));
+                    }
+                }
+                Ok(CoreChoice { harness: id, model })
             };
             let settings = CoreSettings {
                 core: choose(core, core_model, was_core)?,
@@ -221,17 +264,12 @@ pub async fn apply(
             max_running,
         } => match max_running {
             None => {
-                sqlx::query(
-                    "DELETE FROM supervisor_harness_limits WHERE harness_id = ? AND account_id = ?",
-                )
-                .bind(&harness_id)
-                .bind(&account_id)
-                .execute(pool)
-                .await?;
+                remove_limits(pool, &harness_id, &account_id).await?;
             }
             Some(0) => return Err(HubError::config("a limit must be at least 1")),
             Some(max) => {
                 registered(harnesses, &harness_id)?;
+                remove_limits(pool, &harness_id, &account_id).await?;
                 sqlx::query(
                     "INSERT INTO supervisor_harness_limits(harness_id, account_id, max_running)
                      VALUES(?, ?, ?)
@@ -264,7 +302,7 @@ pub async fn apply(
                     )));
                 }
             }
-            core_agent::set_owner_bin(pool, &harness_id, path).await?;
+            core_agent::set_owner_bin(pool, &host_harness(&harness_id), path).await?;
         }
         OwnerChange::Rule {
             project_id,
@@ -426,13 +464,7 @@ async fn goal_entry(pool: &SqlitePool, goal: GoalRow) -> Result<serde_json::Map<
     .bind(&goal.goal_id)
     .fetch_optional(pool)
     .await?;
-    let tokens: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(u.tokens), 0) FROM supervisor_run_usage u
-         JOIN supervisor_goal_runs r ON r.run_id = u.run_id WHERE r.goal_id = ?",
-    )
-    .bind(&goal.goal_id)
-    .fetch_one(pool)
-    .await?;
+    let tokens = usage_limits::of_goal(pool, &goal.goal_id).await?.known;
     // Parts this goal still waits for, by their plan key; other waits by their event.
     let waiting_on: Vec<String> = sqlx::query_scalar(
         "SELECT COALESCE(p.part_key, w.child_goal_id, w.event_key)
@@ -618,9 +650,10 @@ fn live_core(
         return ("running", None);
     }
     let fallback_ready = status.fallback.is_some_and(|id| {
+        let agent = pane_agent(&id);
         harnesses
             .iter()
-            .any(|harness| harness.id == id && harness.available)
+            .any(|harness| harness.id == agent && harness.available)
     });
     let state = if fallback_ready {
         "fallback"
@@ -653,8 +686,8 @@ pub async fn view(
             .await?;
     let goal_limit = usage_limits::limit(pool, Scope::Goal).await?;
     let day_limit = usage_limits::limit(pool, Scope::Day).await?;
-    let tokens_today = usage_limits::used_today(pool, Utc::now()).await?;
-    let core = core_agent::load_settings(pool).await?;
+    let tokens_today = usage_limits::today(pool, Utc::now()).await?.known;
+    let core = core_agent::load_settings(pool).await?.map(as_pane_agents);
     let status = match core_agent::installed() {
         Some(installed) => Some(
             installed
@@ -711,10 +744,10 @@ pub async fn view(
             "reason": core_reason,
         },
         "limits": limits.into_iter().map(|(harness, account, max)| json!({
-            "harnessId": harness, "accountId": account, "maxRunning": max,
+            "harnessId": pane_agent(&harness), "accountId": account, "maxRunning": max,
         })).collect::<Vec<_>>(),
-        "bins": super::fap_host::load_bins(pool).await?.into_iter().map(|(harness, path)| json!({
-            "harnessId": harness, "path": path,
+        "bins": core_agent::owner_bins(pool).await?.into_iter().map(|(harness, path)| json!({
+            "harnessId": pane_agent(&harness), "path": path,
         })).collect::<Vec<_>>(),
         "projects": project_entries,
         "ruleActions": Action::ALL.map(Action::as_str),
@@ -741,6 +774,7 @@ mod tests {
         HarnessInfo {
             id: id.into(),
             available,
+            permissions: vec!["read-only".into()],
             ..HarnessInfo::default()
         }
     }
@@ -784,6 +818,29 @@ mod tests {
             .await
             .unwrap();
         pool
+    }
+
+    #[tokio::test]
+    async fn pane_turns_count_in_a_goal_s_tokens() {
+        let pool = fixture().await;
+        let parent = "00000000-0000-0000-0000-000000000001";
+        let child = "00000000-0000-0000-0000-000000000002";
+        goal(&pool, parent, "sv-parent", "waiting_children").await;
+        goal(&pool, child, "sv-child", "ready").await;
+        sqlx::query(
+            "INSERT INTO supervisor_goal_parts(child_goal_id, parent_goal_id, part_key, position, write_scope)
+             VALUES(?, ?, 'api', 0, '[]')",
+        )
+        .bind(child)
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+        usage_limits::record_turn(&pool, "m1", Some(child), "h", Some(40))
+            .await
+            .unwrap();
+        let listed = parents(&pool).await.unwrap();
+        assert_eq!(listed[0]["parts"][0]["tokens"], 40);
     }
 
     #[tokio::test]
@@ -869,6 +926,60 @@ mod tests {
         assert_eq!(answer["usage"]["dayLimit"], Value::Null);
     }
 
+    /// A limit and a core saved under the earlier host's harness ids show as the pane agents that
+    /// run, and the owner changes them under those ids.
+    #[tokio::test]
+    async fn earlier_harness_ids_show_and_change_as_the_pane_agent() {
+        let pool = fixture().await;
+        let harnesses = [harness("claude", true), harness("maho", true)];
+        sqlx::query(
+            "INSERT INTO supervisor_harness_limits(harness_id, account_id, max_running)
+             VALUES('claude-acp', '', 3)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        core_agent::save_settings(
+            &pool,
+            &CoreSettings {
+                core: CoreChoice {
+                    harness: "omo-compatible".into(),
+                    model: None,
+                },
+                fallback: None,
+            },
+        )
+        .await
+        .unwrap();
+        let answer = view(&pool, Ok(harnesses.to_vec())).await.unwrap();
+        assert_eq!(answer["limits"][0]["harnessId"], "claude");
+        assert_eq!(answer["core"]["core"], "maho");
+        let change = |value: Value| serde_json::from_value::<OwnerChange>(value).unwrap();
+        apply(
+            &pool,
+            &SupervisorRuntime::new(),
+            change(json!({"op": "setLimit", "harnessId": "claude", "maxRunning": 1})),
+            &harnesses,
+        )
+        .await
+        .unwrap();
+        let answer = view(&pool, Ok(harnesses.to_vec())).await.unwrap();
+        assert_eq!(
+            answer["limits"],
+            json!([{"harnessId": "claude", "accountId": "", "maxRunning": 1}])
+        );
+        apply(
+            &pool,
+            &SupervisorRuntime::new(),
+            change(json!({"op": "setLimit", "harnessId": "claude"})),
+            &harnesses,
+        )
+        .await
+        .unwrap();
+        let answer = view(&pool, Ok(harnesses.to_vec())).await.unwrap();
+        assert_eq!(answer["limits"], json!([]));
+    }
+
     #[tokio::test]
     async fn the_owner_s_program_is_a_file_here_and_clearing_it_leaves_none() {
         let pool = fixture().await;
@@ -939,9 +1050,9 @@ mod tests {
     #[tokio::test]
     async fn saves_the_models_and_drops_a_blank_one() {
         let pool = fixture().await;
-        let harnesses = [harness("a", true), harness("b", true)];
+        let harnesses = [harness("claude", true), harness("b", true)];
         let change = serde_json::from_value::<OwnerChange>(json!({
-            "op": "setCore", "core": "a", "coreModel": " m1 ", "fallback": "b", "fallbackModel": " ",
+            "op": "setCore", "core": "claude", "coreModel": " m1 ", "fallback": "b", "fallbackModel": " ",
         }))
         .unwrap();
         apply(&pool, &SupervisorRuntime::new(), change, &harnesses)
@@ -951,6 +1062,28 @@ mod tests {
         let saved = core_agent::load_settings(&pool).await.unwrap().unwrap();
         assert_eq!(saved.core.model.as_deref(), Some("m1"));
         assert_eq!(saved.fallback.unwrap().model, None);
+    }
+
+    /// M-3: a model on an agent Ferryx cannot start on a model is refused when it is chosen, with
+    /// the reason, and nothing is saved. On the old code it was saved and the fallback failed at
+    /// launch with PANE_LAUNCH_CHOICE_UNSUPPORTED.
+    #[tokio::test]
+    async fn a_model_the_agent_cannot_be_started_on_is_refused_when_chosen() {
+        let pool = fixture().await;
+        let harnesses = [harness("claude", true), harness("b", true)];
+        let change = serde_json::from_value::<OwnerChange>(json!({
+            "op": "setCore", "core": "claude", "fallback": "b", "fallbackModel": "m2",
+        }))
+        .unwrap();
+        let refused = apply(&pool, &SupervisorRuntime::new(), change, &harnesses)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("cannot be started on the model m2"),
+            "{refused}"
+        );
+        assert_eq!(core_agent::load_settings(&pool).await.unwrap(), None);
     }
 
     /// An owner with one project checked out on this computer, and that project's id.

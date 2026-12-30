@@ -120,6 +120,9 @@ pub struct PendingPrompt {
     pub command: Option<String>,
     pub options: Vec<String>,
     pub screen_revision: Option<String>,
+    /// The option a typed answer goes to, when the prompt takes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_option_index: Option<u32>,
     #[serde(default)]
     pub origin: PromptOrigin,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -443,7 +446,10 @@ pub struct ActionEntry {
 pub struct Escalation {
     pub session_ref: SessionRef,
     pub prompt: PendingPrompt,
-    pub recommended_index: usize,
+    /// The option the supervisor recommends; absent when it recommends none (a spend offer
+    /// with no option that reads as declining it), which no one-tap answer can then pick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_index: Option<usize>,
     pub reason: String,
     pub created_at_ms: i64,
 }

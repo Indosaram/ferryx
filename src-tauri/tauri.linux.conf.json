@@ -17,10 +17,5 @@
         "visible": false
       }
     ]
-  },
-  "bundle": {
-    "resources": {
-      "resources/fap/payload": "fap"
-    }
   }
 }

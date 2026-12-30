@@ -140,6 +140,7 @@ impl Daemon {
         let startup = TerminalStartup::AgentResume {
             agent_type: "claude".into(),
             provider_session: conversation(conversation_id),
+            profile: None,
         };
         SpawnedPane {
             session_id,
@@ -383,6 +384,7 @@ fn a_conversation_that_is_already_live_takes_the_pane() {
                     Some(TerminalStartup::AgentResume {
                         agent_type: "claude".into(),
                         provider_session: conversation(&id),
+                        profile: None,
                     }),
                 )
                 .await

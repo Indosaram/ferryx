@@ -12,13 +12,12 @@ use sqlx::SqlitePool;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use super::completion::{git, judge, ScriptedModel, ASSESS_COMPLETE, HOST};
+use super::completion::{git, judge, ScriptedSupervisor, Turn, COMPLETE, HOST};
 use ferryx_hub::agent_control::RecordingControl;
 use ferryx_hub::error::Result;
 use ferryx_hub::goals::contract::RequirementSpec;
 use ferryx_hub::goals::types::GoalMode;
 use ferryx_hub::lanes::state::{self as lane, LaneStatus, GOAL_CONVERGED_REASON};
-use ferryx_hub::spend_guard::hold;
 use ferryx_hub::supervisor::admission::OperationClass;
 use ferryx_hub::supervisor::completion::{
     CompletionDriver, Verification, REVIEW_DEFECTS, REVIEW_PENDING,
@@ -27,6 +26,8 @@ use ferryx_hub::supervisor::goal_report::report_settled;
 use ferryx_hub::supervisor::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use ferryx_hub::supervisor::owner_commands::resume;
 use ferryx_hub::supervisor::parts_finish::{committed_files, integrate, Integration};
+use ferryx_hub::supervisor::run_queue::pane::agent_panes;
+use ferryx_hub::supervisor::run_queue::Workers;
 use ferryx_hub::supervisor::{
     admit_request_bound, bind_project_host, create_project, ensure_identity, goal_of, AdmitRequest,
     AdmitTerms, ChannelProvider, ExecutionKind, ExecutionTarget, RunState, SupervisorRuntime,
@@ -34,22 +35,13 @@ use ferryx_hub::supervisor::{
 
 const OWNER: &str = "slack:T1:U-owner";
 const DEADLINE: Duration = Duration::from_secs(10);
-const CONVERGED: &str =
-    r#"{"requirements":[{"req_id":"r1","met":true,"evidence_refs":["sig:req:r1"]}]}"#;
-
-/// How a harness ends every run instead of reviewing.
-#[derive(Clone, Copy)]
-enum UsedUp {
-    Fails(&'static str),
-    Asks(&'static str),
-}
 
 /// Answers every review with a rejection.
 #[derive(Default)]
 struct Reviewer {
     requests: Mutex<Vec<RunRequest>>,
-    /// The harnesses that do not review.
-    used_up: Mutex<HashMap<&'static str, UsedUp>>,
+    /// The harnesses that do not review, with the failure each run ends with.
+    used_up: Mutex<HashMap<&'static str, &'static str>>,
     /// The first run ends because nobody is signed in.
     first_signed_out: bool,
 }
@@ -79,18 +71,9 @@ impl AgentHost for Reviewer {
             requests.len() == 1
         };
         let (events, receiver) = mpsc::channel(1);
-        let failure = match used_up {
-            Some(UsedUp::Asks(title)) => {
-                let question = RunEvent::NeedsAnswer {
-                    request_id: "question".into(),
-                    prompt: serde_json::json!({ "title": title }),
-                };
-                events.try_send(question).unwrap();
-                return Ok(receiver);
-            }
-            Some(UsedUp::Fails(message)) => Some(message),
-            None => (first && self.first_signed_out).then_some("Internal error: api key revoked"),
-        };
+        let failure = used_up.or_else(|| {
+            (first && self.first_signed_out).then_some("Internal error: api key revoked")
+        });
         if let Some(message) = failure {
             let end = RunEnd::Failed {
                 code: "error".into(),
@@ -330,15 +313,23 @@ impl Split {
             .unwrap();
     }
 
-    pub(super) fn driver(&self, answers: &[&str], host: Arc<dyn AgentHost>) -> CompletionDriver {
+    pub(super) fn driver(&self, turns: &[Turn], host: Arc<dyn AgentHost>) -> CompletionDriver {
+        let supervisor = ScriptedSupervisor::new(turns);
+        supervisor.on(&self.pool);
         CompletionDriver::new(
             self.pool.clone(),
             Arc::clone(&self.rt),
-            judge(&self.pool, ScriptedModel::new(answers)),
+            judge(&self.pool),
             Arc::new(RecordingControl::default()),
             HOST,
         )
-        .with_agent_host(host)
+        .with_asker(supervisor)
+        .with_workers(self.workers(host))
+    }
+
+    /// Delegated work and reviews of this split, in panes over `host`.
+    pub(super) fn workers(&self, host: Arc<dyn AgentHost>) -> Workers {
+        agent_panes::workers(host, &self.pool, &self._dir.0.join("guards")).0
     }
 
     pub(super) async fn parent_tree(&self) -> PathBuf {
@@ -400,7 +391,7 @@ async fn successful_parts_do_not_complete_a_parent_whose_whole_check_fails() {
     let host = Arc::new(Reviewer::default());
 
     let verification = split
-        .driver(&[ASSESS_COMPLETE, CONVERGED], host.clone())
+        .driver(&[COMPLETE], host.clone())
         .verify(&split.parent)
         .await
         .unwrap();
@@ -450,7 +441,7 @@ async fn a_reviewer_that_is_not_signed_in_is_replaced_by_another() {
         first_signed_out: true,
         ..Reviewer::default()
     });
-    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(3);
+    let answers = [COMPLETE; 3];
     let driver = split.driver(&answers, host.clone());
 
     let again = verify_after_review(&split, &driver).await;
@@ -531,9 +522,9 @@ async fn a_review_goes_to_a_harness_that_is_not_held() {
     split.part("part-a", 0, "a.txt").await;
     split.settle_parent("run-1").await;
     let host = Arc::new(Reviewer::default());
-    let quota = UsedUp::Fails("429 quota exceeded");
+    let quota = "429 quota exceeded";
     host.used_up.lock().unwrap().insert("other", quota);
-    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(10);
+    let answers = [COMPLETE; 10];
     let driver = split.driver(&answers, host.clone());
 
     let first = review_to_its_end(&split, &driver).await;
@@ -563,11 +554,11 @@ async fn a_review_that_meets_the_limit_waits_for_it() {
     split.settle_parent("run-1").await;
     let host = Arc::new(Reviewer::default());
     host.used_up.lock().unwrap().extend([
-        ("author", UsedUp::Fails("429 quota exceeded")),
-        ("other", UsedUp::Fails("401 extra usage is not enabled")),
-        ("spare", UsedUp::Fails("Credit balance is too low")),
+        ("author", "429 quota exceeded"),
+        ("other", "401 extra usage is not enabled"),
+        ("spare", "Credit balance is too low"),
     ]);
-    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(20);
+    let answers = [COMPLETE; 20];
     let driver = split.driver(&answers, host.clone());
 
     for _ in 0..2 {
@@ -589,61 +580,13 @@ async fn a_review_that_meets_the_limit_waits_for_it() {
     assert_eq!(queued_reason(&split).await, None);
 }
 
-/// One question with the words of an offer sends the review to another harness and holds nothing.
-#[tokio::test]
-async fn a_question_of_a_reviewer_does_not_hold_its_harness() {
-    let split = Split::new("a.txt").await;
-    split.part("part-a", 0, "a.txt").await;
-    split.settle_parent("run-1").await;
-    let host = Arc::new(Reviewer::default());
-    let question = UsedUp::Asks("Should \"Change model\" also reset the session?");
-    host.used_up.lock().unwrap().insert("other", question);
-    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(10);
-    let driver = split.driver(&answers, host.clone());
-
-    let reviewed = review_to_its_end(&split, &driver).await;
-    assert!(
-        matches!(reviewed, Ok(Verification::Corrective { .. })),
-        "{reviewed:?}"
-    );
-    assert_eq!(take_reviewers(&host), ["other", "spare"]);
-    assert_eq!(hold(&split.pool, "other", None).await.unwrap(), None);
-}
-
-/// Reviews that only offer to spend end with the owner after three attempts.
-#[tokio::test]
-async fn a_review_that_keeps_offering_to_spend_goes_to_the_owner() {
-    let split = Split::new("a.txt").await;
-    split.part("part-a", 0, "a.txt").await;
-    split.settle_parent("run-1").await;
-    let host = Arc::new(Reviewer::default());
-    let offer = UsedUp::Asks("Buy credits to continue?");
-    let offers = ["author", "other", "spare"].map(|harness| (harness, offer));
-    host.used_up.lock().unwrap().extend(offers);
-    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(10);
-    let driver = split.driver(&answers, host.clone());
-
-    let reviewed = review_to_its_end(&split, &driver).await;
-    assert!(
-        matches!(
-            reviewed,
-            Ok(Verification::Held {
-                state: RunState::AwaitingOwner,
-                ..
-            })
-        ),
-        "{reviewed:?}"
-    );
-    assert_eq!(take_reviewers(&host), ["other", "spare", "author"]);
-}
-
 #[tokio::test]
 async fn a_rejected_review_goes_back_once_and_then_to_the_owner() {
     let split = Split::new("a.txt").await;
     split.part("part-a", 0, "a.txt").await;
     split.settle_parent("run-1").await;
     let host = Arc::new(Reviewer::default());
-    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(4);
+    let answers = [COMPLETE; 4];
     let driver = split.driver(&answers, host.clone());
 
     let first = verify_after_review(&split, &driver).await;
@@ -748,7 +691,7 @@ async fn unsplit_goal_with_commit_is_reviewed_and_new_commit_blocks_completion()
     commit(&tree, "a.txt", "first\n");
     split.settle_parent("run-1").await;
     let host = Arc::new(PassingReviewer::default());
-    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(2);
+    let answers = [COMPLETE; 2];
     let driver = split.driver(&answers, host.clone());
 
     let verified = verify_after_review(&split, &driver).await;
@@ -780,7 +723,7 @@ async fn unsplit_goal_without_commits_starts_no_review() {
     split.parent_tree().await;
     split.settle_parent("run-1").await;
     let host = Arc::new(PassingReviewer::default());
-    let answers = [ASSESS_COMPLETE, CONVERGED];
+    let answers = [COMPLETE];
     let driver = split.driver(&answers, host.clone());
 
     let verified = driver.verify(&split.parent).await.unwrap();

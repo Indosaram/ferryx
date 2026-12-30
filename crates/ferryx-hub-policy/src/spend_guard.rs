@@ -178,7 +178,6 @@ fn classify_text(text: &str) -> Option<Refusal> {
                 "buy credit",
                 "credit purchase",
                 "purchase credit",
-                "add credit",
                 "top up",
                 "top-up",
             ],
@@ -221,7 +220,26 @@ fn classify_text(text: &str) -> Option<Refusal> {
             return Some(kind);
         }
     }
-    None
+    // D-3: an amount or a qualifier may stand between the verb and the credits ("Buy $20 of
+    // usage credits now?"): a buying verb and credits in one sentence offer a purchase when the
+    // sentence also names money or what the credits pay for. "Add a Credits section" does not.
+    // "Top up" is a phrase, matched above.
+    const BUYING: [&str; 3] = ["buy", "purchase", "add"];
+    const PAID: [&str; 7] = [
+        "usage", "extra", "account", "balance", "billing", "prepaid", "api",
+    ];
+    let purchase = lower.split(['\n', '.', '?', '!', ';']).any(|sentence| {
+        let words: Vec<&str> = sentence
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect();
+        let money = sentence.contains(['$', '€', '£', '¥', '₩'])
+            || words.iter().any(|word| {
+                matches!(*word, "usd" | "eur" | "dollars" | "dollar") || PAID.contains(word)
+            });
+        sentence.contains("credit") && money && words.iter().any(|word| BUYING.contains(word))
+    });
+    purchase.then_some(Refusal::CreditPurchase)
 }
 
 /// True when the provider signalled that the account is in overage billing. Only an explicit
@@ -795,7 +813,7 @@ const NOTICE_POST_PREFIX: &str = "spend_notice_post:";
 /// is no event: it is never kept, only its post and, emptied, that it was told on that day.
 const WAIT_NOTICE: &str = "wait:";
 /// `hub_meta` key prefix of a check that no core could do and that is asked for again by itself:
-/// its day and why, with a space between. The id of the task it grades follows, or nothing.
+/// its day and why, with a space between.
 const HELD_CHECK: &str = "spend_held_check:";
 /// How long a line whose post failed for good, refused or out of time, waits to be posted again:
 /// the owner may have unblocked the bot or connected a messenger since.
@@ -820,8 +838,46 @@ fn fence_of(key: &str) -> Option<(&str, u64)> {
     Some((computer, number.parse().ok()?))
 }
 
+/// The spend-guard session of `harness`, keyed by the pane agent it runs as: a fence raised on an
+/// earlier host id (`claude-acp`) and one raised on the agent (`claude`) are the same agent's.
 pub fn harness_session(harness: &str) -> String {
-    format!("{HARNESS_SESSION}{harness}")
+    format!(
+        "{HARNESS_SESSION}{}",
+        ferryx_hub_proto::harness::pane_agent(harness)
+    )
+}
+
+/// The fence that holds `harness`: its own session's, or one an earlier build raised under a
+/// harness id that reads as the same pane agent. A store that cannot be read holds it.
+async fn harness_guard(pool: &SqlitePool, harness: &str) -> Guard {
+    let own = guard_request(pool, &harness_session(harness)).await;
+    if !own.allow() {
+        return own;
+    }
+    let agent = ferryx_hub_proto::harness::pane_agent(harness);
+    let rows: std::result::Result<Vec<(String, String)>, _> = sqlx::query_as(
+        "SELECT session_key, reason FROM spend_guard_sessions
+          WHERE fenced = 1 AND session_key LIKE ?",
+    )
+    .bind(format!("{HARNESS_SESSION}%"))
+    .fetch_all(pool)
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(_) => {
+            return Guard::Fenced {
+                reason: leak("unreadable"),
+            }
+        }
+    };
+    rows.into_iter()
+        .find(|(key, _)| {
+            key.strip_prefix(HARNESS_SESSION)
+                .is_some_and(|stored| ferryx_hub_proto::harness::pane_agent(stored) == agent)
+        })
+        .map_or(Guard::Allow, |(_, reason)| Guard::Fenced {
+            reason: leak(&reason),
+        })
 }
 
 /// Why no run on `harness` may start for `goal_id` now: a stop, a usage limit or a fence.
@@ -835,7 +891,7 @@ pub async fn hold(
     if limit.is_some() {
         return Ok(limit);
     }
-    Ok(match guard_request(pool, &harness_session(harness)).await {
+    Ok(match harness_guard(pool, harness).await {
         Guard::Allow => None,
         Guard::Fenced { reason } => Some(format!(
             "harness {harness} is fenced ({reason}); it starts nothing until the owner says resume"
@@ -906,6 +962,24 @@ pub async fn hub_model_for(
     Ok(None)
 }
 
+/// What a harness question offers to spend, without recording it. A request to run something
+/// offers nothing, whatever words it holds.
+pub fn spend_offer(prompt: &serde_json::Value) -> Option<Refusal> {
+    if matches!(
+        prompt["request_kind"].as_str(),
+        Some("permission" | "approval")
+    ) {
+        return None;
+    }
+    let asked = serde_json::json!({
+        "type": "dialog",
+        "title": prompt["title"],
+        "message": prompt["message"],
+        "text": crate::supervisor::owner_text::question_text(prompt),
+    });
+    classify(&asked)
+}
+
 /// Records a harness question that offers to spend; the run that asked it must end with the
 /// returned refusal. A request to run something offers nothing, whatever words it holds.
 pub async fn observe_question(
@@ -914,19 +988,7 @@ pub async fn observe_question(
     request_id: &str,
     prompt: &serde_json::Value,
 ) -> Result<Option<Refusal>> {
-    if matches!(
-        prompt["request_kind"].as_str(),
-        Some("permission" | "approval")
-    ) {
-        return Ok(None);
-    }
-    let asked = serde_json::json!({
-        "type": "dialog",
-        "title": prompt["title"],
-        "message": prompt["message"],
-        "text": crate::supervisor::owner_text::question_text(prompt),
-    });
-    let Some(refusal) = classify(&asked) else {
+    let Some(refusal) = spend_offer(prompt) else {
         return Ok(None);
     };
     let now = chrono::Utc::now().timestamp_millis();
@@ -966,7 +1028,7 @@ pub async fn observe_failure(
 /// Fences `harness` for `reason` until the owner says "resume", unless it is fenced already.
 async fn fence_harness(pool: &SqlitePool, harness: &str, reason: &str) -> Result<()> {
     let session = harness_session(harness);
-    if guard_request(pool, &session).await.allow() {
+    if harness_guard(pool, harness).await.allow() {
         let now = chrono::Utc::now().timestamp_millis();
         fence_overage(pool, &session, reason, now).await?;
     }
@@ -1101,8 +1163,6 @@ pub async fn tell_resume_overruled(conn: &mut sqlx::SqliteConnection, resume: &s
 
 /// What becomes of a check that no core can do now.
 enum MissedCheck {
-    /// The grading of this task, which is asked for again until it is answered.
-    Grading(String),
     /// Whoever asked for it asks again.
     Later,
     /// It is not asked for again.
@@ -1126,10 +1186,6 @@ fn missed_check() -> Option<MissedCheck> {
         _ => {}
     }
     match cause.purpose.as_deref().and_then(Purpose::parse) {
-        Some(Purpose::GapAssess | Purpose::ConvergenceCheck) => Some(match cause.goal_id {
-            Some(goal) => MissedCheck::Grading(goal),
-            None => MissedCheck::Later,
-        }),
         Some(Purpose::InboxClass) => Some(MissedCheck::Later),
         None if role.is_none() => None,
         _ => Some(MissedCheck::Lost),
@@ -1140,25 +1196,22 @@ fn missed_check() -> Option<MissedCheck> {
 /// for it, so that nothing holds it now. A check that is not asked for again is an event.
 pub async fn note_check(pool: &SqlitePool, missed: Option<&str>) -> Result<()> {
     let Some(why) = missed else {
-        let goal = crate::usage::current_cause().and_then(|cause| cause.goal_id);
-        sqlx::query("DELETE FROM hub_meta WHERE key IN (?1, ?1 || ?2)")
+        sqlx::query("DELETE FROM hub_meta WHERE key = ?")
             .bind(HELD_CHECK)
-            .bind(goal.unwrap_or_default())
             .execute(pool)
             .await?;
         return Ok(());
     };
-    let goal = match missed_check() {
+    match missed_check() {
         None => return Ok(()),
         Some(MissedCheck::Lost) => return tell_check_lost(pool, why).await,
-        Some(MissedCheck::Grading(goal)) => goal,
-        Some(MissedCheck::Later) => String::new(),
-    };
+        Some(MissedCheck::Later) => {}
+    }
     sqlx::query(
         "INSERT INTO hub_meta(key, value) VALUES(?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
     )
-    .bind(format!("{HELD_CHECK}{goal}"))
+    .bind(HELD_CHECK)
     .bind(format!("{} {why}", chrono::Utc::now().date_naive()))
     .execute(pool)
     .await?;
@@ -1175,7 +1228,7 @@ async fn forget_held_checks(conn: &mut sqlx::SqliteConnection) -> Result<()> {
 }
 
 /// What waits on this computer now because a limit, a fence or a missing agent holds it, as
-/// `(key, line)`: each task that is to run, to be reviewed or to be graded, each job that runs
+/// `(key, line)`: each task that is to run or to be reviewed, each job that runs
 /// once, and the other checks that are tried again. All of it still happens by itself; what never
 /// does is an event ([`tell_owner`]). Read again at each pass, so a line is only posted while it is
 /// true. It is told once for the day in its key. Under a stop the owner asked for there is nothing
@@ -1207,27 +1260,6 @@ pub async fn waits(conn: &mut sqlx::SqliteConnection) -> Result<Vec<(String, Str
         let line = crate::locale::text(
             &format!("\"{title}\" 작업이 기다리는 중입니다: {why}"),
             &format!("The task \"{title}\" is waiting: {why}"),
-        );
-        waiting.push((format!("goal:{goal}"), why, line));
-    }
-    let gradings: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT g.goal_id, l.title, substr(c.value, length(?2) + 2)
-           FROM supervisor_goals g JOIN lanes l ON l.key = g.lane_key
-           JOIN hub_meta c ON c.key = ?1 || g.goal_id
-          WHERE g.run_state = 'verifying' AND g.verify_judge_retry_at_ms IS NOT NULL
-            AND instr(c.value, ?2) = 1 AND instr(COALESCE(l.queued_reason, ''), ?3) <> 1
-            AND NOT EXISTS (SELECT 1 FROM lane_pauses p
-                             WHERE p.lane_key = l.key AND p.resumed_at IS NULL)",
-    )
-    .bind(HELD_CHECK)
-    .bind(&today)
-    .bind(RUN_HELD)
-    .fetch_all(&mut *conn)
-    .await?;
-    for (goal, title, why) in gradings {
-        let line = crate::locale::text(
-            &format!("\"{title}\" 작업이 확인을 기다리는 중입니다: {why}\n나중에 자동으로 다시 확인합니다."),
-            &format!("The task \"{title}\" is waiting to be checked: {why}\nIt is checked again automatically."),
         );
         waiting.push((format!("goal:{goal}"), why, line));
     }
@@ -1533,6 +1565,90 @@ pub async fn tell_job_cut_short(
         &crate::locale::text(
             &format!("예약 작업 {job_id}이 실행 도중 실패했습니다: {why}\n이미 일부를 실행했을 수 있어 이번 실행은 다시 하지 않습니다."),
             &format!("Scheduled job {job_id} failed while it ran: {why}\nIt may have done part of its work, so this run is not repeated."),
+        ),
+    )
+    .await
+}
+
+/// Tells the owner, once per run, that run `run_id` of scheduled job `job_id` waits on its agent's
+/// own dialog `why` in its pane: nothing of the job ran, and it starts once he answers there.
+pub async fn tell_job_dialog(
+    pool: &SqlitePool,
+    job_id: &str,
+    run_id: &str,
+    why: &str,
+) -> Result<()> {
+    tell_owner(
+        pool,
+        &format!("dialog-job:{job_id}:{run_id}"),
+        &crate::locale::text(
+            &format!("예약 작업 {job_id}이 에이전트의 질문에서 멈춰 아직 시작하지 않았습니다: {why}\n그 질문에 답하면 작업이 한 번 실행되고 결과가 옵니다."),
+            &format!("Scheduled job {job_id} has not started: its agent waits on a question of its own: {why}\nOnce you answer it, the job runs once and its result comes to you."),
+        ),
+    )
+    .await
+}
+
+/// Tells the owner, once per run, that run `run_id` of goal `goal_id` is held for him because
+/// what became of it is not known (`why`, such as a daemon or hub that stopped under it): it is
+/// never run again by itself, so it cannot run twice, and he decides what happens next.
+pub async fn tell_run_unconfirmed(
+    pool: &SqlitePool,
+    goal_id: &str,
+    run_id: &str,
+    why: &str,
+) -> Result<()> {
+    tell_owner(
+        pool,
+        &format!("unconfirmed-run:{run_id}"),
+        &crate::locale::text(
+            &format!("목표 {goal_id}의 실행 {run_id}이 어떻게 끝났는지 알 수 없어 멈춰 두었습니다: {why}\n두 번 실행되지 않도록 저절로 다시 시작하지 않습니다. 작업 폴더나 패널을 확인한 뒤 앱에서 목표를 다시 시작하거나 취소하세요."),
+            &format!("Run {run_id} of goal {goal_id} is held for you because what became of it is not known: {why}\nIt never starts again by itself, so it cannot run twice. Check its folder or pane, then resume or cancel the goal in the app."),
+        ),
+    )
+    .await
+}
+
+/// Tells the owner, once per run, that the update to this version cut off run `run_id` of goal
+/// `goal_id` while an earlier version worked on it, `asked` being what it was doing: it may be
+/// partly done, so it never starts again by itself; approving the goal goes on with it once, and
+/// cancelling drops it. Its thread ran on a harness host this version no longer has, so the owner
+/// checks that it no longer runs. The key is the one of [`tell_run_unconfirmed`], so a run is told
+/// about once.
+pub async fn tell_run_cut_off(
+    pool: &SqlitePool,
+    goal_id: &str,
+    run_id: &str,
+    asked: Option<&str>,
+) -> Result<()> {
+    const QUOTED: usize = 200;
+    let asked = asked.unwrap_or_default().trim();
+    let mut quoted: String = asked.chars().take(QUOTED).collect();
+    if asked.chars().count() > QUOTED {
+        quoted.push_str("...");
+    }
+    let mut text = crate::locale::text(
+        &format!("업데이트로 목표 {goal_id}의 작업 단계가 처리 도중 끊겼습니다. 요청: \"{quoted}\"\n일부만 처리됐을 수 있어 저절로 다시 시작하지 않습니다. 이어서 하려면 앱에서 이 목표를 승인하세요. 한 번 이어서 진행하며, 이미 된 부분부터 확인합니다. 필요 없으면 `cancel goal {goal_id}`로 취소하세요."),
+        &format!("The update cut off a step of goal {goal_id} while it was handled. It asked: \"{quoted}\"\nIt may be partly done, so it never starts again by itself. To go on, approve the goal in the app: it continues once and checks first what is already done. If it is no longer needed, cancel it with `cancel goal {goal_id}`."),
+    );
+    text.push(' ');
+    text.push_str(&crate::locale::text(
+        "이전 버전의 작업자를 멈추지 못했으니, 아직 실행 중인지 먼저 확인하세요.",
+        "Its worker in the earlier version could not be stopped from here, so check first that it no longer runs.",
+    ));
+    tell_owner(pool, &format!("unconfirmed-run:{run_id}"), &text).await
+}
+
+/// Tells the owner, once a day per goal, that goal `goal_id` waits because this computer is short
+/// of disk or memory; `why` names what is low and the free space it needs.
+pub async fn tell_lane_resources(pool: &SqlitePool, goal_id: &str, why: &str) -> Result<()> {
+    let day = chrono::Utc::now().date_naive();
+    tell_owner(
+        pool,
+        &format!("lane-resources:{goal_id}:{day}"),
+        &crate::locale::text(
+            &format!("목표 {goal_id}이 자원이 부족해 시작을 기다립니다: {why}\n공간을 비우면 저절로 시작합니다. 기준은 FERRYX_HUB_LANE_MIN_FREE_DISK_GB와 FERRYX_HUB_LANE_MIN_FREE_MEMORY_PERCENT로 바꿀 수 있습니다."),
+            &format!("Goal {goal_id} waits to start because this computer is short of room: {why}\nIt starts by itself once there is room. The bounds are set with FERRYX_HUB_LANE_MIN_FREE_DISK_GB and FERRYX_HUB_LANE_MIN_FREE_MEMORY_PERCENT."),
         ),
     )
     .await

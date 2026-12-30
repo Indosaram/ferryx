@@ -130,7 +130,7 @@ fn claudes_trust_reads_forward_slash_keys_on_windows() {
 }
 
 #[test]
-fn a_pinned_model_is_passed_to_claude_and_codex_only_and_must_read_back_the_same() {
+fn a_pinned_model_is_passed_to_every_harness_with_a_model_flag_and_must_read_back_the_same() {
     assert_eq!(
         model_args("claude", "claude-opus-5-5"),
         Some(vec!["--model".to_owned(), "claude-opus-5-5".to_owned()])
@@ -139,8 +139,16 @@ fn a_pinned_model_is_passed_to_claude_and_codex_only_and_must_read_back_the_same
         model_args("codex", "gpt-5.6"),
         Some(vec!["--model".to_owned(), "gpt-5.6".to_owned()])
     );
-    assert_eq!(model_args("opencode", "x"), None);
-    assert_eq!(model_args("maho", "x"), None);
+    // M-3: a maho fallback model was refused at launch (PANE_LAUNCH_CHOICE_UNSUPPORTED).
+    assert_eq!(
+        model_args("maho", "gpt-6-luna"),
+        Some(vec!["--model".to_owned(), "gpt-6-luna".to_owned()])
+    );
+    assert_eq!(
+        model_args("opencode", "x"),
+        Some(vec!["--model".to_owned(), "x".to_owned()])
+    );
+    assert_eq!(model_args("aider", "x"), None);
     assert!(model_matches("claude-opus-5-5", "claude-opus-5-5"));
     assert!(model_matches(" Claude-Opus-5-5 ", "claude-opus-5-5"));
     assert!(model_matches("claude-opus-5-5", "claude-opus-5-5[1m]"));

@@ -2127,6 +2127,11 @@ fn build_vault_offer(
             "vault.register_agent".to_owned(),
             format!("Register agent {name} with this vault."),
         ),
+        ApprovalKind::ListItems => (
+            "Vault items".to_owned(),
+            "vault.list_items".to_owned(),
+            "List the items in this vault.".to_owned(),
+        ),
         ApprovalKind::Lease {
             item_id,
             purpose,

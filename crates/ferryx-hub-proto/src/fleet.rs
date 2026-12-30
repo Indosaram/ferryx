@@ -165,6 +165,10 @@ pub fn pending_prompt(pending: &Value, screen_revision: Option<&str>) -> Option<
         .get("secretMeta")
         .and_then(|value| serde_json::from_value::<SecretPromptMeta>(value.clone()).ok());
     Some(PendingPrompt {
+        custom_option_index: pending
+            .get("customOptionIndex")
+            .and_then(Value::as_u64)
+            .and_then(|index| u32::try_from(index).ok()),
         origin,
         replace_key,
         blocking,

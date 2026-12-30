@@ -340,15 +340,12 @@ pub async fn apply_frame_routed(
                 return Ok(SlackFrame::Ignore);
             }
         }
+        // A press on the Retry card of an uncertain message, or on one an earlier Ferryx posted.
         #[cfg(feature = "hub-slack")]
-        if let (Some(turns), Some(payload)) = (turns, frame_value.get("payload")) {
-            // The owner's retry of a turn the hub would not replay is answered from its stored row.
-            if let Some(pool) = pool {
-                if super::turn_approval::handle_retry_click(pool, payload, &turns.allowed_users)
-                    .await
-                {
-                    return Ok(SlackFrame::Ignore);
-                }
+        if let (Some(pool), Some(turns), Some(payload)) = (pool, turns, frame_value.get("payload"))
+        {
+            if super::retry_card::handle_click(pool, payload, &turns.allowed_users).await {
+                return Ok(SlackFrame::Ignore);
             }
         }
         return apply_interactive(&frame_value, owner_id, control).await;
@@ -652,7 +649,32 @@ async fn apply_interactive(
     match slack_approval_op(&payload, owner_id, "local") {
         Err(error) if error.to_string().contains("not from the owner") => {
             log_interactive(&user, "refused", "", "not from the owner");
-            let _ = post_ephemeral(&target, &user, "only the owner can answer").await;
+            // With no owner set nobody can answer; the person is told how to set one.
+            let text = if owner_id.trim().is_empty() {
+                crate::locale::text(
+                    crate::config::SLACK_NO_OWNER_HINT.0,
+                    crate::config::SLACK_NO_OWNER_HINT.1,
+                )
+            } else {
+                "only the owner can answer".to_owned()
+            };
+            let _ = post_ephemeral(&target, &user, &text).await;
+            Ok(SlackFrame::Ignore)
+        }
+        // The owner's click on a card in a shared channel: the approval stays open in the app.
+        Err(_) if crate::chat::notice::slack_click_shared(&payload) => {
+            log_interactive(&user, "refused", "", "shared channel");
+            let text = crate::chat::notice::answer_in_app_or_dm();
+            let _ = post_ephemeral(&target, &user, &text).await;
+            Ok(SlackFrame::Ignore)
+        }
+        Err(error)
+            if super::approval::click_failure_kind(&error.to_string())
+                == super::approval::ClickFailure::Stale =>
+        {
+            log_interactive(&user, "ignored", "", &error.to_string());
+            let _ = post_ephemeral(&target, &user, "prompt no longer on screen").await;
+            let _ = update_card(&target, "⚠️ prompt no longer on screen").await;
             Ok(SlackFrame::Ignore)
         }
         Err(error) => {
@@ -663,7 +685,7 @@ async fn apply_interactive(
             if crate::chat::buttons::payload_has_button(&payload) {
                 match crate::chat::buttons::run_button_clicks(
                     &payload,
-                    owner_id,
+                    &crate::config::slack_admission(Some(owner_id)),
                     &crate::chat::buttons::button_actions_path(),
                 )
                 .await
@@ -2496,7 +2518,7 @@ mod tests {
     #[tokio::test]
     async fn a_slash_command_frame_runs_omo_yolo() {
         let pool = crate::storage::memory().await.unwrap();
-        let frame = r#"{"envelope_id":"e9","type":"slash_commands","payload":{"command":"/omo-yolo","text":"on","user_id":"UOWNER","channel_id":"C1","team_id":"T1"}}"#;
+        let frame = r#"{"envelope_id":"e9","type":"slash_commands","payload":{"command":"/omo-yolo","text":"on","user_id":"UOWNER","channel_id":"D1","team_id":"T1"}}"#;
         let control = RecordingControl::default();
         let parsed = apply_frame_with(
             frame,
@@ -2511,7 +2533,7 @@ mod tests {
         .unwrap();
         assert!(matches!(parsed, SlackFrame::Command(_)));
         let on: i64 =
-            sqlx::query_scalar("SELECT yolo FROM action_loop_state WHERE session_key LIKE '%C1%'")
+            sqlx::query_scalar("SELECT yolo FROM action_loop_state WHERE session_key LIKE '%D1%'")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
@@ -2604,7 +2626,7 @@ mod tests {
             "payload": {
                 "type": "block_actions",
                 "user": {"id": user},
-                "channel": {"id": "CHOME"},
+                "channel": {"id": "DOWNER"},
                 "message": {
                     "ts": "1.0",
                     "text": "❓ pane: ship it?",
@@ -2671,7 +2693,7 @@ mod tests {
                         2,
                         "resolved card refreshed on the repeat: {recorded:?}"
                     );
-                    assert_eq!(updates[0]["channel"], "CHOME");
+                    assert_eq!(updates[0]["channel"], "DOWNER");
                     assert_eq!(updates[0]["ts"], "1.0");
                     let blocks = updates[0]["blocks"].as_array().unwrap();
                     assert!(
@@ -2700,7 +2722,7 @@ mod tests {
                     );
                     assert!(notes.len() == 1, "{recorded:?}");
                     assert_eq!(notes[0]["user"], "UOWNER");
-                    assert_eq!(notes[0]["channel"], "CHOME");
+                    assert_eq!(notes[0]["channel"], "DOWNER");
                     assert_eq!(notes[0]["text"], "already answered with Ship it");
                     let ids: Vec<_> = control
                         .ops
@@ -2714,6 +2736,39 @@ mod tests {
                         .collect();
                     assert_eq!(ids.len(), 3);
                     assert!(ids.iter().all(|id| id == &ids[0]), "{ids:?}");
+                },
+            )
+            .await;
+    }
+
+    /// An approval card left in a shared channel is answered only in the app or the DM: the
+    /// owner's click there is told so privately, the card stays and the pane gets nothing.
+    #[cfg(feature = "hub-slack")]
+    #[tokio::test]
+    async fn the_owners_click_in_a_shared_channel_answers_nothing() {
+        let (port, log) = serve_slack_api().await;
+        SLACK_API_TEST
+            .scope(
+                (format!("http://127.0.0.1:{port}"), "xoxb-test".into()),
+                async {
+                    let control = Scripted::new(vec![]);
+                    let profiles = crate::chat::router::ProfileRouter::new(vec![]);
+                    let in_channel = click_frame(
+                        "UOWNER",
+                        "ferryx:approval:pane-1:ship-prompt:rev-1:0:once",
+                        "Ship it",
+                    )
+                    .replace("DOWNER", "CHOME");
+                    apply_frame(&in_channel, "UOWNER", "meta", &profiles, &control)
+                        .await
+                        .unwrap();
+                    assert!(control.ops.lock().unwrap().is_empty());
+                    let recorded = log.lock().expect("log").clone();
+                    let notes = calls_named(&recorded, "chat.postEphemeral");
+                    assert_eq!(notes.len(), 1, "{recorded:?}");
+                    assert_eq!(notes[0]["user"], "UOWNER");
+                    assert_eq!(notes[0]["channel"], "CHOME");
+                    assert!(calls_named(&recorded, "chat.update").is_empty());
                 },
             )
             .await;

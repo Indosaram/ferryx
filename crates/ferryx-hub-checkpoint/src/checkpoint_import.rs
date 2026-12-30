@@ -1004,6 +1004,31 @@ fn clear_merging(merging: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Drops machine-local pane session fields (`conversation`, `guard`, `launch_request`, `cwd`)
+/// when a checkpoint moves to another computer: the source machine's provider session files,
+/// daemon guards, and home/channel paths do not exist here. `pane` is kept so `resume_role_panes`
+/// replaces each previously live pane with a fresh seeded conversation on promotion.
+async fn clear_source_pane_sessions(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let exists: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'supervisor_pane_sessions'",
+    )
+    .fetch_one(pool)
+    .await?;
+    if exists == 0 {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE supervisor_pane_sessions
+            SET conversation = NULL,
+                guard = NULL,
+                launch_request = NULL,
+                cwd = ''",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Copies the unpacked database to `tmp` and maps its host ids there. The checkpoint's source
 /// machine is recorded in it ([`crate::cron_pin::IMPORT_SOURCE_KEY`]) and a job the exporter
 /// left unpinned (a build from before pinning) is pinned to that machine, the one that ran it.
@@ -1032,6 +1057,11 @@ async fn stage_database(
         "" => crate::cron_pin::UNKNOWN_MACHINE,
         source => source,
     };
+    let pane_reset = if source != own_machine_id {
+        clear_source_pane_sessions(&pool).await
+    } else {
+        Ok(())
+    };
     let pinned = match pool.acquire().await {
         Ok(mut conn) => match crate::cron_pin::record_import_source(&mut conn, source).await {
             Ok(()) => crate::cron_pin::adopt_unpinned(&mut conn, source).await,
@@ -1041,6 +1071,7 @@ async fn stage_database(
     };
     // The promotion seals this staged file next; no connection may keep it open.
     crate::storage::close_fully(&pool).await;
+    pane_reset?;
     pinned?;
     Ok(mapped?)
 }
@@ -2802,5 +2833,82 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), "CHECKPOINT_MANIFEST_INVALID");
         fs::remove_dir_all(&fx.root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cross_machine_stage_clears_source_pane_conversation_guard_and_cwd() {
+        let root = temp_root("pane-session-move");
+        let src = root.join("src.sqlite");
+        let dst_other = root.join("other.sqlite");
+        let dst_same = root.join("same.sqlite");
+        let pool = crate::storage::connect(&src).await.unwrap();
+        sqlx::query(
+            "INSERT INTO supervisor_pane_sessions
+                (session, kind, title, agent, wanted_agent, cwd, pane, conversation,
+                 launch_request, guard, state)
+             VALUES ('default', 'owner', 'Supervisor', 'maho', 'maho', '/source/home',
+                     'pane-from-a', 'conv-from-a', 'launch-from-a', 'guard-from-a', 'live')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        crate::storage::close_fully(&pool).await;
+        crate::storage::seal(&src).await.unwrap();
+
+        stage_database(
+            &src,
+            &dst_other,
+            "machine-b",
+            "machine-a",
+            &[],
+            1_800_000_000,
+        )
+        .await
+        .unwrap();
+        let other_pool = open_staged(&dst_other).await.unwrap();
+        let row: (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+        ) = sqlx::query_as(
+            "SELECT pane, conversation, launch_request, guard, cwd, state
+                   FROM supervisor_pane_sessions WHERE session = 'default'",
+        )
+        .fetch_one(&other_pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0.as_deref(), Some("pane-from-a"));
+        assert_eq!(row.1, None);
+        assert_eq!(row.2, None);
+        assert_eq!(row.3, None);
+        assert_eq!(row.4, "");
+        assert_eq!(row.5, "live");
+        crate::storage::close_fully(&other_pool).await;
+
+        stage_database(
+            &src,
+            &dst_same,
+            "machine-a",
+            "machine-a",
+            &[],
+            1_800_000_000,
+        )
+        .await
+        .unwrap();
+        let same_pool = open_staged(&dst_same).await.unwrap();
+        let row: (Option<String>, String) = sqlx::query_as(
+            "SELECT conversation, cwd FROM supervisor_pane_sessions WHERE session = 'default'",
+        )
+        .fetch_one(&same_pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0.as_deref(), Some("conv-from-a"));
+        assert_eq!(row.1, "/source/home");
+        crate::storage::close_fully(&same_pool).await;
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

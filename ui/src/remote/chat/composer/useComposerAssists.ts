@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReferenceComposerCapabilities, ReferenceFileReceipt } from "../referenceTypes";
-import type { FollowUpMessage } from "../referenceFollowUp";
+import type { ScheduledSendRow } from "../scheduledSendQueue";
 import { useMultiDictation, type HostSttOption } from "../useMultiDictation";
 import { isImeConfirmingKey } from "../imeKeys";
 import type { ChipItem, ChipSources } from "./chipTypes";
@@ -20,7 +20,7 @@ import type { ComposerDraft } from "./useComposerDraft";
 /** A queued follow-up opened in the composer for an in-place edit. */
 export function useQueuedEdit(
   draft: ComposerDraft,
-  queuedMessages: readonly FollowUpMessage[],
+  queuedMessages: readonly ScheduledSendRow[],
   onEditQueued: ((id: string, text: string) => void) | undefined,
 ) {
   const { setText, textRef, recallRef, pendingCaretRef } = draft;
@@ -54,6 +54,23 @@ export function useQueuedEdit(
     if (trimmed.length > 0) onEditQueued?.(id, trimmed);
     endQueuedEdit(true);
   }, [endQueuedEdit, onEditQueued, textRef]);
+
+  // The composer holds the queued text only while it is being edited; the owner persists the
+  // draft, so a reload or a closed chat mid-edit would otherwise keep the queued text as a draft
+  // and a later Send would queue it twice. Leaving the page or the composer puts the draft back.
+  useEffect(() => {
+    if (editingQueuedId === null) return;
+    const restore = () => {
+      if (editingQueuedRef.current !== null) setText(savedDraftRef.current);
+    };
+    window.addEventListener("pagehide", restore);
+    return () => window.removeEventListener("pagehide", restore);
+  }, [editingQueuedId, setText]);
+  const setTextRef = useRef(setText);
+  setTextRef.current = setText;
+  useEffect(() => () => {
+    if (editingQueuedRef.current !== null) setTextRef.current(savedDraftRef.current);
+  }, []);
 
   // If the queued message being edited starts or is removed, the edit ends: changed content
   // moves into the composer when the previous draft was empty, and is discarded otherwise.

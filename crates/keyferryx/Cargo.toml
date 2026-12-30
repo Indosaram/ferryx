@@ -1,0 +1,36 @@
+[package]
+name = "keyferryx"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0 OR MIT"
+# Absorbed into Ferryx (THIRD_PARTY_NOTICES.md); this copy is the source of truth.
+publish = false
+
+[lib]
+name = "keyferryx"
+path = "src/lib.rs"
+
+[[bin]]
+name = "keyferryx"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+keyferryx-core = { path = "../keyferryx-core" }
+rmcp = { version = "3.12.0", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
+rpassword = "7"
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[dev-dependencies]
+assert_cmd = "2"
+keyferryx-core = { path = "../keyferryx-core", features = ["scripted-presence"] }
+predicates = "3"
+rmcp = { version = "3.12.0", default-features = false, features = ["base64", "client", "macros", "server", "transport-io"] }
+tempfile = "3"

@@ -15,6 +15,7 @@
 //! the turn again cannot help, so it is the owner's.
 use std::path::Path;
 
+use ferryx_agent_control::turn_result::{TurnEnd, CLAUDE_INTERRUPT_MARKER};
 use ferryx_hub_proto::supervisor::panel_contract::HealthKind;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -61,7 +62,76 @@ pub fn read_turn_fault(kind: ReferenceNativeHistoryKind, path: &Path) -> Option<
     turn_fault(kind, &bytes)
 }
 
-fn turn_fault(kind: ReferenceNativeHistoryKind, bytes: &[u8]) -> Option<TurnFault> {
+/// How the newest turn in `bytes` closed, as the agent's own records say.
+pub fn turn_end(kind: ReferenceNativeHistoryKind, bytes: &[u8]) -> Option<TurnEnd> {
+    let read: fn(&Value) -> Option<TurnEnd> = match kind {
+        ReferenceNativeHistoryKind::Claude => claude_end,
+        ReferenceNativeHistoryKind::Codex => codex_end,
+        ReferenceNativeHistoryKind::Omo
+        | ReferenceNativeHistoryKind::Omp
+        | ReferenceNativeHistoryKind::Pi => pi_end,
+        _ => return None,
+    };
+    bytes
+        .rsplit(|byte| *byte == b'\n')
+        .find_map(|line| read(&serde_json::from_slice::<Value>(line).ok()?))
+}
+
+fn claude_end(row: &Value) -> Option<TurnEnd> {
+    if row["isSidechain"] == true || row["isMeta"] == true || row["isCompactSummary"] == true {
+        return None;
+    }
+    let message = &row["message"];
+    match row["type"].as_str()? {
+        "user" => {
+            let text = message["content"]
+                .as_str()
+                .or_else(|| message["content"][0]["text"].as_str());
+            Some(match text {
+                Some(text) if text.starts_with(CLAUDE_INTERRUPT_MARKER) => TurnEnd::Interrupted,
+                _ => TurnEnd::Open,
+            })
+        }
+        "assistant" => Some(match message["stop_reason"].as_str() {
+            Some("end_turn" | "stop_sequence" | "refusal") if row["isApiErrorMessage"] != true => {
+                TurnEnd::Completed
+            }
+            _ => TurnEnd::Open,
+        }),
+        _ => None,
+    }
+}
+
+fn codex_end(row: &Value) -> Option<TurnEnd> {
+    let payload = &row["payload"];
+    if row["type"] != "event_msg" {
+        return None;
+    }
+    match payload["type"].as_str()? {
+        "task_complete" if payload["error"].is_null() => Some(TurnEnd::Completed),
+        "turn_aborted" => Some(TurnEnd::Interrupted),
+        "task_complete" | "task_started" | "user_message" => Some(TurnEnd::Open),
+        _ => None,
+    }
+}
+
+fn pi_end(row: &Value) -> Option<TurnEnd> {
+    if row["type"] != "message" {
+        return None;
+    }
+    let message = &row["message"];
+    match message["role"].as_str()? {
+        "user" | "toolResult" => Some(TurnEnd::Open),
+        "assistant" => Some(match message["stopReason"].as_str() {
+            Some("stop") => TurnEnd::Completed,
+            Some("aborted") => TurnEnd::Interrupted,
+            _ => TurnEnd::Open,
+        }),
+        _ => None,
+    }
+}
+
+pub fn turn_fault(kind: ReferenceNativeHistoryKind, bytes: &[u8]) -> Option<TurnFault> {
     let read: fn(&Value) -> Row = match kind {
         ReferenceNativeHistoryKind::Claude => claude_row,
         ReferenceNativeHistoryKind::Codex => codex_row,
@@ -218,6 +288,42 @@ mod tests {
     fn pi(error: &str) -> Value {
         json!({"type": "message", "message": {
             "role": "assistant", "stopReason": "error", "errorMessage": error}})
+    }
+
+    #[test]
+    fn each_agents_own_record_says_how_the_turn_closed() {
+        let end = |kind, rows: &[Value]| {
+            let lines: Vec<String> = rows.iter().map(Value::to_string).collect();
+            turn_end(kind, lines.join("\n").as_bytes())
+        };
+        let claude = |stop: &str| {
+            json!({"type": "assistant", "message": {"role": "assistant", "stop_reason": stop,
+                "content": [{"type": "text", "text": "a"}]}})
+        };
+        let kind = ReferenceNativeHistoryKind::Claude;
+        assert_eq!(end(kind, &[claude("end_turn")]), Some(TurnEnd::Completed));
+        assert_eq!(end(kind, &[claude("tool_use")]), Some(TurnEnd::Open));
+        let interrupted = json!({"type": "user", "message": {"role": "user",
+            "content": [{"type": "text", "text": "[Request interrupted by user]"}]}});
+        assert_eq!(
+            end(kind, &[claude("tool_use"), interrupted]),
+            Some(TurnEnd::Interrupted)
+        );
+        let event = |kind: &str| json!({"type": "event_msg", "payload": {"type": kind}});
+        let kind = ReferenceNativeHistoryKind::Codex;
+        assert_eq!(
+            end(kind, &[event("task_complete")]),
+            Some(TurnEnd::Completed)
+        );
+        assert_eq!(
+            end(kind, &[event("turn_aborted")]),
+            Some(TurnEnd::Interrupted)
+        );
+        let omo = |stop: &str| json!({"type": "message", "message": {"role": "assistant", "stopReason": stop}});
+        let kind = ReferenceNativeHistoryKind::Omo;
+        assert_eq!(end(kind, &[omo("stop")]), Some(TurnEnd::Completed));
+        assert_eq!(end(kind, &[omo("aborted")]), Some(TurnEnd::Interrupted));
+        assert_eq!(end(kind, &[omo("toolUse")]), Some(TurnEnd::Open));
     }
 
     #[test]

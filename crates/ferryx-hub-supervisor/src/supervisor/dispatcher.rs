@@ -2,18 +2,17 @@
 //! observer that confirms a turn start lives. The `ferryx-cli mcp` process admits work but
 //! never transmits.
 //!
-//! With a [`RunQueue`] wired, a local worker runs on a registered harness through
-//! [`super::orchestration::AgentHost`] ([`super::run_queue`]) instead of a launched pane; the
-//! pane path below serves paired hosts, panes the owner bound, and hubs without an agent host.
+//! A local worker runs in a `worker` pane the [`RunQueue`] drives by request id
+//! ([`super::run_queue`]). The lane-launch path below serves paired hosts and panes the owner
+//! bound.
 //! A goal short of a slot, memory or disk stays `ready` with the reason and is offered again.
 //!
 //! It acts only on committed ready intents ([`ready_dispatches`]). For each one it:
 //! 1. checks the grant before claiming;
 //! 2. claims the intent transactionally ([`claim_dispatch`]);
-//! 3. launches and attaches the worker pane ([`attach_session`], never `lanes.omo_thread_id`).
-//!    Like the legacy lane runner, a lane at a repository root first gets a task-owned
-//!    worktree ([`crate::lanes::worktree::create`], off with `OMON_LANE_AUTO_WORKTREE=0`), so
-//!    goals on one project never share the owner's checkout;
+//! 3. on a paired host, launches and attaches the worker pane ([`attach_session`], never
+//!    `lanes.omo_thread_id`); the host first gives a lane at a repository root a task-owned
+//!    worktree, so goals on one project never share the owner's checkout;
 //! 4. re-checks the grant;
 //! 5. confirms the claim ([`confirm_claim_before_transmit`]) exactly once and transmits the
 //!    stable request id once, immediately after `Ok`, with no other await in between;
@@ -74,11 +73,9 @@ use super::{
     RunState, SupervisorError, SupervisorGoal, SupervisorRuntime, DISPATCH_COLUMNS,
 };
 use crate::agent_control::{
-    AgentControl, AgentOp, Delivery, StartReceipt, TaskLauncher, WorkerSend,
-    AGENT_LAUNCH_UNAVAILABLE, LANE_LAUNCH_HELD, RECEIPT_MISMATCH, STALE_SUPERVISOR_FENCE,
-    SUPERVISOR_NOT_HOLDER,
+    AgentControl, AgentOp, Delivery, StartReceipt, WorkerSend, LANE_LAUNCH_HELD, RECEIPT_MISMATCH,
+    STALE_SUPERVISOR_FENCE, SUPERVISOR_NOT_HOLDER,
 };
-use crate::error::HubError;
 use crate::goals::types::{GoalMode, SendOutcome};
 use crate::paired_lane::{HostReach, HostRefusal, PAIRED_HOST_UNREACHABLE};
 use crate::storage::WriteTx;
@@ -127,13 +124,6 @@ pub const START_NOT_RECORDED: &str = "START_NOT_RECORDED";
 /// Restart census: a local PTY run whose pane is not a live session of this daemon any more.
 /// Its end can never be observed; the goal is held, never settled and never resent.
 pub const PTY_RUN_LOST: &str = "PTY_RUN_LOST";
-
-/// A launcher refusal whose cause is setup, not the work: a [`HubError::Config`] error (no
-/// workspace to launch in) or [`AGENT_LAUNCH_UNAVAILABLE`] (no coding agent installed). Fixing
-/// the setup is enough for a retry to launch.
-fn is_config_error(error: &HubError) -> bool {
-    matches!(error, HubError::Config(_)) || error.to_string().starts_with(AGENT_LAUNCH_UNAVAILABLE)
-}
 
 /// The `hub_meta` key of a goal's busy-pane refusal record.
 fn refused_retry_key(goal_id: &str) -> String {
@@ -291,8 +281,6 @@ pub struct Dispatcher {
     settle_watch: SettleWatch,
     /// Terminal agents on this machine and paired hosts.
     pty: Arc<dyn WorkerTransport>,
-    /// Native mhc worker sessions, when an engine for them is wired.
-    launcher: Arc<dyn TaskLauncher>,
     /// The host id this dispatcher can launch panes on (`launch_pane` has no host argument).
     local_host_id: String,
     rescan: Duration,
@@ -315,8 +303,8 @@ pub struct Dispatcher {
     resources: Option<Arc<dyn ResourceProbe>>,
     /// The admission bounds; `None` reads them from the hub settings at each launch.
     admission_limits: Option<AdmissionLimits>,
-    /// Runs local workers through the agent host; `None` launches panes.
-    queue: Option<RunQueue>,
+    /// Runs local workers in panes on the installed agents.
+    queue: RunQueue,
 }
 
 impl Dispatcher {
@@ -324,7 +312,7 @@ impl Dispatcher {
         pool: SqlitePool,
         runtime: Arc<SupervisorRuntime>,
         control: Arc<dyn AgentControl>,
-        launcher: Arc<dyn TaskLauncher>,
+        queue: RunQueue,
         local_host_id: impl Into<String>,
     ) -> Self {
         Self {
@@ -336,7 +324,6 @@ impl Dispatcher {
             runtime,
             control,
             settle_watch: SettleWatch::default(),
-            launcher,
             local_host_id: local_host_id.into(),
             rescan: DISPATCH_RESCAN,
             drained: None,
@@ -346,14 +333,8 @@ impl Dispatcher {
             watches: std::sync::Mutex::new(tokio::task::JoinSet::new()),
             resources: None,
             admission_limits: None,
-            queue: None,
+            queue,
         }
-    }
-
-    /// Runs local workers on registered harnesses through `queue`.
-    pub fn with_run_queue(mut self, queue: RunQueue) -> Self {
-        self.queue = Some(queue);
-        self
     }
 
     /// Checks this host's resources through `probe` before each worker launch; a reading
@@ -428,10 +409,8 @@ impl Dispatcher {
             self.reconcile_lanes_at_start().await;
         }
         // Before claim reconciliation: a run with a thread is stopped and queued again.
-        if let Some(queue) = &self.queue {
-            if let Err(error) = queue.recover().await {
-                tracing::error!(%error, "runs of an earlier process were not recovered");
-            }
+        if let Err(error) = self.queue.recover().await {
+            tracing::error!(%error, "runs of an earlier process were not recovered");
         }
         self.reconcile_at_start().await;
         self.census_started_runs().await;
@@ -445,7 +424,7 @@ impl Dispatcher {
         let driver = super::delivery_driver::Driver::new(
             self.pool.clone(),
             Arc::clone(&self.runtime),
-            self.queue.as_ref().map(RunQueue::agent_host),
+            Some(self.queue.workers()),
         );
         delivery.spawn(crate::running_bot::carry(driver.run()));
         loop {
@@ -1110,10 +1089,11 @@ impl Dispatcher {
                 return done(skipped(request_id, SUPERVISOR_FENCE_PENDING));
             }
         }
-        let queue = match &self.queue {
-            Some(queue) if queue.owns(&binding, &self.local_host_id).await? => Some(queue),
-            _ => None,
-        };
+        let queue = self
+            .queue
+            .owns(&binding, &self.local_host_id)
+            .await?
+            .then_some(&self.queue);
         let launches = queue.is_some() || binding.provider_session_id.is_none();
         // Nothing is claimed while the target host is short of memory or disk: the goal stays
         // ready, says why, and goes out on the first pass after that clears.
@@ -1124,6 +1104,18 @@ impl Dispatcher {
                 Ok(Some(reason)) => {
                     let code = reason.split(':').next().unwrap_or(RUN_QUEUED).to_owned();
                     self.note_wait(&goal, &code, &reason, queue).await?;
+                    // The owner reads why goals wait and how much room they need, once a day per
+                    // goal, not only in a log.
+                    if code == super::lane_admission::LANE_RESOURCES_LOW {
+                        let told = crate::spend_guard::tell_lane_resources(
+                            &self.pool,
+                            &goal.goal_id,
+                            &reason,
+                        );
+                        if let Err(error) = told.await {
+                            tracing::warn!(%error, goal_id = %goal.goal_id, "a goal held for resources was not told to the owner");
+                        }
+                    }
                     return done(skipped(request_id, &code));
                 }
                 Err(refusal) => unreported = Some(refusal),
@@ -1401,13 +1393,9 @@ impl Dispatcher {
         }
     }
 
-    /// Launches the worker pane in the lane's directory and binds it to the current
-    /// generation. The pane runs a coding agent ([`TaskLauncher::launch_agent_pane`]): a
-    /// supervisor types its worker instruction into this pane, so a bare shell would only
-    /// reject it. A lane at a repository root first gets its task-owned worktree
-    /// (`<repo>-lanes/<lane>` on branch `lane/<lane>`), exactly like the legacy lane runner;
-    /// `create` records it and points `lanes.cwd` at it, and a lane that already owns one keeps
-    /// the one `lanes.cwd` names.
+    /// Launches the worker pane of an unbound goal on its paired host ([`Self::launch_remote`])
+    /// and binds it to the current generation. A local terminal goal never comes here: the run
+    /// queue runs it.
     async fn launch(
         &self,
         goal: &SupervisorGoal,
@@ -1431,49 +1419,19 @@ impl Dispatcher {
                 .launch_remote(goal, claimed, &binding.host_id, cwd, unreported)
                 .await;
         }
-        // A cron goal's worker fixes the job's live checkout, the one its verifier's run-now
-        // executes; a task-owned worktree would leave the fix where the job never runs.
-        let live_checkout = super::system_work::is_cron_goal(&self.pool, &goal.goal_id).await?;
-        let tree = if live_checkout {
-            Ok(None)
-        } else {
-            crate::lanes::worktree::create(&self.pool, &goal.lane_key, &cwd).await
+        // Every local terminal worker runs in the run queue (`dispatch_one`); what reaches here is
+        // a kind no worker on this machine serves, held before anything is launched.
+        let (to, detail) = match self.grant_hold(goal, binding).await? {
+            Some(hold) => hold,
+            None => (
+                RunState::Degraded,
+                format!(
+                    "{LAUNCH_FAILED}: no worker on this machine runs a {} goal",
+                    binding.kind.as_str()
+                ),
+            ),
         };
-        let cwd = match tree {
-            Ok(Some(tree)) => tree,
-            Ok(None) => cwd,
-            Err(error) => {
-                let detail = format!(
-                    "{LAUNCH_FAILED}: the worktree for lane {} was not created: {error}",
-                    goal.lane_key
-                );
-                return Ok(Launch::Held(
-                    self.hold_claimed(claimed, RunState::Degraded, detail)
-                        .await?,
-                ));
-            }
-        };
-        // The pane that takes this instruction must be an agent session: a worker instruction
-        // typed at a shell prompt is a parse error, and the goal then never observes a turn.
-        // A launcher that cannot start an agent refuses here, so the goal is held instead.
-        // What the hub knows about this lane: a worktree it created itself (and whether the
-        // owner trusts its source), and the pinned lane model.
-        let lane = super::lane_launch::context(&self.pool, goal, &self.local_host_id, &cwd).await?;
-        match self.launcher.launch_lane_agent_pane(&cwd, &lane).await {
-            Ok(launched) => self.bind_launched(goal, claimed, launched).await,
-            Err(error) => {
-                let code = if is_config_error(&error) {
-                    LAUNCH_FAILED_CONFIG
-                } else {
-                    LAUNCH_FAILED
-                };
-                let detail = format!("{code}: {error}");
-                Ok(Launch::Held(
-                    self.hold_claimed(claimed, RunState::Degraded, detail)
-                        .await?,
-                ))
-            }
-        }
+        Ok(Launch::Held(self.hold_claimed(claimed, to, detail).await?))
     }
 
     /// [`Self::launch`] on paired host `host`, with the same guarantees as on this machine, each

@@ -145,6 +145,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_SPAWN_CAPABILITY);
     capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_WAIT_MULTI_CAPABILITY);
     capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_CHILD_RESULT_CAPABILITY);
+    capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_TURN_RESULT_CAPABILITY);
     #[cfg(feature = "hub")]
     {
         capabilities.push(crate::hub_runtime::SUPERVISOR_DISPATCH_CAPABILITY);
@@ -172,6 +173,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::daemon::protocol::AGENT_PROMPT_CAPABILITY);
     capabilities.push(crate::daemon::protocol::AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY);
     capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_PROFILE_CAPABILITY);
     capabilities.push(crate::daemon::protocol::SETUP_COMMAND_CAPABILITY);
     #[cfg(feature = "hub")]
     capabilities.push(crate::daemon::protocol::AGENT_MEMORY_BLOCK_CAPABILITY);
@@ -179,6 +181,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::daemon::protocol::CONTROL_STREAM_CAPABILITY);
     capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1);
     capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1);
+    capabilities.push(crate::remote::reference_chat::REFERENCE_SEND_QUEUE_V1);
     capabilities.push(crate::remote::reference_chat::REFERENCE_IMAGE_V1_CAPABILITY);
     capabilities.push(crate::remote::reference_chat::REFERENCE_WORKSPACE_FILES_V1_CAPABILITY);
     capabilities.push(crate::daemon::protocol::PANE_CHAT_FORWARD_CAPABILITY);
@@ -334,7 +337,7 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
             capabilities.push(crate::remote::repo_discovery::REPO_DISCOVERY_CAPABILITY);
             capabilities.push(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
             capabilities.push(crate::remote::resources_api::RESOURCE_PROCESSES_CAPABILITY);
-            if machine_terminal_ready { capabilities.push("terminalCreateV1"); capabilities.push("terminalStreamV1"); capabilities.push(crate::remote::machine_protocol::EXTERNAL_WORKTREE_SPAWN_CAPABILITY); capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY); capabilities.push(crate::remote::machine_protocol::SESSION_AGENT_LAUNCH_CAPABILITY); capabilities.push(crate::remote::machine_protocol::SHELL_PREFERENCE_CAPABILITY); capabilities.push(crate::remote::machine_protocol::SESSION_OPENER_CAPABILITY); capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1); capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1); capabilities.push(crate::remote::reference_chat::REFERENCE_IMAGE_V1_CAPABILITY); capabilities.push(crate::remote::reference_chat::REFERENCE_WORKSPACE_FILES_V1_CAPABILITY); capabilities.push("worktreeFileReadV2"); capabilities.push(crate::remote::reference_chat::control::REFERENCE_COMPOSER_CONTROL_CAPABILITY); }
+            if machine_terminal_ready { capabilities.push("terminalCreateV1"); capabilities.push("terminalStreamV1"); capabilities.push(crate::remote::machine_protocol::EXTERNAL_WORKTREE_SPAWN_CAPABILITY); capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY); capabilities.push(crate::remote::machine_protocol::SESSION_AGENT_LAUNCH_CAPABILITY); capabilities.push(crate::remote::machine_protocol::SHELL_PREFERENCE_CAPABILITY); capabilities.push(crate::remote::machine_protocol::SESSION_OPENER_CAPABILITY); capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1); capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1); capabilities.push(crate::remote::reference_chat::REFERENCE_IMAGE_V1_CAPABILITY); capabilities.push(crate::remote::reference_chat::REFERENCE_WORKSPACE_FILES_V1_CAPABILITY); capabilities.push("worktreeFileReadV2"); capabilities.push(crate::remote::reference_chat::control::REFERENCE_COMPOSER_CONTROL_CAPABILITY); capabilities.push(crate::remote::reference_chat::REFERENCE_SEND_QUEUE_V1); }
             // DAG streaming is advertised whenever the catalog that resolves remote
             // roots is readable, independent of terminal readiness.
             if server.remote_state.machine_services.as_ref().is_some_and(|services| services.workspaces.catalog().is_ok()) {
@@ -359,6 +362,7 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
             capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_SPAWN_CAPABILITY);
             capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_WAIT_MULTI_CAPABILITY);
             capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_CHILD_RESULT_CAPABILITY);
+            capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_TURN_RESULT_CAPABILITY);
             capabilities.push(crate::remote::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY);
             capabilities.push(crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_CAPABILITY);
             // One browser command per request, on the same backend the remote UI drives.
@@ -371,10 +375,14 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
             capabilities.push(crate::remote::server::BROWSER_HANDOFF_CAPABILITY);
             #[cfg(feature = "hub")]
             if crate::hub_runtime::supervisor_available() {
+                capabilities.push("worktreeLaneActionsV1");
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_CAPABILITY);
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_OBSERVE_CAPABILITY);
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_LANE_LIFECYCLE_CAPABILITY);
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY);
+                capabilities.push(
+                    crate::remote::server::agent_control_service::SUPERVISOR_DECISION_REPLY_CAPABILITY,
+                );
             }
             // get_capabilities appends these after the named set, for a machine Control device,
             // on the same predicates.
@@ -398,6 +406,7 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
                 crate::remote::reference_chat::REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
                 "worktreeFileReadV2",
                 crate::remote::reference_chat::control::REFERENCE_COMPOSER_CONTROL_CAPABILITY,
+                crate::remote::reference_chat::REFERENCE_SEND_QUEUE_V1,
                 crate::remote::server::BROWSER_HANDOFF_CAPABILITY,
             ])
         } else {

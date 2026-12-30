@@ -99,6 +99,59 @@ impl DaemonServer {
         })
     }
 
+    /// Installs this build's agent integrations once no pane runs an agent
+    /// ([`crate::daemon::agent_extension::install_once_no_agent_runs`]), woken by every pane
+    /// removal and agent reading.
+    pub(super) fn spawn_install_once_no_agent_runs(&self) {
+        use tokio::sync::broadcast::error::RecvError;
+        let setting = Arc::clone(&self.agent_integration);
+        let state = Arc::clone(&self.remote_state);
+        let (changes, changed) = tokio::sync::mpsc::channel(1);
+        let mut removals = state.agent_events.subscribe_removals();
+        let mut readings = state.agent_events.subscribe();
+        drop(ferryx_foundation::task::spawn(async move {
+            loop {
+                let open = tokio::select! {
+                    removal = removals.recv() => !matches!(removal, Err(RecvError::Closed)),
+                    reading = readings.recv() => !matches!(reading, Err(RecvError::Closed)),
+                };
+                // A full channel already holds a wake; a closed one has installed.
+                if !open
+                    || matches!(
+                        changes.try_send(()),
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(()))
+                    )
+                {
+                    return;
+                }
+            }
+        }));
+        let terminals = Arc::clone(&self.terminal_service);
+        let sessions = Arc::clone(&self.session_service);
+        let agent_runs = move || {
+            terminals
+                .list_sessions()
+                .iter()
+                .any(|session_id| sessions.session_agent_type(session_id).is_some())
+        };
+        tracing::info!(
+            "Handover successor: the agent integrations are installed once no agent runs"
+        );
+        drop(ferryx_foundation::task::spawn(
+            crate::daemon::agent_extension::install_once_no_agent_runs(
+                agent_runs,
+                changed,
+                move || {
+                    drop(ferryx_foundation::task::spawn_blocking(move || {
+                        crate::daemon::agent_extension::install_agent_state_extension_if_enabled(
+                            &setting,
+                        );
+                    }));
+                },
+            ),
+        ));
+    }
+
     /// Stages the git hook wrappers, the `git` shim and the initial guard snapshot in the
     /// background, so readiness never waits on disk or the login-shell self-check.
     pub(super) fn spawn_git_guard_staging(&self) {
@@ -127,11 +180,20 @@ impl DaemonServer {
     /// `interval`, each workspace on a blocking worker.
     pub(super) fn spawn_trash_sweeper(&self, interval: Duration) {
         let registry = self.workspace_registry.clone();
+        let launch_profiles = self.session_service.launch_profile_store();
         drop(ferryx_foundation::task::spawn(async move {
             let mut ticks = tokio::time::interval(interval);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 ticks.tick().await;
+                let profiles = launch_profiles.clone();
+                let retired = ferryx_foundation::task::spawn_blocking(move || {
+                    profiles.sweep();
+                    profiles.retire_unused();
+                });
+                if let Err(error) = retired.await {
+                    tracing::warn!(%error, "Launch profile maintenance failed");
+                }
                 for (workspace_id, manager) in registry.list() {
                     let now_ms = crate::agent_accounts::now_ms();
                     if let Err(error) = ferryx_foundation::blocking::run_blocking(move || {

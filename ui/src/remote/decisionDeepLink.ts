@@ -33,6 +33,8 @@ export type DecisionFocus = {
   readonly threadId?: string;
 };
 
+const paneLink = (session: string, message: string | null) => `pane:${session}/${message ?? ""}`;
+
 /** `/?panel=chat&thread=<threadId>` (push_policy::supervisor_chat_deep_link): the chat panel on
  * that thread. The thread id is opaque; it is only compared, never parsed. */
 export type ChatLinkTarget = { readonly sessionRef: null; readonly panel: "chat"; readonly threadId: string };
@@ -75,6 +77,14 @@ export function parseDecisionLink(raw: string, origin: string = window.location.
   if (url.origin !== origin) return null;
   const panel = url.searchParams.get("panel");
   if (panel === "chat") {
+    const session = url.searchParams.get("session");
+    // A pane session's message (push_policy `/?panel=chat&session=&message=`) travels as the thread
+    // the surface is asked to show.
+    if (session !== null) {
+      const message = url.searchParams.get("message");
+      const valid = session !== "" && isThreadId(session) && (message === null || isThreadId(message));
+      return valid ? { sessionRef: null, panel: "chat", threadId: paneLink(session, message) } : null;
+    }
     const threadId = url.searchParams.get("thread");
     return threadId && isThreadId(threadId) ? { sessionRef: null, panel: "chat", threadId } : null;
   }
@@ -110,7 +120,10 @@ function isThreadId(value: string): boolean {
 /** `search` without the deep-link parameters, other parameters kept. */
 export function withoutDecisionParams(search: string): string {
   const params = new URLSearchParams(search);
-  if (params.get("panel") === "chat") params.delete("thread");
+  if (params.get("panel") === "chat") {
+    params.delete("thread");
+    params.delete("message");
+  }
   params.delete("panel");
   params.delete("session");
   const rest = params.toString();

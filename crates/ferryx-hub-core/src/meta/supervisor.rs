@@ -1,37 +1,7 @@
-//! Where the hub finds the owner's mhc and the resources that ship next to the executable.
+//! Where the hub finds the owner's mhc and its agent configuration.
 use std::path::{Path, PathBuf};
 
 use crate::error::Result;
-
-/// Rust target triple of this build, as `scripts/fetch-fap.mjs` names the bundled payloads.
-pub fn host_triple() -> &'static str {
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        "aarch64-apple-darwin"
-    } else if cfg!(target_os = "macos") {
-        "x86_64-apple-darwin"
-    } else if cfg!(windows) {
-        "x86_64-pc-windows-msvc"
-    } else if cfg!(target_arch = "aarch64") {
-        "aarch64-unknown-linux-gnu"
-    } else {
-        "x86_64-unknown-linux-gnu"
-    }
-}
-
-/// Where the bundled resource dir `name` can sit relative to `executable`: an app install (Windows
-/// `<install dir>/<name>`, macOS `Contents/Resources/<name>`, Linux deb or AppImage
-/// `usr/lib/Ferryx/<name>`), a dev build (`target/<profile>/<name>`, copied by tauri-build), or a
-/// staged daemon generation (`<key>/<name>`, which is `../../../<name>` from a macOS staged bundle
-/// executable).
-pub fn resource_dirs_near(executable: &Path, name: &str) -> Option<[PathBuf; 4]> {
-    let exe_dir = executable.parent()?;
-    Some([
-        exe_dir.join(name),
-        exe_dir.join("../Resources").join(name),
-        exe_dir.join("../lib/Ferryx").join(name),
-        exe_dir.join("../../..").join(name),
-    ])
-}
 
 /// The mhc the hub launches: `FERRYX_HUB_MHC_BIN`, else the owner's own `mhc` on the hub child PATH.
 pub fn mhc_bin() -> String {

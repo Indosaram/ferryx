@@ -187,6 +187,12 @@ export interface NativeTerminalPaneProps {
   paneContextActions?: TerminalPaneContextActions;
   onRefreshSessionIdentity?: (sessionId: string, onResult: (result: LocalRecoveryAdmissionResult) => void) => () => void;
   onBackendSessionUnavailable?: (backendSessionId: string, reason: string, bindingKey?: string | null) => void;
+  /**
+   * A view no layout holds (the supervisor screen's terminal): its attach binding lives in memory
+   * only and is never written into a saved workspace, so nothing restores, recovers or shares it.
+   * Fixed for the life of the pane.
+   */
+  outsideLayout?: boolean;
 }
 
 /** Why the daemon stream of the attached session ended (`NativeTerminalStreamEndCause` in surface_host.rs). */
@@ -755,7 +761,9 @@ export function NativeTerminalPane({
   paneContextActions,
   onRefreshSessionIdentity,
   onBackendSessionUnavailable,
+  outsideLayout = false,
 }: NativeTerminalPaneProps): ReactElement {
+  const outsideLayoutRef = useRef(outsideLayout);
   const sessionRef = useRef(session);
   useLayoutEffect(() => { sessionRef.current = session; }, [session]);
   const hostIdRef = useRef(hostId);
@@ -1869,7 +1877,7 @@ export function NativeTerminalPane({
           ? { ...currentTuple, attemptGeneration: currentTuple.attemptGeneration + 1 }
           : currentTuple;
         const started = performance.now();
-        await run(persistNativeBinding({ ...session, attachTuple }));
+        if (!outsideLayoutRef.current) await run(persistNativeBinding({ ...session, attachTuple }));
         if (signal?.aborted || attachmentOwnerRef.current !== owner) return false;
         if (!registerDurableNativeBinding(attachTuple, started)) throw new Error("Stale native binding");
         await run(recordNativeBindingPersisted(attachTuple));
@@ -1886,7 +1894,7 @@ export function NativeTerminalPane({
           daemonEpoch: session.daemonEpoch ?? "", bindingKey: owner.bindingKey ?? "",
           attemptGeneration: previousTuple.attemptGeneration + 1 };
         const started = performance.now();
-        await run(persistNativeBinding({ ...session, attachTuple }));
+        if (!outsideLayoutRef.current) await run(persistNativeBinding({ ...session, attachTuple }));
         if (signal?.aborted || attachmentOwnerRef.current !== owner) return false;
         if (!registerDurableNativeBinding(attachTuple, started, previousTuple)) throw new Error("Stale native binding");
         await run(recordNativeBindingPersisted(attachTuple));

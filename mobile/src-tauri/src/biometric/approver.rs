@@ -110,6 +110,7 @@ fn read_approval(decision: &Decision) -> Result<(Uuid, String), BiometricError> 
             "let {} use the vault",
             text("/kind/name").unwrap_or(principal)
         ),
+        Some("list_items") => format!("let {principal} list the vault items"),
         Some("lease") => {
             let target = match text("/kind/purpose/kind") {
                 Some("http") => approval

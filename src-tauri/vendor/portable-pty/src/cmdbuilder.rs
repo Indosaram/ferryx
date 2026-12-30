@@ -207,7 +207,38 @@ pub struct CommandBuilder {
     #[cfg(unix)]
     pub(crate) umask: Option<libc::mode_t>,
     controlling_tty: bool,
+    #[cfg(unix)]
+    #[cfg_attr(feature = "serde_support", serde(skip))]
+    pub(crate) mark: Option<InheritedMark>,
 }
+
+/// A mark the spawned process takes before it runs its program and that every process it starts
+/// keeps whatever it does to its session, terminal or parent, so the spawner can later tell its
+/// descendants apart from any other process of the same user.
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InheritedMark {
+    /// Linux: join this cgroup v2 directory. A process can leave it only by writing its pid to
+    /// another cgroup's `cgroup.procs` itself. Should that write fail, the spawn fails: the
+    /// process never runs unmarked.
+    Cgroup(std::path::PathBuf),
+    /// Linux, where no cgroup can be made: run `program` with `args`, then `--`, the resolved
+    /// program, its argv\[0\] and its arguments, with [`PANE_REAPER_RECORD_ENV`] naming `record`.
+    /// That program keeps the spawned program's descendants below a reaper it records in `record`
+    /// before the spawned program runs.
+    Reaper {
+        program: std::path::PathBuf,
+        args: Vec<OsString>,
+        record: std::path::PathBuf,
+    },
+    /// macOS: run under this seatbelt (sandbox) profile, compiled before the fork and applied
+    /// between fork and exec. Every process it starts inherits the profile, and a sandboxed
+    /// process can neither drop it nor take another one. Should it not apply, the spawn fails.
+    Seatbelt(String),
+}
+
+/// The variable that names the file a pane reaper records itself in ([`InheritedMark::Reaper`]).
+pub const PANE_REAPER_RECORD_ENV: &str = "FERRYX_PANE_REAPER_RECORD";
 
 impl CommandBuilder {
     /// Create a new builder instance with argv\[0\] set to the specified
@@ -220,6 +251,8 @@ impl CommandBuilder {
             #[cfg(unix)]
             umask: None,
             controlling_tty: true,
+            #[cfg(unix)]
+            mark: None,
         }
     }
 
@@ -232,6 +265,8 @@ impl CommandBuilder {
             #[cfg(unix)]
             umask: None,
             controlling_tty: true,
+            #[cfg(unix)]
+            mark: None,
         }
     }
 
@@ -249,6 +284,12 @@ impl CommandBuilder {
         self.controlling_tty
     }
 
+    /// Sets the [`InheritedMark`] the spawned process takes before it runs its program.
+    #[cfg(unix)]
+    pub fn set_inherited_mark(&mut self, mark: Option<InheritedMark>) {
+        self.mark = mark;
+    }
+
     /// Create a new builder instance that will run some idea of a default
     /// program.  Such a builder will panic if `arg` is called on it.
     pub fn new_default_prog() -> Self {
@@ -259,6 +300,8 @@ impl CommandBuilder {
             #[cfg(unix)]
             umask: None,
             controlling_tty: true,
+            #[cfg(unix)]
+            mark: None,
         }
     }
 
@@ -323,6 +366,13 @@ impl CommandBuilder {
 
     pub fn env_clear(&mut self) {
         self.envs.clear();
+    }
+
+    /// Removes every variable taken from this process's environment whose name `keep` rejects.
+    /// Variables set on this builder stay, whatever their name.
+    pub fn retain_base_env(&mut self, keep: impl Fn(&OsStr) -> bool) {
+        self.envs
+            .retain(|_, entry| !entry.is_from_base_env || keep(&entry.preferred_key));
     }
 
     pub fn get_env<K>(&self, key: K) -> Option<&OsStr>
@@ -507,20 +557,39 @@ impl CommandBuilder {
             .unwrap_or(home.as_ref());
         let shell = self.get_shell();
 
-        let mut cmd = if self.is_default_prog() {
-            let mut cmd = std::process::Command::new(&shell);
-
+        let (program, arg0, args): (OsString, OsString, &[OsString]) = if self.is_default_prog() {
             // Run the shell as a login shell by prefixing the shell's
             // basename with `-` and setting that as argv0
             let basename = shell.rsplit('/').next().unwrap_or(&shell);
-            cmd.arg0(&format!("-{}", basename));
-            cmd
+            (shell.clone().into(), format!("-{}", basename).into(), &[])
         } else {
-            let resolved = self.search_path(&self.args[0], dir)?;
-            let mut cmd = std::process::Command::new(&resolved);
-            cmd.arg0(&self.args[0]);
-            cmd.args(&self.args[1..]);
-            cmd
+            (
+                self.search_path(&self.args[0], dir)?,
+                self.args[0].clone(),
+                &self.args[1..],
+            )
+        };
+        let reaper = match &self.mark {
+            Some(InheritedMark::Reaper {
+                program: reaper,
+                args: reaper_args,
+                record,
+            }) => Some((reaper, reaper_args, record)),
+            _ => None,
+        };
+        let mut cmd = match reaper {
+            Some((reaper, reaper_args, _)) => {
+                let mut cmd = std::process::Command::new(reaper);
+                cmd.args(reaper_args);
+                cmd.arg("--").arg(&program).arg(&arg0).args(args);
+                cmd
+            }
+            None => {
+                let mut cmd = std::process::Command::new(&program);
+                cmd.arg0(&arg0);
+                cmd.args(args);
+                cmd
+            }
         };
 
         cmd.current_dir(dir);
@@ -534,6 +603,9 @@ impl CommandBuilder {
                  value,
              }| (preferred_key.as_os_str(), value.as_os_str()),
         ));
+        if let Some((_, _, record)) = reaper {
+            cmd.env(PANE_REAPER_RECORD_ENV, record);
+        }
 
         Ok(cmd)
     }

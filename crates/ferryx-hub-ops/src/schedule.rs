@@ -1091,7 +1091,7 @@ pub async fn run_native_job(
     .bind(i64::from(std::process::id()))
     .execute(pool)
     .await?;
-    let model = crate::supervisor::restricted::JobModel;
+    let model = crate::supervisor::restricted::JobModel::new(pool.clone());
     let skills = skills_root_from_env();
     let work = Box::pin(crate::cron_exec::with_run(
         &run_id,
@@ -1116,6 +1116,12 @@ pub async fn run_native_job(
     .bind(error.clone())
     .bind(&run_id)
     .execute(pool)
+    .await?;
+    crate::supervisor::restricted::settle_job_pane(
+        pool,
+        crate::supervisor::pane_host::job_launcher().as_deref(),
+        &run_id,
+    )
     .await?;
     if let Some(why) = error
         .as_deref()
@@ -1566,6 +1572,7 @@ pub async fn settle_ended_runs(pool: &SqlitePool) -> Result<()> {
 async fn settle_abandoned_runs(pool: &SqlitePool, run_ids: &[String]) -> Result<()> {
     let mut tx = pool.begin_write().await?;
     let now = Utc::now();
+    let mut settled = Vec::new();
     for run_id in run_ids {
         let row: Option<(String, Option<i64>)> = sqlx::query_as(
             "SELECT job_id, owner_pid FROM cron_runs WHERE id = ? AND status = 'running'",
@@ -1582,9 +1589,11 @@ async fn settle_abandoned_runs(pool: &SqlitePool, run_ids: &[String]) -> Result<
         }
         if fail_run_and_reschedule(&mut tx, run_id, &job_id, None, INTERRUPTED_ERROR, now).await? {
             tracing::warn!(%job_id, %run_id, "cron run was abandoned; settled and rescheduled");
+            settled.push(run_id.clone());
         }
     }
     tx.commit().await?;
+    stop_recovered_panes(pool, &settled).await?;
     // The scheduler may be asleep until these rows' leases end.
     poke_scheduler();
     Ok(())
@@ -1723,17 +1732,34 @@ async fn fail_leased_runs(
     if runs.is_empty() {
         return Ok(0);
     }
-    let mut failed = 0;
+    let mut failed = Vec::new();
     let mut tx = pool.begin_write().await?;
     for (run_id, job_id, _, lease_until) in runs {
         let lease = Some(lease_until.as_str());
         if fail_run_and_reschedule(&mut tx, &run_id, &job_id, lease, error, now).await? {
-            failed += 1;
             tracing::warn!(%job_id, %run_id, error, "cron run lost its owner; settled and rescheduled");
+            failed.push(run_id);
         }
     }
     tx.commit().await?;
-    Ok(failed)
+    stop_recovered_panes(pool, &failed).await?;
+    Ok(failed.len() as u64)
+}
+
+/// A recovered run's agent may still work in its pane, which the daemon keeps across hub
+/// processes: its turn is interrupted and the pane kept for the owner, so the job's next run
+/// never shares the agent with it.
+async fn stop_recovered_panes(pool: &SqlitePool, run_ids: &[String]) -> Result<()> {
+    for run_id in crate::supervisor::restricted::interrupt_job_panes(
+        pool,
+        crate::supervisor::pane_host::job_launcher().as_deref(),
+        run_ids,
+    )
+    .await?
+    {
+        tracing::warn!(%run_id, "the pane of a recovered cron run was not interrupted; the job's next run waits for it");
+    }
+    Ok(())
 }
 
 /// Fails one running row and gives its job its next occurrence. `lease_until` pins the exact
@@ -2512,6 +2538,12 @@ pub async fn finish_run(
         tracing::warn!(%job_id, %run_id, "cron run was already settled; late finish ignored");
         return Ok(false);
     }
+    crate::supervisor::restricted::settle_job_pane(
+        pool,
+        crate::supervisor::pane_host::job_launcher().as_deref(),
+        run_id,
+    )
+    .await?;
     let row: Option<(String, i64, String, i64)> = sqlx::query_as(
         "SELECT expression, consecutive_failures, payload_json, enabled FROM scheduled_jobs WHERE id = ?",
     )
@@ -2960,7 +2992,7 @@ pub async fn drive_due_now(pool: &SqlitePool) -> Result<Vec<DueDelivery>> {
 /// Like [`drive_due_now`], also reporting how many jobs were claimed so callers can distinguish
 /// a silent job execution from an unproductive empty pass.
 pub async fn drive_due_now_outcome(pool: &SqlitePool) -> Result<DriveOutcome> {
-    let model = crate::supervisor::restricted::JobModel;
+    let model = crate::supervisor::restricted::JobModel::new(pool.clone());
     let skills = skills_root_from_env();
     drive_due_outcome_with(pool, Utc::now(), &model, skills.as_deref()).await
 }
@@ -2985,7 +3017,7 @@ pub async fn next_wait_now_as(
     pool: &SqlitePool,
     pinning: &crate::cron_pin::Pinning,
 ) -> Result<Duration> {
-    let core_up = crate::supervisor::core_agent::for_jobs().is_some();
+    let core_up = crate::supervisor::pane_host::job_launcher().is_some();
     next_wait_with(pool, Utc::now(), pinning, core_up).await
 }
 
@@ -3070,7 +3102,7 @@ pub async fn claim_due_now_as(
     if let Err(error) = confirm_due_outages(pool, now).await {
         tracing::warn!(%error, "due cron outages were not confirmed");
     }
-    let core_up = crate::supervisor::core_agent::for_jobs().is_some();
+    let core_up = crate::supervisor::pane_host::job_launcher().is_some();
     claim_due_with(pool, now, std::process::id(), pinning, core_up).await
 }
 
@@ -3105,7 +3137,7 @@ pub async fn execute_claimed_now(
     pool: &SqlitePool,
     claimed: ClaimedJob,
 ) -> Result<Option<DueDelivery>> {
-    let model = crate::supervisor::restricted::JobModel;
+    let model = crate::supervisor::restricted::JobModel::new(pool.clone());
     let skills = skills_root_from_env();
     let run_ids = vec![claimed.run_id.clone()];
     let _in_flight = InFlight::new(pool.clone(), &run_ids);
@@ -6812,16 +6844,80 @@ mod tests {
         assert_eq!(claim_as(&pool, now + SKIPPED_ONCE_RETRY, 1).await.len(), 1);
     }
 
-    /// Cron starts before the hub's core, and a standby never gets the hub's core: the job waits
-    /// for this machine's job core and then runs once.
+    /// One test at a time installs the process's pane launcher.
+    static PANES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A pane launcher on a stand-in daemon, installed until the value is dropped.
+    struct Panes {
+        host: std::sync::Arc<crate::supervisor::pane_host::tests::FakeHost>,
+        _dir: crate::supervisor::pane_host::tests::TempDir,
+        _serial: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Panes {
+        async fn install(pool: &SqlitePool) -> Self {
+            use crate::supervisor::pane_host::tests::{launcher, FakeHost, TempDir};
+            let serial = PANES.lock().await;
+            let dir = TempDir::new("cron-panes");
+            let host = std::sync::Arc::new(FakeHost::default());
+            let installed = launcher(pool, &dir, std::sync::Arc::clone(&host));
+            crate::supervisor::pane_host::install_jobs(Some(std::sync::Arc::new(installed)));
+            Self {
+                host,
+                _dir: dir,
+                _serial: serial,
+            }
+        }
+
+        fn answer(&self, run_id: &str, outcome: crate::supervisor::pane_host::TurnOutcome) {
+            self.host.state().results.insert(run_id.to_owned(), outcome);
+        }
+    }
+
+    impl Drop for Panes {
+        fn drop(&mut self) {
+            crate::supervisor::pane_host::install_jobs(None);
+        }
+    }
+
+    fn finished(text: &str) -> crate::supervisor::pane_host::TurnOutcome {
+        crate::supervisor::pane_host::TurnOutcome::Finished {
+            text: text.to_owned(),
+            truncated: false,
+            usage: None,
+        }
+    }
+
+    async fn save_agent(pool: &SqlitePool) {
+        use crate::supervisor::core_agent::{save_settings, CoreChoice, CoreSettings};
+        let settings = CoreSettings {
+            core: CoreChoice {
+                harness: "omo-compatible".to_owned(),
+                model: None,
+            },
+            fallback: None,
+        };
+        save_settings(pool, &settings).await.unwrap();
+    }
+
+    async fn pane_state(pool: &SqlitePool, run_id: &str) -> Option<String> {
+        sqlx::query_scalar("SELECT pane_state FROM cron_runs WHERE id = ?")
+            .bind(run_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// Cron starts before the hub's generation, and a standby never gets its pane launcher: the
+    /// job waits for one and then runs once, in a pane that closes after its result is stored.
     #[tokio::test]
-    async fn an_agent_job_stays_due_until_the_job_core_is_up_and_then_runs_once() {
+    async fn an_agent_job_stays_due_until_panes_can_open_and_then_runs_once() {
         let pool = crate::storage::memory().await.unwrap();
-        let (core, host, _data) =
-            crate::supervisor::fake_core_host::core_on(&pool, "omo-compatible").await;
+        save_agent(&pool).await;
         let due = Utc::now() - TimeDelta::minutes(1);
         insert_payload(&pool, "agent", serde_json::json!({"prompt": "report"}), due).await;
         insert_payload(&pool, "script", serde_json::json!({"command": "true"}), due).await;
+        let serial = PANES.lock().await;
         a_bot()
             .scope(async {
                 let claimed = claim_due_now(&pool).await.unwrap();
@@ -6834,8 +6930,9 @@ mod tests {
                 );
                 let here = crate::cron_pin::current();
                 assert!(next_wait_now_as(&pool, &here).await.unwrap() > Duration::ZERO);
+                drop(serial);
 
-                crate::supervisor::core_agent::install_for_jobs(core);
+                let panes = Panes::install(&pool).await;
                 assert_eq!(
                     next_wait_now_as(&pool, &here).await.unwrap(),
                     Duration::ZERO
@@ -6843,10 +6940,190 @@ mod tests {
                 let job = claim_due_now(&pool).await.unwrap().remove(0);
                 let run_id = job.run_id.clone();
                 assert!(start_claim(&pool, &run_id).await.unwrap());
+                panes.answer(&run_id, finished("all good"));
                 execute_claimed_now(&pool, job).await.unwrap();
                 assert_eq!(run_row(&pool, &run_id).await.0, "succeeded");
-                assert_eq!(host.runs().len(), 1);
+                let output: String =
+                    sqlx::query_scalar("SELECT output FROM cron_runs WHERE id = ?")
+                        .bind(&run_id)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert!(output.starts_with("all good"), "{output}");
+                assert_eq!(panes.host.state().launches.len(), 1);
+                assert_eq!(pane_state(&pool, &run_id).await.as_deref(), Some("closed"));
                 assert!(claim_due_now(&pool).await.unwrap().is_empty());
+            })
+            .await;
+    }
+
+    /// A failed turn fails the run and its pane stays for the owner.
+    #[tokio::test]
+    async fn a_failed_agent_job_keeps_its_pane() {
+        let pool = crate::storage::memory().await.unwrap();
+        save_agent(&pool).await;
+        let due = Utc::now() - TimeDelta::minutes(1);
+        insert_payload(&pool, "agent", serde_json::json!({"prompt": "report"}), due).await;
+        let panes = Panes::install(&pool).await;
+        a_bot()
+            .scope(async {
+                let job = claim_due_now(&pool).await.unwrap().remove(0);
+                let run_id = job.run_id.clone();
+                assert!(start_claim(&pool, &run_id).await.unwrap());
+                panes.answer(
+                    &run_id,
+                    crate::supervisor::pane_host::TurnOutcome::Failed {
+                        code: "TOOL_FAILED".to_owned(),
+                        message: "the build broke".to_owned(),
+                    },
+                );
+                execute_claimed_now(&pool, job).await.unwrap();
+                let (status, _, error) = run_row(&pool, &run_id).await;
+                assert_eq!(status, "failed");
+                assert!(error.unwrap().contains("the build broke"));
+                assert_eq!(pane_state(&pool, &run_id).await.as_deref(), Some("kept"));
+                assert!(panes.host.state().closed.is_empty());
+            })
+            .await;
+    }
+
+    /// An agent job assigned to this computer runs here while another computer holds the
+    /// supervisor lease: its pane is launched through the job launcher, which the lease does not
+    /// gate, and the run settles as it does on the holder.
+    #[tokio::test]
+    async fn an_agent_job_runs_on_a_computer_without_the_supervisor_lease() {
+        let pool = crate::storage::memory().await.unwrap();
+        save_agent(&pool).await;
+        let due = Utc::now() - TimeDelta::minutes(1);
+        insert_payload(&pool, "agent", serde_json::json!({"prompt": "report"}), due).await;
+        let panes = Panes::install(&pool).await;
+        let standby: crate::holder::HolderGate = std::sync::Arc::new(|| false);
+        crate::holder::scope(
+            standby,
+            a_bot().scope(async {
+                assert!(crate::supervisor::pane_host::launcher().is_none());
+                let job = claim_due_now(&pool).await.unwrap().remove(0);
+                let run_id = job.run_id.clone();
+                assert!(start_claim(&pool, &run_id).await.unwrap());
+                panes.answer(&run_id, finished("done on standby"));
+                execute_claimed_now(&pool, job).await.unwrap();
+                assert_eq!(run_row(&pool, &run_id).await.0, "succeeded");
+                assert_eq!(panes.host.state().launches.len(), 1);
+                assert_eq!(pane_state(&pool, &run_id).await.as_deref(), Some("closed"));
+            }),
+        )
+        .await;
+    }
+
+    /// A turn past the job's ceiling is interrupted and the run fails.
+    #[tokio::test]
+    async fn an_agent_job_past_its_ceiling_is_stopped_and_failed() {
+        let pool = crate::storage::memory().await.unwrap();
+        save_agent(&pool).await;
+        let due = Utc::now() - TimeDelta::minutes(1);
+        let payload = serde_json::json!({"prompt": "report", "timeout_secs": 1});
+        insert_payload(&pool, "agent", payload, due).await;
+        let panes = Panes::install(&pool).await;
+        a_bot()
+            .scope(async {
+                let job = claim_due_now(&pool).await.unwrap().remove(0);
+                let run_id = job.run_id.clone();
+                assert!(start_claim(&pool, &run_id).await.unwrap());
+                execute_claimed_now(&pool, job).await.unwrap();
+                let (status, _, error) = run_row(&pool, &run_id).await;
+                assert_eq!(status, "failed");
+                assert!(error.unwrap().contains("(1s)"));
+                let interrupts = panes.host.state().interrupts.clone();
+                assert_eq!(interrupts.len(), 1, "the ceiling interrupts once");
+                assert_eq!(interrupts[0].1, format!("{run_id}:stop"));
+                // The job's own pane closes as a stop, so its background work ends too.
+                assert_eq!(panes.host.state().stopped.len(), 1);
+                assert_eq!(pane_state(&pool, &run_id).await.as_deref(), Some("closed"));
+            })
+            .await;
+    }
+
+    /// A run whose agent still works in its kept pane holds the job's next run: no two runs of a
+    /// job share the agent.
+    #[tokio::test]
+    async fn the_next_run_waits_for_an_agent_still_working_in_its_pane() {
+        let pool = crate::storage::memory().await.unwrap();
+        save_agent(&pool).await;
+        let due = Utc::now() - TimeDelta::minutes(1);
+        insert_payload(&pool, "agent", serde_json::json!({"prompt": "report"}), due).await;
+        make_recurring(&pool).await;
+        let panes = Panes::install(&pool).await;
+        a_bot()
+            .scope(async {
+                let job = claim_due_now(&pool).await.unwrap().remove(0);
+                let first = job.run_id.clone();
+                assert!(start_claim(&pool, &first).await.unwrap());
+                panes.answer(
+                    &first,
+                    crate::supervisor::pane_host::TurnOutcome::Failed {
+                        code: "TOOL_FAILED".to_owned(),
+                        message: "broke".to_owned(),
+                    },
+                );
+                execute_claimed_now(&pool, job).await.unwrap();
+                let pane = panes.host.state().handed[0].0.clone();
+                panes.host.state().panes.get_mut(&pane).unwrap().activity =
+                    crate::supervisor::pane_host::PaneActivity::Working;
+
+                sqlx::query("UPDATE scheduled_jobs SET next_run_at = ?")
+                    .bind(due.to_rfc3339())
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                let job = claim_due_now(&pool).await.unwrap().remove(0);
+                let second = job.run_id.clone();
+                assert!(start_claim(&pool, &second).await.unwrap());
+                execute_claimed_now(&pool, job).await.unwrap();
+                assert_eq!(run_row(&pool, &second).await.0, "skipped");
+                assert_eq!(panes.host.state().launches.len(), 1, "no second pane");
+            })
+            .await;
+    }
+
+    /// A daemon restart leaves a run whose owner process is gone: it is failed, its turn is
+    /// interrupted and its pane closed as a stop, so what the turn started ends too.
+    #[tokio::test]
+    async fn a_run_whose_owner_died_has_its_turn_interrupted() {
+        let pool = crate::storage::memory().await.unwrap();
+        save_agent(&pool).await;
+        let due = Utc::now() - TimeDelta::minutes(1);
+        insert_payload(&pool, "agent", serde_json::json!({"prompt": "report"}), due).await;
+        let panes = Panes::install(&pool).await;
+        a_bot()
+            .scope(async {
+                let job = claim_due_now(&pool).await.unwrap().remove(0);
+                let run_id = job.run_id.clone();
+                sqlx::query(
+                    "UPDATE cron_runs SET unstarted_occurrence = NULL, owner_pid = 999999,
+                            pane_session = 'pane-x', pane_guard = 'guard-x', pane_state = 'open'
+                      WHERE id = ?",
+                )
+                .bind(&run_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+                panes.host.state().panes.insert(
+                    "pane-x".to_owned(),
+                    crate::supervisor::pane_host::tests::FakeHost::live_reading(None),
+                );
+                let here = crate::cron_pin::current();
+                let recovered = recover_dead_owner_runs(&pool, Utc::now(), &here, |_| false)
+                    .await
+                    .unwrap();
+                assert_eq!(recovered, 1);
+                assert_eq!(run_row(&pool, &run_id).await.0, "failed");
+                let interrupts = panes.host.state().interrupts.clone();
+                assert_eq!(
+                    interrupts,
+                    [("pane-x".to_owned(), format!("{run_id}:stop"))]
+                );
+                assert_eq!(panes.host.state().stopped, ["pane-x".to_owned()]);
+                assert_eq!(pane_state(&pool, &run_id).await.as_deref(), Some("closed"));
             })
             .await;
     }
@@ -6854,23 +7131,22 @@ mod tests {
     #[tokio::test]
     async fn a_once_job_over_the_usage_limit_is_kept_and_its_script_does_not_run() {
         let pool = crate::storage::memory().await.unwrap();
-        let (core, host, _data) =
-            crate::supervisor::fake_core_host::core_on(&pool, "omo-compatible").await;
+        save_agent(&pool).await;
         crate::supervisor::usage_limits::use_up_today(&pool).await;
         let due = Utc::now() - TimeDelta::minutes(1);
         // The script fails, so a run that reached it would be a failed one.
         let payload = serde_json::json!({"command": "exit 3", "prompt": "report"});
         insert_payload(&pool, "once", payload, due).await;
+        let panes = Panes::install(&pool).await;
         a_bot()
             .scope(async {
-                crate::supervisor::core_agent::install_for_jobs(core);
                 let job = claim_due_now(&pool).await.unwrap().remove(0);
                 let run_id = job.run_id.clone();
                 assert!(start_claim(&pool, &run_id).await.unwrap());
                 execute_claimed_now(&pool, job).await.unwrap();
 
                 assert_eq!(run_row(&pool, &run_id).await.0, "skipped");
-                assert!(host.runs().is_empty());
+                assert!(panes.host.state().launches.is_empty());
                 let (enabled, next) = job_row(&pool, "once").await;
                 assert_eq!(enabled, 1);
                 assert!(at(&next.expect("the job is due again")) > Utc::now());
@@ -6930,33 +7206,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_owners_stop_ends_a_running_agent_job_in_its_harness() {
+    async fn the_owners_stop_interrupts_a_running_agent_job_in_its_pane() {
         let pool = crate::storage::memory().await.unwrap();
-        let (core, host, _data) =
-            crate::supervisor::fake_core_host::core_on(&pool, "omo-compatible").await;
-        host.hold("report");
+        save_agent(&pool).await;
         let due = Utc::now() - TimeDelta::minutes(1);
         insert_payload(&pool, "agent", serde_json::json!({"prompt": "report"}), due).await;
         make_recurring(&pool).await;
+        let panes = Panes::install(&pool).await;
         a_bot()
             .scope(async {
-                crate::supervisor::core_agent::install_for_jobs(core);
                 let runs = crate::runs::Runs::default();
-                let (db, asked) = (pool.clone(), host.clone());
+                let (db, host) = (pool.clone(), std::sync::Arc::clone(&panes.host));
                 let task = runs.start(|_ended| {
                     crate::running_bot::carry(async move {
                         let under_way = async {
-                            asked.asked().await;
-                            asked.start_held();
+                            while host.state().handed.is_empty() {
+                                tokio::task::yield_now().await;
+                            }
                         };
                         let run_id = stopped_while_it_runs(&db, "agent", under_way).await;
                         assert_cut_by_the_owner(&db, "agent", &run_id).await;
                     })
                 });
                 task.await.unwrap();
-                // Waits for the harness to be told.
+                let run_id: String =
+                    sqlx::query_scalar("SELECT id FROM cron_runs WHERE job_id = 'agent'")
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                // Waits for the pane's turn to be interrupted.
                 runs.end().await;
-                assert_eq!(host.stopped(), ["held"]);
+                let interrupts = panes.host.state().interrupts.clone();
+                assert_eq!(interrupts.len(), 1);
+                assert_eq!(interrupts[0].1, format!("{run_id}:stop"));
+                assert_eq!(
+                    panes.host.state().stopped.len(),
+                    1,
+                    "its own pane closes as a stop"
+                );
+                assert_eq!(pane_state(&pool, &run_id).await.as_deref(), Some("closed"));
             })
             .await;
     }
@@ -7017,44 +7305,43 @@ mod tests {
         assert!(claim_due_now(&pool).await.unwrap().is_empty());
     }
 
-    /// The quota runs out during the turn. Only a turn that did nothing is tried again; one that
-    /// called a tool, or whose job ran a script before it, failed and the owner reads why.
+    /// The quota runs out during a job's turn in its pane. The turn may have done part of its
+    /// work, so the run failed, the owner reads why and the job is not tried again.
     #[tokio::test]
-    async fn a_once_job_cut_short_is_repeated_only_when_it_did_nothing() {
-        for (payload, status) in [
-            (serde_json::json!({"prompt": "OVER_QUOTA"}), "skipped"),
-            (
-                serde_json::json!({"prompt": "DECLINE_ME OVER_QUOTA"}),
-                "failed",
-            ),
-            (
-                serde_json::json!({"command": "echo done", "prompt": "OVER_QUOTA"}),
-                "failed",
-            ),
+    async fn a_once_job_whose_quota_ran_out_in_its_turn_is_not_repeated() {
+        for payload in [
+            serde_json::json!({"prompt": "report"}),
+            serde_json::json!({"command": "echo done", "prompt": "report"}),
         ] {
             let pool = crate::storage::memory().await.unwrap();
-            let (core, host, _data) =
-                crate::supervisor::fake_core_host::core_on(&pool, "omo-compatible").await;
+            save_agent(&pool).await;
             let due = Utc::now() - TimeDelta::minutes(1);
             insert_payload(&pool, "once", payload, due).await;
+            let panes = Panes::install(&pool).await;
             a_bot()
                 .scope(async {
-                    crate::supervisor::core_agent::install_for_jobs(core);
                     let job = claim_due_now(&pool).await.unwrap().remove(0);
                     let run_id = job.run_id.clone();
                     assert!(start_claim(&pool, &run_id).await.unwrap());
+                    panes.answer(
+                        &run_id,
+                        crate::supervisor::pane_host::TurnOutcome::Failed {
+                            code: "RATE_LIMITED".to_owned(),
+                            message: "quota exhausted".to_owned(),
+                        },
+                    );
                     execute_claimed_now(&pool, job).await.unwrap();
 
-                    assert_eq!(host.runs().len(), 1);
-                    assert_eq!(run_row(&pool, &run_id).await.0, status);
-                    let repeats = status == "skipped";
+                    assert_eq!(panes.host.state().launches.len(), 1);
+                    assert_eq!(run_row(&pool, &run_id).await.0, "failed");
                     let (enabled, next) = job_row(&pool, "once").await;
-                    assert_eq!((enabled == 1, next.is_some()), (repeats, repeats));
+                    assert_eq!((enabled == 1, next.is_some()), (false, false));
                     let cut = format!("cut-job:once:{run_id}");
                     let told = crate::spend_guard::waiting_notices(&pool).await.unwrap();
-                    assert_eq!(told.iter().any(|(key, _)| *key == cut), !repeats);
+                    assert!(told.iter().any(|(key, _)| *key == cut));
                 })
                 .await;
+            drop(panes);
         }
     }
 

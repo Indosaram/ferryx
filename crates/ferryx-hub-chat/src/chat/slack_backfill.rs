@@ -133,7 +133,7 @@ pub async fn run(
     for channel in &config.free_channels {
         targets.insert((channel.clone(), String::new()));
     }
-    if let Some(owner) = config.allowed_users.first() {
+    if let Some(owner) = &config.owner {
         match super::slack_web::post_form("conversations.open", &[("users", owner)]).await {
             Ok(opened) => {
                 if let Some(channel) = opened.pointer("/channel/id").and_then(Value::as_str) {

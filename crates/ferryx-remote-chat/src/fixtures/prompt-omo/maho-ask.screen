@@ -1,0 +1,32 @@
+ Ask: Use the ask_user_question tool to ask me which database to use, with options sqlite and postgres. Wait for my
+ answer, then reply with just the database name.
+ I. Database selection
+   [•] Ask user to choose between sqlite and postgres
+
+
+
+ [Database] wait for answer
+
+
+ Tip: Use /websearch to check which web-search provider is currently active.
+ ↳ Want the full story on any tip? Ask about it — the give-me-tips skill has the tour.
+
+ Todo
+ Database selection
+ [•] Ask user to choose between sqlite and postgres
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+ Ask user · 30m
+ → Database    Submit
+ Which database would you like to use?
+ → 1. sqlite
+      Embedded file-based SQL database
+   2. postgres
+      Client-server PostgreSQL database
+   Type your own answer...
+ Submit (0/1 answered) — Enter advances
+ ↑↓ move  1-9 select  space select  enter next  tab next question  c comment  esc cancel
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+~/…/sps-t10/proj-q                                              ctx 7% 26K/400K   cache 91%   mahoquot gemini-helium-low
+🌟 Maho Code

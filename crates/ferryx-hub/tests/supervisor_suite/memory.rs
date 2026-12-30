@@ -694,7 +694,6 @@ mod import {
         let fixture = fixture().await;
         let core = || CoreReading {
             started: true,
-            unsupported: false,
             status: CoreStatus {
                 harness: Some("h".to_owned()),
                 available: true,

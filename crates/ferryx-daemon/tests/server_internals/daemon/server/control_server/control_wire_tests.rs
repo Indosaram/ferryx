@@ -38,6 +38,48 @@ async fn data_exchange(server: &Arc<DaemonServer>, request: DaemonRequest) -> Da
     serde_json::from_str(line.trim()).unwrap()
 }
 
+/// An in-process connection has no peer process, so it answers nothing; the same request from
+/// a connection given an explicit caller outside every pane is dispatched.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_answer_needs_a_placeable_caller() {
+    let server = Arc::new(DaemonServer::new());
+    let request = DaemonRequest::AgentPromptAnswer {
+        session_id: "absent".into(),
+        prompt_id: "p".into(),
+        screen_revision: "r".into(),
+        answer: Default::default(),
+        registry_id: None,
+    };
+    let forbidden = |response: &DaemonResponse| {
+        matches!(response, DaemonResponse::Error { code, .. }
+            if code.as_deref() == Some(crate::daemon::supervisor_peer::FORBIDDEN))
+    };
+
+    let unknown = data_exchange(&server, request.clone()).await;
+    assert!(forbidden(&unknown), "{unknown:?}");
+
+    let origin = crate::daemon::supervisor_peer::identify(Some(std::process::id()));
+    let (client, server_side) = tokio::io::duplex(64 * 1024);
+    let handler = Arc::clone(&server);
+    let serving =
+        tokio::spawn(async move { handler.handle_client_with_origin(server_side, origin).await });
+    let (read_half, mut write_half) = tokio::io::split(client);
+    write_half
+        .write_all(request_line(&server, &request).as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(read_half)
+        .read_line(&mut line)
+        .await
+        .unwrap();
+    drop(write_half);
+    serving.abort();
+    let placed: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
+    assert!(!forbidden(&placed), "{placed:?}");
+}
+
 /// Sends CommitHandover and returns None when the predecessor closed the connection without a
 /// reply (the injected reply-loss faults).
 async fn commit_exchange(server: &Arc<DaemonServer>) -> Option<DaemonResponse> {
@@ -915,6 +957,7 @@ async fn control_close_parked_after_session_removal_defers_exit_until_its_guard_
     let mut reader = BufReader::new(read_half);
     let mut json = serde_json::to_string(&DaemonRequest::Close {
         session_id,
+        purpose: Default::default(),
         remove_panes: false,
     })
     .unwrap();
@@ -1017,6 +1060,7 @@ async fn control_retire_when_idle_with_live_session_exits_after_it_closes() {
         &fixture.server,
         DaemonRequest::Close {
             session_id,
+            purpose: Default::default(),
             remove_panes: false,
         },
     )
@@ -1050,6 +1094,7 @@ async fn control_retire_when_idle_parked_spawn_session_keeps_daemon_alive_until_
         &fixture.server,
         DaemonRequest::Close {
             session_id,
+            purpose: Default::default(),
             remove_panes: false,
         },
     )
@@ -1665,6 +1710,8 @@ async fn windows_loopback_peers_are_told_apart_by_their_owning_process() {
         .unwrap()
         .pid()
         .expect("pane pid");
+    // A pane as the daemon records every pane it spawns; its vault is on (no vault-off mark).
+    record_windows_pane(&server, &pane_id, root.path());
     let mut guard = PaneGuard {
         pids: vec![pane_pid],
     };
@@ -1690,6 +1737,12 @@ async fn windows_loopback_peers_are_told_apart_by_their_owning_process() {
             .as_deref()
             .is_some_and(|why| why.contains("Ferryx pane")),
         "{refusal:?}"
+    );
+    // The agent of an ordinary, vault-on pane is that pane's own process for the vault and the
+    // pane gates: never held to what a vault-off pane may do.
+    assert_eq!(
+        windows_standing(&server, pane_origin).await,
+        ferryx_vault::peer_gate::PeerStanding::Open
     );
     match peer_exchange(&server, pane_origin).await {
         DaemonResponse::Error { code, .. } => assert_eq!(code.as_deref(), Some("FORBIDDEN")),
@@ -1811,6 +1864,170 @@ async fn windows_every_pane_joins_a_pane_job_when_the_daemon_runs_in_a_job() {
 #[cfg(windows)]
 struct PaneGuard {
     pids: Vec<u32>,
+}
+
+/// Records `pane_id` the way the daemon records every pane it spawns.
+#[cfg(windows)]
+fn record_windows_pane(server: &Arc<DaemonServer>, pane_id: &str, cwd: &std::path::Path) {
+    use crate::daemon::session_service::{SpawnRequestFingerprint, StoredSessionMeta};
+    server.session_service.session_metadata.write().insert(
+        pane_id.to_owned(),
+        StoredSessionMeta {
+            created_at_unix_ms: None,
+            launch_profile: None,
+            pane_name: None,
+            lineage: None,
+            spawned_agent: None,
+            client_request_id: pane_id.to_owned(),
+            machine_session: None,
+            workspace_id: "windows-peers".into(),
+            worktree: None,
+            cwd: cwd.to_path_buf(),
+            provider_claim: None,
+            spawn_fingerprint: SpawnRequestFingerprint {
+                workspace_id: "windows-peers".into(),
+                worktree: None,
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                shell: None,
+                provider_claim: None,
+                startup: None,
+                requested_session_id: None,
+            },
+            continuity_not_saved: false,
+        },
+    );
+}
+
+/// Where `origin` stands for the vault and the pane gates of `server`.
+#[cfg(windows)]
+async fn windows_standing(
+    server: &Arc<DaemonServer>,
+    origin: crate::daemon::supervisor_peer::PeerOrigin,
+) -> ferryx_vault::peer_gate::PeerStanding {
+    let gate = crate::daemon::vault_gate::DaemonVaultGate {
+        terminal_service: Arc::clone(&server.terminal_service),
+        session_metadata: Arc::clone(&server.session_service.session_metadata),
+        launch_profiles: crate::daemon::launch_profiles::LaunchProfileStore::beside(
+            &server.remote_sessions_path,
+        ),
+        barred_spawns: server.vault.barred_spawns(),
+    };
+    tokio::task::spawn_blocking(move || gate.standing(origin, None))
+        .await
+        .unwrap()
+}
+
+/// A recorded pane that runs `powershell` and, through a `cmd` that exits at once, leaves a
+/// process behind that connects to `port`: a pane's descendant whose parent chain is gone.
+/// Returns the pane, its child's pid and the accepted connection.
+#[cfg(windows)]
+async fn windows_pane_with_leaver(
+    server: &Arc<DaemonServer>,
+    root: &std::path::Path,
+    listener: &tokio::net::TcpListener,
+) -> (String, u32, tokio::net::TcpStream) {
+    use base64::Engine as _;
+    let port = listener.local_addr().unwrap().port();
+    let connect =
+        format!("$c=[Net.Sockets.TcpClient]::new('127.0.0.1',{port}); Start-Sleep -Seconds 120");
+    let utf16: Vec<u8> = connect.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+    let script = format!(
+        "Start-Process -NoNewWindow -FilePath cmd.exe -ArgumentList '/D','/C','start','/B','powershell','-NoProfile','-NonInteractive','-EncodedCommand','{encoded}'; Start-Sleep -Seconds 120"
+    );
+    let mut command = portable_pty::CommandBuilder::new("powershell");
+    command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    let (pane_id, _pump) = server
+        .terminal_service
+        .spawn_resolved_with_id(
+            uuid::Uuid::new_v4().to_string(),
+            command,
+            80,
+            24,
+            crate::terminal::pty::ResolvedSpawnContext {
+                root: root.to_owned(),
+                cwd: root.to_owned(),
+                managed_workspace_id: None,
+            },
+        )
+        .expect("spawn a pane");
+    record_windows_pane(server, &pane_id, root);
+    let pane_pid = server
+        .terminal_service
+        .get_session(&pane_id)
+        .unwrap()
+        .pid()
+        .expect("pane pid");
+    let stream = tokio::time::timeout(std::time::Duration::from_secs(90), listener.accept())
+        .await
+        .expect("the leaver connected")
+        .unwrap()
+        .0;
+    (pane_id, pane_pid, stream)
+}
+
+/// A process that left its pane (its parent chain is gone, it stays in the pane's job) is held
+/// to what a vault-off pane may do only when that pane's vault is off: the leaver of a vault-on
+/// pane is merely unverified (the owner is asked), the leaver of a vault-off pane is barred, and
+/// both are refused a supervisor change with FORBIDDEN, as every pane process is.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_pane_leavers_are_barred_only_when_their_pane_is_vault_off() {
+    use crate::daemon::supervisor_peer::PeerOrigin;
+    use crate::daemon::supervisor_peer_win::sys;
+    use ferryx_vault::peer_gate::PeerStanding;
+
+    let server = Arc::new(DaemonServer::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut guard = PaneGuard { pids: Vec::new() };
+    let mut leavers = Vec::new();
+    for vault_off in [false, true] {
+        let (pane_id, pane_pid, stream) =
+            windows_pane_with_leaver(&server, root.path(), &listener).await;
+        guard.pids.push(pane_pid);
+        if vault_off {
+            crate::daemon::launch_profiles::LaunchProfileStore::beside(
+                &server.remote_sessions_path,
+            )
+            .bar(&pane_id, pane_pid)
+            .unwrap();
+        }
+        let origin = sys::identify(stream.peer_addr().unwrap(), stream.local_addr().unwrap());
+        let PeerOrigin::Process(peer) = origin else {
+            panic!("the leaver's connection owner was not resolved: {origin:?}");
+        };
+        guard.pids.push(peer.pid);
+        let table = tokio::task::spawn_blocking(|| sys::SystemWinProcs::snapshot().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            table.pane_job_of(peer),
+            Ok(sys::JobMembership::Pane(pane_pid)),
+            "the leaver stays in its pane's job"
+        );
+        leavers.push((pane_id, stream, origin, vault_off));
+    }
+    for (_, _, origin, vault_off) in &leavers {
+        let expected = if *vault_off {
+            PeerStanding::Barred
+        } else {
+            PeerStanding::Detached
+        };
+        assert_eq!(windows_standing(&server, *origin).await, expected);
+        match peer_exchange(&server, *origin).await {
+            DaemonResponse::Error { code, message, .. } => {
+                assert_eq!(code.as_deref(), Some("FORBIDDEN"), "{message}")
+            }
+            other => panic!("a pane leaver changed the supervisor: {other:?}"),
+        }
+    }
+    drop(guard);
+    for (pane_id, ..) in leavers {
+        let _ = server.terminal_service.close_session(&pane_id).await;
+    }
 }
 
 #[cfg(windows)]
@@ -2133,4 +2350,111 @@ fn the_deepest_supervisor_read_fits_a_small_stack() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// One request served as from a connection whose peer is `origin`, through the real dispatch.
+#[cfg(unix)]
+async fn origin_exchange(
+    server: &Arc<DaemonServer>,
+    origin: crate::daemon::supervisor_peer::PeerOrigin,
+    request: &DaemonRequest,
+) -> DaemonResponse {
+    let (client, server_side) = tokio::io::duplex(64 * 1024);
+    let handler = Arc::clone(server);
+    let serving =
+        tokio::spawn(async move { handler.handle_client_with_origin(server_side, origin).await });
+    let (read_half, mut write_half) = tokio::io::split(client);
+    write_half
+        .write_all(request_line(server, request).as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        BufReader::new(read_half).read_line(&mut line),
+    )
+    .await
+    .expect("bounded reply")
+    .unwrap();
+    drop(write_half);
+    serving.abort();
+    serde_json::from_str(line.trim()).unwrap()
+}
+
+/// B2-1: a role pane (here the supervisor's) is started only by this daemon's own process, where
+/// the hub runs, never by a process that names the role in its request: the same spawn, without
+/// any of the hub's variables, is refused ROLE_PANE_HUB_ONLY from another process and admitted
+/// from this one. Before the fix a role named in the request made it the hub's own launch.
+#[cfg(unix)]
+#[tokio::test]
+async fn only_this_daemons_own_process_starts_a_role_pane() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempfile::tempdir().unwrap();
+    let (config, auth) = (root.path().join("config"), root.path().join("auth"));
+    let server = tokio::task::spawn_blocking(move || {
+        Arc::new(DaemonServer::new_with_paths(Some(config), Some(auth)))
+    })
+    .await
+    .unwrap();
+    let repo = root.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let _ = std::process::Command::new("git")
+        .arg("init")
+        .current_dir(&repo)
+        .output();
+    server
+        .handle_register_workspace("roles", repo.to_str().unwrap())
+        .unwrap();
+    let agent = root.path().join("claude");
+    std::fs::write(&agent, "#!/bin/sh\nexec cat\n").unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let spawn = |request_id: &str| DaemonRequest::AgentControl {
+        request: ferryx_agent_control_proto::AgentControlOp::Spawn {
+            agent: "claude".into(),
+            cwd: repo.to_string_lossy().into_owned(),
+            workspace_id: Some("roles".into()),
+            parent_session_id: None,
+            name: None,
+            prompt: None,
+            command: Some(agent.to_string_lossy().into_owned()),
+            args: Vec::new(),
+            profile: Some(ferryx_agent_control_proto::LaunchProfile {
+                role: ferryx_agent_control_proto::LaunchRole::Supervisor,
+                instructions_file: None,
+                mcp_servers: Vec::new(),
+                permission: None,
+                env: Default::default(),
+                hub_env: Default::default(),
+                vault: false,
+            }),
+            request_id: request_id.into(),
+        },
+        host_id: None,
+        supervisor_fence: None,
+        supervisor_account: None,
+        supervisor_id: None,
+    };
+
+    let mut other = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let other_origin = crate::daemon::supervisor_peer::identify(Some(other.id()));
+    let outside = origin_exchange(&server, other_origin, &spawn("role-outside")).await;
+    let _ = other.kill();
+    let _ = other.wait();
+    assert!(
+        format!("{outside:?}").contains(crate::daemon::role_panes::ROLE_PANE_HUB_ONLY),
+        "another process named the supervisor role: {outside:?}"
+    );
+
+    let own_origin = crate::daemon::supervisor_peer::identify(Some(std::process::id()));
+    let own = origin_exchange(&server, own_origin, &spawn("role-own")).await;
+    assert!(
+        matches!(own, DaemonResponse::AgentControlOk { .. }),
+        "this daemon's own process: {own:?}"
+    );
+    for session in server.terminal_service.list_sessions() {
+        let _ = server.terminal_service.close_session(&session).await;
+    }
 }

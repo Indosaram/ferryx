@@ -13,6 +13,10 @@ pub struct CatalogRow {
     pub repo_root: PathBuf,
     pub mirror_exposed: bool,
     pub availability: Availability,
+    /// Daemon-internal supervisor workspace (e.g. `<state_dir>/role-panes` or hub worker trees).
+    /// Resolves root jail for hub spawns, but never appears in user project listings or events.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub internal: bool,
 }
 
 /// Parses a persisted `worktree_observations` entry.
@@ -40,7 +44,9 @@ impl Catalog {
     pub fn projects(&self) -> Vec<CatalogProject> {
         self.workspaces
             .iter()
-            .filter(|(workspace_id, _)| !crate::worktree::is_internal_workspace_id(workspace_id))
+            .filter(|(workspace_id, row)| {
+                !row.internal && !crate::worktree::is_internal_workspace_id(workspace_id)
+            })
             .map(|(workspace_id, row)| CatalogProject {
                 workspace_id: workspace_id.clone(),
                 repo_root: row.repo_root.clone(),

@@ -1027,6 +1027,18 @@ async fn resolve_approval(
     Json(body): Json<Value>,
 ) -> Response {
     let allow = body.get("decision").and_then(Value::as_str) != Some("deny");
+    let origin: sqlx::Result<Option<String>> =
+        sqlx::query_scalar("SELECT origin FROM action_proposals WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&state.pool)
+            .await;
+    match origin.as_ref().map(Option::as_deref) {
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+        }
+        Ok(Some("inbox")) => return resolve_inbox_approval(&state.pool, id, allow).await,
+        Ok(_) => {}
+    }
     match crate::ledger::resolve(
         &state.pool,
         id,
@@ -1036,6 +1048,25 @@ async fn resolve_approval(
     .await
     {
         Ok(()) => Json(json!({"id": id, "state": if allow { "approved" } else { "declined" }}))
+            .into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+    }
+}
+
+/// An inbox proposal is answered the way its card's buttons answer it, so an approval is handed
+/// to its lead from here too; its card may sit in a shared channel that never had the buttons.
+async fn resolve_inbox_approval(pool: &SqlitePool, id: i64, allow: bool) -> Response {
+    use crate::inbox_cards::approval::{resolve, Choice, Resolution};
+    let choice = if allow { Choice::Once } else { Choice::Deny };
+    match resolve(pool, id, choice, "app").await {
+        Ok(Resolution::Approved { .. }) => {
+            Json(json!({"id": id, "state": "approved"})).into_response()
+        }
+        Ok(Resolution::Declined) => Json(json!({"id": id, "state": "declined"})).into_response(),
+        Ok(other) => (
+            StatusCode::CONFLICT,
+            Json(json!({"id": id, "resolution": format!("{other:?}")})),
+        )
             .into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
     }
@@ -1385,6 +1416,67 @@ mod tests {
         let (enabled, next): (i64, String) = sqlx::query_as("SELECT enabled, next_run_at FROM scheduled_jobs WHERE id = 'omon-playstore-daily-publish'")
             .fetch_one(&pool).await.unwrap();
         assert_eq!((enabled, next.as_str()), (0, "2099-01-01T00:00:00Z"));
+    }
+
+    /// An inbox proposal answered in the app is handed to its lead exactly as its card's button
+    /// would, so one whose card went to a shared channel without buttons is still fully answered.
+    #[tokio::test]
+    async fn the_app_approval_of_an_inbox_proposal_hands_it_to_its_lead() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = now_rfc3339();
+        sqlx::query(
+            "INSERT INTO inbox_items(id, source, source_ref, author, title, snippet, link, received_at, raw_hash, collected_at)
+             VALUES('item-1', 'mail', 'item-1', 'bob@example.com', 'notes', 'body', 'https://example.com/item', ?, 'item-1', ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO inbox_decisions(item_id, class, reason, proposed_action, status, decided_at)
+             VALUES('item-1', 'bot', 'bot_can_handle', 'prepare summary note', 'proposed', ?)",
+        )
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let payload =
+            json!({"item_id": "item-1", "action": {"kind": "draft"}, "lead": "lead-session"});
+        let id = sqlx::query(
+            "INSERT INTO action_proposals(origin, session_key, signature, effect, target, summary, payload_json, tainted, state, created_at)
+             VALUES('inbox', 'C1', 'draft:inbox_draft:bob@example.com', 'draft', 'bob@example.com', 'prepare summary note', ?, 0, 'pending', ?)",
+        )
+        .bind(payload.to_string())
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let app = router(
+            pool.clone(),
+            crate::sync::MemoryStore::from_hub_pool(pool.clone()),
+            std::env::temp_dir(),
+        );
+        let resolved = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("http://127.0.0.1/api/approvals/{id}/resolve"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"decision":"approve"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.status(), StatusCode::OK);
+        let handed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM lane_events WHERE kind = 'action_loop' AND lead_session_key = 'lead-session'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(handed, 1);
     }
 
     #[tokio::test]
@@ -2296,7 +2388,10 @@ mod tests {
         assert_eq!(ok_body["targetId"], json!("thr-hook-ok"));
         assert_eq!(ok_body["status"], json!("accepted"));
 
-        // The lease is lost ever later in a delivery, until its turn is stored and then refused.
+        // The lease is lost ever later in a delivery, until its message is stored and then refused.
+        // The route hands nothing over until stepped below.
+        let scripted = crate::supervisor::scripted_pane::idle_route(&pool).await;
+        crate::supervisor::messages::install(Some(Arc::clone(&scripted.route)));
         let late = crate::supervisor_chat::create_thread(
             &pool,
             crate::supervisor_chat::CreateThreadInput {
@@ -2326,15 +2421,18 @@ mod tests {
             let response = crate::holder::scope(gate, app.clone().oneshot(request));
             async move { response.await.unwrap().status() }
         };
-        let turns = || async {
-            let stored: i64 = sqlx::query_scalar(
-                "SELECT COUNT(DISTINCT request_id) FROM supervisor_chat_turns
-                  WHERE thread_id = 'thr-hook-late'",
-            )
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            stored
+        let stored = |state: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM supervisor_messages
+                      WHERE sender_kind = 'webhook' AND state = ?",
+                )
+                .bind(state)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
         };
         let mut refused_late = None;
         for passed in 0..8 {
@@ -2360,20 +2458,33 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(30), refused)
                 .await
                 .expect("the delivery ended as refused by a standby");
-            if turns().await == 1 {
+            assert_eq!(
+                stored("accepted").await,
+                0,
+                "a refused delivery leaves nothing waiting"
+            );
+            if stored("cancelled").await == 1 {
                 refused_late = Some(id);
                 break;
             }
         }
-        let id = refused_late.expect("a turn was stored before its last lease check");
+        let id = refused_late.expect("a message was stored before its last lease check");
         assert_eq!(deliver(id, usize::MAX).await, StatusCode::ACCEPTED);
-        let ran_again = async {
-            while turns().await < 2 {
+        let queued = async {
+            while stored("accepted").await < 1 {
                 tokio::task::yield_now().await;
             }
         };
-        tokio::time::timeout(std::time::Duration::from_secs(30), ran_again)
+        tokio::time::timeout(std::time::Duration::from_secs(30), queued)
             .await
-            .expect("the delivery sent again starts a turn of its own");
+            .expect("the delivery sent again stores a message of its own");
+        scripted.route.tick().await.unwrap();
+        scripted.route.tick().await.unwrap();
+        crate::supervisor::messages::install(None);
+        assert_eq!(
+            scripted.pane.messages().len(),
+            1,
+            "exactly one turn, the refused one never"
+        );
     }
 }

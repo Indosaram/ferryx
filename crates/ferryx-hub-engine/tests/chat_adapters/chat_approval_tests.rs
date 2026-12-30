@@ -41,7 +41,20 @@ fn an_owner_click_becomes_an_answer_and_a_stranger_does_not() {
         "user": {"id": "UOWNER"},
         "actions": [{"value": "ferryx:approval:pane-1:prompt-9:rev-42:0:once"}]
     });
-    assert!(slack_approval_op(&owner_in_channel, "UOWNER", "").is_ok());
+    assert!(
+        slack_approval_op(&owner_in_channel, "UOWNER", "").is_err(),
+        "an approval is never answered in a shared channel, even by the owner"
+    );
+    let owner_in_dm = json!({
+        "type": "block_actions",
+        "container": {"channel_id": "D0OWNERDM"},
+        "user": {"id": "UOWNER"},
+        "actions": [{"value": "ferryx:approval:pane-1:prompt-9:rev-42:0:once"}]
+    });
+    assert!(matches!(
+        slack_approval_op(&owner_in_dm, "UOWNER", ""),
+        Ok(Some(AgentOp::Answer { .. }))
+    ));
 }
 
 fn request_id_of(session: &str, revision: &str, host: &str, index: u32) -> String {
@@ -93,8 +106,16 @@ fn the_same_prompt_text_on_two_sessions_does_not_share_a_request_id() {
 }
 
 #[test]
-fn an_omon_decision_maps_onto_an_option_index() {
-    let click = parse_omon_approval("omon:approval:prompt-9:deny", "pane-1", "rev-1").unwrap();
-    assert_eq!(click.option_index, 3);
-    assert!(parse_omon_approval("omon:approval:not:extra:once", "pane-1", "rev-1").is_none());
+fn a_retired_decision_word_button_never_picks_an_option() {
+    let payload = serde_json::json!({
+        "type": "block_actions",
+        "user": {"id": "UOWNER"},
+        "ferryx": {"sessionId": "pane-1", "screenRevision": "rev-1"},
+        "actions": [{"value": "omon:approval:prompt-9:always"}]
+    });
+    let refused = slack_approval_op(&payload, "UOWNER", "local").expect_err("no answer");
+    assert_eq!(
+        ferryx_hub_engine::chat::approval::click_failure_kind(&refused.to_string()),
+        ferryx_hub_engine::chat::approval::ClickFailure::Stale
+    );
 }

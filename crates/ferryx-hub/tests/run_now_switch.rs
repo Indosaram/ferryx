@@ -2,13 +2,13 @@
 //! its own, with one test, because it sets the process environment and the active bot.
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
 use ferryx_hub::hub_env::set_active_bot;
 use ferryx_hub::lifecycle::Runs;
 use ferryx_hub::schedule;
+use ferryx_hub::supervisor::pane_host::tests::{launcher, FakeHost, TempDir};
 use ferryx_hub::supervisor_home::{supervisor_home_in, SupervisorId};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -33,22 +33,10 @@ fn a_run_now_ends_at_the_switch_and_never_starts_its_model_step_as_the_next_bot(
     // Short: a socket path is capped at 104 bytes on macOS.
     let home = Path::new("/tmp").join(format!("fxrn-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
-    let (started, go, mhc) = (home.join("started"), home.join("go"), home.join("mhc"));
-    let model_ran = home.join("model-ran");
+    let (started, go) = (home.join("started"), home.join("go"));
     fifo(&started);
     fifo(&go);
-    // The engine of the model step: it notes whose settings it was started with.
-    std::fs::write(
-        &mhc,
-        format!(
-            "#!/bin/sh\nprintf '%s' \"$SLACK_HOME_CHANNEL\" > '{}'\nexit 1\n",
-            model_ran.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&mhc, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::env::set_var("HOME", &home);
-    std::env::set_var("FERRYX_HUB_MHC_BIN", &mhc);
     let bots = ["first", "second"].map(|name| {
         let bot = SupervisorId::parse(name).unwrap();
         let bot_home = supervisor_home_in(&home, &bot);
@@ -78,10 +66,25 @@ fn a_run_now_ends_at_the_switch_and_never_starts_its_model_step_as_the_next_bot(
         .execute(&pool)
         .await
         .unwrap();
-        // A job with a model step is held before its script while no core is up.
-        ferryx_hub::supervisor::core_agent::start_for_jobs(&pool, &home.join("core"), None)
+        // A job with a model step is held before its script while no pane can open: the model
+        // step runs in a job pane of the supervisor's agent.
+        let settings = ferryx_hub::supervisor::core_agent::CoreSettings {
+            core: ferryx_hub::supervisor::core_agent::CoreChoice {
+                harness: "omo-compatible".to_owned(),
+                model: None,
+            },
+            fallback: None,
+        };
+        ferryx_hub::supervisor::core_agent::save_settings(&pool, &settings)
             .await
             .unwrap();
+        let panes = std::sync::Arc::new(FakeHost::default());
+        let pane_dir = TempDir::new("run-now-switch");
+        ferryx_hub::supervisor::pane_host::install_jobs(Some(std::sync::Arc::new(launcher(
+            &pool,
+            &pane_dir,
+            std::sync::Arc::clone(&panes),
+        ))));
         let runs: &'static Runs = Box::leak(Box::default());
         let socket = home.join("run.sock");
         let (_stop, stopped) = tokio::sync::watch::channel(false);
@@ -120,8 +123,10 @@ fn a_run_now_ends_at_the_switch_and_never_starts_its_model_step_as_the_next_bot(
         let mut client = BufReader::new(client);
         let read = tokio::time::timeout(BOUND, client.read_line(&mut answer)).await;
         read.expect("the caller hears the end of its run").unwrap();
-        let started_as = std::fs::read_to_string(&model_ran).ok();
-        assert_eq!(started_as, None, "the model step ran after the switch");
+        assert!(
+            panes.state().launches.is_empty(),
+            "the model step's pane opened after the switch"
+        );
         let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
         assert_eq!(answer["status"], "failed");
         assert_eq!(answer["error"], schedule::INTERRUPTED_ERROR);
@@ -151,6 +156,7 @@ fn a_run_now_ends_at_the_switch_and_never_starts_its_model_step_as_the_next_bot(
         };
         assert!(!ran(false).await);
         assert!(ran(true).await);
+        ferryx_hub::supervisor::pane_host::install_jobs(None);
     });
     std::fs::remove_dir_all(&home).unwrap();
 }

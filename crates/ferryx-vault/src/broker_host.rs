@@ -9,10 +9,12 @@
 //! `VaultOwnerV1` request, so no second local client can drive the owner surface directly.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::approvers::{ApproverRequest, ApproverRequests, VAULT_APPROVER_REQUESTS_EVENT};
+use crate::peer_gate::{GatedPeer, PeerConnection, PeerGate};
 pub use ferryx_daemon_client::vault::broker_host::{
     VaultBrokerErrorCode, VaultBrokerStatus, VAULT_BROKER_CAPABILITY,
 };
@@ -156,6 +158,8 @@ struct RestartTarget {
     /// Handler the broker was started with, so a restart re-advertises `browserFill` instead of
     /// silently coming back without it.
     browser_fill_handler: Option<Arc<dyn keyferryx_core::service::BrowserFillHandler>>,
+    /// Who may ask what on the agent surface; kept so a restart stays gated.
+    peer_gate: Option<Arc<dyn PeerGate>>,
     /// Identity store a test injected in place of keyferryx's platform selection. Test builds
     /// only: production always opens the store keyferryx picks for `home`.
     #[cfg(any(test, feature = "test-support"))]
@@ -222,6 +226,25 @@ impl VaultBrokerHost {
         .await
     }
 
+    /// [`Self::start_with_browser_fill_handler`] with every agent connection gated by
+    /// `peer_gate` from the first one accepted.
+    pub async fn start_gated(
+        home: PathBuf,
+        browser_fill_handler: Option<Arc<dyn keyferryx_core::service::BrowserFillHandler>>,
+        peer_gate: Option<Arc<dyn PeerGate>>,
+    ) -> Self {
+        let target = RestartTarget {
+            home,
+            runtime: ferryx_foundation::runtime_paths::get_runtime_dir(),
+            presence: super::broker_presence(),
+            browser_fill_handler,
+            peer_gate,
+            #[cfg(any(test, feature = "test-support"))]
+            identity: None,
+        };
+        Self::start_target(target, BROKER_ACQUIRE_TIMEOUT).await
+    }
+
     /// Starts the broker with explicit runtime directory, presence and lock-wait budget.
     ///
     /// The runtime directory is a parameter so a test can bind its own agent socket instead of
@@ -250,6 +273,7 @@ impl VaultBrokerHost {
             runtime,
             presence,
             browser_fill_handler,
+            peer_gate: None,
             #[cfg(any(test, feature = "test-support"))]
             identity: None,
         };
@@ -267,11 +291,25 @@ impl VaultBrokerHost {
         wait: Duration,
         identity: Arc<dyn keyferryx_core::identity::IdentityStore + Send + Sync>,
     ) -> Self {
+        Self::start_in_with_identity_gated(home, runtime, presence, wait, identity, None).await
+    }
+
+    /// [`Self::start_in_with_identity`] with a peer gate on the agent surface. Test builds only.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn start_in_with_identity_gated(
+        home: PathBuf,
+        runtime: PathBuf,
+        presence: Arc<dyn Presence>,
+        wait: Duration,
+        identity: Arc<dyn keyferryx_core::identity::IdentityStore + Send + Sync>,
+        peer_gate: Option<Arc<dyn PeerGate>>,
+    ) -> Self {
         let target = RestartTarget {
             home,
             runtime,
             presence,
             browser_fill_handler: None,
+            peer_gate,
             identity: Some(identity),
         };
         Self::start_target(target, wait).await
@@ -341,7 +379,12 @@ impl VaultBrokerHost {
             code: None,
             writer_epoch: broker.writer_epoch(),
         };
-        match serve_agent_surface(Arc::clone(&broker), target.runtime.clone()).await {
+        let surface = serve_agent_surface(
+            Arc::clone(&broker),
+            target.runtime.clone(),
+            target.peer_gate.clone(),
+        );
+        match surface.await {
             Ok(tasks) => Self {
                 broker: Some(broker),
                 tasks: Some(tasks),
@@ -524,21 +567,98 @@ fn write_pending_revocations(home: &Path, principals: &[String]) -> std::io::Res
 async fn serve_agent_surface(
     broker: Arc<Broker>,
     runtime: PathBuf,
+    peer_gate: Option<Arc<dyn PeerGate>>,
 ) -> Result<JoinSet<()>, VaultBrokerError> {
-    use keyferryx_core::service::transport::UnixEndpoint;
+    use keyferryx_core::service::transport::{Accepted, Endpoint as _, UnixEndpoint};
 
     let path = runtime.join(VAULT_AGENT_SOCKET_FILE);
-    // `UnixEndpoint::bind` removes a stale socket and sets 0600 on the new one.
-    blocking_async(move || async move {
-        let endpoint = UnixEndpoint::bind(path, true).map_err(|error| {
-            tracing::warn!(%error, "Vault agent socket could not be prepared");
-            VaultBrokerError::Unavailable
-        })?;
-        keyferryx_core::service::start_all(broker, vec![Box::new(endpoint)])
-            .await
-            .map_err(|_| VaultBrokerError::Unavailable)
+    // `UnixEndpoint::bind` removes a stale socket; binding the listener sets 0600 on the new one.
+    let listener = blocking_async(move || async move {
+        UnixEndpoint::bind(path, true)
+            .and_then(|endpoint| endpoint.bind())
+            .map_err(|error| {
+                tracing::warn!(%error, "Vault agent socket could not be prepared");
+                VaultBrokerError::Unavailable
+            })
     })
-    .await
+    .await?;
+    let mut tasks = JoinSet::new();
+    let mut shutdown = broker.shutdown_signal();
+    tasks.spawn(ferryx_foundation::task::boxed(async move {
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                accepted = listener.accept() => {
+                    let Ok(Accepted::Agent(stream)) = accepted else { break };
+                    let broker = Arc::clone(&broker);
+                    let peer_gate = peer_gate.clone();
+                    ferryx_foundation::task::spawn(async move {
+                        if let Err(error) = serve_unix_peer(broker, stream, peer_gate).await {
+                            tracing::warn!(%error, "Vault agent connection failed");
+                        }
+                    });
+                }
+            }
+        }
+    }));
+    Ok(tasks)
+}
+
+/// The broker's own unix connection loop, with the gate in front of every frame.
+#[cfg(unix)]
+async fn serve_unix_peer(
+    broker: Arc<Broker>,
+    stream: tokio::net::UnixStream,
+    peer_gate: Option<Arc<dyn PeerGate>>,
+) -> std::io::Result<()> {
+    use keyferryx_core::service::transport::{
+        current_uid, read_frame, verify_unix_peer, MAX_FRAME_BYTES,
+    };
+    use std::os::fd::AsRawFd as _;
+    use tokio::io::{AsyncWriteExt as _, BufReader};
+
+    verify_unix_peer(&stream, current_uid())?;
+    let peer = match peer_gate {
+        Some(gate) => {
+            // The descriptor stays open: `stream` outlives the awaited task.
+            let descriptor = stream.as_raw_fd();
+            let peer = ferryx_foundation::task::spawn_blocking(move || {
+                Arc::<dyn GatedPeer>::from(gate.accept(PeerConnection::Unix(descriptor)))
+            })
+            .await
+            .map_err(std::io::Error::other)?;
+            Some(peer)
+        }
+        None => None,
+    };
+    let mut shutdown = broker.shutdown_signal();
+    let (reader, mut writer) = stream.into_split();
+    let mut reader = BufReader::new(reader);
+    let mut principal = Principal::Anonymous;
+    loop {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        let line = tokio::select! {
+            _ = shutdown.changed() => return Ok(()),
+            frame = read_frame(&mut reader, MAX_FRAME_BYTES) => match frame {
+                Ok(line) => line,
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(error) => return Err(error),
+            },
+        };
+        let reply =
+            crate::peer_gate::handle_line(&broker, &mut principal, &line, None, peer.as_ref())
+                .await;
+        let mut bytes = serde_json::to_vec(&reply).map_err(std::io::Error::other)?;
+        bytes.push(b'\n');
+        writer.write_all(&bytes).await?;
+        writer.flush().await?;
+    }
 }
 
 /// Hosts without unix sockets: a loopback listener that verifies the per-boot token before it
@@ -547,6 +667,7 @@ async fn serve_agent_surface(
 async fn serve_agent_surface(
     broker: Arc<Broker>,
     runtime: PathBuf,
+    peer_gate: Option<Arc<dyn PeerGate>>,
 ) -> Result<JoinSet<()>, VaultBrokerError> {
     let bridge = blocking(move || {
         loopback::LoopbackAgent::bind(&runtime).map_err(|error| {
@@ -563,17 +684,48 @@ async fn serve_agent_surface(
             tokio::select! {
                 _ = shutdown.changed() => break,
                 accepted = bridge.listener().accept() => {
-                    let Ok((stream, _)) = accepted else { break };
+                    let Ok((stream, from)) = accepted else { break };
                     let serving = Arc::clone(&serving);
                     let token = Arc::clone(bridge.token());
+                    let peer_gate = peer_gate.clone();
                     ferryx_foundation::task::spawn(async move {
-                        loopback::serve(serving, stream, token).await;
+                        let peer = match (peer_gate, stream.local_addr()) {
+                            (None, _) => None,
+                            (Some(gate), Ok(listening)) => {
+                                let connection = PeerConnection::Loopback { peer: from, listening };
+                                match ferryx_foundation::task::spawn_blocking(move || {
+                                    Arc::<dyn GatedPeer>::from(gate.accept(connection))
+                                })
+                                .await
+                                {
+                                    Ok(peer) => Some(peer),
+                                    Err(error) => {
+                                        tracing::warn!(%error, "Vault peer check failed");
+                                        return;
+                                    }
+                                }
+                            }
+                            (Some(_), Err(error)) => {
+                                tracing::warn!(%error, "Vault peer has no local address");
+                                return;
+                            }
+                        };
+                        loopback::serve(serving, stream, token, peer).await;
                     });
                 }
             }
         }
     }));
     Ok(tasks)
+}
+
+/// One vault-off spawn in progress.
+pub struct BarredSpawn(Arc<AtomicUsize>);
+
+impl Drop for BarredSpawn {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Running daemon's broker slot. One slot per daemon generation; every consumer reads the same
@@ -587,6 +739,12 @@ pub struct VaultBrokerSlot {
     /// on success, so whatever is still listed when the drain gives up is exactly what must be
     /// retried by the next generation.
     unflushed: std::sync::Mutex<Vec<String>>,
+    /// Every principal a capability was minted for, for tests that prove none was.
+    #[cfg(any(test, feature = "test-support"))]
+    minted: std::sync::Mutex<Vec<String>>,
+    peer_gate: std::sync::OnceLock<Arc<dyn PeerGate>>,
+    /// Spawns of vault-off panes that are not yet recorded as such.
+    barred_spawns: Arc<AtomicUsize>,
     /// A synchronous hook run on the same readiness transition that retries recorded broker
     /// revocations, after that retry and before readiness is advertised. `start_production` uses
     /// it to replay the keeper's durable vault-revocation queue on the same event, so a revocation
@@ -640,6 +798,10 @@ impl VaultBrokerSlot {
             target: std::sync::Mutex::new(None),
             revocations: std::sync::Mutex::new(JoinSet::new()),
             unflushed: std::sync::Mutex::new(Vec::new()),
+            #[cfg(any(test, feature = "test-support"))]
+            minted: std::sync::Mutex::new(Vec::new()),
+            peer_gate: std::sync::OnceLock::new(),
+            barred_spawns: Arc::new(AtomicUsize::new(0)),
             on_ready: std::sync::OnceLock::new(),
             browser_fill_handler: std::sync::Mutex::new(None),
             holder: std::sync::Mutex::new(None),
@@ -846,6 +1008,25 @@ impl VaultBrokerSlot {
             .await;
     }
 
+    /// Gates every broker started from now on. The daemon installs it before the first start.
+    pub fn set_peer_gate(&self, peer_gate: Arc<dyn PeerGate>) {
+        if self.peer_gate.set(peer_gate).is_err() {
+            tracing::warn!("The vault peer gate was already installed");
+        }
+    }
+
+    /// Held while a vault-off pane is being spawned and recorded.
+    pub fn begin_barred_spawn(&self) -> BarredSpawn {
+        self.barred_spawns.fetch_add(1, Ordering::SeqCst);
+        BarredSpawn(Arc::clone(&self.barred_spawns))
+    }
+
+    /// Read by the gate: while nonzero, a process of this daemon that no pane accounts for
+    /// yet may belong to a vault-off pane.
+    pub fn barred_spawns(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.barred_spawns)
+    }
+
     fn browser_fill_handler(&self) -> Option<Arc<dyn keyferryx_core::service::BrowserFillHandler>> {
         self.browser_fill_handler
             .lock()
@@ -885,7 +1066,7 @@ impl VaultBrokerSlot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = browser_fill_handler.clone();
         let host =
-            VaultBrokerHost::start_with_browser_fill_handler(home.clone(), browser_fill_handler)
+            VaultBrokerHost::start_gated(home, browser_fill_handler, self.peer_gate.get().cloned())
                 .await;
         self.publish(host).await;
     }
@@ -1562,6 +1743,14 @@ impl VaultBrokerSlot {
         .await;
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn minted_principals(&self) -> Vec<String> {
+        self.minted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Mints a capability bound to one Ferryx session principal.
     ///
     /// The broker persists it in its store metadata, so it survives a daemon handover. Returns
@@ -1573,6 +1762,11 @@ impl VaultBrokerSlot {
             let host = guard.as_ref()?;
             Arc::clone(host.broker()?)
         };
+        #[cfg(any(test, feature = "test-support"))]
+        self.minted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(principal.to_owned());
         let owner = principal.to_owned();
         // The pinned keyferryx no longer serves `session.mint` over `dispatch_owner`, and the
         // capability registry is deliberately owner-only, so the in-process broker method is the
@@ -1678,7 +1872,12 @@ impl VaultBrokerSlot {
                 VaultBrokerHost::start_target(target, BROKER_ACQUIRE_TIMEOUT).await
             }
             None => {
-                VaultBrokerHost::start_with_browser_fill_handler(vault_home(), slot_handler).await
+                VaultBrokerHost::start_gated(
+                    vault_home(),
+                    slot_handler,
+                    self.peer_gate.get().cloned(),
+                )
+                .await
             }
         };
         // `publish` retries what was recorded while this generation did not own the broker, so an
@@ -1699,9 +1898,11 @@ mod loopback {
     use std::sync::Arc;
 
     use keyferryx_core::service::protocol::{Envelope, ErrorBody, Principal, Reply};
-    use keyferryx_core::service::{agent, Broker};
+    use keyferryx_core::service::Broker;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
+
+    use crate::peer_gate::{self, GatedPeer};
 
     use super::{VAULT_AGENT_PORT_FILE, VAULT_AGENT_TOKEN_FILE};
 
@@ -1778,7 +1979,12 @@ mod loopback {
     }
 
     /// Serves one connection until the peer leaves.
-    pub async fn serve(broker: Arc<Broker>, stream: tokio::net::TcpStream, token: Arc<str>) {
+    pub async fn serve(
+        broker: Arc<Broker>,
+        stream: tokio::net::TcpStream,
+        token: Arc<str>,
+        peer: Option<Arc<dyn GatedPeer>>,
+    ) {
         let (read_half, mut write_half) = tokio::io::split(stream);
         let mut reader = BufReader::new(read_half);
         let mut principal = Principal::Anonymous;
@@ -1790,7 +1996,14 @@ mod loopback {
                 Ok(_) => {}
             }
             let reply = if presents_token(&line, &token) {
-                agent::handle_line(&broker, &mut principal, line.trim_end(), Some(&token)).await
+                peer_gate::handle_line(
+                    &broker,
+                    &mut principal,
+                    line.trim_end(),
+                    Some(&token),
+                    peer.as_ref(),
+                )
+                .await
             } else {
                 Reply {
                     id: String::new(),

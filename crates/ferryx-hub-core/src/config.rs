@@ -447,23 +447,90 @@ pub fn slack_allowed_from(allowed_users: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// Who may press buttons and talk to the bot: `SLACK_ALLOWED_USERS` plus the configured owner.
-/// With neither set nobody may.
-pub fn slack_allowed_users(owner: &str) -> Vec<String> {
-    allowed_users_with(
-        crate::hub_env::var("SLACK_ALLOWED_USERS").ok().as_deref(),
+/// A yes/no setting: `Some(true)` for 1/true/yes/on, `Some(false)` for 0/false/no/off, `None`
+/// when unset or anything else.
+pub fn parse_flag(raw: Option<&str>) -> Option<bool> {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "yes" | "on") => Some(true),
+        Some("0" | "false" | "no" | "off") => Some(false),
+        _ => None,
+    }
+}
+
+/// Who may talk to a Slack bot and order work, and who its owner is. The one rule for Slack
+/// messages, buttons and the supervisor's tools.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SlackAdmission {
+    /// The configured owner; else the first `SLACK_ALLOWED_USERS` entry; else nobody.
+    pub owner: Option<String>,
+    /// `SLACK_ALLOWED_USERS`.
+    pub listed: Vec<String>,
+    /// Everyone in a channel the app is in and everyone who can message it directly.
+    pub everyone: bool,
+}
+
+impl SlackAdmission {
+    /// `owner` is the configured owner (`FERRYX_HUB_SLACK_OWNER` or `ownerSlackId`).
+    /// `SLACK_ALLOW_ALL_USERS` defaults to on; with the flag unset, a non-empty
+    /// `SLACK_ALLOWED_USERS` limits it to those people and the owner, as an explicit off does.
+    pub fn from_settings(
+        owner: Option<&str>,
+        allowed_users: Option<&str>,
+        allow_all_users: Option<&str>,
+    ) -> Self {
+        let listed = slack_allowed_from(allowed_users);
+        let owner = owner
+            .map(str::trim)
+            .filter(|owner| !owner.is_empty())
+            .map(str::to_owned)
+            .or_else(|| listed.first().cloned());
+        let everyone = parse_flag(allow_all_users).unwrap_or(listed.is_empty());
+        Self {
+            owner,
+            listed,
+            everyone,
+        }
+    }
+
+    /// Whether `user` may talk to the bot and order work.
+    pub fn admits(&self, user: &str) -> bool {
+        !user.is_empty()
+            && (self.everyone || self.is_owner(user) || self.listed.iter().any(|id| id == user))
+    }
+
+    /// Whether `user` is the owner: the only person who approves held actions and changes owner
+    /// settings. With no owner known nobody is.
+    pub fn is_owner(&self, user: &str) -> bool {
+        !user.is_empty() && self.owner.as_deref() == Some(user)
+    }
+
+    /// The listed people and the owner, each once.
+    pub fn named(&self) -> Vec<String> {
+        let mut users = self.listed.clone();
+        if let Some(owner) = &self.owner {
+            if !users.contains(owner) {
+                users.push(owner.clone());
+            }
+        }
+        users
+    }
+}
+
+/// The running bot's [`SlackAdmission`], `owner` being its configured owner.
+pub fn slack_admission(owner: Option<&str>) -> SlackAdmission {
+    let var = |name: &str| crate::hub_env::var(name).ok();
+    SlackAdmission::from_settings(
         owner,
+        var("SLACK_ALLOWED_USERS").as_deref(),
+        var("SLACK_ALLOW_ALL_USERS").as_deref(),
     )
 }
 
-fn allowed_users_with(allowed_users: Option<&str>, owner: &str) -> Vec<String> {
-    let mut users = slack_allowed_from(allowed_users);
-    let owner = owner.trim();
-    if !owner.is_empty() && !users.iter().any(|id| id == owner) {
-        users.push(owner.to_owned());
-    }
-    users
-}
+/// What a refusal tells a person when an action needs the owner and no owner is set.
+pub const SLACK_NO_OWNER_HINT: (&str, &str) = (
+    "소유자가 설정되지 않아 아무도 승인할 수 없습니다. FERRYX_HUB_SLACK_OWNER(또는 허브 설정 파일의 ownerSlackId)에 소유자의 Slack 사용자 ID를 넣고 데몬을 다시 시작하세요.",
+    "No owner is set, so nobody can approve this. Set FERRYX_HUB_SLACK_OWNER (or ownerSlackId in the hub config file) to the owner's Slack user id and restart the daemon.",
+);
 
 /// [`secret_home_for`] the active bot.
 pub fn secret_home() -> Option<PathBuf> {
@@ -635,11 +702,40 @@ mod tests {
         assert_eq!(slack_owner_from(Some("  ")), None);
         assert_eq!(slack_owner_from(Some("UA, UB")).as_deref(), Some("UA"));
         assert_eq!(slack_allowed_from(Some("UA,UB UC")), ["UA", "UB", "UC"]);
-        // Nobody is allowed when neither the list nor the owner is set.
-        assert!(allowed_users_with(None, " ").is_empty());
-        assert_eq!(allowed_users_with(None, "UOWNER"), ["UOWNER"]);
-        assert_eq!(allowed_users_with(Some("UA"), "UOWNER"), ["UA", "UOWNER"]);
-        assert_eq!(allowed_users_with(Some("UA"), "UA"), ["UA"]);
+        assert_eq!(SlackAdmission::from_settings(None, None, None).owner, None);
+    }
+
+    #[test]
+    fn slack_admits_everyone_unless_a_list_or_an_explicit_off_limits_it() {
+        // Nothing set: everyone may talk and order work, and nobody is the owner.
+        let open = SlackAdmission::from_settings(None, None, None);
+        assert!(open.admits("USTRANGER"));
+        assert!(!open.is_owner("USTRANGER"));
+        assert!(!open.admits(""));
+        // A list with the flag unset limits it to the list and the owner.
+        let listed = SlackAdmission::from_settings(Some("UOWNER"), Some("UA"), None);
+        assert!(listed.admits("UA") && listed.admits("UOWNER"));
+        assert!(!listed.admits("USTRANGER"));
+        assert_eq!(listed.named(), ["UA", "UOWNER"]);
+        // An explicit off limits it too, also with no list: then only the owner.
+        let off = SlackAdmission::from_settings(Some("UOWNER"), None, Some("off"));
+        assert!(off.admits("UOWNER") && !off.admits("USTRANGER"));
+        // An explicit on with a list admits everyone.
+        let on = SlackAdmission::from_settings(None, Some("UA"), Some("1"));
+        assert!(on.admits("USTRANGER"));
+        // Off with neither list nor owner: nobody.
+        assert!(!SlackAdmission::from_settings(None, None, Some("0")).admits("UA"));
+    }
+
+    #[test]
+    fn the_configured_owner_wins_over_the_first_listed_person() {
+        let admission = SlackAdmission::from_settings(Some("UOWNER"), Some("UFIRST, UOWNER"), None);
+        assert!(admission.is_owner("UOWNER"));
+        assert!(!admission.is_owner("UFIRST"));
+        assert!(admission.admits("UFIRST"));
+        // Without a configured owner the first listed person is the owner.
+        let fallback = SlackAdmission::from_settings(Some(" "), Some("UFIRST, UB"), None);
+        assert!(fallback.is_owner("UFIRST") && !fallback.is_owner("UB"));
     }
 
     #[test]

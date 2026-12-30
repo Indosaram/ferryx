@@ -180,4 +180,28 @@ describe("RemoteWorktreeDeleteSheet for an SSH worktree", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("nothing was closed or deleted");
     expect((screen.getByTestId("delete-worktree-confirm") as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it("says the supervisor's work runs there and never sends the delete", async () => {
+    const send = vi.fn(async (_machineId: string | null, _path: string, init: { method: "GET" | "DELETE"; body?: string }) => (
+      init.method === "GET"
+        ? { status: 200, body: JSON.stringify({ revision: 1, dirtyCount: 0, liveSessionIds: [], supervisorWork: true, branchDeletion: { merged: true } }) }
+        : { status: 200, body: "{}" }
+    ));
+    render(
+      <RemoteWorktreeDeleteSheet
+        target={TARGET}
+        send={send}
+        retireCapable={true}
+        onClose={vi.fn()}
+        onDeleted={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByTestId("delete-worktree-supervisor-work")).toBeInTheDocument();
+    const confirm = screen.getByTestId("delete-worktree-confirm") as HTMLButtonElement;
+    await waitFor(() => expect(send).toHaveBeenCalled());
+    expect(confirm.disabled).toBe(true);
+    fireEvent.click(confirm);
+    expect(send.mock.calls.some(([, , init]) => init.method === "DELETE")).toBe(false);
+  });
 });

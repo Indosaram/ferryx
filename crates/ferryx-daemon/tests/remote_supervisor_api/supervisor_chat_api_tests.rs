@@ -6,7 +6,6 @@ use super::*;
 use serde_json::json;
 use std::net::SocketAddr;
 use std::sync::Mutex;
-use tokio::sync::Notify;
 
 const LIMIT: Duration = Duration::from_secs(10);
 
@@ -54,7 +53,7 @@ struct Gateway {
 }
 
 impl Gateway {
-    async fn start(dispatch: Arc<dyn DeviceDispatch>, turn_wait: Duration) -> Self {
+    async fn start(dispatch: Arc<dyn DeviceDispatch>) -> Self {
         let root = tempfile::tempdir().expect("tempdir");
         let daemon = crate::daemon::server::DaemonServer::new_with_paths(
             Some(root.path().join("data/config")),
@@ -67,7 +66,7 @@ impl Gateway {
         let router = create_remote_router(daemon.remote_state().clone());
         let mut tasks = tokio::task::JoinSet::new();
         tasks.spawn(async move { axum::serve(listener, router).await.expect("serve") });
-        dispatch_for_test(Some((dispatch, turn_wait)));
+        dispatch_for_test(Some(dispatch));
         Self {
             _root: root,
             daemon,
@@ -161,11 +160,6 @@ fn client() -> reqwest::Client {
 }
 
 const THREADS: &str = "/api/v1/supervisor/chat/threads";
-const TURNS: &str = "/api/v1/supervisor/chat/threads/thr-1/turns";
-
-fn turn(request_id: &str) -> serde_json::Value {
-    json!({ "prompt": "status?", "requestId": request_id })
-}
 
 fn assert_standby(route: &str, status: u16, body: &serde_json::Value) {
     assert_eq!(status, 409, "{route}: {body}");
@@ -187,15 +181,8 @@ fn assert_standby(route: &str, status: u16, body: &serde_json::Value) {
 /// Every route reaches the dispatcher with exactly its op and fields; none is a harness write.
 #[tokio::test]
 async fn every_route_maps_to_its_op() {
-    let recorder = Recorder::new(|op| match op {
-        ChatOp::SendTurn { input, .. } => Ok(json!({
-            "status": "completed",
-            "requestId": input.request_id,
-            "replayed": false,
-        })),
-        _ => Ok(json!({ "answered": op.name() })),
-    });
-    let gateway = Gateway::start(recorder.clone(), LIMIT).await;
+    let recorder = Recorder::echo();
+    let gateway = Gateway::start(recorder.clone()).await;
     let token = gateway.owner_token();
     let get = reqwest::Method::GET;
     let post = reqwest::Method::POST;
@@ -238,12 +225,6 @@ async fn every_route_maps_to_its_op() {
             json!({"op": "threadEvents", "threadId": "thr-1", "sinceRevision": 7, "limit": 3}),
         ),
         (
-            post.clone(),
-            TURNS.into(),
-            Some(turn("req-1")),
-            json!({"op": "sendTurn", "threadId": "thr-1"}),
-        ),
-        (
             get.clone(),
             "/api/v1/supervisor/harnesses".into(),
             None,
@@ -279,18 +260,6 @@ async fn every_route_maps_to_its_op() {
             None,
             json!({"op": "forgetMemory", "memoryId": "mem-1"}),
         ),
-        (
-            get.clone(),
-            "/api/v1/supervisor/chat/outbox".into(),
-            None,
-            json!({"op": "outboxList"}),
-        ),
-        (
-            delete.clone(),
-            "/api/v1/supervisor/chat/outbox/req-9".into(),
-            None,
-            json!({"op": "outboxDiscard", "requestId": "req-9"}),
-        ),
     ];
 
     for (method, path, body, _) in &routes {
@@ -302,17 +271,7 @@ async fn every_route_maps_to_its_op() {
     let ops = recorder.ops();
     assert_eq!(ops.len(), routes.len(), "{ops:?}");
     for ((method, path, _, expected), op) in routes.iter().zip(&ops) {
-        if expected["op"] == "sendTurn" {
-            assert_eq!(op["op"], "sendTurn");
-            assert_eq!(op["threadId"], "thr-1");
-            assert_eq!(op["input"]["prompt"], "status?");
-            assert_eq!(
-                op["input"]["requestId"], "req-1",
-                "the route never mints its own id"
-            );
-        } else {
-            assert_eq!(op, expected, "{method} {path}");
-        }
+        assert_eq!(op, expected, "{method} {path}");
         assert!(
             !matches!(op["op"].as_str(), Some("upsertHarness" | "deleteHarness")),
             "{method} {path} wrote a harness"
@@ -326,7 +285,7 @@ async fn every_route_maps_to_its_op() {
 #[tokio::test]
 async fn a_standby_refuses_holder_routes_naming_the_holder() {
     let recorder = Recorder::echo();
-    let gateway = Gateway::start(recorder.clone(), LIMIT).await;
+    let gateway = Gateway::start(recorder.clone()).await;
     let token = gateway.owner_token();
     crate::hub_runtime::stand_by_for_test(Some(("mach-b", "Laptop B")));
 
@@ -349,11 +308,11 @@ async fn a_standby_refuses_holder_routes_naming_the_holder() {
     gateway.stop().await;
 }
 
-/// On a standby memory and the outbox are answered by this daemon, never refused.
+/// On a standby memory is answered by this daemon, never refused.
 #[tokio::test]
-async fn a_standby_serves_memory_and_the_outbox_locally() {
+async fn a_standby_serves_memory_locally() {
     let recorder = Recorder::echo();
-    let gateway = Gateway::start(recorder.clone(), LIMIT).await;
+    let gateway = Gateway::start(recorder.clone()).await;
     let token = gateway.owner_token();
     crate::hub_runtime::stand_by_for_test(Some(("mach-b", "Laptop B")));
 
@@ -369,10 +328,6 @@ async fn a_standby_serves_memory_and_the_outbox_locally() {
         gateway
             .delete("/api/v1/supervisor/memories/mem-1", &token)
             .await,
-        gateway.get("/api/v1/supervisor/chat/outbox", &token).await,
-        gateway
-            .delete("/api/v1/supervisor/chat/outbox/req-1", &token)
-            .await,
     ];
     for (status, body) in &answers {
         assert_eq!(*status, 200, "{body}");
@@ -382,114 +337,7 @@ async fn a_standby_serves_memory_and_the_outbox_locally() {
         .iter()
         .map(|op| op["op"].as_str().unwrap_or_default().to_owned())
         .collect();
-    assert_eq!(
-        names,
-        [
-            "queryMemories",
-            "putMemory",
-            "forgetMemory",
-            "outboxList",
-            "outboxDiscard"
-        ]
-    );
-    gateway.stop().await;
-}
-
-/// On a standby a send goes to the dispatcher (forward or queue); a queued send is 202.
-#[tokio::test]
-async fn a_standby_send_is_accepted_202_when_queued() {
-    let recorder = Recorder::new(|op| {
-        Ok(serde_json::to_value(DeferredTurn::Queued {
-            request_id: op.request_id().unwrap_or_default().to_owned(),
-            holder_machine_id: Some("mach-b".into()),
-            reason: "holder unreachable".into(),
-        })
-        .unwrap())
-    });
-    let gateway = Gateway::start(recorder.clone(), LIMIT).await;
-    let token = gateway.owner_token();
-    crate::hub_runtime::stand_by_for_test(Some(("mach-b", "Laptop B")));
-
-    let (status, body) = gateway.post(TURNS, &token, turn("req-q")).await;
-    assert_eq!(status, 202, "{body}");
-    assert_eq!(body["status"], "queued");
-    assert_eq!(body["requestId"], "req-q");
-    assert_eq!(recorder.ops().len(), 1);
-    gateway.stop().await;
-}
-
-/// A send without a `requestId` is 400 and runs nothing.
-#[tokio::test]
-async fn a_send_without_a_request_id_is_refused() {
-    let recorder = Recorder::echo();
-    let gateway = Gateway::start(recorder.clone(), LIMIT).await;
-    let token = gateway.owner_token();
-
-    for body in [
-        json!({"prompt": "hi"}),
-        json!({"prompt": "hi", "requestId": "  "}),
-        json!({"requestId": "req-1"}),
-    ] {
-        let (status, answer) = gateway.post(TURNS, &token, body.clone()).await;
-        assert_eq!(status, 400, "{body}: {answer}");
-        assert_eq!(answer["error"]["code"], "INVALID_REQUEST", "{body}");
-    }
-    assert!(recorder.ops().is_empty());
-    gateway.stop().await;
-}
-
-/// A send still running after the bounded wait is `202 {status: "running", requestId}`, and the
-/// turn finishes once anyway; a resend of the same `requestId` carries that id unchanged, and
-/// the holder's replay answer comes back as is.
-#[tokio::test]
-async fn a_long_send_answers_running_and_finishes_once() {
-    struct Slow {
-        release: Notify,
-        finished: Notify,
-        runs: Mutex<Vec<String>>,
-    }
-    #[async_trait::async_trait]
-    impl DeviceDispatch for Slow {
-        async fn run(&self, op: ChatOp) -> Result<serde_json::Value, RequestFailure> {
-            let request_id = op.request_id().unwrap_or_default().to_owned();
-            let first = {
-                let mut runs = self.runs.lock().unwrap();
-                runs.push(request_id.clone());
-                runs.len() == 1
-            };
-            if !first {
-                return Ok(
-                    json!({"status": "completed", "requestId": request_id, "replayed": true}),
-                );
-            }
-            self.release.notified().await;
-            self.finished.notify_one();
-            Ok(json!({"status": "completed", "requestId": request_id, "replayed": false}))
-        }
-    }
-    let slow = Arc::new(Slow {
-        release: Notify::new(),
-        finished: Notify::new(),
-        runs: Mutex::new(Vec::new()),
-    });
-    let gateway = Gateway::start(slow.clone(), Duration::ZERO).await;
-    let token = gateway.owner_token();
-
-    let (status, body) = gateway.post(TURNS, &token, turn("req-long")).await;
-    assert_eq!(status, 202, "{body}");
-    assert_eq!(body, json!({"status": "running", "requestId": "req-long"}));
-
-    let finished = slow.finished.notified();
-    slow.release.notify_one();
-    tokio::time::timeout(LIMIT, finished)
-        .await
-        .expect("the turn outlives the request and finishes");
-
-    dispatch_for_test(Some((slow.clone() as Arc<dyn DeviceDispatch>, LIMIT)));
-    let (status, body) = gateway.post(TURNS, &token, turn("req-long")).await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["replayed"], true);
-    assert_eq!(*slow.runs.lock().unwrap(), ["req-long", "req-long"]);
+    assert_eq!(names, ["queryMemories", "putMemory", "forgetMemory"]);
     gateway.stop().await;
 }
 
@@ -498,7 +346,7 @@ async fn a_long_send_answers_running_and_finishes_once() {
 #[tokio::test]
 async fn no_route_writes_a_harness() {
     let recorder = Recorder::echo();
-    let gateway = Gateway::start(recorder.clone(), LIMIT).await;
+    let gateway = Gateway::start(recorder.clone()).await;
     let token = gateway.owner_token();
     let attempts = [
         (
@@ -538,12 +386,12 @@ async fn no_route_writes_a_harness() {
     gateway.stop().await;
 }
 
-/// A view-only device reads but cannot send, create, write or forget memory, or discard; a
+/// A view-only device reads but cannot create, write or forget memory; a
 /// mirror device and a device outside agent control cannot even read.
 #[tokio::test]
 async fn a_view_only_device_reads_but_cannot_mutate() {
     let recorder = Recorder::echo();
-    let gateway = Gateway::start(recorder.clone(), LIMIT).await;
+    let gateway = Gateway::start(recorder.clone()).await;
     let token = gateway.owner_token();
     let device = gateway
         .state()
@@ -555,17 +403,12 @@ async fn a_view_only_device_reads_but_cannot_mutate() {
         .auth_manager
         .force_device_permission(&device.id, DevicePermission::View);
 
-    for path in [
-        THREADS,
-        "/api/v1/supervisor/memories",
-        "/api/v1/supervisor/chat/outbox",
-    ] {
+    for path in [THREADS, "/api/v1/supervisor/memories"] {
         let (status, body) = gateway.get(path, &token).await;
         assert_eq!(status, 200, "a view-only device reads {path}: {body}");
     }
     let reads = recorder.ops().len();
     let refused = [
-        gateway.post(TURNS, &token, turn("req-v")).await,
         gateway.post(THREADS, &token, json!({"title": "t"})).await,
         gateway
             .post(&format!("{THREADS}/thr-1/children"), &token, json!({}))
@@ -579,9 +422,6 @@ async fn a_view_only_device_reads_but_cannot_mutate() {
             .await,
         gateway
             .delete("/api/v1/supervisor/memories/mem-1", &token)
-            .await,
-        gateway
-            .delete("/api/v1/supervisor/chat/outbox/req-1", &token)
             .await,
     ];
     for (status, body) in &refused {
@@ -608,7 +448,7 @@ async fn a_view_only_device_reads_but_cannot_mutate() {
 #[tokio::test]
 async fn a_malformed_request_is_400_and_runs_nothing() {
     let recorder = Recorder::echo();
-    let gateway = Gateway::start(recorder.clone(), LIMIT).await;
+    let gateway = Gateway::start(recorder.clone()).await;
     let token = gateway.owner_token();
 
     let (status, body) = gateway
@@ -627,18 +467,8 @@ async fn a_malformed_request_is_400_and_runs_nothing() {
     gateway.stop().await;
 }
 
-/// The bounded wait ends well inside the budget older relays give a forwarded send.
-#[test]
-fn the_turn_wait_ends_inside_the_budget_of_older_relays() {
-    let relay_budget =
-        Duration::from_millis(crate::remote::reference_chat::input::REFERENCE_SUBMIT_DEADLINE_MS)
-            + Duration::from_secs(15);
-    assert!(TURN_WAIT + Duration::from_secs(15) < relay_budget);
-    assert!(TURN_WAIT < Duration::from_secs(600));
-}
-
 #[tokio::test]
-async fn supervisor_chat_routes_enforce_hosted_bot_and_never_touch_dispatcher_or_outbox() {
+async fn supervisor_chat_routes_enforce_hosted_bot_and_never_touch_the_dispatcher() {
     let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
     let work = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
     let ops = ferryx_hub::supervisor_home::SupervisorId::parse("ops").unwrap();
@@ -656,7 +486,7 @@ async fn supervisor_chat_routes_enforce_hosted_bot_and_never_touch_dispatcher_or
     );
 
     let recorder = Recorder::echo();
-    let gateway = Gateway::start(recorder.clone(), LIMIT).await;
+    let gateway = Gateway::start(recorder.clone()).await;
     let token = gateway.owner_token();
 
     for path in [
@@ -665,7 +495,6 @@ async fn supervisor_chat_routes_enforce_hosted_bot_and_never_touch_dispatcher_or
         "/api/v1/supervisor/chat/threads/thr-1/events?sinceRevision=0&supervisorId=ops",
         "/api/v1/supervisor/runtime-stamps?supervisorId=ops",
         "/api/v1/supervisor/memories?supervisorId=ops",
-        "/api/v1/supervisor/chat/outbox?supervisorId=default",
     ] {
         let (status, body) = gateway.get(path, &token).await;
         assert_eq!(status, 409, "{path}: {body}");
@@ -682,10 +511,6 @@ async fn supervisor_chat_routes_enforce_hosted_bot_and_never_touch_dispatcher_or
 
     for (path, payload) in [
         (THREADS, json!({"title": "t", "supervisorId": "ops"})),
-        (
-            TURNS,
-            json!({"prompt": "hi", "requestId": "req-ops", "supervisorId": "ops"}),
-        ),
         (
             "/api/v1/supervisor/memories",
             json!({"scope": "global", "content": "note", "supervisorId": "default"}),
@@ -711,7 +536,7 @@ async fn supervisor_chat_routes_enforce_hosted_bot_and_never_touch_dispatcher_or
 
     assert!(
         recorder.ops().is_empty(),
-        "foreign supervisorId must never reach dispatcher/outbox: {:?}",
+        "foreign supervisorId must never reach the dispatcher: {:?}",
         recorder.ops()
     );
 
@@ -727,49 +552,4 @@ async fn supervisor_chat_routes_enforce_hosted_bot_and_never_touch_dispatcher_or
     crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(&ops, None);
     crate::hub_runtime::set_hosted_state_for_test(prev);
     gateway.stop().await;
-}
-
-#[tokio::test]
-async fn a_spawned_send_keeps_the_bot_its_request_was_admitted_for() {
-    use crate::hub_runtime::{AbsentBot, HostedBot, SUPERVISOR_NOT_HOSTED};
-
-    /// Re-admits with no id, as `chat_dispatch::handle` does, after a switch.
-    struct SwitchThenAdmit;
-    #[async_trait::async_trait]
-    impl DeviceDispatch for SwitchThenAdmit {
-        async fn run(&self, _op: ChatOp) -> Result<serde_json::Value, RequestFailure> {
-            crate::hub_runtime::set_hosted_state(HostedBot::Bot(
-                ferryx_hub::supervisor_home::SupervisorId::parse("ops").unwrap(),
-            ));
-            crate::hub_runtime::require_hosted_bot_async(None, None, AbsentBot::Hosted).await?;
-            Ok(json!({ "reachedTheNewBot": true }))
-        }
-    }
-    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
-    let prev = crate::hub_runtime::set_hosted_state_for_test(Some(HostedBot::Bot(
-        ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap(),
-    )));
-
-    let response = crate::hub_runtime::with_admission(async {
-        crate::hub_runtime::require_hosted_bot_async(None, Some("work"), AbsentBot::Hosted)
-            .await
-            .expect("admitted");
-        send_turn(
-            Arc::new(SwitchThenAdmit),
-            ChatOp::QueryMemories {
-                query: Default::default(),
-            },
-            Duration::from_secs(5),
-        )
-        .await
-    })
-    .await;
-
-    assert_eq!(response.status().as_u16(), 409);
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(body["error"]["code"], SUPERVISOR_NOT_HOSTED);
-    crate::hub_runtime::set_hosted_state_for_test(prev);
 }

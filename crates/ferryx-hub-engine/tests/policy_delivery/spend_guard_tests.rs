@@ -169,6 +169,35 @@ async fn a_failed_run_says_whether_it_met_a_limit() {
     }
 }
 
+/// A fence an earlier build raised under the agent host's harness id still holds the pane agent
+/// that id now runs as (a resume lifts it by its computer and count, whatever its key).
+#[tokio::test]
+async fn a_fence_on_an_earlier_harness_id_holds_its_pane_agent() {
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
+    sqlx::query(
+        "INSERT INTO spend_guard_sessions(session_key, fenced, reason, updated_at_ms)
+         VALUES('harness:claude-acp', 1, 'overage', 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let held = hold(&pool, "claude", None).await.unwrap();
+    assert!(held.is_some_and(|why| why.contains("fenced")));
+    assert!(hold(&pool, "codex", None).await.unwrap().is_none());
+    // A new fence is kept under the agent, so both ids read it.
+    assert_eq!(harness_session("claude-acp"), harness_session("claude"));
+    // `codex-app` is the earlier agent host's id of the codex agent (profiles.json paneAgents);
+    // no build ever ran a `codex-acp` harness.
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
+    assert!(
+        observe_failure(&pool, "codex-app", None, "extra usage billing is active")
+            .await
+            .unwrap()
+    );
+    assert!(hold(&pool, "codex", None).await.unwrap().is_some());
+    assert!(hold(&pool, "codex-app", None).await.unwrap().is_some());
+}
+
 /// Only repeated offers fence a harness: neither one question with such words nor any number
 /// of requests to run something does.
 #[tokio::test]
@@ -599,44 +628,6 @@ async fn ask_check(
         .unwrap();
 }
 
-/// The grading of a task is repeated by itself: the line names the task and is true only while
-/// the grading waits. Nothing is kept as missed.
-#[tokio::test]
-async fn a_held_grading_waits_with_its_task() {
-    use ferryx_hub_engine::judge::Purpose;
-    let pool = ferryx_hub_core::storage::memory().await.unwrap();
-    let goal = pinned_goal(&pool, "provider/large").await;
-    let cause = ferryx_hub_engine::usage::CallCause::new("wake:turn_settled").goal(&goal, None);
-    let held = |why| ask_check(&pool, cause.clone(), Purpose::GapAssess, why);
-    for over in [
-        None,
-        Some("UPDATE supervisor_goals SET verify_judge_retry_at_ms = NULL"),
-        Some("UPDATE supervisor_goals SET run_state = 'running'"),
-    ] {
-        sqlx::raw_sql(
-            "UPDATE supervisor_goals SET run_state = 'verifying';
-             UPDATE supervisor_goals SET verify_judge_retry_at_ms = 1",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        held(Some("over the limit")).await;
-        let waiting = waiting_here(&pool).await;
-        assert_eq!(waiting.len(), 1, "{waiting:?}");
-        assert!(waiting[0].0.starts_with(&format!("wait:goal:{goal}:")));
-        assert!(waiting[0].1.contains("ledger"), "{waiting:?}");
-        assert!(waiting[0].1.contains("over the limit"), "{waiting:?}");
-        assert!(waiting_notices(&pool).await.unwrap().is_empty());
-        match over {
-            None => held(None).await,
-            Some(over) => {
-                sqlx::raw_sql(over).execute(&pool).await.unwrap();
-            }
-        }
-        assert!(waiting_here(&pool).await.is_empty(), "{over:?}");
-    }
-}
-
 /// A check that nobody repeats is an event even when it was asked for a task. The owner's own
 /// question is answered with the error.
 #[tokio::test]
@@ -969,7 +960,7 @@ async fn a_later_check_that_succeeds_lifts_the_quota_block_of_its_lane() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let goal = pinned_goal(&pool, "provider/large").await;
     set_pinned_model(&pool, "ledger", None).await.unwrap();
-    let (core, _, _data) = ferryx_hub_engine::supervisor::fake_core_host::core(&pool).await;
+    let (core, _, _data) = ferryx_hub_engine::supervisor::fake_one_shot::core(&pool).await;
     let check = async |cause: CallCause, prompt: &str| {
         let asked = core.decide(prompt, std::time::Duration::from_secs(30));
         ferryx_hub_engine::usage::with_cause(cause, asked)
@@ -1076,6 +1067,32 @@ fn free_text_spend_offers_are_recognized() {
     assert!(text_offers_spend("please Enable overage billing now"));
     assert!(text_offers_spend("buy credit to continue"));
     assert!(!text_offers_spend("the model answered with a summary"));
+}
+
+/// m2: a buying verb and the word "credit" offer a purchase only with money or what the credits
+/// pay for in the same sentence; "top up" is a phrase. On the old rule "add" and "credit" alone
+/// were a purchase, so a README question stopped the worker that asked it.
+#[test]
+fn only_an_offer_of_paid_credits_is_a_purchase() {
+    for words in [
+        "Extra usage is exhausted. Buy $20 of usage credits now?",
+        "Add $10 credit to your account?",
+        "Top up your balance to keep working?",
+        "Purchase 500 API credits?",
+    ] {
+        assert_eq!(
+            classify(&offer("d-2", words)),
+            Some(Refusal::CreditPurchase),
+            "{words}"
+        );
+    }
+    for words in [
+        "Should I add a Credits section to the README?",
+        "Add credits to the footer of the page?",
+        "Which credit card form should I add a field to?",
+    ] {
+        assert_eq!(classify(&offer("d-3", words)), None, "{words}");
+    }
 }
 
 #[test]

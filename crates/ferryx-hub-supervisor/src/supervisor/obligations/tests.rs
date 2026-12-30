@@ -144,8 +144,7 @@ async fn a_refused_holding_line_is_dropped_and_the_next_slot_still_runs() {
 #[tokio::test]
 async fn a_queued_message_behind_a_running_turn_still_gets_its_60s_line() {
     let pool = memory_pool_long_timeout().await;
-    let key = "slack|C_OBL_QUEUED|T_OBL_QUEUED";
-    let lock = crate::chat::owner_turn::session_lock(key);
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
     let holding_turn = lock.lock().await;
     // The queued message opens its obligation before it waits on the lock, exactly as
     // `try_handle` does.
@@ -168,7 +167,7 @@ async fn a_queued_message_behind_a_running_turn_still_gets_its_60s_line() {
     }
     assert_eq!(
         recorder.last_text.lock().unwrap().as_deref(),
-        Some("메시지 받았어요. 앞의 대화를 마치는 대로 바로 답할게요."),
+        Some("메시지 받았어요. 답을 준비하는 대로 바로 보낼게요."),
         "the queued message's own holding line"
     );
     assert!(
@@ -205,10 +204,7 @@ async fn an_app_message_gets_its_60s_line_in_the_app_transcript() {
     .unwrap();
     let (role, text) = row.expect("a holding line in the app transcript");
     assert_eq!(role, "supervisor");
-    assert_eq!(
-        text,
-        "메시지 받았어요. 앞의 대화를 마치는 대로 바로 답할게요."
-    );
+    assert_eq!(text, "메시지 받았어요. 답을 준비하는 대로 바로 보낼게요.");
     task.abort();
 }
 
@@ -647,58 +643,6 @@ async fn a_thread_gets_at_most_one_progress_line_per_15_minutes() {
     assert_eq!(
         due, from_thread,
         "the second request waits for the thread's slot"
-    );
-}
-
-async fn unanswered(
-    pool: &SqlitePool,
-    conversation: &str,
-    source: &str,
-    minutes_ago: i64,
-    text: &str,
-) -> i64 {
-    let id = open_owner_request(
-        pool,
-        &OwnerRequest {
-            adapter: "telegram",
-            conversation_id: conversation,
-            source_message_id: source,
-            channel_id: Some("42"),
-            thread_id: None,
-            text,
-            resume: None,
-        },
-    )
-    .await
-    .unwrap();
-    let at = (Utc::now() - chrono::Duration::minutes(minutes_ago)).to_rfc3339();
-    sqlx::query("UPDATE owner_answer_obligations SET admitted_at = ? WHERE id = ?")
-        .bind(at)
-        .bind(id)
-        .execute(pool)
-        .await
-        .unwrap();
-    OpenRequest::hold(pool, "telegram", source)
-        .settle(None, TurnEnd::Nothing)
-        .await;
-    id
-}
-
-/// Only the 200 newest obligations are reported, so a backlog never dredges up old work.
-#[tokio::test]
-async fn only_the_200_newest_obligations_count() {
-    let pool = memory_pool_long_timeout().await;
-    unanswered(&pool, "telegram:42", "telegram:42:oldest", 20, "the oldest").await;
-    for n in 0..KEEP_NEWEST {
-        open_obligation(&pool, "slack", "C1", &format!("C1/{n}"), Some("C1"), None)
-            .await
-            .unwrap();
-    }
-    assert!(
-        take_continuation(&pool, "telegram", "telegram:42", None, Utc::now())
-            .await
-            .unwrap()
-            .is_none()
     );
 }
 

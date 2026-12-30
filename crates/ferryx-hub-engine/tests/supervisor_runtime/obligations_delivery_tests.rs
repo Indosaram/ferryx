@@ -217,159 +217,6 @@ async fn a_request_past_its_window_is_given_up_aloud() {
     assert!(texts[0].contains("다시 보내 주세요"), "{texts:?}");
 }
 
-async fn unanswered(
-    pool: &SqlitePool,
-    conversation: &str,
-    source: &str,
-    minutes_ago: i64,
-    text: &str,
-) -> i64 {
-    let id = open_owner_request(
-        pool,
-        &OwnerRequest {
-            adapter: "telegram",
-            conversation_id: conversation,
-            source_message_id: source,
-            channel_id: Some("42"),
-            thread_id: None,
-            text,
-            resume: None,
-        },
-    )
-    .await
-    .unwrap();
-    let at = (Utc::now() - chrono::Duration::minutes(minutes_ago)).to_rfc3339();
-    sqlx::query("UPDATE owner_answer_obligations SET admitted_at = ? WHERE id = ?")
-        .bind(at)
-        .bind(id)
-        .execute(pool)
-        .await
-        .unwrap();
-    OpenRequest::hold(pool, "telegram", source)
-        .settle(None, TurnEnd::Nothing)
-        .await;
-    id
-}
-
-/// Cataly rule 35: at most 5 requests in the notice and how many more, at most 3 continuations
-/// per request, requests older than 30 minutes dropped, and only the 200 newest counted.
-#[tokio::test]
-async fn the_lead_continues_with_open_requests_under_catalys_limits() {
-    let pool = memory_pool_long_timeout().await;
-    for n in 0..7 {
-        unanswered(
-            &pool,
-            "telegram:42",
-            &format!("telegram:42:{n}"),
-            7 - n,
-            &format!("request {n}"),
-        )
-        .await;
-    }
-    // Too old, still waiting for its own turn, stopped by the owner, or possibly delivered:
-    // none of them is listed.
-    unanswered(&pool, "telegram:42", "telegram:42:old", 31, "old request").await;
-    open_obligation(
-        &pool,
-        "telegram",
-        "telegram:42",
-        "telegram:42:queued",
-        Some("42"),
-        None,
-    )
-    .await
-    .unwrap();
-    let stopped = unanswered(&pool, "telegram:42", "telegram:42:stopped", 1, "stopped").await;
-    sqlx::query("UPDATE owner_answer_obligations SET turn_status = ? WHERE id = ?")
-        .bind(STOPPED)
-        .bind(stopped)
-        .execute(&pool)
-        .await
-        .unwrap();
-    unanswered(&pool, "telegram:42", "telegram:42:doubt", 1, "in doubt").await;
-    OpenRequest::hold(&pool, "telegram", "telegram:42:doubt")
-        .settle(
-            Some(&ferryx_hub_engine::chat::telegram::Telegram::session("42")),
-            TurnEnd::Answer("maybe"),
-        )
-        .await;
-    sqlx::query("UPDATE chat_outbox SET send_uncertain_at = created_at")
-        .execute(&pool)
-        .await
-        .unwrap();
-    // Another conversation's request is its own lead's.
-    unanswered(&pool, "telegram:43", "telegram:43:1", 1, "elsewhere").await;
-
-    let now = Utc::now();
-    let first = take_continuation(&pool, "telegram", "telegram:42", None, now)
-        .await
-        .unwrap()
-        .expect("a continuation");
-    assert_eq!(first.requests.len(), 7);
-    let listed: Vec<&str> = first
-        .notice
-        .lines()
-        .filter(|line| line.starts_with("- "))
-        .collect();
-    assert_eq!(listed.len(), NOTICE_LIMIT, "{}", first.notice);
-    assert!(
-        listed[0].contains("\"request 6\""),
-        "newest first: {}",
-        first.notice
-    );
-    assert!(first.notice.ends_with("(+2 more)"), "{}", first.notice);
-    for excluded in ["old request", "stopped", "in doubt", "elsewhere", "queued"] {
-        assert!(
-            !first.notice.contains(excluded),
-            "{excluded}: {}",
-            first.notice
-        );
-    }
-    // Two more continuations, then each request has had its three.
-    assert!(
-        take_continuation(&pool, "telegram", "telegram:42", None, now)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        take_continuation(&pool, "telegram", "telegram:42", None, now)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        take_continuation(&pool, "telegram", "telegram:42", None, now)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    // A delivered continuation answers every request it listed.
-    let pool = memory_pool_long_timeout().await;
-    unanswered(&pool, "telegram:42", "telegram:42:a", 1, "a").await;
-    let continuation = take_continuation(&pool, "telegram", "telegram:42", None, Utc::now())
-        .await
-        .unwrap()
-        .unwrap();
-    let session = ferryx_hub_engine::chat::telegram::Telegram::session("42");
-    continuation
-        .settle(&pool, &session, TurnEnd::Answer("here"))
-        .await;
-    sqlx::query("UPDATE chat_outbox SET delivered_at = created_at")
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert!(
-        take_continuation(&pool, "telegram", "telegram:42", None, Utc::now())
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let answered: Option<String> = sqlx::query_scalar("SELECT answered_at FROM owner_answer_obligations WHERE source_message_id = 'telegram:42:a'")
-        .fetch_one(&pool).await.unwrap();
-    assert!(answered.is_some());
-}
-
 /// Two hubs in one process store the same source id: a turn of one holds back no request of the
 /// other.
 #[tokio::test]
@@ -396,6 +243,7 @@ async fn telegram_request(pool: &SqlitePool, chat: &str, message_id: i64, text: 
             owner_authored: true,
             files: Vec::new(),
             reply_to: None,
+            replied: None,
             bot: String::new(),
         },
     ));
@@ -542,6 +390,7 @@ async fn a_slack_request_waits_for_the_slack_turns_without_an_attempt() {
         assert!(commands.await.unwrap().is_empty());
         assert_eq!(stored().await, before);
         install(SlackTurnConfig {
+            owner: None,
             allowed_users: Vec::new(),
             free_channels: Vec::new(),
             allowed_channels: Vec::new(),
@@ -670,6 +519,7 @@ async fn an_answer_left_without_work_is_open_again_when_its_message_ends() {
                         owner_authored: true,
                         files: Vec::new(),
                         reply_to: None,
+                        replied: None,
                         bot: String::new(),
                     },
                 ))),

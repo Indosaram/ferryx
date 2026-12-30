@@ -25,7 +25,6 @@ pub async fn ensure_open() {
 }
 
 /// [`ensure_open`] for `hub start`: a failed open is retried at once.
-#[cfg(unix)]
 pub async fn ensure_open_now() {
     ensure_open_with(true, open_hub).await;
 }
@@ -70,7 +69,6 @@ pub fn note_open(opened: Result<(), String>) -> Result<(), String> {
 /// publisher end, running cron jobs are ended and recorded, and the database closes, so only the control listener stays. The hub stays
 /// open under FERRYX_HUB=on, while a generation runs (a start won the race), and on a machine
 /// that may follow another holder (see [`follows_holder`]).
-#[cfg(unix)]
 pub async fn park() {
     if std::env::var("FERRYX_HUB").ok().as_deref() == Some("on") {
         return;
@@ -342,6 +340,11 @@ impl GenerationEffects for DaemonEffects {
     }
 
     async fn spawn(&self, launch: &HubLaunch) -> Generation {
+        // Every pane guard this generation arms or renews (role panes, kept workers, the first
+        // drain) asks the control socket, so it listens before anything starts (E2E-9).
+        if !control_ready(CONTROL_BIND_BOUND).await {
+            tracing::warn!(gap = ?ferryx_hub::supervisor::command_guard::gap(), "the hub control socket is not listening; panes started now are refused their guard");
+        }
         spawn_generation(launch, ferryx_hub::supervisor::SupervisorRuntime::new()).await
     }
 
@@ -379,7 +382,11 @@ impl GenerationEffects for DaemonEffects {
 
     async fn start_cron(&self, launch: &HubLaunch) {
         install_pinning().await;
-        start_cron(launch.hub.pool.clone());
+        // Job panes are guarded through the control socket too.
+        if !control_ready(CONTROL_BIND_BOUND).await {
+            tracing::warn!(gap = ?ferryx_hub::supervisor::command_guard::gap(), "the hub control socket is not listening; job panes started now are refused their guard");
+        }
+        start_cron(launch.hub.pool.clone(), &launch.bridge);
     }
 }
 
@@ -500,7 +507,8 @@ pub async fn stand_down(running: &tokio::sync::Mutex<Option<Generation>>) -> boo
     true
 }
 
-/// [`stand_down`], then the final checkpoint and only then the lease release.
+/// [`stand_down`] with the supervisor's panes stopped, then the final checkpoint and only then the
+/// lease release. A pane that would not stop keeps the lease, as an unpublished checkpoint does.
 pub async fn stand_down_then_release<P, PF, R, RF>(
     running: &tokio::sync::Mutex<Option<Generation>>,
     publish: P,
@@ -512,22 +520,36 @@ where
     R: FnOnce() -> RF,
     RF: std::future::Future<Output = bool>,
 {
-    stand_down(running).await;
-    crate::supervisor_checkpoint::publish_then_release(publish, release).await
+    // Another computer may take the supervisor after the release: its panes stop here first.
+    let handed = super::supervisor_move::stand_down_handing_on(running).await;
+    if !handed.unstopped.is_empty() {
+        super::supervisor_move::resume_role_spawns();
+        return crate::supervisor_checkpoint::CleanStop::NotPublished {
+            error: super::supervisor_move::panes_running(&handed.unstopped).message,
+        };
+    }
+    let stopped = crate::supervisor_checkpoint::publish_then_release(publish, release).await;
+    if !matches!(
+        stopped,
+        crate::supervisor_checkpoint::CleanStop::Released { .. }
+    ) {
+        super::supervisor_move::resume_role_spawns();
+    }
+    stopped
 }
 
-/// Whether the hosted bot's hub acted on a lease this machine was given: it imported what the
-/// lease records and started, or stays stopped.
+/// Which lease fence the hosted bot's hub last acted on (`None` before any promotion or after a
+/// stand-down): it imported what that lease records and started, or stays stopped.
 #[cfg(not(any(test, feature = "test-support")))]
-static LEASE_FOLLOWED: std::sync::LazyLock<Arc<tokio::sync::watch::Sender<bool>>> =
-    std::sync::LazyLock::new(|| Arc::new(tokio::sync::watch::channel(false).0));
+static LEASE_FOLLOWED: std::sync::LazyLock<Arc<tokio::sync::watch::Sender<Option<u64>>>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::watch::channel(None).0));
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
-    static LEASE_FOLLOWED: Arc<tokio::sync::watch::Sender<bool>> =
-        Arc::new(tokio::sync::watch::channel(false).0);
+    static LEASE_FOLLOWED: Arc<tokio::sync::watch::Sender<Option<u64>>> =
+        Arc::new(tokio::sync::watch::channel(None).0);
 }
 
-pub fn lease_followed() -> Arc<tokio::sync::watch::Sender<bool>> {
+pub fn lease_followed() -> Arc<tokio::sync::watch::Sender<Option<u64>>> {
     #[cfg(not(any(test, feature = "test-support")))]
     return Arc::clone(&LEASE_FOLLOWED);
     #[cfg(any(test, feature = "test-support"))]
@@ -548,8 +570,10 @@ pub async fn follow_lease<F, Fut>(
     while wanted.changed().await.is_ok() {
         let run = *wanted.borrow_and_update();
         if run {
+            let fence = super::lease_handle().map_or(0, |handle| handle.current_fence());
             // Only the holder's round frees the tokens the bot no longer uses.
             ferryx_hub::chat_gate::gate().wake();
+            super::supervisor_move::resume_role_spawns();
             let mut slot = running.lock().await;
             if crate::supervisor_checkpoint::shared()
                 .pending_import()
@@ -565,11 +589,19 @@ pub async fn follow_lease<F, Fut>(
                     tracing::info!("supervisor lease held; hub generation started");
                 }
             }
-            lease_followed().send_replace(true);
-        } else if stand_down(&running).await {
-            // It ran past its last checkpoint: a later release must not record that as final.
-            crate::supervisor_checkpoint::shared().forget_published();
-            tracing::info!("supervisor lease lost; hub generation stopped, hub_stopped unchanged");
+            lease_followed().send_replace(Some(fence));
+        } else {
+            lease_followed().send_replace(None);
+            // The holder predicate already refuses this computer's tools and posts; now its
+            // supervisor panes stop, and nothing it did past its last checkpoint counts as final.
+            let handed = super::supervisor_move::stand_down_handing_on(&running).await;
+            if handed.ran {
+                crate::supervisor_checkpoint::shared().forget_published();
+                tracing::info!(
+                    "supervisor lease lost; hub generation stopped, hub_stopped unchanged"
+                );
+            }
+            super::supervisor_move::fence_until_stopped(handed.unstopped);
         }
     }
 }
@@ -782,6 +814,9 @@ pub async fn start_supervisor(state: &RemoteGatewayState, by: &str) -> Result<bo
 /// whether to open the hub. Cron jobs claimed but not started are given back to the successor
 /// before the commit is answered ([`hand_over_cron`]).
 pub fn retire_for_handover() {
+    // A command waiting for the owner ends refused at once: on Windows its wait would keep the
+    // control pipe whose name the successor takes.
+    ferryx_hub::supervisor::command_guard::end_owner_waits();
     // The hub's own tasks first: from then on no scheduler pass claims anything.
     let hub = HUB_TASKS.retire();
     // The lease client is aborted with the other hub tasks, without a release: the handover
@@ -1146,7 +1181,7 @@ async fn close_hosted_hub(server: &Arc<dyn HubDaemonHost>) -> Option<String> {
         None => unreadable_takeover(hosted_bot()).await,
     };
     LEASE_CLIENT.abort_all();
-    lease_followed().send_replace(false);
+    lease_followed().send_replace(None);
     crate::supervisor_checkpoint::shared().reset_for_bot();
     bot_runtime_registry().clear();
     // Neither bot is served until the new one is set below.
@@ -1197,7 +1232,7 @@ pub async fn die_for_test() {
     slot_set(&SUPERVISOR_VIEW, None);
     slot_set(&SUPERVISOR_LAUNCH, None);
     HUB_PUBLISHED.send_replace(false);
-    lease_followed().send_replace(false);
+    lease_followed().send_replace(None);
     crate::supervisor_checkpoint::shared().reset_for_bot();
 }
 
@@ -1362,6 +1397,16 @@ pub async fn start(server: impl IntoHubDaemonHost) -> Result<(), String> {
         if crate::daemon::logging::is_handover_successor() {
             // A predecessor from before 2026.1022.7 keeps its hub through the drain. Stop it over
             // control.sock; its stop persists hub_stopped=1, so the value read above is put back.
+            // Only this daemon's own predecessor is stopped: a hub another daemon instance runs
+            // on this HOME is left running, and this daemon opens none beside it.
+            let predecessor = crate::daemon::logging::handover_predecessor();
+            if let Err(held) =
+                ferryx_hub::lifecycle::control_socket_takeover(&control, predecessor).await
+            {
+                tracing::warn!(path = %control.display(), holder_pid = ?held.pid, ?predecessor, "{held}; this daemon opens no hub");
+                ferryx_hub::supervisor::command_guard::control_unservable(&held);
+                return Ok(());
+            }
             if ferryx_hub::lifecycle::preempt_foreign_hub(&control)
                 .await
                 .is_some()
@@ -1470,6 +1515,8 @@ pub async fn open_hub(server: Arc<dyn HubDaemonHost>, config: HubConfig) -> Resu
     }
     #[cfg(any(feature = "hub-slack", feature = "hub-discord"))]
     let profiles = ferryx_hub::chat::router::ProfileRouter::new(config.profile_routes.clone());
+    #[cfg(any(feature = "hub-slack", feature = "hub-discord"))]
+    ferryx_hub::supervisor::channel_profile::install(profiles.clone());
     #[cfg(any(feature = "hub-slack", feature = "hub-discord"))]
     let meta_session_id = config
         .meta_session_id
@@ -1749,7 +1796,6 @@ impl Drop for HttpBound {
     }
 }
 
-#[cfg(unix)]
 pub async fn live_hub(
     running: bool,
     config: &HubConfig,

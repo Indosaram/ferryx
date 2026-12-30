@@ -239,6 +239,22 @@ impl DetectionEngine {
         }
     }
 
+    /// Whether `agent`'s manifest (by id or alias) can recognise its ready input on screen: it has
+    /// an idle rule. A quiet screen none of its rules matches is then no evidence that it is ready.
+    pub fn knows_ready_input(&self, agent: &str) -> bool {
+        self.manifests
+            .iter()
+            .filter(|manifest| {
+                manifest.id == agent || manifest.aliases.iter().any(|alias| alias == agent)
+            })
+            .any(|manifest| {
+                manifest
+                    .rules
+                    .iter()
+                    .any(|rule| rule.state == crate::manifest::RuleState::Idle)
+            })
+    }
+
     pub fn detect(
         &self,
         input: &ScreenInput,
@@ -369,4 +385,16 @@ pub fn default_engine() -> &'static DetectionEngine {
             .collect();
         DetectionEngine::new(manifests)
     })
+}
+
+#[cfg(test)]
+mod ready_input_tests {
+    #[test]
+    fn only_a_manifest_with_an_idle_rule_knows_its_ready_input() {
+        let engine = super::default_engine();
+        assert!(engine.knows_ready_input("claude"));
+        assert!(engine.knows_ready_input("oh-my-pi"), "by alias");
+        assert!(!engine.knows_ready_input("droid"));
+        assert!(!engine.knows_ready_input("maho"));
+    }
 }

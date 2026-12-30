@@ -64,7 +64,9 @@ import {
   planPartMarkdown,
   tailLines,
 } from "./messages/partKinds";
+import { CHAT_COPY } from "./chatCopy";
 
+import { tr } from "../../mail/app/i18n/language";
 export type ActivityState = "thinking" | "running_tool" | "waiting_for_input" | "idle";
 
 export interface ActivityIndicatorProps {
@@ -93,10 +95,10 @@ export const ActivityIndicator: React.FC<ActivityIndicatorProps> = ({
   if (state === "idle") return null;
 
   const config = {
-    thinking: { text: label || "Thinking…", textColor: "text-chat-foreground-secondary", working: true },
-    running_tool: { text: label || "Running a tool…", textColor: "text-chat-foreground-secondary", working: true },
+    thinking: { text: label || CHAT_COPY.thinking, textColor: "text-chat-foreground-secondary", working: true },
+    running_tool: { text: label || CHAT_COPY.runningTool, textColor: "text-chat-foreground-secondary", working: true },
     // the agent needs the user: the warning ink, never the "all fine" green
-    waiting_for_input: { text: label || "Waiting for you", textColor: "text-status-warning", working: false },
+    waiting_for_input: { text: label || CHAT_COPY.waitingForYou, textColor: "text-status-warning", working: false },
   }[state];
 
   // thinking, tool and waiting share one slot: a change of state or label crossfades in place,
@@ -269,8 +271,8 @@ export const WorkRow: React.FC<WorkRowProps> = ({
         {label}
       </div>
       {trailing}
-      {isError && <span className="sr-only">Failed</span>}
-      {isRunning && <span className="sr-only">Running</span>}
+      {isError && <span className="sr-only">{tr("Failed", "실패")}</span>}
+      {isRunning && <span className="sr-only">{tr("Running", "실행 중")}</span>}
     </>
   );
 
@@ -441,14 +443,14 @@ export const ThinkingBlock: React.FC<{
   const isProse = source === "prose";
   const live = streaming && !isProse;
   const phase = live
-    ? "Thinking…"
+    ? CHAT_COPY.thinking
     : thoughtMs === null
-      ? "Thought"
-      : `Thought for ${formatDurationCompact(thoughtMs, false)}`;
+      ? CHAT_COPY.thought
+      : CHAT_COPY.thoughtFor(formatDurationCompact(thoughtMs, false));
 
   const labelNode = isProse ? (
     <>
-      <span className="sr-only">Message: </span>
+      <span className="sr-only">{tr("Message:", "메시지:")} </span>
       {firstLine && <span>{firstLine}</span>}
     </>
   ) : (
@@ -553,7 +555,7 @@ export const ApprovalActionCard: React.FC<ApprovalActionCardProps> = ({
           value={feedback}
           onChange={(e) => setFeedback(e.target.value)}
           placeholder={feedbackPlaceholder}
-          aria-label="Note for the agent"
+          aria-label={tr("Note for the agent", "에이전트에게 남길 메모")}
           rows={2}
           disabled={isSubmitting}
           className={cn(
@@ -600,7 +602,7 @@ export const ApprovalActionCard: React.FC<ApprovalActionCardProps> = ({
               dc.optionRow,
             )}
           >
-            Add a note
+            {tr("Add a note", "메모 추가")}
           </button>
         )}
         {onChooseOption && (
@@ -737,8 +739,8 @@ export function referenceSkillLabel(skill: ReferenceSkillActivity): string {
 /** What the recorded skill evidence does and does not prove. */
 export function referenceSkillDetail(skill: ReferenceSkillActivity): string {
   return skill.evidence === "invocation"
-    ? "Recorded by the agent's Skill tool. This does not mean the skill's work is complete."
-    : "The transcript records loading this skill's instructions. This does not confirm every step was followed.";
+    ? tr("Recorded by the agent's Skill tool. This does not mean the skill's work is complete.", "에이전트의 Skill 도구가 기록했습니다. 스킬 작업이 끝났다는 뜻은 아닙니다.")
+    : tr("The transcript records loading this skill's instructions. This does not confirm every step was followed.", "대화 기록에 이 스킬의 지침을 불러온 내용이 있습니다. 모든 단계를 따랐다는 의미는 아닙니다.");
 }
 
 const REFERENCE_TASK_STATUS_WORDS: Record<ReferenceTaskResult["status"], string> = {
@@ -877,7 +879,7 @@ export const ReferenceCompactionDisclosure: React.FC<{
     >
       <summary className={cn("flex items-center gap-1.5 cursor-pointer rounded text-xs font-medium text-chat-foreground-secondary select-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", dc.disclosureSummary)}>
         <CircleSlash aria-hidden="true" className="size-3.5 shrink-0" />
-        <span>Conversation compacted</span>
+        <span>{tr("Conversation compacted", "대화 압축됨")}</span>
         {time && (
           <span className="ml-auto shrink-0 font-mono text-xs text-chat-foreground-secondary">
             {time}
@@ -954,7 +956,7 @@ export const ReferenceNoticeDisclosure: React.FC<{
             {time}
           </span>
         )}
-        {agentFailure && <span className={cn("shrink-0", !time && "ml-auto")}>Details</span>}
+        {agentFailure && <span className={cn("shrink-0", !time && "ml-auto")}>{tr("Details", "세부 정보")}</span>}
       </summary>
       <pre className="pb-2 whitespace-pre-wrap break-words font-mono text-[0.8125rem] text-chat-foreground select-text">
         {text}
@@ -1046,12 +1048,12 @@ export const ReferenceTaskResultRow: React.FC<{
           <ReferenceProse text={task.result} />
         ) : (
           <p className="text-xs text-chat-foreground-secondary">
-            The task reported no result.
+            {tr("The task reported no result.", "작업이 결과를 알려 주지 않았습니다.")}
           </p>
         )}
         {task.resultCut === true && (
           <p className="mt-1 text-xs text-chat-foreground-secondary">
-            This is the first part of a longer result.
+            {tr("This is the first part of a longer result.", "긴 결과의 앞부분입니다.")}
           </p>
         )}
       </div>
@@ -1068,7 +1070,7 @@ export const ReferenceTaskResultsBlock: React.FC<{
   if (part.tasks.length === 0) return null;
   const heading =
     part.tasks.length === 1
-      ? "Background task ended"
+      ? tr("Background task ended", "백그라운드 작업 종료")
       : `${part.tasks.length} background tasks ended`;
   return (
     <section
@@ -1224,7 +1226,7 @@ export const ReferenceToolPartCard: React.FC<{
       )}
       {loadedPayload !== null && (loadedPayload.status === "expired" || loadedPayload.status === "notFound" || loadedPayload.status === "unavailable") && (
         <p data-testid="reference-payload-status" className="text-xs text-chat-foreground-secondary">
-          Full output is no longer available on the host.
+          {tr("Full output is no longer available on the host.", "컴퓨터에 전체 출력이 더 이상 남아 있지 않습니다.")}
         </p>
       )}
       {exitCode !== null && (
@@ -1247,7 +1249,7 @@ export const ReferenceToolPartCard: React.FC<{
           )}
         >
           {loading
-            ? "Loading the whole output…"
+            ? tr("Loading the whole output…", "전체 출력 불러오는 중…")
             : `Show the whole output${part.outputSize !== undefined && part.outputSize !== null ? ` (${part.outputSize} characters)` : ""}`}
         </button>
       )}
@@ -1265,7 +1267,7 @@ export const ReferenceToolPartCard: React.FC<{
             dc.trayActionButton,
           )}
         >
-          {loadingPayload ? "Loading details…" : "Load details"}
+          {loadingPayload ? tr("Loading details…", "세부 정보 불러오는 중…") : tr("Load details", "세부 정보 불러오기")}
         </button>
       )}
     </div>
@@ -1362,7 +1364,7 @@ export const ReferenceTurnSkills: React.FC<{
     <div
       data-testid="reference-turn-skills"
       role="group"
-      aria-label="Skill activity"
+      aria-label={tr("Skill activity", "스킬 활동")}
       className={cn("w-full flex flex-col gap-1 my-1", className)}
     >
       {skills.map((skill) => (
@@ -1621,7 +1623,7 @@ export const ReferenceOlderPageControl: React.FC<{
         data-testid="reference-older-endcap"
         className={cn("my-2 text-center text-xs text-chat-foreground-secondary", className)}
       >
-        Beginning of conversation
+        {tr("Beginning of conversation", "대화의 시작")}
       </p>
     );
   }

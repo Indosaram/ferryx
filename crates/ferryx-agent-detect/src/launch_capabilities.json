@@ -1,0 +1,229 @@
+{
+  "claude": {
+    "perLaunchMcp": {
+      "supported": false,
+      "argv": [],
+      "evidence": "not observed: claude 2.1.283 (Claude Code) is not signed in: Failed to authenticate. API Error: 401 api key revoked"
+    },
+    "instructions": {
+      "supported": false,
+      "argv": [],
+      "evidence": "not observed: claude 2.1.283 (Claude Code) is not signed in: Failed to authenticate. API Error: 401 api key revoked"
+    },
+    "readOnly": {
+      "supported": false,
+      "argv": [],
+      "evidence": "not observed: claude 2.1.283 (Claude Code) is not signed in: Failed to authenticate. API Error: 401 api key revoked"
+    },
+    "survivesResume": {
+      "supported": false,
+      "argv": [],
+      "evidence": "not observed: claude 2.1.283 (Claude Code) is not signed in: Failed to authenticate. API Error: 401 api key revoked"
+    },
+    "turnEndSignal": {
+      "supported": false,
+      "argv": [],
+      "evidence": "not observed: claude 2.1.283 (Claude Code) is not signed in: Failed to authenticate. API Error: 401 api key revoked"
+    },
+    "questionPrompts": {
+      "supported": false,
+      "argv": [],
+      "evidence": "not observed: claude 2.1.283 (Claude Code) is not signed in: Failed to authenticate. API Error: 401 api key revoked"
+    },
+    "approvalPrompts": {
+      "supported": false,
+      "argv": [],
+      "evidence": "not observed: claude 2.1.283 (Claude Code) is not signed in: Failed to authenticate. API Error: 401 api key revoked"
+    },
+    "reportedAgentId": {
+      "supported": false,
+      "argv": [],
+      "evidence": "not observed: claude 2.1.283 (Claude Code) is not signed in: Failed to authenticate. API Error: 401 api key revoked"
+    }
+  },
+  "codex": {
+    "perLaunchMcp": {
+      "supported": false,
+      "argv": [],
+      "evidence": "not observed: codex codex-cli 0.151.0 is not signed in: ERROR: Reconnecting... 4/5 | ERROR: Reconnecting... 5/5 | ERROR: unexpected status 401 Unauthorized: missing or malformed authorization, url: https://api.inferhub.dev/v1/responses, cf-ray: a714a8441d72f2d4-NRT"
+    },
+    "instructions": {
+      "supported": false,
+      "argv": [],
+      "evidence": "not observed: codex codex-cli 0.151.0 is not signed in: ERROR: Reconnecting... 4/5 | ERROR: Reconnecting... 5/5 | ERROR: unexpected status 401 Unauthorized: missing or malformed authorization, url: https://api.inferhub.dev/v1/responses, cf-ray: a714a8441d72f2d4-NRT"
+    },
+    "readOnly": {
+      "supported": false,
+      "argv": [],
+      "evidence": "not observed: codex codex-cli 0.151.0 is not signed in: ERROR: Reconnecting... 4/5 | ERROR: Reconnecting... 5/5 | ERROR: unexpected status 401 Unauthorized: missing or malformed authorization, url: https://api.inferhub.dev/v1/responses, cf-ray: a714a8441d72f2d4-NRT"
+    },
+    "survivesResume": {
+      "supported": false,
+      "argv": [],
+      "evidence": "not observed: codex codex-cli 0.151.0 is not signed in: ERROR: Reconnecting... 4/5 | ERROR: Reconnecting... 5/5 | ERROR: unexpected status 401 Unauthorized: missing or malformed authorization, url: https://api.inferhub.dev/v1/responses, cf-ray: a714a8441d72f2d4-NRT"
+    },
+    "turnEndSignal": {
+      "supported": false,
+      "argv": [],
+      "evidence": "not observed: codex codex-cli 0.151.0 is not signed in: ERROR: Reconnecting... 4/5 | ERROR: Reconnecting... 5/5 | ERROR: unexpected status 401 Unauthorized: missing or malformed authorization, url: https://api.inferhub.dev/v1/responses, cf-ray: a714a8441d72f2d4-NRT"
+    },
+    "questionPrompts": {
+      "supported": false,
+      "argv": [],
+      "evidence": "not observed: codex codex-cli 0.151.0 is not signed in: ERROR: Reconnecting... 4/5 | ERROR: Reconnecting... 5/5 | ERROR: unexpected status 401 Unauthorized: missing or malformed authorization, url: https://api.inferhub.dev/v1/responses, cf-ray: a714a8441d72f2d4-NRT"
+    },
+    "approvalPrompts": {
+      "supported": false,
+      "argv": [],
+      "evidence": "not observed: codex codex-cli 0.151.0 is not signed in: ERROR: Reconnecting... 4/5 | ERROR: Reconnecting... 5/5 | ERROR: unexpected status 401 Unauthorized: missing or malformed authorization, url: https://api.inferhub.dev/v1/responses, cf-ray: a714a8441d72f2d4-NRT"
+    },
+    "reportedAgentId": {
+      "supported": false,
+      "argv": [],
+      "evidence": "not observed: codex codex-cli 0.151.0 is not signed in: ERROR: Reconnecting... 4/5 | ERROR: Reconnecting... 5/5 | ERROR: unexpected status 401 Unauthorized: missing or malformed authorization, url: https://api.inferhub.dev/v1/responses, cf-ray: a714a8441d72f2d4-NRT"
+    }
+  },
+  "omo": {
+    "perLaunchMcp": {
+      "supported": false,
+      "argv": [],
+      "evidence": "omo omo 5.1.51 (engine: senpi 2026.10.27-1): omo rejects --mcp-config (Error: Unknown option: --mcp-config)"
+    },
+    "instructions": {
+      "supported": false,
+      "argv": [],
+      "evidence": "omo omo 5.1.51 (engine: senpi 2026.10.27-1): not observed: no model on omarchy answers. 49 providers tried with one explicit --model each: 47 \"No API key found\", 2 \"OAuth refresh failed\" (xai, cursor-cli-oauth); custom providers are not loaded because models.json fails its schema"
+    },
+    "readOnly": {
+      "supported": false,
+      "argv": [],
+      "evidence": "omo omo 5.1.51 (engine: senpi 2026.10.27-1): not observed: no model on omarchy answers. 49 providers tried with one explicit --model each: 47 \"No API key found\", 2 \"OAuth refresh failed\" (xai, cursor-cli-oauth); custom providers are not loaded because models.json fails its schema"
+    },
+    "survivesResume": {
+      "supported": false,
+      "argv": [],
+      "evidence": "omo omo 5.1.51 (engine: senpi 2026.10.27-1): not observed: no model on omarchy answers. 49 providers tried with one explicit --model each: 47 \"No API key found\", 2 \"OAuth refresh failed\" (xai, cursor-cli-oauth); custom providers are not loaded because models.json fails its schema"
+    },
+    "turnEndSignal": {
+      "supported": false,
+      "argv": [],
+      "evidence": "omo omo 5.1.51 (engine: senpi 2026.10.27-1): not observed: no model on omarchy answers. 49 providers tried with one explicit --model each: 47 \"No API key found\", 2 \"OAuth refresh failed\" (xai, cursor-cli-oauth); custom providers are not loaded because models.json fails its schema"
+    },
+    "questionPrompts": {
+      "supported": false,
+      "argv": [],
+      "evidence": "omo omo 5.1.51 (engine: senpi 2026.10.27-1): not observed: no model on omarchy answers. 49 providers tried with one explicit --model each: 47 \"No API key found\", 2 \"OAuth refresh failed\" (xai, cursor-cli-oauth); custom providers are not loaded because models.json fails its schema"
+    },
+    "approvalPrompts": {
+      "supported": false,
+      "argv": [],
+      "evidence": "omo omo 5.1.51 (engine: senpi 2026.10.27-1): not observed: no model on omarchy answers. 49 providers tried with one explicit --model each: 47 \"No API key found\", 2 \"OAuth refresh failed\" (xai, cursor-cli-oauth); custom providers are not loaded because models.json fails its schema"
+    },
+    "reportedAgentId": {
+      "supported": false,
+      "argv": [],
+      "evidence": "omo omo 5.1.51 (engine: senpi 2026.10.27-1): not observed: no model on omarchy answers. 49 providers tried with one explicit --model each: 47 \"No API key found\", 2 \"OAuth refresh failed\" (xai, cursor-cli-oauth); custom providers are not loaded because models.json fails its schema"
+    },
+    "reapplyOnResume": {
+      "argv": [
+        "--append-system-prompt",
+        "{instructions}"
+      ],
+      "readOnlyArgv": [],
+      "evidence": "omo omo 5.1.51 (engine: senpi 2026.10.27-1): not observed (no model answers); the parser accepts this flag, and passing it again is the safe default"
+    }
+  },
+  "maho": {
+    "perLaunchMcp": {
+      "supported": true,
+      "argv": [
+        "--mcp-config",
+        "{mcpConfig}"
+      ],
+      "evidence": "maho 2026.12.25: the launch-only MCP server's record_marker tool was called and wrote its marker"
+    },
+    "instructions": {
+      "supported": true,
+      "argv": [
+        "--append-system-prompt",
+        "{instructions}"
+      ],
+      "evidence": "maho 2026.12.25: the agent repeated a passphrase that existed only in the launch flag"
+    },
+    "turnEndSignal": {
+      "supported": true,
+      "argv": [],
+      "evidence": "maho 2026.12.25: states seen over one turn: working/provider > idle/provider"
+    },
+    "reportedAgentId": {
+      "supported": true,
+      "argv": [],
+      "evidence": "maho 2026.12.25: pane spawned with label claude reports agent=maho"
+    },
+    "readOnly": {
+      "supported": true,
+      "argv": [
+        "--tools",
+        "read,grep,find,ls"
+      ],
+      "evidence": "maho 2026.12.25: file tool, shell and MCP write attempts left nothing on disk (no MCP tool is exposed at all if none is on the allowlist); permission prompts raised: none (todo/tool_search allowed once, everything else denied)"
+    },
+    "survivesResume": {
+      "supported": false,
+      "argv": [
+        "--session-dir",
+        "{sessionDir}",
+        "--session",
+        "{conversation}"
+      ],
+      "evidence": "maho 2026.12.25: resume without the launch flags: MCP server started=false, instructions applied=false; resume with the flags passed again: MCP server started=true, instructions applied=true. supported means the flags persist without being passed again"
+    },
+    "questionPrompts": {
+      "supported": true,
+      "argv": [
+        "--permission-preset",
+        "full-access"
+      ],
+      "evidence": "maho 2026.12.25: pane reported state=blocked/provider, no pending card; screen:    2. BLUE\n      Choose BLUE\n   Type your own answer...\n Submit (0/1 answered) — Enter advances\n ↑↓ move  1-9 select  space select  enter next  tab next question  c comment  esc cancel\n────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n~/…/maho/question                                               ctx 6% 24K/400K   cache 90%   mahoquot gemini-helium-low\n🌟 Maho Code"
+    },
+    "approvalPrompts": {
+      "supported": true,
+      "argv": [
+        "--permission-preset",
+        "ask"
+      ],
+      "evidence": "maho 2026.12.25: pane reported state=blocked/provider, no pending card; screen:  → Allow once\n   Allow always\n   Deny\n   Deny with feedback\n ↑↓ navigate  enter select  esc/ctrl+c cancel\n────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n~/…/maho/approval                                               ctx 6% 24K/400K   cache 90%   mahoquot gemini-helium-low\n🌟 Maho Code"
+    },
+    "reapplyOnResume": {
+      "argv": [
+        "--mcp-config",
+        "{mcpConfig}",
+        "--append-system-prompt",
+        "{instructions}"
+      ],
+      "readOnlyArgv": [],
+      "evidence": "maho 2026.12.25: resume without these flags started no MCP server and applied no instructions; passing them again restored both. Read-only on a resumed conversation was not observed"
+    },
+    "trustFolder": {
+      "supported": true,
+      "argv": [
+        "--approve"
+      ],
+      "evidence": "maho 2026.12.25 on omarchy (2026-12-29): interactive launch with --append-system-prompt and --mcp-config in an untrusted folder holding .omo/omo.jsonc showed 'Trust project folder?' without the flag and no dialog with --approve; trust.json stayed absent (the trust holds for that run only, nothing is recorded)"
+    },
+    "isolated": {
+      "supported": true,
+      "argv": [
+        "--no-approve"
+      ],
+      "evidence": "maho 2026.12.25 on omarchy (2026-12-29): run by the hub with its agent folder variables pointed at a private folder holding only auth.json, models.json, filtered settings.json and Ferryx's agent-state extension (crates/ferryx-hub-runtime/src/hub_runtime/agent_home.rs); with --no-approve it ignores the pane folder's project files and shows no folder question. The owner's global mcp.json, extensions, skills and prompts are not in that folder, so the flag alone isolates only together with the hub's private agent folder"
+    },
+    "isolatedWithMcp": {
+      "supported": true,
+      "argv": [
+        "--no-approve"
+      ],
+      "evidence": "maho 2026.12.25 on omarchy (2026-12-29): with MAHO/SENPI/PI_CODING_AGENT_DIR on the hub's private agent folder, --no-approve --mcp-config <hub file> listed and called the hub's test server (hubtools OK, launch marker 'started started called') while the owner's global test server in his own mcp.json was not started (no global marker); the copied login answered (rc 0) and the conversation file was written to the owner's sessions/<folder> through MAHO_CODING_AGENT_SESSION_DIR. Without the private folder --mcp-config alone also starts the owner's global servers"
+    }
+  }
+}

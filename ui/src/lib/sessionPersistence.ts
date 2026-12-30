@@ -1,6 +1,7 @@
 import { OWNER_ENDED_REASON } from "./paneContinuity";
 import { LAST_SESSION_ASKED, TERMINAL_UNCONFIRMED } from "./recoveryReasonCopy";
 import { hasValidProjectTarget } from "./projectIdentity";
+import { isHubPane } from "./rolePanes";
 import { localSplitIntent } from "./localSplitLifecycle";
 import { createLayoutState, normalizeLayout, pruneTabWithoutSessions } from "../state/layout";
 import { collectLeafIds, createLeafNode, removeLeaf, type PaneNode } from "../state/paneTree";
@@ -826,6 +827,9 @@ export function deserializeWorkspaceState(
       : persisted;
     const localSessionId = sess.localSessionId || mapKey || sess.sessionId || "";
     if (!localSessionId) continue;
+    // A pane the supervisor's hub launched, saved by a build that adopted it, is not restored: its
+    // tab or split leaf goes with it (`pruneLayoutMissingSessions`) and its process keeps running.
+    if (isHubPane(sess.rolePane)) continue;
     const savedBackendSessionId = isV2 ? (sess.backendSessionId ?? null) : (sess.backendSessionId ?? sess.sessionId ?? null);
     const isSshSession = ws.target?.kind === "ssh" || workspaceId.startsWith("ssh:");
     const isPairedSession = ws.target?.kind === "pairedDaemon";

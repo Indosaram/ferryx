@@ -10,6 +10,7 @@ import {
 import { ReportViewer } from './ReportViewer';
 import type { TouchProps } from './types';
 
+import { tr } from "../../mail/app/i18n/language";
 /** Rows the panel shows; the export file holds every stored row. */
 export const TRANSCRIPT_ROWS_SHOWN = 6;
 
@@ -43,7 +44,7 @@ function Row({ message, touch, onOpenReport }: { message: TranscriptMessage; tou
             <span className="whitespace-pre-wrap break-words text-muted-foreground">{`… ${excerpt.tail}`}</span>
           ) : null}
           <button type="button" onClick={onOpenReport} className={cn(LINK, 'self-start', touch ? 'min-h-11 px-2' : 'min-h-8')}>
-            Open in Viewer
+            {tr("Open in Viewer", "뷰어에서 열기")}
           </button>
         </>
       ) : (
@@ -72,9 +73,9 @@ export function TranscriptSection({ messages, touch, onExport, hideHeading, limi
     setStatus(result.ok ? { ok: true, text: result.summary } : { ok: false, text: result.message });
   };
   return (
-    <section aria-label="Conversation" data-testid="supervisor-transcript" className={cn('flex flex-col gap-2', touch ? 'text-sm' : 'text-xs')}>
+    <section aria-label={tr("Conversation", "대화")} data-testid="supervisor-transcript" className={cn('flex flex-col gap-2', touch ? 'text-sm' : 'text-xs')}>
       <div className="flex items-center gap-1.5">
-        <h2 className={cn('flex-1 font-medium text-muted-foreground', hideHeading && 'sr-only')}>Conversation</h2>
+        <h2 className={cn('flex-1 font-medium text-muted-foreground', hideHeading && 'sr-only')}>{tr("Conversation", "대화")}</h2>
         {hideHeading ? <span className="flex-1" /> : null}
         <button
           type="button"
@@ -82,7 +83,7 @@ export function TranscriptSection({ messages, touch, onExport, hideHeading, limi
           onClick={() => void exportNow()}
           className={cn(LINK, touch ? 'min-h-11' : 'min-h-8', 'disabled:opacity-50')}
         >
-          Export transcript
+          {tr("Export transcript", "대화 기록 내보내기")}
         </button>
       </div>
       {messages.length > shown.length ? (

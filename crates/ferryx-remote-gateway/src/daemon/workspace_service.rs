@@ -657,6 +657,7 @@ impl DaemonWorkspaceService {
                 repo_root: member.repo_root.clone(),
                 mirror_exposed: false,
                 availability: Availability::Invalid,
+                internal: false,
             };
             &saved
         };
@@ -760,6 +761,7 @@ impl DaemonWorkspaceService {
                     repo_root: canonical,
                     mirror_exposed: false,
                     availability: Availability::Ready,
+                    internal: true,
                 },
             );
             candidate.revision.0 = candidate
@@ -802,6 +804,7 @@ impl DaemonWorkspaceService {
                 repo_root: canonical,
                 mirror_exposed: true,
                 availability: Availability::Ready,
+                internal: false,
             },
         );
         candidate
@@ -844,7 +847,9 @@ impl DaemonWorkspaceService {
         };
         Ok(catalog
             .workspaces
-            .keys()
+            .iter()
+            .filter(|(_, row)| !row.internal)
+            .map(|(id, _)| id)
             .filter(|id| !listed.iter().any(|member| &member.workspace_id == *id))
             .filter(|id| {
                 catalog
@@ -1018,23 +1023,51 @@ impl DaemonWorkspaceService {
             WorktreeManager::try_new(PathBuf::from(repo_root)).map_err(|e| e.to_string())?;
         let mut state = self.catalog_state();
         let mut candidate = state.as_ref().map_err(Clone::clone)?.clone();
-        if let Some((id, _)) = candidate
+        if let Some((id, existing)) = candidate
             .workspaces
             .iter()
             .find(|(_, row)| row.repo_root == manager.repo_root())
         {
             let id = id.clone();
-            if !candidate
+            let was_internal = existing.internal;
+            let needs_machine = !candidate
                 .ownership
                 .get(&id)
-                .is_some_and(|owner| owner.machine)
-            {
+                .is_some_and(|owner| owner.machine);
+            if was_internal || needs_machine {
+                if let Some(row) = candidate.workspaces.get_mut(&id) {
+                    row.internal = false;
+                }
                 candidate.ownership.entry(id.clone()).or_default().machine = true;
+                let promoted_project = if was_internal {
+                    candidate.revision.0 = candidate
+                        .revision
+                        .0
+                        .checked_add(1)
+                        .ok_or("Catalog revision exhausted")?;
+                    let mut project = crate::remote::workspace_api::registration_project(
+                        &id,
+                        manager.repo_root(),
+                    )?;
+                    project.revision = crate::scoped_contracts::Epoch(candidate.revision.0);
+                    Some((candidate.revision.0, project))
+                } else {
+                    None
+                };
                 if let Err(error) = workspace_catalog::persist(&self.catalog_path, &candidate) {
                     *state = Err("MACHINE_SERVICE_UNAVAILABLE".into());
                     return Err(error);
                 }
                 *state = Ok(candidate);
+                if let Some((revision, project)) = promoted_project {
+                    self.machine_events.publish_revision(
+                        revision,
+                        "projectRegistered",
+                        Some(&id),
+                        None,
+                        serde_json::json!(project),
+                    );
+                }
             }
             return Ok(id);
         }
@@ -1047,6 +1080,7 @@ impl DaemonWorkspaceService {
                 repo_root: manager.repo_root().to_owned(),
                 mirror_exposed: false,
                 availability: Availability::Ready,
+                internal: false,
             },
         );
         candidate.ownership.entry(id.clone()).or_default().machine = true;
@@ -1071,6 +1105,75 @@ impl DaemonWorkspaceService {
             None,
             serde_json::json!(project),
         );
+        Ok(id)
+    }
+
+    /// Registers a daemon-internal workspace for hub-launched panes (e.g. `<state_dir>/role-panes`
+    /// or hub worker worktrees) so they pass the daemon root jail without appearing as projects on
+    /// desktop, phone, or remote clients. Reuses an existing user-registered project untouched
+    /// unless `hide_existing` is true and the row has no desktop ownership (upgrading an earlier
+    /// build's `role-panes` machine row into an internal workspace).
+    pub fn register_internal(
+        &self,
+        repo_root: &str,
+        hide_existing: bool,
+    ) -> Result<String, String> {
+        let _gate = self.mutation_gate.lock();
+        if !PathBuf::from(repo_root).is_absolute() {
+            return Err("Absolute root required".into());
+        }
+        let manager =
+            WorktreeManager::try_new(PathBuf::from(repo_root)).map_err(|e| e.to_string())?;
+        let mut state = self.catalog_state();
+        let mut candidate = state.as_ref().map_err(Clone::clone)?.clone();
+        if let Some((id, existing)) = candidate
+            .workspaces
+            .iter()
+            .find(|(_, row)| row.repo_root == manager.repo_root())
+        {
+            let id = id.clone();
+            let desktop_owned = existing.mirror_exposed
+                || candidate
+                    .ownership
+                    .get(&id)
+                    .is_some_and(|owner| owner.desktop);
+            if hide_existing && !desktop_owned && !existing.internal {
+                if let Some(row) = candidate.workspaces.get_mut(&id) {
+                    row.internal = true;
+                }
+                if let Some(owner) = candidate.ownership.get_mut(&id) {
+                    owner.machine = false;
+                }
+                candidate.revision.0 = candidate
+                    .revision
+                    .0
+                    .checked_add(1)
+                    .ok_or("Catalog revision exhausted")?;
+                if let Err(error) = workspace_catalog::persist(&self.catalog_path, &candidate) {
+                    *state = Err("MACHINE_SERVICE_UNAVAILABLE".into());
+                    return Err(error);
+                }
+                *state = Ok(candidate);
+            }
+            return Ok(id);
+        }
+        let id = format!("project-{}", uuid::Uuid::new_v4().simple());
+        candidate.workspaces.insert(
+            id.clone(),
+            CatalogRow {
+                repo_root: manager.repo_root().to_owned(),
+                mirror_exposed: false,
+                availability: Availability::Ready,
+                internal: true,
+            },
+        );
+        if let Err(error) = workspace_catalog::persist(&self.catalog_path, &candidate) {
+            *state = Err(format!(
+                "Catalog mutations disabled after persistence failure: {error}"
+            ));
+            return Err(error);
+        }
+        *state = Ok(candidate);
         Ok(id)
     }
 
@@ -1154,6 +1257,7 @@ mod catalog_tests {
                     repo_root: repo.clone(),
                     mirror_exposed: true,
                     availability: Availability::Ready,
+                    internal: false,
                 },
             );
             workspace_catalog::persist(&path, &catalog).unwrap();
@@ -1212,6 +1316,7 @@ mod catalog_tests {
                         repo_root: repo,
                         mirror_exposed: index % 2 == 0,
                         availability: Availability::Invalid,
+                        internal: false,
                     },
                 );
             }
@@ -1221,6 +1326,7 @@ mod catalog_tests {
                     repo_root: home.join("gone"),
                     mirror_exposed: true,
                     availability: Availability::Ready,
+                    internal: false,
                 },
             );
             workspace_catalog::persist(&path, &catalog).unwrap();
@@ -1722,6 +1828,7 @@ mod catalog_tests {
                 repo_root: ws_a_canon,
                 mirror_exposed: true,
                 availability: Availability::Ready,
+                internal: false,
             },
         );
         legacy
@@ -1782,6 +1889,79 @@ mod catalog_tests {
             "re-registered workspace revision {rev_after:?} must stay strictly above prior {rev_3:?}"
         );
         drop(service);
+        root.close().unwrap();
+    }
+
+    #[test]
+    fn register_internal_keeps_supervisor_folders_out_of_user_project_listings() {
+        let root = tempfile::tempdir().unwrap();
+        let role_panes = root.path().join("role-panes");
+        let user_repo = root.path().join("user-repo");
+        fs::create_dir(&role_panes).unwrap();
+        fs::create_dir(&user_repo).unwrap();
+        let path = root.path().join("data/machine-workspaces.v1.json");
+        let service = DaemonWorkspaceService::new(WorkspaceRegistry::new(), path);
+        let mut events = service.machine_events.subscribe();
+
+        // A brand-new hub internal workspace is stored for root-jail resolution, emits no
+        // `projectRegistered` event, and never appears in `catalog.projects()`.
+        let internal_id = service
+            .register_internal(role_panes.to_str().unwrap(), true)
+            .unwrap();
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(service
+            .catalog()
+            .unwrap()
+            .projects()
+            .iter()
+            .all(|p| p.workspace_id != internal_id));
+        assert!(service.worktree_manager(&internal_id, false).is_ok());
+
+        // An existing user desktop project is reused untouched even with `hide_existing = true`.
+        service
+            .register("user-ws", user_repo.to_str().unwrap())
+            .unwrap();
+        let reused = service
+            .register_internal(user_repo.to_str().unwrap(), true)
+            .unwrap();
+        assert_eq!(reused, "user-ws");
+        assert!(!service.catalog().unwrap().workspaces["user-ws"].internal);
+
+        // An older build's machine-owned `role-panes` row is upgraded to `internal = true`.
+        let legacy = root.path().join("legacy-role-panes");
+        fs::create_dir(&legacy).unwrap();
+        let legacy_id = service.register_machine(legacy.to_str().unwrap()).unwrap();
+        assert!(service
+            .catalog()
+            .unwrap()
+            .projects()
+            .iter()
+            .any(|p| p.workspace_id == legacy_id));
+        let upgraded = service
+            .register_internal(legacy.to_str().unwrap(), true)
+            .unwrap();
+        assert_eq!(upgraded, legacy_id);
+        assert!(service.catalog().unwrap().workspaces[&legacy_id].internal);
+        assert!(service
+            .catalog()
+            .unwrap()
+            .projects()
+            .iter()
+            .all(|p| p.workspace_id != legacy_id));
+
+        // Explicitly registering that path via `register_machine` promotes it back to visible.
+        let promoted = service.register_machine(legacy.to_str().unwrap()).unwrap();
+        assert_eq!(promoted, legacy_id);
+        assert!(!service.catalog().unwrap().workspaces[&legacy_id].internal);
+        assert!(service
+            .catalog()
+            .unwrap()
+            .projects()
+            .iter()
+            .any(|p| p.workspace_id == legacy_id));
         root.close().unwrap();
     }
 }

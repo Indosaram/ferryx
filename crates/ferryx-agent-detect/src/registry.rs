@@ -10,6 +10,9 @@
 //! screen rules measured per TUI, and an agent that runs another agent's TUI (maho runs omo's) is
 //! detected by that manifest instead of by a duplicated one.
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 /// How a live session id is discovered for an agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Discovery {
@@ -480,6 +483,104 @@ pub fn ids() -> impl Iterator<Item = &'static str> {
     AGENTS.iter().map(|spec| spec.id)
 }
 
+/// One capability of a launch in a pane, as observed with the real agent. `argv` holds the flags
+/// that were observed, with `{placeholders}` for per-launch values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct LaunchCapabilityEntry {
+    pub supported: bool,
+    #[serde(default)]
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub evidence: String,
+}
+
+/// Launch flags a resumed conversation does not keep, so a resume has to pass them again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReapplyOnResume {
+    /// Flags for every resume, with the same `{placeholders}` as the launch.
+    pub argv: Vec<String>,
+    /// Further flags for a resume that has to be read-only; empty if none was observed to work.
+    pub read_only_argv: Vec<String>,
+    pub evidence: String,
+}
+
+/// What `scripts/qa/pane-agent-capabilities.mjs` observed for one agent. A capability the file
+/// does not name is unsupported.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentLaunchCapabilities {
+    pub per_launch_mcp: LaunchCapabilityEntry,
+    pub instructions: LaunchCapabilityEntry,
+    pub read_only: LaunchCapabilityEntry,
+    /// The launch flags stay in force on a resume that does not pass them again.
+    pub survives_resume: LaunchCapabilityEntry,
+    pub turn_end_signal: LaunchCapabilityEntry,
+    pub question_prompts: LaunchCapabilityEntry,
+    pub approval_prompts: LaunchCapabilityEntry,
+    pub reported_agent_id: LaunchCapabilityEntry,
+    /// Flags that start the agent in a folder the hub made without its first-run question about
+    /// that folder, trusting it for this run only and recording nothing in the agent's own
+    /// configuration.
+    pub trust_folder: LaunchCapabilityEntry,
+    /// Flags that start the agent with none of the owner's own configuration beyond its login
+    /// (his global MCP servers, extensions, skills and prompt templates), for panes run for other
+    /// people.
+    pub isolated: LaunchCapabilityEntry,
+    /// Whether [`Self::isolated`] still attaches the launch's own MCP servers.
+    pub isolated_with_mcp: LaunchCapabilityEntry,
+    /// `None` when no resume of this agent was probed.
+    pub reapply_on_resume: Option<ReapplyOnResume>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchCapability {
+    PerLaunchMcp,
+    Instructions,
+    ReadOnly,
+    SurvivesResume,
+    TurnEndSignal,
+    QuestionPrompts,
+    ApprovalPrompts,
+    ReportedAgentId,
+    TrustFolder,
+    Isolated,
+    IsolatedWithMcp,
+}
+
+impl AgentLaunchCapabilities {
+    pub fn get(&self, capability: LaunchCapability) -> &LaunchCapabilityEntry {
+        match capability {
+            LaunchCapability::PerLaunchMcp => &self.per_launch_mcp,
+            LaunchCapability::Instructions => &self.instructions,
+            LaunchCapability::ReadOnly => &self.read_only,
+            LaunchCapability::SurvivesResume => &self.survives_resume,
+            LaunchCapability::TurnEndSignal => &self.turn_end_signal,
+            LaunchCapability::QuestionPrompts => &self.question_prompts,
+            LaunchCapability::ApprovalPrompts => &self.approval_prompts,
+            LaunchCapability::ReportedAgentId => &self.reported_agent_id,
+            LaunchCapability::TrustFolder => &self.trust_folder,
+            LaunchCapability::Isolated => &self.isolated,
+            LaunchCapability::IsolatedWithMcp => &self.isolated_with_mcp,
+        }
+    }
+}
+
+static LAUNCH_CAPABILITIES: LazyLock<HashMap<String, AgentLaunchCapabilities>> =
+    LazyLock::new(|| {
+        serde_json::from_str(include_str!("launch_capabilities.json"))
+            .expect("launch_capabilities.json must match AgentLaunchCapabilities")
+    });
+
+/// The observed launch capabilities of `agent_id`; `None` for an agent that was never probed.
+pub fn launch_capabilities(agent_id: &str) -> Option<&'static AgentLaunchCapabilities> {
+    LAUNCH_CAPABILITIES.get(agent_id)
+}
+
+pub fn launch_capability(agent_id: &str, capability: LaunchCapability) -> bool {
+    launch_capabilities(agent_id).is_some_and(|agent| agent.get(capability).supported)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,6 +667,27 @@ mod tests {
                     .collect();
                 assert_eq!(owners, [spec.id], "command {name} is claimed by {owners:?}");
             }
+        }
+    }
+
+    #[test]
+    fn launch_capabilities_cover_probed_agents_and_refuse_unknown_ones() {
+        for agent in ["claude", "codex", "omo", "maho"] {
+            let observed = launch_capabilities(agent)
+                .unwrap_or_else(|| panic!("no launch capabilities for {agent}"));
+            assert!(by_id(agent).is_some(), "{agent} is not a registry id");
+            assert!(!observed.read_only.evidence.is_empty());
+        }
+        for capability in [LaunchCapability::PerLaunchMcp, LaunchCapability::ReadOnly] {
+            assert!(launch_capability("maho", capability));
+            assert!(!launch_capability("unknown-agent", capability));
+        }
+        assert!(!launch_capability("maho", LaunchCapability::SurvivesResume));
+        for agent in ["maho", "omo"] {
+            let reapply = launch_capabilities(agent)
+                .and_then(|observed| observed.reapply_on_resume.as_ref())
+                .unwrap_or_else(|| panic!("no resume flags for {agent}"));
+            assert!(reapply.argv.contains(&"{instructions}".to_string()));
         }
     }
 }

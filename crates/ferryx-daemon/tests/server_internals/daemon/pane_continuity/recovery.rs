@@ -1413,6 +1413,9 @@ async fn a_pane_stays_restoring_while_its_plan_is_not_written() {
                 startup: None,
                 requested_session_id: None,
             },
+            launch_profile: None,
+            pane_name: None,
+            created_at_unix_ms: None,
         },
     );
     for (id, state, reason) in [
@@ -1998,6 +2001,159 @@ async fn a_queued_restore_spawns_under_its_planned_id_with_the_held_claim() {
     assert_eq!(record.state, PaneState::Running);
     assert_eq!(record.recovered_from.as_deref(), Some("a"));
     daemon.service.handle_close(&planned).await.unwrap();
+}
+
+/// Writes what the hub's role pane store keeps of a supervisor pane whose process is gone.
+fn hub_role_pane(daemon: &Daemon, session_id: &str) {
+    ferryx_daemon::daemon::role_panes::RolePanes::beside(&daemon.service.remote_sessions_path)
+        .write(&ferryx_daemon::daemon::role_panes::RolePaneRecord {
+            session_id: session_id.into(),
+            role: ferryx_agent_control_proto::LaunchRole::Supervisor,
+            agent: "claude".into(),
+            conversation: Some("supervisor-conversation".into()),
+            pid: 1,
+            started: None,
+            ended: None,
+            self_exits: 0,
+            unknown_resumed: false,
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_role_pane_is_never_recorded_while_other_panes_are() {
+    let host = Host::new();
+    let daemon = host.start();
+    hub_role_pane(&daemon, "role");
+    let recorder = &daemon.service.pane_records;
+
+    recorder.stage(host.pane("role"));
+    recorder.stage(host.pane("shell"));
+    recorder.flush_blocking().unwrap();
+    recorder
+        .adopt(vec![host.pane("role"), host.pane("taken")])
+        .await;
+
+    let records = &daemon.service.pane_continuity.records().records;
+    assert!(!records.contains_key("role"));
+    assert!(records.contains_key("shell"));
+    assert!(records.contains_key("taken"));
+    assert!(daemon.service.pane_continuity_of("role").is_none());
+}
+
+/// F1: a helper started by a role pane (which has no continuity record of its own) is recorded as
+/// `Background` and stays hidden from people even after the role pane exits or the daemon crashes.
+#[tokio::test]
+async fn a_role_panes_helper_is_recorded_as_background_and_stays_hidden_after_crash() {
+    let host = Host::new();
+    let first = host.start();
+    hub_role_pane(&first, "role");
+    assert_eq!(
+        first.service.pane_records.opener_below(Some("role")),
+        ferryx_daemon::remote::machine_protocol::SessionOpener::Supervisor
+    );
+    let opener = first.service.pane_records.opener_below(Some("role"));
+    first
+        .service
+        .pane_records
+        .stage_spawned(host.pane("helper"), Some(opener));
+    first
+        .service
+        .pane_records
+        .stage_spawned(host.pane("shell"), None);
+    first.service.pane_records.flush_blocking().unwrap();
+    drop(first);
+
+    let successor = host.start();
+    successor.plan().await;
+    let helper = successor.replacement("helper");
+    let shell = successor.replacement("shell");
+
+    assert!(successor.service.shown_to_people(&shell));
+    assert!(!successor.service.shown_to_people(&helper));
+    assert!(successor
+        .service
+        .pane_continuity_of(&helper)
+        .is_none_or(|c| c.awaits_tab_in.is_none()));
+}
+
+#[tokio::test]
+async fn a_restart_leaves_a_lost_role_pane_to_the_hub_and_restores_the_shell_beside_it() {
+    let host = Host::new();
+    let first = host.start();
+    hub_role_pane(&first, "role");
+    first.seed(vec![host.pane("shell")]).await;
+    first.publish(tabs(&["role", "shell", "unknown"])).await;
+    drop(first);
+
+    let successor = host.start();
+    let queued = successor.plan().await;
+
+    let shell = successor.replacement("shell");
+    let ids: Vec<_> = queued
+        .iter()
+        .map(|queued| queued.restore.session_id.clone())
+        .collect();
+    assert_eq!(ids, [shell.clone()]);
+    // The role pane's leaf keeps its id: the hub's resume comes back under it.
+    assert_eq!(
+        sessions(&successor.layout()),
+        ["role".to_string(), shell, "unknown".to_string()]
+    );
+    let recovery = &successor.service.recovery;
+    assert!(recovery.orphan_continuity("role").is_none());
+    assert!(recovery.orphan_continuity("unknown").is_some());
+    assert!(successor.service.pane_continuity_of("role").is_none());
+    let refused = successor
+        .service
+        .retry_pane_restore("role")
+        .await
+        .expect_err("only the hub resumes a role pane");
+    assert_eq!(
+        refused.code,
+        ferryx_daemon::daemon::protocol::PANE_NOT_RESTORABLE
+    );
+    assert!(!successor
+        .service
+        .pane_continuity
+        .records()
+        .records
+        .contains_key("role"));
+    assert!(successor
+        .service
+        .terminal_service
+        .list_sessions()
+        .is_empty());
+}
+
+/// D-A: in the gap after a crash, neither a role pane waiting for the hub's resume nor a worker
+/// waiting for its restore shows in a layout a client reads or in a listing a person reads; the
+/// shell beside them does. The stored document keeps the role pane's leaf until a client writes.
+#[tokio::test]
+async fn the_supervisors_panes_show_nowhere_while_they_wait_after_a_crash() {
+    let host = Host::new();
+    let first = host.start();
+    hub_role_pane(&first, "role");
+    let mut worker = host.pane("worker");
+    worker.client_request_id = "hub-worker".into();
+    first.seed(vec![host.pane("shell"), worker]).await;
+    first.publish(tabs(&["role", "shell", "worker"])).await;
+    drop(first);
+
+    let successor = host.start();
+    successor.plan().await;
+    let shell = successor.replacement("shell");
+    let worker = successor.replacement("worker");
+
+    let served = successor
+        .service
+        .read_layout("ws", None)
+        .await
+        .expect("the project's layout");
+    assert_eq!(sessions(&served), [shell.clone()]);
+    assert!(sessions(&successor.layout()).contains(&"role".to_string()));
+    assert!(successor.service.shown_to_people(&shell));
+    assert!(!successor.service.shown_to_people(&worker));
 }
 
 /// The real startup order, in a child process with private runtime directories.

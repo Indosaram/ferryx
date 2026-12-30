@@ -403,6 +403,9 @@ impl DaemonServer {
 
         if let Some(ref legacy_path) = handover_from {
             crate::daemon::logging::mark_handover_successor();
+            if let Some(pid) = crate::daemon::handover_request::legacy_socket_pid(legacy_path) {
+                crate::daemon::logging::set_handover_predecessor(pid);
+            }
             tracing::info!(
                 target: crate::daemon::logging::HANDOVER_TARGET,
                 "Starting daemon with handover from {}",
@@ -736,8 +739,14 @@ impl DaemonServer {
                         // Dropping it here marks the session's output channel closed, and the lifecycle
                         // watcher would then close the session -- terminating the very child this
                         // handover exists to preserve.
-                        self.terminal_service
-                            .pump_adopted_output(session_id, output_rx);
+                        let ended = self
+                            .terminal_service
+                            .pump_adopted_output(session_id.clone(), output_rx);
+                        // Detached: the task ends with the pane.
+                        drop(
+                            self.session_service
+                                .watch_adopted_launch_profile(session_id, ended),
+                        );
                     }
 
                     #[cfg(feature = "local-split-qa")]
@@ -1312,6 +1321,8 @@ impl DaemonServer {
                     self.remote_state.headless_browser(),
                     &self.vault,
                 ))));
+            // Before the first start: no agent connection is ever served ungated.
+            self.vault.set_peer_gate(Arc::new(self.vault_gate()));
             let vault_home = crate::vault::vault_home();
             self.vault
                 .restore_holder(&vault_home, &self.paired_hosts)
@@ -1600,6 +1611,15 @@ impl DaemonServer {
         if handover_from.is_some() {
             self.import_input_ack_snapshots().await;
         }
+        // Every pane running now is one an earlier daemon started (handed over or adopted): its
+        // agent may have been idle for long, and no new report of that idle comes.
+        for session_id in self.terminal_service.list_sessions() {
+            self.remote_state.agent_events.note_adopted(&session_id);
+        }
+        // Until the role panes an earlier run left are known, every pane counts as one the hub
+        // may resume: no queued send fails as if its pane were gone.
+        ferryx_agent_control::resume_hold::holds().begin_loading();
+        self.session_service.hold_role_panes_for_resume().await;
 
         // Every session this daemon has is known by now, and nothing has been accepted yet.
         self.session_service
@@ -1618,11 +1638,22 @@ impl DaemonServer {
         // Crash recovery runs before readiness admits the first spawn: custody that panes of an
         // earlier run still hold in the ledger is released unless their session lives on.
         self.reconcile_pane_custody().await;
+        self.session_service.watch_launch_profiles();
         let agent_state_ingress = self.spawn_agent_state_listener();
         self.spawn_foreground_observer();
         self.session_service.spawn_pane_record_sync();
         // A pane spawned as another pane's child reports its block or stall to that parent.
         crate::daemon::parent_notice::spawn(&self.remote_state);
+        // The typing gate's record of which panes hold a started agent.
+        crate::remote::server::agent_control_service::typing_gate::spawn_presence_feed(
+            &self.remote_state,
+        );
+        // Sessions are restored: turns recorded before a restart are judged and watched again,
+        // whether or not the remote gateway is on.
+        let turn_state = Arc::clone(&self.remote_state);
+        ferryx_foundation::task::spawn(async move {
+            crate::remote::server::agent_control_service::turns::start(&turn_state).await;
+        });
         #[cfg(feature = "mail")]
         crate::daemon::mail_watcher_host::spawn(&self.remote_state);
         self.spawn_paired_host_probe(crate::paired_host::client::PROBE_CADENCE);
@@ -1640,9 +1671,19 @@ impl DaemonServer {
                 host.restore()
             }));
         }
-        crate::daemon::agent_extension::install_agent_state_extension_if_enabled(
-            &self.agent_integration,
-        );
+        // A successor of a handover leaves the installed reporter, plugin and hooks alone while an
+        // adopted pane runs an agent: those agents watch the folders and reload what changes
+        // under them, and a message typed while one reloads is lost (sps-fix3-queue,
+        // nirvana-build: a handover rewrote ferryx-agent-state.ts, maho hot-reloaded it and never
+        // saw the next message). It installs this build's copies once no agent runs, so later
+        // panes get them; a cold start, which has no running agents, installs them at once.
+        if handover_from.is_none() {
+            crate::daemon::agent_extension::install_agent_state_extension_if_enabled(
+                &self.agent_integration,
+            );
+        } else {
+            self.spawn_install_once_no_agent_runs();
+        }
         self.spawn_git_guard_staging();
         self.spawn_trash_sweeper(TRASH_SWEEP_INTERVAL);
         self.start_browser_agent_server(handover_from.is_some());

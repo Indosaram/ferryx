@@ -1000,9 +1000,26 @@ impl Operation {
                             r.query.push(("instance".into(), instance.clone()));
                         }
                     }
+                    ferryx_agent_control_proto::AgentControlOp::TurnResult { request_id } => {
+                        if request_id.trim().is_empty() {
+                            return Err(ClientError::local("INVALID_REQUEST"));
+                        }
+                        path = "agent-control/turn-result";
+                        // A host without turn results is never asked for one.
+                        r.capability =
+                            Some(ferryx_agent_control_proto::AGENT_CONTROL_TURN_RESULT_CAPABILITY);
+                        r.query.push(("requestId".into(), request_id.clone()));
+                    }
                     ferryx_agent_control_proto::AgentControlOp::Spawn {
-                        parent_session_id, ..
+                        parent_session_id,
+                        profile,
+                        ..
                     } => {
+                        if profile.is_some() {
+                            return Err(ClientError::local(
+                                ferryx_agent_control_proto::LAUNCH_PROFILE_REMOTE_REFUSED_CODE,
+                            ));
+                        }
                         if parent_session_id.as_deref().is_some_and(|parent| {
                             !crate::agent_transcript::is_valid_session_id(parent)
                         }) {
@@ -1144,6 +1161,7 @@ impl Operation {
                 ferryx_agent_control_proto::AgentControlOp::List
                 | ferryx_agent_control_proto::AgentControlOp::WaitMulti { .. }
                 | ferryx_agent_control_proto::AgentControlOp::Events { .. }
+                | ferryx_agent_control_proto::AgentControlOp::TurnResult { .. }
                 | ferryx_agent_control_proto::AgentControlOp::Spawn { .. }
                 | ferryx_agent_control_proto::AgentControlOp::HostResources(_) => {}
                 // The team-machine route names its op in the path; its body names the pane.
@@ -1560,6 +1578,7 @@ pub fn agent_control_body(
         | ferryx_agent_control_proto::AgentControlOp::Read { .. }
         | ferryx_agent_control_proto::AgentControlOp::Wait { .. }
         | ferryx_agent_control_proto::AgentControlOp::Events { .. }
+        | ferryx_agent_control_proto::AgentControlOp::TurnResult { .. }
         | ferryx_agent_control_proto::AgentControlOp::Acknowledge { .. }
         | ferryx_agent_control_proto::AgentControlOp::HostResources(_) => serde_json::Value::Null,
     };

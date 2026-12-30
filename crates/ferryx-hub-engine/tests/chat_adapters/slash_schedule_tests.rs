@@ -31,19 +31,42 @@ async fn yolo_cron_stop_and_huddle_follow_the_gateway() {
         huddle_enabled: false,
         model: None,
     };
-    let yolo = execute(&env, &invocation("/omo-yolo", "on")).await.unwrap();
+    // YOLO approves every later action, so it is switched on only in the owner's DM.
+    let in_channel = execute(&env, &invocation("/omo-yolo", "on")).await.unwrap();
+    assert!(in_channel.ephemeral);
+    let on: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM action_loop_state WHERE yolo = 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(on, 0, "nothing was switched on in the channel");
+    let in_dm = SlashInvocation {
+        channel_id: "D1".into(),
+        ..invocation("/omo-yolo", "on")
+    };
+    let yolo = execute(&env, &in_dm).await.unwrap();
     assert!(yolo.ephemeral);
     assert!(yolo.text.contains("YOLO is on"));
     let listed = execute(&env, &invocation("/omo-cron", "list"))
         .await
         .unwrap();
     assert!(listed.text.contains("daily"));
+    // /omo-stop ends the running turn of this conversation's supervisor session (slash.rs
+    // `stop`); it never stops the meta session. With no session route running here nothing is
+    // stopped, and the reply says so instead of claiming a stop.
     let stopped = execute(&env, &invocation("/omo-stop", "")).await.unwrap();
-    assert!(stopped.text.contains("Stopped"));
-    assert!(matches!(
-        control.ops.lock().unwrap().last(),
-        Some((_, AgentOp::Stop { session_id, .. })) if session_id == "meta"
-    ));
+    assert!(stopped.ephemeral);
+    assert!(
+        !stopped.text.contains("Stopped the running turn"),
+        "{}",
+        stopped.text
+    );
+    assert!(!stopped.text.contains("멈췄습니다"), "{}", stopped.text);
+    assert!(!control
+        .ops
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, op)| matches!(op, AgentOp::Stop { .. })));
     let huddle = execute(&env, &invocation("/omo-huddle", "status"))
         .await
         .unwrap();

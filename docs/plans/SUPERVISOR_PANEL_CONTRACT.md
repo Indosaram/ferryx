@@ -15,7 +15,7 @@ Code: hub `crates/ferryx-hub/src/supervisor/panel_contract.rs` (serde camelCase)
 | `ActionKind` | answered, retried, resumed, cancelled, stopped, ruleChanged, finished, escalated |
 | `EvidenceRef` / `UndoHandle` | `{kind, id}` / `{kind, payload}`; only `receipt`, `delivery`, `stateTransition` and `commit` are delivery events (D9); `prompt`, `session`, `goal` and `answerHistory` name a subject or a reason and leave a claim Unverified |
 | `ActionEntry` | `{id, incidentKey, sessionRef?, kind, summary, basis, evidence[], undo?, live, createdAtMs, updatedAtMs}`; one row per `incidentKey`, updated in place |
-| `Escalation` | `{sessionRef, prompt, recommendedIndex, reason, createdAtMs}`; recommendation mandatory |
+| `Escalation` | `{sessionRef, prompt, recommendedIndex?, reason, createdAtMs}`; `recommendedIndex` is absent only when the supervisor recommends no option (a spend offer with no option that declines it); then Enter or any one-tap answer picks nothing |
 | `AnswerDecision` | `{type:"answer", optionIndex, basis}` / `{type:"escalate", recommendedIndex, reason}` |
 | `RuleKind` | upstreamRetry, stallRestart, quotaResume, askBeforeIrreversible |
 | `RuleScope` | `{repo?, hostId?, agent?}` (null = any) |

@@ -23,29 +23,29 @@ pub mod agent_memory_project;
 pub mod awake;
 pub mod chat_dispatch;
 pub mod chat_events;
-pub mod chat_outbox;
 pub mod chat_push;
 pub mod chat_seams;
 pub mod chat_tokens;
+pub mod supervisor_pane_chat;
+pub mod supervisor_pane_files;
 pub use chat_tokens::chat_token_request;
 pub mod group_holder;
+pub mod legacy_chat_outbox;
 pub mod memory_sync;
 
-/// Daemon start, every lease role: opens this machine's memory store and starts the chat outbox
-/// and memory exchange drivers for the daemon's lifetime.
+/// Daemon start, every lease role: opens this machine's memory store, starts the memory
+/// exchange driver for the daemon's lifetime and hands on sends an earlier build queued.
 pub fn spawn_chat_runtime(state: &Arc<RemoteGatewayState>) {
     // Held weakly, as every other task the daemon starts with its gateway: a dropped daemon
     // drops its gateway (and the machine services the parent-notice watcher waits on).
-    let gateway = Arc::downgrade(state);
-    memory_sync::register_gateway(gateway.clone());
+    memory_sync::register_gateway(Arc::downgrade(state));
+    // A test daemon never reads the real data dir's outbox files.
+    #[cfg(not(any(test, feature = "test-support")))]
+    legacy_chat_outbox::spawn(Arc::downgrade(state));
     ferryx_foundation::task::spawn(async move {
         if let Err(failure) = memory_sync::reload_active_bot().await {
             tracing::debug!(code = %failure.code, "the supervisor memory store was not opened");
         }
-        if gateway.upgrade().is_none() {
-            return;
-        }
-        chat_outbox::spawn_driver(gateway);
     });
 }
 
@@ -76,6 +76,8 @@ pub use setup::{
     SLACK_TEAM_UNRESOLVED,
 };
 
+pub mod agent_home;
+pub mod agent_login;
 pub mod bridge;
 pub mod checkpoint;
 pub mod cli;
@@ -91,6 +93,7 @@ pub mod mcp;
 pub mod observer;
 pub mod orchestration;
 pub mod panel;
+pub mod supervisor_move;
 
 pub use bridge::*;
 pub use checkpoint::*;
@@ -104,7 +107,6 @@ pub use gateway_bridge::{
 pub use lease::*;
 pub use lifecycle::*;
 pub use mcp::*;
-pub use orchestration::install_orchestration_host;
 pub use panel::*;
 
 pub use observer::*;
@@ -138,6 +140,9 @@ pub struct DaemonBridge {
     /// The hub generation whose supervisor dispatches this bridge delivers
     /// ([`DaemonBridge::for_generation`]); `None` outside one.
     pub(crate) generation: Option<BridgeGeneration>,
+    /// Whom the pane requests of this bridge are sent as: the supervisor, or the scheduler for
+    /// its agent jobs ([`DaemonBridge::for_jobs`]).
+    pub(crate) sender: crate::agent_control::fence::Sender,
 }
 
 /// What a generation's bridge checks before it sends a supervisor dispatch: the generation's
@@ -438,6 +443,9 @@ pub struct Installed {
     pub fence_gate: Option<Arc<ferryx_hub::supervisor::fence_gate::FenceGate>>,
     /// What the messengers' connections installed; dropping it withdraws that.
     pub connections: Vec<Box<dyn std::any::Any + Send + Sync>>,
+    /// The pane launcher and message route of the supervisor's pane sessions.
+    pub launcher: Option<Arc<ferryx_hub::supervisor::pane_host::PaneLauncher>>,
+    pub messages: Option<Arc<ferryx_hub::supervisor::messages::Messages>>,
 }
 
 hub_slot! {

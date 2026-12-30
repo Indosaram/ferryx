@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { TunnelError } from "./attachTunnel";
 import { isHostUnknownError, userFacingCode, userFacingError } from "./userFacingError";
+import { hubOnlyResumeText } from "../lib/rolePanes";
 
 class Coded extends Error {
   constructor(readonly code: string, message: string, readonly status?: number) {
@@ -9,6 +10,11 @@ class Coded extends Error {
 }
 
 describe("userFacingError", () => {
+  it("says to open the supervisor when a role conversation was resumed outside its hub", () => {
+    const refused = new Coded("LAUNCH_PROFILE_HUB_ONLY", "this conversation belongs to the supervisor's hub; only the hub resumes it");
+    expect(userFacingError(refused, { action: "open this session" })).toBe(hubOnlyResumeText("en"));
+  });
+
   it("never leaks the raw provider message, code or id", () => {
     const raw = new Coded(
       "MAIL_FAILED",

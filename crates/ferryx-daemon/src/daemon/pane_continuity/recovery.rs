@@ -683,11 +683,14 @@ async fn panes_done_waiting(
 /// The sessions alive here, in an older daemon or in a retired keeper. Blocking.
 fn held_sessions(
     store: &PaneContinuityStore,
+    recorder: &super::records::PaneRecorder,
     terminals: &crate::terminal::TerminalService,
     router: &crate::daemon::proxy::SessionRouter,
     metadata: &parking_lot::RwLock<crate::daemon::session_service::SessionMetaTable>,
 ) -> HashSet<String> {
     let mut held: HashSet<String> = terminals.list_sessions().into_iter().collect();
+    // The hub resumes these itself; a layout leaf of one is not an unrecorded pane either.
+    held.extend(recorder.hub_resumed_ids());
     for peer in router.legacy_peers() {
         held.extend(peer.session_ids());
     }
@@ -964,6 +967,7 @@ fn queue_restore(claims: &Arc<SpawnClaims>, record: PaneRecord) -> QueuedRestore
             Some(TerminalStartup::AgentResume {
                 agent_type: agent_type.clone(),
                 provider_session: provider_session.clone(),
+                profile: None,
             })
         }
         _ => None,
@@ -1128,13 +1132,14 @@ impl DaemonSessionService {
             let _ = self.forget_layout(workspace_id).await;
         }
         let store = Arc::clone(&self.pane_continuity);
+        let recorder = Arc::clone(&self.pane_records);
         let terminals = Arc::clone(&self.terminal_service);
         let router = Arc::clone(&self.session_router);
         let metadata = Arc::clone(&self.session_metadata);
         let parked = self
             .pane_records
             .apply(move |file| {
-                let held = held_sessions(&store, &terminals, &router, &metadata);
+                let held = held_sessions(&store, &recorder, &terminals, &router, &metadata);
                 for (id, record) in &mut file.records {
                     if !gone.contains(&record.workspace_id) || held.contains(id) {
                         continue;
@@ -1167,13 +1172,14 @@ impl DaemonSessionService {
             return input;
         }
         let store = Arc::clone(&self.pane_continuity);
+        let recorder = Arc::clone(&self.pane_records);
         let terminals = Arc::clone(&self.terminal_service);
         let router = Arc::clone(&self.session_router);
         let metadata = Arc::clone(&self.session_metadata);
         let candidates = Arc::clone(&input);
         let listing = self.recovery.listing();
         let found = ferryx_foundation::task::spawn_blocking(move || {
-            let held = held_sessions(&store, &terminals, &router, &metadata);
+            let held = held_sessions(&store, &recorder, &terminals, &router, &metadata);
             let mut dying = HashMap::new();
             let mut deferred = HashSet::new();
             for (id, record) in &store.records().records {
@@ -1312,6 +1318,7 @@ impl DaemonSessionService {
     /// that nothing was written or queued.
     async fn write_plan(&self, input: Arc<PlanInput>) -> Result<(), PaneStoreError> {
         let store = Arc::clone(&self.pane_continuity);
+        let recorder = Arc::clone(&self.pane_records);
         let workspaces = Arc::clone(&self.workspace_service);
         let terminals = Arc::clone(&self.terminal_service);
         let router = Arc::clone(&self.session_router);
@@ -1324,7 +1331,7 @@ impl DaemonSessionService {
         let evidence = input.evidence;
         let planned = ferryx_foundation::task::spawn_blocking(move || {
             let evidence = &input.evidence;
-            let held = held_sessions(&store, &terminals, &router, &metadata);
+            let held = held_sessions(&store, &recorder, &terminals, &router, &metadata);
             let workspace = |record: &PaneRecord| Self::pane_workspace(&workspaces, record);
             let Ok((restores, absent, waiting)) = store.update_records_blocking(|file| {
                 file.header.host_boot_time_ms =

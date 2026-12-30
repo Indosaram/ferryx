@@ -589,8 +589,6 @@ enum Held {
     LanePause,
     /// The quota of the lane is used up.
     Quota,
-    /// Its check was refused (a limit, a fence, a missing agent) or failed.
-    Check,
     /// Its review was refused.
     Review,
     /// It waits for its parts.
@@ -616,7 +614,7 @@ impl Held {
     /// The state of the goal once nothing holds the run.
     fn freed(self) -> &'static str {
         match self {
-            Self::Quota | Self::Check | Self::Review | Self::Parts => "verifying",
+            Self::Quota | Self::Review | Self::Parts => "verifying",
             _ => "running",
         }
     }
@@ -655,11 +653,6 @@ impl Held {
             Self::Quota => {
                 let now = T0 + minute * MINUTE_MS;
                 ferryx_hub_engine::spend_guard::mark_quota_blocked(&rig.pool, "ledger", "429", now)
-                    .await
-                    .unwrap();
-            }
-            Self::Check => {
-                run("UPDATE supervisor_goals SET verify_judge_retry_at_ms = 1")
                     .await
                     .unwrap();
             }
@@ -763,11 +756,6 @@ impl Held {
                     .await
                     .unwrap());
             }
-            Self::Check => {
-                run("UPDATE supervisor_goals SET verify_judge_retry_at_ms = NULL")
-                    .await
-                    .unwrap();
-            }
             Self::Review => {
                 ferryx_hub_engine::lanes::guard::set_queued_reason(&rig.pool, "ledger", None)
                     .await
@@ -815,7 +803,6 @@ async fn the_clocks_stand_still_under_every_hold() {
         Held::GoalPause,
         Held::LanePause,
         Held::Quota,
-        Held::Check,
         Held::Review,
         Held::Parts,
         Held::Goal("ready"),

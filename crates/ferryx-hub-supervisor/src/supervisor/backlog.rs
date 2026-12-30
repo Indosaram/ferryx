@@ -457,10 +457,10 @@ pub async fn start_block_reason(pool: &SqlitePool) -> Result<Option<String>, Sup
         .await
         .map_err(storage_error)?
     {
-        let used = usage_limits::used_today(pool, Utc::now())
+        let used = usage_limits::today(pool, Utc::now())
             .await
             .map_err(storage_error)?;
-        if used >= day_limit {
+        if used.total() >= day_limit {
             return Ok(Some(crate::locale::text(
                 "일일 토큰 한도에 도달했습니다.",
                 "Daily token limit reached.",

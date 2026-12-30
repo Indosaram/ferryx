@@ -36,6 +36,16 @@ function createSession(overrides: Partial<TerminalSession> = {}): TerminalSessio
 
 describe("agentResumeAffordance", () => {
 describe("getAgentReconnectAffordance", () => {
+  it("stops offering a resume the daemon refused as the hub's", () => {
+    const refused = createSession({
+      reconnectLifecycle: "failed",
+      reconnectError: { code: "LAUNCH_PROFILE_HUB_ONLY", message: "this conversation belongs to the supervisor's hub; only the hub resumes it" },
+    });
+    expect(getAgentReconnectAffordance(refused)).toMatchObject({ status: "hub_only", canReconnect: false, canRetry: false });
+    const other = createSession({ reconnectLifecycle: "failed", reconnectError: { code: "AGENT_RESUME_INVALID", message: "bad" } });
+    expect(getAgentReconnectAffordance(other).canRetry).toBe(true);
+  });
+
   it("does not advertise reconnect for argv-only agents without authoritative capture", () => {
     const session = createSession({
       agentType: "devin",

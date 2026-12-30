@@ -695,7 +695,19 @@ mod spawned {
             .handle_spawn("hub-1-worker", "ws", options(), None)
             .await
             .unwrap();
-        assert_eq!(tab_of(&daemon, &id).await, (None, true));
+        // D-A: a supervisor's pane is recorded as Background (never awaits a tab) and is omitted
+        // from listings meant for people.
+        let rows = daemon
+            .service
+            .machine_sessions_routed(Epoch(1))
+            .await
+            .unwrap();
+        assert!(
+            rows.sessions.iter().all(|row| row.target.session_id != id),
+            "supervisor pane must stay hidden from machine_sessions_routed"
+        );
+        assert_eq!(daemon.on_disk(&id).unwrap().tab, Some(PaneTab::Background));
+        assert!(!daemon.service.shown_to_people(&id));
         daemon.service.handle_close(&id).await.unwrap();
 
         // A lane on this machine that a supervisor elsewhere asked for, and a person's pane in a
@@ -1728,6 +1740,9 @@ mod spawned {
                     startup: None,
                     requested_session_id: None,
                 },
+                launch_profile: None,
+                pane_name: None,
+                created_at_unix_ms: None,
             },
         );
 

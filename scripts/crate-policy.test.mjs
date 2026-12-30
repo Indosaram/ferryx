@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FORBIDDEN, forbiddenEdges, testedCrates } from "./crate-policy.mjs";
+import { FORBIDDEN, forbiddenEdges, outsideSources, testedCrates, treeFiles } from "./crate-policy.mjs";
 
 const tree = crates => {
   const root = mkdtempSync(join(tmpdir(), "crate-policy-"));
@@ -24,6 +24,21 @@ test("a forbidden edge through a path dependency fails", () => {
 
 test("the repository has no forbidden edge", () => {
   expect(forbiddenEdges(join(import.meta.dir, ".."))).toEqual([]);
+});
+
+test("a crate naming another repository as its source fails", () => {
+  const root = tree({
+    "crates/a": '[package]\nname = "a"\nrepository = "https://github.com/Indosaram/keyferryx"\n',
+    "crates/b": '[package]\nname = "b"\nrepository = "https://github.com/Indosaram/ferryx"\n',
+    "crates/c": '[package]\nname = "c"\n',
+  });
+  const files = ["crates/a/Cargo.toml", "crates/b/Cargo.toml", "crates/c/Cargo.toml"];
+  expect(outsideSources(root, files)).toEqual(["crates/a/Cargo.toml names https://github.com/Indosaram/keyferryx as its source"]);
+});
+
+test("no crate of the repository names another repository as its source", () => {
+  const root = join(import.meta.dir, "..");
+  expect(outsideSources(root, treeFiles(root))).toEqual([]);
 });
 
 test("a crate with a test is listed, one without is not", () => {

@@ -11,6 +11,7 @@ import { ComposerSettingPills, type ComposerLevelSetting, type ComposerModelSett
 import type { ComposerControlChange } from "../MobileChatComposer";
 import type { ComposerHarnessChoices } from "./composerTypes";
 
+import { tr } from "../../../mail/app/i18n/language";
 const plain = (values: readonly string[]) => values.map((value) => ({ value, label: value }));
 
 const pickerHarness = (id: string, label: string, models: PickerHarness["models"] = []): PickerHarness => ({
@@ -80,7 +81,7 @@ export function ComposerSessionOptions({
           onApplyControl?.({ controlId: effortOption.id, valueId, label: valueId, apply: effortOption.apply }),
       }
     : thinkingControl !== undefined && thinkingControl.levels.length > 0 && !sheetSetsEffort
-      ? { testId: "composer-thinking-control", label: "Thinking", levels: thinkingControl.levels, current: thinkingControl.current, onChange: thinkingControl.onChange }
+      ? { testId: "composer-thinking-control", label: tr("Thinking", "생각"), levels: thinkingControl.levels, current: thinkingControl.current, onChange: thinkingControl.onChange }
       : undefined;
   const modelEffort =
     models !== null && effortChoices.length > 0
@@ -126,7 +127,7 @@ export function ComposerSessionOptions({
           },
           effort: pickerEffort?.current ?? null,
           onEffortChange: (value) => pickerEffort?.onChange(value),
-          notice: otherHarnesses.length > 0 ? "Another agent opens in a new chat beside this one." : null,
+          notice: otherHarnesses.length > 0 ? tr("Another agent opens in a new chat beside this one.", "다른 에이전트는 이 대화 옆의 새 대화에서 열립니다.") : null,
         }
       : undefined;
 
@@ -135,7 +136,7 @@ export function ComposerSessionOptions({
       ? [
           {
             testId: "composer-execution-mode-control",
-            label: "Mode",
+            label: tr("Mode", "모드"),
             value: executionModeControl.current,
             options: plain(executionModeControl.modes),
             onSelect: (mode) => executionModeControl.onChange(mode),

@@ -146,7 +146,8 @@ mod native_input_tests {
     }
 }
 
-/// A chat send stays open for the whole reply; the desktop's other requests must not wait for it.
+/// A setup run stays open for its whole import turn; the desktop's other requests must not wait
+/// for it.
 #[cfg(all(test, unix, feature = "desktop"))]
 mod turn_connection_tests {
     use super::*;
@@ -158,8 +159,8 @@ mod turn_connection_tests {
 
     const BOUND: Duration = Duration::from_secs(10);
 
-    /// A daemon that answers everything at once except a send, which it holds until released. A
-    /// send or cancel naming a bot is refused first as hosted elsewhere when `elsewhere` is set.
+    /// A daemon that answers everything at once except a setup run, which it holds until released.
+    /// A request naming a bot is refused first as hosted elsewhere when `elsewhere` is set.
     async fn fake_daemon(
         listener: tokio::net::UnixListener,
         elsewhere: bool,
@@ -176,7 +177,7 @@ mod turn_connection_tests {
                     let request: serde_json::Value = serde_json::from_str(&line).unwrap();
                     let kind = request["type"].as_str().unwrap_or_default();
                     let forwarded = kind == "supervisorBots";
-                    let send = line.contains("\"sendTurn\"");
+                    let send = line.contains("\"supervisorSetup\"");
                     let answer = match kind {
                         "handshake" => serde_json::to_value(DaemonResponse::HandshakeOk {
                             version: DAEMON_PROTOCOL_VERSION,
@@ -245,10 +246,13 @@ mod turn_connection_tests {
             op,
             supervisor_id: Some("work".into()),
         };
-        let send = chat(ChatOp::SendTurn {
-            thread_id: "t".into(),
-            input: serde_json::from_value(serde_json::json!({ "prompt": "p" })).unwrap(),
-        });
+        // A setup run answers only after its import turn.
+        let send: DaemonRequest = serde_json::from_value(serde_json::json!({
+            "type": "supervisorSetup",
+            "request": {"action": "run", "importMemory": false, "projects": []},
+            "supervisorId": "work",
+        }))
+        .unwrap();
         let sending = tokio::spawn({
             let client = client.clone();
             async move { crate::ipc::supervisor::send(&client, send).await }
@@ -259,10 +263,7 @@ mod turn_connection_tests {
             .unwrap();
 
         for request in [
-            chat(ChatOp::CancelTurn {
-                thread_id: "t".into(),
-                request_id: "r".into(),
-            }),
+            chat(ChatOp::SupervisorSessions {}),
             DaemonRequest::SupervisorSnapshot {
                 supervisor_id: None,
             },
@@ -283,12 +284,12 @@ mod turn_connection_tests {
     }
 
     #[tokio::test]
-    async fn a_cancel_and_a_read_are_answered_while_a_send_is_open() {
+    async fn a_chat_read_and_a_snapshot_are_answered_while_a_setup_run_is_open() {
         others_are_answered_during_a_send(false).await;
     }
 
     #[tokio::test]
-    async fn a_cancel_and_a_read_are_answered_while_a_forwarded_send_is_open() {
+    async fn a_chat_read_and_a_snapshot_are_answered_while_a_forwarded_setup_run_is_open() {
         others_are_answered_during_a_send(true).await;
     }
 }

@@ -466,7 +466,6 @@ async fn status_lists_a_failing_supervisor_role_with_its_last_error_and_since_wh
 fn core_reading(available: bool) -> ferryx_hub_engine::supervisor::setup::CoreReading {
     ferryx_hub_engine::supervisor::setup::CoreReading {
         started: true,
-        unsupported: false,
         status: ferryx_hub_engine::supervisor::core_agent::CoreStatus {
             harness: Some("h".to_owned()),
             available,

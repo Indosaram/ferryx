@@ -8,6 +8,19 @@ pub fn quote_posix(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// What ends a bracketed paste.
+pub const PASTE_END: &str = "\u{1b}[201~";
+
+/// `body` as text that may be typed into a terminal: every paste terminator is removed, then
+/// every control character except CR, LF and TAB (ESC and the C1 ones included), so it can
+/// neither end a paste early nor press a key.
+pub fn paste_safe(body: &str) -> String {
+    body.replace(PASTE_END, "")
+        .chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\r' | '\n' | '\t'))
+        .collect()
+}
+
 /// Constant-time byte-slice comparison to avoid timing side-channels on Bearer auth.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let max_len = a.len().max(b.len());

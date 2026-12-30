@@ -13,12 +13,12 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 
-#[cfg(feature = "hub-voice")]
-use crate::discord_surface::{interaction_channel, interaction_user, voice_channel_option};
 use crate::discord_surface::{
     interaction_guild, voice_gateway_update, voice_state_payload, voice_subcommand,
     VoiceGatewayUpdate,
 };
+#[cfg(feature = "hub-voice")]
+use crate::discord_surface::{interaction_user, voice_channel_option};
 use crate::running_bot::BotSlot;
 use crate::voice::VoiceSettings;
 #[cfg(feature = "hub-voice")]
@@ -120,6 +120,22 @@ pub fn observe(frame: &Value) {
     let _ = notices().send(update);
 }
 
+/// Whether anyone but `owner` and the bot may be in `voice_channel` of `guild` now, as the
+/// gateway's voice states last said. States that do not show the owner in that channel (none
+/// read yet, or lost with a gateway reconnect) are not known, and unknown counts as others.
+pub fn others_in(guild: u64, voice_channel: u64, owner: u64) -> bool {
+    let bot = BOT_USER.get();
+    STATES.with(|states| {
+        let Some(users) = states.get(&guild) else {
+            return true;
+        };
+        users.get(&owner) != Some(&voice_channel)
+            || users.iter().any(|(user, channel)| {
+                *channel == voice_channel && *user != owner && Some(*user) != bot
+            })
+    })
+}
+
 pub async fn answer(data: &Value) -> Result<String, String> {
     let settings = VoiceSettings::from_lookup(&|name| crate::hub_env::var(name).ok());
     match voice_subcommand(data).unwrap_or("") {
@@ -162,7 +178,6 @@ async fn join(settings: &VoiceSettings, data: &Value) -> Result<String, String> 
         let bot = BOT_USER
             .get()
             .ok_or("Discord gateway has not identified yet.")?;
-        let text_channel = interaction_channel(data).unwrap_or_default();
         let (generation, epoch) = retire(guild_id).await;
         let mut notices = notices().subscribe();
         send_state(guild_id, Some(voice_channel)).await?;
@@ -211,18 +226,12 @@ async fn join(settings: &VoiceSettings, data: &Value) -> Result<String, String> 
         let silence = settings.silence();
         let min_speech = settings.min_speech();
         let max_speech = settings.max_speech();
-        if !text_channel.is_empty() {
-            crate::voice_session::bind(
-                voice_channel,
-                crate::voice_session::discord_text_session(guild_id, &text_channel),
-            );
-        }
+        crate::voice_session::bind(guild_id, voice_channel, user_id);
         let owned = settings.clone();
         crate::running_bot::spawn(listen(
             packet_rx,
             driver,
             owned,
-            text_channel,
             voice_channel,
             bot,
             stop_rx,
@@ -233,7 +242,7 @@ async fn join(settings: &VoiceSettings, data: &Value) -> Result<String, String> 
             max_speech,
         ));
         Ok(format!(
-            "Joined <#{voice_channel}>. I will answer in this text channel and play the audio in voice."
+            "Joined <#{voice_channel}>. I answer your speech out loud there."
         ))
     }
 }
@@ -414,7 +423,6 @@ async fn listen(
     mut receiver: mpsc::Receiver<VoicePacket>,
     driver: Arc<Mutex<songbird::Driver>>,
     settings: VoiceSettings,
-    text_channel: String,
     voice_channel_id: u64,
     bot_user_id: u64,
     mut stop: watch::Receiver<bool>,
@@ -470,12 +478,10 @@ async fn listen(
         let mine = turn.fetch_add(1, Ordering::AcqRel) + 1;
         let settings = settings.clone();
         let driver = driver.clone();
-        let text_channel = text_channel.clone();
         let turn = turn.clone();
         let generation = generation.clone();
         worker = Some(crate::running_bot::spawn(speak_turn(
             driver,
-            text_channel,
             settings,
             utterance,
             voice_channel_id,
@@ -489,14 +495,12 @@ async fn listen(
         handle.abort();
     }
     driver.lock().await.stop();
-    let _ = voice_channel_id;
 }
 
 #[cfg(feature = "hub-voice")]
 #[allow(clippy::too_many_arguments)]
 async fn speak_turn(
     driver: Arc<Mutex<songbird::Driver>>,
-    text_channel: String,
     settings: VoiceSettings,
     utterance: Utterance,
     voice_channel_id: u64,
@@ -536,33 +540,48 @@ async fn speak_turn(
     {
         return;
     }
-    let response =
+    let spoken =
         match crate::voice_session::respond_bound(voice_channel_id, utterance.user_id, &transcript)
             .await
         {
-            Ok(text) => text,
+            // Nothing to say: not the owner, an empty reply, or one an earlier utterance speaks.
+            Ok(None) => return,
+            Ok(Some(spoken)) => spoken,
             Err(error) => {
                 tracing::warn!(%error, "voice turn failed");
                 return;
             }
         };
+    // The answer took its time: who is in the room is read again before it is spoken.
+    let mut response = crate::voice_session::sayable(voice_channel_id, &spoken);
     if spoken_text(&response).is_empty()
         || generation.load(Ordering::Acquire) != epoch
         || turn.load(Ordering::Acquire) != mine
     {
         return;
     }
-    if !text_channel.is_empty() {
-        let _ = crate::chat::discord::deliver(&text_channel, &response).await;
-    }
     let voice = settings.tts_voice().to_owned();
-    let pcm = match crate::voice::synthesize_pcm(&tts, &voice, &response).await {
+    let mut pcm = match crate::voice::synthesize_pcm(&tts, &voice, &response).await {
         Ok(bytes) => bytes,
         Err(error) => {
             tracing::warn!(%error, "failed to play the voice reply");
             return;
         }
     };
+    // Followed from before the last look at the room, so nobody entering after it is missed.
+    let entered = notices().subscribe();
+    // And once more after synthesis, right before it is played.
+    let now = crate::voice_session::sayable(voice_channel_id, &spoken);
+    if now != response {
+        response = now;
+        pcm = match crate::voice::synthesize_pcm(&tts, &voice, &response).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(%error, "failed to play the voice reply");
+                return;
+            }
+        };
+    }
     if pcm.is_empty()
         || generation.load(Ordering::Acquire) != epoch
         || turn.load(Ordering::Acquire) != mine
@@ -571,7 +590,119 @@ async fn speak_turn(
     }
     let samples = pcm_bytes_to_samples(&pcm);
     let input = pcm_input(OPENAI_PCM_RATE, u32::from(OPENAI_PCM_CHANNELS), &samples);
-    driver.lock().await.play_input(input);
+    let playing = driver.lock().await.play_input(input);
+    if spoken.private && response == spoken.text {
+        let length = Duration::from_secs_f64(
+            samples.len() as f64 / (f64::from(OPENAI_PCM_RATE) * f64::from(OPENAI_PCM_CHANNELS)),
+        );
+        crate::running_bot::spawn(guard_private_clip(
+            driver,
+            playing,
+            entered,
+            length,
+            voice_channel_id,
+            tts,
+            voice,
+        ));
+    }
+}
+
+#[cfg(feature = "hub-voice")]
+async fn still_playing(playing: &songbird::tracks::TrackHandle) -> bool {
+    matches!(
+        playing.get_info().await,
+        Ok(songbird::tracks::TrackState {
+            playing: songbird::tracks::PlayMode::Play | songbird::tracks::PlayMode::Pause,
+            ..
+        })
+    )
+}
+
+/// What a gateway update says about who is in a voice channel.
+#[cfg(any(feature = "hub-voice", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum RoomChange {
+    None,
+    /// Someone may have entered: the room is read again.
+    Maybe,
+    /// No more updates come.
+    Gone,
+}
+
+#[cfg(any(feature = "hub-voice", test))]
+fn room_change(
+    update: &Result<VoiceGatewayUpdate, broadcast::error::RecvError>,
+    voice_channel_id: u64,
+) -> RoomChange {
+    match update {
+        Ok(VoiceGatewayUpdate::State { channel_id, .. })
+            if *channel_id == Some(voice_channel_id) =>
+        {
+            RoomChange::Maybe
+        }
+        Ok(_) => RoomChange::None,
+        // Missed updates: the room is read as it is now.
+        Err(broadcast::error::RecvError::Lagged(_)) => RoomChange::Maybe,
+        Err(broadcast::error::RecvError::Closed) => RoomChange::Gone,
+    }
+}
+
+/// Stops a private answer while it plays as soon as someone else enters the room, and says only
+/// that the answer is in the owner's supervisor chat.
+#[cfg(feature = "hub-voice")]
+async fn guard_private_clip(
+    driver: Arc<Mutex<songbird::Driver>>,
+    playing: songbird::tracks::TrackHandle,
+    mut entered: broadcast::Receiver<VoiceGatewayUpdate>,
+    length: Duration,
+    voice_channel_id: u64,
+    tts: crate::voice::SpeechEndpoint,
+    voice: String,
+) {
+    // The nominal length first; then the track itself says whether it still plays, so a clip
+    // that started late is guarded to its real end.
+    let ends = tokio::time::sleep(length);
+    tokio::pin!(ends);
+    loop {
+        let update = tokio::select! {
+            () = &mut ends => {
+                if still_playing(&playing).await {
+                    ends.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(1));
+                    continue;
+                }
+                return;
+            }
+            update = entered.recv() => update,
+        };
+        match room_change(&update, voice_channel_id) {
+            RoomChange::None => continue,
+            // Nobody can say any more who is in the room: unknown counts as others.
+            RoomChange::Gone => {}
+            RoomChange::Maybe => {
+                if crate::voice_session::listeners_now(voice_channel_id)
+                    == crate::voice_session::Listeners::Owner
+                {
+                    continue;
+                }
+            }
+        }
+        if let Err(error) = playing.stop() {
+            tracing::warn!(%error, "a private voice answer was not stopped");
+        }
+        let notice = crate::voice_session::answer_kept_private();
+        match crate::voice::synthesize_pcm(&tts, &voice, &notice).await {
+            Ok(pcm) if !pcm.is_empty() => {
+                let samples = pcm_bytes_to_samples(&pcm);
+                let input = pcm_input(OPENAI_PCM_RATE, u32::from(OPENAI_PCM_CHANNELS), &samples);
+                driver.lock().await.play_input(input);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "the notice of a stopped voice answer was not spoken")
+            }
+        }
+        return;
+    }
 }
 
 #[cfg(feature = "hub-voice")]
@@ -597,6 +728,56 @@ fn pcm_f32_bytes(samples: &[i16]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Voice states that do not show the owner in the channel are unknown and count as others;
+    /// only the owner alone (with the bot) is private.
+    #[test]
+    fn unknown_voice_states_count_as_others_in_the_room() {
+        let (guild, channel, owner) = (4401, 77, 5);
+        assert!(
+            others_in(guild, channel, owner),
+            "no states read for the guild"
+        );
+        STATES.with(|states| states.entry(guild).or_default().insert(9, channel));
+        assert!(
+            others_in(guild, channel, owner),
+            "the owner's own state is missing"
+        );
+        STATES.with(|states| {
+            let users = states.entry(guild).or_default();
+            users.remove(&9);
+            users.insert(owner, channel);
+        });
+        assert!(!others_in(guild, channel, owner), "the owner alone");
+        STATES.with(|states| states.entry(guild).or_default().insert(6, channel));
+        assert!(others_in(guild, channel, owner), "someone joined");
+        STATES.with(|states| states.remove(&guild));
+    }
+
+    /// Someone entering the channel, or updates that were missed, make a playing private answer
+    /// read the room again; other channels and other updates do not.
+    #[test]
+    fn an_entry_into_the_channel_reads_the_room_again() {
+        let state = |channel_id| {
+            Ok(VoiceGatewayUpdate::State {
+                guild_id: 1,
+                user_id: 6,
+                session_id: "s".into(),
+                channel_id,
+            })
+        };
+        assert_eq!(room_change(&state(Some(77)), 77), RoomChange::Maybe);
+        assert_eq!(room_change(&state(Some(78)), 77), RoomChange::None);
+        assert_eq!(room_change(&state(None), 77), RoomChange::None);
+        assert_eq!(
+            room_change(&Err(broadcast::error::RecvError::Lagged(3)), 77),
+            RoomChange::Maybe
+        );
+        assert_eq!(
+            room_change(&Err(broadcast::error::RecvError::Closed), 77),
+            RoomChange::Gone
+        );
+    }
 
     /// A call whose driver never lets go of its lock does not hold up the hub that closes.
     #[tokio::test(start_paused = true)]

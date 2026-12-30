@@ -76,6 +76,7 @@ async fn desktop_submit_reuses_a_live_pty_without_a_network_listener() {
         ferryx_foundation::blocking::run_blocking(move || Ok(terminal.spawn_shell(80, 24)?))
             .await
             .expect("spawn isolated test pane");
+    crate::test_support::read_as_idle_agent(&state.agent_events, &session);
     let mut submit = request(&state, DesktopReferenceChatKind::Submit, &session);
     submit.registry_id = Some("droid".into());
     submit.params = serde_json::json!({ "text": "echo desktop-chat-probe", "origin": "chat" });
@@ -100,6 +101,7 @@ async fn desktop_local_file_stage_registers_in_daemon_and_submits_without_404() 
     let workdir = root.path().join("project");
     std::fs::create_dir_all(&workdir).expect("create project dir");
     let session = spawn_isolated_shell_in(&state, workdir.clone()).await;
+    crate::test_support::read_as_idle_agent(&state.agent_events, &session);
 
     let stage_params = serde_json::json!({
         "name": "notes.txt",

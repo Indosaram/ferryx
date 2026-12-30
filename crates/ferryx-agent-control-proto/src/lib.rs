@@ -11,11 +11,17 @@ pub mod fence;
 pub mod inbox;
 pub mod policy;
 pub mod result;
+pub mod turn_result;
 
 pub use result::{
     classify_exit_without_report, ChildExitContext, ChildResultReport, ChildResultStatus,
     ExitWithoutReportReason, AGENT_CONTROL_CHILD_RESULT_CAPABILITY, MAX_CHILD_RESULT_ARTIFACTS,
     MAX_CHILD_RESULT_ARTIFACT_CHARS, MAX_CHILD_RESULT_ID_CHARS, MAX_CHILD_RESULT_SUMMARY_CHARS,
+};
+pub use turn_result::{
+    TurnResult, TurnResultEvent, TurnResultNotice, AGENT_CONTROL_TURN_RESULT_CAPABILITY,
+    MAX_TURN_RESULT_MESSAGE_CHARS, MAX_TURN_RESULT_TEXT_CHARS, TURN_RESULT_AGENT_EXITED_CODE,
+    TURN_RESULT_PROVIDER_ERROR_CODE, TURN_RESULT_QUOTA_EXCEEDED_CODE,
 };
 
 /// Inbox asks and answers (`AskPayload`, `InboxAnswerPayload`, `InboxCancelPayload`).
@@ -173,6 +179,289 @@ pub struct NextActionHint {
     pub suggested_command: Option<String>,
 }
 
+/// Role of a launched agent pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LaunchRole {
+    Supervisor,
+    Channel,
+    Worker,
+    Job,
+}
+
+/// A pane the supervisor's hub launched, as a session listing names it: its role and the name it
+/// was launched with (the channel's address for a channel pane, the task for a worker or job).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RolePane {
+    pub role: LaunchRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Permission mode for a launched agent pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LaunchPermission {
+    Supervised,
+    #[serde(rename = "auto-accept-edits")]
+    AutoAcceptEdits,
+    Auto,
+    #[serde(rename = "full-access")]
+    FullAccess,
+    ReadOnly,
+}
+
+impl LaunchPermission {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Supervised => "supervised",
+            Self::AutoAcceptEdits => "auto-accept-edits",
+            Self::Auto => "auto",
+            Self::FullAccess => "full-access",
+            Self::ReadOnly => "readOnly",
+        }
+    }
+}
+
+/// Per-launch MCP server entry passed in [`LaunchProfile`].
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchMcpServer {
+    pub name: String,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+/// Arguments and environment values can carry secrets, so they never reach a log.
+impl std::fmt::Debug for LaunchMcpServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchMcpServer")
+            .field("name", &self.name)
+            .field("command", &self.command)
+            .field("args", &self.args.len())
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// Optional launch profile for an agent pane, stored and reapplied on resume.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchProfile {
+    pub role: LaunchRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<LaunchMcpServer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<LaunchPermission>,
+    /// Variables that may be secrets. The pane reads each from a private file (`<NAME>_FILE`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// The hub's own variables for its panes, set as they are. Only this computer's hub sets them.
+    #[serde(default, skip_serializing_if = "HubPaneEnv::is_empty")]
+    pub hub_env: HubPaneEnv,
+    #[serde(default)]
+    pub vault: bool,
+}
+
+/// The account home a pane's agent signs in from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "path", rename_all = "camelCase")]
+pub enum PaneAccountHome {
+    /// `CLAUDE_CONFIG_DIR`.
+    Claude(String),
+    /// `CODEX_HOME`.
+    Codex(String),
+}
+
+impl PaneAccountHome {
+    /// The variable the agent reads its home from, and that home.
+    pub fn variable(&self) -> (&'static str, &str) {
+        match self {
+            Self::Claude(path) => ("CLAUDE_CONFIG_DIR", path),
+            Self::Codex(path) => ("CODEX_HOME", path),
+        }
+    }
+
+    /// The home that `name` (`CLAUDE_CONFIG_DIR` or `CODEX_HOME`) names, or `None`.
+    pub fn from_variable(name: &str, path: &str) -> Option<Self> {
+        match name {
+            "CLAUDE_CONFIG_DIR" => Some(Self::Claude(path.to_owned())),
+            "CODEX_HOME" => Some(Self::Codex(path.to_owned())),
+            _ => None,
+        }
+    }
+}
+
+/// The variables a hub pane is started with as they are (none of them is a secret): its command
+/// guard, the memory and the account its agent uses. Each has one typed place, so no other
+/// variable can reach a pane this way.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubPaneEnv {
+    /// The folder put first on the pane's `PATH`: the guard's programs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    /// `FERRYX_GUARD_RUN`: the pane's guard id, which names its registration in the hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_run: Option<String>,
+    /// Windows: the exported bash functions (`BASH_FUNC_<name>%%`, keyed by `<name>`) that send
+    /// Git Bash's commands to the guard's programs.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bash_functions: std::collections::BTreeMap<String, String>,
+    /// `MAHO_MEMORY_HOME`: the agent's own memory folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_home: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_home: Option<PaneAccountHome>,
+    /// The pane works in a folder the hub made (the owner session's memory folder, a channel's
+    /// private folder): its agent starts there without its first-run question about the folder,
+    /// trusting that folder for this run only and recording nothing in its own configuration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trust_folder: bool,
+    /// The pane runs for someone other than the owner: its agent starts with none of the owner's
+    /// own agent configuration beyond its login (global MCP servers, extensions, skills, prompt
+    /// templates). An agent without such a launch is refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolated: bool,
+    /// A pane run for someone other than the owner: its agent folder, its conversations and its
+    /// home are folders the hub keeps apart from the owner's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_agent: Option<PrivateAgentEnv>,
+}
+
+/// The folders of [`HubPaneEnv::private_agent`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivateAgentEnv {
+    /// The agent folder: the login, the model settings and nothing else of the owner's.
+    pub agent_dir: String,
+    /// Where its conversations are kept (the owner's own for the pane's folder).
+    pub session_dir: String,
+    /// `HOME` (`USERPROFILE`, the XDG and Windows `APPDATA`/`LOCALAPPDATA` folders under it): the owner's home holds skills and
+    /// instructions every agent reads (`~/.agents/skills`, `~/.claude`), and his git and ssh
+    /// identity, none of which a pane for someone else gets.
+    pub home: String,
+}
+
+/// Every variable maho takes its agent folder from (its brand's prefix first, then the legacy
+/// ones), all set so that an owner's own value of one of them cannot win.
+pub const AGENT_DIR_VARIABLES: [&str; 4] = [
+    "MAHO_CODING_AGENT_DIR",
+    "OMO_CODING_AGENT_DIR",
+    "SENPI_CODING_AGENT_DIR",
+    "PI_CODING_AGENT_DIR",
+];
+/// The same for the folder of its conversations.
+pub const SESSION_DIR_VARIABLES: [&str; 4] = [
+    "MAHO_CODING_AGENT_SESSION_DIR",
+    "OMO_CODING_AGENT_SESSION_DIR",
+    "SENPI_CODING_AGENT_SESSION_DIR",
+    "PI_CODING_AGENT_SESSION_DIR",
+];
+
+impl PrivateAgentEnv {
+    /// The folders this sets, for the absolute-path check.
+    pub fn folders(&self) -> [&str; 3] {
+        [&self.agent_dir, &self.session_dir, &self.home]
+    }
+
+    fn variables(&self) -> Vec<(String, String)> {
+        let home = std::path::Path::new(&self.home);
+        let under = |part: &[&str]| {
+            part.iter()
+                .fold(home.to_path_buf(), |path, part| path.join(part))
+                .to_string_lossy()
+                .into_owned()
+        };
+        AGENT_DIR_VARIABLES
+            .iter()
+            .map(|name| ((*name).to_owned(), self.agent_dir.clone()))
+            .chain(
+                SESSION_DIR_VARIABLES
+                    .iter()
+                    .map(|name| ((*name).to_owned(), self.session_dir.clone())),
+            )
+            .chain([
+                ("HOME".to_owned(), self.home.clone()),
+                ("USERPROFILE".to_owned(), self.home.clone()),
+                ("XDG_CONFIG_HOME".to_owned(), under(&[".config"])),
+                ("XDG_DATA_HOME".to_owned(), under(&[".local", "share"])),
+                // Windows: where programs keep the user's settings and caches.
+                ("APPDATA".to_owned(), under(&["AppData", "Roaming"])),
+                ("LOCALAPPDATA".to_owned(), under(&["AppData", "Local"])),
+            ])
+            .collect()
+    }
+}
+
+/// The guard id's variable ([`HubPaneEnv::guard_run`]).
+pub const GUARD_RUN_VARIABLE: &str = "FERRYX_GUARD_RUN";
+/// The memory folder's variable ([`HubPaneEnv::memory_home`]).
+pub const MEMORY_HOME_VARIABLE: &str = "MAHO_MEMORY_HOME";
+
+impl HubPaneEnv {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The variables the pane gets, apart from `PATH` and the account home.
+    pub fn variables(&self) -> Vec<(String, String)> {
+        let mut variables = Vec::new();
+        if let Some(run) = &self.guard_run {
+            variables.push((GUARD_RUN_VARIABLE.to_owned(), run.clone()));
+        }
+        for (name, body) in &self.bash_functions {
+            variables.push((format!("BASH_FUNC_{name}%%"), body.clone()));
+        }
+        if let Some(home) = &self.memory_home {
+            variables.push((MEMORY_HOME_VARIABLE.to_owned(), home.clone()));
+        }
+        if let Some(private) = &self.private_agent {
+            variables.extend(private.variables());
+        }
+        variables
+    }
+}
+
+impl std::fmt::Debug for LaunchProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchProfile")
+            .field("role", &self.role)
+            .field("instructions_file", &self.instructions_file)
+            .field("mcp_servers", &self.mcp_servers)
+            .field("permission", &self.permission)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("hub_env", &self.hub_env)
+            .field("vault", &self.vault)
+            .finish()
+    }
+}
+
+impl LaunchProfile {
+    /// The profile without any value that may be a secret, for stored metadata, inventory and
+    /// request comparison: names stay, MCP arguments and every environment value are blanked.
+    pub fn redacted(&self) -> Self {
+        let mut profile = self.clone();
+        for value in profile.env.values_mut() {
+            value.clear();
+        }
+        for server in &mut profile.mcp_servers {
+            server.args.iter_mut().for_each(String::clear);
+            server.env.values_mut().for_each(String::clear);
+        }
+        profile
+    }
+}
+
+/// Refusal of a launch profile that did not come from this computer's owner or hub.
+pub const LAUNCH_PROFILE_REMOTE_REFUSED_CODE: &str = "LAUNCH_PROFILE_REMOTE_REFUSED";
+
 /// One control operation, carried inside `DaemonRequest::AgentControl`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -238,6 +527,10 @@ pub enum AgentControlOp {
         until: String,
         timeout_ms: u64,
     },
+    /// The outcome of the message delivered (or queued) under `request_id`.
+    TurnResult {
+        request_id: String,
+    },
     /// Replay observer readings after `after`. A cursor that fell out of the log is a gap.
     Events {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -272,6 +565,8 @@ pub enum AgentControlOp {
         command: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<LaunchProfile>,
         request_id: String,
     },
     /// An agent's question to the person, recorded in the inbox. Allowed while the machine's
@@ -335,6 +630,7 @@ impl AgentControlOp {
             | Self::Read { .. }
             | Self::Wait { .. }
             | Self::WaitMulti { .. }
+            | Self::TurnResult { .. }
             | Self::Events { .. }
             | Self::Acknowledge { .. } => false,
             Self::HostResources(_) => false,
@@ -378,6 +674,7 @@ impl AgentControlOp {
             | Self::Read { .. }
             | Self::Wait { .. }
             | Self::WaitMulti { .. }
+            | Self::TurnResult { .. }
             | Self::Events { .. }
             | Self::Acknowledge { .. }
             | Self::HostResources(_) => None,
@@ -403,6 +700,7 @@ impl AgentControlOp {
             | Self::Deliver { .. }
             | Self::Wait { .. }
             | Self::WaitMulti { .. }
+            | Self::TurnResult { .. }
             | Self::Events { .. }
             | Self::Acknowledge { .. }
             | Self::Spawn { .. } => None,
@@ -428,6 +726,7 @@ impl AgentControlOp {
             | Self::Deliver { .. }
             | Self::Wait { .. }
             | Self::WaitMulti { .. }
+            | Self::TurnResult { .. }
             | Self::Events { .. }
             | Self::Acknowledge { .. }
             | Self::Spawn { .. } => None,
@@ -568,6 +867,10 @@ pub enum SendMode {
     Interrupt,
     /// Once the running turn ends.
     AfterTurn,
+    /// Now, into the running turn, as a person typing it would: never with the interrupt key,
+    /// and never into a shell, a booting or stopped agent, or an open prompt. A pane that cannot
+    /// take it now does not keep it: the send fails with the reason, having typed nothing.
+    Now,
     /// When the host next wakes the session.
     NextWake,
     /// At this wall-clock time, in Unix milliseconds.
@@ -709,6 +1012,9 @@ pub fn required_capability(op: &AgentControlOp, host_id: Option<&str>) -> &'stat
     if matches!(op, AgentControlOp::WaitMulti { .. }) {
         return AGENT_CONTROL_WAIT_MULTI_CAPABILITY;
     }
+    if matches!(op, AgentControlOp::TurnResult { .. }) {
+        return AGENT_CONTROL_TURN_RESULT_CAPABILITY;
+    }
     if matches!(
         op,
         AgentControlOp::Wait { .. } | AgentControlOp::Events { .. }
@@ -818,6 +1124,7 @@ mod tests {
             command: None,
             args: Vec::new(),
             request_id: "r".into(),
+            profile: None,
         };
         assert_eq!(
             required_capability(&op, None),
@@ -890,6 +1197,7 @@ mod tests {
         for (mode, wire) in [
             (SendMode::Interrupt, "interrupt"),
             (SendMode::AfterTurn, "afterTurn"),
+            (SendMode::Now, "now"),
             (SendMode::NextWake, "nextWake"),
         ] {
             assert_eq!(serde_json::to_value(mode).unwrap(), serde_json::json!(wire));

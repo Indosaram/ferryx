@@ -953,6 +953,7 @@ mod tests {
     #[test]
     fn decided_answer_is_typed_only_for_routine_questions() {
         let prompt = |question: &str, command: Option<&str>| PendingPrompt {
+            custom_option_index: None,
             origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
             replace_key: None,
             blocking: false,
@@ -1018,6 +1019,7 @@ mod tests {
     #[test]
     fn a_typed_approval_event_is_answered_but_screen_text_only_is_held() {
         let prompt = PendingPrompt {
+            custom_option_index: None,
             origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
             replace_key: None,
             blocking: false,
@@ -1049,6 +1051,7 @@ mod tests {
     #[test]
     fn learned_approval_is_answered_only_with_a_command_and_never_for_d1a() {
         let approval = |command: Option<&str>| PendingPrompt {
+            custom_option_index: None,
             origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
             replace_key: None,
             blocking: false,
@@ -1077,6 +1080,7 @@ mod tests {
         );
         // The same kind through the prompt alone (permission) is also answerable.
         let permission = PendingPrompt {
+            custom_option_index: None,
             kind: "permission".into(),
             ..approval(Some("cargo test"))
         };

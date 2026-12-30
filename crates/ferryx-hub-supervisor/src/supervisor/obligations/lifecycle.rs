@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 
-use super::{Continuation, OwnerLanguage, STOPPED, UNANSWERED};
+use super::{OwnerLanguage, STOPPED, UNANSWERED};
 use crate::chat::adapter::adapter_for;
 use crate::chat::reply::{self, PostedMessage};
 use crate::chat::session::SessionKey;
@@ -185,18 +185,6 @@ impl OpenRequest {
             end,
         )
         .await
-    }
-}
-
-impl Continuation {
-    /// Ends the continuation, and with it every request it covers.
-    pub async fn settle(
-        &self,
-        pool: &SqlitePool,
-        session: &SessionKey,
-        end: TurnEnd<'_>,
-    ) -> Option<PostedMessage> {
-        settle(pool, &self.requests, Some(session), end).await
     }
 }
 
@@ -601,7 +589,7 @@ async fn give_up_spent(pool: &SqlitePool, now: DateTime<Utc>) -> Result<()> {
     let spent: Vec<super::Obligation> = sqlx::query_as(
         "SELECT * FROM owner_answer_obligations
           WHERE answered_at IS NULL AND resume_json IS NOT NULL
-            AND turn_status IN (?, 'queued', 'running')
+            AND turn_status IN (?, 'queued', 'running', 'question')
             AND julianday(retry_at) <= julianday(?)
             AND (attempts >= ? OR julianday(admitted_at) <= julianday(?))
           ORDER BY id",
@@ -660,7 +648,7 @@ pub async fn settle_cut_off(pool: &SqlitePool) -> Result<()> {
     let rows: Vec<RequestId> = sqlx::query_as(
         "SELECT adapter, source_message_id FROM owner_answer_obligations
           WHERE answered_at IS NULL AND resume_json IS NOT NULL
-            AND turn_status IN ('queued', 'running')",
+            AND turn_status IN ('queued', 'running', 'question')",
     )
     .fetch_all(pool)
     .await?;
@@ -690,7 +678,7 @@ async fn claim(pool: &SqlitePool, now: DateTime<Utc>, commands_only: bool) -> Re
                 request_text, resume_json
            FROM owner_answer_obligations
           WHERE answered_at IS NULL AND resume_json IS NOT NULL
-            AND turn_status IN (?, 'queued', 'running')
+            AND turn_status IN (?, 'queued', 'running', 'question')
             AND julianday(retry_at) <= julianday(?) AND julianday(admitted_at) > julianday(?)
           ORDER BY id",
     )
@@ -851,6 +839,16 @@ pub async fn resume_forever(
         if !crate::holder::is_holder_now() {
             continue;
         }
+        // The carry-over decides first what becomes of the requests an earlier hub left open; the
+        // ones it carried belong to the pane sessions' message route and never run here.
+        match crate::supervisor::carry_over::finished(&pool).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                tracing::warn!(%error, "whether the carry-over finished was not read");
+                continue;
+            }
+        }
         if let Err(error) = settle_cut_off(&pool).await {
             tracing::warn!(%error, "questions of cut-off turns were not taken back");
             continue;
@@ -869,8 +867,9 @@ pub async fn resume_forever(
             continue;
         }
         show_reopened(&pool).await;
-        let engine = crate::chat::owner_turn::Engine::Installed.resolve();
-        let due = match engine {
+        // A message runs again through the supervisor's message route; without it only the
+        // owner's commands, which need no supervisor, are carried out.
+        let due = match crate::supervisor::messages::installed() {
             Some(_) => take_due(&pool, Utc::now()).await,
             None => take_due_commands(&pool, Utc::now()).await,
         };
@@ -904,7 +903,13 @@ pub async fn run_again(
 ) {
     let (adapter, data) = match due.resume {
         Resume::App { adapter, input } => {
-            crate::supervisor::transcript::resume(pool, &adapter, &input).await;
+            // Only claimed while the route runs ([`take_due`]); a route gone since waits.
+            match crate::supervisor::messages::installed() {
+                Some(route) => {
+                    crate::supervisor::transcript::resume(pool, &route, &adapter, &input).await
+                }
+                None => tracing::debug!("an app request waits for the supervisor's route"),
+            }
             return;
         }
         Resume::Messenger { adapter, data } => (adapter, data),

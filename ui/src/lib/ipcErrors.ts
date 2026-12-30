@@ -1,3 +1,4 @@
+import { resolveMailLanguage } from "../mail/app/i18n/language";
 import type { StructuredIpcError } from "./types";
 
 export function worktreeErrorMessage(error: StructuredIpcError) {
@@ -26,7 +27,53 @@ export function worktreeErrorMessage(error: StructuredIpcError) {
  * message, because a local refusal's message under them is the only reason given; so does every
  * non-supervisor code (transport, paired host).
  */
-export function supervisorErrorMessage(error: StructuredIpcError) {
+export function supervisorErrorMessage(error: StructuredIpcError): string {
+  const korean = resolveMailLanguage() === "ko";
+  if (korean) {
+    const said = SUPERVISOR_ERRORS_KO[error.code] ?? familySentenceKo(error.code);
+    if (said) return said;
+  }
+  // In Korean a code without a sentence of its own gets a plain one, never the backend's prose.
+  return supervisorSentence(error) ?? (korean ? SUPERVISOR_ERROR_KO_FALLBACK : error.message);
+}
+
+/**
+ * The Korean sentences, by code. A code missing here keeps its English sentence; one with none
+ * (a code this file does not know) reads `SUPERVISOR_ERROR_KO_FALLBACK`.
+ */
+const SUPERVISOR_ERRORS_KO: Readonly<Record<string, string>> = {
+  MHC_NOT_RUNNING: "수퍼바이저가 다시 시작하는 중입니다. 잠시 후 다시 보내세요.",
+  MHC_QUOTA: "수퍼바이저 에이전트의 사용량이 지금은 소진되었습니다. 나중에 다시 시도하세요.",
+  MHC_BUDGET: "수퍼바이저 에이전트의 사용량이 지금은 소진되었습니다. 나중에 다시 시도하세요.",
+  MHC_AUTH: "수퍼바이저 컴퓨터에서 수퍼바이저 에이전트가 로그인되어 있지 않습니다.",
+  MHC_MISSING_EXECUTABLE: "수퍼바이저 컴퓨터에 수퍼바이저 에이전트가 설치되어 있지 않습니다.",
+  MEMORY_UNAVAILABLE: "지금은 수퍼바이저 메모리에 연결할 수 없습니다. 잠시 후 다시 시도하세요.",
+  MEMORY_REFUSED: "수퍼바이저 메모리가 그 변경을 거부했습니다.",
+  MEMORY_CONTENT_RETAINED: "그 메모리의 모든 사본을 지우지 못했습니다. 수퍼바이저는 더 이상 쓰지 않습니다.",
+  TURN_IN_FLIGHT: "수퍼바이저가 작업 중입니다. 끝난 뒤 다시 시도하세요.",
+  INVENTORY_INCOMPLETE: "수퍼바이저가 아직 모든 세션을 보지 못했습니다. 잠시 후 다시 시도하세요.",
+  JUDGE_UNAVAILABLE: "수퍼바이저가 아직 그 실행을 평가하지 못했습니다. 완료로 표시하지 않았습니다.",
+  TURN_LIMIT: "그 목표는 턴을 모두 썼습니다. 승인해도 늘어나지 않습니다.",
+  SCOPE_NEEDS_OWNER: "그 목표는 수퍼바이저가 혼자 할 수 있는 범위를 넘습니다. 먼저 범위를 승인하세요.",
+  GOAL_CLOSED: "그 목표는 이미 끝났습니다.",
+  NO_LIVE_RUN: "그 목표는 지금 실행 중인 것이 없습니다.",
+  REVISION_CONFLICT: "보내는 동안 목표가 바뀌었습니다. 새로 고친 뒤 다시 시도하세요.",
+  STALE_GENERATION: "보내는 동안 목표가 다시 시작되었습니다. 새로 고친 뒤 다시 시도하세요.",
+  REQUEST_CONFLICT: "이미 다른 방식으로 결정되었습니다. 새로 고쳐 현재 상태를 확인하세요.",
+  INVALID_STATE: "수퍼바이저가 지금 상태에서는 그 작업을 할 수 없습니다.",
+  CROSS_OWNER: "다른 소유자의 항목입니다.",
+};
+
+const SUPERVISOR_ERROR_KO_FALLBACK = "수퍼바이저가 요청을 처리하지 못했습니다. 잠시 후 다시 시도하세요.";
+
+function familySentenceKo(code: string): string | null {
+  if (code.startsWith("MHC_")) return "수퍼바이저 에이전트가 지금은 받을 수 없습니다. 잠시 후 다시 시도하세요.";
+  if (code.startsWith("MEMORY_")) return "수퍼바이저 메모리가 지금은 받을 수 없습니다. 잠시 후 다시 시도하세요.";
+  return null;
+}
+
+/** The English sentence for a supervisor code, or null for a code that keeps its own message. */
+function supervisorSentence(error: StructuredIpcError): string | null {
   switch (error.code) {
     case "SUPERVISOR_STANDBY": {
       const holder = error.details?.holderLabel;
@@ -126,6 +173,8 @@ export function supervisorErrorMessage(error: StructuredIpcError) {
       return "The supervisor's agent isn't signed in on the supervisor's computer.";
     case "MHC_MISSING_EXECUTABLE":
       return "The supervisor's agent isn't installed on the supervisor's computer.";
+    case "MHC_NOT_RUNNING":
+      return "The supervisor is restarting. Send it again in a moment.";
     default:
       if (error.code.startsWith("MHC_")) {
         return "The supervisor's agent couldn't take that right now. Try again in a moment.";
@@ -133,6 +182,6 @@ export function supervisorErrorMessage(error: StructuredIpcError) {
       if (error.code.startsWith("MEMORY_")) {
         return "The supervisor's memory couldn't take that right now. Try again in a moment.";
       }
-      return error.message;
+      return null;
   }
 }

@@ -250,6 +250,7 @@ impl DaemonSessionService {
             // project_desktop_gui_session, so they belong in the inventory too: desktop parity
             // means every session the desktop shows is describable and attachable here.
             let meta = crate::daemon::session_service::StoredSessionMeta {
+                created_at_unix_ms: None,
                 lineage: None,
                 continuity_not_saved: false,
                 spawned_agent: None,
@@ -270,6 +271,8 @@ impl DaemonSessionService {
                     provider_claim: None,
                     startup: None,
                 },
+                launch_profile: None,
+                pane_name: None,
             };
             self.session_metadata.write().insert(session_id, meta);
             added += 1;
@@ -360,6 +363,7 @@ impl DaemonSessionService {
                     completeness = Completeness::Partial;
                 }
 
+                sessions.retain(|session| service.shown_to_people(&session.target.session_id));
                 service.label_inventory_sessions(&mut sessions);
                 Ok::<_, String>(Sessions {
                     revision: revision?,

@@ -18,6 +18,7 @@
  * prune what the UI already knows.
  */
 
+import { isHubPane } from "../lib/rolePanes";
 import { isPaneEnded } from "../lib/paneContinuity";
 import type { SessionForeground } from "./sessionLabel";
 import { decodePaneContinuity } from "../lib/pairedDaemonContracts";
@@ -307,6 +308,8 @@ export function parseSessionsPayload(
       rejected += 1;
       continue;
     }
+    // A host built before the supervisor's panes left its listings still names them; never shown.
+    if (isHubPane(row.rolePane)) continue;
     const daemonEpoch =
       epochText(target?.daemonEpoch ?? target?.daemon_epoch) ??
       epochText(row.daemonEpoch ?? row.daemon_epoch);

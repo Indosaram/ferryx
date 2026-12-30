@@ -5,7 +5,7 @@ use crate::remote::protocol::RemoteActiveDesktopSelection;
 use crate::remote::state::{RemoteGatewayConfig, RemoteNetworkMode};
 use crate::session::PersistedWorkspaceSession;
 use crate::terminal::output_hub::ReplayGap;
-use crate::terminal::TerminalSignal;
+use crate::terminal::{ClosePurpose, TerminalSignal};
 use crate::worktree::WorktreeIdentity;
 use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
@@ -411,6 +411,19 @@ pub enum SupervisorBotsAction {
     Move {
         supervisor_id: String,
         to: String,
+    },
+    /// The owner's "Stop supervisor": the running turn of the supervisor's own session stops,
+    /// its pane closes and it stays stopped (its conversation kept) until `StartSession` or his
+    /// next message. Never restarted on its own. `supervisor_id`, when named, must be the bot this
+    /// machine hosts.
+    StopSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor_id: Option<String>,
+    },
+    /// The owner's start of the supervisor session he stopped.
+    StartSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor_id: Option<String>,
     },
     /// The bot group a machine that hosts no bot syncs agent memory with; `None` syncs nothing.
     SyncGroup {
@@ -1003,6 +1016,10 @@ pub enum DaemonRequest {
     #[serde(rename_all = "camelCase")]
     Close {
         session_id: String,
+        /// A stop of the pane's work also ends its process tree. Left out for an ordinary close,
+        /// so an older daemon, which ignores the field, reads the same request.
+        #[serde(default, skip_serializing_if = "ClosePurpose::is_pane")]
+        purpose: ClosePurpose,
         /// The user closed the session: once it is closed, remove every layout leaf that shows
         /// it. A close without it ends the session and leaves the layouts to the client.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -3487,6 +3504,27 @@ mod tests {
             DaemonResponse::ListSessionSummariesOk {
                 completeness: Completeness::Partial,
                 ..
+            }
+        ));
+    }
+
+    #[test]
+    fn the_owner_stop_and_start_of_the_supervisor_session_are_bot_actions() {
+        let stop: SupervisorBotsAction = serde_json::from_value(serde_json::json!({
+            "action": "stopSession", "supervisorId": "work",
+        }))
+        .unwrap();
+        assert!(matches!(
+            &stop,
+            SupervisorBotsAction::StopSession { supervisor_id: Some(bot) } if bot == "work"
+        ));
+        assert!(stop.mutates());
+        let start: SupervisorBotsAction =
+            serde_json::from_value(serde_json::json!({"action": "startSession"})).unwrap();
+        assert!(matches!(
+            start,
+            SupervisorBotsAction::StartSession {
+                supervisor_id: None
             }
         ));
     }
@@ -6020,6 +6058,7 @@ mod tests {
                             id: "claude-session-123".to_string(),
                             transcript_path: Some("/path/to/transcript.json".to_string()),
                         },
+                        profile: None,
                     }
                 );
             }
@@ -6033,6 +6072,7 @@ mod tests {
             command: "claude".to_string(),
             args: vec!["--model".to_string(), "opus".to_string()],
             account_id: None,
+            profile: None,
         };
         let json = serde_json::to_value(&launch).expect("serialize agent launch");
         assert_eq!(
@@ -6527,6 +6567,7 @@ mod tests {
                 "workspaceFiles",
                 true,
             ),
+            (DesktopReferenceChatKind::Queue, "queue", false),
         ];
         for (kind, wire, expected_read) in cases {
             assert_eq!(serde_json::to_value(kind).unwrap(), serde_json::json!(wire));
