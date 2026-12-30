@@ -53,6 +53,7 @@ import {
   RD_MAX_CLIPBOARD_TEXT_BYTES,
   RD_MAX_UNICODE_TEXT_UNITS,
   RD_MOD_META,
+  uint8ArrayToBlob,
   RD_QUALITY_PRESETS,
   RD_UNICODE_CHUNK_UNITS,
   RdAudioPlayer,
@@ -342,11 +343,18 @@ function crc32(bytes: Uint8Array, start: number, end: number): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
+/** Maximum cursor shapes retained in the frontend LRU cache (synced with `RdCursorEncoder`). */
+export const CURSOR_SHAPE_LRU_CAPACITY = 64;
+
+const ADLER32_MOD = 65521;
+/** Largest byte count before a 32-bit Adler-32 accumulator can overflow (standard zlib NMAX). */
+const ADLER32_NMAX = 5552;
+
 /**
  * Encodes straight RGBA pixels as a PNG using stored (uncompressed) deflate blocks. Cursor images
  * are a few KiB, so skipping compression keeps this synchronous, canvas-free and dependency-free.
  */
-function encodeRgbaPng(width: number, height: number, rgba: Uint8Array) {
+export function encodeRgbaPng(width: number, height: number, rgba: Uint8Array) {
   const rowBytes = width * 4 + 1;
   const raw = new Uint8Array(rowBytes * height);
   for (let row = 0; row < height; row += 1) {
@@ -370,9 +378,16 @@ function encodeRgbaPng(width: number, height: number, rgba: Uint8Array) {
   }
   let a = 1;
   let b = 0;
-  for (const byte of raw) {
-    a = (a + byte) % 65521;
-    b = (b + a) % 65521;
+  let index = 0;
+  const rawLen = raw.length;
+  while (index < rawLen) {
+    const chunkEnd = Math.min(index + ADLER32_NMAX, rawLen);
+    for (; index < chunkEnd; index += 1) {
+      a += raw[index];
+      b += a;
+    }
+    a %= ADLER32_MOD;
+    b %= ADLER32_MOD;
   }
   new DataView(zlib.buffer).setUint32(offset, ((b << 16) | a) >>> 0);
 
@@ -504,7 +519,7 @@ export function RemoteDesktopPane({
   const reportedViewportRef = useRef("");
   const optionsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scheduleFrameDrawRef = useRef<() => void>(() => undefined);
-  const cursorShapeRef = useRef<CursorShape>({ shapeId: null, url: null, css: undefined });
+  const cursorShapeCacheRef = useRef<Map<number, CursorShape>>(new Map());
   const pushedPreferencesRef = useRef<string | null>(null);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -823,7 +838,7 @@ export function RemoteDesktopPane({
     pendingFrameRef.current = null;
     if (typeof createImageBitmap !== "function") return;
     decodingRef.current = true;
-    void createImageBitmap(new Blob([frame.jpeg.slice()], { type: "image/jpeg" }))
+    void createImageBitmap(uint8ArrayToBlob(frame.jpeg, "image/jpeg"))
       .then((bitmap) => {
         const canvas = canvasRef.current;
         // A hidden pane keeps the session but must not paint: the stale frame is dropped.
@@ -863,44 +878,78 @@ export function RemoteDesktopPane({
     scheduleFrameDrawRef.current = scheduleFrameDraw;
   }, [scheduleFrameDraw]);
 
-  /** Drops the cached remote cursor image; its object URL is revoked so nothing leaks. */
+  /** Drops all cached remote cursor images; every object URL is revoked so nothing leaks. */
   const resetCursorShape = useCallback(() => {
-    const previous = cursorShapeRef.current;
-    if (previous.url) URL.revokeObjectURL(previous.url);
-    cursorShapeRef.current = { shapeId: null, url: null, css: undefined };
+    const cache = cursorShapeCacheRef.current;
+    if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      for (const entry of cache.values()) {
+        if (entry.url) URL.revokeObjectURL(entry.url);
+      }
+    }
+    cache.clear();
   }, []);
 
   /**
-   * Applies one cursor frame. A shape is cached by `shapeId`, so the per-move frames that repeat
-   * it reuse the existing URL; only a new shape mints a URL, revoking the one it replaces.
+   * Applies one cursor frame using a bounded 64-entry LRU cache keyed by `shapeId`.
+   * Repeated shapes (e.g. alternating arrow ↔ I-beam) reuse their cached object URL without
+   * re-encoding PNGs or churning object URLs; evicted entries revoke their object URL cleanly.
    */
   const applyCursorFrame = useCallback((message: RdCursorFrame) => {
-    const cached = cursorShapeRef.current;
-    if (message.shapeId !== null && message.shapeId === cached.shapeId) {
-      setRemoteCursor(message.visible ? cached.css : "none");
+    const cache = cursorShapeCacheRef.current;
+    if (message.shapeId === null) {
+      setRemoteCursor(message.visible ? undefined : "none");
       return;
     }
-    const url = cursorShapeUrl(message);
-    if (url !== null || message.shapeId !== cached.shapeId) {
-      resetCursorShape();
-      if (url !== null) {
-        const width = message.width ?? 1;
-        const height = message.height ?? 1;
-        const hotspotX = Math.min(width - 1, Math.max(0, Math.round(message.hotspotX ?? 0)));
-        const hotspotY = Math.min(height - 1, Math.max(0, Math.round(message.hotspotY ?? 0)));
-        cursorShapeRef.current = {
-          shapeId: message.shapeId,
-          url,
-          css: `url("${url}") ${hotspotX} ${hotspotY}, auto`,
-        };
-      } else {
-        cursorShapeRef.current = { shapeId: message.shapeId, url: null, css: undefined };
+    if (message.rgbaBase64 === null) {
+      const cached = cache.get(message.shapeId);
+      if (cached) {
+        // Promote hit to MRU (Map iteration order is insertion order).
+        cache.delete(message.shapeId);
+        cache.set(message.shapeId, cached);
+        setRemoteCursor(message.visible ? cached.css : "none");
+        return;
       }
+      setRemoteCursor(message.visible ? undefined : "none");
+      return;
     }
-    setRemoteCursor(message.visible ? cursorShapeRef.current.css : "none");
-  }, [resetCursorShape]);
+    const existing = cache.get(message.shapeId);
+    if (existing) {
+      if (existing.url && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(existing.url);
+      }
+      cache.delete(message.shapeId);
+    }
+    const url = cursorShapeUrl(message);
+    if (url !== null) {
+      while (cache.size >= CURSOR_SHAPE_LRU_CAPACITY) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldest = cache.get(oldestKey);
+        if (oldest?.url && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(oldest.url);
+        }
+        cache.delete(oldestKey);
+      }
+      const width = message.width ?? 1;
+      const height = message.height ?? 1;
+      const hotspotX = Math.min(width - 1, Math.max(0, Math.round(message.hotspotX ?? 0)));
+      const hotspotY = Math.min(height - 1, Math.max(0, Math.round(message.hotspotY ?? 0)));
+      const entry: CursorShape = {
+        shapeId: message.shapeId,
+        url,
+        css: `url("${url}") ${hotspotX} ${hotspotY}, auto`,
+      };
+      cache.set(message.shapeId, entry);
+      setRemoteCursor(message.visible ? entry.css : "none");
+      return;
+    }
+    setRemoteCursor(message.visible ? undefined : "none");
+  }, []);
 
-  useEffect(() => resetCursorShape, [resetCursorShape]);
+  useEffect(() => {
+    resetCursorShape();
+    return resetCursorShape;
+  }, [rdSessionId, resetCursorShape]);
 
   // Every frame of the session fans out here: status lives in the store snapshot, everything the
   // presenter needs (video, meta, audio, clipboard, cursor, native presentation) lands here.
@@ -1622,11 +1671,13 @@ export function RemoteDesktopPane({
     invalidatePointerRects();
     const container = containerRef.current;
     const canvas = canvasRef.current;
+    const root = rootRef.current;
     let observer: ResizeObserver | null = null;
     if (typeof ResizeObserver !== "undefined") {
       observer = new ResizeObserver(invalidatePointerRects);
       if (container) observer.observe(container);
       if (canvas) observer.observe(canvas);
+      if (root) observer.observe(root);
     }
     const onContainerScroll = () => {
       canvasRectRef.current = null;
@@ -1645,8 +1696,9 @@ export function RemoteDesktopPane({
       }
       pendingEdgePanRef.current.dx = 0;
       pendingEdgePanRef.current.dy = 0;
+      invalidatePointerRects();
     };
-  }, [invalidatePointerRects, fitMode, isFullscreen, frameSize?.width, frameSize?.height, visible]);
+  }, [invalidatePointerRects, fitMode, isFullscreen, frameSize?.width, frameSize?.height, visible, nativePresented]);
 
   const sendPointerPosition = useCallback((clientX: number, clientY: number): boolean => {
     const size = frameSizeRef.current;

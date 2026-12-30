@@ -362,6 +362,28 @@ fn shred_overwrites_before_deleting() {
 }
 
 #[test]
+fn wipe_overwrites_multi_chunk_password_file_and_cleanup_staged_removes_all_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let pw_path = dir.path().join("passwords-1-2.jsonl");
+    let payload = vec![0x5Au8; WIPE_BUF_BYTES + 4096];
+    std::fs::write(&pw_path, &payload).unwrap();
+    wipe(&pw_path).unwrap();
+    assert!(std::fs::read(&pw_path).unwrap().iter().all(|&b| b == 0));
+    cleanup_staged(ImportDataType::Passwords, &pw_path).unwrap();
+    assert!(!pw_path.exists());
+
+    let hist_path = dir.path().join("history-1-2.jsonl");
+    std::fs::write(&hist_path, b"history payload").unwrap();
+    cleanup_staged(ImportDataType::History, &hist_path).unwrap();
+    assert!(!hist_path.exists());
+
+    let bm_path = dir.path().join("bookmarks-1-2.jsonl");
+    std::fs::write(&bm_path, b"bookmarks payload").unwrap();
+    cleanup_staged(ImportDataType::Bookmarks, &bm_path).unwrap();
+    assert!(!bm_path.exists());
+}
+
+#[test]
 fn apply_replaces_staged_counts_with_stored_counts_and_appends_leftovers() {
     let mut results = vec![ImportTypeResult {
         data_type: ImportDataType::Bookmarks,
@@ -457,5 +479,192 @@ fn a_partial_file_of_a_dead_peer_process_is_shredded() {
     assert!(
         !stale.exists(),
         "dead peer .partial file should be shredded"
+    );
+}
+
+#[test]
+fn unified_password_ingest_uses_constant_broker_list_calls_for_2k_logins() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use crate::browser::vault::owner_client::OwnerTransport;
+    use serde_json::{json, Value};
+
+    struct CountingBroker {
+        existing: Value,
+        list_calls: Arc<AtomicUsize>,
+        import_calls: Arc<AtomicUsize>,
+    }
+
+    impl OwnerTransport for CountingBroker {
+        fn call(&self, method: &str, params: Value) -> Result<Value, VaultError> {
+            match method {
+                "items.list" => {
+                    self.list_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(self.existing.clone())
+                }
+                "import" => {
+                    self.import_calls.fetch_add(1, Ordering::SeqCst);
+                    let b64 = params["data"].as_str().unwrap();
+                    let raw =
+                        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64)
+                            .unwrap();
+                    let parsed: Value = serde_json::from_slice(&raw).unwrap();
+                    let count = parsed["items"].as_array().unwrap().len();
+                    Ok(json!({ "imported": count, "skipped_duplicates": 0 }))
+                }
+                other => panic!("unexpected broker method: {other}"),
+            }
+        }
+    }
+
+    struct UnifiedTestVault {
+        store: VaultStore,
+    }
+
+    impl PasswordVault for UnifiedTestVault {
+        fn with_vault(
+            &self,
+            f: &mut dyn FnMut(&VaultStore) -> Result<(), VaultError>,
+        ) -> Result<(), VaultError> {
+            f(&self.store)
+        }
+    }
+
+    let existing_items: Vec<Value> = (0..100)
+        .map(|i| {
+            json!({
+                "id": uuid::Uuid::new_v4().to_string(),
+                "kind": "login",
+                "title": format!("user-{i}"),
+                "origin": format!("https://site-{i}.example"),
+                "version": i + 1,
+            })
+        })
+        .collect();
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let import_calls = Arc::new(AtomicUsize::new(0));
+    let broker = CountingBroker {
+        existing: Value::Array(existing_items),
+        list_calls: list_calls.clone(),
+        import_calls: import_calls.clone(),
+    };
+    let store = VaultStore::connect(Box::new(broker)).unwrap();
+    // Reset after initial connect() probe.
+    list_calls.store(0, Ordering::SeqCst);
+
+    let fixture = Fixture::new();
+    fixture.stage("Chrome", |w| {
+        for i in 0..2_000 {
+            w.add_password(login(
+                &format!("https://site-{i}.example"),
+                &format!("user-{i}"),
+                &format!("S3NTINEL-pw-{i}"),
+            ))
+            .unwrap();
+        }
+    });
+
+    let vault = UnifiedTestVault { store };
+    let outcomes = ingest_pending(&fixture.pending, &fixture.library, &vault);
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].stored, 1_900);
+    assert_eq!(outcomes[0].conflicts, 100);
+    assert_eq!(outcomes[0].duplicates, 0);
+    assert!(outcomes[0].error.is_none());
+    // Constant broker round-trips: 1 for classify_batch + 1 for import under write lock.
+    assert_eq!(list_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(import_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn legacy_vault_batch_import_handles_duplicates_and_conflicts_atomically() {
+    let fixture = Fixture::new();
+    let vault = TestVault::new();
+    {
+        let store = vault.open();
+        for i in 0..5 {
+            store
+                .save(
+                    &format!("https://existing-{i}.example"),
+                    &format!("user-{i}"),
+                    "S3NTINEL-old",
+                )
+                .unwrap();
+        }
+    }
+
+    fixture.stage("Chrome", |w| {
+        // 3 unchanged duplicates, 2 password conflicts.
+        for i in 0..3 {
+            w.add_password(login(
+                &format!("https://existing-{i}.example"),
+                &format!("user-{i}"),
+                "S3NTINEL-old",
+            ))
+            .unwrap();
+        }
+        for i in 3..5 {
+            w.add_password(login(
+                &format!("https://existing-{i}.example"),
+                &format!("user-{i}"),
+                "S3NTINEL-new",
+            ))
+            .unwrap();
+        }
+        // 200 new logins + 10 intra-batch duplicates.
+        for i in 0..200 {
+            w.add_password(login(
+                &format!("https://new-{i}.example"),
+                &format!("alice-{i}"),
+                &format!("S3NTINEL-{i}"),
+            ))
+            .unwrap();
+        }
+        for i in 0..10 {
+            w.add_password(login(
+                &format!("https://new-{i}.example"),
+                &format!("alice-{i}"),
+                &format!("S3NTINEL-{i}"),
+            ))
+            .unwrap();
+        }
+    });
+
+    let outcomes = ingest_pending(&fixture.pending, &fixture.library, &vault);
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].stored, 200);
+    assert_eq!(outcomes[0].duplicates, 13);
+    assert_eq!(outcomes[0].conflicts, 2);
+    assert!(outcomes[0].error.is_none());
+
+    let reopened = vault.open();
+    assert_eq!(reopened.list(None).len(), 205);
+}
+
+#[test]
+#[ignore = "10WH benchmark"]
+fn bench_password_ingest_legacy_2k_logins() {
+    let fixture = Fixture::new();
+    let vault = TestVault::new();
+    fixture.stage("Chrome", |w| {
+        for i in 0..2_000 {
+            w.add_password(login(
+                &format!("https://bench-{i}.example"),
+                &format!("user-{i}"),
+                &format!("S3NTINEL-pw-{i}"),
+            ))
+            .unwrap();
+        }
+    });
+
+    let start = std::time::Instant::now();
+    let outcomes = ingest_pending(&fixture.pending, &fixture.library, &vault);
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].stored, 2_000);
+    println!(
+        "10WH_BENCH password_ingest_legacy_2k stored={} elapsed_ms={:.2}",
+        outcomes[0].stored, elapsed_ms
     );
 }

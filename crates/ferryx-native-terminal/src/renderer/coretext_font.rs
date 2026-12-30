@@ -99,6 +99,8 @@ pub mod macos {
     const WGHT_TAG: i64 = 0x77676874; // 'wght' = 2003265652
     pub const GLYPH_FONT_CACHE_MAX_ENTRIES: usize = 4096;
     const CELL_METRICS_CACHE_MAX_ENTRIES: usize = 64;
+    const SCALED_PRIMARY_CACHE_MAX_ENTRIES: usize = 16;
+    const FALLBACK_FONT_CACHE_MAX_ENTRIES: usize = 128;
 
     fn sanitize_scale(scale_factor: f32) -> f32 {
         if scale_factor.is_finite() && scale_factor > 0.0 {
@@ -522,6 +524,11 @@ pub mod macos {
         pub primary_bold_italic: CFRetained<CTFont>,
         pub configured_fallbacks: Vec<String>,
         pub cell_metrics_cache: HashMap<u32, CellMetrics>,
+        /// Scaled primary quads `[regular, bold, italic, bold_italic]` keyed by `scale_cache_key`.
+        /// Avoids re-instantiating scaled `CTFont` objects per character on Retina/HiDPI displays.
+        pub scaled_primary_cache: HashMap<u32, [CFRetained<CTFont>; 4]>,
+        /// Cached fallback `CTFont` instances keyed by `(name_or_ps_name, bold, italic, scale_key)`.
+        pub fallback_font_cache: HashMap<(String, bool, bool, u32), CFRetained<CTFont>>,
         pub glyph_font_cache: HashMap<(char, bool, bool, u32), Option<CFRetained<CTFont>>>,
     }
 
@@ -568,8 +575,75 @@ pub mod macos {
                 primary_bold_italic,
                 configured_fallbacks,
                 cell_metrics_cache: HashMap::new(),
+                scaled_primary_cache: HashMap::new(),
+                fallback_font_cache: HashMap::new(),
                 glyph_font_cache: HashMap::new(),
             }
+        }
+
+        fn scaled_primary_quad(
+            &mut self,
+            scale: f32,
+            scale_key: u32,
+            effective_size: f64,
+        ) -> [CFRetained<CTFont>; 4] {
+            if (scale - 1.0).abs() < 1e-4 {
+                return [
+                    self.primary_regular.clone(),
+                    self.primary_bold.clone(),
+                    self.primary_italic.clone(),
+                    self.primary_bold_italic.clone(),
+                ];
+            }
+            if let Some(quad) = self.scaled_primary_cache.get(&scale_key) {
+                return quad.clone();
+            }
+            let scale_face = |base: &CTFont, bold: bool| -> CFRetained<CTFont> {
+                let ps_name = unsafe { CTFontCopyPostScriptName(base) }.to_string();
+                let target_weight = if bold { 700.0 } else { 400.0 };
+                let scaled_base = unsafe {
+                    let cf_name = CFString::from_str(&ps_name);
+                    CTFont::with_name(&cf_name, effective_size, ptr::null())
+                };
+                with_point_size(
+                    &apply_variable_weight(&scaled_base, effective_size, target_weight),
+                    effective_size,
+                )
+            };
+            let quad = [
+                scale_face(&self.primary_regular, false),
+                scale_face(&self.primary_bold, true),
+                scale_face(&self.primary_italic, false),
+                scale_face(&self.primary_bold_italic, true),
+            ];
+            if self.scaled_primary_cache.len() >= SCALED_PRIMARY_CACHE_MAX_ENTRIES {
+                self.scaled_primary_cache.clear();
+            }
+            self.scaled_primary_cache.insert(scale_key, quad.clone());
+            quad
+        }
+
+        fn cached_configured_fallback(
+            &mut self,
+            family_name: &str,
+            bold: bool,
+            italic: bool,
+            scale_key: u32,
+            effective_size: f64,
+        ) -> CFRetained<CTFont> {
+            let cache_key = (family_name.to_string(), bold, italic, scale_key);
+            if let Some(cached) = self.fallback_font_cache.get(&cache_key) {
+                return cached.clone();
+            }
+            let created = with_point_size(
+                &create_styled_font(family_name, effective_size, bold, italic),
+                effective_size,
+            );
+            if self.fallback_font_cache.len() >= FALLBACK_FONT_CACHE_MAX_ENTRIES {
+                self.fallback_font_cache.clear();
+            }
+            self.fallback_font_cache.insert(cache_key, created.clone());
+            created
         }
 
         pub fn set_font_size(&mut self, font_size: f32) {
@@ -592,7 +666,7 @@ pub mod macos {
             let font = if (scale - 1.0).abs() < 1e-4 {
                 self.primary_regular.clone()
             } else {
-                create_styled_font(&self.resolved_primary_name, effective_size, false, false)
+                self.scaled_primary_quad(scale, key, effective_size)[0].clone()
             };
 
             let ascent = unsafe { CTFontGetAscent(&font) };
@@ -639,7 +713,8 @@ pub mod macos {
             scale_factor: f32,
         ) -> Option<CFRetained<CTFont>> {
             let scale = sanitize_scale(scale_factor);
-            let key = (ch, bold, italic, scale_cache_key(scale));
+            let scale_key = scale_cache_key(scale);
+            let key = (ch, bold, italic, scale_key);
             let effective_size = ((self.font_size * scale).max(1.0)) as f64;
 
             if let Some(cached) = self.glyph_font_cache.get(&key) {
@@ -647,64 +722,38 @@ pub mod macos {
             }
 
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // Step 1: Check primary faces based on requested style
+                // Step 1: Check cached scaled primary faces based on requested style.
+                let [reg, bld, ita, bld_ita] =
+                    self.scaled_primary_quad(scale, scale_key, effective_size);
                 let primary_candidates: [&CFRetained<CTFont>; 4] = match (bold, italic) {
-                    (true, true) => [
-                        &self.primary_bold_italic,
-                        &self.primary_bold,
-                        &self.primary_italic,
-                        &self.primary_regular,
-                    ],
-                    (true, false) => [
-                        &self.primary_bold,
-                        &self.primary_regular,
-                        &self.primary_regular,
-                        &self.primary_regular,
-                    ],
-                    (false, true) => [
-                        &self.primary_italic,
-                        &self.primary_regular,
-                        &self.primary_regular,
-                        &self.primary_regular,
-                    ],
-                    (false, false) => [
-                        &self.primary_regular,
-                        &self.primary_regular,
-                        &self.primary_regular,
-                        &self.primary_regular,
-                    ],
+                    (true, true) => [&bld_ita, &bld, &ita, &reg],
+                    (true, false) => [&bld, &reg, &reg, &reg],
+                    (false, true) => [&ita, &reg, &reg, &reg],
+                    (false, false) => [&reg, &reg, &reg, &reg],
                 };
 
                 for candidate in primary_candidates {
                     if font_has_glyph(candidate, ch) {
-                        if (scale - 1.0).abs() < 1e-4 {
-                            return Some(candidate.clone());
-                        } else {
-                            let ps_name =
-                                unsafe { CTFontCopyPostScriptName(candidate) }.to_string();
-                            let target_weight = if bold { 700.0 } else { 400.0 };
-                            let scaled_base = unsafe {
-                                let cf_name = CFString::from_str(&ps_name);
-                                CTFont::with_name(&cf_name, effective_size, ptr::null())
-                            };
-                            return Some(apply_variable_weight(
-                                &scaled_base,
-                                effective_size,
-                                target_weight,
-                            ));
-                        }
+                        return Some(candidate.clone());
                     }
                 }
 
-                // Step 2: User's remaining configured fallback families
-                for family_name in &self.configured_fallbacks {
-                    let candidate = create_styled_font(family_name, effective_size, bold, italic);
+                // Step 2: User's remaining configured fallback families (cached per style/scale).
+                let fallback_names = self.configured_fallbacks.clone();
+                for family_name in &fallback_names {
+                    let candidate = self.cached_configured_fallback(
+                        family_name,
+                        bold,
+                        italic,
+                        scale_key,
+                        effective_size,
+                    );
                     if font_has_glyph(&candidate, ch) {
                         return Some(candidate);
                     }
                 }
 
-                // Step 3: CoreText cascade-guided fallback
+                // Step 3: CoreText cascade-guided fallback (cached by PostScript name + style + scale).
                 let mut buf = [0u16; 2];
                 let utf16 = ch.encode_utf16(&mut buf);
                 let cf_str = CFString::from_str(&ch.to_string());
@@ -722,10 +771,21 @@ pub mod macos {
                 let ps_name = unsafe { CTFontCopyPostScriptName(&fallback) }.to_string();
 
                 if !ps_name.is_empty() && ps_name != "LastResort" && font_has_glyph(&fallback, ch) {
+                    let fb_key = (ps_name, bold, italic, scale_key);
+                    if let Some(cached) = self.fallback_font_cache.get(&fb_key) {
+                        return Some(cached.clone());
+                    }
                     let with_traits = apply_traits(&fallback, effective_size, bold, italic);
                     let target_weight = if bold { 700.0 } else { 400.0 };
-                    let styled_fallback =
-                        apply_variable_weight(&with_traits, effective_size, target_weight);
+                    let styled_fallback = with_point_size(
+                        &apply_variable_weight(&with_traits, effective_size, target_weight),
+                        effective_size,
+                    );
+                    if self.fallback_font_cache.len() >= FALLBACK_FONT_CACHE_MAX_ENTRIES {
+                        self.fallback_font_cache.clear();
+                    }
+                    self.fallback_font_cache
+                        .insert(fb_key, styled_fallback.clone());
                     return Some(styled_fallback);
                 }
 
@@ -929,6 +989,56 @@ pub mod macos {
                     }
                 }
             }
+        }
+
+        #[test]
+        fn retina_scaled_primary_quad_and_fallback_cache_reuse_ctfont_across_distinct_chars() {
+            let mut system = CoreTextFontSystem::new("Menlo", 13.0);
+            let font_a = system
+                .resolve_font_for_char('A', false, false, 2.0)
+                .expect("primary A at 2x");
+            let font_b = system
+                .resolve_font_for_char('B', false, false, 2.0)
+                .expect("primary B at 2x");
+            assert_eq!(
+                ptr::from_ref(&*font_a),
+                ptr::from_ref(&*font_b),
+                "distinct primary chars at 2x Retina must share the cached scaled CTFont"
+            );
+            assert!(system.scaled_primary_cache.contains_key(&2000));
+        }
+
+        #[test]
+        #[ignore = "10WH benchmark"]
+        fn bench_10wh_coretext_retina_font_resolve() {
+            let mut system = CoreTextFontSystem::new("Menlo", 13.0);
+            let t0 = std::time::Instant::now();
+            let mut resolved = 0usize;
+            for code in 0xAC00u32..(0xAC00 + 2000) {
+                let ch = char::from_u32(code).unwrap();
+                if system
+                    .resolve_font_for_char(ch, false, false, 2.0)
+                    .is_some()
+                {
+                    resolved += 1;
+                }
+            }
+            for ascii in b' '..=b'~' {
+                if system
+                    .resolve_font_for_char(ascii as char, true, false, 2.0)
+                    .is_some()
+                {
+                    resolved += 1;
+                }
+            }
+            let elapsed = t0.elapsed();
+            assert!(resolved > 2000);
+            println!(
+                "10WH_BENCH coretext_retina_font_resolve chars={} total_ms={:.2} per_char_us={:.2}",
+                resolved,
+                elapsed.as_secs_f64() * 1000.0,
+                elapsed.as_secs_f64() * 1_000_000.0 / resolved as f64
+            );
         }
     }
 }

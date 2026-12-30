@@ -43,6 +43,57 @@ impl GoogleCalendar {
         }
     }
 
+    fn clone_handle(&self) -> Self {
+        Self {
+            connection_id: self.connection_id.clone(),
+            calendars: self.calendars.clone(),
+            keeper: TokenKeeper {
+                kind: self.keeper.kind,
+                connection_id: self.keeper.connection_id.clone(),
+                secrets: self.keeper.secrets.clone(),
+                http: self.keeper.http.clone(),
+            },
+            http: self.http.clone(),
+        }
+    }
+
+    async fn list_calendar_events(
+        &self,
+        calendar: &str,
+        window: &TimeWindow,
+    ) -> Result<Vec<CalendarEvent>> {
+        let mut out = Vec::new();
+        let mut page_token: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let mut url = url::Url::parse(&format!("{API}/calendars/{}/events", segment(calendar)))
+                .map_err(|error| CalendarError::Invalid(error.to_string()))?;
+            {
+                let mut query = url.query_pairs_mut();
+                query
+                    .append_pair("singleEvents", "true")
+                    .append_pair("orderBy", "startTime")
+                    .append_pair("maxResults", "250")
+                    .append_pair("timeMin", &window.start.to_rfc3339())
+                    .append_pair("timeMax", &window.end.to_rfc3339());
+                if let Some(token) = &page_token {
+                    query.append_pair("pageToken", token);
+                }
+            }
+            let page: EventPage =
+                serde_json::from_value(self.call("GET", url.into(), None).await?)?;
+            out.extend(
+                page.items
+                    .iter()
+                    .filter_map(|item| self.event_of(calendar, item)),
+            );
+            match page.next_page_token {
+                Some(token) => page_token = Some(token),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
     fn calendars(&self) -> Vec<String> {
         if self.calendars.is_empty() {
             vec![PRIMARY.to_owned()]
@@ -198,36 +249,30 @@ impl CalendarProvider for GoogleCalendar {
     }
 
     async fn list_events(&self, window: &TimeWindow) -> Result<Vec<CalendarEvent>> {
+        const MAX_CONCURRENT_CALENDARS: usize = 6;
+        let calendars = self.calendars();
         let mut out = Vec::new();
-        for calendar in self.calendars() {
-            let mut page_token: Option<String> = None;
-            for _ in 0..MAX_PAGES {
-                let mut url =
-                    url::Url::parse(&format!("{API}/calendars/{}/events", segment(&calendar)))
-                        .map_err(|error| CalendarError::Invalid(error.to_string()))?;
-                {
-                    let mut query = url.query_pairs_mut();
-                    query
-                        .append_pair("singleEvents", "true")
-                        .append_pair("orderBy", "startTime")
-                        .append_pair("maxResults", "250")
-                        .append_pair("timeMin", &window.start.to_rfc3339())
-                        .append_pair("timeMax", &window.end.to_rfc3339());
-                    if let Some(token) = &page_token {
-                        query.append_pair("pageToken", token);
-                    }
-                }
-                let page: EventPage =
-                    serde_json::from_value(self.call("GET", url.into(), None).await?)?;
-                out.extend(
-                    page.items
-                        .iter()
-                        .filter_map(|item| self.event_of(&calendar, item)),
-                );
-                match page.next_page_token {
-                    Some(token) => page_token = Some(token),
-                    None => break,
-                }
+        if calendars.len() <= 1 {
+            for calendar in calendars {
+                out.extend(self.list_calendar_events(&calendar, window).await?);
+            }
+        } else {
+            let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CALENDARS));
+            let mut join_set = tokio::task::JoinSet::new();
+            for calendar in calendars {
+                let handle = self.clone_handle();
+                let window = window.clone();
+                let permit_sem = Arc::clone(&semaphore);
+                join_set.spawn(async move {
+                    let _permit = permit_sem.acquire_owned().await;
+                    handle.list_calendar_events(&calendar, &window).await
+                });
+            }
+            while let Some(joined) = join_set.join_next().await {
+                let events = joined.map_err(|error| {
+                    CalendarError::Invalid(format!("calendar task failed: {error}"))
+                })??;
+                out.extend(events);
             }
         }
         out.sort_by_key(|event| event.start);

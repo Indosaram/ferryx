@@ -497,6 +497,29 @@ impl AgentServerBackend for ManagedBackend {
         }
     }
 
+    fn send_input_events(&self, events: &[ferryx_rd_proto::InputEvent]) -> Result<(), String> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let all_reset = events
+            .iter()
+            .all(|e| e.event_type == ferryx_rd_proto::InputEventType::Reset);
+        if !self.is_session_alive() && !all_reset {
+            return Err("RD_SESSION_DISCONNECTED: remote desktop session ended".into());
+        }
+        match self.session.send_inputs(events) {
+            Ok(()) => Ok(()),
+            Err(error) if crate::should_reconnect(&error) => {
+                // Mark the warm session dead so the supervisor layer re-pairs a fresh
+                // TCP + UDP/decode session (required for Windows worker port rotation).
+                self.alive.store(false, Ordering::SeqCst);
+                self.frame_changed.notify_waiters();
+                Err(format!("RD_SESSION_DISCONNECTED: {error}"))
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     fn send_unicode_text(&self, text: &str, pos: (f32, f32)) -> Result<usize, String> {
         if !self.is_session_alive() {
             return Err("RD_SESSION_DISCONNECTED: remote desktop session ended".into());

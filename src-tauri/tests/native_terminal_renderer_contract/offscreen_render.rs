@@ -66,7 +66,7 @@ fn test_dense_scale_2_working_set_pixel_readback_integrity() {
             cols: 80,
             images: Vec::new(),
             rows,
-            grid,
+            grid: grid.into_iter().map(std::sync::Arc::new).collect(),
             cursor: CursorSnapshot {
                 x: 0,
                 y: 0,
@@ -187,13 +187,15 @@ fn test_glyph_pixels_blend_once_and_leave_uncovered_pixels_as_cell_background() 
             wide_tail: false,
             visual_style: CursorVisualStyle::Block,
         },
-        grid: vec![vec![super::snapshot_builder::make_cell(
-            "A",
-            CellWide::Narrow,
-            Some(foreground),
-            Some(background),
-            CellStyle::default(),
-        )]],
+        grid: vec![std::sync::Arc::new(vec![
+            super::snapshot_builder::make_cell(
+                "A",
+                CellWide::Narrow,
+                Some(foreground),
+                Some(background),
+                CellStyle::default(),
+            ),
+        ])],
     };
     let config = RendererConfig {
         cell_width_px: metrics.width_px,
@@ -443,7 +445,7 @@ fn test_render_snapshot_offscreen_frame_with_color_emoji() {
             wide_tail: false,
             visual_style: ferryx_lib::native_terminal::CursorVisualStyle::Block,
         },
-        grid,
+        grid: grid.into_iter().map(std::sync::Arc::new).collect(),
     };
 
     let config = RendererConfig {

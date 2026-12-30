@@ -17,4 +17,7 @@ pub use tls_psk::{
     bootstrap_psk, shutdown_socket, BootstrapLockout, PskIdentity, TlsPskClient, TlsPskError,
     TlsPskListener, TlsPskServer, TlsPskStream, BOOTSTRAP_IDENTITY, PAIRING_IDENTITY_PREFIX,
 };
-pub use udp_gcm::{DatagramCipher, DatagramError, Direction};
+pub use udp_gcm::{
+    configure_std_udp_buffers, configure_udp_buffers, DatagramCipher, DatagramError, Direction,
+    LOOPBACK_UDP_BUFFER_BYTES,
+};

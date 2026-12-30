@@ -601,11 +601,10 @@ describe("RemoteDesktopPane", () => {
     fireEvent.pointerDown(canvas, { button: 0, clientX: 50, clientY: 25, pointerId: 1 });
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_input", {
       rdSessionId: "rd-1",
-      events: [{ kind: "mouseMove", x: 0.25, y: 0.25 }],
-    }));
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_input", {
-      rdSessionId: "rd-1",
-      events: [{ kind: "mouseButton", button: 0, down: true }],
+      events: [
+        { kind: "mouseMove", x: 0.25, y: 0.25 },
+        { kind: "mouseButton", button: 0, down: true },
+      ],
     }));
     const keyDown = fireEvent.keyDown(canvas, { code: "KeyA", key: "a" });
     expect(keyDown).toBe(false);
@@ -737,11 +736,10 @@ describe("RemoteDesktopPane", () => {
     fireEvent.pointerDown(canvas, { button: 0, clientX: 200, clientY: 200, pointerId: 1 });
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_input", {
       rdSessionId: "rd-wgpu",
-      events: [{ kind: "mouseMove", x: 0.5, y: 0.5 }],
-    }));
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_input", {
-      rdSessionId: "rd-wgpu",
-      events: [{ kind: "mouseButton", button: 0, down: true }],
+      events: [
+        { kind: "mouseMove", x: 0.5, y: 0.5 },
+        { kind: "mouseButton", button: 0, down: true },
+      ],
     }));
     const keyDown = fireEvent.keyDown(canvas, { code: "KeyA", key: "a" });
     expect(keyDown).toBe(false);
@@ -775,7 +773,10 @@ describe("RemoteDesktopPane", () => {
     fireEvent.pointerDown(canvas, { button: 0, clientX: 200, clientY: 20, pointerId: 2 });
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_input", {
       rdSessionId: "rd-wgpu",
-      events: [{ kind: "mouseMove", x: 0.5, y: 0.05 }],
+      events: [
+        { kind: "mouseMove", x: 0.5, y: 0.05 },
+        { kind: "mouseButton", button: 0, down: true },
+      ],
     }));
   });
 
@@ -1198,7 +1199,7 @@ describe("RemoteDesktopPane remote cursor", () => {
     return { createObjectURL, revokeObjectURL };
   }
 
-  it("applies a shape, reuses it for later moves, revokes it on swap and on unmount", async () => {
+  it("applies a shape, caches shapes in LRU across swaps, and revokes all URLs on eviction and unmount", async () => {
     const { createObjectURL, revokeObjectURL } = installObjectUrls();
     const view = render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_connect", expect.anything()));
@@ -1216,16 +1217,85 @@ describe("RemoteDesktopPane remote cursor", () => {
     expect(createObjectURL).toHaveBeenCalledTimes(1);
     expect(revokeObjectURL).not.toHaveBeenCalled();
 
+    // Switching to shape 8 retains shape 7 in the 64-entry LRU cache instead of thrashing.
     act(() => channels[0].onmessage(cursorFrame({ shapeId: 8, rgba, width: 2, height: 2 })));
-    await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith("blob:cursor-1"));
     await waitFor(() => expect(applied()).toContain("blob:cursor-2"));
+    expect(revokeObjectURL).not.toHaveBeenCalled();
+
+    // Switching back to shape 7 without RGBA reuses blob:cursor-1 with zero re-encodes.
+    act(() => channels[0].onmessage(cursorFrame({ shapeId: 7 })));
+    await waitFor(() => expect(applied()).toContain("blob:cursor-1"));
+    expect(createObjectURL).toHaveBeenCalledTimes(2);
+    expect(revokeObjectURL).not.toHaveBeenCalled();
 
     // A hidden cursor is `none`, never a stale image.
     act(() => channels[0].onmessage(cursorFrame({ shapeId: 8, visible: false })));
     await waitFor(() => expect(applied()).toBe("none"));
 
+    // Unmount revokes every cached object URL so nothing leaks.
     view.unmount();
+    await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith("blob:cursor-1"));
     await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith("blob:cursor-2"));
+  });
+
+  it("evicts the least-recently-used cursor URL beyond 64 shapes and revokes it cleanly", async () => {
+    const { createObjectURL, revokeObjectURL } = installObjectUrls();
+    const view = render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_connect", expect.anything()));
+    const pane = screen.getByTestId("remote-desktop-pane");
+    const applied = () => pane.getAttribute("data-rd-cursor") ?? "";
+
+    // Fill all 64 LRU slots (shapeId 1..64 -> blob:cursor-1..64).
+    for (let id = 1; id <= 64; id += 1) {
+      act(() => channels[0].onmessage(cursorFrame({ shapeId: id, rgba, width: 2, height: 2 })));
+    }
+    expect(createObjectURL).toHaveBeenCalledTimes(64);
+    expect(revokeObjectURL).not.toHaveBeenCalled();
+
+    // Touch shapeId 1 so it becomes MRU and shapeId 2 becomes LRU.
+    act(() => channels[0].onmessage(cursorFrame({ shapeId: 1 })));
+    await waitFor(() => expect(applied()).toContain("blob:cursor-1"));
+    expect(createObjectURL).toHaveBeenCalledTimes(64);
+
+    // Inserting shapeId 65 must evict and revoke shapeId 2 (blob:cursor-2), keeping shapeId 1.
+    act(() => channels[0].onmessage(cursorFrame({ shapeId: 65, rgba, width: 2, height: 2 })));
+    await waitFor(() => expect(applied()).toContain("blob:cursor-65"));
+    expect(revokeObjectURL).toHaveBeenCalledTimes(1);
+    expect(revokeObjectURL).toHaveBeenCalledWith("blob:cursor-2");
+
+    // Shape 1 is still cached without re-minting.
+    act(() => channels[0].onmessage(cursorFrame({ shapeId: 1 })));
+    await waitFor(() => expect(applied()).toContain("blob:cursor-1"));
+    expect(createObjectURL).toHaveBeenCalledTimes(64 + 1);
+
+    // Same shapeId arriving with fresh RGBA (e.g. post-reconnect) revokes its previous URL.
+    act(() => channels[0].onmessage(cursorFrame({ shapeId: 1, rgba, width: 2, height: 2 })));
+    expect(revokeObjectURL).toHaveBeenCalledWith("blob:cursor-1");
+    await waitFor(() => expect(applied()).toContain("blob:cursor-66"));
+
+    // Unmount revokes all 64 live entries (66 minted - 2 already revoked = 64 remaining).
+    view.unmount();
+    await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledTimes(66));
+  });
+
+  it("caches canvas getBoundingClientRect across high-frequency pointermove and invalidates on resize", async () => {
+    const { canvas } = await connectPane();
+    act(() => channels[0].onmessage(nativePresentedFrame(400, 400)));
+    const rectSpy = vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(paneRect(400, 400));
+    rectSpy.mockClear();
+
+    for (let i = 0; i < 50; i += 1) {
+      fireEvent.pointerMove(canvas, { clientX: 100 + i, clientY: 100 + i, pointerId: 1 });
+    }
+    // 50 pointermove events should read getBoundingClientRect only once (lazy cache fill).
+    expect(rectSpy).toHaveBeenCalledTimes(1);
+
+    // Window resize invalidates the cached rect so the next pointermove re-measures.
+    act(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    fireEvent.pointerMove(canvas, { clientX: 200, clientY: 200, pointerId: 1 });
+    expect(rectSpy).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -2151,7 +2221,7 @@ describe("RemoteDesktopPane IME proxy, caps, fullscreen and control layout", () 
 
     // Burst of 200 pointermove + 50 wheel events must measure canvas layout only once.
     for (let i = 0; i < 200; i += 1) {
-      fireEvent.pointerMove(canvas, { clientX: 50 + (i % 100), clientY: 50 });
+      fireEvent.pointerMove(canvas, { clientX: 50 + (i % 100), clientY: 50, pointerId: 1 });
     }
     for (let i = 0; i < 50; i += 1) {
       fireEvent.wheel(canvas, { clientX: 80 + i, clientY: 60, deltaX: 0, deltaY: 120, deltaMode: 0 });
@@ -2164,7 +2234,7 @@ describe("RemoteDesktopPane IME proxy, caps, fullscreen and control layout", () 
       window.dispatchEvent(new Event("resize"));
     });
     invoke.mockClear();
-    fireEvent.pointerMove(canvas, { clientX: 200, clientY: 100 });
+    fireEvent.pointerMove(canvas, { clientX: 200, clientY: 100, pointerId: 1 });
     expect(canvasRectSpy).toHaveBeenCalledTimes(2);
     await waitFor(() => expect(sentInputEvents()).toContainEqual({ kind: "mouseMove", x: 0.25, y: 0.25 }));
 
@@ -2190,11 +2260,15 @@ describe("RemoteDesktopPane IME proxy, caps, fullscreen and control layout", () 
       // Cached rect: 1 read for viewport, 1 read for canvas across all 20 moves.
       expect(viewportRectSpy).toHaveBeenCalledTimes(1);
       expect(canvasRectSpy).toHaveBeenCalledTimes(1);
-      // Edge pan writes are deferred to rAF (no synchronous scrollLeft mutation during pointermove).
+      // Edge pan writes (and coalesced input flush) are deferred to O(1) rAF callbacks
+      // with no synchronous scrollLeft mutation during the 20 pointermove burst.
       expect(viewport.scrollLeft).toBe(100);
-      expect(rafQueue.length).toBe(1);
+      expect(rafQueue.length).toBeGreaterThanOrEqual(1);
+      expect(rafQueue.length).toBeLessThanOrEqual(2);
       act(() => {
-        rafQueue.shift()?.(16);
+        while (rafQueue.length > 0) {
+          rafQueue.shift()?.(16);
+        }
       });
       expect(viewport.scrollLeft).toBeLessThan(100);
       expect(viewport.scrollTop).toBeLessThan(100);

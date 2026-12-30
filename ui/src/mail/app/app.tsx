@@ -34,7 +34,7 @@ import type { UseSettingsReturn } from "./hooks/useSettings";
 
 type Density = "comfortable" | "compact";
 
-import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { clearStashedDraft, hasStashedDraft, returnDraft, subscribeReturnedDrafts, takeStashedDraft } from "./source_drafts";
 import { useTranslation } from "react-i18next";
 import "./theme/app.css";
@@ -51,8 +51,9 @@ import { OutgoingQueuePanel } from "./components/common/OutgoingQueuePanel";
 import { ScheduledSendPrompt } from "./components/common/ScheduledSendPrompt";
 import { ScheduleHandoffPanel } from "./components/common/ScheduleHandoffPanel";
 import { ComposeModal } from "./components/compose/ComposeModal";
-
-import { AddAccountModal } from "./components/account/AddAccountModal";
+const AddAccountModal = lazy(() =>
+  import("./components/account/AddAccountModal").then((m) => ({ default: m.AddAccountModal })),
+);
 import type { ReplyContext, EmailSummary, ComposeEmailRequest, SmartCategory, CalendarEvent, ComposeAttachment, ComposeStateSnapshot, SendRequestedOptions } from "./types";
 import { errorToastMessage, useToast, Toaster } from "./components/ui/Toast";
 import { UNDO_WINDOW_MS, useDeferredCommits } from "./hooks/useDeferredCommits";
@@ -61,13 +62,12 @@ import { TooltipProvider } from "./components/ui/Tooltip";
 import { ErrorBoundary } from "./components/ui/ErrorBoundary";
 import { useAutoSync } from "./hooks/useAutoSync";
 import { useOwnsMailAlerts, useOwnsMailSurface } from "./hooks/surfaceOwnership";
-import { createArrivalBatcher, type ArrivalBatch } from "./hooks/arrivalBatcher";
+import { createArrivalBatcher, hasUnmutedArrival, type ArrivalBatch } from "./hooks/arrivalBatcher";
 import { formatHotkeyLabel, mailHotkeyCheatsheet, useHotkeys, type MailHotkey } from "./hooks/useHotkeys";
 import { useBackDismiss, useBackDismissEnabled } from "./hooks/useBackDismiss";
 import { MailPaneSkeleton } from "@/components/MailPaneSkeleton";
 import { useToolbarConfig } from "./hooks/useToolbarConfig";
 import { ACTION_REGISTRY, type ActionId } from "./types/toolbar";
-import { ShortcutCheatsheet } from "./components/ui/ShortcutCheatsheet";
 import { useSettings } from "./hooks/useSettings";
 import { useMailSyncSession } from "../mailSync";
 import { useTrayBadge } from "./hooks/useTrayBadge";
@@ -79,23 +79,44 @@ import {
   getPopoutType,
   getPopoutEmailId,
 } from "./hooks/usePopoutWindow";
-import { ReaderWindow } from "./components/reader/ReaderWindow";
-import { ComposeWindow } from "./components/compose/ComposeWindow";
 import { useAppLifecycle } from "./hooks/useAppLifecycle";
 import { useNotificationSound } from "./hooks/useNotificationSound";
 import { useNotifications } from "./hooks/useNotifications";
 import { OnboardingScreen } from "./components/account/OnboardingScreen";
 import { SnoozePicker } from "./components/common/SnoozePicker";
 import { UndoSendToast } from "./components/common/UndoSendToast";
-import { OnboardingTour } from "./components/common/OnboardingTour";
 
 import { Menu } from "lucide-react";
 import { LiveRegion } from "./components/common/LiveRegion";
-import { CalendarEventDetail } from "./components/calendar/CalendarEventDetail";
-import { RecurringScopeDialog } from "./components/calendar/RecurringScopeDialog";
-import { CreateEventDialog } from "./components/calendar/CreateEventDialog";
-import { CalendarGrid } from "./components/calendar/CalendarGrid";
 import { CommandPalette } from "./components/ui/CommandPalette";
+
+// Heavy deferrable Mail modules loaded on demand via React.lazy so opening the
+// inbox does not eagerly parse calendar, popout, or tour bundles.
+// ComposeModal stays statically imported so compose recovery/undo handlers bind synchronously.
+const ComposeWindow = lazy(() =>
+  import("./components/compose/ComposeWindow").then((m) => ({ default: m.ComposeWindow })),
+);
+const ReaderWindow = lazy(() =>
+  import("./components/reader/ReaderWindow").then((m) => ({ default: m.ReaderWindow })),
+);
+const CalendarGrid = lazy(() =>
+  import("./components/calendar/CalendarGrid").then((m) => ({ default: m.CalendarGrid })),
+);
+const CalendarEventDetail = lazy(() =>
+  import("./components/calendar/CalendarEventDetail").then((m) => ({ default: m.CalendarEventDetail })),
+);
+const CreateEventDialog = lazy(() =>
+  import("./components/calendar/CreateEventDialog").then((m) => ({ default: m.CreateEventDialog })),
+);
+const RecurringScopeDialog = lazy(() =>
+  import("./components/calendar/RecurringScopeDialog").then((m) => ({ default: m.RecurringScopeDialog })),
+);
+const OnboardingTour = lazy(() =>
+  import("./components/common/OnboardingTour").then((m) => ({ default: m.OnboardingTour })),
+);
+const ShortcutCheatsheet = lazy(() =>
+  import("./components/ui/ShortcutCheatsheet").then((m) => ({ default: m.ShortcutCheatsheet })),
+);
 import type { PaletteCommand } from "./hooks/useCommandRegistry";
 import {
   registerMailPaletteBridge,
@@ -408,27 +429,15 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   const flushArrivalsRef = useRef<(batch: ArrivalBatch) => Promise<void>>(async () => undefined);
   flushArrivalsRef.current = async (batch: ArrivalBatch) => {
     let shouldNotify = batch.hasUnmatchable;
-    try {
-      // Each new-mail event carries the Message-ID of the message that
-      // actually arrived. A mute is stored under the Message-ID of whichever
-      // thread message was open, so each arrival is matched against every
-      // Message-ID in its resolved thread. An arrival without a Message-ID
-      // cannot be matched and fails open.
-      for (const [accountId, messageIds] of batch.byAccount) {
-        if (shouldNotify) break;
-        const arrivalMuted = await Promise.all(
-          messageIds.map(async (id) => {
-            const thread = await api.listThreadEmails(accountId, id);
-            const threadIds = [...new Set([id, ...thread.map((email) => email.message_id).filter(Boolean)])];
-            const unmuted = await api.filterMutedMessageIds(accountId, threadIds);
-            return unmuted.length < threadIds.length;
-          }),
-        );
-        if (arrivalMuted.some((muted) => !muted)) shouldNotify = true;
+    if (!shouldNotify) {
+      try {
+        // Check muted threads in small sequential chunks (4 at a time) with immediate
+        // early-exit on the first unmuted message, avoiding a 1,000-IPC storm on reconnect.
+        shouldNotify = await hasUnmutedArrival(batch, api, 4);
+      } catch {
+        // Fail open — still notify
+        shouldNotify = true;
       }
-    } catch {
-      // Fail open — still notify
-      shouldNotify = true;
     }
     if (shouldNotify) {
       playSound();
@@ -563,6 +572,14 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     () => mail.folders.find((folder) => folder.folder_type === "Archive" &&
       folder.account_id === (selectedEmail?.account_id ?? mail.selectedAccountId)),
     [mail.folders, selectedEmail, mail.selectedAccountId]
+  );
+  const archiveFolders = useMemo(
+    () => mail.folders.filter((folder) => folder.folder_type === "Archive"),
+    [mail.folders]
+  );
+  const spamFolders = useMemo(
+    () => mail.folders.filter((folder) => folder.folder_type === "Spam"),
+    [mail.folders]
   );
   const composeOpen = showCompose;
   const modalsOpen = useMemo(
@@ -1580,6 +1597,19 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     }
   };
 
+  // Stable callbacks for EmailList/EmailRow React.memo so unrelated App state
+  // updates do not bust row memoization on every render.
+  const handleReplyRef = useRef(handleReply);
+  handleReplyRef.current = handleReply;
+  const handleForwardRef = useRef(handleForward);
+  handleForwardRef.current = handleForward;
+  const handleReplyRow = useCallback((id: string) => {
+    void handleReplyRef.current(id);
+  }, []);
+  const handleForwardRow = useCallback((id: string) => {
+    void handleForwardRef.current(id);
+  }, []);
+
   const paletteCommands: PaletteCommand[] = useMemo(() => {
     const keyFor = (descriptionKey: string) => hotkeyLabels.get(descriptionKey);
     // Message commands stay listed with nothing open, greyed with why, so a search for one explains itself.
@@ -2087,8 +2117,8 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
                 accountId={mail.selectedAccountId ?? undefined}
                 folderId={mail.selectedFolderId ?? undefined}
                 archiveFolderId={archiveFolder?.id}
-                archiveFolders={mail.folders.filter(folder => folder.folder_type === "Archive")}
-                spamFolders={mail.folders.filter(folder => folder.folder_type === "Spam")}
+                archiveFolders={archiveFolders}
+                spamFolders={spamFolders}
                 searchRequest={searchRequest}
                 onEmailsRemoved={handleEmailsRemoved}
                 onArchiveEmail={handleListArchive}
@@ -2100,8 +2130,8 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
                 hasMore={syntheticView ? false : mail.hasMore}
                 onPin={handlePinEmail}
                 onSnooze={handleOpenSnooze}
-                onReply={(id) => void handleReply(id)}
-                onForward={(id) => void handleForward(id)}
+                onReply={handleReplyRow}
+                onForward={handleForwardRow}
                 smartCategory={syntheticView === "smart_inbox" ? smartCategory : null}
                 onSmartCategoryChange={syntheticView === "smart_inbox" ? (cat) => void handleSmartCategoryChange(cat) : undefined}
                 density={density}
@@ -2157,28 +2187,30 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
           <main id="main-content" tabIndex={-1} className={cn("mail-reader-pane min-w-0 flex-1", syntheticView === "calendar" || mail.selectedEmail || mail.emailLoading || mail.authRecoveryError ? "mail-reader-pane--reading" : "mail-reader-pane--idle")}>
             {syntheticView === "calendar" ? (
               <div className="flex w-full">
-                <CalendarGrid
-                  accountId={mail.selectedAccountId ?? ""}
-                  accounts={mail.accounts}
-                  onSelectEvent={(event) => setSelectedEvent(event)}
-                  onEditEvent={(event) => {
-                    if (event.recurrence_rule || event.recurring_event_id) {
-                      setRecurringPrompt({ event, mode: "edit" });
-                      return;
+                <Suspense fallback={<MailPaneSkeleton label={t("calendar.title")} />}>
+                  <CalendarGrid
+                    accountId={mail.selectedAccountId ?? ""}
+                    accounts={mail.accounts}
+                    onSelectEvent={(event) => setSelectedEvent(event)}
+                    onEditEvent={(event) => {
+                      if (event.recurrence_rule || event.recurring_event_id) {
+                        setRecurringPrompt({ event, mode: "edit" });
+                        return;
+                      }
+                      setEditEvent(event);
+                      setShowCreateEvent(true);
+                    }}
+                    requestRecurringScope={(event, mode) =>
+                      new Promise((resolve) => setRecurringPrompt({ event, mode, resolve }))
                     }
-                    setEditEvent(event);
-                    setShowCreateEvent(true);
-                  }}
-                  requestRecurringScope={(event, mode) =>
-                    new Promise((resolve) => setRecurringPrompt({ event, mode, resolve }))
-                  }
-                  onCreateEvent={(summary) => {
-                    setEditEvent(null);
-                    setInitialEventSummary(summary || "");
-                    setShowCreateEvent(true);
-                  }}
-                  onReauthorize={() => setShowAddAccount(true)}
-                />
+                    onCreateEvent={(summary) => {
+                      setEditEvent(null);
+                      setInitialEventSummary(summary || "");
+                      setShowCreateEvent(true);
+                    }}
+                    onReauthorize={() => setShowAddAccount(true)}
+                  />
+                </Suspense>
               </div>
             ) : (
               <EmailContent
@@ -2256,13 +2288,21 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
         onSendRequested={handleSendRequested}
         fullscreen={belowMd}
       />
-      <AddAccountModal
-        isOpen={showAddAccount}
-        onClose={() => setShowAddAccount(false)}
-        onAccountAdded={mail.loadAccounts}
-        fullscreen={belowMd}
-      />
-      <ShortcutCheatsheet isOpen={showCheatsheet} onClose={() => setShowCheatsheet(false)} entries={cheatsheetEntries} />
+      {showAddAccount && (
+        <Suspense fallback={null}>
+          <AddAccountModal
+            isOpen={showAddAccount}
+            onClose={() => setShowAddAccount(false)}
+            onAccountAdded={mail.loadAccounts}
+            fullscreen={belowMd}
+          />
+        </Suspense>
+      )}
+      {showCheatsheet && (
+        <Suspense fallback={null}>
+          <ShortcutCheatsheet isOpen={showCheatsheet} onClose={() => setShowCheatsheet(false)} entries={cheatsheetEntries} />
+        </Suspense>
+      )}
       <CommandPalette open={showCommandPalette} onClose={() => setShowCommandPalette(false)} commands={paletteCommands} />
       <SnoozePicker
         isOpen={showSnoozePicker}
@@ -2279,103 +2319,113 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
         />
       ))}
       <ScheduledSendPrompt refreshKey={outgoingRefresh} />
-      <OnboardingTour />
-      <CreateEventDialog
-        isOpen={showCreateEvent}
-        onClose={() => {
-          setShowCreateEvent(false);
-          setEditEvent(null);
-          setInitialEventSummary("");
-        }}
-        // The unified all-accounts view has no selected account; fall back like
-        // useCalendarClient does so creates never send an empty account_id.
-        accountId={
-          editEvent?.account_id ||
-          mail.selectedAccountId ||
-          mail.accounts.find((a) => a.auth_type === "oauth2_gmail" || a.provider === "gmail")?.id ||
-          ""
-        }
-        editEvent={editEvent}
-        initialSummary={initialEventSummary}
-        onEventSaved={() => {
-          void handleSelectSynthetic("calendar");
-        }}
-      />
-      {selectedEvent && (
-        <CalendarEventDetail
-          event={selectedEvent}
-          accountEmail={mail.accounts.find((a) => a.id === mail.selectedAccountId)?.email ?? ""}
-          onClose={() => setSelectedEvent(null)}
-          onRsvp={async (eventId, status) => {
-            try {
-              const updated = await api.updateRsvp(eventId, status);
-              setSelectedEvent(updated);
+      <Suspense fallback={null}>
+        <OnboardingTour />
+      </Suspense>
+      {showCreateEvent && (
+        <Suspense fallback={null}>
+          <CreateEventDialog
+            isOpen={showCreateEvent}
+            onClose={() => {
+              setShowCreateEvent(false);
+              setEditEvent(null);
+              setInitialEventSummary("");
+            }}
+            // The unified all-accounts view has no selected account; fall back like
+            // useCalendarClient does so creates never send an empty account_id.
+            accountId={
+              editEvent?.account_id ||
+              mail.selectedAccountId ||
+              mail.accounts.find((a) => a.auth_type === "oauth2_gmail" || a.provider === "gmail")?.id ||
+              ""
+            }
+            editEvent={editEvent}
+            initialSummary={initialEventSummary}
+            onEventSaved={() => {
               void handleSelectSynthetic("calendar");
-            } catch (err) {
-              if (isMailRsvpReplyQueued(err)) {
-                // Saved; the reply to the organizer goes out with a later sync.
-                setSelectedEvent((current) => (current?.id === eventId ? { ...current, rsvp_status: status } : current));
+            }}
+          />
+        </Suspense>
+      )}
+      {selectedEvent && (
+        <Suspense fallback={null}>
+          <CalendarEventDetail
+            event={selectedEvent}
+            accountEmail={mail.accounts.find((a) => a.id === mail.selectedAccountId)?.email ?? ""}
+            onClose={() => setSelectedEvent(null)}
+            onRsvp={async (eventId, status) => {
+              try {
+                const updated = await api.updateRsvp(eventId, status);
+                setSelectedEvent(updated);
                 void handleSelectSynthetic("calendar");
-                toast("info", t("calendar.rsvpToast.queuedTitle"), t("calendar.rsvpToast.queuedDescription", { summary: selectedEvent?.summary ?? "" }));
+              } catch (err) {
+                if (isMailRsvpReplyQueued(err)) {
+                  // Saved; the reply to the organizer goes out with a later sync.
+                  setSelectedEvent((current) => (current?.id === eventId ? { ...current, rsvp_status: status } : current));
+                  void handleSelectSynthetic("calendar");
+                  toast("info", t("calendar.rsvpToast.queuedTitle"), t("calendar.rsvpToast.queuedDescription", { summary: selectedEvent?.summary ?? "" }));
+                  return;
+                }
+                toast("error", errorToastMessage(err, t("app.failedToRsvp")));
+              }
+            }}
+            onDelete={async (eventId) => {
+              const event = selectedEvent;
+              if (event && (event.recurrence_rule || event.recurring_event_id)) {
+                setRecurringPrompt({ event, mode: "delete" });
                 return;
               }
-              toast("error", errorToastMessage(err, t("app.failedToRsvp")));
-            }
-          }}
-          onDelete={async (eventId) => {
-            const event = selectedEvent;
-            if (event && (event.recurrence_rule || event.recurring_event_id)) {
-              setRecurringPrompt({ event, mode: "delete" });
-              return;
-            }
-            try {
-              await api.deleteCalendarEvent(eventId);
-              setSelectedEvent(null);
-              void handleSelectSynthetic("calendar");
-            } catch (err) {
-              toast("error", errorToastMessage(err, t("app.failedToDeleteEvent")));
-            }
-          }}
-          onEdit={(event) => {
-            if (event.recurrence_rule || event.recurring_event_id) {
-              setRecurringPrompt({ event, mode: "edit" });
-              return;
-            }
-            setEditEvent(event);
-            setShowCreateEvent(true);
-          }}
-        />
-      )}
-
-      {recurringPrompt && (
-        <RecurringScopeDialog
-          open={true}
-          mode={recurringPrompt.mode}
-          onCancel={() => {
-            recurringPrompt.resolve?.(null);
-            setRecurringPrompt(null);
-          }}
-          onSelect={async (scope) => {
-            const { event, mode, resolve } = recurringPrompt;
-            setRecurringPrompt(null);
-            if (resolve) {
-              resolve(scope);
-              return;
-            }
-            if (mode === "delete") {
               try {
-                await api.deleteCalendarEvent(event.id, scope);
+                await api.deleteCalendarEvent(eventId);
                 setSelectedEvent(null);
                 void handleSelectSynthetic("calendar");
               } catch (err) {
                 toast("error", errorToastMessage(err, t("app.failedToDeleteEvent")));
               }
-            } else {
-              setEditEvent({ ...event, _edit_scope: scope } as CalendarEvent & { _edit_scope?: "single" | "all" });
+            }}
+            onEdit={(event) => {
+              if (event.recurrence_rule || event.recurring_event_id) {
+                setRecurringPrompt({ event, mode: "edit" });
+                return;
+              }
+              setEditEvent(event);
               setShowCreateEvent(true);
-            }
-          }}
-        />
+            }}
+          />
+        </Suspense>
+      )}
+
+      {recurringPrompt && (
+        <Suspense fallback={null}>
+          <RecurringScopeDialog
+            open={true}
+            mode={recurringPrompt.mode}
+            onCancel={() => {
+              recurringPrompt.resolve?.(null);
+              setRecurringPrompt(null);
+            }}
+            onSelect={async (scope) => {
+              const { event, mode, resolve } = recurringPrompt;
+              setRecurringPrompt(null);
+              if (resolve) {
+                resolve(scope);
+                return;
+              }
+              if (mode === "delete") {
+                try {
+                  await api.deleteCalendarEvent(event.id, scope);
+                  setSelectedEvent(null);
+                  void handleSelectSynthetic("calendar");
+                } catch (err) {
+                  toast("error", errorToastMessage(err, t("app.failedToDeleteEvent")));
+                }
+              } else {
+                setEditEvent({ ...event, _edit_scope: scope } as CalendarEvent & { _edit_scope?: "single" | "all" });
+                setShowCreateEvent(true);
+              }
+            }}
+          />
+        </Suspense>
       )}
     </div>
   );
@@ -2635,10 +2685,20 @@ function RootView() {
     const type = getPopoutType();
     if (type === "reader") {
       const emailId = getPopoutEmailId();
-      if (emailId) return <ReaderWindow emailId={emailId} />;
+      if (emailId) {
+        return (
+          <Suspense fallback={<MailPaneSkeleton label="Mail" />}>
+            <ReaderWindow emailId={emailId} />
+          </Suspense>
+        );
+      }
     }
     if (type === "compose") {
-      return <ComposeWindow />;
+      return (
+        <Suspense fallback={<MailPaneSkeleton label="Compose" />}>
+          <ComposeWindow />
+        </Suspense>
+      );
     }
   }
   return <App />;

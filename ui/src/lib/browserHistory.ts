@@ -114,33 +114,166 @@ export function clearBrowserHistory(storage: Storage | null = historyStorage()):
   }
 }
 
+const BROWSER_SCROLL_DEBOUNCE_MS = 150;
+
+type ScrollCacheEntry = {
+  map: Map<string, BrowserScrollPosition>;
+  lastRaw: string | null;
+  dirty: boolean;
+  timer: ReturnType<typeof setTimeout> | null;
+};
+
+const scrollCaches = new WeakMap<Storage, ScrollCacheEntry>();
+const pendingScrollStorages = new Set<Storage>();
+let scrollListenersAttached = false;
+
+function isDefaultBrowserStorage(storage: Storage): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return storage === window.localStorage;
+  } catch {
+    return false;
+  }
+}
+
+function hydrateScrollMap(raw: string | null): Map<string, BrowserScrollPosition> {
+  const map = new Map<string, BrowserScrollPosition>();
+  if (!raw) return map;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return map;
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (
+        value
+        && typeof value === "object"
+        && typeof (value as BrowserScrollPosition).x === "number"
+        && typeof (value as BrowserScrollPosition).y === "number"
+      ) {
+        const pos = value as BrowserScrollPosition;
+        map.set(key, {
+          x: Math.max(0, Math.round(Number.isFinite(pos.x) ? pos.x : 0)),
+          y: Math.max(0, Math.round(Number.isFinite(pos.y) ? pos.y : 0)),
+        });
+      }
+    }
+  } catch {
+    // Ignore malformed stored payloads.
+  }
+  return map;
+}
+
+function serializeScrollMap(map: Map<string, BrowserScrollPosition>): string {
+  const out: Record<string, BrowserScrollPosition> = {};
+  for (const [key, value] of map.entries()) {
+    out[key] = value;
+  }
+  return JSON.stringify(out);
+}
+
+function getOrLoadScrollEntry(storage: Storage): ScrollCacheEntry {
+  const cached = scrollCaches.get(storage);
+  if (cached) {
+    if (cached.dirty) return cached;
+    const raw = storage.getItem(BROWSER_SCROLL_STORAGE_KEY);
+    if (raw === cached.lastRaw) return cached;
+    cached.map = hydrateScrollMap(raw);
+    cached.lastRaw = raw;
+    return cached;
+  }
+  const raw = storage.getItem(BROWSER_SCROLL_STORAGE_KEY);
+  const entry: ScrollCacheEntry = {
+    map: hydrateScrollMap(raw),
+    lastRaw: raw,
+    dirty: false,
+    timer: null,
+  };
+  scrollCaches.set(storage, entry);
+  return entry;
+}
+
+function flushAllPendingScrolls(): void {
+  for (const storage of [...pendingScrollStorages]) {
+    flushBrowserScroll(storage);
+  }
+}
+
+function attachScrollListenersOnce(): void {
+  if (scrollListenersAttached || typeof window === "undefined") return;
+  scrollListenersAttached = true;
+  window.addEventListener("pagehide", flushAllPendingScrolls);
+  window.addEventListener("beforeunload", flushAllPendingScrolls);
+  window.addEventListener("storage", (event: StorageEvent) => {
+    if (event.key !== null && event.key !== BROWSER_SCROLL_STORAGE_KEY) return;
+    const def = historyStorage();
+    if (!def) return;
+    const cached = scrollCaches.get(def);
+    if (cached?.timer !== null && cached?.timer !== undefined) {
+      clearTimeout(cached.timer);
+    }
+    pendingScrollStorages.delete(def);
+    scrollCaches.delete(def);
+  });
+}
+
+export function flushBrowserScroll(storage: Storage | null = historyStorage()): void {
+  if (!storage) return;
+  const entry = scrollCaches.get(storage);
+  if (!entry) return;
+  if (entry.timer !== null) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+  if (!entry.dirty) return;
+  entry.dirty = false;
+  pendingScrollStorages.delete(storage);
+  try {
+    const serialized = serializeScrollMap(entry.map);
+    storage.setItem(BROWSER_SCROLL_STORAGE_KEY, serialized);
+    entry.lastRaw = serialized;
+  } catch {
+    // Ignore disabled storage and quota failures.
+  }
+}
+
 export function recordBrowserScroll(
   browserId: string,
   url: string,
   position: BrowserScrollPosition,
   storage: Storage | null = historyStorage(),
+  options?: { debounceMs?: number },
 ): void {
-  if (!browserId || !url || !isSupportedHistoryUrl(url)) return;
+  if (!browserId || !url || !isSupportedHistoryUrl(url) || !storage) return;
   const cleanPos: BrowserScrollPosition = {
     x: Math.max(0, Math.round(Number.isFinite(position.x) ? position.x : 0)),
     y: Math.max(0, Math.round(Number.isFinite(position.y) ? position.y : 0)),
   };
   try {
-    const raw = storage?.getItem(BROWSER_SCROLL_STORAGE_KEY);
-    const map: Record<string, BrowserScrollPosition> = raw ? JSON.parse(raw) : {};
-    // Delete-then-set moves the written keys to the end of insertion order, so the oldest
-    // keys come first and eviction is least-recently-written.
+    const entry = getOrLoadScrollEntry(storage);
+    // Delete-then-set moves the written keys to the end of Map insertion order, so the oldest
+    // keys come first and eviction is O(1) least-recently-written.
     for (const key of [`${browserId}:${url}`, url]) {
-      delete map[key];
-      map[key] = cleanPos;
+      entry.map.delete(key);
+      entry.map.set(key, cleanPos);
     }
-    const keys = Object.keys(map);
-    let evict = 0;
-    while (keys.length - evict > BROWSER_SCROLL_LIMIT) {
-      delete map[keys[evict]];
-      evict += 1;
+    while (entry.map.size > BROWSER_SCROLL_LIMIT) {
+      const oldest = entry.map.keys().next().value;
+      if (oldest === undefined) break;
+      entry.map.delete(oldest);
     }
-    storage?.setItem(BROWSER_SCROLL_STORAGE_KEY, JSON.stringify(map));
+    const debounceMs = options?.debounceMs ?? (isDefaultBrowserStorage(storage) ? BROWSER_SCROLL_DEBOUNCE_MS : 0);
+    entry.dirty = true;
+    if (debounceMs <= 0) {
+      flushBrowserScroll(storage);
+      return;
+    }
+    pendingScrollStorages.add(storage);
+    attachScrollListenersOnce();
+    if (entry.timer === null) {
+      entry.timer = setTimeout(() => {
+        entry.timer = null;
+        flushBrowserScroll(storage);
+      }, debounceMs);
+    }
   } catch {
     // Ignore disabled storage and quota failures.
   }
@@ -151,17 +284,12 @@ export function getBrowserScroll(
   url: string,
   storage: Storage | null = historyStorage(),
 ): BrowserScrollPosition | null {
-  if (!url) return null;
+  if (!url || !storage) return null;
   try {
-    const raw = storage?.getItem(BROWSER_SCROLL_STORAGE_KEY);
-    if (!raw) return null;
-    const map: Record<string, BrowserScrollPosition> = JSON.parse(raw);
-    const found = map[`${browserId}:${url}`] ?? map[url];
-    if (found && typeof found.x === "number" && typeof found.y === "number") {
-      return {
-        x: Math.max(0, Math.round(Number.isFinite(found.x) ? found.x : 0)),
-        y: Math.max(0, Math.round(Number.isFinite(found.y) ? found.y : 0)),
-      };
+    const entry = getOrLoadScrollEntry(storage);
+    const found = entry.map.get(`${browserId}:${url}`) ?? entry.map.get(url);
+    if (found) {
+      return { x: found.x, y: found.y };
     }
   } catch {
     // Ignore disabled storage or parse failures.
@@ -170,6 +298,14 @@ export function getBrowserScroll(
 }
 
 export function clearBrowserScroll(storage: Storage | null = historyStorage()): void {
+  if (storage) {
+    const cached = scrollCaches.get(storage);
+    if (cached?.timer !== null && cached?.timer !== undefined) {
+      clearTimeout(cached.timer);
+    }
+    pendingScrollStorages.delete(storage);
+    scrollCaches.delete(storage);
+  }
   try {
     storage?.removeItem(BROWSER_SCROLL_STORAGE_KEY);
   } catch {
@@ -221,7 +357,82 @@ export function recordBrowserHistory(
   return next;
 }
 
+const NON_ASCII_RE = /[^\x00-\x7f]/;
+const FUZZY_DELIMITER_RE = /[/.\-_ \t]/;
+
+function isFuzzyBoundaryDelimiter(code: number): boolean {
+  return code === 47 || code === 46 || code === 45 || code === 95 || code === 32 || code === 9;
+}
+
+export function normalizeNfcFast(value: string): string {
+  return NON_ASCII_RE.test(value) ? value.normalize("NFC") : value;
+}
+
+export function normalizeFuzzyText(value: string): string {
+  return NON_ASCII_RE.test(value) ? value.normalize("NFC").toLowerCase() : value.toLowerCase();
+}
+
+export type PreparedFuzzyQuery = Readonly<{
+  q: string;
+  hasDelimiter: boolean;
+  qNorm: string;
+  qHasBoundary: boolean;
+}>;
+
+export function hasFuzzyBoundaryChar(normalizedQuery: string): boolean {
+  return FUZZY_DELIMITER_RE.test(normalizedQuery);
+}
+
+export function prepareFuzzyQuery(query: string): PreparedFuzzyQuery {
+  const q = normalizeFuzzyText(query.trim());
+  const hasDelimiter = FUZZY_DELIMITER_RE.test(q);
+  return { q, hasDelimiter, qNorm: q, qHasBoundary: hasDelimiter };
+}
+
+/**
+ * Zero-allocation fuzzy score against pre-normalized lowercase NFC strings.
+ * Preserves 100% exact parity with `fuzzyMatchScore`.
+ */
+export function fuzzyMatchPrepared(preparedQuery: PreparedFuzzyQuery, c: string): number {
+  const { q, hasDelimiter } = preparedQuery;
+  if (!q) return 1;
+  if (!c) return 0;
+  if (c === q) return 100;
+  if (c.startsWith(q)) return 80;
+
+  let idx = c.indexOf(q);
+  if (idx !== -1) {
+    if (!hasDelimiter) {
+      while (idx !== -1) {
+        if (idx === 0 || isFuzzyBoundaryDelimiter(c.charCodeAt(idx - 1))) return 60;
+        idx = c.indexOf(q, idx + 1);
+      }
+    }
+    return 40;
+  }
+
+  let qIdx = 0;
+  const qLen = q.length;
+  const cLen = c.length;
+  for (let cIdx = 0; cIdx < cLen && qIdx < qLen; cIdx++) {
+    if (c.charCodeAt(cIdx) === q.charCodeAt(qIdx)) qIdx++;
+  }
+  if (qIdx === qLen) return 20;
+
+  return 0;
+}
+
+/**
+ * Computes a fuzzy relevance score against pre-normalized lowercase (NFC) query and candidate
+ * strings. Mathematically identical to `fuzzyMatchScore`, without per-call NFC normalization or
+ * temporary `.split(...)` segment allocations.
+ */
+export function fuzzyMatchPreNormalized(qNorm: string, qHasBoundary: boolean, cNorm: string): number {
+  return fuzzyMatchPrepared({ q: qNorm, hasDelimiter: qHasBoundary, qNorm, qHasBoundary }, cNorm);
+}
+
 function decodeUriSafe(value: string): string {
+  if (!value.includes("%")) return value;
   try {
     return decodeURI(value);
   } catch {
@@ -252,14 +463,101 @@ function isCompleteTypedHost(auth: string): boolean {
   return false;
 }
 
-function splitUrlParts(raw: string): { scheme: string | null; auth: string; rest: string } {
-  const schemeMatch = raw.match(/^([a-z][a-z0-9+.-]*:\/\/)/i);
-  const scheme = schemeMatch ? schemeMatch[1].toLowerCase() : null;
-  const body = scheme ? raw.slice(scheme.length) : raw;
-  const sepIdx = body.search(/[/?#]/);
-  const auth = (sepIdx < 0 ? body : body.slice(0, sepIdx)).toLowerCase();
-  const rest = sepIdx < 0 ? "" : body.slice(sepIdx);
+export type SplitUrlParts = Readonly<{ scheme: string | null; auth: string; rest: string }>;
+
+export function splitUrlParts(raw: string): SplitUrlParts {
+  const schemeEnd = raw.indexOf("://");
+  let scheme: string | null = null;
+  let bodyStart = 0;
+  if (schemeEnd > 0) {
+    // Validate RFC 3986 scheme: [a-zA-Z][a-zA-Z0-9+.-]*
+    const first = raw.charCodeAt(0);
+    let valid = (first >= 97 && first <= 122) || (first >= 65 && first <= 90);
+    for (let i = 1; valid && i < schemeEnd; i++) {
+      const c = raw.charCodeAt(i);
+      valid =
+        (c >= 97 && c <= 122) ||
+        (c >= 65 && c <= 90) ||
+        (c >= 48 && c <= 57) ||
+        c === 43 ||
+        c === 45 ||
+        c === 46;
+    }
+    if (valid) {
+      scheme = raw.slice(0, schemeEnd + 3).toLowerCase();
+      bodyStart = schemeEnd + 3;
+    }
+  }
+  const len = raw.length;
+  let sepIdx = len;
+  for (let i = bodyStart; i < len; i++) {
+    const c = raw.charCodeAt(i);
+    if (c === 47 || c === 63 || c === 35) {
+      sepIdx = i;
+      break;
+    }
+  }
+  const auth = raw.slice(bodyStart, sepIdx).toLowerCase();
+  const rest = sepIdx === len ? "" : raw.slice(sepIdx);
   return { scheme, auth, rest };
+}
+
+export type PreparedStrongUrlQuery = Readonly<{
+  qScheme: string | null;
+  qAuth: string;
+  qRest: string;
+  completeHost: boolean;
+  stripWww: boolean;
+}> | null;
+
+export function prepareStrongUrlQuery(query: string): PreparedStrongUrlQuery {
+  const q = normalizeNfcFast(query.trim());
+  if (!q || /\s/.test(q)) return null;
+
+  const { scheme: qScheme, auth: qAuth, rest: qRest } = splitUrlParts(q);
+  if (qScheme !== null && !qAuth && !qRest) return null;
+  if (qScheme === null && (qAuth === "www" || qAuth === "www.") && !qRest) return null;
+
+  return {
+    qScheme,
+    qAuth,
+    qRest,
+    completeHost: isCompleteTypedHost(qAuth),
+    stripWww: qScheme === null && !qAuth.startsWith("www."),
+  };
+}
+
+export function matchesStrongUrlParts(prepared: NonNullable<PreparedStrongUrlQuery>, parts: SplitUrlParts): boolean {
+  const { scheme: cScheme, auth: cAuth, rest: cRest } = parts;
+  if (!cScheme) return false;
+  const { qScheme, qAuth, qRest, completeHost, stripWww } = prepared;
+  if (qScheme !== null && qScheme !== cScheme) return false;
+
+  const strippedAuth = stripWww && cAuth.startsWith("www.") ? cAuth.slice(4) : null;
+
+  if (qRest !== "") {
+    if (cAuth !== qAuth && strippedAuth !== qAuth) return false;
+    if (qRest === "/") {
+      return cRest === "" || cRest === "/";
+    }
+    return (
+      cRest.startsWith(qRest)
+      || (cRest.startsWith("/") && (qRest.startsWith("?") || qRest.startsWith("#")) && cRest.slice(1).startsWith(qRest))
+    );
+  }
+  if (completeHost) {
+    return (cAuth === qAuth || strippedAuth === qAuth) && (cRest === "" || cRest === "/");
+  }
+  return cAuth.startsWith(qAuth) || (strippedAuth !== null && strippedAuth.startsWith(qAuth));
+}
+
+export function isStrongUrlMatchPrepared(prepared: PreparedStrongUrlQuery, url: string): boolean {
+  if (!prepared) return false;
+  const raw = normalizeNfcFast(url.trim());
+  if (matchesStrongUrlParts(prepared, splitUrlParts(raw))) return true;
+  if (!url.includes("%")) return false;
+  const decoded = normalizeNfcFast(decodeUriSafe(url).trim());
+  return decoded !== raw && matchesStrongUrlParts(prepared, splitUrlParts(decoded));
 }
 
 /**
@@ -269,46 +567,7 @@ function splitUrlParts(raw: string): { scheme: string | null; auth: string; rest
  * host requires a host boundary and does not preselect deeper pages.
  */
 export function isStrongUrlMatch(query: string, url: string): boolean {
-  const q = query.trim().normalize("NFC");
-  if (!q || /\s/.test(q)) return false;
-
-  const { scheme: qScheme, auth: qAuth, rest: qRest } = splitUrlParts(q);
-  if (qScheme !== null && !qAuth && !qRest) return false;
-  if (qScheme === null && (qAuth === "www" || qAuth === "www.") && !qRest) return false;
-
-  const completeHost = isCompleteTypedHost(qAuth);
-  const candidates = [url.trim().normalize("NFC"), decodeUriSafe(url).trim().normalize("NFC")];
-  for (const candidate of candidates) {
-    const { scheme: cScheme, auth: cAuth, rest: cRest } = splitUrlParts(candidate);
-    if (!cScheme) continue;
-    if (qScheme !== null && qScheme !== cScheme) continue;
-
-    const authOptions = qScheme !== null || qAuth.startsWith("www.")
-      ? [cAuth]
-      : (() => {
-        const stripped = cAuth.replace(/^www\./, "");
-        return stripped !== cAuth ? [cAuth, stripped] : [cAuth];
-      })();
-
-    if (qRest !== "") {
-      if (!authOptions.includes(qAuth)) continue;
-      if (qRest === "/") {
-        if (cRest === "" || cRest === "/") return true;
-        continue;
-      }
-      if (
-        cRest.startsWith(qRest)
-        || (cRest.startsWith("/") && (qRest.startsWith("?") || qRest.startsWith("#")) && cRest.slice(1).startsWith(qRest))
-      ) {
-        return true;
-      }
-    } else if (completeHost) {
-      if (authOptions.includes(qAuth) && (cRest === "" || cRest === "/")) return true;
-    } else if (authOptions.some((auth) => auth.startsWith(qAuth))) {
-      return true;
-    }
-  }
-  return false;
+  return isStrongUrlMatchPrepared(prepareStrongUrlQuery(query), url);
 }
 
 /**
@@ -322,27 +581,10 @@ export function isStrongUrlMatch(query: string, url: string): boolean {
  * - 0: no match
  */
 export function fuzzyMatchScore(query: string, candidate: string): number {
-  const q = query.trim().normalize("NFC").toLowerCase();
-  const c = candidate.normalize("NFC").toLowerCase();
-  if (!q) return 1;
-  if (!c) return 0;
-  if (c === q) return 100;
-  if (c.startsWith(q)) return 80;
-
-  const segments = c.split(/[/.\-_ \t]+/);
-  for (const seg of segments) {
-    if (seg.startsWith(q)) return 60;
-  }
-
-  if (c.includes(q)) return 40;
-
-  let qIdx = 0;
-  for (let cIdx = 0; cIdx < c.length && qIdx < q.length; cIdx++) {
-    if (c[cIdx] === q[qIdx]) qIdx++;
-  }
-  if (qIdx === q.length) return 20;
-
-  return 0;
+  const preparedQuery = prepareFuzzyQuery(query);
+  if (!preparedQuery.q) return 1;
+  if (!candidate) return 0;
+  return fuzzyMatchPrepared(preparedQuery, normalizeFuzzyText(candidate));
 }
 
 /**
@@ -354,8 +596,8 @@ export function searchBrowserHistory(
   query: string,
   limit = 8,
 ): BrowserHistoryEntry[] {
-  const q = query.trim().normalize("NFC").toLowerCase();
-  if (!q) {
+  const preparedQuery = prepareFuzzyQuery(query);
+  if (!preparedQuery.q) {
     return entries.slice(0, limit);
   }
 
@@ -365,12 +607,20 @@ export function searchBrowserHistory(
     const url = entry.url;
     const decodedUrl = decodeUriSafe(url);
     const compactUrl = url.replace(/^https?:\/\//i, "").replace(/^file:\/\/\/?/i, "");
-    const decodedCompactUrl = decodedUrl.replace(/^https?:\/\//i, "").replace(/^file:\/\/\/?/i, "");
+    const decodedCompactUrl = decodedUrl === url
+      ? compactUrl
+      : decodedUrl.replace(/^https?:\/\//i, "").replace(/^file:\/\/\/?/i, "");
     const title = entry.title ?? "";
 
-    const urlScore = Math.max(fuzzyMatchScore(q, url), fuzzyMatchScore(q, decodedUrl));
-    const compactScore = Math.max(fuzzyMatchScore(q, compactUrl), fuzzyMatchScore(q, decodedCompactUrl));
-    const titleScore = title ? fuzzyMatchScore(q, title) : 0;
+    const urlNorm = normalizeFuzzyText(url);
+    const urlScore = decodedUrl === url
+      ? fuzzyMatchPrepared(preparedQuery, urlNorm)
+      : Math.max(fuzzyMatchPrepared(preparedQuery, urlNorm), fuzzyMatchPrepared(preparedQuery, normalizeFuzzyText(decodedUrl)));
+    const compactNorm = normalizeFuzzyText(compactUrl);
+    const compactScore = decodedCompactUrl === compactUrl
+      ? fuzzyMatchPrepared(preparedQuery, compactNorm)
+      : Math.max(fuzzyMatchPrepared(preparedQuery, compactNorm), fuzzyMatchPrepared(preparedQuery, normalizeFuzzyText(decodedCompactUrl)));
+    const titleScore = title ? fuzzyMatchPrepared(preparedQuery, normalizeFuzzyText(title)) : 0;
 
     const maxScore = Math.max(urlScore, compactScore, titleScore);
     if (maxScore > 0) {

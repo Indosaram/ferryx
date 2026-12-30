@@ -746,7 +746,8 @@
     "thread": {
       "conversation": "대화",
       "loadingMessage": "메일을 불러오는 중…",
-      "loadFailed": "메일을 불러오지 못했습니다"
+      "loadFailed": "메일을 불러오지 못했습니다",
+      "expandAllUnread": "이전 읽지 않은 메일 {{count}}개 모두 펼치기"
     },
     "list": {
       "messageCount_one": "메일 {{count}}개",

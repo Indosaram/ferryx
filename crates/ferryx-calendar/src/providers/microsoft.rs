@@ -44,6 +44,53 @@ impl MicrosoftCalendar {
         }
     }
 
+    fn clone_handle(&self) -> Self {
+        Self {
+            connection_id: self.connection_id.clone(),
+            calendars: self.calendars.clone(),
+            keeper: TokenKeeper {
+                kind: self.keeper.kind,
+                connection_id: self.keeper.connection_id.clone(),
+                secrets: self.keeper.secrets.clone(),
+                http: self.keeper.http.clone(),
+            },
+            http: self.http.clone(),
+        }
+    }
+
+    async fn list_scope_events(
+        &self,
+        calendar: &str,
+        base: &str,
+        window: &TimeWindow,
+    ) -> Result<Vec<CalendarEvent>> {
+        let mut out = Vec::new();
+        let mut url =
+            url::Url::parse(base).map_err(|error| CalendarError::Invalid(error.to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("startDateTime", &window.start.to_rfc3339())
+            .append_pair("endDateTime", &window.end.to_rfc3339())
+            .append_pair("$top", "200")
+            .append_pair(
+                "$select",
+                "id,subject,start,end,isAllDay,isCancelled,showAs,location",
+            );
+        let mut next = Some(String::from(url));
+        for _ in 0..MAX_PAGES {
+            let Some(page_url) = next.take() else {
+                break;
+            };
+            let page: GraphPage = serde_json::from_value(self.call("GET", page_url, None).await?)?;
+            out.extend(
+                page.value
+                    .iter()
+                    .filter_map(|item| self.event_of(calendar, item)),
+            );
+            next = page.next_link;
+        }
+        Ok(out)
+    }
+
     async fn call(&self, method: &str, url: String, body: Option<Value>) -> Result<Value> {
         let token = self.keeper.access_token().await?;
         let mut request = HttpRequest::new(method, url)
@@ -186,6 +233,7 @@ impl CalendarProvider for MicrosoftCalendar {
     }
 
     async fn list_events(&self, window: &TimeWindow) -> Result<Vec<CalendarEvent>> {
+        const MAX_CONCURRENT_CALENDARS: usize = 6;
         let scopes: Vec<(String, String)> = if self.calendars.is_empty() {
             vec![(DEFAULT.to_owned(), format!("{API}/me/calendarView"))]
         } else {
@@ -200,30 +248,27 @@ impl CalendarProvider for MicrosoftCalendar {
                 .collect()
         };
         let mut out = Vec::new();
-        for (calendar, base) in scopes {
-            let mut url = url::Url::parse(&base)
-                .map_err(|error| CalendarError::Invalid(error.to_string()))?;
-            url.query_pairs_mut()
-                .append_pair("startDateTime", &window.start.to_rfc3339())
-                .append_pair("endDateTime", &window.end.to_rfc3339())
-                .append_pair("$top", "200")
-                .append_pair(
-                    "$select",
-                    "id,subject,start,end,isAllDay,isCancelled,showAs,location",
-                );
-            let mut next = Some(String::from(url));
-            for _ in 0..MAX_PAGES {
-                let Some(page_url) = next.take() else {
-                    break;
-                };
-                let page: GraphPage =
-                    serde_json::from_value(self.call("GET", page_url, None).await?)?;
-                out.extend(
-                    page.value
-                        .iter()
-                        .filter_map(|item| self.event_of(&calendar, item)),
-                );
-                next = page.next_link;
+        if scopes.len() <= 1 {
+            for (calendar, base) in scopes {
+                out.extend(self.list_scope_events(&calendar, &base, window).await?);
+            }
+        } else {
+            let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CALENDARS));
+            let mut join_set = tokio::task::JoinSet::new();
+            for (calendar, base) in scopes {
+                let handle = self.clone_handle();
+                let window = window.clone();
+                let permit_sem = Arc::clone(&semaphore);
+                join_set.spawn(async move {
+                    let _permit = permit_sem.acquire_owned().await;
+                    handle.list_scope_events(&calendar, &base, &window).await
+                });
+            }
+            while let Some(joined) = join_set.join_next().await {
+                let events = joined.map_err(|error| {
+                    CalendarError::Invalid(format!("calendar task failed: {error}"))
+                })??;
+                out.extend(events);
             }
         }
         out.sort_by_key(|event| event.start);

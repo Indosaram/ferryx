@@ -18,7 +18,7 @@
 //! CREATE TABLE page_url  (url TEXT, uuid TEXT);
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use md5::{Digest, Md5};
@@ -66,8 +66,7 @@ pub fn parse_safari_favicons(safari_dir: &Path) -> ImportResult<Vec<SafariFavico
         .prepare(
             "SELECT i.uuid, i.url, p.url \
              FROM icon_info i \
-             INNER JOIN page_url p ON i.uuid = p.uuid \
-             ORDER BY i.uuid",
+             INNER JOIN page_url p ON i.uuid = p.uuid",
         )
         .map_err(|e| ImportError::Parse(format!("favicons query: {e}")))?;
 
@@ -82,8 +81,8 @@ pub fn parse_safari_favicons(safari_dir: &Path) -> ImportResult<Vec<SafariFavico
         .map_err(|e| ImportError::Parse(format!("favicons rows: {e}")))?;
 
     let images_dir = cache_dir.join("favicons");
-    let mut results: Vec<SafariFaviconEntry> = Vec::new();
-    // Maps uuid -> index into `results`, or None if the image was missing/bad
+    let mut entries: Vec<(SafariFaviconEntry, HashSet<String>)> = Vec::new();
+    // Maps uuid -> index into `entries`, or None if the image was missing/bad
     // (so we only attempt to read each uuid's file once).
     let mut seen: HashMap<String, Option<usize>> = HashMap::new();
 
@@ -102,27 +101,34 @@ pub fn parse_safari_favicons(safari_dir: &Path) -> ImportResult<Vec<SafariFavico
             let image_path = images_dir.join(&hashed);
             match std::fs::read(&image_path) {
                 Ok(data) if is_valid_favicon_data(&data) => {
-                    results.push(SafariFaviconEntry {
-                        favicon_url: favicon_url.clone(),
-                        page_urls: Vec::new(),
-                        image_data: data,
-                    });
-                    Some(results.len() - 1)
+                    entries.push((
+                        SafariFaviconEntry {
+                            favicon_url: favicon_url.clone(),
+                            page_urls: Vec::new(),
+                            image_data: data,
+                        },
+                        HashSet::new(),
+                    ));
+                    Some(entries.len() - 1)
                 }
                 _ => None,
             }
         });
 
         if let Some(index) = *slot {
-            let entry = &mut results[index];
-            if !entry.page_urls.contains(&page_url) {
+            let (entry, page_set) = &mut entries[index];
+            if page_set.insert(page_url.clone()) {
                 entry.page_urls.push(page_url);
             }
         }
     }
 
     // Drop any entries that ended up with no valid page URLs.
-    results.retain(|e| !e.page_urls.is_empty());
+    let results: Vec<SafariFaviconEntry> = entries
+        .into_iter()
+        .map(|(entry, _)| entry)
+        .filter(|e| !e.page_urls.is_empty())
+        .collect();
     Ok(results)
 }
 
@@ -355,5 +361,28 @@ mod tests {
         assert!(matches_image_magic(&[0xFF, 0xD8, 0xFF, 0xE0])); // JPEG
         assert!(matches_image_magic(b"GIF89a")); // GIF
         assert!(!matches_image_magic(&[0x01, 0x02, 0x03, 0x04])); // junk
+    }
+
+    #[test]
+    fn deduplicates_many_page_urls_per_favicon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let safari = tmp.path();
+        let rows: Vec<(&str, &str, String)> = (0..500)
+            .map(|i| {
+                (
+                    "uuid-many",
+                    "https://many.example/favicon.ico",
+                    format!("https://many.example/p/{}", i % 250),
+                )
+            })
+            .collect();
+        let row_refs: Vec<(&str, &str, &str)> =
+            rows.iter().map(|(u, f, p)| (*u, *f, p.as_str())).collect();
+        create_favicons_db(safari, &row_refs);
+        write_image(safari, "uuid-many", &minimal_png());
+
+        let entries = parse_safari_favicons(safari).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].page_urls.len(), 250);
     }
 }

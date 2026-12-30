@@ -338,37 +338,60 @@ pub async fn write_frame_async<W: AsyncWrite + Unpin>(
     .map_err(BridgeError::Io)
 }
 
+/// Buffer capacity for SSH bridge `BufReader` / `BufWriter` streams (64 KiB).
+pub(crate) const BRIDGE_IO_BUF_CAPACITY: usize = 64 * 1024;
+
 pub async fn read_frame_async<R: AsyncRead + Unpin>(
     reader: &mut R,
     timeout_dur: Duration,
 ) -> Result<Option<Value>, BridgeError> {
-    let mut stage = "awaiting_header_byte_0";
+    let mut scratch = Vec::new();
+    read_frame_async_with_buf(reader, timeout_dur, &mut scratch).await
+}
+
+pub(crate) async fn read_frame_async_with_buf<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    timeout_dur: Duration,
+    scratch: &mut Vec<u8>,
+) -> Result<Option<Value>, BridgeError> {
+    let mut stage = "awaiting_header";
     let mut header = [0u8; 4];
-    let mut header_read = 0;
-    let mut body_len = 0;
-    let mut body_read = 0;
+    let mut header_read = 0usize;
+    let mut body_len = 0usize;
+    let mut body_read = 0usize;
 
     let res = tokio::time::timeout(timeout_dur, async {
-        match reader.read(&mut header[..1]).await? {
-            0 => return Ok(None),
-            _ => {
-                header_read = 1;
+        while header_read < 4 {
+            let n = reader.read(&mut header[header_read..]).await?;
+            if n == 0 {
+                if header_read == 0 {
+                    return Ok(None);
+                }
+                return Err(BridgeError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated frame length header",
+                )));
+            }
+            header_read += n;
+            if header_read < 4 {
+                stage = "awaiting_header_remaining_bytes";
             }
         }
-        stage = "awaiting_header_remaining_3_bytes";
-        reader.read_exact(&mut header[1..4]).await?;
-        header_read = 4;
         let len = u32::from_be_bytes(header) as usize;
         body_len = len;
         if len > MAX_FRAME {
             return Err(BridgeError::FrameTooLarge(len));
         }
         stage = "awaiting_body";
-        let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf).await?;
+        scratch.resize(len, 0);
+        reader.read_exact(&mut scratch[..len]).await?;
         body_read = len;
-        let val: Value = serde_json::from_slice(&buf)
+        let val: Value = serde_json::from_slice(&scratch[..len])
             .map_err(|e| BridgeError::Protocol(format!("Invalid response JSON: {e}")))?;
+        if scratch.capacity() > BRIDGE_IO_BUF_CAPACITY * 4 {
+            scratch.clear();
+            scratch.shrink_to(BRIDGE_IO_BUF_CAPACITY);
+        }
         Ok(Some(val))
     })
     .await;
@@ -882,6 +905,7 @@ pub struct BridgeConnection {
     pub(crate) stderr_capture_notify: Arc<tokio::sync::Notify>,
     prefetched_bytes: Vec<u8>,
     captured_stderr_prefix: Vec<u8>,
+    read_scratch: Vec<u8>,
     closed: bool,
     poisoned: bool,
     paused: bool,
@@ -915,8 +939,14 @@ impl BridgeConnection {
         let mux_priority = Some(stream.priority_handle());
         let (reader, writer) = tokio::io::split(stream);
         Self {
-            writer: Some(BufWriter::new(BridgeWriterStream::Mux(writer))),
-            reader: Some(BufReader::new(BridgeReaderStream::Mux(reader))),
+            writer: Some(BufWriter::with_capacity(
+                BRIDGE_IO_BUF_CAPACITY,
+                BridgeWriterStream::Mux(writer),
+            )),
+            reader: Some(BufReader::with_capacity(
+                BRIDGE_IO_BUF_CAPACITY,
+                BridgeReaderStream::Mux(reader),
+            )),
             mux_priority,
             child_guard: None,
             #[cfg(unix)]
@@ -929,6 +959,7 @@ impl BridgeConnection {
             stderr_capture_notify: Arc::new(tokio::sync::Notify::new()),
             prefetched_bytes: Vec::new(),
             captured_stderr_prefix: Vec::new(),
+            read_scratch: Vec::new(),
             closed: false,
             poisoned: false,
             paused: false,
@@ -1188,8 +1219,14 @@ impl BridgeConnection {
         });
 
         Ok(Self {
-            writer: Some(BufWriter::new(BridgeWriterStream::Child(stdin))),
-            reader: Some(BufReader::new(BridgeReaderStream::Child(stdout))),
+            writer: Some(BufWriter::with_capacity(
+                BRIDGE_IO_BUF_CAPACITY,
+                BridgeWriterStream::Child(stdin),
+            )),
+            reader: Some(BufReader::with_capacity(
+                BRIDGE_IO_BUF_CAPACITY,
+                BridgeReaderStream::Child(stdout),
+            )),
             mux_priority: None,
             child_guard: Some(guard()),
             #[cfg(unix)]
@@ -1202,6 +1239,7 @@ impl BridgeConnection {
             stderr_capture_notify,
             prefetched_bytes: Vec::new(),
             captured_stderr_prefix: Vec::new(),
+            read_scratch: Vec::new(),
             closed: false,
             poisoned: false,
             paused: false,
@@ -1289,56 +1327,57 @@ impl BridgeConnection {
             }
         };
 
-        let mut response = match read_frame_async(reader, timeout_dur).await {
-            Ok(Some(v)) => v,
-            Ok(None) => {
-                #[cfg(test)]
-                if let Some(tx) = self.stdout_eof_tx.take() {
-                    let _ = tx.send(());
-                }
-                if let Some(task) = self.stderr_task.take() {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
-                }
-                let stderr = self.check_stderr();
-                let exit_code = self.observe_child_exit_code().await;
-                let _ = self.close().await;
-                return Err(BridgeError::ProcessExited {
-                    code: exit_code,
-                    stderr,
-                });
-            }
-            Err(e) => {
-                if matches!(e, BridgeError::Io(_)) {
+        let mut response =
+            match read_frame_async_with_buf(reader, timeout_dur, &mut self.read_scratch).await {
+                Ok(Some(v)) => v,
+                Ok(None) => {
+                    #[cfg(test)]
+                    if let Some(tx) = self.stdout_eof_tx.take() {
+                        let _ = tx.send(());
+                    }
                     if let Some(task) = self.stderr_task.take() {
                         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
                     }
+                    let stderr = self.check_stderr();
+                    let exit_code = self.observe_child_exit_code().await;
+                    let _ = self.close().await;
+                    return Err(BridgeError::ProcessExited {
+                        code: exit_code,
+                        stderr,
+                    });
                 }
-                let stderr = self.check_stderr();
-                let exit_code = if matches!(e, BridgeError::Io(_)) {
-                    self.observe_child_exit_code().await
-                } else if let Some(guard) = self.child_guard.as_mut() {
-                    guard.try_wait_code()
-                } else {
-                    None
-                };
-                let pid = self.child_id();
-                let _ = self.close().await;
-                return Err(match e {
-                    BridgeError::Io(_) if !stderr.is_empty() || exit_code.is_some() => {
-                        BridgeError::ProcessExited {
-                            code: exit_code,
-                            stderr,
+                Err(e) => {
+                    if matches!(e, BridgeError::Io(_)) {
+                        if let Some(task) = self.stderr_task.take() {
+                            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
                         }
                     }
-                    BridgeError::Timeout(msg) => BridgeError::Timeout(format!(
+                    let stderr = self.check_stderr();
+                    let exit_code = if matches!(e, BridgeError::Io(_)) {
+                        self.observe_child_exit_code().await
+                    } else if let Some(guard) = self.child_guard.as_mut() {
+                        guard.try_wait_code()
+                    } else {
+                        None
+                    };
+                    let pid = self.child_id();
+                    let _ = self.close().await;
+                    return Err(match e {
+                        BridgeError::Io(_) if !stderr.is_empty() || exit_code.is_some() => {
+                            BridgeError::ProcessExited {
+                                code: exit_code,
+                                stderr,
+                            }
+                        }
+                        BridgeError::Timeout(msg) => BridgeError::Timeout(format!(
                         "{msg} [ssh_pid={pid:?}, exit_code={exit_code:?}, stderr_bytes={}: {:?}]",
                         stderr.len(),
                         stderr
                     )),
-                    other => other,
-                });
-            }
-        };
+                        other => other,
+                    });
+                }
+            };
 
         let ok = response.get("ok").and_then(Value::as_bool).unwrap_or(false);
         if ok {
@@ -1840,8 +1879,11 @@ impl BridgeConnection {
             let child_guard = BridgeChildGuard::imported(state.child_pid);
 
             Ok(Self {
-                writer: Some(BufWriter::new(BridgeWriterStream::Child(tokio_stdin))),
-                reader: Some(BufReader::new(stream)),
+                writer: Some(BufWriter::with_capacity(
+                    BRIDGE_IO_BUF_CAPACITY,
+                    BridgeWriterStream::Child(tokio_stdin),
+                )),
+                reader: Some(BufReader::with_capacity(BRIDGE_IO_BUF_CAPACITY, stream)),
                 mux_priority: None,
                 child_guard: Some(child_guard),
                 stderr_fd: Some(stored_stderr_fd),
@@ -1853,6 +1895,7 @@ impl BridgeConnection {
                 stderr_capture_notify,
                 prefetched_bytes: Vec::new(),
                 captured_stderr_prefix: Vec::new(),
+                read_scratch: Vec::new(),
                 closed: false,
                 poisoned: false,
                 paused: false,

@@ -84,7 +84,7 @@ fn build_attribute_snapshot() -> RenderSnapshot {
             wide_tail: false,
             visual_style: CursorVisualStyle::Block,
         },
-        grid,
+        grid: grid.into_iter().map(std::sync::Arc::new).collect(),
     }
 }
 

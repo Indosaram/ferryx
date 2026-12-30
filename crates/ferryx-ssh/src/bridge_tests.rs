@@ -1279,3 +1279,47 @@ async fn ssh_bridge_supervisor_spec_descriptors_have_cloexec_restored() {
         "supervisor {supervisor_pid} must exit after close"
     );
 }
+
+#[tokio::test]
+async fn read_frame_async_with_buf_reuses_scratch_and_handles_clean_vs_truncated_eof() {
+    let mut wire = Vec::new();
+    let msg1 = json!({"ok": true, "seq": 1});
+    let msg2 = json!({"ok": true, "seq": 2, "pad": "a".repeat(256)});
+    for msg in [&msg1, &msg2] {
+        let body = serde_json::to_vec(msg).unwrap();
+        wire.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        wire.extend_from_slice(&body);
+    }
+
+    let mut cursor = std::io::Cursor::new(wire);
+    let mut scratch = Vec::new();
+    let first = read_frame_async_with_buf(&mut cursor, Duration::from_secs(1), &mut scratch)
+        .await
+        .unwrap()
+        .expect("first frame");
+    assert_eq!(first, msg1);
+    let second = read_frame_async_with_buf(&mut cursor, Duration::from_secs(1), &mut scratch)
+        .await
+        .unwrap()
+        .expect("second frame");
+    assert_eq!(second, msg2);
+    // Clean EOF at frame boundary returns Ok(None).
+    assert!(
+        read_frame_async_with_buf(&mut cursor, Duration::from_secs(1), &mut scratch)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Bad condition: truncated 1..=3 byte length header returns BridgeError::Io(UnexpectedEof).
+    for truncated_len in 1..=3usize {
+        let mut partial = std::io::Cursor::new(vec![0u8; truncated_len]);
+        let err = read_frame_async_with_buf(&mut partial, Duration::from_secs(1), &mut scratch)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, BridgeError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof),
+            "expected UnexpectedEof for {truncated_len}-byte truncated header, got {err:?}"
+        );
+    }
+}

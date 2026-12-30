@@ -6,6 +6,7 @@
 
 import { useDroppable } from "@dnd-kit/core";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
+import { useCallback, useRef } from "react";
 
 import {
   findRemoteLiveTabForTab,
@@ -17,12 +18,29 @@ import {
   browserStore,
   selectActiveBrowserId,
   selectTodayTabs,
+  shallowArrayEqual,
   useBrowserStore,
   type BrowserStore,
+  type BrowserStoreTab,
 } from "../../../state/browserStore";
 import { MahoBrowserTabRow } from "./MahoBrowserTabRow";
 import { closeMahoTabFromRow, mahoDragId } from "./mahoBrowserTabActions";
 import type { SyncedTabActions } from "./mahoTabContextMenu";
+
+function useStableTabDragIds(tabs: readonly BrowserStoreTab[]): string[] {
+  const cacheRef = useRef<{ browserIds: string[]; dragIds: string[] }>({ browserIds: [], dragIds: [] });
+  const prev = cacheRef.current;
+  if (
+    prev.browserIds.length === tabs.length
+    && prev.browserIds.every((id, index) => id === tabs[index].browserId)
+  ) {
+    return prev.dragIds;
+  }
+  const browserIds = tabs.map((tab) => tab.browserId);
+  const dragIds = browserIds.map((tabId) => mahoDragId({ kind: "tab", tabId }));
+  cacheRef.current = { browserIds, dragIds };
+  return dragIds;
+}
 
 export type MahoTodayListProps = {
   store?: BrowserStore;
@@ -51,24 +69,35 @@ export function MahoTodayList({
   onViewLiveOnMachine,
   syncedTabActions,
 }: MahoTodayListProps) {
-  const activeSpaceId = useBrowserStore((state) => state.activeSpaceId, store);
   const localMachineId = useBrowserStore((state) => state.localMachineId, store);
-  const targetSpaceId = spaceId ?? activeSpaceId;
-  const tabs = useBrowserStore((state) => selectTodayTabs(state, targetSpaceId), store);
+  const tabs = useBrowserStore(
+    (state) => selectTodayTabs(state, spaceId ?? state.activeSpaceId),
+    store,
+    shallowArrayEqual,
+  );
   const storeActiveBrowserId = useBrowserStore(
-    (state) => selectActiveBrowserId(state, targetSpaceId),
+    (state) => selectActiveBrowserId(state, spaceId ?? state.activeSpaceId),
     store,
   );
   const selectedBrowserId = activeBrowserId ?? storeActiveBrowserId;
   const { setNodeRef, isOver } = useDroppable({ id: mahoDragId({ kind: "section", section: "today" }) });
+  const dragIds = useStableTabDragIds(tabs);
 
-  const activate = (browserId: string) => {
-    if (onActivateTab) {
-      onActivateTab(browserId);
-      return;
-    }
-    store.touch(browserId);
-  };
+  const activate = useCallback(
+    (browserId: string) => {
+      if (onActivateTab) {
+        onActivateTab(browserId);
+        return;
+      }
+      store.touch(browserId);
+    },
+    [onActivateTab, store],
+  );
+
+  const handleClose = useCallback(
+    (browserId: string) => closeMahoTabFromRow(store, browserId, onSessionClosed),
+    [store, onSessionClosed],
+  );
 
   return (
     <section
@@ -82,7 +111,7 @@ export function MahoTodayList({
         null
       ) : (
         <SortableContext
-          items={tabs.map((tab) => mahoDragId({ kind: "tab", tabId: tab.browserId }))}
+          items={dragIds}
           strategy={verticalListSortingStrategy}
         >
           {tabs.map((tab) => (
@@ -93,7 +122,7 @@ export function MahoTodayList({
               sectionLabel="Today"
               active={tab.browserId === selectedBrowserId}
               onActivate={activate}
-              onClose={(browserId) => closeMahoTabFromRow(store, browserId, onSessionClosed)}
+              onClose={handleClose}
               onOpenBesideTerminal={onOpenBesideTerminal}
               localWorkspaceKeys={localWorkspaceKeys}
               remoteLiveTab={findRemoteLiveTabForTab(tab, remoteLiveTabsByTabId, localMachineId)}

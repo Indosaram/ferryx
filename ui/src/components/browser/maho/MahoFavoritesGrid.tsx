@@ -19,6 +19,7 @@ import {
 import {
   browserStore,
   selectFavoriteTabs,
+  shallowArrayEqual,
   useBrowserStore,
   type BrowserStore,
   type BrowserStoreTab,
@@ -225,7 +226,7 @@ export function MahoFavoritesGrid({
   onViewLiveOnMachine,
   syncedTabActions,
 }: MahoFavoritesGridProps) {
-  const favorites = useBrowserStore(selectFavoriteTabs, store);
+  const favorites = useBrowserStore(selectFavoriteTabs, store, shallowArrayEqual);
   const localMachineId = useBrowserStore((state) => state.localMachineId, store);
   const [hintDismissed, setHintDismissed] = useState(false);
   const columns = favoriteColumns(favorites.length);
