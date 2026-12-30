@@ -170,3 +170,34 @@ async fn the_sftp_subsystem_ends_with_exit_status_zero() {
     .await
     .unwrap();
 }
+
+#[test]
+fn read_dir_entries_matches_all_files_and_includes_dots() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("alpha.txt"), b"a").unwrap();
+    std::fs::write(dir.path().join("beta.txt"), b"bb").unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let entries = read_dir_entries(dir.path()).unwrap();
+    let names: std::collections::BTreeSet<String> =
+        entries.into_iter().map(|f| f.filename).collect();
+    assert!(names.contains("."));
+    assert!(names.contains(".."));
+    assert!(names.contains("alpha.txt"));
+    assert!(names.contains("beta.txt"));
+    assert!(names.contains("sub"));
+    assert_eq!(names.len(), 5);
+}
+
+#[test]
+#[ignore = "10WH benchmark"]
+fn bench_10wh_opendir_5000_files() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..5000 {
+        std::fs::write(dir.path().join(format!("f-{i:04}.txt")), b"x").unwrap();
+    }
+    let start = std::time::Instant::now();
+    let entries = read_dir_entries(dir.path()).unwrap();
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(entries.len(), 5002);
+    println!("10WH_BENCH sftp_opendir_5000_files ms={elapsed_ms:.3}");
+}
