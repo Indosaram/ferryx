@@ -509,10 +509,9 @@ impl Engine {
     pub async fn expire(&self) -> Result<(), String> {
         let _changes = self.changes.lock().await;
         let cutoff = self.now().saturating_sub(EXPIRY_SECS);
-        for record in self.db(Store::list).await? {
-            if record.last_checkin < cutoff {
-                self.forget(&record.handle).await?;
-            }
+        let handles = self.db(move |store| store.expired_handles(cutoff)).await?;
+        for handle in handles {
+            self.forget(&handle).await?;
         }
         Ok(())
     }

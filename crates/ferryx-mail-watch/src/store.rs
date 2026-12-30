@@ -1,6 +1,7 @@
 //! The watcher's own database. It holds no mail and no password in clear. It is never backed up:
 //! after a loss the phones upload again. Calls block.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use ferryx_mail_seal::Protocol;
@@ -79,6 +80,34 @@ fn protocol_name(protocol: Protocol) -> &'static str {
     }
 }
 
+fn parse_watch_state(state: &str) -> WatchState {
+    WatchState::ALL
+        .into_iter()
+        .find(|s| s.as_str() == state)
+        .unwrap_or(WatchState::Disabled)
+}
+
+fn ensure_indexes(conn: &Connection) -> rusqlite::Result<()> {
+    let cols: HashSet<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(watches)")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        rows
+    };
+    if cols.contains("last_checkin") {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_watches_last_checkin ON watches(last_checkin);",
+        )?;
+    }
+    if cols.contains("handle") && cols.contains("state") && cols.contains("dirty") {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_watches_dirty ON watches(handle, state) WHERE dirty = 1;",
+        )?;
+    }
+    Ok(())
+}
+
 fn record(row: &Row<'_>) -> rusqlite::Result<Record> {
     let protocol: String = row.get(3)?;
     let state: String = row.get(5)?;
@@ -93,10 +122,7 @@ fn record(row: &Row<'_>) -> rusqlite::Result<Record> {
             Protocol::Imap
         },
         naver: row.get(4)?,
-        state: WatchState::ALL
-            .into_iter()
-            .find(|s| s.as_str() == state)
-            .unwrap_or(WatchState::Disabled),
+        state: parse_watch_state(&state),
         position: position.and_then(|json| serde_json::from_str(&json).ok()),
         failing_since: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
         last_checkin: row.get::<_, i64>(8)? as u64,
@@ -133,6 +159,7 @@ impl Store {
                  version INTEGER NOT NULL
              );",
         )?;
+        ensure_indexes(&conn)?;
         Ok(Self(Mutex::new(conn)))
     }
 
@@ -213,6 +240,19 @@ impl Store {
         let conn = self.0.lock();
         let mut stmt = conn.prepare(&format!("SELECT {RECORD_COLUMNS} FROM watches"))?;
         let rows = stmt.query_map([], record)?.collect();
+        rows
+    }
+
+    /// Returns only the handles whose `last_checkin` is strictly older than `cutoff`,
+    /// backed by `idx_watches_last_checkin` so expiry does not load or deserialize active watches.
+    pub fn expired_handles(&self, cutoff: u64) -> rusqlite::Result<Vec<String>> {
+        let conn = self.0.lock();
+        let mut stmt = conn.prepare("SELECT handle FROM watches WHERE last_checkin < ?1")?;
+        let rows = stmt
+            .query_map(params![cutoff.min(i64::MAX as u64) as i64], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect();
         rows
     }
 
@@ -313,6 +353,10 @@ impl Store {
             for deletion in deletions {
                 delete.execute(params![deletion.mailbox_handle])?;
             }
+            let deleted_handles: HashSet<&str> = deletions
+                .iter()
+                .map(|d| d.mailbox_handle.as_str())
+                .collect();
             let mut check_in = tx.prepare(
                 "UPDATE watches
                  SET last_checkin = MAX(last_checkin, ?2), dirty = MAX(dirty, state <> ?3)
@@ -329,7 +373,7 @@ impl Store {
                 if changed > 0 || stored.exists(params![handle])? {
                     continue;
                 }
-                let deleted = deletions.iter().any(|d| d.mailbox_handle == *handle);
+                let deleted = deleted_handles.contains(handle.as_str());
                 // `pending`: the relay marked it watched and the upload may still be on its way.
                 if !deleted && !matches!(checkin.watch_state.as_str(), "missing" | "pending") {
                     missing.push(handle.clone());
@@ -342,12 +386,13 @@ impl Store {
 
     pub fn dirty(&self) -> rusqlite::Result<Vec<(String, WatchState)>> {
         let conn = self.0.lock();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {RECORD_COLUMNS} FROM watches WHERE dirty = 1"
-        ))?;
+        let mut stmt = conn.prepare("SELECT handle, state FROM watches WHERE dirty = 1")?;
         let rows = stmt
-            .query_map([], record)?
-            .map(|r| r.map(|r| (r.handle, r.state)))
+            .query_map([], |row| {
+                let handle: String = row.get(0)?;
+                let state: String = row.get(1)?;
+                Ok((handle, parse_watch_state(&state)))
+            })?
             .collect();
         rows
     }
@@ -434,5 +479,205 @@ mod tests {
         let one = checkins([("m1", 20), ("m2", 10), ("gone", 20)]);
         assert_eq!(store.apply(&one).unwrap(), ["gone"]);
         assert_eq!(last_checkin("m1"), 20);
+    }
+
+    #[test]
+    fn expired_handles_uses_index_respects_boundary_and_ignores_corrupt_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        for (handle, checkin) in [("old-1", 99), ("boundary", 100), ("fresh", 500)] {
+            store
+                .put(&NewRecord {
+                    handle: handle.into(),
+                    device_id: "d1".into(),
+                    version: 1,
+                    protocol: Protocol::Imap,
+                    naver: false,
+                    now: checkin,
+                    secret: SealedRecord {
+                        wrapped_key: vec![1],
+                        sealed: vec![2],
+                    },
+                })
+                .unwrap();
+        }
+        // Corrupt JSON in `position` must not break indexed expiry or dirty queries.
+        store
+            .0
+            .lock()
+            .execute(
+                "UPDATE watches SET position = '{not-valid-json', dirty = 1 WHERE handle = 'old-1'",
+                [],
+            )
+            .unwrap();
+
+        let expired = store.expired_handles(100).unwrap();
+        assert_eq!(expired, vec!["old-1".to_string()]);
+        assert!(store.expired_handles(0).unwrap().is_empty());
+
+        let dirty = store.dirty().unwrap();
+        assert_eq!(dirty, vec![("old-1".to_string(), WatchState::Active)]);
+
+        // Verify SQLite uses both indexes.
+        let plan_expire: Vec<String> = {
+            let conn = store.0.lock();
+            let mut stmt = conn
+                .prepare("EXPLAIN QUERY PLAN SELECT handle FROM watches WHERE last_checkin < ?1")
+                .unwrap();
+            let rows = stmt
+                .query_map(params![100_i64], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            rows
+        };
+        assert!(
+            plan_expire
+                .iter()
+                .any(|line| line.contains("idx_watches_last_checkin")),
+            "expected idx_watches_last_checkin in plan: {plan_expire:?}"
+        );
+
+        let plan_dirty: Vec<String> = {
+            let conn = store.0.lock();
+            let mut stmt = conn
+                .prepare("EXPLAIN QUERY PLAN SELECT handle, state FROM watches WHERE dirty = 1")
+                .unwrap();
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            rows
+        };
+        assert!(
+            plan_dirty
+                .iter()
+                .any(|line| line.contains("idx_watches_dirty")),
+            "expected idx_watches_dirty in plan: {plan_dirty:?}"
+        );
+    }
+
+    #[test]
+    fn dirty_maps_unknown_state_to_disabled_and_apply_handles_large_deletion_sets() {
+        use crate::relay::Deletion;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        for i in 0..20 {
+            store
+                .put(&NewRecord {
+                    handle: format!("h-{i}"),
+                    device_id: "d1".into(),
+                    version: 1,
+                    protocol: Protocol::Imap,
+                    naver: false,
+                    now: 10,
+                    secret: SealedRecord {
+                        wrapped_key: vec![1],
+                        sealed: vec![2],
+                    },
+                })
+                .unwrap();
+        }
+        store
+            .0
+            .lock()
+            .execute(
+                "UPDATE watches SET state = 'mystery-future-state', dirty = 1 WHERE handle = 'h-0'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            store.dirty().unwrap(),
+            vec![("h-0".to_string(), WatchState::Disabled)]
+        );
+
+        let deletions: Vec<Deletion> = (1..15)
+            .map(|i| Deletion {
+                deletion_id: format!("del-{i}"),
+                mailbox_handle: format!("h-{i}"),
+            })
+            .collect();
+        let mut checkins_vec: Vec<Checkin> = (1..15)
+            .map(|i| Checkin {
+                mailbox_handle: format!("h-{i}"),
+                last_checkin_at: 20,
+                watch_state: "active".into(),
+            })
+            .collect();
+        checkins_vec.push(Checkin {
+            mailbox_handle: "never-uploaded".into(),
+            last_checkin_at: 20,
+            watch_state: "active".into(),
+        });
+        checkins_vec.push(Checkin {
+            mailbox_handle: "still-pending".into(),
+            last_checkin_at: 20,
+            watch_state: "pending".into(),
+        });
+
+        let missing = store
+            .apply(&SyncAnswer {
+                deletions,
+                checkins: checkins_vec,
+            })
+            .unwrap();
+        assert_eq!(missing, vec!["never-uploaded".to_string()]);
+        assert!(store.load("h-5").unwrap().is_none());
+        assert!(store.load("h-15").unwrap().is_some());
+    }
+
+    #[test]
+    fn ensure_indexes_tolerates_legacy_partial_watches_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE watches (handle TEXT PRIMARY KEY, last_checkin INTEGER NOT NULL);",
+        )
+        .unwrap();
+        // Should create idx_watches_last_checkin and silently skip idx_watches_dirty (missing columns).
+        ensure_indexes(&conn).unwrap();
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_expire_and_dirty_50k_watches() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        {
+            let mut conn = store.0.lock();
+            let tx = conn.transaction().unwrap();
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO watches (handle, device_id, version, protocol, naver, state, dirty, position, last_checkin)
+                     VALUES (?1, 'dev', 1, 'imap', 0, 'active', ?2, '{\"uidvalidity\":1,\"uidnext\":42}', ?3)",
+                )
+                .unwrap();
+            for i in 0..50_000_i64 {
+                let dirty = i64::from(i < 2);
+                let checkin = if i < 5 { 100 } else { 1_700_000_000 };
+                stmt.execute(params![format!("m-{i}"), dirty, checkin])
+                    .unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+        let t0 = std::time::Instant::now();
+        for _ in 0..100 {
+            let expired = store.expired_handles(1_699_000_000).unwrap();
+            assert_eq!(expired.len(), 5);
+        }
+        let expire_us = t0.elapsed().as_micros() as f64 / 100.0;
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..100 {
+            let dirty = store.dirty().unwrap();
+            assert_eq!(dirty.len(), 2);
+        }
+        let dirty_us = t1.elapsed().as_micros() as f64 / 100.0;
+
+        println!(
+            "10WH_BENCH mail_watch_50k expire_avg_us={expire_us:.2} dirty_avg_us={dirty_us:.2}"
+        );
     }
 }

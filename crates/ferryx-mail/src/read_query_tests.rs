@@ -548,3 +548,102 @@ fn hydrate_remote_search_envelopes_inserts_without_advancing_last_synced_uid() {
     })
     .unwrap();
 }
+
+#[test]
+fn hydrate_remote_search_envelopes_batches_dedupes_and_tolerates_outer_tx() {
+    let ctx = fixture();
+    ctx.with_db(|conn| {
+        assert_eq!(
+            hydrate_remote_search_envelopes(conn, "acc1", "fold1", &[]).unwrap(),
+            0
+        );
+
+        let batch: Vec<ferryx_mail_core::imap_client::ImapEnvelope> = (0..50_u32)
+            .map(|i| ferryx_mail_core::imap_client::ImapEnvelope {
+                internal_date: None,
+                uid: 0,
+                remote_id: Some(format!("remote-msg-{i}")),
+                message_id: format!("<batch-{i}@example.com>"),
+                in_reply_to: None,
+                subject: format!("Batch subject {i}"),
+                from_address: "alice@example.com".to_string(),
+                from_name: Some("Alice".to_string()),
+                to_addresses: vec!["user@example.com".to_string()],
+                cc_addresses: vec![],
+                date: "2026-12-30T10:00:00Z".to_string(),
+                flags: vec![],
+                size: 512,
+                has_attachments: false,
+                attachments: vec![],
+            })
+            .collect();
+
+        let first = hydrate_remote_search_envelopes(conn, "acc1", "fold1", &batch).unwrap();
+        assert_eq!(first, 50);
+        // Re-hydrating identical remote_ids must be idempotent (0 new inserts).
+        let second = hydrate_remote_search_envelopes(conn, "acc1", "fold1", &batch).unwrap();
+        assert_eq!(second, 0);
+
+        // Calling inside an already-open transaction must not fail with nested BEGIN.
+        let tx = conn.unchecked_transaction()?;
+        let nested_env = ferryx_mail_core::imap_client::ImapEnvelope {
+            internal_date: None,
+            uid: 9999,
+            remote_id: None,
+            message_id: "<nested-9999@example.com>".to_string(),
+            in_reply_to: None,
+            subject: "Nested tx".to_string(),
+            from_address: "bob@example.com".to_string(),
+            from_name: None,
+            to_addresses: vec![],
+            cc_addresses: vec![],
+            date: "2026-12-30T11:00:00Z".to_string(),
+            flags: vec![],
+            size: 100,
+            has_attachments: false,
+            attachments: vec![],
+        };
+        let nested = hydrate_remote_search_envelopes(&tx, "acc1", "fold1", &[nested_env]).unwrap();
+        assert_eq!(nested, 1);
+        tx.commit()?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "10WH benchmark"]
+fn bench_10wh_hydrate_remote_search_200_envelopes() {
+    let ctx = fixture();
+    let batch: Vec<ferryx_mail_core::imap_client::ImapEnvelope> = (0..200_u32)
+        .map(|i| ferryx_mail_core::imap_client::ImapEnvelope {
+            internal_date: None,
+            uid: 0,
+            remote_id: Some(format!("bench-remote-{i}")),
+            message_id: format!("<bench-{i}@example.com>"),
+            in_reply_to: None,
+            subject: format!("Remote search hit {i}"),
+            from_address: "sender@example.com".to_string(),
+            from_name: Some("Sender".to_string()),
+            to_addresses: vec!["user@example.com".to_string()],
+            cc_addresses: vec![],
+            date: "2026-12-30T12:00:00Z".to_string(),
+            flags: vec!["Seen".to_string()],
+            size: 2048,
+            has_attachments: false,
+            attachments: vec![],
+        })
+        .collect();
+
+    ctx.with_db(|conn| {
+        let t0 = std::time::Instant::now();
+        let inserted = hydrate_remote_search_envelopes(conn, "acc1", "fold1", &batch).unwrap();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(inserted, 200);
+        println!(
+            "10WH_BENCH hydrate_remote_search_200 inserted={inserted} elapsed_ms={elapsed_ms:.2}"
+        );
+        Ok(())
+    })
+    .unwrap();
+}
