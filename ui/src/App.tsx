@@ -160,6 +160,7 @@ import { getCurrentVersion } from "./lib/updater";
 import { installCliLauncher } from "./lib/tauri";
 import { setSupervisorChatLink } from "./lib/supervisorChatLink";
 import { SupervisorTerminalView } from "./components/supervisorChat/SupervisorTerminalView";
+import { supervisorViewHandlers, supervisorViewTakes } from "./lib/supervisorViewShortcuts";
 import { isMachineUnreachable, projectConnectFailureCopy, recoveryReasonCopy, spawnFailureReason } from "./lib/recoveryReasonCopy";
 import { machineLossCount, machineRefusalCount, machineSuccessCount, noteMachineAnswered, noteMachineAsked, noteMachineFailure, onMachineReturned, pairedMachineKey, sshMachineKey } from "./lib/machineContact";
 import { watchSshPaneContact } from "./state/sshPaneContact";
@@ -4887,6 +4888,13 @@ function WorkspaceApp({
 
   // The supervisor's pane open in its own view over the supervisor screen (`SupervisorTerminalView`).
   const [viewedSupervisorPane, setViewedSupervisorPane] = useState<string | null>(null);
+  // Set while the view is on screen; shortcuts and menu items ask `supervisorViewTakes` with it.
+  const closeSupervisorViewRef = useRef<(() => void) | null>(null);
+  const closeSupervisorView = useMemo(
+    () => (activityMode === "supervisor" && viewedSupervisorPane ? () => setViewedSupervisorPane(null) : null),
+    [activityMode, viewedSupervisorPane],
+  );
+  closeSupervisorViewRef.current = closeSupervisorView;
   // A Supervisor panel row names a session by `<hostId>:<backendSessionId>`; focus the pane that
   // runs it through the same path a notification uses (no unmount, no new surface). A session of
   // this computer that no pane shows yet (an agent or the supervisor started it) is attached as an
@@ -5404,6 +5412,7 @@ function WorkspaceApp({
     let unlisten: (() => void) | null = null;
     let cancelled = false;
     void onNewTerminalTabMenu(() => {
+      if (supervisorViewTakes("tab.newTerminal", closeSupervisorViewRef.current)) return;
       if (!activeRemoteHostRef.current && forwardCapturedRemoteDesktopShortcut("cmdT")) return;
       // Browser mode shows no worktree layout, so the macOS monitor's Cmd+T (and the menu item)
       // opens a Maho tab instead of an invisible terminal tab.
@@ -5980,6 +5989,8 @@ function WorkspaceApp({
   }, []);
   const lastPaletteToggleAtRef = useRef(-Infinity);
   const handleOpenCommandPalette = useCallback(() => {
+    // Its commands act on the active pane, which is behind the supervisor view while that is up.
+    if (supervisorViewTakes("commandPalette.open", closeSupervisorViewRef.current)) return;
     if (activeRemoteHostRef.current) return;
     const now = performance.now();
     if (now - lastPaletteToggleAtRef.current < 80) return;
@@ -7009,6 +7020,7 @@ function WorkspaceApp({
     let unlisten: (() => void) | null = null;
     let cancelled = false;
     void onCloseTabMenu(() => {
+      if (supervisorViewTakes("tab.close", closeSupervisorViewRef.current)) return;
       if (activeRemoteHostRef.current) return;
       if (forwardCapturedRemoteDesktopShortcut("cmdW")) return;
       // The macOS monitor sends an app-focused Cmd+W here: in Browser mode it closes the Maho
@@ -7538,6 +7550,7 @@ function WorkspaceApp({
     // Cmd+1..9 never reaches the webview because the macOS Window menu claims it,
     // so the native key monitor forwards the digit as an event instead.
     void onSelectWorktreeMenu((digit) => {
+      if (supervisorViewTakes("workspace.select1", closeSupervisorViewRef.current)) return;
       if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       handleSelectWorktreeByIndex(digit - 1);
     }).then((dispose) => {
@@ -7565,6 +7578,7 @@ function WorkspaceApp({
     let cancelled = false;
 
     void onSelectTabMenu((digit) => {
+      if (supervisorViewTakes("tab.select1", closeSupervisorViewRef.current)) return;
       if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       // In Browser mode Cmd+N activates Maho tab N, never a tab of the hidden worktree layout.
       if (routeActionToBrowserMode(`tab-select-${digit}`, activityModeRef.current)) return;
@@ -7577,6 +7591,7 @@ function WorkspaceApp({
     // Ctrl+Tab reaches these from the macOS monitor; Browser mode walks the Maho switcher
     // instead of the hidden worktree tabs.
     void onNextTabMenu(() => {
+      if (supervisorViewTakes("tab.next", closeSupervisorViewRef.current)) return;
       if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       if (routeActionToBrowserMode("tab-next", activityModeRef.current)) return;
       handleCycleTab(1);
@@ -7586,6 +7601,7 @@ function WorkspaceApp({
     });
 
     void onPrevTabMenu(() => {
+      if (supervisorViewTakes("tab.previous", closeSupervisorViewRef.current)) return;
       if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       if (routeActionToBrowserMode("tab-previous", activityModeRef.current)) return;
       handleCycleTab(-1);
@@ -7597,6 +7613,7 @@ function WorkspaceApp({
     // Cmd+Shift+] / [ reach these from the macOS monitor; Browser mode steps straight to the
     // adjacent Maho tab, with no switcher.
     void onCycleNextTabMenu(() => {
+      if (supervisorViewTakes("tab.next", closeSupervisorViewRef.current)) return;
       if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       if (routeActionToBrowserMode("tab-cycle-next", activityModeRef.current)) return;
       handleCycleTab(1);
@@ -7606,6 +7623,7 @@ function WorkspaceApp({
     });
 
     void onCyclePrevTabMenu(() => {
+      if (supervisorViewTakes("tab.previous", closeSupervisorViewRef.current)) return;
       if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       if (routeActionToBrowserMode("tab-cycle-previous", activityModeRef.current)) return;
       handleCycleTab(-1);
@@ -7615,6 +7633,7 @@ function WorkspaceApp({
     });
 
     void onSplitRightMenu(() => {
+      if (supervisorViewTakes("terminal.splitRight", closeSupervisorViewRef.current)) return;
       if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       // Before the bookmark route: in Browser mode a worktree browser tab is hidden, so Cmd+D
       // neither splits nor bookmarks it; it bookmarks the Maho tab on screen.
@@ -7630,6 +7649,7 @@ function WorkspaceApp({
     });
 
     void onSplitDownMenu(() => {
+      if (supervisorViewTakes("terminal.splitDown", closeSupervisorViewRef.current)) return;
       if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       if (isBrowserModeLayoutAction("split-down", activityModeRef.current)) return;
       if (routeSplitEventToBrowserRef.current("down")) return;
@@ -7906,7 +7926,7 @@ function WorkspaceApp({
     activeRemoteHost,
     activityMode,
   ]);
-  const shortcutHandlers = useMemo(
+  const layoutShortcutHandlers = useMemo(
     () => {
       // App-focused chords that change the worktree layout (or bookmark its browser tab) do
       // nothing in Browser mode, where that layout is hidden, and tab chords go to Maho; the same
@@ -8065,6 +8085,10 @@ function WorkspaceApp({
       activityMode,
     ],
   );
+  const shortcutHandlers = useMemo(
+    () => supervisorViewHandlers(layoutShortcutHandlers, closeSupervisorView),
+    [layoutShortcutHandlers, closeSupervisorView],
+  );
   const { overrides: shortcutOverrides } = useShortcutOverrides();
   const { preset: shortcutPreset } = useShortcutPreset();
   const worktreeLayoutHidden = activityMode === "mail" || activityMode === "remoteDesktop";
@@ -8074,7 +8098,8 @@ function WorkspaceApp({
     // Browser mode closes its own tab on screen and runs browser chords on it, so there the
     // hidden worktree layout must not decide whether those commands are available. Mail and
     // Remote Desktop hide the worktree layout too, so its tab/pane commands stay disabled there.
-    hasActiveTab: activityMode === "browser"
+    // The supervisor view closes with "close tab", with or without a tab behind it.
+    hasActiveTab: closeSupervisorView ? true : activityMode === "browser"
       ? Boolean(visibleBrowserId)
       : !worktreeLayoutHidden && Boolean(state.layout.activeTabId),
     hasBrowserTarget: activityMode === "browser" || (!worktreeLayoutHidden && browserShortcutsActive),
@@ -8084,7 +8109,7 @@ function WorkspaceApp({
     hasActiveWorktree: !worktreeLayoutHidden && Boolean(activeWorktree),
     canSplitActiveLeaf: !worktreeLayoutHidden && Boolean(activeWorktree) && state.layout.tabs.length > 0,
     hasRemoteConnection: Boolean(activeRemoteHost),
-  }), [activeRemoteHost, activeWorktree, activityMode, browserShortcutsActive, isNativeRuntime, state.layout.activeTabId, state.layout.tabs.length, visibleBrowserId, worktreeLayoutHidden]);
+  }), [activeRemoteHost, activeWorktree, activityMode, browserShortcutsActive, closeSupervisorView, isNativeRuntime, state.layout.activeTabId, state.layout.tabs.length, visibleBrowserId, worktreeLayoutHidden]);
   useShortcuts(shortcutHandlers, {
     overrides: shortcutOverrides,
     preset: shortcutPreset,
