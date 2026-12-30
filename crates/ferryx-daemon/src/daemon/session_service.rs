@@ -6521,42 +6521,259 @@ impl DaemonSessionService {
                 owned_sessions.push(session_id);
             }
         }
-        for session_id in owned_sessions {
-            let closed = if self.session_router.is_local_session(&session_id) {
-                self.close_for_workspace_removal(&session_id)
-                    .await
-                    .map_err(|e| e.to_string())
+        if owned_sessions.is_empty() {
+            return first_error.map_or(Ok(()), Err);
+        }
+
+        const WORKSPACE_CLOSE_CONCURRENCY: usize = 8;
+
+        enum CloseTarget {
+            Local {
+                original_id: String,
+                current_id: String,
+            },
+            LegacyPeer {
+                session_id: String,
+                peer: Arc<crate::daemon::proxy::LegacyPeer>,
+            },
+            Absent {
+                session_id: String,
+            },
+        }
+
+        impl CloseTarget {
+            fn record_id(&self) -> &str {
+                match self {
+                    Self::Local { current_id, .. } => current_id,
+                    Self::LegacyPeer { session_id, .. } | Self::Absent { session_id } => session_id,
+                }
+            }
+        }
+
+        let mut indexed_errors: Vec<(usize, String)> = Vec::new();
+        let mut targets: Vec<(usize, CloseTarget)> = Vec::with_capacity(owned_sessions.len());
+
+        for (idx, session_id) in owned_sessions.into_iter().enumerate() {
+            if self.session_router.is_local_session(&session_id) {
+                if let Some(closed) = self.close_pending_pane(&session_id).await {
+                    if let Err(code) = closed {
+                        indexed_errors.push((idx, format!("REMOTE_CLOSE_FAILED: {code}")));
+                    }
+                    self.release_session_ownership(&session_id);
+                    continue;
+                }
+                let current_id = self.close_pane_id(&session_id).await;
+                if let Err(error) = self.end_survivor(&current_id).await {
+                    indexed_errors.push((idx, error));
+                    self.release_session_ownership(&session_id);
+                    continue;
+                }
+                targets.push((
+                    idx,
+                    CloseTarget::Local {
+                        original_id: session_id,
+                        current_id,
+                    },
+                ));
             } else if let Some(peer) = self
                 .session_router
                 .find_legacy_peer_for_session(&session_id)
             {
-                let id = session_id.clone();
-                let close = async move { peer.close(&id).await };
-                match self
-                    .pane_records
-                    .closing(&session_id, close, |closed| closed.is_err())
-                    .await
-                {
-                    Ok(closed) => closed.map_err(|message| {
-                        format!("failed to close peer session '{session_id}': {message}")
-                    }),
-                    Err(error) => Err(error.to_string()),
-                }
+                targets.push((idx, CloseTarget::LegacyPeer { session_id, peer }));
             } else {
                 // Its process can have outlived the daemon that ran it.
                 match self.end_survivor(&session_id).await {
-                    Ok(()) => self
-                        .pane_records
-                        .close_absent(&session_id)
-                        .await
-                        .map_err(|error| error.to_string()),
-                    failed => failed,
+                    Ok(()) => targets.push((idx, CloseTarget::Absent { session_id })),
+                    Err(error) => {
+                        indexed_errors.push((idx, error));
+                        self.release_session_ownership(&session_id);
+                    }
                 }
-            };
-            if let Err(error) = closed {
-                first_error.get_or_insert(error);
             }
-            self.release_session_ownership(&session_id);
+        }
+
+        if !targets.is_empty() {
+            use futures_util::stream::{self, StreamExt};
+
+            let this = self.owned();
+            let batch_errors = ferryx_foundation::task::spawn(async move {
+                let record_ids: Vec<String> = targets
+                    .iter()
+                    .map(|(_, target)| target.record_id().to_string())
+                    .collect();
+                let begun = this.pane_records.begin_closing_many(&record_ids).await;
+                let mut errors: Vec<(usize, String)> = Vec::new();
+                let mut ready = Vec::with_capacity(targets.len());
+                for ((idx, target), (_, ticket_res)) in targets.into_iter().zip(begun.into_iter()) {
+                    match ticket_res {
+                        Ok(ticket) => ready.push((idx, target, ticket)),
+                        Err(err) => match &target {
+                            CloseTarget::Local { original_id, .. } => {
+                                errors.push((idx, format!("PANE_CLOSE_NOT_SAVED: {err}")));
+                                this.release_session_ownership(original_id);
+                            }
+                            CloseTarget::LegacyPeer { session_id, .. }
+                            | CloseTarget::Absent { session_id } => {
+                                errors.push((idx, err));
+                                this.release_session_ownership(session_id);
+                            }
+                        },
+                    }
+                }
+
+                struct CompletedClose {
+                    idx: usize,
+                    ticket: crate::daemon::pane_continuity::records::PaneTicket,
+                    alive: bool,
+                    is_local: bool,
+                    remote_closed: bool,
+                    original_id: String,
+                    current_id: String,
+                    error: Option<String>,
+                }
+
+                let completed: Vec<CompletedClose> = stream::iter(ready)
+                    .map(|(idx, target, ticket)| {
+                        let this = this.owned();
+                        async move {
+                            match target {
+                                CloseTarget::Local {
+                                    original_id,
+                                    current_id,
+                                } => {
+                                    let _moving = if crate::terminal::paired_runtime::Runtime::owns(
+                                        &current_id,
+                                    ) {
+                                        Some(this.lock_ssh_pane(&current_id).await)
+                                    } else {
+                                        None
+                                    };
+                                    let remote =
+                                        this.terminal_service.remote().contains(&current_id);
+                                    let descriptor = this.paired_ssh_descriptor(&current_id).await;
+                                    let paired_ssh = descriptor.is_some();
+                                    let closed =
+                                        this.terminal_service.close_session(&current_id).await;
+                                    let target_closed = match descriptor {
+                                        Some(descriptor) => {
+                                            this.close_paired_ssh_target(
+                                                &current_id,
+                                                descriptor,
+                                                false,
+                                                true,
+                                            )
+                                            .await
+                                        }
+                                        None => {
+                                            this.forget_paired_ssh_pane(&current_id).await;
+                                            Ok(())
+                                        }
+                                    };
+                                    let alive = closed.is_err() && !remote && !paired_ssh;
+                                    let error = if alive {
+                                        closed.err().map(|e| e.to_string())
+                                    } else {
+                                        closed.and(target_closed).err().map(|e| e.to_string())
+                                    };
+                                    CompletedClose {
+                                        idx,
+                                        ticket,
+                                        alive,
+                                        is_local: true,
+                                        remote_closed: remote && !alive,
+                                        original_id,
+                                        current_id,
+                                        error,
+                                    }
+                                }
+                                CloseTarget::LegacyPeer { session_id, peer } => {
+                                    let closed = peer.close(&session_id).await;
+                                    let alive = closed.is_err();
+                                    let error = closed.err().map(|message| {
+                                        format!(
+                                            "failed to close peer session '{session_id}': {message}"
+                                        )
+                                    });
+                                    CompletedClose {
+                                        idx,
+                                        ticket,
+                                        alive,
+                                        is_local: false,
+                                        remote_closed: false,
+                                        original_id: session_id.clone(),
+                                        current_id: session_id,
+                                        error,
+                                    }
+                                }
+                                CloseTarget::Absent { session_id } => CompletedClose {
+                                    idx,
+                                    ticket,
+                                    alive: false,
+                                    is_local: false,
+                                    remote_closed: false,
+                                    original_id: session_id.clone(),
+                                    current_id: session_id,
+                                    error: None,
+                                },
+                            }
+                        }
+                    })
+                    .buffer_unordered(WORKSPACE_CLOSE_CONCURRENCY)
+                    .collect()
+                    .await;
+
+                let mut tickets_to_settle = Vec::with_capacity(completed.len());
+                let mut post_cleanup = Vec::with_capacity(completed.len());
+                let mut any_remote_closed = false;
+                for item in completed {
+                    tickets_to_settle.push((item.ticket, item.alive));
+                    if item.remote_closed {
+                        any_remote_closed = true;
+                    }
+                    post_cleanup.push((
+                        item.idx,
+                        item.is_local,
+                        item.alive,
+                        item.original_id,
+                        item.current_id,
+                        item.error,
+                    ));
+                }
+
+                this.pane_records
+                    .settle_closing_many(tickets_to_settle)
+                    .await;
+
+                post_cleanup.sort_by_key(|(idx, ..)| *idx);
+                for (idx, is_local, alive, original_id, current_id, error) in post_cleanup {
+                    if is_local && !alive {
+                        this.release_session_ownership(&current_id);
+                        this.session_removed(&current_id);
+                        this.agent_states.remove(&current_id);
+                    }
+                    this.release_session_ownership(&original_id);
+                    if let Some(err) = error {
+                        errors.push((idx, err));
+                    }
+                }
+                if any_remote_closed {
+                    if let Err(err) = this
+                        .persist_remote_sessions_at(this.remote_sessions_path.clone())
+                        .await
+                    {
+                        errors.push((usize::MAX, err));
+                    }
+                }
+                errors
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            indexed_errors.extend(batch_errors);
+        }
+
+        if first_error.is_none() {
+            indexed_errors.sort_by_key(|(idx, _)| *idx);
+            first_error = indexed_errors.into_iter().next().map(|(_, err)| err);
         }
         first_error.map_or(Ok(()), Err)
     }
@@ -8058,21 +8275,6 @@ impl DaemonSessionService {
 
     pub async fn handle_close(&self, session_id: &str) -> Result<(), crate::terminal::PtyError> {
         self.close_with(session_id, false).await
-    }
-
-    /// The close of a workspace removal. A pane on a session this desktop did not create, or one
-    /// the SSH target's own desktop opened, keeps running there and is only detached here.
-    async fn close_for_workspace_removal(
-        &self,
-        session_id: &str,
-    ) -> Result<(), crate::terminal::PtyError> {
-        let this = self.owned();
-        let session_id = session_id.to_string();
-        ferryx_foundation::task::spawn(
-            async move { this.close_pane(&session_id, false, true).await },
-        )
-        .await
-        .map_err(|error| crate::terminal::PtyError::Other(error.to_string()))?
     }
 
     /// A user close: also ends a pane on an SSH target's daemon with `removePanes`. The layouts
