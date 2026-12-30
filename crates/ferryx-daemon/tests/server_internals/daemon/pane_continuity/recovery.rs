@@ -2037,11 +2037,47 @@ async fn a_role_pane_is_never_recorded_while_other_panes_are() {
         .adopt(vec![host.pane("role"), host.pane("taken")])
         .await;
 
-    let records = daemon.service.pane_continuity.records().records;
+    let records = &daemon.service.pane_continuity.records().records;
     assert!(!records.contains_key("role"));
     assert!(records.contains_key("shell"));
     assert!(records.contains_key("taken"));
     assert!(daemon.service.pane_continuity_of("role").is_none());
+}
+
+/// F1: a helper started by a role pane (which has no continuity record of its own) is recorded as
+/// `Background` and stays hidden from people even after the role pane exits or the daemon crashes.
+#[tokio::test]
+async fn a_role_panes_helper_is_recorded_as_background_and_stays_hidden_after_crash() {
+    let host = Host::new();
+    let first = host.start();
+    hub_role_pane(&first, "role");
+    assert_eq!(
+        first.service.pane_records.opener_below(Some("role")),
+        ferryx_daemon::remote::machine_protocol::SessionOpener::Supervisor
+    );
+    let opener = first.service.pane_records.opener_below(Some("role"));
+    first
+        .service
+        .pane_records
+        .stage_spawned(host.pane("helper"), Some(opener));
+    first
+        .service
+        .pane_records
+        .stage_spawned(host.pane("shell"), None);
+    first.service.pane_records.flush_blocking().unwrap();
+    drop(first);
+
+    let successor = host.start();
+    successor.plan().await;
+    let helper = successor.replacement("helper");
+    let shell = successor.replacement("shell");
+
+    assert!(successor.service.shown_to_people(&shell));
+    assert!(!successor.service.shown_to_people(&helper));
+    assert!(successor
+        .service
+        .pane_continuity_of(&helper)
+        .is_none_or(|c| c.awaits_tab_in.is_none()));
 }
 
 #[tokio::test]

@@ -157,7 +157,13 @@ pub async fn resume_role_panes(sessions: Arc<ferryx_hub::supervisor::pane_sessio
         }
     };
     for row in rows {
-        if !resumes_at_start(row.pane.is_some(), row.state) {
+        // Also resume a session whose previous hub crashed or handed over mid-launch
+        // (`state = 'starting'`, `pane = NULL`, durable `launch_request` recorded): `ensure`
+        // replays `launch_request` idempotently to adopt the live pane or recreate it guarded.
+        let had_pane = row.pane.is_some()
+            || (row.state == ferryx_hub::supervisor::pane_session::SessionState::Starting
+                && row.has_pending_launch());
+        if !resumes_at_start(had_pane, row.state) {
             continue;
         }
         let resumed = sessions

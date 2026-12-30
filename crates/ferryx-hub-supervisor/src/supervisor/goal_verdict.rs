@@ -105,28 +105,42 @@ fn route() -> Result<Arc<Messages>, String> {
         .ok_or_else(|| "the supervisor's pane session is not running".to_owned())
 }
 
+impl PaneAsker {
+    /// [`Asker::state`] against an explicit message route (tested without the process-wide slot).
+    pub(crate) async fn state_on(route: &Messages, id: &str) -> Result<Option<AskState>, String> {
+        if let Some(message) = route.message(id).await.map_err(|error| error.to_string())? {
+            if message.state.is_final() {
+                return Ok(Some(AskState::Ended(match message.detail {
+                    Some(detail) => format!("{}: {detail}", message.state.as_str()),
+                    None => message.state.as_str().to_owned(),
+                })));
+            }
+            // Nothing but the owner starts a session he stopped, so the ask would wait unseen.
+            match route.sessions().load(&message.session).await {
+                Ok(session) if session.state == SessionState::Stopped => {
+                    return Err(
+                        "you stopped the supervisor's session; start it and approve the goal"
+                            .to_owned(),
+                    );
+                }
+                // A session with no row yet is opened when the ask is handed over.
+                Err(error) if error.code != SESSION_UNKNOWN => return Err(error.to_string()),
+                _ => {}
+            }
+            // An internal verdict ask can only be handed over when one installation owner exists;
+            // otherwise `hand()` leaves it waiting forever.
+            route.check_owner().await?;
+            return Ok(Some(AskState::Running));
+        }
+        route.check_owner().await?;
+        Ok(None)
+    }
+}
+
 #[async_trait]
 impl Asker for PaneAsker {
     async fn state(&self, id: &str) -> Result<Option<AskState>, String> {
-        let route = route()?;
-        let Some(message) = route.message(id).await.map_err(|error| error.to_string())? else {
-            return Ok(None);
-        };
-        if message.state.is_final() {
-            return Ok(Some(AskState::Ended(match message.detail {
-                Some(detail) => format!("{}: {detail}", message.state.as_str()),
-                None => message.state.as_str().to_owned(),
-            })));
-        }
-        // Nothing but the owner starts a session he stopped, so the ask would wait unseen.
-        match route.sessions().load(&message.session).await {
-            Ok(session) if session.state == SessionState::Stopped => Err(
-                "you stopped the supervisor's session; start it and approve the goal".to_owned(),
-            ),
-            // A session with no row yet is opened when the ask is handed over.
-            Err(error) if error.code != SESSION_UNKNOWN => Err(error.to_string()),
-            _ => Ok(Some(AskState::Running)),
-        }
+        Self::state_on(&route()?, id).await
     }
 
     async fn submit(&self, id: &str, goal_id: &str, text: String) -> Result<(), String> {

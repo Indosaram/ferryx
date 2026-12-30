@@ -176,7 +176,6 @@ async fn start_pane_sessions(
         data_dir.to_path_buf(),
         launch.hub.owner_session().storage_key(),
     ));
-    guard_role_panes(&sessions).await;
     let fleet: Arc<dyn ferryx_hub::supervisor::session_tools::FleetSource> =
         Arc::new(panel_autonomy::FullFleet {
             state: Arc::clone(launch.server.remote_state()),
@@ -216,6 +215,9 @@ async fn start_pane_sessions(
     if let Err(error) = route.reconcile().await {
         tracing::error!(%error, "the supervisor messages a previous hub left open were not reconciled; the route retries them as it runs");
     }
+    // Renew guards (restarting only panes whose guard could not be taken over) AFTER reconciling
+    // turns completed under the previous hub, and before resuming missing role panes or opening intake.
+    guard_role_panes(route.sessions()).await;
     // Decision L: the panes the previous hub left are resumed before the route takes messages.
     supervisor_move::resume_role_panes(Arc::clone(route.sessions())).await;
     // A message that waited here while its files were staged on another computer never runs without them.

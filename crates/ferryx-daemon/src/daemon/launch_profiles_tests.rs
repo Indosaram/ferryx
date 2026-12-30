@@ -140,6 +140,54 @@ fn a_role_conversation_resumes_only_with_the_hubs_guard() {
 }
 
 #[test]
+fn a_hub_guarded_worker_conversation_never_resumes_unguarded() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = store(&dir);
+    let hub_env = ferryx_agent_control_proto::HubPaneEnv {
+        path_prefix: Some("/hub/command-guards".into()),
+        guard_run: Some("worker-guard-1".into()),
+        ..Default::default()
+    };
+    let started = LaunchProfile {
+        role: LaunchRole::Worker,
+        hub_env: hub_env.clone(),
+        ..profile()
+    };
+    let stored = store
+        .prepare("claude", started, Some(&record()))
+        .expect("launch")
+        .commit(None)
+        .expect("commit");
+    store
+        .bind(&stored.record, "claude", "worker-conv-1")
+        .expect("bind");
+    store.end(&stored.record, None);
+
+    // Continuity or any non-hub caller resuming without a fresh guard is refused.
+    let refusal = store
+        .effective(Some(&resume("claude", None)))
+        .expect_err("guarded worker never resumes unguarded");
+    assert_eq!(
+        refusal.code,
+        IpcErrorCode::Custom(LAUNCH_PROFILE_HUB_ONLY.into())
+    );
+
+    // A hub resume bringing a fresh guard is accepted.
+    let resumed = store
+        .effective(Some(&resume(
+            "claude",
+            Some(LaunchProfile {
+                role: LaunchRole::Worker,
+                hub_env: hub_env.clone(),
+                ..profile()
+            }),
+        )))
+        .expect("hub resumes guarded worker")
+        .expect("its profile");
+    assert_eq!(resumed.hub_env, hub_env);
+}
+
+#[test]
 fn profile_values_reach_the_pane_only_through_private_files() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = store(&dir);

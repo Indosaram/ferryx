@@ -338,6 +338,9 @@ pub async fn get_active_running_sessions(
     let backend_probes: Vec<_> = futures_util::stream::iter(backend_ids)
         .map(|session_id| async move {
             if let Some(services) = &state.machine_services {
+                if !services.sessions.shown_to_people(&session_id) {
+                    return None;
+                }
                 match services.sessions.machine_only_async(&session_id).await {
                     Ok(false) => {}
                     Ok(true) | Err(_) => return None,
@@ -436,6 +439,9 @@ pub async fn get_active_running_sessions(
     let visible_terminal_ids: Vec<_> = futures_util::stream::iter(terminal_ids)
         .map(|session_id| async move {
             if let Some(services) = &state.machine_services {
+                if !services.sessions.shown_to_people(&session_id) {
+                    return None;
+                }
                 match services.sessions.machine_only_async(&session_id).await {
                     Ok(false) => {}
                     Ok(true) | Err(_) => return None,
@@ -758,8 +764,25 @@ pub async fn get_workspace_state(
     }
 
     if state.active_selection.read().is_none() {
-        let raw_backend_sessions = state.session_backend.list_sessions().await;
-        let raw_terminal_sessions = state.terminal_service.list_sessions();
+        let shown = |sid: &String| {
+            state
+                .machine_services
+                .as_ref()
+                .is_none_or(|services| services.sessions.shown_to_people(sid))
+        };
+        let raw_backend_sessions: Vec<String> = state
+            .session_backend
+            .list_sessions()
+            .await
+            .into_iter()
+            .filter(shown)
+            .collect();
+        let raw_terminal_sessions: Vec<String> = state
+            .terminal_service
+            .list_sessions()
+            .into_iter()
+            .filter(shown)
+            .collect();
         let raw_backend_empty = raw_backend_sessions.is_empty();
         let raw_terminal_empty = raw_terminal_sessions.is_empty();
 

@@ -5277,6 +5277,20 @@ async fn a_hub_launch_is_not_announced_and_waits_for_no_tab() {
         assert!(!sessions.shown_to_people(&hub));
         assert!(!sessions.shown_to_people(&helper));
         assert!(sessions.shown_to_people(&opened));
+        #[cfg(feature = "hub")]
+        {
+            let fleet_ids: Vec<String> = crate::hub_runtime::local_fleet_sessions(state)
+                .await
+                .into_iter()
+                .map(|s| s.session_ref.backend_session_id().to_owned())
+                .collect();
+            assert!(!fleet_ids.contains(&hub), "hidden hub pane leaked into fleet: {fleet_ids:?}");
+            assert!(!fleet_ids.contains(&helper), "hidden helper leaked into fleet: {fleet_ids:?}");
+            assert!(fleet_ids.contains(&opened), "user pane missing from fleet: {fleet_ids:?}");
+            assert!(crate::hub_runtime::local_fleet_session(state, &hub).await.is_none());
+            assert!(crate::hub_runtime::local_fleet_session(state, &helper).await.is_none());
+            assert!(crate::hub_runtime::local_fleet_session(state, &opened).await.is_some());
+        }
         for id in [&hub, &helper] {
             let continuity = server.session_service.pane_continuity_of(id);
             assert!(

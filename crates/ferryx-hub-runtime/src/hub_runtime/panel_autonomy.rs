@@ -324,6 +324,20 @@ pub struct SessionRefresh {
 }
 
 impl OwnerChannel {
+    fn hidden_local(&self, session_ref: &SessionRef) -> bool {
+        if !is_local_host(session_ref.host_id()) {
+            return false;
+        }
+        let Some(state) = self
+            .sessions
+            .as_ref()
+            .and_then(|sessions| sessions.state.upgrade())
+        else {
+            return false;
+        };
+        !super::shown_to_people_in(&state, session_ref.backend_session_id())
+    }
+
     fn refresh(&self, session_ref: &SessionRef) {
         if let Some(sessions) = &self.sessions {
             super::refresh_panel_session(sessions.state.clone(), session_ref, (sessions.sources)());
@@ -333,11 +347,21 @@ impl OwnerChannel {
 
 impl PanelPublisher for OwnerChannel {
     fn decision(&self, session_ref: &SessionRef, decision: Option<&Escalation>) {
+        if self.hidden_local(session_ref) {
+            return;
+        }
         super::publish_panel_decision(session_ref, decision);
         self.refresh(session_ref);
     }
 
     fn action(&self, action: &ActionEntry) {
+        if action
+            .session_ref
+            .as_ref()
+            .is_some_and(|session_ref| self.hidden_local(session_ref))
+        {
+            return;
+        }
         super::publish_panel_action(action);
         if let Some(session_ref) = &action.session_ref {
             self.refresh(session_ref);
@@ -611,7 +635,11 @@ impl Intake {
 }
 
 async fn supervise_fleet(state: &Arc<RemoteGatewayState>, intake: &Intake) {
-    for session in raw_fleet_sessions(state).await {
+    let mut sessions = super::local_fleet_sessions_all(state).await;
+    if let Some(watcher) = state.paired_fleet() {
+        sessions.extend(watcher.snapshot());
+    }
+    for session in sessions {
         supervise(intake, session);
     }
 }
@@ -645,7 +673,7 @@ fn supervise_local(
     let (state, session_id) = (Arc::clone(state), observation.session_id.clone());
     let intake = intake.clone();
     ferryx_hub::running_bot::spawn(async move {
-        match super::local_fleet_session(&state, &session_id).await {
+        match super::local_fleet_session_all(&state, &session_id).await {
             Some(session) => intake.judge(turn, &session).await,
             // The pane is gone; a newer change of it is judged on its own.
             None if intake.newest_of(&session_ref) == Some(turn) => intake.settled(&session_ref),

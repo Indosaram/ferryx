@@ -1425,6 +1425,7 @@ fn project_inventory(
                     repo_root: member.repo_root.clone(),
                     mirror_exposed: true,
                     availability: Availability::Invalid,
+                    internal: false,
                 },
             )
         })
@@ -1435,9 +1436,13 @@ fn project_inventory(
         &c.workspaces
     };
     // Distinct roots are probed in parallel (up to 6 workers); deterministic output order
-    // is preserved by iterating `rows` (a `BTreeMap`) after probing completes.
+    // is preserved by iterating `rows` (a `BTreeMap`) after probing completes. Daemon-internal
+    // supervisor workspaces (`row.internal`) stay out of every user-facing project listing.
     let mut roots: Vec<(&String, &std::path::PathBuf)> = Vec::new();
     for (id, row) in rows {
+        if row.internal {
+            continue;
+        }
         if !roots.iter().any(|(_, root)| *root == &row.repo_root) {
             roots.push((id, &row.repo_root));
         }
@@ -1467,6 +1472,9 @@ fn project_inventory(
         probed.extend(results.into_inner().unwrap_or_else(|e| e.into_inner()));
     }
     for (id, row) in rows {
+        if row.internal {
+            continue;
+        }
         let probe = match probed.get(&row.repo_root) {
             Some(cached) => cached.clone(),
             None => {
@@ -1951,12 +1959,17 @@ async fn mutate(
                         {
                             p.workspace_id = existing.clone();
                             p.repo_root = row.repo_root.to_str().ok_or("INVALID_PATH")?.into();
+                            let was_internal = row.internal;
                             p.revision = c.revision;
-                            if c.ownership
-                                .get(&p.workspace_id)
-                                .is_some_and(|owner| owner.machine)
+                            if !was_internal
+                                && c.ownership
+                                    .get(&p.workspace_id)
+                                    .is_some_and(|owner| owner.machine)
                             {
                                 return Ok((200, OperationOutcome::Project { project: p }));
+                            }
+                            if let Some(row) = c.workspaces.get_mut(&p.workspace_id) {
+                                row.internal = false;
                             }
                             c.ownership
                                 .entry(p.workspace_id.clone())
@@ -1978,6 +1991,7 @@ async fn mutate(
                                     repo_root: root.to_owned(),
                                     mirror_exposed: false,
                                     availability: Availability::Ready,
+                                    internal: false,
                                 },
                             );
                             p.revision = crate::scoped_contracts::Epoch(

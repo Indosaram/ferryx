@@ -48,6 +48,10 @@ struct ConversationRecord {
     last_used_ms: u64,
     /// The profile is redacted and may no longer start a pane.
     tombstone: bool,
+    /// True when the conversation was launched under a hub command guard (`hub_env.guard_run`),
+    /// so it may never be resumed without a fresh hub guard (including `LaunchRole::Worker`).
+    #[serde(default)]
+    guarded: bool,
     profile: LaunchProfile,
 }
 
@@ -410,7 +414,7 @@ impl LaunchProfileStore {
             return Ok(requested.cloned());
         };
         let path = self.conversations().join(conversation_file(agent, id));
-        let stored = match read_json::<ConversationRecord>(&path).map_err(refused)? {
+        let (stored, guarded) = match read_json::<ConversationRecord>(&path).map_err(refused)? {
             Some(record) if record.tombstone => {
                 return Err(IpcError::new(
                     IpcErrorCode::Custom(LAUNCH_PROFILE_EXPIRED.into()),
@@ -420,7 +424,7 @@ impl LaunchProfileStore {
                     ),
                 ))
             }
-            Some(record) => record.profile,
+            Some(record) => (record.profile, record.guarded),
             None => return Ok(requested.cloned()),
         };
         // The hub's own variables are its pane's of the moment (a new guard, its account's home),
@@ -438,10 +442,13 @@ impl LaunchProfileStore {
                 "this conversation resumes only with the launch profile it was started with".into(),
             ));
         }
-        // A role conversation (supervisor, channel, job) runs only inside the hub's guard with its
-        // own memory, which the hub's resume brings. Resumed by anyone else (the owner's app, a
-        // phone, a restored layout) it would run unguarded with the owner's normal memory.
-        if crate::daemon::role_panes::is_role(stored.role) && hub_env.guard_run.is_none() {
+        // A role conversation (supervisor, channel, job) or any hub-guarded worker runs only
+        // inside the hub's guard with its own memory, which the hub's resume brings. Resumed by
+        // anyone else (the owner's app, a phone, a restored layout, or continuity restore) it
+        // would run unguarded with the owner's normal memory.
+        if (crate::daemon::role_panes::is_role(stored.role) || guarded)
+            && hub_env.guard_run.is_none()
+        {
             return Err(IpcError::new(
                 IpcErrorCode::Custom(LAUNCH_PROFILE_HUB_ONLY.into()),
                 "this conversation belongs to the supervisor's hub; only the hub resumes it",
@@ -544,6 +551,7 @@ impl LaunchProfileStore {
         let Some(mut profile) = read_json::<LaunchProfile>(&dir.join("profile.json"))? else {
             return Ok(());
         };
+        let guarded = profile.hub_env.guard_run.is_some();
         // A later pane of the conversation gets the hub's variables of its own launch.
         profile.hub_env = Default::default();
         let file = conversation_file(agent, id);
@@ -553,6 +561,7 @@ impl LaunchProfileStore {
             &ConversationRecord {
                 last_used_ms: (self.clock)(),
                 tombstone: false,
+                guarded,
                 profile,
             },
         )

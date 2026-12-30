@@ -486,11 +486,6 @@ async fn s08_a_cron_problem_is_one_system_goal_with_a_runnable_verifier() {
     let _ = std::fs::remove_dir_all(checkout);
 }
 
-/// Cites the check Ferryx ran from the cron goal's verifier.
-#[cfg(unix)]
-const CRON_CONVERGED: &str =
-    r#"{"requirements":[{"req_id":"r1","met":true,"evidence_refs":["sig:req:r1"]}]}"#;
-
 /// A `ferryx-cli` stand-in in its own directory: `hub cron run-now ... --json` answers the
 /// receipt of a successful run, as the hub does after running the job.
 #[cfg(unix)]
@@ -516,8 +511,8 @@ fn ferryx_cli_stand_in() -> std::path::PathBuf {
 #[tokio::test]
 async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
     use super::completion::{
-        epoch, git, idle_control, judge, reports_of, worker_reports, ScriptedModel,
-        ASSESS_COMPLETE, EPOCH, PANE, REPORT_ROWS,
+        epoch, git, idle_control, judge, reports_of, worker_reports, ScriptedSupervisor, COMPLETE,
+        EPOCH, PANE, REPORT_ROWS,
     };
     use std::sync::Arc;
 
@@ -574,14 +569,16 @@ async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
     )
     .await;
 
-    let model = ScriptedModel::new(&[ASSESS_COMPLETE, CRON_CONVERGED]);
+    let supervisor = ScriptedSupervisor::new(&[COMPLETE]);
+    supervisor.on(&pool);
     let driver = CompletionDriver::new(
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        judge(&pool, model),
+        judge(&pool),
         control,
         LOCAL_HOST_ID,
-    );
+    )
+    .with_asker(supervisor);
     let scheduler = WakeScheduler::new(
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
@@ -836,8 +833,8 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
 async fn s13_a_blocked_worker_waits_for_the_owner_with_one_question() {
     use super::completion::{
         admit, completion_scheduler, dispatcher, epoch, goal_state, idle_control, owner_pool,
-        reports_of, settle_quietly, use_clean_repo, worker_asks, ScriptedModel, ASSESS_COMPLETE,
-        CONVERGED, PANE,
+        reports_of, settle_quietly, use_clean_repo, worker_asks, ScriptedSupervisor, COMPLETE,
+        PANE,
     };
     use ferryx_hub::supervisor::completion::WORKER_BLOCKED;
     let pool = owner_pool().await;
@@ -848,13 +845,13 @@ async fn s13_a_blocked_worker_waits_for_the_owner_with_one_question() {
     // The worker asks through the typed lane_ask tool; screen text never asks.
     worker_asks(&pool, &lane, "Which staging token should the verifier use?").await;
     settle_quietly(&pool, PANE, 1_000).await;
-    let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
-    let scheduler = completion_scheduler(&pool, model.clone(), control);
+    let supervisor = ScriptedSupervisor::new(&[COMPLETE]);
+    let scheduler = completion_scheduler(&pool, supervisor.clone(), control);
     scheduler.tick(epoch()).await.unwrap();
     let (state, detail) = goal_state(&pool, &goal).await;
     assert_eq!(state, RunState::AwaitingOwner, "{detail}");
     assert!(detail.starts_with(WORKER_BLOCKED), "{detail}");
-    assert!(model.prompts().is_empty(), "a blocked run is never graded");
+    assert!(supervisor.asks().is_empty(), "a blocked run is never graded");
     let reports = reports_of(&pool, &goal).await;
     assert_eq!(reports.len(), 1, "{reports:?}");
     assert!(

@@ -269,6 +269,7 @@ mod tests {
                     repo_root: parent.join("child"),
                     mirror_exposed: false,
                     availability: Availability::Ready,
+                    internal: false,
                 },
             );
             Ok((root, service, parent, file))
@@ -288,6 +289,7 @@ mod tests {
                 repo_root: parent,
                 mirror_exposed: false,
                 availability: Availability::Ready,
+                internal: false,
             },
         );
         // When that existing parent becomes a project, then a nested file changes.
@@ -346,6 +348,7 @@ mod tests {
                     repo_root,
                     mirror_exposed: false,
                     availability: Availability::Ready,
+                    internal: false,
                 };
                 let mut catalog = service.catalog.lock();
                 let workspaces = &mut catalog.as_mut().unwrap().workspaces;

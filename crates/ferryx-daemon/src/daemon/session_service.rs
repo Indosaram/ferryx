@@ -350,8 +350,17 @@ pub(crate) struct MachineSpawn {
 
 tokio::task_local! { pub(crate) static MACHINE_SPAWN: Arc<MachineSpawn>; }
 tokio::task_local! { static LOCAL_SPLIT_SPAWN: tokio::time::Instant; }
-// Who asks for a pane through agent control.
-tokio::task_local! { static AGENT_PANE_OPENER: crate::remote::machine_protocol::SessionOpener; }
+#[derive(Clone)]
+struct AgentPaneContext {
+    opener: crate::remote::machine_protocol::SessionOpener,
+    agent: String,
+    lineage: Option<ferryx_agent_control_proto::Lineage>,
+    name: Option<String>,
+}
+
+// Who asks for a pane through agent control, and the metadata settled at insert so hidden
+// panes never appear in a listing or `sessionStarted` before `spawn_agent_pane` returns.
+tokio::task_local! { static AGENT_PANE_CONTEXT: AgentPaneContext; }
 tokio::task_local! { static REQUESTED_SESSION_ID: Option<String>; }
 // Set around a spawn asked for by a vault-off pane: the new pane is vault-off too.
 tokio::task_local! { pub(crate) static VAULT_BARRED_CALLER: (); }
@@ -1799,6 +1808,10 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         self.0.shown_to_people(session_id)
     }
 
+    fn hidden_open_panes(&self) -> Vec<(String, std::path::PathBuf)> {
+        self.0.pane_records.open_background_panes()
+    }
+
     fn stop_role_panes<'a>(&'a self) -> futures_util::future::BoxFuture<'a, Vec<(String, String)>> {
         Box::pin(self.0.stop_role_panes())
     }
@@ -3220,9 +3233,13 @@ impl DaemonSessionService {
     pub async fn hold_role_panes_for_resume(self: &Arc<Self>) {
         let service = Arc::downgrade(self);
         let running: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |session_id| {
-            service
-                .upgrade()
-                .is_some_and(|service| service.session_is_live(session_id))
+            service.upgrade().is_some_and(|service| {
+                service.session_is_live(session_id)
+                    || service
+                        .session_router
+                        .find_legacy_peer_for_session(session_id)
+                        .is_some()
+            })
         });
         let panes = self.role_panes();
         let report = panes.boot(|session_id| running(session_id)).await;
@@ -3722,15 +3739,26 @@ impl DaemonSessionService {
             .as_ref()
             .is_some_and(|lineage| self.launch_profile_store().is_barred(&lineage.parent));
         // A launch profile comes only from the supervisor's hub: no layout waits for the tab of a
-        // pane it opens for itself. A child pane is whatever its parent is.
-        let opener = if profile.is_some() && lineage.is_none() {
+        // pane it opens for itself. A child of any hidden pane (including a role pane with no
+        // continuity record) is hidden in its own durable Background record too.
+        let opener = if (profile.is_some() && lineage.is_none())
+            || lineage
+                .as_ref()
+                .is_some_and(|lineage| !self.shown_to_people(&lineage.parent))
+        {
             crate::remote::machine_protocol::SessionOpener::Supervisor
         } else {
             self.pane_records
                 .opener_below(lineage.as_ref().map(|lineage| lineage.parent.as_str()))
         };
-        let spawn = AGENT_PANE_OPENER.scope(
+        let pane_context = AgentPaneContext {
             opener,
+            agent: agent.to_string(),
+            lineage: lineage.clone(),
+            name: name.clone(),
+        };
+        let spawn = AGENT_PANE_CONTEXT.scope(
+            pane_context,
             self.handle_spawn_requested(
                 client_request_id,
                 workspace_id,
@@ -6832,15 +6860,22 @@ impl DaemonSessionService {
     /// The session half of a workspace removal. The caller holds `spawn_lock`, or a removal record
     /// keeps the workspace out of the catalog, so no spawn can add a session of it meanwhile.
     async fn close_workspace_sessions(&self, workspace_id: &str) -> Result<(), String> {
-        let mut owned_sessions: Vec<String> = self
-            .session_metadata
-            .read()
-            .iter()
-            // A role pane belongs to the supervisor's hub, not to the project it runs in: removing
-            // the project leaves it running, and only the hub (or the owner's Stop) ends it.
-            .filter(|(_, meta)| meta.workspace_id == workspace_id && role_pane_of(meta).is_none())
-            .map(|(session_id, _)| session_id.clone())
-            .collect();
+        let mut owned_sessions: Vec<String> = {
+            let metadata = self.session_metadata.read();
+            metadata
+                .iter()
+                // Hidden supervisor, worker, job and helper panes belong to the supervisor's hub,
+                // not to the project sidebar: removing the project leaves them running.
+                .filter(|(session_id, meta)| {
+                    meta.workspace_id == workspace_id
+                        && shown_to_people(&metadata, session_id)
+                        && !self.pane_records.get(session_id).is_some_and(|record| {
+                            super::pane_continuity::records::is_background(&record)
+                        })
+                })
+                .map(|(session_id, _)| session_id.clone())
+                .collect()
+        };
         // Every session gets its close even when an earlier one fails; the first failure is
         // reported once all were tried, so one unreachable target cannot strand the rest.
         let mut first_error = None;
@@ -6863,9 +6898,10 @@ impl DaemonSessionService {
                 Err(error) => first_error = Some(error.message),
             }
         }
-        // A pane with no process is still a pane that could be restored.
+        // A pane with no process is still a pane that could be restored; leave hidden hub panes
+        // (such as Background worker records) alone.
         for session_id in self.pane_records.open_ids_of(workspace_id) {
-            if !owned_sessions.contains(&session_id) {
+            if self.shown_to_people(&session_id) && !owned_sessions.contains(&session_id) {
                 owned_sessions.push(session_id);
             }
         }
@@ -7401,9 +7437,10 @@ impl DaemonSessionService {
         let pane_records = Arc::clone(&self.pane_records);
         let publish_pane_change = self.pane_change_publisher();
         let announce_pane = self.local_pane_announcer();
-        let opener = AGENT_PANE_OPENER
-            .try_with(|opener| *opener)
-            .ok()
+        let agent_pane_context = AGENT_PANE_CONTEXT.try_with(Clone::clone).ok();
+        let opener = agent_pane_context
+            .as_ref()
+            .map(|ctx| ctx.opener)
             .or_else(|| machine.as_ref().and_then(|machine| machine.request.opener));
         let account_id = pane_options.account_id.clone();
         let unsaved_restore = Arc::new(AtomicBool::new(false));
@@ -8143,24 +8180,40 @@ impl DaemonSessionService {
                 let role_pane = launch_profile.as_ref().is_some_and(|stored| {
                     crate::daemon::role_panes::is_role(stored.profile.role)
                 });
-                session_metadata.write().insert(
-                    session_id.clone(),
-                    StoredSessionMeta {
-                        created_at_unix_ms: Some(unix_ms_now()),
-                        launch_profile,
-                        pane_name: None,
-                        lineage: None,
-                        continuity_not_saved: false,
-                        spawned_agent: launched_agent,
-                        client_request_id: client_request_id.to_string(),
-                        machine_session: durable.as_ref().map(|r| r.session.clone()),
-                        workspace_id: workspace_id_owned.clone(),
-                        worktree,
-                        cwd: resolved_cwd,
-                        provider_claim: provider_claim.clone(),
-                        spawn_fingerprint,
-                    },
-                );
+                let pane_lineage = agent_pane_context
+                    .as_ref()
+                    .and_then(|ctx| ctx.lineage.clone());
+                let pane_name = agent_pane_context
+                    .as_ref()
+                    .filter(|ctx| ctx.lineage.is_none())
+                    .and_then(|ctx| ctx.name.clone());
+                let spawned_agent = launched_agent
+                    .or_else(|| agent_pane_context.as_ref().map(|ctx| ctx.agent.clone()));
+                let shown_to_people_now = {
+                    let mut metadata = session_metadata.write();
+                    metadata.insert(
+                        session_id.clone(),
+                        StoredSessionMeta {
+                            created_at_unix_ms: Some(unix_ms_now()),
+                            launch_profile,
+                            pane_name,
+                            lineage: pane_lineage,
+                            continuity_not_saved: false,
+                            spawned_agent,
+                            client_request_id: client_request_id.to_string(),
+                            machine_session: durable.as_ref().map(|r| r.session.clone()),
+                            workspace_id: workspace_id_owned.clone(),
+                            worktree,
+                            cwd: resolved_cwd,
+                            provider_claim: provider_claim.clone(),
+                            spawn_fingerprint,
+                        },
+                    );
+                    shown_to_people(&metadata, &session_id)
+                        && !pane_records
+                            .get(&session_id)
+                            .is_some_and(|record| super::pane_continuity::records::is_background(&record))
+                };
                 if let Some(record) = profile_record {
                     // A resume names its conversation already; a fresh agent reports it later,
                     // possibly before the record above existed.
@@ -8240,7 +8293,7 @@ impl DaemonSessionService {
                             &machine.request.request_id,
                             record.clone(),
                         );
-                        if result.is_ok() {
+                        if result.is_ok() && shown_to_people_now {
                             workspace_service.machine_events.publish(
                                 "sessionStarted",
                                 Some(&record.session.workspace_id),
@@ -8252,22 +8305,25 @@ impl DaemonSessionService {
                     }
                     _ => {
                         // A desktop GUI session has no machine journal record, but the machine
-                        // inventory still has to learn it started.
-                        if let Ok(catalog) = workspace_service.catalog() {
-                            if catalog.workspaces.contains_key(&workspace_id_owned)
-                                && !crate::ssh::projects::is_remote(&workspace_id_owned)
-                                && !workspace_id_owned.starts_with("ssh:")
-                                && !workspace_id_owned.contains("::")
-                            {
-                                workspace_service.machine_events.publish(
-                                    "sessionStarted",
-                                    Some(&workspace_id_owned),
-                                    Some(&session_id),
-                                    serde_json::json!({
-                                        "sessionId": session_id,
-                                        "workspaceId": workspace_id_owned,
-                                    }),
-                                );
+                        // inventory still has to learn it started. Hidden supervisor/worker panes
+                        // never appear in the machine inventory, so they emit no `sessionStarted`.
+                        if shown_to_people_now {
+                            if let Ok(catalog) = workspace_service.catalog() {
+                                if catalog.workspaces.contains_key(&workspace_id_owned)
+                                    && !crate::ssh::projects::is_remote(&workspace_id_owned)
+                                    && !workspace_id_owned.starts_with("ssh:")
+                                    && !workspace_id_owned.contains("::")
+                                {
+                                    workspace_service.machine_events.publish(
+                                        "sessionStarted",
+                                        Some(&workspace_id_owned),
+                                        Some(&session_id),
+                                        serde_json::json!({
+                                            "sessionId": session_id,
+                                            "workspaceId": workspace_id_owned,
+                                        }),
+                                    );
+                                }
                             }
                         }
                         Ok(())

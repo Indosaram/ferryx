@@ -1006,10 +1006,23 @@ impl Messages {
 
     /// The installation owner, `None` when none (or several) is set.
     async fn owner(&self) -> Result<Option<String>, MessageError> {
+        self.owner_checked().await.map(|(owner, _)| owner)
+    }
+
+    /// The installation owner, or the refusal reason when none (or several) is configured.
+    async fn owner_checked(&self) -> Result<(Option<String>, Option<String>), MessageError> {
         match admission::installation_owner(&self.pool).await {
-            Ok(owner) => Ok(Some(owner)),
-            Err(AdmissionError::Unauthorized(_)) => Ok(None),
+            Ok(owner) => Ok((Some(owner), None)),
+            Err(AdmissionError::Unauthorized(reason)) => Ok((None, Some(reason))),
             Err(error) => Err(MessageError::new(error.code(), error.to_string())),
+        }
+    }
+
+    /// Checks whether a single installation owner is configured; returns the reason when not.
+    pub(crate) async fn check_owner(&self) -> Result<(), String> {
+        match admission::installation_owner(&self.pool).await {
+            Ok(_) => Ok(()),
+            Err(error) => Err(error.to_string()),
         }
     }
 
@@ -2660,9 +2673,16 @@ impl Messages {
 
     /// Hands `next` (and the internal messages of its goal) to its session's pane.
     async fn hand(&self, next: &Row) -> Result<(), MessageError> {
-        let owner = self.owner().await?;
+        let (owner, owner_reason) = self.owner_checked().await?;
         let Some(requester) = next.requester(owner.as_deref()) else {
-            // An internal message of the owner's own work waits while no owner is set.
+            // An internal message of the owner's own work waits while no single owner is set;
+            // record the reason once on the row so it never waits silently, and hand it over as
+            // soon as one owner exists again.
+            if let Some(reason) = owner_reason {
+                if next.detail.as_deref() != Some(reason.as_str()) {
+                    self.note(&next.request_id, &reason).await?;
+                }
+            }
             return Ok(());
         };
         let fresh_process = self

@@ -2222,3 +2222,96 @@ async fn a_resume_that_can_never_be_submitted_is_given_up_and_the_others_still_r
         "{told:?}"
     );
 }
+
+/// S-1: when `supervisor_identity` has 0 or 2+ rows, an internal verdict ask does not hang
+/// silently: `hand()` notes why the message waits, `PaneAsker::state_on` returns `Err` so the
+/// goal is held `awaiting_owner`, and once a single owner exists again the message is handed over.
+#[tokio::test]
+async fn missing_or_ambiguous_owner_notes_wait_and_holds_verdict_ask() {
+    use crate::supervisor::goal_verdict::{AskState, PaneAsker};
+
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    // Remove the installation owner so `installation_owner` returns Unauthorized.
+    sqlx::query("DELETE FROM supervisor_identity")
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+
+    // Before submission, `PaneAsker::state_on` fails with the owner error instead of returning None.
+    let err = PaneAsker::state_on(&route, "goal-verdict:g1:a1:r1")
+        .await
+        .unwrap_err();
+    assert!(err.contains("supervisor identity"), "{err}");
+
+    // Submitting an internal ask and ticking records the wait reason on the row without handing it over.
+    route
+        .submit(event("goal-verdict:g1:a1:r1", Some("g1"), "judge g1"))
+        .await
+        .unwrap();
+    route.tick().await.unwrap();
+    let pending = route.message("goal-verdict:g1:a1:r1").await.unwrap().unwrap();
+    assert_eq!(pending.state, MessageState::Accepted);
+    assert!(
+        pending
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("supervisor identity")),
+        "{pending:?}"
+    );
+    assert!(handed_ids(&rig.host).is_empty());
+    assert!(PaneAsker::state_on(&route, "goal-verdict:g1:a1:r1")
+        .await
+        .is_err());
+
+    // Two identities are also refused.
+    crate::supervisor::ensure_identity(&rig.pool, OWNER)
+        .await
+        .unwrap();
+    crate::supervisor::ensure_identity(&rig.pool, MEMBER)
+        .await
+        .unwrap();
+    assert!(PaneAsker::state_on(&route, "goal-verdict:g1:a1:r1")
+        .await
+        .is_err());
+
+    // Once a single owner exists again, `PaneAsker::state_on` reports Running and `tick()` hands it over.
+    sqlx::query("DELETE FROM supervisor_identity WHERE owner_principal = ?")
+        .bind(MEMBER)
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        PaneAsker::state_on(&route, "goal-verdict:g1:a1:r1")
+            .await
+            .unwrap(),
+        Some(AskState::Running)
+    );
+    route.tick().await.unwrap();
+    assert_eq!(handed_ids(&rig.host), ["goal-verdict:g1:a1:r1"]);
+}
+
+/// A verdict ask waiting in a supervisor session the owner stopped returns `Err` from
+/// `PaneAsker::state_on` so the goal is held instead of hanging in `verifying`.
+#[tokio::test]
+async fn stopped_supervisor_session_holds_verdict_ask() {
+    use crate::supervisor::goal_verdict::PaneAsker;
+
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route
+        .submit(event("goal-verdict:g2:a1:r1", Some("g2"), "judge g2"))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE supervisor_pane_sessions SET state = ? WHERE session = ?")
+        .bind(SessionState::Stopped.as_str())
+        .bind(DEFAULT_SESSION)
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+
+    let err = PaneAsker::state_on(&route, "goal-verdict:g2:a1:r1")
+        .await
+        .unwrap_err();
+    assert!(err.contains("stopped"), "{err}");
+}

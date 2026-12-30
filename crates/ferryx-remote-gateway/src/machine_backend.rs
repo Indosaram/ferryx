@@ -494,6 +494,12 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
     /// launched and the panes they started (the daemon's `shown_to_people`).
     fn shown_to_people(&self, session_id: &str) -> bool;
 
+    /// Open hidden (supervisor/worker/job) panes held for restore with their recorded working
+    /// directory, even while no process is running yet.
+    fn hidden_open_panes(&self) -> Vec<(String, std::path::PathBuf)> {
+        Vec::new()
+    }
+
     /// The hub hands the supervisor on: no role pane (supervisor, channel or job) starts until
     /// [`Self::resume_role_spawns`], and every running one is closed. Returns the panes that
     /// could not be closed, with why. Ordinary panes and workers keep running.

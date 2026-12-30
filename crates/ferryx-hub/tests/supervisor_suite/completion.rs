@@ -6,7 +6,7 @@
 //! prompts are answered only from a current decision naming the exact prompt and label.
 //! No test sleeps: virtual time goes to `tick`, and gated fakes are awaited on exact signals
 //! under a bounded deadline.
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,13 +34,13 @@ use ferryx_hub::supervisor::answers::{
     PromptSource, WorkerPrompt,
 };
 use ferryx_hub::supervisor::completion::{
-    judge_failing_key, judge_recovered_key, CompletionDriver, CompletionHandler, RunEvidence,
-    Verification, GRANT_EXCEEDED, JUDGE_ALERT_AFTER, JUDGE_ALERT_FAILURES, JUDGE_CANCELLED,
-    JUDGE_RETRY, JUDGE_UNAVAILABLE, OWNER_CONFIRMS, PANE_NOT_IDLE, REMOTE_CHECK_UNAVAILABLE,
-    REPORT_INCOMPLETE, RETRY_NOT_DUE, REVISION_CONFLICT, SETTLE_PENDING, SETTLE_REFUSED,
-    SUPERVISOR_DEGRADED, VERIFIED, VERIFIER_FAILED, VERIFIER_NOT_RUNNABLE, WORKER_BLOCKED,
+    CompletionDriver, CompletionHandler, RunEvidence, Verification, GRANT_EXCEEDED, OWNER_CONFIRMS,
+    PANE_NOT_IDLE, REMOTE_CHECK_UNAVAILABLE, REPORT_INCOMPLETE, REVISION_CONFLICT, SETTLE_PENDING,
+    SETTLE_REFUSED, VERDICT_MISSING, VERDICT_PENDING, VERIFIED, VERIFIER_FAILED,
+    VERIFIER_NOT_RUNNABLE, WORKER_BLOCKED,
 };
 use ferryx_hub::supervisor::dispatcher::{DispatchResult, LANE_PAUSED, TURN_LIMIT};
+use ferryx_hub::supervisor::goal_verdict::{self, AskState, Asker, Verdict};
 use ferryx_hub::supervisor::receipts::{record_pty_settle, PtySettle};
 use ferryx_hub::supervisor::wakes::WakeScheduler;
 use ferryx_hub::supervisor::{
@@ -110,7 +110,7 @@ impl ScriptedSupervisor {
         self.asks.lock().unwrap().clone()
     }
 
-    fn on(&self, pool: &SqlitePool) {
+    pub(super) fn on(&self, pool: &SqlitePool) {
         *self.pool.lock().unwrap() = Some(pool.clone());
     }
 }

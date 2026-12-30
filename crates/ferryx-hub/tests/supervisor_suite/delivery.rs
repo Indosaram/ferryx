@@ -9,7 +9,7 @@ use chrono::{DateTime, Duration, Utc};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use super::completion::{close_claims, git, ASSESS_COMPLETE, HOST};
+use super::completion::{close_claims, git, COMPLETE, HOST};
 use super::finish::{commit, verify_after_review, PassingReviewer, Split};
 use ferryx_hub::agent_control::RecordingControl;
 use ferryx_hub::error::Result;
@@ -30,8 +30,6 @@ use ferryx_hub::supervisor::run_queue::{run_failed_for_good, RunQueue};
 use ferryx_hub::supervisor::RunState;
 
 const DEADLINE: StdDuration = StdDuration::from_secs(10);
-const CONVERGED: &str =
-    r#"{"requirements":[{"req_id":"r1","met":true,"evidence_refs":["sig:req:r1"]}]}"#;
 
 fn check(file: &str) -> String {
     serde_json::json!([{
@@ -164,7 +162,7 @@ async fn completing_a_goal_through_the_completion_path_stores_the_row_and_lands(
     rule(&split, Action::Merge, Decision::Allow).await;
     split.settle_parent("run-1").await;
     let host = Arc::new(PassingReviewer::default());
-    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(2);
+    let answers = [COMPLETE; 2];
     let completion = split.driver(&answers, host.clone());
     let verified = verify_after_review(&split, &completion).await;
     assert!(
@@ -223,7 +221,7 @@ async fn the_agent_cache_neither_holds_a_goal_nor_keeps_its_delivered_tree() {
     rule(&split, Action::Merge, Decision::Allow).await;
     split.settle_parent("run-1").await;
     let host = Arc::new(PassingReviewer::default());
-    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(2);
+    let answers = [COMPLETE; 2];
     let completion = split.driver(&answers, host.clone());
     let verified = verify_after_review(&split, &completion).await;
     assert!(
@@ -251,7 +249,7 @@ async fn files_beside_the_agent_cache_still_hold_the_goal_and_are_the_ones_named
     std::fs::write(tree.join("notes.txt"), "mine\n").unwrap();
     split.settle_parent("run-1").await;
     let host = Arc::new(PassingReviewer::default());
-    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(2);
+    let answers = [COMPLETE; 2];
     let verdict = split
         .driver(&answers, host)
         .verify(&split.parent)
@@ -735,7 +733,7 @@ async fn a_repair_goal_checks_the_admitted_script_of_the_goal_it_repairs() {
     commit(&tree, "check.sh", "exit 1\n");
 
     split.settle(&repair_id, "run-repair").await;
-    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(3);
+    let answers = [COMPLETE; 3];
     let verdict = split
         .driver(&answers, host)
         .verify(&repair_id)

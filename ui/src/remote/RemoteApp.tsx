@@ -2377,6 +2377,7 @@ export const RemoteHostConnection: React.FC<{
   const [chatHeldSendingIds, setChatHeldSendingIds] = useState<readonly string[]>([]);
   const chatHeldSendingRef = useRef<Set<string>>(new Set());
   const launchPendingSessionsRef = useRef<Set<string>>(new Set());
+  const [directLaunchPollNonce, setDirectLaunchPollNonce] = useState(0);
   /** A new chat's first message, kept until its pane has a target the queue can address. */
   const pendingLaunchDeliveryRef = useRef<{
     readonly sessionId: string;
@@ -6079,15 +6080,33 @@ export const RemoteHostConnection: React.FC<{
   // Existing panes treat omitted activityState as idle; a freshly launched pane waits for an
   // explicit idle/done mark so its first message is never typed before the agent finishes starting.
   const chatIsRunning = chatActivity === "working" || chatPrompt !== null;
-  // A freshly launched pane is settled once it is explicitly idle or done with no prompt open.
+  // A freshly launched pane is settled once it is explicitly idle or done with no prompt open,
+  // or once it has started working or opened an interactive prompt.
   const chatObservedIdle =
     activeObservedTab != null &&
     chatPrompt === null &&
     chatPromptKnown &&
     (chatActivity === "idle" || chatActivity === "done");
-  if (chatObservedIdle && effectiveSessionId !== null && launchPendingSessionsRef.current.has(effectiveSessionId)) {
+  if (
+    effectiveSessionId !== null &&
+    launchPendingSessionsRef.current.has(effectiveSessionId) &&
+    (chatObservedIdle || chatActivity === "working" || chatPrompt !== null)
+  ) {
     launchPendingSessionsRef.current.delete(effectiveSessionId);
   }
+  useEffect(() => {
+    if (activeTunnelConnection || !token) return;
+    if (launchPendingSessionsRef.current.size === 0) return;
+    const startedAt = Date.now();
+    const timer = setInterval(() => {
+      if (launchPendingSessionsRef.current.size === 0 || Date.now() - startedAt >= 30_000) {
+        clearInterval(timer);
+        return;
+      }
+      void refreshWorkspaceRef.current();
+    }, 1_500);
+    return () => clearInterval(timer);
+  }, [activeTunnelConnection, chatObservedIdle, directLaunchPollNonce, token]);
   chatActivityRef.current = chatActivity;
   chatPromptRef.current = chatPrompt;
   chatPageRef.current = chatPage;
@@ -6172,6 +6191,8 @@ export const RemoteHostConnection: React.FC<{
   /** Queues a new chat's first message; the host types it once the agent is first idle. */
   const deliverLaunchPrompt = useCallback((target: ReferenceTargetRef, agentType: HarnessId, text: string) => {
     const keepInComposer = () => {
+      // No launch prompt is held in the host queue; unblock the composer so the person can send it.
+      launchPendingSessionsRef.current.delete(target.target.backendSessionId);
       const current = referenceDrafts.read(target).text;
       if (current.length === 0) referenceDrafts.set(target, text);
       else if (!current.startsWith(text)) referenceDrafts.set(target, `${text}\n${current}`);
@@ -7841,8 +7862,18 @@ export const RemoteHostConnection: React.FC<{
           setChatStagedFiles((prev) => prev.filter((entry) => !mentioned(entry)));
           setChatDraftText(settled.text);
         }
+        referenceDrafts.end(target, trimmed);
+        return;
       }
-      referenceDrafts.end(target, trimmed);
+      if (queuedNothing(reply)) {
+        pending.settle();
+        referenceDrafts.end(target, trimmed);
+        return;
+      }
+      // Ambiguous enqueue (e.g. OPERATION_OUTCOME_UNKNOWN): keep the draft held so a follow-up
+      // send cannot mint a fresh requestId and deliver the same message twice.
+      referenceDrafts.holdUnknown(target);
+      if (chatTargetIsCurrent(target)) setChatDraftText(referenceDrafts.read(target).text);
     });
     return false;
   }, [chatTargetIsCurrent, requestChatQueue]);
@@ -9764,7 +9795,10 @@ export const RemoteHostConnection: React.FC<{
       startup,
       requestId,
       onCreatedSession: (created) => {
-        launchPendingSessionsRef.current.add(created.sessionId);
+        if (trimmedPrompt !== null) {
+          launchPendingSessionsRef.current.add(created.sessionId);
+          setDirectLaunchPollNonce((nonce) => nonce + 1);
+        }
         if (created.daemonEpoch) {
           sessionEpochsRef.current.set(created.sessionId, created.daemonEpoch);
           setSessionEpochs((prev) =>
@@ -10912,8 +10946,16 @@ export const RemoteHostConnection: React.FC<{
                 }}
                 onRetryQueued={retryChatQueued}
                 onInterruptQueued={() => void stopChatExecution()}
-                onQueueMessage={queueChatFollowUp}
-                onSteerMessage={steerChatMessage}
+                onQueueMessage={(text) => {
+                  const refused = chatPaneBlock === "noAgent" || chatPaneBlock === "ended";
+                  setChatRefused(refused ? { sessionId: effectiveSessionId, keptInRow: false } : null);
+                  return refused ? false : queueChatFollowUp(text);
+                }}
+                onSteerMessage={(text) => {
+                  const refused = chatPaneBlock === "noAgent" || chatPaneBlock === "ended";
+                  setChatRefused(refused ? { sessionId: effectiveSessionId, keptInRow: false } : null);
+                  return refused ? false : steerChatMessage(text);
+                }}
                 onEditHeld={editChatHeld}
                 onSendHeld={(id) => {
                   if (chatHeldSendingRef.current.has(id)) return;

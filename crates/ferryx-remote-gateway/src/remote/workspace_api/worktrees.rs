@@ -413,6 +413,13 @@ pub fn sessions(state: &RemoteGatewayState, path: &std::path::Path) -> Result<Ve
                 live.push(id);
             }
         }
+        // A hidden worker waiting for its restore after a restart has no running process yet,
+        // but deleting its checkout would leave that restore pointed at a gone folder.
+        for (id, cwd) in backend.hidden_open_panes() {
+            if path_is_within_worktree(&cwd, path) && !live.contains(&id) {
+                live.push(id);
+            }
+        }
         live.sort();
         Ok(live)
     })

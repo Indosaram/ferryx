@@ -291,6 +291,14 @@ pub struct SessionRow {
     told: bool,
 }
 
+impl SessionRow {
+    /// True while a launch request was persisted before the pane id committed (e.g. a crash or
+    /// handover mid-launch), so startup resume can replay `launch_request` idempotently.
+    pub fn has_pending_launch(&self) -> bool {
+        self.launch_request.is_some()
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct Stored {
     session: String,

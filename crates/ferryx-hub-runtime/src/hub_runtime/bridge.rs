@@ -179,17 +179,29 @@ impl DaemonBridge {
 
 impl DaemonBridge {
     /// The daemon workspace a pane in `cwd` launches into: the `FERRYX_HUB_WORKSPACE` override
-    /// when set, else a machine workspace registered for `cwd`'s own git top level, so a lane's
-    /// linked worktree is its own root and passes the daemon root jail.
+    /// when set, else a daemon-internal workspace registered for `cwd`'s own git top level (or an
+    /// existing user-registered project untouched), so a lane's linked worktree or `<state_dir>/role-panes`
+    /// passes the daemon root jail without appearing as a user project on phone or desktop.
     pub async fn lane_workspace(&self, cwd: &str) -> Result<String, HubError> {
         let configured = ferryx_hub::hub_env::var("FERRYX_HUB_WORKSPACE").ok();
-        self.lane_workspace_with(configured, cwd).await
+        self.lane_workspace_with_internal(configured, cwd, false)
+            .await
     }
 
     pub async fn lane_workspace_with(
         &self,
         configured: Option<String>,
         cwd: &str,
+    ) -> Result<String, HubError> {
+        self.lane_workspace_with_internal(configured, cwd, false)
+            .await
+    }
+
+    async fn lane_workspace_with_internal(
+        &self,
+        configured: Option<String>,
+        cwd: &str,
+        hide_existing: bool,
     ) -> Result<String, HubError> {
         if let Some(workspace) = configured.filter(|value| !value.trim().is_empty()) {
             return Ok(workspace);
@@ -207,7 +219,7 @@ impl DaemonBridge {
         let root = cwd.to_owned();
         ferryx_foundation::blocking::run_blocking(move || {
             workspaces
-                .register_machine(&root)
+                .register_internal(&root, hide_existing)
                 .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
@@ -1666,8 +1678,10 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
                 return Err(PaneError::new(AGENT_UNSUPPORTED, reason));
             }
         }
+        let hide_existing = hub_folder_root(launch).is_some();
+        let configured = ferryx_hub::hub_env::var("FERRYX_HUB_WORKSPACE").ok();
         let workspace = self
-            .lane_workspace(&pane_workspace_root(launch))
+            .lane_workspace_with_internal(configured, &pane_workspace_root(launch), hide_existing)
             .await
             .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?;
         let mut args = Vec::new();

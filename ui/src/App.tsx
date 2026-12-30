@@ -4966,10 +4966,11 @@ function WorkspaceApp({
       const backendSessionId = localBackendSessionId(sessionRef);
       if (backendSessionId) {
         // A pane of the supervisor's work is in no listing a person reads and never becomes a
-        // tab: it opens in the supervisor screen's own terminal view instead.
+        // tab: it opens in the supervisor screen's own terminal view instead. On a transient IPC
+        // error, stay in the supervisor terminal view rather than adopting a hidden pane as a tab.
         void listTerminalSessions()
           .then((live) => live.some((summary) => summary.sessionId === backendSessionId))
-          .catch(() => true)
+          .catch(() => false)
           .then((listed) => {
             if (listed) {
               openInTab(backendSessionId);
