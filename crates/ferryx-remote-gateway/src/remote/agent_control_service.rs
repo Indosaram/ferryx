@@ -515,7 +515,7 @@ async fn observe_entry_inner(
     state: &Arc<RemoteGatewayState>,
     session_id: &str,
     with_last_line: bool,
-    prefetched_details: Option<Result<crate::terminal::RemoteSessionDetails, String>>,
+    prefetched_details: Option<Result<crate::remote::backend::RemoteSessionDetails, String>>,
     prescanned_siblings: Option<&[reference_history::ReferenceHistorySibling]>,
 ) -> Result<Observed, ScopeError> {
     // One state reading of a session at a time: a stalled older read must not take a newer stamp.
@@ -1632,7 +1632,7 @@ pub async fn list_sessions(state: &Arc<RemoteGatewayState>) -> serde_json::Value
     let all_ids = state.session_backend.list_sessions().await;
     let described: Vec<(
         String,
-        Result<crate::terminal::RemoteSessionDetails, String>,
+        Result<crate::remote::backend::RemoteSessionDetails, String>,
     )> = stream::iter(all_ids)
         .map(|id| async move {
             let details = state.session_backend.describe_session(&id).await;
