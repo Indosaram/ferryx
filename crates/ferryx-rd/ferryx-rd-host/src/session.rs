@@ -7738,6 +7738,8 @@ struct UdpSender {
     audio_capture_at: Option<Instant>,
     audio_next_capture_at: Option<Instant>,
     audio_opus: Option<crate::audio_opus::AudioOpusEncoder>,
+    audio_opus_payload: Vec<u8>,
+    audio_timed_payload: Vec<u8>,
     payload: Vec<u8>,
     datagram: Vec<u8>,
     /// Empty between frames; only its allocation is kept for the FEC slice table.
@@ -8015,10 +8017,15 @@ impl UdpSender {
         #[cfg(target_os = "linux")]
         {
             let count = if batching { end - pending.index } else { 0 };
-            let result = ferryx_rd_net::udp_gcm::send_datagram_batch(socket, peer, &batch[..count]);
-            self.batch = batch;
-            if result? != count {
-                return Err(SessionError::Io(io::Error::from(io::ErrorKind::WouldBlock)));
+            if batching && count > 0 {
+                let result =
+                    ferryx_rd_net::udp_gcm::send_datagram_batch(socket, peer, &batch[..count]);
+                self.batch = batch;
+                if result? != count {
+                    return Err(SessionError::Io(io::Error::from(io::ErrorKind::WouldBlock)));
+                }
+            } else {
+                self.batch = batch;
             }
         }
         let sent_bytes = (end - pending.index) * self.budget.max_udp_payload_bytes;
@@ -8204,27 +8211,27 @@ impl UdpSender {
             self.audio_next_capture_at = Some(captured_at);
         }
         if self.audio_opus_enabled {
-            if self.audio_opus.is_none() {
-                self.audio_opus = Some(
-                    crate::audio_opus::AudioOpusEncoder::new()
-                        .map_err(|error| SessionError::Store(format!("Opus encoder: {error}")))?,
-                );
-            }
-            let packets = self
-                .audio_opus
-                .as_mut()
-                .expect("initialized encoder")
-                .encode_pcm(bytes)
-                .map_err(|error| SessionError::Store(format!("Opus encode: {error}")))?;
-            for packet in packets {
-                let mut payload = Vec::with_capacity(packet.len() + 1);
+            let mut encoder = match self.audio_opus.take() {
+                Some(encoder) => encoder,
+                None => crate::audio_opus::AudioOpusEncoder::new()
+                    .map_err(|error| SessionError::Store(format!("Opus encoder: {error}")))?,
+            };
+            let encode_result = encoder.encode_pcm_into(bytes, |packet| {
+                let mut payload = std::mem::take(&mut self.audio_opus_payload);
+                payload.clear();
                 payload.push(1); // AUDIO_OPUS: restricted-lowdelay Opus, 48k stereo, 10ms.
-                payload.extend_from_slice(&packet);
-                self.send_timed_audio_payload(socket, peer, cipher, &payload)?;
+                payload.extend_from_slice(packet);
+                let sent = self.send_timed_audio_payload(socket, peer, cipher, &payload);
+                self.audio_opus_payload = payload;
+                sent?;
                 self.audio_next_capture_at = self
                     .audio_next_capture_at
                     .map(|at| at + Duration::from_millis(10));
-            }
+                Ok(())
+            });
+            self.audio_opus = Some(encoder);
+            encode_result
+                .map_err(|error| SessionError::Store(format!("Opus encode: {error}")))??;
             return Ok(());
         }
         self.audio_next_capture_at = Some(captured_at);
@@ -8243,12 +8250,16 @@ impl UdpSender {
                 .audio_session_origin
                 .expect("negotiated audio session origin");
             let capture = self.audio_next_capture_at.expect("audio capture timestamp");
-            let payload = ferryx_rd_proto::audio_source_prefix(
+            let mut payload = std::mem::take(&mut self.audio_timed_payload);
+            ferryx_rd_proto::write_audio_source_prefix_into(
                 bytes,
                 monotonic_us(origin, capture),
                 Capabilities::AUDIO_SOURCE_TIME,
+                &mut payload,
             );
-            self.send_audio_payload(socket, peer, cipher, &payload)
+            let sent = self.send_audio_payload(socket, peer, cipher, &payload);
+            self.audio_timed_payload = payload;
+            sent
         } else {
             self.send_audio_payload(socket, peer, cipher, bytes)
         }
@@ -10342,11 +10353,66 @@ mod tests {
             if opus {
                 assert_eq!(fragment.data[0], 1);
                 assert_eq!(fragment.header.fragment_count, 1);
-                assert!(fragment.data.len() < 500);
+                assert_eq!(&fragment.data[1..], &crate::audio_opus::OPUS_SILENCE_FRAME);
             } else {
                 assert_eq!(fragment.data, pcm[..SENDER_MAX_AUDIO_FRAGMENT_BYTES]);
                 assert!(fragment.header.fragment_count > 1);
             }
+        }
+    }
+
+    #[test]
+    fn opus_silence_fast_path_preserves_frame_id_continuity_and_reuses_buffers() {
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let peer = rx.local_addr().unwrap();
+        let mut cipher =
+            DatagramCipher::derive(&[5; 32], &[6; 16], Direction::HostToClient).unwrap();
+        let mut decipher =
+            DatagramCipher::derive(&[5; 32], &[6; 16], Direction::HostToClient).unwrap();
+        let origin = Instant::now();
+        let mut sender = UdpSender {
+            audio_opus_enabled: true,
+            audio_source_time_enabled: true,
+            audio_session_origin: Some(origin),
+            ..Default::default()
+        };
+        let silent_block = vec![0_u8; crate::audio_opus::OPUS_FRAME_SAMPLES * 4];
+        // Prime scratch capacities on the first block, then verify zero reallocation
+        // and strictly contiguous audio_frame_id across subsequent silent blocks.
+        for block in 0..5_u32 {
+            sender.audio_capture_at = Some(origin + Duration::from_millis(u64::from(block) * 10));
+            sender
+                .send_audio(&tx, peer, &mut cipher, &silent_block)
+                .unwrap();
+        }
+        let opus_cap = sender.audio_opus_payload.capacity();
+        let timed_cap = sender.audio_timed_payload.capacity();
+        for block in 5..10_u32 {
+            sender.audio_capture_at = Some(origin + Duration::from_millis(u64::from(block) * 10));
+            sender
+                .send_audio(&tx, peer, &mut cipher, &silent_block)
+                .unwrap();
+        }
+        assert_eq!(sender.audio_opus_payload.capacity(), opus_cap);
+        assert_eq!(sender.audio_timed_payload.capacity(), timed_cap);
+
+        let mut datagram = [0_u8; 2048];
+        for expected_id in 1..=10_u32 {
+            let size = rx.recv(&mut datagram).unwrap();
+            let (header, payload) = decipher.open_datagram(&datagram[..size]).unwrap();
+            assert_eq!(header.packet_type, PacketType::AudioFrame);
+            let fragment = AudioFragment::decode(&payload).unwrap();
+            assert_eq!(fragment.header.frame_id, expected_id);
+            let (capture_us, coded) = ferryx_rd_proto::split_audio_source_time(
+                &fragment.data,
+                Capabilities::AUDIO_SOURCE_TIME,
+            )
+            .unwrap();
+            assert_eq!(capture_us, Some(u64::from(expected_id - 1) * 10_000));
+            assert_eq!(coded[0], 1);
+            assert_eq!(&coded[1..], &crate::audio_opus::OPUS_SILENCE_FRAME);
         }
     }
 
