@@ -47,11 +47,46 @@ interface BrowserLibraryPanelProps {
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const HISTORY_PAGE = 100;
+const HISTORY_SEARCH_DEBOUNCE_MS = 150;
+const LIBRARY_ROW_HEIGHT = 32;
+const LIBRARY_WINDOW_THRESHOLD = 40;
+const LIBRARY_WINDOW_OVERSCAN = 8;
+const LIBRARY_DEFAULT_VIEWPORT_HEIGHT = 480;
 const VIRTUALIZE_THRESHOLD = 60;
 const LAZY_FOLDER_PICKER_THRESHOLD = 40;
 const BOOKMARK_ROW_HEIGHT = 32;
 const DOWNLOAD_ROW_HEIGHT = 56;
-const VIRTUAL_FALLBACK_LIMIT = 60;
+const VIRTUAL_FALLBACK_LIMIT = 40;
+
+const HISTORY_DATE_FORMAT = (() => {
+  try {
+    return new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" });
+  } catch {
+    return null;
+  }
+})();
+
+function formatHistoryTimestamp(ms: number): string {
+  if (HISTORY_DATE_FORMAT) {
+    try {
+      return HISTORY_DATE_FORMAT.format(ms);
+    } catch {
+      // Fall through to Date.toLocaleString for out-of-range timestamps.
+    }
+  }
+  return new Date(ms).toLocaleString();
+}
+
+function computeWindowRange(total: number, scrollTop: number, viewportHeight: number): { start: number; end: number } {
+  if (total <= LIBRARY_WINDOW_THRESHOLD) {
+    return { start: 0, end: total };
+  }
+  const effectiveHeight = viewportHeight > 0 ? viewportHeight : LIBRARY_DEFAULT_VIEWPORT_HEIGHT;
+  const start = Math.max(0, Math.floor(scrollTop / LIBRARY_ROW_HEIGHT) - LIBRARY_WINDOW_OVERSCAN);
+  const visibleCount = Math.ceil(effectiveHeight / LIBRARY_ROW_HEIGHT) + LIBRARY_WINDOW_OVERSCAN * 2;
+  const end = Math.min(total, start + visibleCount);
+  return { start, end };
+}
 
 /** Bookmarks manager, full history and downloads, shown in place of the page inside a browser pane. */
 export function BrowserLibraryPanel({ view, onViewChange, onOpen, onClose, now = Date.now }: BrowserLibraryPanelProps) {
@@ -413,21 +448,33 @@ const CLEAR_RANGES: Array<{ id: string; label: string; span: number | null }> = 
 
 function HistoryPage({ onOpen, now }: { onOpen: (url: string) => void; now: () => number }) {
   const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [entries, setEntries] = useState<HostHistoryEntry[]>([]);
   // Until the first answer for the current query arrives the list is unknown, not empty.
   const [loaded, setLoaded] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [range, setRange] = useState("hour");
   const [error, setError] = useState<string | null>(null);
+  const listRef = useRef<HTMLUListElement | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(LIBRARY_DEFAULT_VIEWPORT_HEIGHT);
   // Loads overlap (mount, a history change, search, paging) and their answers can arrive out of
   // order; only the latest request may set the list, so an older (empty) snapshot never
   // overwrites a newer one.
   const requestSeqRef = useRef(0);
 
+  useEffect(() => {
+    if (query === debouncedQuery) return;
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(query);
+    }, HISTORY_SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [debouncedQuery, query]);
+
   const load = useCallback((before?: number) => {
     const seq = ++requestSeqRef.current;
     void Promise.resolve()
-      .then(() => listHostHistory(query, before, HISTORY_PAGE))
+      .then(() => listHostHistory(debouncedQuery, before, HISTORY_PAGE))
       .then((page) => {
         if (seq !== requestSeqRef.current) return;
         const rows = page ?? [];
@@ -441,9 +488,14 @@ function HistoryPage({ onOpen, now }: { onOpen: (url: string) => void; now: () =
         setLoaded(true);
         setError(`History failed: ${errorCode(err)}`);
       });
-  }, [query]);
+  }, [debouncedQuery]);
+
+  const loadRef = useRef(load);
+  loadRef.current = load;
 
   useEffect(() => {
+    setScrollTop(0);
+    if (listRef.current) listRef.current.scrollTop = 0;
     load();
   }, [load]);
 
@@ -451,7 +503,7 @@ function HistoryPage({ onOpen, now }: { onOpen: (url: string) => void; now: () =
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void Promise.resolve()
-      .then(() => onBrowserLibraryChanged((kind) => { if (kind === "history") load(); }))
+      .then(() => onBrowserLibraryChanged((kind) => { if (kind === "history") loadRef.current(); }))
       .then((cleanup) => {
         if (disposed) {
           cleanup?.();
@@ -460,14 +512,14 @@ function HistoryPage({ onOpen, now }: { onOpen: (url: string) => void; now: () =
         unlisten = cleanup;
         // A visit recorded between the first query and this subscription sent its change
         // event to nobody; query again now that changes are heard.
-        load();
+        loadRef.current();
       })
       .catch(() => undefined);
     return () => {
       disposed = true;
       unlisten?.();
     };
-  }, [load]);
+  }, []);
 
   const clearRange = () => {
     const preset = CLEAR_RANGES.find((candidate) => candidate.id === range);
@@ -476,6 +528,11 @@ function HistoryPage({ onOpen, now }: { onOpen: (url: string) => void; now: () =
     const task = preset.span === null ? clearHostHistory() : clearHostHistory(end - preset.span, end + 1);
     void task.then(() => load()).catch((err: unknown) => setError(`Clear failed: ${errorCode(err)}`));
   };
+
+  const { start: windowStart, end: windowEnd } = computeWindowRange(entries.length, scrollTop, viewportHeight);
+  const visibleEntries = entries.length > LIBRARY_WINDOW_THRESHOLD ? entries.slice(windowStart, windowEnd) : entries;
+  const topSpacerHeight = entries.length > LIBRARY_WINDOW_THRESHOLD ? windowStart * LIBRARY_ROW_HEIGHT : 0;
+  const bottomSpacerHeight = entries.length > LIBRARY_WINDOW_THRESHOLD ? (entries.length - windowEnd) * LIBRARY_ROW_HEIGHT : 0;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -493,11 +550,23 @@ function HistoryPage({ onOpen, now }: { onOpen: (url: string) => void; now: () =
         <button type="button" onClick={clearRange} className="rounded border border-border px-2 py-1 hover:bg-accent">Clear browsing data</button>
       </div>
       {error ? <div role="alert" className="px-3 py-1 text-[11px] text-destructive">{error}</div> : null}
-      <ul aria-label="History" className="min-h-0 flex-1 overflow-y-auto px-2 py-1">
+      <ul
+        ref={listRef}
+        aria-label="History"
+        onScroll={(event) => {
+          const el = event.currentTarget;
+          if (el.clientHeight > 0 && el.clientHeight !== viewportHeight) {
+            setViewportHeight(el.clientHeight);
+          }
+          setScrollTop(el.scrollTop);
+        }}
+        className="min-h-0 flex-1 overflow-y-auto px-2 py-1"
+      >
         {loaded && entries.length === 0 ? <li className="px-2 py-4 text-center text-muted-foreground">No browsing history.</li> : null}
-        {entries.map((entry) => (
+        {topSpacerHeight > 0 ? <li aria-hidden="true" style={{ height: topSpacerHeight }} /> : null}
+        {visibleEntries.map((entry) => (
           <li key={entry.url} className="flex items-center gap-2 rounded px-2 py-1 hover:bg-accent/60">
-            <span className="w-28 shrink-0 font-mono text-[10px] text-muted-foreground">{new Date(entry.lastVisitedAt).toLocaleString()}</span>
+            <span className="w-28 shrink-0 font-mono text-[10px] text-muted-foreground">{formatHistoryTimestamp(entry.lastVisitedAt)}</span>
             <button type="button" onClick={() => onOpen(entry.url)} className="min-w-0 flex-1 truncate text-left">
               {entry.title || entry.url}
               <span className="ml-2 font-mono text-[10px] text-muted-foreground">{entry.url}</span>
@@ -512,6 +581,7 @@ function HistoryPage({ onOpen, now }: { onOpen: (url: string) => void; now: () =
             </button>
           </li>
         ))}
+        {bottomSpacerHeight > 0 ? <li aria-hidden="true" style={{ height: bottomSpacerHeight }} /> : null}
         {hasMore ? (
           <li className="py-2 text-center">
             <button type="button" onClick={() => load(entries[entries.length - 1]?.lastVisitedAt)} className="rounded border border-border px-2 py-1 hover:bg-accent">Load more</button>

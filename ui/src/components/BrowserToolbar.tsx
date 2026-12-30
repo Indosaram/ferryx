@@ -211,8 +211,8 @@ export function BrowserToolbar({
   const omniboxListId = `${omniboxId}-history`;
   const moreRowId = `${omniboxId}-more`;
   const extensionsRowId = `${omniboxId}-extensions`;
-  // 0 means "not measured yet" (first paint, jsdom): treated as wide so nothing is hidden blindly.
-  const [toolbarWidth, setToolbarWidth] = useState(0);
+  // False until measured (first paint, jsdom): treated as wide so nothing is hidden blindly.
+  const [compact, setCompact] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [extensionsOpen, setExtensionsOpen] = useState(false);
   const [extensionsStatus, setExtensionsStatus] = useState<ExtensionsStatus>("loading");
@@ -279,14 +279,22 @@ export function BrowserToolbar({
   useLayoutEffect(() => {
     const el = rootRef.current;
     if (!el) return;
-    const measure = () => setToolbarWidth(el.getBoundingClientRect().width);
-    measure();
-    const observer = new ResizeObserver(measure);
+    const applyWidth = (width: number) => {
+      const nextCompact = width > 0 && width < BROWSER_TOOLBAR_COMPACT_WIDTH;
+      setCompact((prev) => (prev === nextCompact ? prev : nextCompact));
+    };
+    applyWidth(el.getBoundingClientRect().width);
+    const observer = new ResizeObserver((entries) => {
+      const entryWidth = entries?.[0]?.contentRect?.width;
+      const width = typeof entryWidth === "number" && Number.isFinite(entryWidth)
+        ? entryWidth
+        : el.getBoundingClientRect().width;
+      applyWidth(width);
+    });
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
   const embeddedInSplitPane = Boolean(paneDragHandle);
-  const compact = toolbarWidth > 0 && toolbarWidth < BROWSER_TOOLBAR_COMPACT_WIDTH;
   const collapseSecondary = compact || embeddedInSplitPane;
   const hasMoreMenu = collapseSecondary || Boolean(extraMoreControls) || Boolean(paneDragHandle?.moreActions);
   const moreRowOpen = hasMoreMenu && moreOpen;

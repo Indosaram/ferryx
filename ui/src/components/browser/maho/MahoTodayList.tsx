@@ -83,21 +83,22 @@ export function MahoTodayList({
   const { setNodeRef, isOver } = useDroppable({ id: mahoDragId({ kind: "section", section: "today" }) });
   const dragIds = useStableTabDragIds(tabs);
 
-  const activate = useCallback(
-    (browserId: string) => {
-      if (onActivateTab) {
-        onActivateTab(browserId);
-        return;
-      }
-      store.touch(browserId);
-    },
-    [onActivateTab, store],
-  );
+  const onActivateTabRef = useRef(onActivateTab);
+  onActivateTabRef.current = onActivateTab;
+  const onSessionClosedRef = useRef(onSessionClosed);
+  onSessionClosedRef.current = onSessionClosed;
 
-  const handleClose = useCallback(
-    (browserId: string) => closeMahoTabFromRow(store, browserId, onSessionClosed),
-    [store, onSessionClosed],
-  );
+  const activate = useCallback((browserId: string) => {
+    if (onActivateTabRef.current) {
+      onActivateTabRef.current(browserId);
+      return;
+    }
+    store.touch(browserId);
+  }, [store]);
+
+  const handleCloseTab = useCallback((browserId: string) => {
+    closeMahoTabFromRow(store, browserId, onSessionClosedRef.current);
+  }, [store]);
 
   return (
     <section
@@ -122,7 +123,7 @@ export function MahoTodayList({
               sectionLabel="Today"
               active={tab.browserId === selectedBrowserId}
               onActivate={activate}
-              onClose={handleClose}
+              onClose={handleCloseTab}
               onOpenBesideTerminal={onOpenBesideTerminal}
               localWorkspaceKeys={localWorkspaceKeys}
               remoteLiveTab={findRemoteLiveTabForTab(tab, remoteLiveTabsByTabId, localMachineId)}

@@ -757,17 +757,38 @@ export function useMahoBrowserShell({
   }, [commandTargetId, commandTargetIsMini, tabUnavailable]);
 
   useEffect(() => {
-    const sync = () => setDomBlocksPageActions(computeDomBlocksPageActions());
+    const sync = () => {
+      const next = computeDomBlocksPageActions();
+      setDomBlocksPageActions((prev) => (prev === next ? prev : next));
+    };
     sync();
     if (!commandBar.open || typeof document === "undefined" || typeof MutationObserver === "undefined") return;
-    const observer = new MutationObserver(sync);
+    let rafId: number | null = null;
+    const observer = new MutationObserver((records) => {
+      const hasRelevantMutation = records.some((record) => {
+        const target = record.target;
+        if (target instanceof Element && target.closest('[data-testid="maho-command-bar"]')) {
+          return false;
+        }
+        return true;
+      });
+      if (!hasRelevantMutation) return;
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        sync();
+      });
+    });
     observer.observe(document.body, {
       childList: true,
       subtree: true,
       attributes: true,
       attributeFilter: ["data-browser-id", "data-maho-library-overlay", "data-testid"],
     });
-    return () => observer.disconnect();
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      observer.disconnect();
+    };
   }, [commandBar.open, computeDomBlocksPageActions]);
 
   const commandPageReady = !tabUnavailable && !domBlocksPageActions;
@@ -811,9 +832,21 @@ export function useMahoBrowserShell({
     };
   }, [commandBar.open, commandTargetId, commandPageReady]);
 
+  const resizeRafRef = useRef<number | null>(null);
+  const pendingWidthRef = useRef<number | null>(null);
+
   const endResize = useCallback(() => {
     if (!dragRef.current) return;
     dragRef.current = null;
+    if (resizeRafRef.current !== null) {
+      cancelAnimationFrame(resizeRafRef.current);
+      resizeRafRef.current = null;
+    }
+    if (pendingWidthRef.current !== null) {
+      widthRef.current = pendingWidthRef.current;
+      setWidth(pendingWidthRef.current);
+      pendingWidthRef.current = null;
+    }
     saveSidebarWidthForMode("browser", widthRef.current);
     document.body.style.cursor = "";
   }, []);
@@ -822,12 +855,27 @@ export function useMahoBrowserShell({
     const handlePointerMove = (event: PointerEvent) => {
       const drag = dragRef.current;
       if (!drag) return;
-      setWidth(clampSidebarWidth(drag.startWidth + event.clientX - drag.startX, RANGE));
+      const nextWidth = clampSidebarWidth(drag.startWidth + event.clientX - drag.startX, RANGE);
+      widthRef.current = nextWidth;
+      pendingWidthRef.current = nextWidth;
+      if (resizeRafRef.current === null) {
+        resizeRafRef.current = requestAnimationFrame(() => {
+          resizeRafRef.current = null;
+          if (pendingWidthRef.current !== null) {
+            setWidth(pendingWidthRef.current);
+            pendingWidthRef.current = null;
+          }
+        });
+      }
     };
     window.addEventListener("pointermove", handlePointerMove);
     window.addEventListener("pointerup", endResize);
     window.addEventListener("pointercancel", endResize);
     return () => {
+      if (resizeRafRef.current !== null) {
+        cancelAnimationFrame(resizeRafRef.current);
+        resizeRafRef.current = null;
+      }
       window.removeEventListener("pointermove", handlePointerMove);
       window.removeEventListener("pointerup", endResize);
       window.removeEventListener("pointercancel", endResize);

@@ -29,8 +29,8 @@ import {
   useBrowserStore,
   type BrowserFolder,
   type BrowserStore,
-  type BrowserSpace,
   type BrowserStoreTab,
+  type BrowserSpace,
 } from "../../../state/browserStore";
 import { MahoBrowserTabRow } from "./MahoBrowserTabRow";
 import { MahoSpaceIdentity } from "./MahoSpaceIdentity";
@@ -379,21 +379,22 @@ export function MahoPinnedSection({
   const { active } = useDndContext();
   const { setNodeRef, isOver } = useDroppable({ id: mahoDragId({ kind: "section", section: "pinned" }) });
 
-  const activate = useCallback(
-    (browserId: string) => {
-      if (onActivateTab) {
-        onActivateTab(browserId);
-        return;
-      }
-      store.touch(browserId);
-    },
-    [onActivateTab, store],
-  );
+  const onActivateTabRef = useRef(onActivateTab);
+  onActivateTabRef.current = onActivateTab;
+  const onSessionClosedRef = useRef(onSessionClosed);
+  onSessionClosedRef.current = onSessionClosed;
 
-  const handleClose = useCallback(
-    (browserId: string) => closeMahoTabFromRow(store, browserId, onSessionClosed),
-    [store, onSessionClosed],
-  );
+  const activate = useCallback((browserId: string) => {
+    if (onActivateTabRef.current) {
+      onActivateTabRef.current(browserId);
+      return;
+    }
+    store.touch(browserId);
+  }, [store]);
+
+  const handleCloseTab = useCallback((browserId: string) => {
+    closeMahoTabFromRow(store, browserId, onSessionClosedRef.current);
+  }, [store]);
 
   const handleToggleCollapsed = useCallback((folderId: string) => {
     setCollapsedFolders((current) => ({ ...current, [folderId]: current[folderId] !== true }));
@@ -461,7 +462,7 @@ export function MahoPinnedSection({
               sectionLabel="Pinned"
               active={tab.browserId === selectedBrowserId}
               onActivate={activate}
-              onClose={handleClose}
+              onClose={handleCloseTab}
               onOpenBesideTerminal={onOpenBesideTerminal}
               localWorkspaceKeys={localWorkspaceKeys}
               remoteLiveTab={findRemoteLiveTabForTab(tab, remoteLiveTabsByTabId, localMachineId)}
@@ -480,7 +481,7 @@ export function MahoPinnedSection({
             onToggleCollapsed={handleToggleCollapsed}
             selectedBrowserId={selectedBrowserId}
             onActivateTab={activate}
-            onCloseTab={handleClose}
+            onCloseTab={handleCloseTab}
             onOpenBesideTerminal={onOpenBesideTerminal}
             localMachineId={localMachineId}
             localWorkspaceKeys={localWorkspaceKeys}
