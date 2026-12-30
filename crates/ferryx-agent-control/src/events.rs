@@ -754,6 +754,9 @@ pub struct AgentEventBus {
     agents: Mutex<HashMap<String, AgentPresence>>,
     /// Panes whose agent started before this daemon did ([`AgentEventBus::note_adopted`]).
     adopted: Mutex<std::collections::HashSet<String>>,
+    /// When each session's agent last reported its own state (bus clock, ms), repeated reports
+    /// of the same state included: a turn that keeps reporting is running.
+    reported: Mutex<HashMap<String, i64>>,
     /// Counts agent arrivals, so each one is told apart from the next in the same pane.
     arrivals: std::sync::atomic::AtomicU64,
     /// Latest structured child result report per session (including 3-way exit classifications).
@@ -1024,6 +1027,7 @@ impl AgentEventBus {
             permissions: Mutex::new(HashMap::new()),
             agents: Mutex::new(HashMap::new()),
             adopted: Mutex::new(std::collections::HashSet::new()),
+            reported: Mutex::new(HashMap::new()),
             arrivals: std::sync::atomic::AtomicU64::new(0),
             child_results: Mutex::new(HashMap::new()),
             child_result_tx,
@@ -1491,6 +1495,11 @@ impl AgentEventBus {
         reading.state == AgentControlState::Working
             && reading.state_since_ms.is_some()
             && self.turn_over.lock().get(&reading.session_id) == reading.state_since_ms.as_ref()
+    }
+
+    /// When `session_id`'s agent last reported its own state, repeated reports included.
+    pub fn provider_reported_ms(&self, session_id: &str) -> Option<i64> {
+        self.reported.lock().get(session_id).copied()
     }
 
     /// The session's current state, without copying its reading.
@@ -2206,6 +2215,9 @@ impl AgentEventBus {
         ack: Option<&Option<String>>,
         expected_episode: Option<&str>,
     ) -> Option<AgentObservation> {
+        if draft.state_source == AgentStateSource::Provider {
+            self.reported.lock().insert(draft.session_id.clone(), now);
+        }
         let observation;
         let changed_stamps;
         {
