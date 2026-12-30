@@ -228,6 +228,113 @@ pub struct DecodedVideoFrame {
     pub color: Nv12ColorInfo,
 }
 
+/// Zero-copy borrowed view over decoded NV12 planes (valid for the callback scope).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv12FrameRef<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub y_stride: usize,
+    pub uv_stride: usize,
+    pub y_plane: &'a [u8],
+    pub uv_plane: &'a [u8],
+    pub timestamp_ms: i64,
+    pub color: Nv12ColorInfo,
+}
+
+impl<'a> Nv12FrameRef<'a> {
+    /// Borrows an existing owned [`DecodedVideoFrame`] without copying.
+    pub fn from_decoded(decoded: &'a DecodedVideoFrame) -> Self {
+        Self {
+            width: decoded.frame.width,
+            height: decoded.frame.height,
+            y_stride: decoded.frame.y_stride,
+            uv_stride: decoded.frame.uv_stride,
+            y_plane: &decoded.frame.y_plane,
+            uv_plane: &decoded.frame.uv_plane,
+            timestamp_ms: decoded.frame.timestamp_ms,
+            color: decoded.color,
+        }
+    }
+
+    /// Copies tightly packed NV12 planes into a newly allocated [`DecodedVideoFrame`].
+    pub fn to_owned_frame(&self) -> DecodedVideoFrame {
+        let mut target = DecodedVideoFrame {
+            frame: Nv12Frame {
+                width: 0,
+                height: 0,
+                y_stride: 0,
+                uv_stride: 0,
+                y_plane: Vec::new(),
+                uv_plane: Vec::new(),
+                timestamp_ms: 0,
+            },
+            color: self.color,
+        };
+        self.copy_into(&mut target);
+        target
+    }
+
+    /// Copies tightly packed NV12 planes into `target`, reusing its existing heap buffers.
+    pub fn copy_into(&self, target: &mut DecodedVideoFrame) {
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let uv_rows = height.div_ceil(2);
+        let y_len = width.saturating_mul(height);
+        let uv_len = width.saturating_mul(uv_rows);
+
+        target.frame.y_plane.clear();
+        if target.frame.y_plane.capacity() < y_len {
+            target
+                .frame
+                .y_plane
+                .reserve(y_len - target.frame.y_plane.capacity());
+        }
+        if self.y_stride == width {
+            target
+                .frame
+                .y_plane
+                .extend_from_slice(&self.y_plane[..y_len]);
+        } else {
+            for row in 0..height {
+                let start = row * self.y_stride;
+                target
+                    .frame
+                    .y_plane
+                    .extend_from_slice(&self.y_plane[start..start + width]);
+            }
+        }
+
+        target.frame.uv_plane.clear();
+        if target.frame.uv_plane.capacity() < uv_len {
+            target
+                .frame
+                .uv_plane
+                .reserve(uv_len - target.frame.uv_plane.capacity());
+        }
+        if self.uv_stride == width {
+            target
+                .frame
+                .uv_plane
+                .extend_from_slice(&self.uv_plane[..uv_len]);
+        } else {
+            for row in 0..uv_rows {
+                let start = row * self.uv_stride;
+                target
+                    .frame
+                    .uv_plane
+                    .extend_from_slice(&self.uv_plane[start..start + width]);
+            }
+        }
+
+        target.frame.width = self.width;
+        target.frame.height = self.height;
+        target.frame.y_stride = width;
+        target.frame.uv_stride = width;
+        target.frame.timestamp_ms = self.timestamp_ms;
+        target.color = self.color;
+    }
+}
+
 #[cfg(feature = "ffmpeg")]
 mod ffmpeg_impl {
     use std::ptr;
@@ -237,7 +344,7 @@ mod ffmpeg_impl {
 
     use super::{
         hevc_parameter_set_blob, parse_length_prefixed_nalus, to_annex_b, ColorMatrix, DecodeError,
-        DecodedVideoFrame, HardwareAcceleration, Nv12ColorInfo, Nv12Frame,
+        DecodedVideoFrame, HardwareAcceleration, Nv12ColorInfo, Nv12Frame, Nv12FrameRef,
     };
 
     pub struct HevcDecoder {
@@ -415,6 +522,23 @@ mod ffmpeg_impl {
                     color,
                 })
             })
+        }
+
+        /// Decodes NV12 frames and invokes `on_frame` with zero-copy borrowed plane slices
+        /// valid for the duration of the callback (avoiding per-frame plane heap allocations).
+        pub fn decode_with_color_ref(
+            &mut self,
+            access_unit: &[u8],
+            timestamp_ms: i64,
+            mut on_frame: impl FnMut(Nv12FrameRef<'_>),
+        ) -> Result<usize, DecodeError> {
+            let frames =
+                self.decode_into(access_unit, timestamp_ms, |source, timestamp, color| {
+                    let frame_ref = borrow_nv12(source, timestamp, color)?;
+                    on_frame(frame_ref);
+                    Ok(())
+                })?;
+            Ok(frames.len())
         }
 
         /// Decode directly into caller-owned packed storage, without plane vectors.
@@ -674,6 +798,44 @@ mod ffmpeg_impl {
             height: frame.height(),
             timestamp_ms,
             buffer,
+        })
+    }
+
+    pub(super) fn borrow_nv12<'a>(
+        frame: &'a frame::Video,
+        timestamp_ms: i64,
+        color: Nv12ColorInfo,
+    ) -> Result<Nv12FrameRef<'a>, DecodeError> {
+        if frame.format() != Pixel::NV12 || frame.planes() < 2 {
+            return Err(DecodeError::UnsupportedFrame);
+        }
+        let width = frame.width() as usize;
+        let height = frame.height() as usize;
+        let y_stride = frame.stride(0);
+        let uv_stride = frame.stride(1);
+        let uv_rows = height.div_ceil(2);
+        let y_len = y_stride
+            .checked_mul(height)
+            .ok_or(DecodeError::UnsupportedFrame)?;
+        let uv_len = uv_stride
+            .checked_mul(uv_rows)
+            .ok_or(DecodeError::UnsupportedFrame)?;
+        if y_stride < width
+            || uv_stride < width
+            || frame.data(0).len() < y_len
+            || frame.data(1).len() < uv_len
+        {
+            return Err(DecodeError::UnsupportedFrame);
+        }
+        Ok(Nv12FrameRef {
+            width: width as u32,
+            height: height as u32,
+            y_stride,
+            uv_stride,
+            y_plane: &frame.data(0)[..y_len],
+            uv_plane: &frame.data(1)[..uv_len],
+            timestamp_ms,
+            color,
         })
     }
 
@@ -946,6 +1108,20 @@ impl HevcDecoder {
                 })
                 .collect()
         })
+    }
+
+    /// Borrowed-slice callback wrapper for non-FFmpeg backends (e.g. iOS VideoToolbox).
+    pub fn decode_with_color_ref(
+        &mut self,
+        access_unit: &[u8],
+        timestamp_ms: i64,
+        mut on_frame: impl FnMut(Nv12FrameRef<'_>),
+    ) -> Result<usize, DecodeError> {
+        let frames = self.decode_with_color(access_unit, timestamp_ms)?;
+        for decoded in &frames {
+            on_frame(Nv12FrameRef::from_decoded(decoded));
+        }
+        Ok(frames.len())
     }
 }
 
@@ -1351,6 +1527,120 @@ mod tests {
         assert_eq!(
             detect_codec(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).unwrap(),
             CodecKind::Mjpeg
+        );
+    }
+
+    #[test]
+    fn nv12_frame_ref_copy_into_reuses_buffers_and_handles_padded_stride_and_odd_dims() {
+        let width = 5usize;
+        let height = 3usize;
+        let y_stride = 8usize;
+        let uv_stride = 10usize;
+        let uv_rows = height.div_ceil(2);
+        let mut y_plane = vec![0xAAu8; y_stride * height];
+        let mut uv_plane = vec![0x55u8; uv_stride * uv_rows];
+        for row in 0..height {
+            for col in 0..width {
+                y_plane[row * y_stride + col] = (row * 10 + col) as u8;
+            }
+        }
+        for row in 0..uv_rows {
+            for col in 0..width {
+                uv_plane[row * uv_stride + col] = (100 + row * 10 + col) as u8;
+            }
+        }
+        let view = Nv12FrameRef {
+            width: width as u32,
+            height: height as u32,
+            y_stride,
+            uv_stride,
+            y_plane: &y_plane,
+            uv_plane: &uv_plane,
+            timestamp_ms: 99,
+            color: Nv12ColorInfo {
+                matrix: ColorMatrix::Bt709,
+                full_range: false,
+            },
+        };
+        let mut owned = view.to_owned_frame();
+        assert_eq!(owned.frame.width, 5);
+        assert_eq!(owned.frame.height, 3);
+        assert_eq!(owned.frame.y_stride, 5);
+        assert_eq!(owned.frame.uv_stride, 5);
+        assert_eq!(owned.frame.timestamp_ms, 99);
+        assert_eq!(owned.color, view.color);
+        for row in 0..height {
+            assert_eq!(
+                &owned.frame.y_plane[row * width..(row + 1) * width],
+                &y_plane[row * y_stride..row * y_stride + width]
+            );
+        }
+        for row in 0..uv_rows {
+            assert_eq!(
+                &owned.frame.uv_plane[row * width..(row + 1) * width],
+                &uv_plane[row * uv_stride..row * uv_stride + width]
+            );
+        }
+        // Reusing the same target must keep the exact same buffer allocations.
+        let y_ptr = owned.frame.y_plane.as_ptr();
+        let uv_ptr = owned.frame.uv_plane.as_ptr();
+        view.copy_into(&mut owned);
+        assert_eq!(owned.frame.y_plane.as_ptr(), y_ptr);
+        assert_eq!(owned.frame.uv_plane.as_ptr(), uv_ptr);
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn decode_with_color_ref_matches_owned_fixture_and_avoids_copy() {
+        let access_unit: Vec<_> = include_str!("../tests/fixtures/black_16x16.hevc.hex")
+            .split_whitespace()
+            .map(|byte| u8::from_str_radix(byte, 16).unwrap())
+            .collect();
+        let mut owned_decoder = HevcDecoder::new_software(&access_unit).unwrap();
+        let expected = owned_decoder.decode_with_color(&access_unit, 77).unwrap();
+        let mut ref_decoder = HevcDecoder::new_software(&access_unit).unwrap();
+        let mut seen = Vec::new();
+        let count = ref_decoder
+            .decode_with_color_ref(&access_unit, 77, |frame_ref| {
+                seen.push(frame_ref.to_owned_frame());
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_nv12_ref_vs_owned_copy() {
+        let (width, height) = (3840usize, 2160usize);
+        let y_plane = vec![120u8; width * height];
+        let uv_plane = vec![128u8; width * (height / 2)];
+        let view = Nv12FrameRef {
+            width: width as u32,
+            height: height as u32,
+            y_stride: width,
+            uv_stride: width,
+            y_plane: &y_plane,
+            uv_plane: &uv_plane,
+            timestamp_ms: 0,
+            color: Nv12ColorInfo::default(),
+        };
+        let iters = 30u32;
+        let t0 = std::time::Instant::now();
+        let mut checksum = 0u64;
+        for _ in 0..iters {
+            let owned = view.to_owned_frame();
+            checksum = checksum.wrapping_add(u64::from(owned.frame.y_plane[0]));
+        }
+        let owned_ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            checksum = checksum.wrapping_add(u64::from(view.y_plane[0]));
+        }
+        let ref_ms = t1.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+        println!(
+            "10WH_BENCH decode_nv12_handoff_4k owned_ms={owned_ms:.4} ref_ms={ref_ms:.4} speedup={:.1}x checksum={checksum}",
+            owned_ms / ref_ms.max(1e-6)
         );
     }
 }
