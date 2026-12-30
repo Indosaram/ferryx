@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS messages (
  ordinal INTEGER NOT NULL, message_id TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL,
  timestamp_ms INTEGER NOT NULL, normalized_text TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS messages_source ON messages(source_id);
+CREATE INDEX IF NOT EXISTS messages_recent ON messages(timestamp_ms);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, content='messages', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2');
 CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
  INSERT INTO messages_fts(rowid,text) VALUES (NEW.rowid,NEW.text); END;
@@ -204,7 +205,7 @@ impl HistoryIndex {
         ferryx_foundation::private_file::private_file(&path).map_err(|_| SearchError::Io)?;
         let conn = Connection::open(&path)?;
         conn.busy_timeout(Duration::from_millis(3000))?;
-        conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
         conn.execute_batch(SCHEMA)?;
         let columns: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('indexed_sources')")?
@@ -351,6 +352,8 @@ impl HistoryIndex {
             candidates.rotate_left(start);
         }
         let mut stopped_at: Option<ScanKey> = None;
+        let mut unchanged_updates: Vec<(i64, String)> = Vec::new();
+        let mut sqlite_cache = readers_sqlite::SqliteCache::default();
         for (key, root, cand) in candidates {
             if self.out_of_time(started) {
                 self.status.scan_complete = false;
@@ -371,20 +374,21 @@ impl HistoryIndex {
             if stat.modified_ms < cutoff {
                 continue;
             }
-            if self.reuse_unchanged(root, &cand, &stat, history)? {
+            if self.reuse_unchanged(root, &cand, &stat, history, &mut unchanged_updates)? {
                 continue;
             }
             #[cfg(test)]
             {
                 self.stats.decoded += 1;
             }
-            let mut decoded = match decode(root.provider, &cand, MAX_BYTES) {
-                Ok(v) => v,
-                Err(_) => {
-                    self.status.scan_complete = false;
-                    continue;
-                }
-            };
+            let mut decoded =
+                match decode_cached(root.provider, &cand, MAX_BYTES, Some(&mut sqlite_cache)) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        self.status.scan_complete = false;
+                        continue;
+                    }
+                };
             if !decoded.warnings.is_empty() {
                 self.status.scan_complete = false;
             }
@@ -409,6 +413,7 @@ impl HistoryIndex {
                 },
             );
         }
+        self.flush_unchanged_updates(&unchanged_updates)?;
         match stopped_at {
             Some(key) => {
                 self.conn.execute(
@@ -435,12 +440,15 @@ impl HistoryIndex {
     }
     /// Refreshes the row of a fully indexed source whose metadata is unchanged without decoding it,
     /// and restores its read handle for a `History` that has not seen it since startup.
+    /// Buffers the `(source_id, tags)` epoch update so the caller flushes all unchanged rows in one
+    /// WAL transaction instead of one fsync per source.
     fn reuse_unchanged(
         &mut self,
         root: &HistoryRoot,
         cand: &Candidate,
         stat: &SourceStat,
         history: &mut History,
+        unchanged_updates: &mut Vec<(i64, String)>,
     ) -> SearchResult<bool> {
         let locator = cand.locator.as_deref().unwrap_or("");
         let row: Option<(i64, String, String, bool)> = self.conn.query_row(
@@ -475,10 +483,7 @@ impl HistoryIndex {
             );
         }
         let tags = serde_json::to_string(&root.tags).map_err(|_| SearchError::Io)?;
-        self.conn.execute(
-            "UPDATE indexed_sources SET scan_epoch=?1,tags=?2 WHERE source_id=?3",
-            params![self.status.scan_epoch, tags, source_id],
-        )?;
+        unchanged_updates.push((source_id, tags));
         if partial {
             self.status.scan_complete = false;
         }
@@ -487,6 +492,23 @@ impl HistoryIndex {
             self.stats.skipped_unchanged += 1;
         }
         Ok(true)
+    }
+    fn flush_unchanged_updates(&mut self, updates: &[(i64, String)]) -> SearchResult<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let epoch = self.status.scan_epoch;
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE indexed_sources SET scan_epoch=?1,tags=?2 WHERE source_id=?3",
+            )?;
+            for (source_id, tags) in updates {
+                stmt.execute(params![epoch, tags, source_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
     fn ingest(
         &mut self,
@@ -511,7 +533,8 @@ impl HistoryIndex {
                 return Ok(());
             }
         }
-        // Mark incomplete until the final chunk commits. A failed write cannot publish half a source.
+        // Single transaction per source: either the source row, all messages, and its final
+        // content_hash commit together or none of them become visible.
         let tx = self.conn.transaction()?;
         if let Some((id, _)) = existing {
             tx.execute("DELETE FROM indexed_sources WHERE source_id=?1", [id])?;
@@ -520,32 +543,28 @@ impl HistoryIndex {
             params![provider, root.account_id, path, locator, modified_ms, decoded.entry.cwd, tags, self.status.scan_epoch,
                 serde_json::to_string(&decoded.entry).map_err(|_| SearchError::Io)?, stat.file_size, stat.stamp, partial])?;
         let source_id = tx.last_insert_rowid();
-        tx.commit()?;
-        for chunk in decoded.messages.chunks(200) {
-            let tx = self.conn.transaction()?;
-            {
-                let mut insert = tx.prepare("INSERT INTO messages(source_id,ordinal,message_id,role,text,timestamp_ms,normalized_text) VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
-                for message in chunk {
-                    let message_id = message.id.clone().unwrap_or_else(|| {
-                        message_identity(root.provider, &decoded.entry.provider_session.id, message)
-                    });
-                    insert.execute(params![
-                        source_id,
-                        message.ordinal as i64,
-                        message_id,
-                        message.role,
-                        message.text,
-                        modified_ms,
-                        normalize(&message.text)
-                    ])?;
-                }
+        {
+            let mut insert = tx.prepare_cached("INSERT INTO messages(source_id,ordinal,message_id,role,text,timestamp_ms,normalized_text) VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
+            for message in &decoded.messages {
+                let message_id = message.id.clone().unwrap_or_else(|| {
+                    message_identity(root.provider, &decoded.entry.provider_session.id, message)
+                });
+                insert.execute(params![
+                    source_id,
+                    message.ordinal as i64,
+                    message_id,
+                    message.role,
+                    message.text,
+                    modified_ms,
+                    normalize(&message.text)
+                ])?;
             }
-            tx.commit()?;
         }
-        self.conn.execute(
+        tx.execute(
             "UPDATE indexed_sources SET content_hash=?1 WHERE source_id=?2",
             params![decoded.hash, source_id],
         )?;
+        tx.commit()?;
         Ok(())
     }
     fn finish_scan(&mut self, cutoff: i64) -> SearchResult<()> {
@@ -561,9 +580,51 @@ impl HistoryIndex {
         )? as u64;
         self.conn
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-        self.status.coverage.cap_reached = self.disk_bytes()? > self.config.max_bytes;
-        while self.disk_bytes()? > self.config.max_bytes {
-            let removed = self.conn.execute("DELETE FROM indexed_sources WHERE source_id=(SELECT source_id FROM indexed_sources WHERE ?1 OR scan_epoch=?2 ORDER BY modified_ms,source_id LIMIT 1)", params![self.status.scan_complete, self.status.scan_epoch])?;
+        let mut disk = self.disk_bytes()?;
+        self.status.coverage.cap_reached = disk > self.config.max_bytes;
+        // Hysteresis target so the next scan does not immediately re-trigger eviction.
+        let target_bytes = self.config.max_bytes.saturating_mul(9) / 10;
+        while disk > self.config.max_bytes {
+            let excess = disk.saturating_sub(target_bytes).max(1);
+            let candidates: Vec<(i64, i64)> = {
+                let mut stmt = self.conn.prepare(
+                    "SELECT source_id, CASE WHEN file_size > 0 THEN file_size ELSE 4096 END
+                       FROM indexed_sources
+                      WHERE ?1 OR scan_epoch=?2
+                      ORDER BY modified_ms ASC, source_id ASC
+                      LIMIT 500",
+                )?;
+                stmt.query_map(
+                    params![self.status.scan_complete, self.status.scan_epoch],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?
+                .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?
+            };
+            if candidates.is_empty() {
+                break;
+            }
+            let mut batch: Vec<i64> = Vec::new();
+            let mut accumulated: u64 = 0;
+            for (source_id, approx_bytes) in candidates {
+                batch.push(source_id);
+                accumulated = accumulated.saturating_add(approx_bytes.max(1) as u64);
+                if accumulated >= excess {
+                    break;
+                }
+            }
+            let removed = {
+                let tx = self.conn.transaction()?;
+                let mut count = 0usize;
+                {
+                    let mut del =
+                        tx.prepare_cached("DELETE FROM indexed_sources WHERE source_id=?1")?;
+                    for id in &batch {
+                        count += del.execute([id])?;
+                    }
+                }
+                tx.commit()?;
+                count
+            };
             if removed == 0 {
                 break;
             }
@@ -571,6 +632,7 @@ impl HistoryIndex {
             self.conn.execute_batch(
                 "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",
             )?;
+            disk = self.disk_bytes()?;
         }
         self.status.coverage.indexed_sources = self.conn.query_row(
             "SELECT count(*) FROM indexed_sources WHERE content_hash<>''",
@@ -658,12 +720,17 @@ impl HistoryIndex {
         } else {
             ""
         };
-        let mut sql = format!("WITH ranked AS MATERIALIZED (SELECT s.entry_json,s.account_id,m.message_id,m.ordinal,m.role,m.text,m.timestamp_ms,m.rowid,{score} AS rank_bucket FROM messages m JOIN indexed_sources s ON s.source_id=m.source_id {join} WHERE s.content_hash<>''");
         let mut values = vec![];
-        if scored {
-            sql.push_str(" AND messages_fts MATCH ?1");
+        let mut sql = if scored {
             values.extend([SqlValue::Text(expression.into()), SqlValue::Text(phrase)]);
-        }
+            format!(
+                "WITH ranked AS MATERIALIZED (SELECT s.entry_json,s.account_id,m.message_id,m.ordinal,m.role,m.text,m.timestamp_ms,m.rowid,{score} AS rank_bucket FROM messages m JOIN indexed_sources s ON s.source_id=m.source_id {join} WHERE s.content_hash<>'' AND messages_fts MATCH ?1"
+            )
+        } else {
+            // Unscored browse skips `WITH ranked AS MATERIALIZED` so SQLite can walk the
+            // `messages_recent(timestamp_ms)` index backward and stop after `LIMIT`.
+            "SELECT s.entry_json,s.account_id,m.message_id,m.ordinal,m.role,m.text,m.timestamp_ms,m.rowid,0 AS rank_bucket FROM messages m JOIN indexed_sources s ON s.source_id=m.source_id WHERE s.content_hash<>''".to_owned()
+        };
         for (column, value) in [
             ("s.provider", query.provider),
             ("s.account_id", query.account_id),
@@ -681,25 +748,41 @@ impl HistoryIndex {
             values.push(SqlValue::Text(tag.clone()));
             sql.push_str(&format!(" AND EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(s.tags) THEN s.tags ELSE '[]' END) WHERE value=?{})", values.len()));
         }
-        sql.push_str(") SELECT * FROM ranked");
-        if let Some((rank, time, rowid)) = cursor {
-            let start = values.len() + 1;
-            values.extend([
-                SqlValue::Integer(rank),
-                SqlValue::Integer(time),
-                SqlValue::Integer(rowid),
-            ]);
+        if scored {
+            sql.push_str(") SELECT * FROM ranked");
+            if let Some((rank, time, rowid)) = cursor {
+                let start = values.len() + 1;
+                values.extend([
+                    SqlValue::Integer(rank),
+                    SqlValue::Integer(time),
+                    SqlValue::Integer(rowid),
+                ]);
+                sql.push_str(&format!(
+                    " WHERE (rank_bucket,timestamp_ms,rowid)<(?{start},?{},?{})",
+                    start + 1,
+                    start + 2
+                ));
+            }
+            values.push(SqlValue::Integer(query.limit.min(100) as i64 + 1));
             sql.push_str(&format!(
-                " WHERE (rank_bucket,timestamp_ms,rowid)<(?{start},?{},?{})",
-                start + 1,
-                start + 2
+                " ORDER BY rank_bucket DESC,timestamp_ms DESC,rowid DESC LIMIT ?{}",
+                values.len()
+            ));
+        } else {
+            if let Some((_rank, time, rowid)) = cursor {
+                let start = values.len() + 1;
+                values.extend([SqlValue::Integer(time), SqlValue::Integer(rowid)]);
+                sql.push_str(&format!(
+                    " AND (m.timestamp_ms,m.rowid)<(?{start},?{})",
+                    start + 1
+                ));
+            }
+            values.push(SqlValue::Integer(query.limit.min(100) as i64 + 1));
+            sql.push_str(&format!(
+                " ORDER BY m.timestamp_ms DESC,m.rowid DESC LIMIT ?{}",
+                values.len()
             ));
         }
-        values.push(SqlValue::Integer(query.limit.min(100) as i64 + 1));
-        sql.push_str(&format!(
-            " ORDER BY rank_bucket DESC,timestamp_ms DESC,rowid DESC LIMIT ?{}",
-            values.len()
-        ));
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(values))?;
         let mut items = vec![];
@@ -1600,5 +1683,122 @@ mod tests {
             "warm p95 exceeded 200 ms: {}",
             samples[28]
         );
+    }
+
+    #[test]
+    fn unscored_browse_uses_recent_index_and_preserves_cursor_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut index = index(dir.path());
+        seed(&mut index, "seed", "user", "default", 1);
+        let tx = index.conn.transaction().unwrap();
+        {
+            let mut insert = tx.prepare("INSERT INTO messages(source_id,ordinal,message_id,role,text,timestamp_ms,normalized_text) VALUES(1,?1,?2,'user',?3,?4,?3)").unwrap();
+            for n in 0..50_000i64 {
+                insert
+                    .execute(params![n, format!("m{n}"), format!("msg {n}"), 1_000 + n])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        let plan: Vec<String> = index
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT s.entry_json,s.account_id,m.message_id,m.ordinal,m.role,m.text,m.timestamp_ms,m.rowid,0 AS rank_bucket FROM messages m JOIN indexed_sources s ON s.source_id=m.source_id WHERE s.content_hash<>'' ORDER BY m.timestamp_ms DESC,m.rowid DESC LIMIT 51",
+            )
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|p| p.contains("messages_recent")),
+            "expected messages_recent index scan, got plan: {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|p| p.contains("TEMP B-TREE FOR ORDER BY")),
+            "unexpected temp B-tree sort in plan: {plan:?}"
+        );
+        let page1 = index.search_indexed(query("")).unwrap();
+        assert!(!page1.items.is_empty());
+        assert_eq!(page1.items[0].timestamp_ms, 50_999);
+        let cursor = page1.next_cursor.as_deref().unwrap();
+        let mut q2 = query("");
+        q2.cursor = Some(cursor);
+        let page2 = index.search_indexed(q2).unwrap();
+        assert!(!page2.items.is_empty());
+        assert!(page2.items[0].timestamp_ms < page1.items.last().unwrap().timestamp_ms);
+    }
+
+    #[test]
+    fn batched_eviction_removes_oldest_sources_and_updates_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = index(dir.path());
+        idx.status.scan_complete = true;
+        idx.status.scan_epoch = 1;
+        for n in 0..20i64 {
+            let sid = n + 1;
+            idx.conn.execute(
+                "INSERT INTO indexed_sources(source_id,provider,account_id,path,locator,content_hash,modified_ms,cwd,tags,scan_epoch,entry_json,file_size,stat_stamp,partial) VALUES(?1,'codex','default',?2,'',?3,?4,'/tmp','[]',1,?5,8192,'v1|',0)",
+                params![sid, format!("/tmp/s{n}.jsonl"), format!("h{n}"), 1_000 + n, serde_json::to_string(&make_entry(CanonicalProvider::Codex, format!("s{n}"), "/tmp".into(), None, None, None)).unwrap()],
+            ).unwrap();
+            idx.conn.execute(
+                "INSERT INTO messages(source_id,ordinal,message_id,role,text,timestamp_ms,normalized_text) VALUES(?1,0,?2,'user',?3,?4,?3)",
+                params![sid, format!("m{n}"), "x".repeat(2_048), 1_000 + n],
+            ).unwrap();
+        }
+        idx.config.max_bytes = 1024;
+        idx.finish_scan(0).unwrap();
+        assert!(idx.status.coverage.cap_reached);
+        assert!(idx.status.coverage.evicted_sources >= 1);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_scope_history_browse_50k() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut index = index(dir.path());
+        seed(&mut index, "seed", "user", "default", 1);
+        let tx = index.conn.transaction().unwrap();
+        {
+            let mut insert = tx.prepare("INSERT INTO messages(source_id,ordinal,message_id,role,text,timestamp_ms,normalized_text) VALUES(1,?1,?2,'user',?3,?4,?3)").unwrap();
+            for n in 0..50_000i64 {
+                insert
+                    .execute(params![n, format!("m{n}"), format!("msg {n}"), 1_000 + n])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        index.search_indexed(query("")).unwrap();
+        let start = Instant::now();
+        for _ in 0..50 {
+            let page = index.search_indexed(query("")).unwrap();
+            assert!(!page.items.is_empty());
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "10WH_BENCH scope_history_browse_50k total_ms={elapsed_ms:.3} per_query_ms={:.4}",
+            elapsed_ms / 50.0
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_scope_history_reuse_unchanged_500() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut index = index(dir.path());
+        index.status.scan_epoch = 2;
+        let updates: Vec<(i64, String)> = (1..=500)
+            .map(|id| {
+                index.conn.execute(
+                    "INSERT INTO indexed_sources(source_id,provider,account_id,path,locator,content_hash,modified_ms,cwd,tags,scan_epoch,entry_json,file_size,stat_stamp,partial) VALUES(?1,'codex','default',?2,'',?3,1000,'/tmp','[]',1,'{}',100,'v1|',0)",
+                    params![id, format!("/tmp/u{id}.jsonl"), format!("h{id}")],
+                ).unwrap();
+                (id, "[]".to_owned())
+            })
+            .collect();
+        let start = Instant::now();
+        index.flush_unchanged_updates(&updates).unwrap();
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!("10WH_BENCH scope_history_reuse_unchanged_500 total_ms={elapsed_ms:.3}");
     }
 }

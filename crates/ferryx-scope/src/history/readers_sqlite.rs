@@ -13,6 +13,24 @@ fn open(root: &Path, path: &Path) -> Result<Connection> {
     .map_err(|_| HistoryError::Io)
 }
 
+/// Per-scan cache of read-only SQLite connections so multi-session stores (`opencode.db`,
+/// `crush.db`) open once and reuse prepared statements across candidates.
+#[derive(Default)]
+pub(super) struct SqliteCache {
+    conns: HashMap<PathBuf, Connection>,
+}
+
+impl SqliteCache {
+    fn open(&mut self, root: &Path, path: &Path) -> Result<&Connection> {
+        guard(root, path)?;
+        if !self.conns.contains_key(path) {
+            let conn = open(root, path)?;
+            self.conns.insert(path.to_path_buf(), conn);
+        }
+        self.conns.get(path).ok_or(HistoryError::Io)
+    }
+}
+
 /// Rows are not bytes on disk, so the fingerprint that `read` and `resume` re-check is taken over
 /// the extracted row text instead of the database file (whose pages churn on every VACUUM).
 fn row_digest(provider: CanonicalProvider, locator: &str, rows: &[String]) -> (usize, String) {
@@ -57,25 +75,32 @@ pub(super) fn opencode_sources(root: &Path, out: &mut Vec<Candidate>, warnings: 
 }
 
 pub(super) fn opencode(cand: &Candidate) -> Result<Decoded> {
-    let session = locator(cand)?;
     let connection = open(&cand.root, &cand.path)?;
+    opencode_with_conn(cand, &connection)
+}
+
+pub(super) fn opencode_cached(cand: &Candidate, cache: &mut SqliteCache) -> Result<Decoded> {
+    let connection = cache.open(&cand.root, &cand.path)?;
+    opencode_with_conn(cand, connection)
+}
+
+fn opencode_with_conn(cand: &Candidate, connection: &Connection) -> Result<Decoded> {
+    let session = locator(cand)?;
     let (id, parent_id, directory, version) = connection
-        .query_row(
-            "SELECT id, parent_id, directory, version FROM session WHERE id = ?1",
-            [session],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            },
-        )
+        .prepare_cached("SELECT id, parent_id, directory, version FROM session WHERE id = ?1")
+        .map_err(|_| HistoryError::Io)?
+        .query_row([session], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })
         .map_err(|_| HistoryError::NotFound)?;
     let (id, cwd) = (checked_id(&id)?, checked_cwd(&directory)?);
     let mut statement = connection
-        .prepare("SELECT m.id, m.data, p.data FROM message m JOIN part p ON p.message_id = m.id WHERE m.session_id = ?1 ORDER BY m.time_created, m.id, p.time_created, p.id")
+        .prepare_cached("SELECT m.id, m.data, p.data FROM message m JOIN part p ON p.message_id = m.id WHERE m.session_id = ?1 ORDER BY m.time_created, m.id, p.time_created, p.id")
         .map_err(|_| HistoryError::Io)?;
     let rows = statement
         .query_map([session], |row| {
@@ -182,23 +207,32 @@ pub(super) fn crush_sources(root: &Path, out: &mut Vec<Candidate>, warnings: &mu
 }
 
 pub(super) fn crush(cand: &Candidate) -> Result<Decoded> {
+    let connection = open(&cand.root, &cand.path)?;
+    crush_with_conn(cand, &connection)
+}
+
+pub(super) fn crush_cached(cand: &Candidate, cache: &mut SqliteCache) -> Result<Decoded> {
+    let connection = cache.open(&cand.root, &cand.path)?;
+    crush_with_conn(cand, connection)
+}
+
+fn crush_with_conn(cand: &Candidate, connection: &Connection) -> Result<Decoded> {
     let session = locator(cand)?;
     let cwd = checked_cwd(
         cand.context
             .as_deref()
             .ok_or(HistoryError::InvalidIdentity)?,
     )?;
-    let connection = open(&cand.root, &cand.path)?;
     let (id, title) = connection
-        .query_row(
-            "SELECT id, title FROM sessions WHERE id = ?1",
-            [session],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
-        )
+        .prepare_cached("SELECT id, title FROM sessions WHERE id = ?1")
+        .map_err(|_| HistoryError::Io)?
+        .query_row([session], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
         .map_err(|_| HistoryError::NotFound)?;
     let id = checked_id(&id)?;
     let mut statement = connection
-        .prepare(
+        .prepare_cached(
             "SELECT id, role, parts FROM messages WHERE session_id = ?1 ORDER BY created_at, rowid",
         )
         .map_err(|_| HistoryError::Io)?;
@@ -535,4 +569,92 @@ pub(super) fn antigravity(cand: &Candidate, budget: usize) -> Result<Decoded> {
         messages,
         warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed_opencode_db(dir: &Path, count: usize) -> PathBuf {
+        let path = dir.join("opencode.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, version TEXT);
+             CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+             CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, time_created INTEGER, data TEXT);
+             CREATE INDEX idx_msg_session ON message(session_id);
+             CREATE INDEX idx_part_msg ON part(message_id);",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        for i in 0..count {
+            let sid = format!("ses_cache_{i:05}");
+            let mid = format!("msg_{i:05}");
+            let pid = format!("prt_{i:05}");
+            tx.execute(
+                "INSERT INTO session VALUES(?1, NULL, '/tmp/proj', '1.0')",
+                [&sid],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO message VALUES(?1, ?2, ?3, '{\"role\":\"user\"}')",
+                rusqlite::params![&mid, &sid, i as i64],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO part VALUES(?1, ?2, ?3, '{\"type\":\"text\",\"text\":\"hello\"}')",
+                rusqlite::params![&pid, &mid, i as i64],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        path
+    }
+
+    #[test]
+    fn opencode_cached_reuses_single_connection_across_500_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed_opencode_db(dir.path(), 500);
+        let root = dir.path().canonicalize().unwrap();
+        let db = root.join("opencode.db");
+        let mut cache = SqliteCache::default();
+        for i in 0..500 {
+            let cand = Candidate {
+                root: root.clone(),
+                path: db.clone(),
+                locator: Some(format!("ses_cache_{i:05}")),
+                context: None,
+            };
+            let decoded = opencode_cached(&cand, &mut cache).unwrap();
+            assert_eq!(decoded.messages.len(), 1);
+        }
+        assert_eq!(cache.conns.len(), 1, "expected exactly 1 cached connection");
+        let _ = path;
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_opencode_reader_500_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let _ = seed_opencode_db(dir.path(), 500);
+        let root = dir.path().canonicalize().unwrap();
+        let db = root.join("opencode.db");
+        let mut cache = SqliteCache::default();
+        let start = std::time::Instant::now();
+        for i in 0..500 {
+            let cand = Candidate {
+                root: root.clone(),
+                path: db.clone(),
+                locator: Some(format!("ses_cache_{i:05}")),
+                context: None,
+            };
+            let decoded = opencode_cached(&cand, &mut cache).unwrap();
+            assert_eq!(decoded.messages.len(), 1);
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "10WH_BENCH opencode_reader_500_sessions total_ms={elapsed_ms:.3} conns={}",
+            cache.conns.len()
+        );
+    }
 }
