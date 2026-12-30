@@ -1,9 +1,13 @@
 pub use ferryx_daemon_client::agent_transcript::is_valid_session_id;
+use parking_lot::Mutex;
 use serde::Deserialize;
-use std::collections::VecDeque;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
+use std::fs::{File, Metadata};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::UNIX_EPOCH;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -232,13 +236,884 @@ struct ContentPart {
     arguments: Option<serde_json::Value>,
 }
 
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct CountOnlyEnvelope<'a> {
+    #[serde(rename = "type", borrow)]
+    record_type: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    id: Option<Cow<'a, str>>,
+    display: Option<bool>,
+    #[serde(borrow)]
+    message: Option<CountOnlyMessage<'a>>,
+    #[serde(default, borrow)]
+    timestamp: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct CountOnlyMessage<'a> {
+    #[serde(borrow)]
+    role: Option<Cow<'a, str>>,
+    #[serde(default)]
+    content: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "toolName", borrow)]
+    tool_name: Option<Cow<'a, str>>,
+    #[serde(rename = "toolCallId", borrow)]
+    tool_call_id: Option<Cow<'a, str>>,
+    #[serde(rename = "isError")]
+    is_error: Option<bool>,
+}
+
+const TRANSCRIPT_CACHE_CAPACITY: usize = 32;
+const DEFAULT_CACHE_WINDOW: usize = 256;
+const REVERSE_TAIL_THRESHOLD_BYTES: u64 = 128 * 1024;
+const REVERSE_TAIL_CHUNK_BYTES: usize = 64 * 1024;
+const TAIL_FINGERPRINT_LEN: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: Option<(u64, u32)>,
+}
+
+fn file_identity(meta: &Metadata) -> FileIdentity {
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0u64, 0u64);
+
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()));
+
+    FileIdentity {
+        dev,
+        ino,
+        len: meta.len(),
+        mtime,
+    }
+}
+
+struct CachedTranscript {
+    identity: FileIdentity,
+    /// Byte offset right after the last `\n`-terminated line represented by `stable_*`.
+    stable_offset: u64,
+    /// Up to 64 bytes ending at `stable_offset` to detect in-place rewrites on append.
+    stable_fingerprint: Vec<u8>,
+    stable_ordinal: usize,
+    stable_malformed: usize,
+    /// Tail window at `stable_offset` (which equals the full-file window whenever
+    /// `trailing_snapshot` is `None`).
+    stable_window: VecDeque<ConversationMessage>,
+    /// Present only when the file does not end with `\n`: holds `(full_window, full_malformed)`.
+    trailing_snapshot: Option<(VecDeque<ConversationMessage>, usize)>,
+    window_capacity: usize,
+    has_all_messages: bool,
+    stopped_on_utf8_error: bool,
+    last_used: u64,
+}
+
+impl CachedTranscript {
+    fn full_window(&self) -> &VecDeque<ConversationMessage> {
+        match &self.trailing_snapshot {
+            Some((window, _)) => window,
+            None => &self.stable_window,
+        }
+    }
+
+    fn total_malformed(&self) -> usize {
+        match &self.trailing_snapshot {
+            Some((_, malformed)) => *malformed,
+            None => self.stable_malformed,
+        }
+    }
+
+    fn can_incremental_append(&self, next: &FileIdentity) -> bool {
+        if self.stopped_on_utf8_error || self.window_capacity == 0 {
+            return false;
+        }
+        if self.identity.dev != next.dev || self.identity.ino != next.ino {
+            return false;
+        }
+        if next.len <= self.identity.len || next.len < self.stable_offset {
+            return false;
+        }
+        match (self.identity.mtime, next.mtime) {
+            (Some(prev), Some(curr)) => curr >= prev,
+            _ => true,
+        }
+    }
+}
+
+#[derive(Default)]
+struct TranscriptCache {
+    entries: HashMap<PathBuf, CachedTranscript>,
+    seq: u64,
+}
+
+impl TranscriptCache {
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
+    }
+
+    fn insert(&mut self, path: PathBuf, mut entry: CachedTranscript) {
+        let seq = self.next_seq();
+        entry.last_used = seq;
+        if !self.entries.contains_key(&path) && self.entries.len() >= TRANSCRIPT_CACHE_CAPACITY {
+            if let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, cached)| cached.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&evict_key);
+            }
+        }
+        self.entries.insert(path, entry);
+    }
+}
+
+fn transcript_cache() -> &'static Mutex<TranscriptCache> {
+    static CACHE: OnceLock<Mutex<TranscriptCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(TranscriptCache::default()))
+}
+
+struct IncrementalBase {
+    stable_offset: u64,
+    stable_fingerprint: Vec<u8>,
+    stable_ordinal: usize,
+    stable_malformed: usize,
+    stable_window: VecDeque<ConversationMessage>,
+    window_capacity: usize,
+    has_all_messages: bool,
+}
+
+enum LineParseOutcome {
+    EmptyOrIgnored,
+    Malformed,
+    Message(ConversationMessage),
+}
+
+enum CountLineOutcome {
+    EmptyOrIgnored,
+    Malformed,
+    Message,
+}
+
+fn classify_line_fast(trimmed: &str) -> CountLineOutcome {
+    if trimmed.is_empty() {
+        return CountLineOutcome::EmptyOrIgnored;
+    }
+    let record: CountOnlyEnvelope<'_> = match serde_json::from_str(trimmed) {
+        Ok(r) => r,
+        Err(_) => return CountLineOutcome::Malformed,
+    };
+    if record.display == Some(false) {
+        return CountLineOutcome::EmptyOrIgnored;
+    }
+    if record.record_type.as_deref() != Some("message") {
+        return CountLineOutcome::EmptyOrIgnored;
+    }
+    if record.message.is_none() {
+        return CountLineOutcome::EmptyOrIgnored;
+    }
+    CountLineOutcome::Message
+}
+
+fn parse_message_line(trimmed: &str, ordinal: usize) -> LineParseOutcome {
+    if trimmed.is_empty() {
+        return LineParseOutcome::EmptyOrIgnored;
+    }
+
+    let record: RecordEnvelope = match serde_json::from_str(trimmed) {
+        Ok(r) => r,
+        Err(_) => return LineParseOutcome::Malformed,
+    };
+
+    if record.display == Some(false) {
+        return LineParseOutcome::EmptyOrIgnored;
+    }
+
+    if record.record_type.as_deref() != Some("message") {
+        return LineParseOutcome::EmptyOrIgnored;
+    }
+
+    let Some(body) = record.message else {
+        return LineParseOutcome::EmptyOrIgnored;
+    };
+
+    let role = body.role.unwrap_or_else(|| "user".to_string());
+    let mut text = String::new();
+    let mut thinking = String::new();
+    let mut tool_calls: Vec<ToolCallSummary> = Vec::new();
+
+    if let Some(content) = body.content {
+        match content {
+            serde_json::Value::String(s) => text.push_str(&s),
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    if let Ok(part) = serde_json::from_value::<ContentPart>(item) {
+                        match part.part_type.as_deref() {
+                            Some("text") => {
+                                if let Some(t) = part.text {
+                                    text.push_str(&t);
+                                }
+                            }
+                            Some("thinking") => {
+                                if let Some(t) = part.thinking.or(part.text) {
+                                    if !t.trim().is_empty() {
+                                        if !thinking.is_empty() {
+                                            thinking.push_str("\n\n");
+                                        }
+                                        thinking.push_str(&t);
+                                    }
+                                }
+                            }
+                            Some("toolCall") => {
+                                let arguments = part.arguments.unwrap_or(serde_json::Value::Null);
+                                tool_calls.push(ToolCallSummary {
+                                    id: part.id,
+                                    name: part.name.unwrap_or_else(|| "tool".to_string()),
+                                    summary: tool_call_summary(&arguments),
+                                    input: tool_call_input(&arguments),
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let is_tool_result = role == "toolResult";
+    if is_tool_result && text.is_empty() {
+        let tool = body.tool_name.as_deref().unwrap_or("tool");
+        text = format!("← {tool} result");
+    }
+    let tool_name = if is_tool_result { body.tool_name } else { None };
+
+    LineParseOutcome::Message(ConversationMessage {
+        ordinal,
+        role,
+        text,
+        id: record.id,
+        timestamp: record.timestamp,
+        thinking: (!thinking.is_empty()).then_some(thinking),
+        tool_calls,
+        tool_call_id: if is_tool_result {
+            body.tool_call_id
+        } else {
+            None
+        },
+        tool_name,
+        is_error: if is_tool_result { body.is_error } else { None },
+    })
+}
+
+fn slice_tail(window: &VecDeque<ConversationMessage>, limit: usize) -> Vec<ConversationMessage> {
+    if limit == 0 || window.is_empty() {
+        return Vec::new();
+    }
+    let skip = window.len().saturating_sub(limit);
+    window.iter().skip(skip).cloned().collect()
+}
+
+fn read_tail_fingerprint(file: &mut File, end_offset: u64) -> std::io::Result<Vec<u8>> {
+    if end_offset == 0 {
+        return Ok(Vec::new());
+    }
+    let len = (end_offset as usize).min(TAIL_FINGERPRINT_LEN);
+    file.seek(SeekFrom::Start(end_offset - len as u64))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn parse_forward_for_cache(
+    file: &mut File,
+    identity: FileIdentity,
+    start_offset: u64,
+    mut current_ordinal: usize,
+    mut malformed_lines: usize,
+    mut window: VecDeque<ConversationMessage>,
+    window_capacity: usize,
+    mut has_all_messages: bool,
+) -> std::io::Result<CachedTranscript> {
+    file.seek(SeekFrom::Start(start_offset))?;
+    let mut reader = BufReader::with_capacity(REVERSE_TAIL_CHUNK_BYTES, &*file);
+    let mut offset = start_offset;
+    let mut stable_offset = start_offset;
+    let mut stable_ordinal = current_ordinal;
+    let mut stable_malformed = malformed_lines;
+    let mut trailing_snapshot: Option<(VecDeque<ConversationMessage>, usize)> = None;
+    let mut stopped_on_utf8_error = false;
+    let mut raw_line = Vec::with_capacity(4096);
+
+    loop {
+        raw_line.clear();
+        let bytes_read = reader.read_until(b'\n', &mut raw_line)?;
+        if bytes_read == 0 {
+            break;
+        }
+        let ends_with_nl = raw_line.last() == Some(&b'\n');
+        let Ok(line_str) = std::str::from_utf8(&raw_line) else {
+            if ends_with_nl {
+                malformed_lines += 1;
+                stable_malformed = malformed_lines;
+                stable_offset = offset + bytes_read as u64;
+            } else {
+                let mut full_window = window.clone();
+                full_window.shrink_to_fit();
+                trailing_snapshot = Some((full_window, malformed_lines + 1));
+            }
+            stopped_on_utf8_error = true;
+            break;
+        };
+
+        let trimmed = line_str.trim();
+        if ends_with_nl {
+            match parse_message_line(trimmed, current_ordinal) {
+                LineParseOutcome::EmptyOrIgnored => {}
+                LineParseOutcome::Malformed => {
+                    malformed_lines += 1;
+                }
+                LineParseOutcome::Message(msg) => {
+                    current_ordinal += 1;
+                    if window_capacity > 0 {
+                        if window.len() == window_capacity {
+                            window.pop_front();
+                            has_all_messages = false;
+                        }
+                        window.push_back(msg);
+                    } else {
+                        has_all_messages = false;
+                    }
+                }
+            }
+            offset += bytes_read as u64;
+            stable_offset = offset;
+            stable_ordinal = current_ordinal;
+            stable_malformed = malformed_lines;
+        } else {
+            // Trailing line without '\n': keep `window`/`stable_*` at `stable_offset` and store
+            // the full-file result in `trailing_snapshot` so future appends re-parse this line.
+            let mut full_window = window.clone();
+            let mut full_malformed = malformed_lines;
+            match parse_message_line(trimmed, current_ordinal) {
+                LineParseOutcome::EmptyOrIgnored => {}
+                LineParseOutcome::Malformed => {
+                    full_malformed += 1;
+                }
+                LineParseOutcome::Message(msg) => {
+                    if window_capacity > 0 {
+                        if full_window.len() == window_capacity {
+                            full_window.pop_front();
+                            has_all_messages = false;
+                        }
+                        full_window.push_back(msg);
+                    } else {
+                        has_all_messages = false;
+                    }
+                }
+            }
+            trailing_snapshot = Some((full_window, full_malformed));
+            break;
+        }
+    }
+
+    let stable_fingerprint = read_tail_fingerprint(file, stable_offset)?;
+    Ok(CachedTranscript {
+        identity,
+        stable_offset,
+        stable_fingerprint,
+        stable_ordinal,
+        stable_malformed,
+        stable_window: window,
+        trailing_snapshot,
+        window_capacity,
+        has_all_messages,
+        stopped_on_utf8_error,
+        last_used: 0,
+    })
+}
+
+enum ReverseTailResult {
+    /// Complete or tail reverse scan succeeded cleanly.
+    Parsed {
+        tail_start_offset: u64,
+        messages_rev: Vec<ConversationMessage>,
+        tail_malformed: usize,
+        ends_with_nl: bool,
+        last_line_start: u64,
+    },
+    /// Encountered invalid UTF-8 while reverse scanning; fall back to exact forward scan.
+    Utf8Error,
+}
+
+fn scan_reverse_tail(
+    file: &mut File,
+    file_len: u64,
+    store_limit: usize,
+) -> std::io::Result<ReverseTailResult> {
+    let mut end = file_len;
+    let mut carry: Vec<u8> = Vec::new();
+    let mut messages_rev: Vec<ConversationMessage> = Vec::with_capacity(store_limit.min(1024));
+    let mut tail_malformed = 0usize;
+    let mut tail_start_offset = file_len;
+    let mut ends_with_nl = true;
+    let mut last_line_start = file_len;
+    let mut checked_eof = false;
+
+    while end > 0 {
+        let start = end.saturating_sub(REVERSE_TAIL_CHUNK_BYTES as u64);
+        let chunk_len = (end - start) as usize;
+        file.seek(SeekFrom::Start(start))?;
+        let mut buf = vec![0u8; chunk_len + carry.len()];
+        file.read_exact(&mut buf[..chunk_len])?;
+        if !carry.is_empty() {
+            buf[chunk_len..].copy_from_slice(&carry);
+            carry.clear();
+        }
+        if !checked_eof {
+            checked_eof = true;
+            ends_with_nl = buf.last() == Some(&b'\n');
+        }
+
+        let (region_start_idx, region_file_offset) = if start > 0 {
+            if let Some(first_nl) = buf.iter().position(|&b| b == b'\n') {
+                carry.extend_from_slice(&buf[..first_nl]);
+                (first_nl + 1, start + (first_nl + 1) as u64)
+            } else {
+                carry = buf;
+                end = start;
+                continue;
+            }
+        } else {
+            (0, 0)
+        };
+
+        let region = &buf[region_start_idx..];
+        let mut cursor = region.len();
+        while cursor > 0 {
+            // Skip a single trailing '\n' at the end of a line slice.
+            let line_end = if region[cursor - 1] == b'\n' {
+                cursor - 1
+            } else {
+                cursor
+            };
+            let line_start = region[..line_end]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |pos| pos + 1);
+            let line_bytes = &region[line_start..line_end];
+            let line_file_offset = region_file_offset + line_start as u64;
+
+            if last_line_start == file_len && !ends_with_nl {
+                last_line_start = line_file_offset;
+            }
+
+            let Ok(line_str) = std::str::from_utf8(line_bytes) else {
+                return Ok(ReverseTailResult::Utf8Error);
+            };
+            match parse_message_line(line_str.trim(), 0) {
+                LineParseOutcome::EmptyOrIgnored => {}
+                LineParseOutcome::Malformed => {
+                    tail_malformed += 1;
+                }
+                LineParseOutcome::Message(msg) => {
+                    messages_rev.push(msg);
+                }
+            }
+            tail_start_offset = line_file_offset;
+            if messages_rev.len() >= store_limit {
+                return Ok(ReverseTailResult::Parsed {
+                    tail_start_offset,
+                    messages_rev,
+                    tail_malformed,
+                    ends_with_nl,
+                    last_line_start,
+                });
+            }
+            cursor = line_start;
+        }
+        end = start;
+    }
+
+    if !carry.is_empty() {
+        let Ok(line_str) = std::str::from_utf8(&carry) else {
+            return Ok(ReverseTailResult::Utf8Error);
+        };
+        if last_line_start == file_len && !ends_with_nl {
+            last_line_start = 0;
+        }
+        match parse_message_line(line_str.trim(), 0) {
+            LineParseOutcome::EmptyOrIgnored => {}
+            LineParseOutcome::Malformed => {
+                tail_malformed += 1;
+            }
+            LineParseOutcome::Message(msg) => {
+                messages_rev.push(msg);
+            }
+        }
+        tail_start_offset = 0;
+    }
+
+    Ok(ReverseTailResult::Parsed {
+        tail_start_offset,
+        messages_rev,
+        tail_malformed,
+        ends_with_nl,
+        last_line_start,
+    })
+}
+
+/// Counts valid message ordinals and malformed lines in `0..end_offset` with zero-allocation
+/// JSON deserialization (`CountOnlyEnvelope`). Returns `None` if an invalid UTF-8 byte is
+/// encountered (caller falls back to exact forward `parse_forward_for_cache`).
+fn count_prefix_ordinals(
+    file: &mut File,
+    end_offset: u64,
+) -> std::io::Result<Option<(usize, usize)>> {
+    if end_offset == 0 {
+        return Ok(Some((0, 0)));
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::with_capacity(REVERSE_TAIL_CHUNK_BYTES, (&*file).take(end_offset));
+    let mut ordinals = 0usize;
+    let mut malformed = 0usize;
+    let mut raw_line = Vec::with_capacity(4096);
+
+    loop {
+        raw_line.clear();
+        let bytes_read = reader.read_until(b'\n', &mut raw_line)?;
+        if bytes_read == 0 {
+            break;
+        }
+        let Ok(line_str) = std::str::from_utf8(&raw_line) else {
+            return Ok(None);
+        };
+        match classify_line_fast(line_str.trim()) {
+            CountLineOutcome::EmptyOrIgnored => {}
+            CountLineOutcome::Malformed => malformed += 1,
+            CountLineOutcome::Message => ordinals += 1,
+        }
+    }
+    Ok(Some((ordinals, malformed)))
+}
+
+fn read_cold_reverse_tail(
+    file: &mut File,
+    identity: FileIdentity,
+    limit: usize,
+) -> std::io::Result<CachedTranscript> {
+    let store_limit = limit.max(DEFAULT_CACHE_WINDOW);
+    let parsed = match scan_reverse_tail(file, identity.len, store_limit)? {
+        ReverseTailResult::Parsed {
+            tail_start_offset,
+            messages_rev,
+            tail_malformed,
+            ends_with_nl,
+            last_line_start,
+        } => (
+            tail_start_offset,
+            messages_rev,
+            tail_malformed,
+            ends_with_nl,
+            last_line_start,
+        ),
+        ReverseTailResult::Utf8Error => {
+            return parse_forward_for_cache(
+                file,
+                identity,
+                0,
+                0,
+                0,
+                VecDeque::with_capacity(store_limit.min(1024)),
+                store_limit,
+                true,
+            );
+        }
+    };
+    let (tail_start_offset, mut messages_rev, tail_malformed, ends_with_nl, last_line_start) =
+        parsed;
+
+    let Some((prefix_ordinals, prefix_malformed)) = count_prefix_ordinals(file, tail_start_offset)?
+    else {
+        return parse_forward_for_cache(
+            file,
+            identity,
+            0,
+            0,
+            0,
+            VecDeque::with_capacity(store_limit.min(1024)),
+            store_limit,
+            true,
+        );
+    };
+
+    messages_rev.reverse();
+    for (idx, msg) in messages_rev.iter_mut().enumerate() {
+        msg.ordinal = prefix_ordinals + idx;
+    }
+    let total_ordinals = prefix_ordinals + messages_rev.len();
+    let total_malformed = prefix_malformed + tail_malformed;
+    let has_all_messages = prefix_ordinals == 0;
+    let window = VecDeque::from(messages_rev);
+
+    if ends_with_nl {
+        let stable_offset = identity.len;
+        let stable_fingerprint = read_tail_fingerprint(file, stable_offset)?;
+        Ok(CachedTranscript {
+            identity,
+            stable_offset,
+            stable_fingerprint,
+            stable_ordinal: total_ordinals,
+            stable_malformed: total_malformed,
+            stable_window: window,
+            trailing_snapshot: None,
+            window_capacity: store_limit,
+            has_all_messages,
+            stopped_on_utf8_error: false,
+            last_used: 0,
+        })
+    } else {
+        // File has an unterminated trailing line. Re-derive the stable snapshot by parsing
+        // only from `tail_start_offset` (at most a few KiB) so incremental appends work cleanly.
+        let mut stable_window = window.clone();
+        let mut stable_ordinal = total_ordinals;
+        let mut stable_malformed = total_malformed;
+        if last_line_start < identity.len {
+            file.seek(SeekFrom::Start(last_line_start))?;
+            let mut trailing = Vec::new();
+            file.read_to_end(&mut trailing)?;
+            if let Ok(trailing_str) = std::str::from_utf8(&trailing) {
+                match classify_line_fast(trailing_str.trim()) {
+                    CountLineOutcome::EmptyOrIgnored => {}
+                    CountLineOutcome::Malformed => {
+                        stable_malformed = stable_malformed.saturating_sub(1);
+                    }
+                    CountLineOutcome::Message => {
+                        stable_ordinal = stable_ordinal.saturating_sub(1);
+                        stable_window.pop_back();
+                    }
+                }
+            }
+        }
+        let stable_fingerprint = read_tail_fingerprint(file, last_line_start)?;
+        Ok(CachedTranscript {
+            identity,
+            stable_offset: last_line_start,
+            stable_fingerprint,
+            stable_ordinal,
+            stable_malformed,
+            stable_window,
+            trailing_snapshot: Some((window, total_malformed)),
+            window_capacity: store_limit,
+            has_all_messages,
+            stopped_on_utf8_error: false,
+            last_used: 0,
+        })
+    }
+}
+
+fn parse_conversation_before<R: BufRead>(
+    mut reader: R,
+    limit: usize,
+    cursor: usize,
+) -> (Vec<ConversationMessage>, usize) {
+    let mut window: VecDeque<ConversationMessage> = VecDeque::with_capacity(limit.min(1024));
+    let mut malformed_lines = 0usize;
+    let mut current_ordinal = 0usize;
+    let keep_from = cursor.saturating_sub(limit);
+    let mut raw_line = Vec::with_capacity(4096);
+
+    loop {
+        if current_ordinal >= cursor {
+            break;
+        }
+        raw_line.clear();
+        match reader.read_until(b'\n', &mut raw_line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => {
+                malformed_lines += 1;
+                break;
+            }
+        }
+        let Ok(line_str) = std::str::from_utf8(&raw_line) else {
+            malformed_lines += 1;
+            break;
+        };
+        let trimmed = line_str.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if limit == 0 || current_ordinal < keep_from {
+            match classify_line_fast(trimmed) {
+                CountLineOutcome::EmptyOrIgnored => {}
+                CountLineOutcome::Malformed => malformed_lines += 1,
+                CountLineOutcome::Message => current_ordinal += 1,
+            }
+            continue;
+        }
+        match parse_message_line(trimmed, current_ordinal) {
+            LineParseOutcome::EmptyOrIgnored => {}
+            LineParseOutcome::Malformed => malformed_lines += 1,
+            LineParseOutcome::Message(msg) => {
+                current_ordinal += 1;
+                if window.len() == limit {
+                    window.pop_front();
+                }
+                window.push_back(msg);
+            }
+        }
+    }
+
+    (Vec::from(window), malformed_lines)
+}
+
 pub fn read_conversation(
     path: &Path,
     limit: usize,
     before: Option<usize>,
 ) -> Result<(Vec<ConversationMessage>, usize), String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    Ok(parse_conversation(BufReader::new(file), limit, before))
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let identity = file_identity(&meta);
+
+    let incremental_base = {
+        let mut cache = transcript_cache().lock();
+        let next_seq = cache.next_seq();
+        if let Some(cached) = cache.entries.get_mut(path) {
+            if cached.identity == identity {
+                match before {
+                    None if cached.has_all_messages || limit <= cached.window_capacity => {
+                        cached.last_used = next_seq;
+                        let out = (
+                            slice_tail(cached.full_window(), limit),
+                            cached.total_malformed(),
+                        );
+                        return Ok(out);
+                    }
+                    Some(cursor) if cached.total_malformed() == 0 => {
+                        let window = cached.full_window();
+                        let keep_from = cursor.saturating_sub(limit);
+                        let covers_page = cached.has_all_messages
+                            || window
+                                .front()
+                                .is_some_and(|first| keep_from >= first.ordinal);
+                        if covers_page {
+                            cached.last_used = next_seq;
+                            let page: Vec<ConversationMessage> = if limit == 0 {
+                                Vec::new()
+                            } else {
+                                window
+                                    .iter()
+                                    .filter(|m| m.ordinal >= keep_from && m.ordinal < cursor)
+                                    .cloned()
+                                    .collect()
+                            };
+                            return Ok((page, 0));
+                        }
+                    }
+                    _ => {}
+                }
+            } else if before.is_none()
+                && cached.can_incremental_append(&identity)
+                && (cached.has_all_messages || limit <= cached.window_capacity)
+            {
+                Some(IncrementalBase {
+                    stable_offset: cached.stable_offset,
+                    stable_fingerprint: cached.stable_fingerprint.clone(),
+                    stable_ordinal: cached.stable_ordinal,
+                    stable_malformed: cached.stable_malformed,
+                    stable_window: cached.stable_window.clone(),
+                    window_capacity: cached.window_capacity,
+                    has_all_messages: cached.has_all_messages,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let opened_meta = file.metadata().map_err(|e| e.to_string())?;
+    let opened_identity = file_identity(&opened_meta);
+
+    if let Some(cursor) = before {
+        let reader = BufReader::with_capacity(REVERSE_TAIL_CHUNK_BYTES, file);
+        return Ok(parse_conversation_before(reader, limit, cursor));
+    }
+
+    if let Some(base) = incremental_base {
+        if opened_identity == identity {
+            let fp_matches = read_tail_fingerprint(&mut file, base.stable_offset)
+                .map(|fp| fp == base.stable_fingerprint)
+                .unwrap_or(false);
+            if fp_matches {
+                let updated = parse_forward_for_cache(
+                    &mut file,
+                    opened_identity,
+                    base.stable_offset,
+                    base.stable_ordinal,
+                    base.stable_malformed,
+                    base.stable_window,
+                    base.window_capacity,
+                    base.has_all_messages,
+                )
+                .map_err(|e| e.to_string())?;
+                let result = (
+                    slice_tail(updated.full_window(), limit),
+                    updated.total_malformed(),
+                );
+                transcript_cache()
+                    .lock()
+                    .insert(path.to_path_buf(), updated);
+                return Ok(result);
+            }
+        }
+    }
+
+    let cached = if limit > 0 && opened_identity.len > REVERSE_TAIL_THRESHOLD_BYTES {
+        read_cold_reverse_tail(&mut file, opened_identity, limit)
+    } else {
+        let store_limit = if limit == 0 {
+            0
+        } else {
+            limit.max(DEFAULT_CACHE_WINDOW)
+        };
+        parse_forward_for_cache(
+            &mut file,
+            opened_identity,
+            0,
+            0,
+            0,
+            VecDeque::with_capacity(store_limit.min(1024)),
+            store_limit,
+            true,
+        )
+    }
+    .map_err(|e| e.to_string())?;
+
+    let result = (
+        slice_tail(cached.full_window(), limit),
+        cached.total_malformed(),
+    );
+    transcript_cache().lock().insert(path.to_path_buf(), cached);
+    Ok(result)
 }
 
 /// Same filtering and windowing as [`read_conversation`], over bytes already in memory.
@@ -279,106 +1154,25 @@ fn parse_conversation<R: BufRead>(
         if trimmed.is_empty() {
             continue;
         }
-
-        let record: RecordEnvelope = match serde_json::from_str(trimmed) {
-            Ok(r) => r,
-            Err(_) => {
-                malformed_lines += 1;
-                continue;
-            }
-        };
-
-        if record.display == Some(false) {
-            continue;
-        }
-
-        if record.record_type.as_deref() != Some("message") {
-            continue;
-        }
-
-        let Some(body) = record.message else {
-            continue;
-        };
-
-        let ordinal = current_ordinal;
-        current_ordinal += 1;
-
         if limit == 0 {
+            match classify_line_fast(trimmed) {
+                CountLineOutcome::EmptyOrIgnored => {}
+                CountLineOutcome::Malformed => malformed_lines += 1,
+                CountLineOutcome::Message => current_ordinal += 1,
+            }
             continue;
         }
-
-        let role = body.role.unwrap_or_else(|| "user".to_string());
-        let mut text = String::new();
-        let mut thinking = String::new();
-        let mut tool_calls: Vec<ToolCallSummary> = Vec::new();
-
-        if let Some(content) = body.content {
-            match content {
-                serde_json::Value::String(s) => text.push_str(&s),
-                serde_json::Value::Array(arr) => {
-                    for item in arr {
-                        if let Ok(part) = serde_json::from_value::<ContentPart>(item) {
-                            match part.part_type.as_deref() {
-                                Some("text") => {
-                                    if let Some(t) = part.text {
-                                        text.push_str(&t);
-                                    }
-                                }
-                                Some("thinking") => {
-                                    if let Some(t) = part.thinking.or(part.text) {
-                                        if !t.trim().is_empty() {
-                                            if !thinking.is_empty() {
-                                                thinking.push_str("\n\n");
-                                            }
-                                            thinking.push_str(&t);
-                                        }
-                                    }
-                                }
-                                Some("toolCall") => {
-                                    let arguments =
-                                        part.arguments.unwrap_or(serde_json::Value::Null);
-                                    tool_calls.push(ToolCallSummary {
-                                        id: part.id,
-                                        name: part.name.unwrap_or_else(|| "tool".to_string()),
-                                        summary: tool_call_summary(&arguments),
-                                        input: tool_call_input(&arguments),
-                                    });
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
+        match parse_message_line(trimmed, current_ordinal) {
+            LineParseOutcome::EmptyOrIgnored => {}
+            LineParseOutcome::Malformed => malformed_lines += 1,
+            LineParseOutcome::Message(msg) => {
+                current_ordinal += 1;
+                if window.len() == limit {
+                    window.pop_front();
                 }
-                _ => {}
+                window.push_back(msg);
             }
         }
-
-        let is_tool_result = role == "toolResult";
-        if is_tool_result && text.is_empty() {
-            let tool = body.tool_name.as_deref().unwrap_or("tool");
-            text = format!("← {tool} result");
-        }
-        let tool_name = if is_tool_result { body.tool_name } else { None };
-
-        if window.len() == limit {
-            window.pop_front();
-        }
-        window.push_back(ConversationMessage {
-            ordinal,
-            role,
-            text,
-            id: record.id,
-            timestamp: record.timestamp,
-            thinking: (!thinking.is_empty()).then_some(thinking),
-            tool_calls,
-            tool_call_id: if is_tool_result {
-                body.tool_call_id
-            } else {
-                None
-            },
-            tool_name,
-            is_error: if is_tool_result { body.is_error } else { None },
-        });
     }
 
     (Vec::from(window), malformed_lines)
@@ -1066,5 +1860,265 @@ mod tests {
         let input = tool_call_input(&args).unwrap();
         assert_eq!(input.chars().count(), TOOL_INPUT_LIMIT + 2);
         assert!(input.ends_with("\n…"));
+    }
+
+    fn synthetic_message_line(idx: usize, payload_pad: usize) -> String {
+        let pad = "a".repeat(payload_pad);
+        format!(
+            r#"{{"type":"message","id":"m-{idx}","timestamp":"2026-12-30T00:00:00Z","message":{{"role":"assistant","content":[{{"type":"thinking","thinking":"plan {idx}"}},{{"type":"text","text":"reply {idx} {pad}"}},{{"type":"toolCall","id":"tc-{idx}","name":"bash","arguments":{{"command":"echo {idx}","summary":"run {idx}"}}}}]}}}}"#
+        )
+    }
+
+    #[test]
+    fn test_read_conversation_warm_cache_incremental_append_and_torn_line() {
+        let temp = tempfile::tempdir().unwrap();
+        let file_path = temp.path().join("live_append.jsonl");
+
+        // Initial 5 messages.
+        let mut initial = String::new();
+        for i in 0..5 {
+            initial.push_str(&synthetic_message_line(i, 8));
+            initial.push('\n');
+        }
+        fs::write(&file_path, &initial).unwrap();
+
+        let (first, m1) = read_conversation(&file_path, 3, None).unwrap();
+        assert_eq!(m1, 0);
+        assert_eq!(first.len(), 3);
+        assert_eq!(first[0].ordinal, 2);
+        assert_eq!(first[2].ordinal, 4);
+
+        // Warm poll (unchanged file) returns identical result.
+        let (warm, m2) = read_conversation(&file_path, 3, None).unwrap();
+        assert_eq!(m2, 0);
+        assert_eq!(warm.len(), 3);
+        assert_eq!(warm[0].ordinal, 2);
+        assert_eq!(warm[2].text, first[2].text);
+
+        // Append a torn (unterminated, incomplete JSON) line.
+        let full_line_5 = synthetic_message_line(5, 8);
+        let split_at = full_line_5.len() / 2;
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&file_path)
+                .unwrap();
+            f.write_all(full_line_5[..split_at].as_bytes()).unwrap();
+        }
+        let (torn, m_torn) = read_conversation(&file_path, 3, None).unwrap();
+        assert_eq!(m_torn, 1, "incomplete trailing JSON counts as malformed");
+        assert_eq!(torn.len(), 3);
+        assert_eq!(torn[2].ordinal, 4);
+
+        // Finish writing the torn line + newline + message 6.
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&file_path)
+                .unwrap();
+            f.write_all(full_line_5[split_at..].as_bytes()).unwrap();
+            f.write_all(b"\n").unwrap();
+            f.write_all(synthetic_message_line(6, 8).as_bytes())
+                .unwrap();
+            f.write_all(b"\n").unwrap();
+        }
+        let (after, m_after) = read_conversation(&file_path, 3, None).unwrap();
+        assert_eq!(
+            m_after, 0,
+            "completing the torn line clears the transient malformed count"
+        );
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[0].ordinal, 4);
+        assert_eq!(after[1].ordinal, 5);
+        assert_eq!(after[2].ordinal, 6);
+        assert_eq!(after[1].id.as_deref(), Some("m-5"));
+        assert_eq!(after[2].id.as_deref(), Some("m-6"));
+
+        // `before` pagination against cached file.
+        let (page, m_page) = read_conversation(&file_path, 2, Some(4)).unwrap();
+        assert_eq!(m_page, 0);
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].ordinal, 2);
+        assert_eq!(page[1].ordinal, 3);
+    }
+
+    #[test]
+    fn test_read_conversation_invalidation_on_truncate_and_rewrite() {
+        let temp = tempfile::tempdir().unwrap();
+        let file_path = temp.path().join("rewrite.jsonl");
+
+        let mut v1 = String::new();
+        for i in 0..8 {
+            v1.push_str(&synthetic_message_line(i, 16));
+            v1.push('\n');
+        }
+        fs::write(&file_path, &v1).unwrap();
+        let (r1, _) = read_conversation(&file_path, 5, None).unwrap();
+        assert_eq!(r1.last().unwrap().ordinal, 7);
+
+        // Truncate to 2 messages.
+        let mut v2 = String::new();
+        for i in 0..2 {
+            v2.push_str(&synthetic_message_line(100 + i, 8));
+            v2.push('\n');
+        }
+        fs::write(&file_path, &v2).unwrap();
+        let (r2, _) = read_conversation(&file_path, 5, None).unwrap();
+        assert_eq!(r2.len(), 2);
+        assert_eq!(r2[0].ordinal, 0);
+        assert_eq!(r2[0].id.as_deref(), Some("m-100"));
+        assert_eq!(r2[1].id.as_deref(), Some("m-101"));
+
+        // In-place rewrite that grows larger than previous length (same inode): boundary
+        // fingerprint must detect the rewrite instead of treating it as an append.
+        let mut v3 = String::new();
+        for i in 0..6 {
+            v3.push_str(&synthetic_message_line(200 + i, 32));
+            v3.push('\n');
+        }
+        fs::write(&file_path, &v3).unwrap();
+        let (r3, _) = read_conversation(&file_path, 5, None).unwrap();
+        assert_eq!(r3.len(), 5);
+        assert_eq!(r3[0].ordinal, 1);
+        assert_eq!(r3[0].id.as_deref(), Some("m-201"));
+        assert_eq!(r3[4].ordinal, 5);
+        assert_eq!(r3[4].id.as_deref(), Some("m-205"));
+    }
+
+    #[test]
+    fn test_read_conversation_large_cold_reverse_tail_matches_full_parse() {
+        let temp = tempfile::tempdir().unwrap();
+        let file_path = temp.path().join("large_cold.jsonl");
+
+        // Exceeds REVERSE_TAIL_THRESHOLD_BYTES (128 KiB) across multiple 64 KiB chunks.
+        let mut body = String::new();
+        for i in 0..420 {
+            if i % 75 == 10 {
+                body.push_str("{corrupt json line\n");
+            }
+            if i % 40 == 5 {
+                body.push_str(r#"{"type":"message","id":"hidden","display":false,"message":{"role":"assistant","content":[{"type":"text","text":"secret"}]}}"#);
+                body.push('\n');
+            }
+            body.push_str(&synthetic_message_line(i, 512));
+            body.push('\n');
+        }
+        assert!(
+            body.len() as u64 > REVERSE_TAIL_THRESHOLD_BYTES,
+            "fixture must trigger reverse-tail cold scan"
+        );
+        fs::write(&file_path, body.as_bytes()).unwrap();
+
+        let (expected_tail, expected_malformed) =
+            read_conversation_from_bytes(body.as_bytes(), 25, None);
+        let (actual_tail, actual_malformed) = read_conversation(&file_path, 25, None).unwrap();
+
+        assert_eq!(actual_malformed, expected_malformed);
+        assert_eq!(actual_tail.len(), expected_tail.len());
+        for (a, e) in actual_tail.iter().zip(expected_tail.iter()) {
+            assert_eq!(a.ordinal, e.ordinal);
+            assert_eq!(a.id, e.id);
+            assert_eq!(a.role, e.role);
+            assert_eq!(a.text, e.text);
+            assert_eq!(a.thinking, e.thinking);
+            assert_eq!(a.tool_calls, e.tool_calls);
+        }
+
+        // Verify `before` pagination matches full parse verbatim.
+        let cursor = actual_tail[0].ordinal;
+        let (expected_prev, expected_prev_m) =
+            read_conversation_from_bytes(body.as_bytes(), 20, Some(cursor));
+        let (actual_prev, actual_prev_m) = read_conversation(&file_path, 20, Some(cursor)).unwrap();
+        assert_eq!(actual_prev_m, expected_prev_m);
+        assert_eq!(actual_prev.len(), expected_prev.len());
+        assert_eq!(actual_prev[0].ordinal, expected_prev[0].ordinal);
+        assert_eq!(
+            actual_prev.last().unwrap().ordinal,
+            expected_prev.last().unwrap().ordinal
+        );
+    }
+
+    #[test]
+    fn test_read_conversation_invalid_utf8_falls_back_cleanly() {
+        let temp = tempfile::tempdir().unwrap();
+        let file_path = temp.path().join("bad_utf8.jsonl");
+
+        let mut raw = Vec::new();
+        for i in 0..320 {
+            raw.extend_from_slice(synthetic_message_line(i, 450).as_bytes());
+            raw.push(b'\n');
+        }
+        // Inject invalid UTF-8 in the middle of a >128 KiB file.
+        raw.extend_from_slice(b"{\"type\":\"message\",\"bad\":\xff\xfe}\n");
+        raw.extend_from_slice(synthetic_message_line(999, 128).as_bytes());
+        raw.push(b'\n');
+        assert!(raw.len() as u64 > REVERSE_TAIL_THRESHOLD_BYTES);
+        fs::write(&file_path, &raw).unwrap();
+
+        let (expected, expected_m) = read_conversation_from_bytes(&raw, 10, None);
+        let (actual, actual_m) = read_conversation(&file_path, 10, None).unwrap();
+        assert_eq!(actual_m, expected_m);
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(
+            actual.last().map(|m| m.ordinal),
+            expected.last().map(|m| m.ordinal)
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_read_conversation_tail_and_append() {
+        let temp = tempfile::tempdir().unwrap();
+        let file_path = temp.path().join("bench_16mb.jsonl");
+        let mut body = String::with_capacity(16 * 1024 * 1024);
+        for i in 0..14_000 {
+            body.push_str(&synthetic_message_line(i, 900));
+            body.push('\n');
+        }
+        fs::write(&file_path, body.as_bytes()).unwrap();
+
+        let t0 = std::time::Instant::now();
+        let (baseline, _) = read_conversation_from_bytes(body.as_bytes(), 50, None);
+        let baseline_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        let (cold, _) = read_conversation(&file_path, 50, None).unwrap();
+        let cold_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(cold.len(), baseline.len());
+        assert_eq!(cold[0].ordinal, baseline[0].ordinal);
+
+        let t2 = std::time::Instant::now();
+        for _ in 0..100 {
+            let (warm, _) = read_conversation(&file_path, 50, None).unwrap();
+            assert_eq!(warm.len(), 50);
+        }
+        let warm_ms = (t2.elapsed().as_secs_f64() * 1000.0) / 100.0;
+
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&file_path)
+                .unwrap();
+            for i in 14_000..14_004 {
+                f.write_all(synthetic_message_line(i, 900).as_bytes())
+                    .unwrap();
+                f.write_all(b"\n").unwrap();
+            }
+        }
+        let t3 = std::time::Instant::now();
+        let (appended, _) = read_conversation(&file_path, 50, None).unwrap();
+        let append_ms = t3.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(appended.last().unwrap().ordinal, 14_003);
+
+        println!(
+            "10WH_BENCH agent_transcript_read_conversation bytes={} baseline_ms={:.3} cold_ms={:.3} warm_ms={:.5} append_ms={:.3} speedup_warm={:.1}x speedup_append={:.1}x",
+            body.len(),
+            baseline_ms,
+            cold_ms,
+            warm_ms,
+            append_ms,
+            baseline_ms / warm_ms.max(1e-6),
+            baseline_ms / append_ms.max(1e-6),
+        );
     }
 }
