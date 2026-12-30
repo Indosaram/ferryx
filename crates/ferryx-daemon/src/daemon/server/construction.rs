@@ -217,6 +217,9 @@ impl DaemonServer {
             remote_sessions_path: durable_dir.join("remote_sessions.json"),
             pane_records: Arc::new(crate::daemon::pane_continuity::records::PaneRecorder::new(
                 Arc::clone(&pane_continuity),
+                crate::daemon::role_panes::RolePanes::beside(
+                    &durable_dir.join("remote_sessions.json"),
+                ),
             )),
             pane_continuity,
             recovery: Default::default(),

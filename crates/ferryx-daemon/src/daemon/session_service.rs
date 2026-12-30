@@ -3690,8 +3690,8 @@ impl DaemonSessionService {
         let parent_barred = lineage
             .as_ref()
             .is_some_and(|lineage| self.launch_profile_store().is_barred(&lineage.parent));
-        // A launch profile comes only from the supervisor's hub, for a role pane: no layout waits
-        // for its tab. A child pane is whatever its parent is.
+        // A launch profile comes only from the supervisor's hub: no layout waits for the tab of a
+        // pane it opens for itself. A child pane is whatever its parent is.
         let opener = if profile.is_some() && lineage.is_none() {
             crate::remote::machine_protocol::SessionOpener::Supervisor
         } else {

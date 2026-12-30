@@ -476,13 +476,19 @@ pub struct PaneRecorder {
     /// Lives as long as the tickets. Changed only under the store's writer or on ticket drop.
     transitions: Mutex<BTreeMap<String, Transition>>,
     changed: watch::Sender<u64>,
+    /// The role panes the hub resumes itself ([`Self::hub_resumes`]).
+    role_panes: crate::daemon::role_panes::RolePanes,
 }
 
 impl PaneRecorder {
-    pub fn new(store: Arc<PaneContinuityStore>) -> Self {
+    pub fn new(
+        store: Arc<PaneContinuityStore>,
+        role_panes: crate::daemon::role_panes::RolePanes,
+    ) -> Self {
         Self {
             bare_shells: Mutex::default(),
             store,
+            role_panes,
             unsaved: Mutex::new(BTreeMap::new()),
             ended_here: Mutex::new(Some(HashSet::new())),
             stopping: AtomicBool::new(false),
@@ -494,6 +500,18 @@ impl PaneRecorder {
             transitions: Mutex::new(BTreeMap::new()),
             changed: watch::channel(0).0,
         }
+    }
+
+    /// Whether the hub's resume owns pane `session_id` (a supervisor, channel or job pane). Such
+    /// a pane never gets a record, so no recovery path here plans, restores, parks or offers to
+    /// retry it, and its layout leaf waits for the hub's resume under the same id. Blocking.
+    pub fn hub_resumes(&self, session_id: &str) -> bool {
+        self.role_panes.holds(session_id)
+    }
+
+    /// [`Self::hub_resumes`] for every pane. Blocking.
+    pub(super) fn hub_resumed_ids(&self) -> HashSet<String> {
+        self.role_panes.session_ids()
     }
 
     /// Ticks after each completed transition.
@@ -584,8 +602,12 @@ impl PaneRecorder {
         self.stage(record);
     }
 
-    /// Holds a new record in memory; [`Self::flush_blocking`] or any later change writes it.
+    /// Holds a new record in memory; [`Self::flush_blocking`] or any later change writes it. A
+    /// pane the hub resumes gets none. Blocking.
     pub fn stage(&self, record: PaneRecord) {
+        if self.hub_resumes(&record.session_id) {
+            return;
+        }
         self.unsaved
             .lock()
             .insert(record.session_id.clone(), record);
@@ -1079,13 +1101,18 @@ impl PaneRecorder {
     }
 
     /// Records panes this daemon took over from its predecessor. An existing record keeps its
-    /// continuity mark, and a closed or exited one stays that way.
+    /// continuity mark, and a closed or exited one stays that way. A pane the hub resumes gets
+    /// none.
     pub async fn adopt(self: &Arc<Self>, panes: Vec<PaneRecord>) {
         if panes.is_empty() {
             return;
         }
+        let recorder = Arc::clone(self);
         self.record(move |file| {
             for pane in &panes {
+                if recorder.hub_resumes(&pane.session_id) {
+                    continue;
+                }
                 match file.records.get_mut(&pane.session_id) {
                     None => {
                         file.records.insert(pane.session_id.clone(), pane.clone());

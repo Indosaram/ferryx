@@ -2005,6 +2005,90 @@ async fn a_queued_restore_spawns_under_its_planned_id_with_the_held_claim() {
 
 /// The real startup order, in a child process with private runtime directories.
 #[cfg(unix)]
+
+/// Writes what the hub's role pane store keeps of a supervisor pane whose process is gone.
+fn hub_role_pane(daemon: &Daemon, session_id: &str) {
+    ferryx_daemon::daemon::role_panes::RolePanes::beside(&daemon.service.remote_sessions_path)
+        .write(&ferryx_daemon::daemon::role_panes::RolePaneRecord {
+            session_id: session_id.into(),
+            role: ferryx_agent_control_proto::LaunchRole::Supervisor,
+            agent: "claude".into(),
+            conversation: Some("supervisor-conversation".into()),
+            pid: 1,
+            started: None,
+            ended: None,
+            self_exits: 0,
+            unknown_resumed: false,
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_role_pane_is_never_recorded_while_other_panes_are() {
+    let host = Host::new();
+    let daemon = host.start();
+    hub_role_pane(&daemon, "role");
+    let recorder = &daemon.service.pane_records;
+
+    recorder.stage(host.pane("role"));
+    recorder.stage(host.pane("shell"));
+    recorder.flush_blocking().unwrap();
+    recorder
+        .adopt(vec![host.pane("role"), host.pane("taken")])
+        .await;
+
+    let records = daemon.service.pane_continuity.records().records;
+    assert!(!records.contains_key("role"));
+    assert!(records.contains_key("shell"));
+    assert!(records.contains_key("taken"));
+    assert!(daemon.service.pane_continuity_of("role").is_none());
+}
+
+#[tokio::test]
+async fn a_restart_leaves_a_lost_role_pane_to_the_hub_and_restores_the_shell_beside_it() {
+    let host = Host::new();
+    let first = host.start();
+    hub_role_pane(&first, "role");
+    first.seed(vec![host.pane("shell")]).await;
+    first.publish(tabs(&["role", "shell", "unknown"])).await;
+    drop(first);
+
+    let successor = host.start();
+    let queued = successor.plan().await;
+
+    let shell = successor.replacement("shell");
+    let ids: Vec<_> = queued
+        .iter()
+        .map(|queued| queued.restore.session_id.clone())
+        .collect();
+    assert_eq!(ids, [shell.clone()]);
+    // The role pane's leaf keeps its id: the hub's resume comes back under it.
+    assert_eq!(
+        sessions(&successor.layout()),
+        ["role".to_string(), shell, "unknown".to_string()]
+    );
+    let recovery = &successor.service.recovery;
+    assert!(recovery.orphan_continuity("role").is_none());
+    assert!(recovery.orphan_continuity("unknown").is_some());
+    assert!(successor.service.pane_continuity_of("role").is_none());
+    let refused = successor
+        .service
+        .retry_pane_restore("role")
+        .await
+        .expect_err("only the hub resumes a role pane");
+    assert_eq!(
+        refused.code,
+        ferryx_daemon::daemon::protocol::PANE_NOT_RESTORABLE
+    );
+    assert!(!successor
+        .service
+        .pane_continuity
+        .records()
+        .records
+        .contains_key("role"));
+    assert!(successor.service.terminal_service.list_sessions().is_empty());
+}
+
 mod boot {
     use super::*;
     use ferryx_daemon::daemon::protocol::{DaemonRequest, DaemonResponse, DAEMON_PROTOCOL_VERSION};
