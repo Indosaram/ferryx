@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EmailBodyView } from "../EmailBodyView";
 import { createMockEmailDetail, TestProviders } from "../../../test/mocks";
+import * as emailHtmlProcessing from "../../../utils/emailHtmlProcessing";
 
 const notices = vi.hoisted(() => ({ toast: vi.fn(), toastAction: vi.fn() }));
 vi.mock("../../ui/Toast", () => ({ useToast: () => notices }));
@@ -96,5 +97,82 @@ describe("EmailBodyView link navigation", () => {
 
     expect(onEmailAddressClick).toHaveBeenCalledExactlyOnceWith("alice@example.test");
     expect(open).not.toHaveBeenCalled();
+  });
+});
+
+describe("EmailBodyView dark-mode toggle performance", () => {
+  it("toggles iframe dark class in-place without re-running prepareIframeHtml or changing srcDoc", () => {
+    const prepareSpy = vi.spyOn(emailHtmlProcessing, "prepareIframeHtml");
+    const newsletterBlocks = Array.from(
+      { length: 40 },
+      (_, i) => `<section><h2>Item ${i}</h2><p>Body paragraph ${i} with <a href="https://example.test/${i}">link</a>.</p></section>`,
+    ).join("");
+    const html = `<html><body>${newsletterBlocks}</body></html>`;
+
+    render(
+      <EmailBodyView emailDetail={createMockEmailDetail({ email: { body_html: html } })} />,
+      { wrapper: TestProviders },
+    );
+
+    const iframe = screen.getByTitle<HTMLIFrameElement>("Email body");
+    const doc = iframe.contentDocument;
+    if (!doc) throw new Error("Email body document is missing");
+    const parsed = new DOMParser().parseFromString(iframe.srcdoc, "text/html");
+    doc.replaceChild(doc.importNode(parsed.documentElement, true), doc.documentElement);
+    fireEvent.load(iframe);
+
+    const initialSrcDoc = iframe.srcdoc;
+    expect(prepareSpy).toHaveBeenCalledTimes(1);
+    expect(iframe.getAttribute("sandbox")).toBe("allow-same-origin");
+    expect(initialSrcDoc).toContain('http-equiv="Content-Security-Policy"');
+    const initialDark = doc.documentElement.classList.contains("dark");
+
+    // Open ViewSettingsMenu popover and toggle dark mode multiple times.
+    const menuTrigger = screen.getByRole("button", { expanded: false });
+    fireEvent.click(menuTrigger);
+    const darkToggle = document.getElementById("view-settings-dark-mode");
+    if (!darkToggle) throw new Error("Dark mode toggle not found");
+
+    const t0 = performance.now();
+    fireEvent.click(darkToggle);
+    const toggleMs = performance.now() - t0;
+
+    expect(doc.documentElement.classList.contains("dark")).toBe(!initialDark);
+    expect(iframe.srcdoc).toBe(initialSrcDoc);
+    expect(prepareSpy).toHaveBeenCalledTimes(1);
+
+    // Toggle back to original state
+    fireEvent.click(darkToggle);
+    expect(doc.documentElement.classList.contains("dark")).toBe(initialDark);
+    expect(iframe.srcdoc).toBe(initialSrcDoc);
+    expect(prepareSpy).toHaveBeenCalledTimes(1);
+
+    console.info(`10WH_BENCH email_body_dark_toggle_ms=${toggleMs.toFixed(4)} prepare_calls=${prepareSpy.mock.calls.length}`);
+  });
+
+  it("syncs toggled dark mode class when iframe finishes loading afterward", () => {
+    render(
+      <EmailBodyView emailDetail={createMockEmailDetail({ email: { body_html: "<p>Hello</p>" } })} />,
+      { wrapper: TestProviders },
+    );
+
+    const iframe = screen.getByTitle<HTMLIFrameElement>("Email body");
+    const doc = iframe.contentDocument;
+    if (!doc) throw new Error("Email body document is missing");
+
+    // Toggle dark mode BEFORE iframe load fires
+    const menuTrigger = screen.getByRole("button", { expanded: false });
+    fireEvent.click(menuTrigger);
+    const darkToggle = document.getElementById("view-settings-dark-mode");
+    if (!darkToggle) throw new Error("Dark mode toggle not found");
+    const wasDark = doc.documentElement.classList.contains("dark");
+    fireEvent.click(darkToggle);
+
+    // Simulate iframe finishing load with stale initial srcdoc documentElement
+    const parsed = new DOMParser().parseFromString(iframe.srcdoc, "text/html");
+    doc.replaceChild(doc.importNode(parsed.documentElement, true), doc.documentElement);
+    fireEvent.load(iframe);
+
+    expect(doc.documentElement.classList.contains("dark")).toBe(!wasDark);
   });
 });

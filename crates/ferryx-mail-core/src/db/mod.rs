@@ -27,8 +27,47 @@ pub fn init_database(db_path: &Path) -> Result<Connection, AppError> {
     conn.execute_batch("PRAGMA temp_store=MEMORY;")?;
 
     migrations::run_migrations(&conn)?;
+    ensure_email_perf_indexes(&conn)?;
 
     Ok(conn)
+}
+
+fn emails_has_columns(conn: &Connection, columns: &[&str]) -> bool {
+    let table_exists = conn
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")
+        .and_then(|mut stmt| stmt.exists(["emails"]))
+        .unwrap_or(false);
+    if !table_exists {
+        return false;
+    }
+    columns.iter().all(|column| {
+        conn.prepare("SELECT 1 FROM pragma_table_info('emails') WHERE name = ?1")
+            .and_then(|mut stmt| stmt.exists([*column]))
+            .unwrap_or(false)
+    })
+}
+
+/// Idempotently installs covering and partial performance indexes for email
+/// folder counts and body-fetch backfill without colliding with schema
+/// migration version numbers.
+pub fn ensure_email_perf_indexes(conn: &Connection) -> Result<(), AppError> {
+    if emails_has_columns(conn, &["folder_id", "is_read"]) {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_emails_folder_unread_count
+                ON emails(folder_id, is_read);",
+        )?;
+    }
+    if emails_has_columns(
+        conn,
+        &["account_id", "date", "uid", "body_fetched_at", "is_draft"],
+    ) {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_emails_acc_unfetched_date
+                ON emails(account_id, date DESC, uid)
+                WHERE body_fetched_at IS NULL AND is_draft = 0;",
+        )?;
+    }
+    Ok(())
 }
 
 /// The one connection to a mail database, shared by every caller.
@@ -296,6 +335,7 @@ fn finish_pool_setup(conn: Connection, db_path: &Path) -> Result<SqlitePool, App
     .map_err(|e| db_step_error("connection pragmas", db_path, &e))?;
 
     migrations::run_migrations(&conn)?;
+    ensure_email_perf_indexes(&conn)?;
 
     // Fold the schema the migrations just wrote into the database file itself.
     // With one long-lived connection nothing else would ever checkpoint, so the

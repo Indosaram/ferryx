@@ -73,6 +73,8 @@ export function EmailBodyView({
   const [htmlDarkOverride, setHtmlDarkOverride] = useState<boolean | null>(null);
   const htmlDarkMode = htmlDarkOverride ?? appDark;
   const setHtmlDarkMode = (next: boolean) => setHtmlDarkOverride(next === appDark ? null : next);
+  const htmlDarkModeRef = useRef(htmlDarkMode);
+  htmlDarkModeRef.current = htmlDarkMode;
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const [iframeHeight, setIframeHeight] = useState(400);
 
@@ -85,6 +87,10 @@ export function EmailBodyView({
   const shouldBlockImages = blockRemoteImages && imagesBlocked;
   const htmlToRender = (!showOriginalBody && translatedHtml) ? translatedHtml : email.body_html;
 
+  // Decouple dark-mode toggles from HTML sanitization/parsing: seed the initial
+  // `dark` class from `htmlDarkModeRef.current` so first paint matches, then
+  // flip `documentElement.classList` in-place via the effect below (and on
+  // iframe load) without re-running DOMPurify + DOMParser or reloading `srcDoc`.
   const processedHtmlInfo = useMemo(() => {
     if (!htmlToRender) {
       return { html: "", blockedCount: 0, trackersBlocked: 0, trackerDomains: [] as string[] };
@@ -92,7 +98,7 @@ export function EmailBodyView({
     return prepareIframeHtml(htmlToRender, {
       blockImages: shouldBlockImages,
       blockTrackers: blockTrackers,
-      isDark: htmlDarkMode,
+      isDark: htmlDarkModeRef.current,
       fontFamily: emailBodyFontFamily,
       fontSize: emailBodyFontSize,
     });
@@ -100,7 +106,6 @@ export function EmailBodyView({
     htmlToRender,
     shouldBlockImages,
     blockTrackers,
-    htmlDarkMode,
     emailBodyFontFamily,
     emailBodyFontSize,
   ]);
@@ -146,6 +151,9 @@ export function EmailBodyView({
     };
 
     const handleLoad = () => {
+      if (iframe.contentDocument && iframe.contentDocument.documentElement) {
+        iframe.contentDocument.documentElement.classList.toggle("dark", htmlDarkModeRef.current);
+      }
       updateHeight();
       if (iframe.contentDocument && iframe.contentDocument.body) {
         if (observer) {

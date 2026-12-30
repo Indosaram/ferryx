@@ -745,24 +745,46 @@ fn without_muted(
     account_id: &str,
     mut arrivals: Vec<NewMailArrival>,
 ) -> Vec<NewMailArrival> {
-    let muted = |message_id: &str| -> bool {
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM muted_threads WHERE account_id = ?1 AND thread_id = ?2)",
-            params![account_id, message_id],
-            |row| row.get::<_, bool>(0),
-        )
-        .unwrap_or(false)
+    if arrivals.is_empty() {
+        return arrivals;
+    }
+    let muted_ids: std::collections::HashSet<String> = match conn
+        .prepare_cached("SELECT thread_id FROM muted_threads WHERE account_id = ?1")
+        .and_then(|mut stmt| {
+            stmt.query_map([account_id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<std::collections::HashSet<String>>>()
+        }) {
+        Ok(ids) => ids,
+        Err(_) => return arrivals,
     };
+    if muted_ids.is_empty() {
+        return arrivals;
+    }
+    let mut thread_cache: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
     arrivals.retain(|arrival| {
-        !muted(&arrival.message_id)
-            && !ferryx_mail_core::services::email::list_thread_emails(
-                conn,
-                account_id,
-                &arrival.message_id,
-            )
-            .unwrap_or_default()
+        if muted_ids.contains(&arrival.message_id) {
+            return false;
+        }
+        if let Some(&is_muted) = thread_cache.get(&arrival.message_id) {
+            return !is_muted;
+        }
+        let thread = ferryx_mail_core::services::email::list_thread_emails(
+            conn,
+            account_id,
+            &arrival.message_id,
+        )
+        .unwrap_or_default();
+        let is_muted = thread
             .iter()
-            .any(|email| muted(&email.message_id))
+            .any(|email| muted_ids.contains(&email.message_id));
+        thread_cache.insert(arrival.message_id.clone(), is_muted);
+        for email in &thread {
+            if !email.message_id.is_empty() {
+                thread_cache.insert(email.message_id.clone(), is_muted);
+            }
+        }
+        !is_muted
     });
     arrivals
 }
@@ -2249,6 +2271,140 @@ mod tests {
         assert_eq!(
             muted_message_ids(&conn, "acc1").unwrap(),
             vec!["<reply@x>".to_string(), "<root@x>".to_string()]
+        );
+    }
+
+    #[test]
+    fn without_muted_fast_paths_empty_muted_set_and_caches_sibling_thread_arrivals() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        ferryx_mail_core::db::migrations::run_migrations(&conn).unwrap();
+        ferryx_mail_core::db::ensure_email_perf_indexes(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (id, email, display_name, auth_type, imap_host, smtp_host, username)
+             VALUES ('acc1', 'a@example.com', 'A', 'password', 'imap.example.com', 'smtp.example.com', 'a@example.com'),
+                    ('acc2', 'b@example.com', 'B', 'password', 'imap.example.com', 'smtp.example.com', 'b@example.com');
+             INSERT INTO folders (id, account_id, name, path, folder_type)
+             VALUES ('inbox1', 'acc1', 'Inbox', 'INBOX', 'inbox'),
+                    ('inbox2', 'acc2', 'Inbox', 'INBOX', 'inbox');
+             INSERT INTO emails (id, account_id, folder_id, uid, message_id, in_reply_to, subject, from_address, date)
+             VALUES ('e1', 'acc1', 'inbox1', 1, '<root@x>', NULL, 's', 'b@x', '2026-01-01 00:00:00'),
+                    ('e2', 'acc1', 'inbox1', 2, '<reply1@x>', '<root@x>', 's', 'b@x', '2026-01-02 00:00:00'),
+                    ('e3', 'acc1', 'inbox1', 3, '<reply2@x>', '<reply1@x>', 's', 'b@x', '2026-01-03 00:00:00'),
+                    ('e4', 'acc1', 'inbox1', 4, '<other@x>', NULL, 't', 'c@x', '2026-01-04 00:00:00');",
+        )
+        .unwrap();
+        let arrival = |id: &str, message_id: &str| NewMailArrival {
+            email_id: id.to_string(),
+            message_id: message_id.to_string(),
+            sender: "b".to_string(),
+            subject: "s".to_string(),
+            category: "personal".to_string(),
+            cursor: 1,
+            epoch: 1,
+            arrived_at_ms: 0,
+        };
+
+        // Empty arrivals fast-path.
+        assert!(without_muted(&conn, "acc1", Vec::new()).is_empty());
+
+        // Zero muted threads fast-path keeps every arrival untouched.
+        let batch = vec![
+            arrival("e2", "<reply1@x>"),
+            arrival("e3", "<reply2@x>"),
+            arrival("e4", "<other@x>"),
+        ];
+        assert_eq!(without_muted(&conn, "acc1", batch.clone()), batch);
+
+        // Muting the thread on acc2 must not suppress acc1.
+        conn.execute(
+            "INSERT INTO muted_threads (id, account_id, thread_id) VALUES ('m2', 'acc2', '<root@x>')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(without_muted(&conn, "acc1", batch.clone()), batch);
+
+        // Muting root on acc1 suppresses both sibling replies while keeping unrelated mail.
+        conn.execute(
+            "INSERT INTO muted_threads (id, account_id, thread_id) VALUES ('m1', 'acc1', '<root@x>')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            without_muted(&conn, "acc1", batch),
+            vec![arrival("e4", "<other@x>")]
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_without_muted() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        ferryx_mail_core::db::migrations::run_migrations(&conn).unwrap();
+        ferryx_mail_core::db::ensure_email_perf_indexes(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (id, email, display_name, auth_type, imap_host, smtp_host, username)
+             VALUES ('acc1', 'a@example.com', 'A', 'password', 'imap.example.com', 'smtp.example.com', 'a@example.com');
+             INSERT INTO folders (id, account_id, name, path, folder_type)
+             VALUES ('inbox1', 'acc1', 'Inbox', 'INBOX', 'inbox');",
+        )
+        .unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO emails (id, account_id, folder_id, uid, message_id, in_reply_to, subject, from_address, date)
+                     VALUES (?1, 'acc1', 'inbox1', ?2, ?3, ?4, 's', 'b@x', '2026-01-01 00:00:00')",
+                )
+                .unwrap();
+            for i in 1_i64..=200_i64 {
+                let parent = if i == 1 {
+                    None
+                } else {
+                    Some(format!("<t{}@x>", i - 1))
+                };
+                stmt.execute(params![format!("e{i}"), i, format!("<t{i}@x>"), parent])
+                    .unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+        let arrivals: Vec<NewMailArrival> = (151_i64..=200_i64)
+            .map(|i| NewMailArrival {
+                email_id: format!("e{i}"),
+                message_id: format!("<t{i}@x>"),
+                sender: "b".to_string(),
+                subject: "s".to_string(),
+                category: "personal".to_string(),
+                cursor: i as u64,
+                epoch: 1,
+                arrived_at_ms: 0,
+            })
+            .collect();
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..100 {
+            let out = without_muted(&conn, "acc1", arrivals.clone());
+            assert_eq!(out.len(), 50);
+        }
+        let zero_muted_avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 100.0;
+
+        for i in 1..=20 {
+            conn.execute(
+                "INSERT INTO muted_threads (id, account_id, thread_id) VALUES (?1, 'acc1', ?2)",
+                params![format!("m{i}"), format!("<other-muted-{i}@x>")],
+            )
+            .unwrap();
+        }
+        let t1 = std::time::Instant::now();
+        for _ in 0..20 {
+            let out = without_muted(&conn, "acc1", arrivals.clone());
+            assert_eq!(out.len(), 50);
+        }
+        let twenty_muted_avg_ms = t1.elapsed().as_secs_f64() * 1000.0 / 20.0;
+        println!(
+            "10WH_BENCH without_muted_zero_avg_ms={zero_muted_avg_ms:.4} without_muted_20_cached_avg_ms={twenty_muted_avg_ms:.4}"
         );
     }
 
