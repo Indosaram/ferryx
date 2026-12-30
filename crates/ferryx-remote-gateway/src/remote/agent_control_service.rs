@@ -1245,6 +1245,31 @@ pub async fn live(state: &Arc<RemoteGatewayState>, session_id: &str) -> Result<(
     reference_chat_ensure_live(state, session_id).await
 }
 
+/// Whether a session nothing runs at the moment is, or may still be, brought back by the daemon.
+async fn may_return(state: &RemoteGatewayState, session_id: &str) -> bool {
+    use crate::daemon::protocol::PaneContinuityState;
+    use crate::remote::machine_protocol::SessionDetail;
+    let Some(services) = state.machine_services.as_ref() else {
+        return false;
+    };
+    let epoch = Epoch(
+        state
+            .daemon_epoch
+            .load(std::sync::atomic::Ordering::Acquire),
+    );
+    match services
+        .sessions
+        .machine_detail_routed(session_id, epoch)
+        .await
+    {
+        Ok(SessionDetail::Running { session }) => session
+            .continuity
+            .is_some_and(|continuity| continuity.state == PaneContinuityState::Restoring),
+        Ok(_) => false,
+        Err(code) => code == "MACHINE_SERVICE_UNAVAILABLE",
+    }
+}
+
 fn outcome_result(
     outcome: reference_input::ReferenceInputOutcome,
 ) -> Result<serde_json::Value, ScopeError> {
@@ -2574,10 +2599,11 @@ impl crate::agent_control::send_queue::SendDispatcher for DaemonSendDispatcher {
             let Some(state) = state else {
                 return true;
             };
-            !matches!(
+            let gone = matches!(
                 live(&state, &session_id).await,
                 Err(error) if matches!(error.code, ScopeErrorCode::NotFound | ScopeErrorCode::TargetExpired)
-            )
+            );
+            !gone || may_return(&state, &session_id).await
         })
     }
 

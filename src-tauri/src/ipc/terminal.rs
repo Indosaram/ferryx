@@ -63,7 +63,8 @@ pub use ferryx_terminal_runtime::ipc_terminal::{
     CleanupRecord, PendingCreateRecord, PendingCreateStatus, SpawnTerminalBatchEntry,
     SpawnTerminalBatchRequest, SpawnTerminalResponse, TerminalCellMetricsResponse,
     TerminalCwdResponse, TerminalLifecyclePayload, TerminalLifecycleState, TerminalReplayGap,
-    TerminalSessionSummary, TerminalSignalRequest, TERMINAL_LIFECYCLE_EVENT,
+    TerminalSessionInventory, TerminalSessionSummary, TerminalSignalRequest,
+    TERMINAL_LIFECYCLE_EVENT,
 };
 
 #[cfg(feature = "desktop")]
@@ -1360,6 +1361,7 @@ async fn terminal_attach<R: Runtime>(
                 // and `after_seq` one in the local hub's, so neither may stand in for the other.
                 let host_id = descriptor.host_id.clone();
                 let generation = descriptor.generation;
+                let owner_session_id = descriptor.target.session_id.clone();
 
                 let (proxy_session_id, proxy_gen) = daemon_client
                     .paired_terminal_reattach(descriptor)
@@ -1367,6 +1369,11 @@ async fn terminal_attach<R: Runtime>(
                     .map_err(|client_err| {
                         map_client_error(&client_err, Some(&host_id), Some(generation))
                     })?;
+                ferryx_terminal_runtime::ipc_terminal::forget_pending_cleanups(
+                    &host_id,
+                    &owner_session_id,
+                )
+                .await;
 
                 let timeout_duration = hub_attach_retry_deadline();
                 let attach_deadline = tokio::time::Instant::now() + timeout_duration;
@@ -1608,6 +1615,15 @@ pub async fn cmd_terminal_remote_status(
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
+pub async fn cmd_terminal_retry_pane_restore(
+    daemon_client: State<'_, Arc<DaemonClient>>,
+    session_id: String,
+) -> Result<(), IpcError> {
+    daemon_client.retry_pane_restore(&session_id).await
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
 pub async fn cmd_terminal_remote_retry(
     daemon_client: State<'_, Arc<DaemonClient>>,
     session_id: String,
@@ -1630,9 +1646,14 @@ pub async fn cmd_terminal_detach(
 pub async fn cmd_terminal_close(
     daemon_client: State<'_, Arc<DaemonClient>>,
     session_id: String,
+    remove_panes: Option<bool>,
 ) -> Result<(), IpcError> {
     invalidate_cached_cwd(&session_id);
-    daemon_client.close_terminal(&session_id).await
+    if remove_panes == Some(true) {
+        daemon_client.close_terminal_everywhere(&session_id).await
+    } else {
+        daemon_client.close_terminal(&session_id).await
+    }
 }
 
 #[cfg(feature = "desktop")]
@@ -1668,6 +1689,18 @@ pub async fn cmd_terminal_resume(
 pub async fn cmd_terminal_list(
     daemon_client: State<'_, Arc<DaemonClient>>,
 ) -> Result<Vec<TerminalSessionSummary>, IpcError> {
+    Ok(list_terminal_sessions(daemon_client.inner())
+        .await?
+        .sessions)
+}
+
+/// `cmd_terminal_list` with the `completeness` paired lists carry: in a partial answer a missing
+/// session is unknown, not ended.
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub async fn cmd_terminal_inventory(
+    daemon_client: State<'_, Arc<DaemonClient>>,
+) -> Result<TerminalSessionInventory, IpcError> {
     list_terminal_sessions(daemon_client.inner()).await
 }
 
@@ -1870,6 +1903,8 @@ mod tests {
                         (1, DaemonRequest::ListSessionSummaries) if batched => {
                             DaemonResponse::ListSessionSummariesOk {
                                 epoch: 41,
+                                completeness:
+                                    ferryx_daemon_client::remote::machine_protocol::Completeness::Complete,
                                 sessions: vec![
                                     SessionSummaryEntry {
                                         session_id: "owned".into(),
@@ -1878,6 +1913,7 @@ mod tests {
                                         daemon_epoch: Some("9007199254740993".into()),
                                         incarnation: Some("owner-incarnation".into()),
                                         target_epoch: Some("5".into()),
+                                        continuity: None,
                                     },
                                     SessionSummaryEntry {
                                         session_id: "legacy".into(),
@@ -1886,6 +1922,7 @@ mod tests {
                                         daemon_epoch: None,
                                         incarnation: Some("legacy-incarnation".into()),
                                         target_epoch: None,
+                                        continuity: None,
                                     },
                                 ],
                             }

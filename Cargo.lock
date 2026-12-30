@@ -4832,6 +4832,7 @@ dependencies = [
  "ferryx-terminal-runtime",
  "ferryx-terminal-types",
  "futures-util",
+ "gtk",
  "image",
  "libc",
  "memchr",

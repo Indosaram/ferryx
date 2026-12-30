@@ -433,6 +433,31 @@ pub async fn layout_device(
     Ok(device)
 }
 
+pub async fn view_get_boundary(
+    State(state): State<Arc<RemoteGatewayState>>,
+    query: Result<Query<crate::remote::workspace_api::view::ViewQuery>, QueryRejection>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    layout_device(&state, &headers).await?;
+    let query = query.map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
+    Ok(crate::remote::workspace_api::view::get(State(state), query, headers).await)
+}
+
+pub async fn view_put_boundary(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> Result<Response, Refusal> {
+    layout_device(&state, &headers).await?;
+    let body = axum::body::to_bytes(
+        request.into_body(),
+        crate::remote::machine_protocol::MACHINE_JSON_MAX_BYTES,
+    )
+    .await
+    .map_err(|_| machine_error(StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE"))?;
+    Ok(crate::remote::workspace_api::view::put(State(state), headers, body).await)
+}
+
 pub async fn layout_get_boundary(
     State(state): State<Arc<RemoteGatewayState>>,
     query: Result<Query<crate::remote::workspace_api::layout::LayoutQuery>, QueryRejection>,

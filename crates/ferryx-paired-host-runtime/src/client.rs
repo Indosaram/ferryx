@@ -69,6 +69,7 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "MACHINE_SERVICE_UNAVAILABLE"
         | "HOST_UNAVAILABLE"
         | "TIMEOUT"
+        | "HANDOVER_BUSY"
         | "INVALID_REQUEST"
         | "INVALID_PATH"
         | "UNSUPPORTED_PATH"
@@ -100,6 +101,7 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "OPERATION_RESULT_EXPIRED"
         | "SESSION_EXPIRED"
         | "SESSION_NOT_FOUND"
+        | "PANE_NOT_RESTORABLE"
         | "SESSION_OWNERSHIP_CHANGED"
         | "AGENT_RESUME_UNSUPPORTED"
         | "AGENT_LAUNCH_UNSUPPORTED"
@@ -214,6 +216,73 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
             ferryx_agent_control_proto::policy::REFUSAL_DETAIL.into(),
             ferryx_agent_control_proto::policy::AGENT_CONTROL_REFUSAL.into(),
         );
+    }
+    // The id that replaced a lost session, or the live one that already runs a conversation,
+    // kept only when it has a session id's shape.
+    let session_key = match code {
+        "SESSION_NOT_FOUND" => Some("replacementSessionId"),
+        "AGENT_SESSION_CONFLICT" => Some("existingSessionId"),
+        _ => None,
+    };
+    if let Some(key) = session_key {
+        let session = error
+            .details
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 128
+                    && id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            });
+        if let Some(id) = session {
+            details.insert(key.into(), id.into());
+        }
+    }
+    // How the target recorded the end of a pane; without it a closed pane looks merely lost.
+    if code == "SESSION_NOT_FOUND" {
+        if let Some(end) = error
+            .details
+            .get("paneEnded")
+            .and_then(serde_json::Value::as_str)
+            .filter(|end| matches!(*end, "closed" | "exited"))
+        {
+            details.insert("paneEnded".into(), end.into());
+            // Whether its next start can offer the pane again.
+            if let Some(mark) = error
+                .details
+                .get("paneMayReturn")
+                .and_then(serde_json::Value::as_bool)
+            {
+                details.insert("paneMayReturn".into(), mark.into());
+            }
+        }
+    }
+    // What still runs a conversation without a session, so the user can find and end it.
+    if matches!(code, "AGENT_SESSION_CONFLICT" | "PANE_NOT_RESTORABLE") {
+        if let Some(pid) = error
+            .details
+            .get("survivorPid")
+            .and_then(serde_json::Value::as_u64)
+        {
+            details.insert("survivorPid".into(), pid.into());
+        }
+        if let Some(command) = error
+            .details
+            .get("survivorCommand")
+            .and_then(serde_json::Value::as_str)
+        {
+            let command: String = command
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(256)
+                .collect();
+            details.insert("survivorCommand".into(), command.into());
+        }
+    }
+    if code == "CONTROL_CONFLICT" {
+        details.extend(control_conflict_details(&error.details));
     }
     if matches!(
         code,
@@ -629,6 +698,35 @@ fn project_known_wire_code(raw: &str) -> Option<String> {
     }
 }
 
+/// Who controls the pane instead, whether the user may take it over and when the holder's user took
+/// it: the only facts a `CONTROL_CONFLICT` refusal passes on.
+fn control_conflict_details(
+    refused: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut details = serde_json::Map::new();
+    let holder: String = refused
+        .get("holder")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect();
+    if !holder.trim().is_empty() {
+        details.insert("holder".into(), holder.trim().into());
+    }
+    if let Some(takeover) = refused.get("takeover").and_then(serde_json::Value::as_bool) {
+        details.insert("takeover".into(), takeover.into());
+    }
+    if let Some(taken) = refused
+        .get("takenGeneration")
+        .and_then(serde_json::Value::as_u64)
+    {
+        details.insert("takenGeneration".into(), taken.into());
+    }
+    details
+}
+
 /// Extracts an allowlisted wire error code from a compact JSON body (`{"code": "..."}` or
 /// `{"error": {"code": "..."}}`) or a plain-text body emitted by `machine_socket_error`.
 fn extract_websocket_upgrade_wire_code(body: &[u8]) -> Option<String> {
@@ -716,6 +814,16 @@ pub fn map_websocket_upgrade_error(
                     "contentTypeClass".into(),
                     serde_json::json!(classify_content_type(content_type.as_ref())),
                 );
+                // The compact refusal has no request id, so it does not parse as a MachineError.
+                if code == "CONTROL_CONFLICT" {
+                    if let Some(refused) = serde_json::from_slice::<serde_json::Value>(body)
+                        .ok()
+                        .as_ref()
+                        .and_then(|refusal| refusal.get("details")?.as_object())
+                    {
+                        details.extend(control_conflict_details(refused));
+                    }
+                }
                 let machine_error = m::MachineError {
                     code: code.clone(),
                     message,
@@ -998,7 +1106,10 @@ impl MachineClient {
                 if mutating
                     && matches!(
                         err.code.as_str(),
-                        "TIMEOUT" | "HOST_UNAVAILABLE" | "NETWORK_ERROR" | "MACHINE_SERVICE_UNAVAILABLE"
+                        "TIMEOUT"
+                            | "HOST_UNAVAILABLE"
+                            | "NETWORK_ERROR"
+                            | "MACHINE_SERVICE_UNAVAILABLE"
                     ) =>
             {
                 Err(ClientError::local("OPERATION_OUTCOME_UNKNOWN"))
@@ -1270,10 +1381,12 @@ impl MachineClient {
     }
     /// Reattach never creates a session. Authorization and target validation use
     /// the same executor as native HTTP operations before acquiring the socket.
+    /// `takeover` displaces another device that controls the pane, for this attach only.
     pub async fn attach_terminal(
         &self,
         service: &PairedHostService,
         descriptor: &crate::terminal_transport::Descriptor,
+        takeover: bool,
     ) -> Result<crate::terminal_transport::Transport> {
         let response = self
             .execute_with_capability(
@@ -1322,6 +1435,9 @@ impl MachineClient {
         )];
         if let Some(cursor) = descriptor.after_sequence {
             query.push(("afterSequence".to_owned(), cursor.0.to_string()));
+        }
+        if takeover {
+            query.push(("takeover".to_owned(), "1".to_owned()));
         }
         let target_path = format!("/api/v1/terminal/{}", descriptor.target.session_id);
         let (socket, direct_epoch) = self
@@ -1875,6 +1991,7 @@ impl MachineClient {
                 .parse()
                 .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
         );
+        super::secure_http::request_typed_refusal(request.headers_mut(), ticket_target);
         if is_relay_transport(base) {
             request.headers_mut().insert(
                 super::secure_http::CLIENT_BUILD_HEADER,
@@ -2860,7 +2977,8 @@ fn map_result(
             };
             if target.machine_id != host.machine_id
                 || target.session_id != *session_id
-                || target.daemon_epoch != *daemon_epoch
+                // Epoch 0 asks about the session under whatever epoch the target knows it.
+                || (daemon_epoch.0 != 0 && target.daemon_epoch != *daemon_epoch)
             {
                 return Err(ClientError::local("PAIRED_HOST_WRONG_MACHINE"));
             }
@@ -2880,6 +2998,8 @@ fn map_result(
             OperationResult::CreateSession(row)
         }
         Operation::CloseSession { .. } => OperationResult::CloseSession(decode(bytes)?),
+        // Answered with 204 and no body.
+        Operation::RestorePane { .. } => OperationResult::RestorePane(()),
         Operation::Operation { request_id } => {
             let mut op = decode(bytes)?;
             validate_operation(&op, request_id)?;
@@ -2948,6 +3068,21 @@ fn map_result(
                 OperationResult::LayoutConflict(row.layout)
             } else {
                 OperationResult::Layout(row.layout)
+            }
+        }
+        Operation::ViewGet { workspace_id, .. } | Operation::ViewPut { workspace_id, .. } => {
+            #[derive(Deserialize)]
+            struct ViewAnswer {
+                view: m::WorkspaceView,
+            }
+            let row: ViewAnswer = decode(bytes)?;
+            if row.view.workspace_id != *workspace_id {
+                return Err(ClientError::local("PAIRED_HOST_INVALID_RESPONSE"));
+            }
+            if conflict {
+                OperationResult::ViewConflict(row.view)
+            } else {
+                OperationResult::View(row.view)
             }
         }
         // The capability probe returns this host's advertised capabilities; the stream

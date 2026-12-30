@@ -11,10 +11,11 @@ use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessCommandLineInformation,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FILETIME, HANDLE, STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING,
+    CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, STATUS_INFO_LENGTH_MISMATCH,
+    UNICODE_STRING,
 };
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 
@@ -108,6 +109,24 @@ impl Drop for Handle {
         // SAFETY: the handle was returned open by OpenProcess.
         unsafe { CloseHandle(self.0) };
     }
+}
+
+/// The exit code Windows reports for a process that still runs.
+const STILL_ACTIVE: u32 = 259;
+
+/// Whether `pid` is known to run nothing any more: no process has it, or the one that does has
+/// ended and only an open handle keeps it. One this user may not query counts as running.
+pub(super) fn has_exited(pid: u32) -> bool {
+    // SAFETY: a query-only handle; null is failure.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return std::io::Error::last_os_error().raw_os_error()
+            == Some(ERROR_INVALID_PARAMETER as i32);
+    }
+    let process = Handle(process);
+    let mut code = STILL_ACTIVE;
+    // SAFETY: a valid out-parameter on a handle opened with query rights.
+    unsafe { GetExitCodeProcess(process.0, &mut code) != 0 && code != STILL_ACTIVE }
 }
 
 /// The process's command line, `None` when it cannot be read (it exited, or this user may not

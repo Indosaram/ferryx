@@ -457,11 +457,10 @@ impl AgentServerBackend for ClientBackend {
                 origin: ClipboardSyncOrigin::LocalPasteboard,
             }));
         let guard = self.clipboard_cond.0.lock().unwrap();
-        let _ = self.clipboard_cond.1.wait_timeout_while(
-            guard,
-            Duration::from_millis(350),
-            |seq| *seq == before,
-        );
+        let _ =
+            self.clipboard_cond
+                .1
+                .wait_timeout_while(guard, Duration::from_millis(350), |seq| *seq == before);
         Ok(self
             .live_screen
             .read()
@@ -500,11 +499,10 @@ impl AgentServerBackend for ClientBackend {
             })
             .map_err(|e| e.to_string())?;
         let guard = self.display_cond.0.lock().unwrap();
-        let _ = self.display_cond.1.wait_timeout_while(
-            guard,
-            Duration::from_secs(3),
-            |seq| *seq == before,
-        );
+        let _ = self
+            .display_cond
+            .1
+            .wait_timeout_while(guard, Duration::from_secs(3), |seq| *seq == before);
         Ok(self.get_extended_screen_info())
     }
 

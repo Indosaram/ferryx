@@ -2,7 +2,7 @@
 use crate::daemon::protocol::restore_segmented_history;
 use crate::daemon::protocol::{
     DaemonRemoteEvent, DaemonRemoteStatus, DaemonRequest, DaemonResponse, DaemonSessionDetails,
-    DaemonStreamMessage, DesktopPresenceUpdate, SessionSummaryEntry, TerminalStartup,
+    DaemonStreamMessage, DesktopPresenceUpdate, SessionSummaries, TerminalStartup,
     DAEMON_PROTOCOL_VERSION, HANDSHAKE_FULL_CAPABILITIES_V1, LIST_SESSION_SUMMARIES_CAPABILITY,
 };
 use crate::daemon::protocol::{
@@ -643,6 +643,33 @@ pub fn acknowledge_outcome_response(resp: DaemonResponse) -> Result<(), IpcError
     }
 }
 
+/// A layout or view request without a document. The code tells a refusal from an owner whose document
+/// is unknown for now.
+fn document_refusal(response: DaemonResponse) -> IpcError {
+    let DaemonResponse::Error { message, code, .. } = response else {
+        return IpcError::internal("Unexpected daemon response");
+    };
+    let code = code.map_or(IpcErrorCode::InternalError, |code| {
+        IpcErrorCode::from_code_str(&code)
+    });
+    IpcError::new(code, message)
+}
+
+#[cfg(test)]
+mod document_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn an_invalid_order_keeps_its_code() {
+        let error = document_refusal(DaemonResponse::Error {
+            message: "INVALID_REQUEST".into(),
+            code: Some("INVALID_REQUEST".into()),
+            details: None,
+        });
+        assert_eq!(error.code, IpcErrorCode::InvalidRequest);
+    }
+}
+
 /// A daemon that serves the prompt requests types every failure, so an untyped error is a daemon
 /// that predates them.
 fn agent_prompt_failure(response: DaemonResponse) -> IpcError {
@@ -731,6 +758,7 @@ pub fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             | DaemonRequest::UpgradeBinary { .. }
             | DaemonRequest::RemoteSessionDetails { .. }
             | DaemonRequest::RetryRemoteSession { .. }
+            | DaemonRequest::RetryPaneRestore { .. }
             | DaemonRequest::SupervisorSnapshot { .. }
             | DaemonRequest::SupervisorReadV1 { .. }
             | DaemonRequest::SupervisorSetup {
@@ -755,6 +783,7 @@ pub fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             }
             // A read either answered the stored revision or parked; either answer is repeatable.
             | DaemonRequest::LayoutGet { .. }
+            | DaemonRequest::WorkspaceViewGet { .. }
             | DaemonRequest::ListCatalogProjects
             | DaemonRequest::ReferenceChatIdentity
             // Readiness never mutates and answers the same either side of a handover gap.
@@ -833,6 +862,35 @@ fn close_workspace_sessions_reply(
     }
 }
 
+/// The answer to a `LayoutGet` that must be current; `advertised` is whether the daemon advertises
+/// `layoutCurrentReadV1`. One that does not may answer an SSH project from the copy it keeps, and
+/// one that predates layouts answers a code-less "Malformed request".
+fn current_layout_reply(
+    response: DaemonResponse,
+    workspace_id: &str,
+    advertised: bool,
+) -> Result<Option<crate::remote::machine_protocol::SharedLayout>, IpcError> {
+    match response {
+        DaemonResponse::LayoutOk { .. }
+            if !advertised && ferryx_foundation::ssh_prefix::is_remote(workspace_id) =>
+        {
+            Err(IpcError::new(
+                IpcErrorCode::DaemonUpgradeRequired,
+                "The running daemon cannot tell whether this layout is current",
+            ))
+        }
+        DaemonResponse::LayoutOk { layout } => Ok(Some(layout)),
+        DaemonResponse::Error { code: None, .. } if !advertised => Ok(None),
+        DaemonResponse::Error { message, code, .. } => Err(IpcError::new(
+            code.map_or(IpcErrorCode::InternalError, |code| {
+                IpcErrorCode::from_code_str(&code)
+            }),
+            message,
+        )),
+        _ => Err(IpcError::internal("Unexpected daemon response")),
+    }
+}
+
 pub fn request_type_name(req: &DaemonRequest) -> &'static str {
     match req {
         DaemonRequest::SshPassword { .. } => "sshPassword",
@@ -851,6 +909,7 @@ pub fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::MachineGateway => "machineGateway",
         DaemonRequest::MachineMetadataSubscribe { .. } => "machineMetadataSubscribe",
         DaemonRequest::RetryRemoteSession { .. } => "retryRemoteSession",
+        DaemonRequest::RetryPaneRestore { .. } => "retryPaneRestore",
         DaemonRequest::RemoteSessionDetails { .. } => "remoteSessionDetails",
         DaemonRequest::DetectManualSsh { .. } => "detectManualSsh",
         DaemonRequest::RemoteWrite { .. } => "remoteWrite",
@@ -860,6 +919,8 @@ pub fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::RegisterWorkspace { .. } => "registerWorkspace",
         DaemonRequest::LayoutGet { .. } => "layoutGet",
         DaemonRequest::LayoutPut { .. } => "layoutPut",
+        DaemonRequest::WorkspaceViewGet { .. } => "workspaceViewGet",
+        DaemonRequest::WorkspaceViewPut { .. } => "workspaceViewPut",
         DaemonRequest::SyncDesktopLocalProjects { .. } => "syncDesktopLocalProjects",
         DaemonRequest::ListCatalogProjects => "listCatalogProjects",
         DaemonRequest::SyncDesktopSidebar { .. } => "syncDesktopSidebar",
@@ -1618,7 +1679,9 @@ pub fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         // Turning the remote desktop host on probes capture and binds; the host bounds that at 30 s.
         DaemonRequest::RemoteDesktopHostSet { .. }
         | DaemonRequest::RemoteDesktopLocalPair { .. } => REMOTE_DESKTOP_SET_TIMEOUT,
-        DaemonRequest::RemoteDesktopAgent { .. } => DaemonClient::<()>::PAIRED_MUTATION_OUTER_TIMEOUT,
+        DaemonRequest::RemoteDesktopAgent { .. } => {
+            DaemonClient::<()>::PAIRED_MUTATION_OUTER_TIMEOUT
+        }
         DaemonRequest::ReferenceChat { .. } => REFERENCE_CHAT_REQUEST_TIMEOUT,
         DaemonRequest::ReferenceChatFile { .. } => REFERENCE_CHAT_FILE_REQUEST_TIMEOUT,
         // A mail method can be an SMTP send (lettre's own 10 s connect plus the DATA phase), an
@@ -1629,6 +1692,10 @@ pub fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
             VAULT_OWNER_REQUEST_TIMEOUT
         }
         DaemonRequest::LayoutGet {
+            after_revision: Some(_),
+            ..
+        }
+        | DaemonRequest::WorkspaceViewGet {
             after_revision: Some(_),
             ..
         } => LAYOUT_LONG_POLL_REQUEST_TIMEOUT,
@@ -3212,9 +3279,22 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         descriptor: crate::terminal::paired_daemon::Descriptor,
     ) -> Result<(String, crate::scoped_contracts::Epoch), crate::paired_host::client::ClientError>
     {
+        self.paired_terminal_reattach_in(descriptor, None).await
+    }
+
+    /// [`Self::paired_terminal_reattach`], recording the pane for the `ssh:` project it is shown in.
+    pub async fn paired_terminal_reattach_in(
+        &self,
+        descriptor: crate::terminal::paired_daemon::Descriptor,
+        workspace_id: Option<String>,
+    ) -> Result<(String, crate::scoped_contracts::Epoch), crate::paired_host::client::ClientError>
+    {
         use crate::paired_host::client::ClientError;
         match self
-            .paired_host_request(DaemonRequest::PairedTerminalReattach { descriptor })
+            .paired_host_request(DaemonRequest::PairedTerminalReattach {
+                descriptor,
+                workspace_id,
+            })
             .await
             .map_err(|e| ClientError::local(&e.code))?
         {
@@ -3232,11 +3312,13 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         backend_session_id: String,
         daemon_epoch: String,
         incarnation: String,
+        takeover: bool,
     ) -> Result<DaemonResponse, IpcError> {
         self.paired_host_request(DaemonRequest::RetryPairedSession {
             backend_session_id,
             daemon_epoch,
             incarnation,
+            takeover,
         })
         .await
         .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.message))
@@ -3436,9 +3518,13 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             | Operation::LayoutGet { .. }
             // A layout write carries no journal id: its base revision makes a replay a no-op.
             | Operation::LayoutPut { .. }
+            | Operation::ViewGet { .. }
+            // Also a base-revision compare-and-set.
+            | Operation::ViewPut { .. }
             | Operation::Resources
             | Operation::ResourceProcesses { .. }
             | Operation::KillProcess { .. }
+            | Operation::RestorePane { .. }
             | Operation::Operation { .. } => None,
             // A browser command carries no journal id: the host's driver lease, not a replay
             // token, is what keeps a repeated command from applying twice.
@@ -5089,9 +5175,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
 
         match resp {
             DaemonResponse::RegisterWorkspaceOk => Ok(()),
-            DaemonResponse::Error { message, .. } => {
-                Err(IpcError::new(IpcErrorCode::InternalError, message))
-            }
+            error @ DaemonResponse::Error { .. } => Err(tunnel_response_error(error)),
             _ => Err(IpcError::new(
                 IpcErrorCode::InternalError,
                 "Unexpected daemon response",
@@ -5156,6 +5240,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         workspace_id: &str,
         worktree_key: Option<&str>,
         after_revision: Option<u64>,
+        pending_leaves: Vec<String>,
     ) -> Result<crate::remote::machine_protocol::SharedLayout, IpcError> {
         // One shot: a long-poll parks up to 25 s and must not hold the shared connection.
         match self
@@ -5163,15 +5248,36 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                 workspace_id: workspace_id.to_owned(),
                 worktree_key: worktree_key.map(str::to_owned),
                 after_revision,
+                pending_leaves,
+                must_be_current: false,
             })
             .await?
         {
             DaemonResponse::LayoutOk { layout } => Ok(layout),
-            DaemonResponse::Error { message, .. } => {
-                Err(IpcError::new(IpcErrorCode::InternalError, message))
-            }
-            _ => Err(IpcError::internal("Unexpected daemon response")),
+            response => Err(document_refusal(response)),
         }
+    }
+
+    /// Reads one layout document only if it is the current one: an SSH target that does not answer
+    /// is an error, never the copy kept of its document. `None` when the daemon predates layouts.
+    pub async fn layout_get_current(
+        &self,
+        workspace_id: &str,
+        worktree_key: Option<&str>,
+    ) -> Result<Option<crate::remote::machine_protocol::SharedLayout>, IpcError> {
+        let advertised = self
+            .supports_capability(crate::daemon::protocol::LAYOUT_CURRENT_READ_CAPABILITY)
+            .await?;
+        let response = self
+            .send_request_one_shot(DaemonRequest::LayoutGet {
+                workspace_id: workspace_id.to_owned(),
+                worktree_key: worktree_key.map(str::to_owned),
+                after_revision: None,
+                pending_leaves: Vec::new(),
+                must_be_current: true,
+            })
+            .await?;
+        current_layout_reply(response, workspace_id, advertised)
     }
 
     /// Publishes a layout document. A stale base is a domain answer, not a failure: the caller
@@ -5204,10 +5310,68 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                     conflict: true,
                 })
             }
-            DaemonResponse::Error { message, .. } => {
-                Err(IpcError::new(IpcErrorCode::InternalError, message))
-            }
+            // The code tells a caller whether the edit is worth sending again.
+            DaemonResponse::Error { message, code, .. } => Err(IpcError::new(
+                code.map_or(IpcErrorCode::InternalError, |code| {
+                    IpcErrorCode::from_code_str(&code)
+                }),
+                message,
+            )),
             _ => Err(IpcError::internal("Unexpected daemon response")),
+        }
+    }
+
+    /// Reads one workspace's view document; with `after_revision` the daemon parks while the
+    /// stored revision is that one (long-poll).
+    pub async fn workspace_view_get(
+        &self,
+        workspace_id: &str,
+        after_revision: Option<u64>,
+    ) -> Result<crate::remote::machine_protocol::WorkspaceView, IpcError> {
+        // One shot, as a layout long-poll: it must not hold the shared connection.
+        match self
+            .send_request_one_shot(DaemonRequest::WorkspaceViewGet {
+                workspace_id: workspace_id.to_owned(),
+                after_revision,
+            })
+            .await?
+        {
+            DaemonResponse::WorkspaceViewOk { view } => Ok(view),
+            response => Err(document_refusal(response)),
+        }
+    }
+
+    /// Writes worktree order and reads. A stale base is a domain answer: the caller receives the
+    /// stored document with `conflict` set.
+    pub async fn workspace_view_put(
+        &self,
+        workspace_id: &str,
+        base_revision: u64,
+        worktree_order: Option<Vec<String>>,
+        read: Vec<crate::remote::machine_protocol::PaneMarkRead>,
+    ) -> Result<crate::remote::machine_protocol::WorkspaceViewPutOutcome, IpcError> {
+        match self
+            .send_request(DaemonRequest::WorkspaceViewPut {
+                workspace_id: workspace_id.to_owned(),
+                base_revision,
+                worktree_order,
+                read,
+            })
+            .await?
+        {
+            DaemonResponse::WorkspaceViewOk { view } => {
+                Ok(crate::remote::machine_protocol::WorkspaceViewPutOutcome {
+                    view,
+                    conflict: false,
+                })
+            }
+            DaemonResponse::WorkspaceViewConflict { view } => {
+                Ok(crate::remote::machine_protocol::WorkspaceViewPutOutcome {
+                    view,
+                    conflict: true,
+                })
+            }
+            response => Err(document_refusal(response)),
         }
     }
 
@@ -6505,6 +6669,13 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
 
     /// Whether the daemon serves `CloseWorkspaceSessions`. An older daemon cannot end a removed
     /// project's sessions, so the remove dialog says they keep running.
+    /// Whether the daemon keeps per-workspace view documents. An error means "not known yet",
+    /// so a caller does not remember it as unsupported.
+    pub async fn supports_workspace_view(&self) -> Result<bool, IpcError> {
+        self.supports_capability(crate::daemon::protocol::WORKSPACE_VIEW_CAPABILITY)
+            .await
+    }
+
     pub async fn supports_close_workspace_sessions(&self) -> bool {
         self.supports_capability(crate::daemon::protocol::CLOSE_WORKSPACE_SESSIONS_CAPABILITY)
             .await
@@ -6658,8 +6829,33 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         }
     }
 
+    /// Ends a session and leaves every layout alone: restarts and cleanup.
     pub async fn close_terminal(&self, session_id: &str) -> Result<(), IpcError> {
-        if session_id.starts_with("daemon-session:") {
+        self.close_terminal_with(session_id, false).await
+    }
+
+    /// A user close: the session ends and its panes leave every layout that shows it.
+    pub async fn close_terminal_everywhere(&self, session_id: &str) -> Result<(), IpcError> {
+        self.close_terminal_with(session_id, true).await
+    }
+
+    async fn close_terminal_with(
+        &self,
+        session_id: &str,
+        remove_panes: bool,
+    ) -> Result<(), IpcError> {
+        // The daemon carries out a user close of a paired session: it keeps the intent while the
+        // owner is unreachable.
+        let deferred = remove_panes
+            && session_id.starts_with("daemon-session:")
+            && matches!(
+                self.send_request(DaemonRequest::GetCapabilities).await,
+                Ok(DaemonResponse::CapabilitiesOk { capabilities })
+                    if capabilities.iter().any(|name| {
+                        name == crate::daemon::protocol::PAIRED_CLOSE_INTENT_CAPABILITY
+                    })
+            );
+        if !deferred && session_id.starts_with("daemon-session:") {
             // P12 (round 2): a failed descriptor lookup must not silently skip
             // the remote close — local close is then not proof that the remote
             // PTY terminated, so surface uncertainty instead of masking it.
@@ -6677,6 +6873,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                             request: crate::remote::machine_protocol::CloseSessionRequest {
                                 request_id: cleanup_req_id.clone(),
                                 daemon_epoch: descriptor.target.daemon_epoch,
+                                remove_panes: false,
                             },
                         },
                     };
@@ -6786,6 +6983,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         let resp = self
             .send_request(DaemonRequest::Close {
                 session_id: session_id.to_string(),
+                remove_panes,
             })
             .await?;
 
@@ -6875,6 +7073,36 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         }
     }
 
+    /// Reopens a failed or interrupted pane that has no process.
+    pub async fn retry_pane_restore(&self, session_id: &str) -> Result<(), IpcError> {
+        let resp = self
+            .send_request(DaemonRequest::RetryPaneRestore {
+                session_id: session_id.to_string(),
+            })
+            .await?;
+
+        match resp {
+            DaemonResponse::RetryPaneRestoreOk => Ok(()),
+            DaemonResponse::Error {
+                message,
+                code,
+                details,
+            } => {
+                // What still runs the pane's agent, when that is why the retry was refused.
+                let mut merged = match details {
+                    Some(serde_json::Value::Object(details)) => details,
+                    _ => serde_json::Map::new(),
+                };
+                merged.insert("code".into(), serde_json::json!(code));
+                Err(IpcError::new(IpcErrorCode::InternalError, message).with_details(merged.into()))
+            }
+            _ => Err(IpcError::new(
+                IpcErrorCode::InternalError,
+                "Unexpected daemon response",
+            )),
+        }
+    }
+
     pub async fn resume_terminal(&self, session_id: &str) -> Result<(), IpcError> {
         let resp = self
             .send_request(DaemonRequest::Resume {
@@ -6913,9 +7141,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         }
     }
 
-    pub async fn list_session_summaries(
-        &self,
-    ) -> Result<Option<Vec<SessionSummaryEntry>>, IpcError> {
+    pub async fn list_session_summaries(&self) -> Result<Option<SessionSummaries>, IpcError> {
         let mut slot = self.connection.lock().await;
         let cached = slot.take();
         let from_cache = cached.is_some();
@@ -6945,9 +7171,16 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         };
         *slot = Some(conn);
         match response {
-            DaemonResponse::ListSessionSummariesOk { epoch, sessions } => {
+            DaemonResponse::ListSessionSummariesOk {
+                epoch,
+                completeness,
+                sessions,
+            } => {
                 *self.epoch.write() = Some(epoch);
-                Ok(Some(sessions))
+                Ok(Some(SessionSummaries {
+                    completeness,
+                    sessions,
+                }))
             }
             DaemonResponse::Error { message, .. } => Err(IpcError::internal(message)),
             _ => Err(IpcError::internal(
@@ -8047,6 +8280,54 @@ mod close_workspace_sessions_tests {
         assert_eq!(older.code, IpcErrorCode::DaemonUpgradeRequired);
         let failed = close_workspace_sessions_capability_error("catalog unreadable".into(), true);
         assert_eq!(failed.code, IpcErrorCode::InternalError);
+    }
+}
+
+#[cfg(test)]
+mod current_layout_tests {
+    use super::*;
+    use crate::remote::machine_protocol::SharedLayout;
+
+    fn refusal(code: Option<&str>) -> DaemonResponse {
+        DaemonResponse::Error {
+            message: "refused".into(),
+            code: code.map(str::to_owned),
+            details: None,
+        }
+    }
+
+    fn document() -> DaemonResponse {
+        DaemonResponse::LayoutOk {
+            layout: SharedLayout::empty_for("ws", None),
+        }
+    }
+
+    #[test]
+    fn only_a_daemon_without_layouts_answers_that_there_is_none() {
+        let older = current_layout_reply(refusal(None), "ws", false).unwrap();
+        assert!(older.is_none());
+        let failed = current_layout_reply(refusal(None), "ws", true).unwrap_err();
+        assert_eq!(failed.code, IpcErrorCode::InternalError);
+        for advertised in [false, true] {
+            current_layout_reply(
+                refusal(Some("MACHINE_SERVICE_UNAVAILABLE")),
+                "ssh:host",
+                advertised,
+            )
+            .unwrap_err();
+        }
+    }
+
+    #[test]
+    fn an_older_daemon_cannot_vouch_for_the_layout_of_an_ssh_project() {
+        assert!(current_layout_reply(document(), "ws", false)
+            .unwrap()
+            .is_some());
+        assert!(current_layout_reply(document(), "ssh:host", true)
+            .unwrap()
+            .is_some());
+        let unknown = current_layout_reply(document(), "ssh:host", false).unwrap_err();
+        assert_eq!(unknown.code, IpcErrorCode::DaemonUpgradeRequired);
     }
 }
 

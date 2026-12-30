@@ -1,5 +1,6 @@
 use crate::daemon::instance_lock::DaemonLockFiles;
 use crate::daemon::manifest::{HandoverManifest, HandoverRoute};
+use crate::daemon::pane_continuity::store::PaneContinuityStore;
 use crate::terminal::TerminalService;
 pub use ferryx_daemon_client::daemon::handover::SupervisorLeaseHandover;
 pub(crate) use ferryx_daemon_client::daemon::handover::COMMIT_DRAIN_DEADLINE;
@@ -361,6 +362,8 @@ pub struct HandoverManager {
     /// listeners. Closed while a commit is decided (Committing) and permanently once the
     /// decision is Retired, so a retired predecessor never accepts on a socket it handed over.
     accept_gate: tokio::sync::watch::Sender<bool>,
+    /// Ticked when a refusing spawn gate admits spawns again.
+    spawn_gate_reopened: tokio::sync::watch::Sender<u64>,
     /// Set once the commit decision is written and the public listeners belong to the
     /// successor. Every accept loop then closes its own listener copy: a draining predecessor
     /// that kept it open left the path connectable with nobody accepting, so after the owner
@@ -372,6 +375,8 @@ pub struct HandoverManager {
     spawn_owners: std::sync::atomic::AtomicUsize,
     pub legacy_socket_path: Arc<RwLock<Option<PathBuf>>>,
     canonical_lock_files: Arc<Mutex<Option<DaemonLockFiles>>>,
+    /// The continuity store a commit closes before the successor may read it.
+    pane_store: std::sync::OnceLock<Arc<PaneContinuityStore>>,
     canonical_socket_path: PathBuf,
     is_draining: Arc<AtomicBool>,
     pub in_flight: Mutex<usize>,
@@ -700,6 +705,16 @@ impl HandoverManager {
         })
     }
 
+    /// Subscribe before [`Self::retain_spawn_owner`] to learn when a refusal is worth retrying.
+    pub fn subscribe_spawn_gate(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.spawn_gate_reopened.subscribe()
+    }
+
+    fn reopen_spawn_gate(&self) {
+        self.spawn_gate_reopened
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
     pub fn retain_spawn_owner(self: &Arc<Self>) -> Result<SpawnOwnerGuard, String> {
         let status = self.status.write();
         if *status == HandoverStatus::Retiring {
@@ -729,11 +744,13 @@ impl HandoverManager {
             #[cfg(unix)]
             inherited_listeners: Mutex::new(InheritedListeners::default()),
             accept_gate: tokio::sync::watch::channel(true).0,
+            spawn_gate_reopened: tokio::sync::watch::channel(0).0,
             listeners_handed_over: tokio::sync::watch::channel(false).0,
             accept_counts: Default::default(),
             spawn_owners: std::sync::atomic::AtomicUsize::new(0),
             legacy_socket_path: Arc::new(RwLock::new(None)),
             canonical_lock_files: Arc::new(Mutex::new(None)),
+            pane_store: std::sync::OnceLock::new(),
             canonical_socket_path,
             is_draining: Arc::new(AtomicBool::new(false)),
             in_flight: Mutex::new(0),
@@ -789,6 +806,20 @@ impl HandoverManager {
         F: FnOnce() + Send + 'static,
     {
         self.commit_callbacks.lock().push(Box::new(callback));
+    }
+
+    /// Registers the store whose writes end with this daemon's ownership.
+    pub(crate) fn guard_pane_writes(&self, store: Arc<PaneContinuityStore>) {
+        if self.pane_store.set(store).is_err() {
+            tracing::warn!("a pane continuity store is already registered for handover");
+        }
+    }
+
+    /// Blocking: closing waits for the store writes in progress.
+    fn set_pane_writes_closed(&self, closed: bool) {
+        if let Some(store) = self.pane_store.get() {
+            store.set_writes_closed(closed);
+        }
     }
 
     pub fn set_lock_files(&self, lock_files: DaemonLockFiles) {
@@ -1015,6 +1046,7 @@ impl HandoverManager {
             *status = HandoverStatus::Prepared;
         }
         drop(status);
+        self.set_pane_writes_closed(false);
         self.set_accept_gate(true);
     }
 
@@ -1131,6 +1163,7 @@ impl HandoverManager {
         );
         if let ShutdownDecision::CountChanged { .. } = decision {
             *status = prior;
+            self.reopen_spawn_gate();
         }
         decision
     }
@@ -1274,7 +1307,12 @@ impl HandoverManager {
             .map_err(|error| format!("Failed to persist handover route: {error}"))?;
         }
 
-        self.record_decision(true)?;
+        // Closed before the decision: once it is readable, the successor may read the store.
+        self.set_pane_writes_closed(true);
+        if let Err(error) = self.record_decision(true) {
+            self.set_pane_writes_closed(false);
+            return Err(error);
+        }
         match fs::remove_file(&self.canonical_socket_path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1317,6 +1355,9 @@ impl HandoverManager {
                 "{HANDOVER_BUSY}: in-flight requests did not finish within {COMMIT_DRAIN_DEADLINE:?}"
             ));
         }
+        // Closed before the decision: once it is readable, the successor may read the store, so
+        // every accepted layout write is already on disk. `reopen_commit_gate` undoes this.
+        self.set_pane_writes_closed(true);
         let mut status_guard = self.status.write();
         if *status_guard != HandoverStatus::Committing {
             let observed = *status_guard;
@@ -1475,6 +1516,8 @@ impl HandoverManager {
         }
 
         *status_guard = HandoverStatus::Active;
+        self.set_pane_writes_closed(false);
+        self.reopen_spawn_gate();
         Ok(())
     }
 

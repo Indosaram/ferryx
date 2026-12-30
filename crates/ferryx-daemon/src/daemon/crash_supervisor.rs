@@ -1183,6 +1183,7 @@ impl RestartLog {
             ("pid", pid.to_string()),
             ("supervised", "off".to_string()),
             ("decision", "serve_once".to_string()),
+            ("continuity", "1".to_string()),
         ])
     }
 
@@ -1194,6 +1195,7 @@ impl RestartLog {
             ("pid", pid.to_string()),
             ("supervised", "on".to_string()),
             ("decision", "supervise".to_string()),
+            ("continuity", "1".to_string()),
         ])
     }
 
@@ -1225,6 +1227,7 @@ impl RestartLog {
             ("attempt", attempt.to_string()),
             ("after_ms", after.as_millis().to_string()),
             ("decision", "restart".to_string()),
+            ("continuity", "1".to_string()),
         ])
     }
 

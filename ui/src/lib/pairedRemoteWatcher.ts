@@ -1,11 +1,21 @@
+import { isRemoteSessionGoneCode } from "./paneContinuity";
+import {
+  followUnattachedPanes,
+  isAwaitingOwner,
+  isHeldElsewhere,
+  settleExitedPairedPane,
+  settleLostPairedPane,
+  type PairedPaneContext,
+} from "./pairedPaneRebind";
 import {
   getPairedHostReachability,
   subscribePairedHostReachability,
   type ReachabilityState,
 } from "./pairedHostReachability";
+import { noteMachineAnswered } from "./machineContact";
 import { isPairedWorkspaceId } from "./remoteProject";
 import { isStandbyBackendSessionId } from "./sessionLifecycle";
-import { onTerminalRemoteStatus, toIpcError } from "./tauri";
+import { onPairedHostPanesChanged, onTerminalRemoteStatus, toIpcError } from "./tauri";
 import type { PairedTerminalStatusDescriptor, TerminalRemoteStatus, TerminalSession } from "./types";
 import type {
   LocalRecoveryAdmissionResult,
@@ -14,12 +24,6 @@ import type {
 } from "../state/workspaceStore";
 
 export const PAIRED_REMOTE_WATCHER_RETRY_INTERVAL_MS = 30_000;
-
-const REMOTE_SESSION_GONE_CODES = new Set([
-  "SESSION_EXPIRED",
-  "SESSION_NOT_FOUND",
-  "STALE_EPOCH",
-]);
 
 const PAIRED_PERMANENT_BLOCK_CODES = new Set([
   "CONTROL_CONFLICT",
@@ -85,14 +89,7 @@ const PERMANENT_DETAIL_KINDS = new Set(["authentication", "protocol", "staleGene
 const TRANSIENT_MESSAGE_RE =
   /\b(timed?\s*out|timeout|(host|daemon|remote|service|temporarily)\s+unavailable|unreachable|connection\s+(refused|reset|closed|lost|aborted)|network|offline|econnrefused|econnreset|broken pipe|eof|socket hang up|reboot|restarting)\b/i;
 
-/**
- * Codes proving the remote daemon no longer holds this PTY (for example after a host reboot or
- * session expiry). The pane must transition to `REMOTE_SESSION_GONE` so its agent resumes or its
- * shell respawns instead of blocking or retrying the vanished backend forever.
- */
-export function isRemoteSessionGoneCode(code: string | null | undefined): boolean {
-  return typeof code === "string" && REMOTE_SESSION_GONE_CODES.has(code.trim());
-}
+export { isRemoteSessionGoneCode };
 
 /**
  * True when an error from reconnecting/respawning a remote session indicates a temporary outage
@@ -162,9 +159,12 @@ export function pairedHostMachineId(hostId: string): string {
 export type PairedRemoteWatcherProject = {
   workspaceId: string;
   target?: { kind: string; hostId?: string } | null;
+  remoteWorkspaceId?: string;
 };
 
 export type PairedRemoteWatcherOptions = {
+  /** The owner a lost pane asks for its replacement; defaults to the paired host's daemon. */
+  ownerFor?: PairedPaneContext["ownerFor"];
   listProjects: () => readonly PairedRemoteWatcherProject[];
   getState: (workspaceId: string) => WorkspaceState | null;
   dispatch: (workspaceId: string, action: WorkspaceAction) => void;
@@ -179,6 +179,8 @@ export type PairedRemoteWatcherOptions = {
   /** Optional subscription invoked when workspace snapshots / project lists change. */
   subscribeSnapshots?: (listener: () => void) => () => void;
   onHostOnline?: (hostId: string | null) => void;
+  /** A paired host announced that its panes changed. */
+  subscribePanesChanged?: (listener: (hostId: string) => void) => Promise<() => void>;
   retryIntervalMs?: number;
 };
 
@@ -279,6 +281,8 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
   const lastReachability = new Map<string, ReachabilityState>();
   const hostsSeenOffline = new Set<string>();
   const maxObservedGeneration = new Map<string, number>();
+  /** What the local daemon last reported of a proxy: its first "connected" can be left from an earlier link. */
+  const lastReport = new Map<string, Pick<TerminalRemoteStatus, "state" | "generation">>();
 
   const disposeInFlight = (workspaceId: string, sessionId: string) => {
     const key = `${workspaceId}\u0000${sessionId}`;
@@ -362,13 +366,16 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
       isGone || isCleanExit || status.state === "connected" || isPermanentBlock;
     if (!descriptorMatchesSession(status, project, session, requirePairedDescriptor)) return;
 
+    const ownerTarget = asPairedDescriptor(status.descriptor)?.target;
+    const owner = ownerTarget && "machineId" in ownerTarget ? ownerTarget : null;
+
     if (isGone) {
       disposeInFlight(project.workspaceId, session.id);
       maxObservedGeneration.delete(backendSessionId);
-      options.dispatch(project.workspaceId, {
-        type: "REMOTE_SESSION_GONE",
+      void settleLostPairedPane(options, project, {
         sessionId: session.id,
         backendSessionId,
+        owner,
       });
       return;
     }
@@ -376,11 +383,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
     if (isCleanExit) {
       disposeInFlight(project.workspaceId, session.id);
       maxObservedGeneration.delete(backendSessionId);
-      options.dispatch(project.workspaceId, {
-        type: "REMOTE_SESSION_EXITED",
-        sessionId: session.id,
-        backendSessionId,
-      });
+      void settleExitedPairedPane(options, project, { sessionId: session.id, backendSessionId, owner });
       return;
     }
 
@@ -395,6 +398,11 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
     if (status.state === "connected") {
       if (status.generation <= 0) return;
       if (status.generation < highWater) return;
+      const reported = lastReport.get(backendSessionId);
+      lastReport.set(backendSessionId, status);
+      if (reported && (reported.state !== "connected" || status.generation > reported.generation)) {
+        noteMachineAnswered(project.workspaceId);
+      }
       maxObservedGeneration.set(backendSessionId, status.generation);
       disposeInFlight(project.workspaceId, session.id);
       applySessionPatch(project.workspaceId, session.id, backendSessionId, (current) => {
@@ -404,12 +412,14 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
           current.lifecycle === "running" &&
           current.recoveryState == null &&
           current.backendUnavailableReason == null &&
-          current.remoteFailure == null
+          current.remoteFailure == null &&
+          (!owner || current.ownerSessionId === owner.sessionId)
         ) {
           return null;
         }
         return {
           ...current,
+          ...(owner ? { ownerSessionId: owner.sessionId, daemonEpoch: owner.daemonEpoch } : {}),
           lifecycle: "running",
           remoteConnectionState: "connected",
           remoteGeneration: status.generation,
@@ -424,6 +434,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
       return;
     }
 
+    lastReport.set(backendSessionId, status);
     // Paired proxies report generation 0 whenever they hold no active controller (e.g. disconnected
     // or reconnecting mid-session). Reject lower non-zero generations as stale without erasing the
     // observed high-water mark.
@@ -438,12 +449,17 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
         if (
           current.recoveryState?.phase === "blocked" &&
           current.recoveryState.reason === failureMessage &&
-          current.remoteConnectionState === "disconnected"
+          current.remoteConnectionState === "disconnected" &&
+          (current.remoteFailure?.holder ?? null) === (status.failure?.holder ?? null) &&
+          (current.remoteFailure?.takeover ?? false) === (status.failure?.takeover ?? false) &&
+          (current.remoteFailure?.takenGeneration ?? null) === (status.failure?.takenGeneration ?? null) &&
+          (!owner || current.ownerSessionId === owner.sessionId)
         ) {
           return null;
         }
         return {
           ...current,
+          ...(owner ? { ownerSessionId: owner.sessionId, daemonEpoch: owner.daemonEpoch } : {}),
           recoveryState: { phase: "blocked", reason: failureMessage },
           backendUnavailableReason: failureMessage,
           remoteConnectionState: "disconnected",
@@ -475,12 +491,27 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
     });
   };
 
+  const followChangedPanes = (hostId: string) => {
+    if (stopped) return;
+    void followUnattachedPanes(options, hostId, () => (stopped ? [] : options.listProjects()))
+      .catch((error: unknown) => console.warn("Panes this computer is not attached to are not readable yet:", error));
+  };
+
+  let unsubscribePanesChanged: (() => void) | null = null;
+  void (options.subscribePanesChanged ?? onPairedHostPanesChanged)(followChangedPanes)
+    .then((unsubscribe) => {
+      if (stopped) unsubscribe();
+      else unsubscribePanesChanged = unsubscribe;
+    })
+    .catch((error: unknown) => console.warn("Paired pane changes are not observed:", error));
+
   const nudgePairedSessions = (
     targetHostId: string | null,
     nudgeOptions?: { includeConnected?: boolean },
   ) => {
     if (stopped) return;
     const includeConnected = nudgeOptions?.includeConnected === true;
+    const unattachedHosts = new Set<string>();
     for (const project of options.listProjects()) {
       if (!isPairedProject(project)) continue;
       const hostId = pairedProjectHostId(project);
@@ -489,11 +520,16 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
       if (!state) continue;
       for (const session of Object.values(state.sessions)) {
         if (!session.backendSessionId || isStandbyBackendSessionId(session.backendSessionId)) continue;
+        // Nothing to retry for a pane another device controls or one waiting for its owner: the
+        // owner's rows say what became of it.
+        if (isHeldElsewhere(session) || isAwaitingOwner(session)) {
+          if (hostId) unattachedHosts.add(hostId);
+          continue;
+        }
         if (session.lifecycle === "exited") continue;
         if (session.recoveryState?.phase === "blocked") {
           if (isRemoteSessionGoneCode(session.recoveryState.reason)) {
-            options.dispatch(project.workspaceId, {
-              type: "REMOTE_SESSION_GONE",
+            void settleLostPairedPane(options, project, {
               sessionId: session.id,
               backendSessionId: session.backendSessionId,
             });
@@ -533,6 +569,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
         }
       }
     }
+    unattachedHosts.forEach(followChangedPanes);
   };
 
   seedReachability();
@@ -596,6 +633,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
     eventTarget?.removeEventListener("focus", handleWindowFocus);
     unsubscribeSnapshots?.();
     unsubscribeReachability();
+    unsubscribePanesChanged?.();
     unlistenStatus?.();
     unlistenStatus = null;
     for (const dispose of inFlight.values()) dispose();

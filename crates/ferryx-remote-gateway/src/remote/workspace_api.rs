@@ -1,6 +1,7 @@
 //! Machine-only project routes. Blocking transactions share the daemon admission gate.
 pub mod layout;
 pub mod ssh_worktrees;
+pub mod view;
 pub mod worktrees;
 use super::{
     auth::{DeviceAccessScope, DevicePermission},
@@ -270,6 +271,10 @@ fn status(code: &str) -> u16 {
         | "WORKTREE_BUSY"
         | "DIRTY_WORKTREE"
         | "WORKTREE_LOCKED"
+        | "WORKTREE_PANES_UNKNOWN"
+        | "WORKTREE_PANES_CHANGED"
+        | "WORKTREE_PANE_CLOSE_FAILED"
+        | "WORKTREE_PANES_CLOSING"
         | "UNMERGED_BRANCH"
         | "WORKTREE_EXISTS"
         | "WORKTREE_REMOVED_BRANCH_RETAINED"
@@ -1378,6 +1383,15 @@ pub async fn sidebar(State(state): State<Arc<RemoteGatewayState>>, headers: Head
                     model
                 });
                 let mut body = serde_json::json!({ "model": model });
+                // The saved rows stay; the reader overlays what the owner daemon holds now.
+                if !services.workspaces.sidebar.desktop_connected() {
+                    body["live"] = false.into();
+                    // Their registry rows remain, so the reader must not add them back.
+                    match services.workspaces.removed_desktop_projects() {
+                        Ok(removed) => body["removedProjects"] = removed.into(),
+                        Err(error) => tracing::warn!(%error, "Removed projects unreadable"),
+                    }
+                }
                 if let Some(lifecycle) = lifecycle {
                     body["lifecycle"] = lifecycle;
                 }

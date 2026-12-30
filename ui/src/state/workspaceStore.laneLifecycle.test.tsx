@@ -41,6 +41,32 @@ describe("project-root lifecycle persistence", () => {
     unmount();
   });
 
+  it.each([
+    ["saves a pin whose row was dragged inside the undo window", "active", 1, "pinned"],
+    ["leaves a row alone that was settled elsewhere inside the undo window", "settled", 0, "settled"],
+  ] as const)("%s", async (_name, meanwhile, expectedRevision, shown) => {
+    const api = transport();
+    setLaneLifecycleTransport(api);
+    vi.spyOn(toast, "error").mockReturnValue("");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { result, unmount } = renderHook(() => useWorkspaceStore({ workspaceId: "ferryx", initialWorktrees: [root], services }));
+    await act(async () => { await result.current.refreshLaneLifecycles(); });
+    act(() => result.current.beginLaneLifecycle({ worktreeKey: saved.worktreeKey, workspaceId: "ferryx", path: root.path, action: "pin" }));
+    // The hub stores the row for the first time, and refuses a write that names another revision.
+    const row = { ...saved, state: meanwhile, effectiveState: meanwhile, revision: 1 };
+    api.read = vi.fn(async () => ({ sections: [{ workspaceId: "ferryx", rows: [row] }], revision: 1 }));
+    api.write = vi.fn(async (request) => {
+      if (request.expectedRevision !== row.revision) throw new Error("the row moved on");
+      return { ...saved, revision: 2 };
+    });
+    await act(async () => { await result.current.refreshLaneLifecycles(); });
+    await act(async () => { await result.current.commitLaneLifecycle(saved.worktreeKey); });
+    expect(api.write).toHaveBeenCalledWith(expect.objectContaining({ action: "pin", expectedRevision }));
+    expect(result.current.state.laneLifecycle?.[saved.worktreeKey]).toBe(shown);
+    expect(result.current.state.lanePending?.[saved.worktreeKey]).toBeUndefined();
+    unmount();
+  });
+
   it("pins an unmanaged project's tab under the same key the sidebar renders", async () => {
     const api = transport();
     setLaneLifecycleTransport(api);

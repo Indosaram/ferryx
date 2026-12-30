@@ -79,6 +79,7 @@ let timeline: string[] = [];
 let fetchImpl: typeof fetch;
 let stateBody: unknown;
 let sessionsPayload: unknown;
+let sessionsCompleteness = "complete";
 let socketsFactory: () => any;
 let deferStateResponse = false;
 let stateDeferreds: Array<{ promise: Promise<TunnelResponse>; resolve: (value: TunnelResponse) => void }> = [];
@@ -263,6 +264,7 @@ beforeEach(() => {
   openedSocketPaths = [];
   eventSockets = [];
   worktreeIdentitySlug = "main";
+  sessionsCompleteness = "complete";
   sessionsPayload = [
     session(SID_FIRST, "first shell"),
     session(SID_SECOND, "second shell"),
@@ -364,7 +366,7 @@ beforeEach(() => {
         if ((init?.method ?? "GET") === "POST") {
           return respond({ revision: "1", ...session(SID_FIRST, "spawned session") });
         }
-        return respond({ revision: "1", completeness: "complete", sessions: sessionsPayload });
+        return respond({ revision: "1", completeness: sessionsCompleteness, sessions: sessionsPayload });
       }
       if (path.startsWith("/api/v1/workspace/state")) {
         if (deferStateResponse) {
@@ -812,6 +814,20 @@ describe("always-follow desktop focus", () => {
       expect(marked(sessionRow(SID_DESKTOP))).toBe(true);
     });
     expect(postSelectPaths()).toHaveLength(0);
+  });
+
+  it("remembers the pane of a worktree whose machine lists its sessions only in part", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    sessionsPayload = [];
+    sessionsCompleteness = "partial";
+    await mountAccountApp();
+    accountSessionModule.setAccountPreferredSessionId(window.location.origin, MACHINE_ID, "ws-ferryx", "main", SID_SECOND);
+    await selectWorktreeRow();
+    // Not inside act: the selection is issued by a render, which act holds back until it ends.
+    await waitFor(() => {
+      expect(warn).toHaveBeenCalledWith("Selection failed", expect.objectContaining({ code: "INVENTORY_INCOMPLETE" }));
+    });
+    expect(accountSessionModule.getAccountPreferredSessionId(window.location.origin, MACHINE_ID, "ws-ferryx", "main")).toBe(SID_SECOND);
   });
 
   it("does not follow a desktop session the machine inventory cannot confirm", async () => {

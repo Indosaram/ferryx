@@ -13,6 +13,7 @@ import { shortcutContext, traceShortcutAction } from "./shortcutDiagnostics";
 import { getDurableNativeBinding } from "./nativeTerminalLifecycle";
 import { currentWindowLabel } from "./windowIdentity";
 import { decodeSharedLayout, type SharedLayout, type SharedTab } from "../state/layoutSync";
+import { decodeWorkspaceView, type PaneMarkRead, type WorkspaceView } from "./workspaceView";
 import {
   EMPTY_ATTENTION_SNAPSHOT,
   type AttentionAction,
@@ -52,6 +53,7 @@ export type {
   SplitOperationResponse,
   TerminalLifecyclePayload,
   TerminalReplayGap,
+  TerminalSessionList,
   TerminalSessionSummary,
   TerminalSignal,
   WorkspaceDiskProgress,
@@ -76,6 +78,8 @@ import type {
   PreparedLocalSplit,
   PairedRecoveryStatus,
   PairedSessionRetryResult,
+  PaneContinuity,
+  PersistedWorkspaceSession,
   SetBadgeCountResult,
   SplitAttachAttempt,
   SplitOperationRequest,
@@ -83,6 +87,7 @@ import type {
   StructuredIpcError,
   TerminalLifecyclePayload,
   TerminalReplayGap,
+  TerminalSessionList,
   TerminalSessionSummary,
   TerminalSignal,
   WorkspaceDiskProgress,
@@ -287,6 +292,8 @@ export type TerminalDescribeResult = {
   targetEpoch?: string | null;
   /** Whether this describes a paired proxy actor whose running=false is connection loss (INV-4). */
   isPairedProxy?: boolean | null;
+  /** See `Session.continuity`; absent from older daemons. */
+  continuity?: PaneContinuity | null;
 };
 
 function isTauri() {
@@ -959,6 +966,18 @@ export async function startSupervisor(supervisorId?: string): Promise<boolean> {
   return invokeCommand<boolean>("cmd_supervisor_start", botArg(supervisorId));
 }
 
+/** This machine's daemon settled a restore or retry of one of its own panes. */
+export async function onLocalPanesChanged(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  return listen("local_panes_changed", () => handler());
+}
+
+/** A paired host announced that its panes changed, for example after restoring one. */
+export async function onPairedHostPanesChanged(handler: (hostId: string) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  return listen<{ hostId: string }>("paired_host_panes_changed", (event) => handler(event.payload.hostId));
+}
+
 /** `panel.*` owner frames forwarded by the desktop shell as `supervisor_panel_event`. */
 export async function onSupervisorPanelEvent(handler: (event: PanelEvent) => void): Promise<UnlistenFn> {
   if (!isTauri()) return () => undefined;
@@ -1234,7 +1253,14 @@ export async function signalTerminal(request: { sessionId: string; signal: Termi
   await invokeCommand<void>("cmd_terminal_signal", request);
 }
 
-export async function closeTerminal(sessionId: string) {
+/** A close the daemon held for an unreachable owner, which that owner then refused. */
+export async function onPairedCloseRefused(handler: (reason: string) => void) {
+  if (!isTauri()) return () => {};
+  return listen<{ reason: string }>("paired-close-refused", (event) => handler(event.payload.reason));
+}
+
+/** `removePanes` marks a user close: the daemon removes the session from every layout. */
+export async function closeTerminal(sessionId: string, options?: { removePanes?: boolean }) {
   if (!isTauri()) return;
   const attachTuple = getDurableNativeBinding(sessionId);
   if (attachTuple) {
@@ -1245,7 +1271,7 @@ export async function closeTerminal(sessionId: string) {
       if (toIpcError(error).code !== "SESSION_NOT_FOUND") throw error;
     }
   }
-  await invokeCommand<void>("cmd_terminal_close", { sessionId });
+  await invokeCommand<void>("cmd_terminal_close", { sessionId, ...options });
 }
 
 export async function hibernateTerminal(sessionId: string) {
@@ -1293,6 +1319,16 @@ export function listTerminalSessions(): Promise<TerminalSessionSummary[]> {
   return terminalListQueued;
 }
 
+/**
+ * The daemon's sessions, and whether they are all of them. Anything decided from a session that is
+ * missing reads this instead of `listTerminalSessions`; a shell without the command rejects.
+ */
+export async function listTerminalInventory(): Promise<TerminalSessionList> {
+  if (!isTauri()) return [];
+  const { completeness, sessions } = await invokeCommand<{ completeness: "complete" | "partial"; sessions: TerminalSessionSummary[] }>("cmd_terminal_inventory");
+  return Object.assign([...sessions], { completeness });
+}
+
 function runTerminalList(): Promise<TerminalSessionSummary[]> {
   const call = invokeCommand<TerminalSessionSummary[]>("cmd_terminal_list");
   const clear = () => {
@@ -1306,19 +1342,27 @@ export async function getTerminalRemoteStatus(sessionId: string): Promise<import
   return invokeCommand("cmd_terminal_remote_status", { sessionId });
 }
 
+/** Asks the local daemon to reopen a failed or interrupted pane that has no process. */
+export async function retryPaneRestore(sessionId: string): Promise<void> {
+  await invokeCommand<void>("cmd_terminal_retry_pane_restore", { sessionId });
+}
+
 export async function retryTerminalRemoteSession(sessionId: string): Promise<
   { type: "retryRemoteSessionOk" } | { type: "remoteSessionError"; failure: import("./types").RemoteFailure }
 > {
   return invokeCommand("cmd_terminal_remote_retry", { sessionId });
 }
 
-/** Adopts an existing host PTY as a local paired proxy; returns the proxy session id. Never spawns. */
+/**
+ * Adopts an existing host PTY as a local paired proxy; returns the proxy session id. Never spawns.
+ * `workspaceId` is the SSH project the terminal is shown in, which then lists it among its panes.
+ */
 export async function pairedTerminalReattach(descriptor: {
   hostId: string;
   generation: string;
   target: { machineId: string; daemonEpoch: string; sessionId: string };
-}): Promise<string> {
-  return invokeCommand<string>("cmd_paired_terminal_reattach", { descriptor });
+}, workspaceId?: string): Promise<string> {
+  return invokeCommand<string>("cmd_paired_terminal_reattach", { descriptor, ...(workspaceId ? { workspaceId } : {}) });
 }
 
 /**
@@ -1334,6 +1378,8 @@ export async function retryPairedSession(request: {
   backendSessionId: string;
   daemonEpoch: string;
   incarnation: string;
+  /** Displaces the device that controls the pane, on the one attach this retry starts. */
+  takeover?: boolean;
 }): Promise<PairedSessionRetryResult> {
   return invokeCommand<PairedSessionRetryResult>("cmd_retry_paired_session", request);
 }
@@ -1668,6 +1714,12 @@ export function toIpcError(error: unknown): StructuredIpcError {
   };
 }
 
+/** The session that replaced the one a not-found answer names, if the owner recorded one. */
+export function replacementSessionId(error: unknown): string | null {
+  const id = toIpcError(error).details?.replacementSessionId;
+  return typeof id === "string" && id ? id : null;
+}
+
 export function isStructuredIpcError(error: unknown): error is StructuredIpcError {
   if (!error || typeof error !== "object") return false;
   const candidate = error as Partial<StructuredIpcError>;
@@ -1814,9 +1866,17 @@ export interface LocalRemovalReport {
   failed: { path: string; error: string }[];
 }
 
+export interface DaemonBootStart {
+  state: "afterReboot" | "afterLogin" | "never";
+  summary: string;
+  reason: string | null;
+  fix: string | null;
+}
+
 export interface DaemonSupervisorStatus {
   supported: boolean;
   enabled: boolean;
+  boot?: DaemonBootStart;
 }
 
 export async function getAgentIntegration(): Promise<AgentIntegrationStatus> {
@@ -2176,13 +2236,27 @@ export async function layoutGet(
   workspaceId: string,
   afterRevision?: number | null,
   worktreeKey?: string,
+  pendingLeaves: string[] = [],
 ): Promise<SharedLayout> {
   const raw = await invokeCommand<unknown>('cmd_layout_get', {
+    ...(pendingLeaves.length === 0 ? {} : { pendingLeaves }),
     workspaceId,
     ...(worktreeKey === undefined ? {} : { worktreeKey }),
     ...(afterRevision == null ? {} : { afterRevision }),
   });
   return decodeSharedLayout(raw);
+}
+
+/**
+ * Reads one layout document only if it is the current one: an SSH target that does not answer is an
+ * error, never the copy kept of its document. `null` when the local daemon has no shared layouts.
+ */
+export async function layoutGetCurrent(workspaceId: string, worktreeKey?: string): Promise<SharedLayout | null> {
+  const raw = await invokeCommand<unknown>('cmd_layout_get_current', {
+    workspaceId,
+    ...(worktreeKey === undefined ? {} : { worktreeKey }),
+  });
+  return raw === null ? null : decodeSharedLayout(raw);
 }
 
 /**
@@ -2206,18 +2280,70 @@ export async function layoutPut(
   return { layout: decodeSharedLayout(envelope && 'layout' in envelope ? envelope.layout : raw), conflict };
 }
 
+/** One workspace's view document; `null` when the local daemon predates `workspaceViewV1`. */
+export async function workspaceViewGet(workspaceId: string, afterRevision?: number): Promise<WorkspaceView | null> {
+  const raw = await invokeCommand<unknown>('cmd_workspace_view_get', {
+    workspaceId,
+    ...(afterRevision === undefined ? {} : { afterRevision }),
+  });
+  if (raw === null || raw === undefined) return null;
+  const view = decodeWorkspaceView(raw);
+  if (!view) throw new Error('Malformed workspace view');
+  return view;
+}
+
+/** Writes order and reads against `baseRevision`; a stale base answers the stored document. */
+export async function workspaceViewPut(
+  workspaceId: string,
+  baseRevision: number,
+  change: { worktreeOrder?: string[]; read: PaneMarkRead[] },
+): Promise<{ view: WorkspaceView; conflict: boolean }> {
+  const raw = await invokeCommand<{ view?: unknown; conflict?: unknown }>('cmd_workspace_view_put', {
+    workspaceId,
+    baseRevision,
+    ...change,
+  });
+  const view = decodeWorkspaceView(raw?.view);
+  if (!view) throw new Error('Malformed workspace view');
+  return { view, conflict: raw.conflict === true };
+}
+
 export async function clearSession(): Promise<void> {
   if (!isTauri()) return;
   return invokeCommand<void>('cmd_session_clear');
 }
 
+/** A secondary window that left a session file and will not be reopened as a window. */
+export type ClosedWindowSession = {
+  label: string;
+  /** The person closed it while this app ran. */
+  closedNow: boolean;
+  /** Not the first look since the close: its panes may have been closed elsewhere meanwhile. */
+  askOwners: boolean;
+  /** Where its file was kept when it could not be read. */
+  keptAt?: string | null;
+};
+
+/** The closed windows' files this window is to take over; no other window is given them meanwhile. */
+export async function claimClosedWindowSessions(): Promise<ClosedWindowSession[]> {
+  if (!isTauri()) return [];
+  return invokeCommand<ClosedWindowSession[]>('cmd_session_claim_closed_windows');
+}
+
+/** Reads a closed secondary window's session file, so that its panes can move to this window. */
+export async function loadClosedWindowSession(label: string): Promise<PersistedWorkspaceSession | null> {
+  if (!isTauri()) return null;
+  return invokeCommand<PersistedWorkspaceSession | null>('cmd_session_load_closed_window', { label });
+}
+
 /**
- * Deletes a closed secondary window's session file once its sessions were adopted elsewhere.
+ * Deletes a closed secondary window's session file once its panes moved elsewhere, except for the
+ * workspaces in `keep`, which still wait.
  * Session save/load/clear above are already window-scoped: Tauri injects the calling window.
  */
-export async function discardWindowSession(label: string): Promise<void> {
+export async function discardWindowSession(label: string, keep: string[] = []): Promise<void> {
   if (!isTauri()) return;
-  return invokeCommand<void>('cmd_session_discard_window', { label });
+  return invokeCommand<void>('cmd_session_discard_window', { label, keep });
 }
 
 /**

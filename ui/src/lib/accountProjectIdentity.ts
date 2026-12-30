@@ -29,6 +29,8 @@ export type AccountProjectEntry = {
 
 export type AccountProjectUnavailable =
   | "notOnThisMachine"
+  /** This machine's own project list failed to load, so whether it holds the project is unknown. */
+  | "notRead"
   | "serviceTooOld"
   | "notPaired"
   | "machineOffline"
@@ -165,7 +167,6 @@ export const desktopAccountProjectIdentityDependencies: AccountProjectIdentityDe
   closeSessionsSupported: () => projectCloseSessionsSupported(),
   async hostProjects(host) {
     const adapter = createPairedDaemonProjectAdapter({ hostId: host.hostId, generation: host.generation });
-    await adapter.capabilities();
     return (await adapter.projects()).projects;
   },
   async remoteSshProjects() {
@@ -350,9 +351,9 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
         try {
           rows = await catalog();
         } catch (error) {
-          // The entry stays a placeholder; a daemon that predates the request says so rather than
-          // claiming the project left this machine.
-          return placeholder(toIpcError(error).code === "DAEMON_UPGRADE_REQUIRED" ? "serviceTooOld" : "notOnThisMachine");
+          // The entry stays a placeholder that says why; a failed read never claims that the project
+          // left this machine.
+          return placeholder(toIpcError(error).code === "DAEMON_UPGRADE_REQUIRED" ? "serviceTooOld" : "notRead");
         }
         const row = rows.find((candidate) => candidate.workspaceId === entry.workspaceId);
         if (!row) return placeholder("notOnThisMachine");

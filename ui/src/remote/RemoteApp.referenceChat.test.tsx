@@ -4484,6 +4484,69 @@ describe("reference chat lane review fixes", () => {
     expect(screen.getByTestId("queued-follow-up-q2")).toHaveTextContent("second");
   });
 
+  it("T10: a row refused after a pane switch returns to its own pane's draft, ahead of what was typed there", async () => {
+    const submit = deferred<Response>();
+    const posted = deferred<void>();
+    const desktop = followingDesktop();
+    seedFollowUps([
+      { id: "q1", text: "and", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
+    ]);
+    installLane((call) => {
+      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) {
+        return jsonResponse(nativePage({ composer: followUpComposer(true, false) }));
+      }
+      if (call.url.includes("/submit")) {
+        posted.resolve();
+        return submit.promise;
+      }
+      return desktop(call);
+    });
+    render(<RemoteApp />);
+    await posted.promise;
+    // Typed while the row is on its way; it only happens to begin with the row's text.
+    fireEvent.change(screen.getByTestId("chat-composer-textarea"), { target: { value: "android next" } });
+    await switchToSecondTab();
+    await act(async () => {
+      submit.resolve(jsonResponse({ ok: false, error: { code: "INVALID_REQUEST", message: "no", retryable: false } }, false, 400));
+    });
+    await drainSettledResponses();
+    expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("");
+
+    await switchBackToFirstTab();
+    await waitFor(() => {
+      expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("and\nandroid next");
+    });
+    expect(screen.queryByTestId("queued-follow-up-q1")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["FORBIDDEN", undefined, "This phone can only view this session, so that message wasn't sent. "],
+    ["UNSUPPORTED", { cause: "noAgent" }, "No agent is running in this terminal, so that message wasn't sent. "],
+    ["INVALID_REQUEST", undefined, "That message was not delivered. "],
+  ])("says that a held message refused with %s %o stays in its row", async (code, details, reason) => {
+    installLane(({ url }) => {
+      if (url.includes("/prompt")) return jsonResponse(promptBody("P", false));
+      if (url.includes("/submit")) {
+        return jsonResponse({ ok: false, error: { code, message: "no", retryable: false, details } }, false, 400);
+      }
+      return undefined;
+    });
+    render(<RemoteApp />);
+    await screen.findByText("Question P");
+    const box = screen.getByTestId("chat-composer-textarea");
+    fireEvent.change(box, { target: { value: "note one" } });
+    await act(async () => { fireEvent.click(screen.getByTestId("send-button")); });
+    fireEvent.change(box, { target: { value: "" } });
+    await act(async () => { fireEvent.click(screen.getByTestId(/^held-message-send-/)); });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("chat-composer-warning"))
+        .toHaveTextContent(`${reason}It is still in the list by the message box.`);
+    });
+    expect(screen.getByTestId("chat-composer-held")).toHaveTextContent("note one");
+    expect(box).toHaveValue("");
+  });
+
   it("T10: a submitted user tail does not release the next row while activity stays idle", async () => {
     const posted: HarnessCall[] = [];
     const first = deferred<HarnessCall>();
@@ -4597,6 +4660,65 @@ describe("reference chat lane review fixes", () => {
     expect(posted.map((call) => (call.body as { params: { text: string } }).params.text)).toEqual(["second"]);
     expect(screen.queryByTestId("queued-follow-up-q2")).not.toBeInTheDocument();
     expect(screen.getByTestId("queued-follow-up-q1")).toHaveTextContent("first");
+  });
+
+  it("T10: a refused Send now puts its text in front of a draft that begins with the same words", async () => {
+    installLane((call) => {
+      if (call.url.includes("/workspace/state")) return jsonResponse(workingState("working"));
+      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) {
+        return jsonResponse(nativePage({ composer: followUpComposer(true, false) }));
+      }
+      if (call.url.includes("/submit")) {
+        return jsonResponse({ ok: false, error: { code: "INVALID_REQUEST", message: "no", retryable: false } }, false, 400);
+      }
+      return undefined;
+    });
+    seedFollowUps([
+      { id: "q1", text: "and", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
+    ]);
+    render(<RemoteApp />);
+    await laneReady();
+    fireEvent.change(screen.getByTestId("chat-composer-textarea"), { target: { value: "android next" } });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("queued-follow-up-send-now-q1"));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("and\nandroid next");
+    });
+    expect(screen.queryByTestId("queued-follow-up-q1")).not.toBeInTheDocument();
+  });
+
+  it("T10: an accepted Send now leaves a draft that begins with the same words whole", async () => {
+    const submit = deferred<Response>();
+    installLane((call) => {
+      if (call.url.includes("/workspace/state")) return jsonResponse(workingState("working"));
+      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) {
+        return jsonResponse(nativePage({ composer: followUpComposer(true, false) }));
+      }
+      if (call.url.includes("/submit")) return submit.promise;
+      return undefined;
+    });
+    seedFollowUps([
+      { id: "q1", text: "and", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
+    ]);
+    render(<RemoteApp />);
+    await laneReady();
+    fireEvent.change(screen.getByTestId("chat-composer-textarea"), { target: { value: "android next" } });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("queued-follow-up-send-now-q1"));
+    });
+    const target: ReferenceTargetRef = {
+      target: { hostId: "local", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, backendSessionId: SESSION_ID },
+    };
+    expect(referenceDrafts.read(target).sending).toBe(true);
+    await act(async () => {
+      submit.resolve(okSubmit());
+    });
+
+    await waitFor(() => expect(referenceDrafts.read(target).sending).toBe(false));
+    expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("android next");
+    expect(screen.queryByTestId("queued-follow-up-q1")).not.toBeInTheDocument();
   });
 
   it("T10: Send now says why a row waits while another message is on its way", async () => {

@@ -136,6 +136,7 @@ mod tests {
             generation: None,
             stream_attachments: None,
             target_epoch: None,
+            continuity: None,
         };
 
         assert!(paired_details.is_paired_proxy_actor());
@@ -178,6 +179,7 @@ mod tests {
             generation: None,
             stream_attachments: None,
             target_epoch: None,
+            continuity: None,
         };
 
         assert!(exited_details.is_affirmative_exit());
@@ -217,6 +219,7 @@ mod tests {
             generation: None,
             stream_attachments: None,
             target_epoch: None,
+            continuity: None,
         };
 
         assert!(!live_details.matches_incarnation("incarnation-epoch-1"));

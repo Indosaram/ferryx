@@ -20,6 +20,7 @@ const native = vi.hoisted(() => ({
   spawnTerminal: vi.fn(),
   watchDagProject: vi.fn(),
   loadSession: vi.fn(),
+  pairedTerminalReattach: vi.fn(),
   saveSession: vi.fn(),
   isTauriRuntime: vi.fn(),
   retryPairedSession: vi.fn(),
@@ -36,6 +37,14 @@ const native = vi.hoisted(() => ({
 const storeObservation = vi.hoisted(() => ({ ensure: vi.fn(), state: null as import("./state/workspaceStore").WorkspaceState | null,
   persist: undefined as Parameters<typeof import("./state/workspaceStore").setLocalRecoveryPersistence>[0] }));
 const fixtureEvents = vi.hoisted(() => new EventTarget());
+const ownerOverride = vi.hoisted(() => ({ current: null as null | Record<string, unknown> }));
+vi.mock("./lib/pairedDaemonProject", async (original) => {
+  const actual = await original<typeof import("./lib/pairedDaemonProject")>();
+  return { ...actual,
+    createPairedDaemonProjectAdapter: (...args: Parameters<typeof actual.createPairedDaemonProjectAdapter>) =>
+      ownerOverride.current ?? actual.createPairedDaemonProjectAdapter(...args),
+  };
+});
 vi.mock("./state/workspaceStore", async (original) => {
   const actual = await original<typeof import("./state/workspaceStore")>();
   return { ...actual,
@@ -61,6 +70,7 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
   getInitialProject: async () => ({ workspaceId: "local", repoRoot: "/local", gitRoot: null }),
   detectAgents: async () => [],
   listTerminalSessions: async () => [],
+  listTerminalInventory: async () => [],
   ensureTerminalEvents: async () => undefined,
   onWorktreeChanged: async () => () => undefined,
   onTerminalRemoteStatus: async (handler: (status: import("./lib/types").TerminalRemoteStatus) => void) => {
@@ -124,7 +134,8 @@ vi.mock("./lib/remoteProject", async (importOriginal) => ({
   registerRemoteProject: native.registerRemoteProject,
 }));
 
-vi.mock("./state/pairedProjectWorktrees", () => ({
+vi.mock("./state/pairedProjectWorktrees", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./state/pairedProjectWorktrees")>(),
   listPairedProjectWorktrees: async (project: RegisteredProject) => [{
     path: project.repoRoot, branch: "main", head: "HEAD", bare: false,
     detached: false, locked: null, prunable: null,
@@ -164,7 +175,7 @@ vi.mock("./components/SettingsDialog", () => ({ SettingsDialog: () => null }));
 let triggerUnavailable: ((sessionId: string, backendSessionId: string, reason: string | null, bindingKey: string | null) => void) | null = null;
 let reconnectPairedSession: ((sessionId: string) => Promise<void> | void) | null = null;
 let reconnectSshSession: ((sessionId: string) => Promise<void> | void) | null = null;
-let requestRecoveryAdmission: ((frontendSessionId: string, onResult: (result: import("./state/workspaceStore").LocalRecoveryAdmissionResult) => void) => () => void) | null = null;
+let requestRecoveryAdmission: ((frontendSessionId: string, onResult: (result: import("./state/workspaceStore").LocalRecoveryAdmissionResult) => void, targetWorkspaceId?: string, takeover?: boolean) => () => void) | null = null;
 const admissionCancellations = new Set<() => void>();
 
 function nextFixtureEvent(name: string) {
@@ -201,7 +212,10 @@ async function renderRestoredApp() {
   }
 }
 
-async function requestPairedAdmission(onResult: (result: import("./state/workspaceStore").LocalRecoveryAdmissionResult) => void) {
+async function requestPairedAdmission(
+  onResult: (result: import("./state/workspaceStore").LocalRecoveryAdmissionResult) => void,
+  takeover?: boolean,
+) {
   const entered = nextFixtureEvent("retry-entered");
   const original = native.retryPairedSession.getMockImplementation();
   native.retryPairedSession.mockImplementationOnce((...args: unknown[]) => {
@@ -212,7 +226,7 @@ async function requestPairedAdmission(onResult: (result: import("./state/workspa
   try {
     let cancel = () => {};
     await act(async () => {
-      cancel = requestRecoveryAdmission!("paired-session", onResult);
+      cancel = requestRecoveryAdmission!("paired-session", onResult, undefined, takeover);
       await entered.promise;
     });
     return cancel;
@@ -229,7 +243,7 @@ vi.mock("./components/TerminalSplitView", () => ({
     onReconnectSshSession,
   }: {
     onBackendSessionUnavailable?: (sessionId: string, backendSessionId: string, reason: string | null, bindingKey: string | null) => void;
-    onRefreshSessionIdentity?: (frontendSessionId: string, onResult: (result: import("./state/workspaceStore").LocalRecoveryAdmissionResult) => void) => () => void;
+    onRefreshSessionIdentity?: (frontendSessionId: string, onResult: (result: import("./state/workspaceStore").LocalRecoveryAdmissionResult) => void, targetWorkspaceId?: string, takeover?: boolean) => () => void;
     onReconnectPairedSession?: (sessionId: string) => Promise<void> | void;
     onReconnectSshSession?: (sessionId: string) => Promise<void> | void;
   }) => {
@@ -237,8 +251,8 @@ vi.mock("./components/TerminalSplitView", () => ({
       triggerUnavailable = onBackendSessionUnavailable ?? null;
       reconnectPairedSession = onReconnectPairedSession ?? null;
       reconnectSshSession = onReconnectSshSession ?? null;
-      requestRecoveryAdmission = onRefreshSessionIdentity ? (sessionId, onResult) => {
-        const cancel = onRefreshSessionIdentity(sessionId, onResult);
+      requestRecoveryAdmission = onRefreshSessionIdentity ? (sessionId, onResult, targetWorkspaceId, takeover) => {
+        const cancel = onRefreshSessionIdentity(sessionId, onResult, targetWorkspaceId, takeover);
         admissionCancellations.add(cancel);
         return () => { admissionCancellations.delete(cancel); cancel(); };
       } : null;
@@ -257,6 +271,7 @@ import { resetWorkspaceRestore } from "./state/workspaceRestore";
 import { clearWorkspaceSnapshot, getWorkspaceSnapshot, setWorkspaceSnapshot, subscribeWorkspaceSnapshots } from "./state/workspaceSnapshotCache";
 import { clearHmrWorkspaceState } from "./state/hmrWorkspaceState";
 import { setLocalRecoveryPersistence } from "./state/workspaceStore";
+import { notePaneContinuitySupport, resetPaneContinuitySupport } from "./lib/paneContinuity";
 
 // Real paired host keys are `<relay origin>/host/<machineId>`; descriptor targets carry the bare id.
 const PAIRED_HOST_ID = "https://relay.example.com/host/host-a";
@@ -334,6 +349,8 @@ describe("App paired recovery boundary", () => {
     admissionCancellations.clear();
     cleanup();
     resetWorkspaceRestore();
+    ownerOverride.current = null;
+    resetPaneContinuitySupport();
     remoteHostStore.reset();
     clearWorkspaceSnapshot(); setLocalRecoveryPersistence(undefined); clearHmrWorkspaceState();
   });
@@ -612,6 +629,38 @@ describe("App paired recovery boundary", () => {
     } finally { cancel(); }
   });
 
+  it("asks for the takeover once, past the conflict it answers, and an ordinary retry never asks", async () => {
+    let release!: (result: import("./lib/types").PairedSessionRetryResult) => void;
+    const response = new Promise<import("./lib/types").PairedSessionRetryResult>(resolve => { release = resolve; });
+    native.retryPairedSession.mockReturnValue(response);
+    const outcomes: import("./state/workspaceStore").LocalRecoveryAdmissionResult[] = [];
+    const cancel = await requestPairedAdmission(result => outcomes.push(result), true);
+    const identity = { backendSessionId: "paired-proxy-123", daemonEpoch: "epoch-paired", incarnation: "inc-paired" };
+    expect(native.retryPairedSession.mock.calls).toEqual([[{ ...identity, takeover: true }]]);
+    const emit = native.terminalRemoteStatusHandler;
+    if (!emit) throw new Error("Retry started without a status subscription");
+    const descriptor = { ...identity, hostId: PAIRED_HOST_ID,
+      target: { machineId: "host-a", daemonEpoch: "epoch-paired", sessionId: "host-session-1" } };
+    const conflict = { sessionId: "paired-proxy-123", descriptor, generation: 0, state: "disconnected" as const,
+      failure: { kind: "disconnected" as const, message: "CONTROL_CONFLICT", holder: "Studio", takeover: true }, replayGap: null };
+    try {
+      await act(async () => { emit(conflict); });
+      expect(outcomes).toEqual([{ kind: "pending" }]);
+      await act(async () => {
+        release({ admitted: true, ownerUnavailable: false, staleTuple: false, blocked: false, affirmativeExit: false,
+          actorIdentity: { ...identity, generation: 8 } });
+        await response;
+        emit({ ...conflict, generation: 8, state: "connected", failure: null });
+      });
+      expect(outcomes.at(-1)?.kind).toBe("ready");
+      expect(native.retryPairedSession).toHaveBeenCalledTimes(1);
+    } finally { cancel(); }
+
+    const stop = await requestPairedAdmission(() => undefined);
+    expect(native.retryPairedSession.mock.calls.at(-1)).toEqual([identity]);
+    stop();
+  });
+
   it.each(([
     "session", "descriptor-session", "descriptor-epoch", "descriptor-incarnation", "descriptor-host",
     "target-machine", "target-session", "target-epoch", "generation", "retryable", "prose", "failure-kind",
@@ -692,6 +741,13 @@ describe("App paired recovery boundary", () => {
     expect(reconnectPairedSession).not.toBeNull();
     expect(reconnectSshSession).not.toBe(reconnectPairedSession);
 
+    // The refusal was announced before this window listened, so only the daemon still knows the holder.
+    const conflict = { kind: "disconnected", message: "CONTROL_CONFLICT", holder: "Studio", takeover: true };
+    const invoke = vi.spyOn((window as any).__TAURI_INTERNALS__, "invoke").mockImplementation(async (...args: unknown[]) =>
+      args[0] === "cmd_terminal_remote_status"
+        ? { type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false, paired: { state: "disconnected", generation: 0, failure: conflict } }
+        : undefined);
+
     // When: the pane's Reconnect paired session action runs.
     let outcome!: { settled: "resolves" } | { settled: "rejects"; error: unknown };
     await act(async () => {
@@ -700,12 +756,18 @@ describe("App paired recovery boundary", () => {
         (error: unknown) => ({ settled: "rejects" as const, error }),
       );
     });
+    invoke.mockRestore();
 
     // Then: the paired owner's retry ran with the pane's tuple and the SSH retry never did.
     expect(native.retryPairedSession).toHaveBeenCalledExactlyOnceWith({ backendSessionId: "paired-proxy-123", daemonEpoch: "epoch-paired", incarnation: "inc-paired" });
     expect(native.retryTerminalRemoteSession).not.toHaveBeenCalled();
     expect(outcome.settled).toBe(expected);
-    if (outcome.settled === "rejects") expect(outcome.error).toMatchObject({ code: "CONTROL_CONFLICT" });
+    if (outcome.settled === "rejects") {
+      expect(outcome.error).toMatchObject({ code: "CONTROL_CONFLICT" });
+      expect(storeObservation.state?.sessions["paired-session"]).toMatchObject({
+        recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" }, remoteFailure: conflict,
+      });
+    }
     expect(native.spawnTerminal).not.toHaveBeenCalled();
     expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
   });
@@ -800,10 +862,11 @@ describe("App paired recovery boundary", () => {
     expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
   });
   it.each([
-    ["a replaced proxy", "inc-after-update", { targetEpoch: "epoch-target" }, "epoch-target"],
-    ["a matching proxy under a stale local epoch", "inc-before-update", { targetEpoch: "epoch-target" }, "epoch-target"],
-    ["a replaced proxy of an older daemon", "inc-after-update", {}, "epoch-before-update"],
-  ])("adopts %s for a pane of an SSH project", async (_label, incarnation, epochs, daemonEpoch) => {
+    ["a replaced proxy", "inc-after-update", { targetEpoch: "epoch-target" }, "epoch-target", false],
+    ["a matching proxy under a stale local epoch", "inc-before-update", { targetEpoch: "epoch-target" }, "epoch-target", false],
+    ["a replaced proxy of an older daemon", "inc-after-update", {}, "epoch-before-update", false],
+    ["a replaced proxy, without a takeover on Use here,", "inc-after-update", { targetEpoch: "epoch-target" }, "epoch-target", true],
+  ])("adopts %s for a pane of an SSH project", async (_label, incarnation, epochs, daemonEpoch, takeover) => {
     const workspaceId = `ssh:${"b".repeat(64)}`;
     const backendSessionId = `daemon-session:${"c".repeat(64)}`;
     const target = { kind: "ssh", hostId: "ssh-host-a" } as const;
@@ -837,13 +900,14 @@ describe("App paired recovery boundary", () => {
         requestRecoveryAdmission!("ssh-session", result => {
           outcomes.push(result);
           if (result.kind !== "pending") fixtureEvents.dispatchEvent(new Event("ssh-admission-settled"));
-        });
+        }, undefined, takeover);
         await settled.promise;
       });
     } finally {
       settled.dispose();
     }
     expect(outcomes.map(outcome => outcome.kind)).toEqual(["pending", "rebound"]);
+    expect(native.retryPairedSession).not.toHaveBeenCalled();
     expect(storeObservation.state?.sessions["ssh-session"]).toMatchObject({
       backendSessionId, daemonEpoch, incarnation,
     });
@@ -1399,6 +1463,7 @@ describe("App paired recovery boundary", () => {
     async (goneCode) => {
       localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([pairedProject]));
       localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, pairedProject.workspaceId);
+      notePaneContinuitySupport(PAIRED_HOST_ID, []);
       const persisted: PersistedWorkspaceSession = {
         version: 2, timestamp: Date.now(), activeWorkspaceId: pairedProject.workspaceId,
         workspaces: {
@@ -1447,6 +1512,7 @@ describe("App paired recovery boundary", () => {
   );
 
   it("transitions paired pane to REMOTE_SESSION_GONE on expired status with SESSION_NOT_FOUND at generation 0", async () => {
+    notePaneContinuitySupport(PAIRED_HOST_ID, []);
     localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([pairedProject]));
     localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, pairedProject.workspaceId);
     const persisted: PersistedWorkspaceSession = {
@@ -1499,6 +1565,170 @@ describe("App paired recovery boundary", () => {
       backendUnavailableReason: "remote_session_gone",
       lifecycle: "exited",
     });
+  });
+
+  it("moves the pane to the session its owner restored it as, without spawning", async () => {
+    localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([pairedProject]));
+    localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, pairedProject.workspaceId);
+    const persisted: PersistedWorkspaceSession = {
+      version: 2, timestamp: Date.now(), activeWorkspaceId: pairedProject.workspaceId,
+      workspaces: {
+        [pairedProject.workspaceId]: {
+          activeWorktreePath: pairedProject.repoRoot, workspaceId: pairedProject.workspaceId,
+          repoRoot: pairedProject.repoRoot, target: pairedProject.target, remoteWorkspaceId: "remote-project",
+          worktrees: [{ path: pairedProject.repoRoot, branch: "main", head: "HEAD", isMain: true, isLocked: false }],
+          terminalSessions: {
+            "paired-session": {
+              localSessionId: "paired-session", backendSessionId: "paired-proxy-123",
+              worktreePath: pairedProject.repoRoot, cwd: pairedProject.repoRoot, createdAt: Date.now(),
+              daemonEpoch: "epoch-paired", incarnation: "inc-paired",
+            },
+          },
+          layout: {
+            splitMode: "none", primaryTabId: "tab-1", secondaryTabId: null, activeTabId: "tab-1",
+            tabs: [{ id: "tab-1", label: "paired terminal", sessionId: "paired-session", kind: "terminal" }],
+          },
+        },
+      },
+    };
+    native.loadSession.mockResolvedValue(persisted);
+    native.retryPairedSession.mockResolvedValue({
+      admitted: true, ownerUnavailable: false, staleTuple: false, blocked: false, affirmativeExit: false,
+      actorIdentity: { backendSessionId: "paired-proxy-123", daemonEpoch: "epoch-paired", incarnation: "inc-paired", generation: 1 },
+    });
+    native.pairedTerminalReattach.mockResolvedValue("paired-proxy-456");
+    await renderRestoredApp();
+    // The store keys hosts by hostId; the owner is only asked when it is found under that key.
+    remoteHostStore.setState((state) => ({ ...state, hosts: { [PAIRED_HOST_ID]: state.hosts["host-a"]! } }));
+    notePaneContinuitySupport(PAIRED_HOST_ID, ["paneContinuityV1"]);
+    ownerOverride.current = {
+      context: { hostId: PAIRED_HOST_ID, generation: "1" },
+      capabilities: async () => ({}),
+      sessions: async () => ({ sessions: [{
+        target: { machineId: "host-a", daemonEpoch: "epoch-next", sessionId: "host-session-2" },
+        cwd: pairedProject.repoRoot, running: true,
+        continuity: { state: "restored", owned: true, recoveredFrom: "host-session-1" },
+      }] }),
+      session: async () => ({ status: "expired" }),
+    };
+    const outcomes: import("./state/workspaceStore").LocalRecoveryAdmissionResult[] = [];
+    await requestPairedAdmission((result) => {
+      outcomes.push(result);
+      if (result.kind !== "pending") fixtureEvents.dispatchEvent(new Event("rebound-settled"));
+    });
+    const settled = nextFixtureEvent("rebound-settled");
+    try {
+      await act(async () => {
+        native.terminalRemoteStatusHandler?.({
+          sessionId: "paired-proxy-123",
+          descriptor: {
+            backendSessionId: "paired-proxy-123", hostId: PAIRED_HOST_ID,
+            daemonEpoch: "epoch-paired", incarnation: "inc-paired",
+            target: { machineId: "host-a", daemonEpoch: "epoch-paired", sessionId: "host-session-1" },
+          },
+          generation: 0, state: "expired",
+          failure: { kind: "expired", message: "SESSION_NOT_FOUND" }, replayGap: null,
+        });
+        await settled.promise;
+      });
+    } finally {
+      settled.dispose();
+    }
+    expect(outcomes.at(-1)).toEqual({ kind: "rebound" });
+    expect(storeObservation.state?.sessions["paired-session"]).toMatchObject({
+      backendSessionId: "paired-proxy-456", ownerSessionId: "host-session-2", daemonEpoch: "epoch-next",
+    });
+    expect(native.spawnTerminal).not.toHaveBeenCalled();
+    expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
+  });
+
+  it("carries a Use here press over to the session its owner restored the pane as", async () => {
+    localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([pairedProject]));
+    localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, pairedProject.workspaceId);
+    const persisted: PersistedWorkspaceSession = {
+      version: 2, timestamp: Date.now(), activeWorkspaceId: pairedProject.workspaceId,
+      workspaces: {
+        [pairedProject.workspaceId]: {
+          activeWorktreePath: pairedProject.repoRoot, workspaceId: pairedProject.workspaceId,
+          repoRoot: pairedProject.repoRoot, target: pairedProject.target, remoteWorkspaceId: "remote-project",
+          worktrees: [{ path: pairedProject.repoRoot, branch: "main", head: "HEAD", isMain: true, isLocked: false }],
+          terminalSessions: {
+            "paired-session": {
+              localSessionId: "paired-session", backendSessionId: "paired-proxy-123",
+              worktreePath: pairedProject.repoRoot, cwd: pairedProject.repoRoot, createdAt: Date.now(),
+              daemonEpoch: "epoch-paired", incarnation: "inc-paired",
+            },
+          },
+          layout: {
+            splitMode: "none", primaryTabId: "tab-1", secondaryTabId: null, activeTabId: "tab-1",
+            tabs: [{ id: "tab-1", label: "paired terminal", sessionId: "paired-session", kind: "terminal" }],
+          },
+        },
+      },
+    };
+    native.loadSession.mockResolvedValue(persisted);
+    const refused = { admitted: false, ownerUnavailable: false, staleTuple: false, blocked: true, affirmativeExit: false, blockedCode: "CONTROL_CONFLICT" };
+    const admitted = { admitted: true, ownerUnavailable: false, staleTuple: false, blocked: false, affirmativeExit: false };
+    // The former holder is back on the restored session before this window is.
+    native.retryPairedSession.mockImplementation(async (request: { backendSessionId: string; takeover?: boolean }) => {
+      if (!request.takeover) return refused;
+      if (request.backendSessionId === "paired-proxy-456") fixtureEvents.dispatchEvent(new Event("press-carried"));
+      return admitted;
+    });
+    const invoke = vi.spyOn((window as any).__TAURI_INTERNALS__, "invoke").mockImplementation(async (...args: unknown[]) =>
+      args[0] === "cmd_terminal_remote_status"
+        ? { type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false, paired: { state: "disconnected", generation: 0,
+            failure: { kind: "disconnected", message: "CONTROL_CONFLICT", holder: "Studio", takeover: true, takenGeneration: 0 } } }
+        : undefined);
+    native.pairedTerminalReattach.mockResolvedValue("paired-proxy-456");
+    await renderRestoredApp();
+    // The store keys hosts by hostId; the owner is only asked when it is found under that key.
+    remoteHostStore.setState((state) => ({ ...state, hosts: { [PAIRED_HOST_ID]: state.hosts["host-a"]! } }));
+    notePaneContinuitySupport(PAIRED_HOST_ID, ["paneContinuityV1"]);
+    ownerOverride.current = {
+      context: { hostId: PAIRED_HOST_ID, generation: "1" },
+      capabilities: async () => ({}),
+      sessions: async () => ({ sessions: [{
+        target: { machineId: "host-a", daemonEpoch: "epoch-next", sessionId: "host-session-2" },
+        cwd: pairedProject.repoRoot, running: true,
+        continuity: { state: "restored", owned: true, recoveredFrom: "host-session-1" },
+      }] }),
+      session: async () => ({ status: "expired" }),
+    };
+    const held = nextFixtureEvent("held");
+    const carried = nextFixtureEvent("press-carried");
+    try {
+      await requestPairedAdmission((result) => { if (result.kind === "blocked") fixtureEvents.dispatchEvent(new Event("held")); });
+      await act(async () => { await held.promise; });
+      expect(storeObservation.state?.sessions["paired-session"]).toMatchObject({ remoteFailure: { holder: "Studio", takeover: true } });
+
+      // When: the user presses while the owner restarts, so the press names the session it replaced.
+      await requestPairedAdmission(() => undefined, true);
+      await act(async () => {
+        native.terminalRemoteStatusHandler?.({
+          sessionId: "paired-proxy-123",
+          descriptor: {
+            backendSessionId: "paired-proxy-123", hostId: PAIRED_HOST_ID,
+            daemonEpoch: "epoch-paired", incarnation: "inc-paired",
+            target: { machineId: "host-a", daemonEpoch: "epoch-paired", sessionId: "host-session-1" },
+          },
+          generation: 0, state: "expired",
+          failure: { kind: "expired", message: "SESSION_NOT_FOUND" }, replayGap: null,
+        });
+        await carried.promise;
+      });
+    } finally {
+      held.dispose();
+      carried.dispose();
+      invoke.mockRestore();
+    }
+
+    // Then: the restored session is asked for first, and the press displaces its holder once.
+    expect(native.retryPairedSession.mock.calls.map(([request]) => [request.backendSessionId, request.takeover ?? false])).toEqual([
+      ["paired-proxy-123", false], ["paired-proxy-123", true], ["paired-proxy-456", false], ["paired-proxy-456", true],
+    ]);
+    expect(storeObservation.state?.sessions["paired-session"]).toMatchObject({ backendSessionId: "paired-proxy-456" });
+    expect(native.spawnTerminal).not.toHaveBeenCalled();
   });
 
   it("keeps clean user exit (expired with failure: null) exited without dispatching REMOTE_SESSION_GONE", async () => {

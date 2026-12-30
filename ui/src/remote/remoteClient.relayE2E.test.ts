@@ -556,6 +556,19 @@ describe("plain host response bodies", () => {
     await expect(response.text()).resolves.toBe("hello");
   });
 
+  it.each([204, 205, 304])("remoteFetch returns a %i answer that arrives with an empty body", async (status) => {
+    // Chrome exposes a body on such an answer; the constructor refuses one, so the status is set afterwards.
+    const answer = new Response(new ReadableStream<Uint8Array>({ start: (controller) => controller.close() }), {
+      headers: { "cache-control": "no-store" },
+    });
+    Object.defineProperty(answer, "status", { value: status });
+    vi.stubGlobal("fetch", vi.fn(async () => answer));
+    const response = await remoteFetch(DIRECT_BASE, "/api/v1/sessions/s1/restore", { method: "POST" });
+    expect(response.status).toBe(status);
+    expect(response.body).toBeNull();
+    expect(response.headers.get("cache-control")).toBe("no-store");
+  });
+
   it("remoteFetch rejects an aborted streamed body", async () => {
     // A direct host answers 200 before the body is complete; a host lost mid-body aborts it.
     const body = new ReadableStream<Uint8Array>({

@@ -304,19 +304,22 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
     }
   });
 
-  it("cancels pending attach on close and ignores late completion", async () => {
-    const started = deferred(); const held = deferred(); const detached = deferred();
+  it("cancels pending attach on close and detaches again after its late completion", async () => {
+    const started = deferred(); const held = deferred(); const detached = deferred(); const detachedAgain = deferred();
+    let detaches = 0;
     tauriInvoke.mockImplementation(async command => {
       if (command === "cmd_native_terminal_attach") { started.resolve(); return held.promise; }
-      if (command === "cmd_native_terminal_detach") detached.resolve();
+      if (command === "cmd_native_terminal_detach") (++detaches === 1 ? detached : detachedAgain).resolve();
       return command === "cmd_native_terminal_set_bounds" ? PRESENTED : undefined;
     });
     const view = render(<NativeTerminalPane session={session("pending-close")} />);
     await act(async () => { await started.promise; });
     await act(async () => { view.unmount(); });
     await act(async () => { await detached.promise; });
-    await act(async () => { held.resolve(); });
-    expect(lifecycleCalls()).toEqual([["cmd_native_terminal_attach", "pending-close"], ["cmd_native_terminal_detach", "pending-close"]]);
+    await act(async () => { held.resolve(); await detachedAgain.promise; });
+    // The backend showed the surface again when the attach finished.
+    expect(lifecycleCalls()).toEqual([["cmd_native_terminal_attach", "pending-close"],
+      ["cmd_native_terminal_detach", "pending-close"], ["cmd_native_terminal_detach", "pending-close"]]);
   });
 
   it("records native QA persistence only after the durable binding is registered", async () => {
@@ -798,6 +801,500 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
     vi.useRealTimers();
   });
 
+  type AdmissionResult = import("../state/workspaceStore").LocalRecoveryAdmissionResult;
+  const NOT_SENT = "Your last input was not sent. Type it again.";
+
+  /** A restored pane without its daemon's epoch: its attach is refused until `answer` refreshes it. */
+  async function renderUnattachedPane(answer: (pane: { fresh: TerminalSession; rebind: () => void }) => AdmissionResult) {
+    let attached = false;
+    const sent: unknown[] = [];
+    tauriInvoke.mockImplementation(async (command, args) => {
+      if (command === "cmd_native_terminal_attach") {
+        if (args.attachTuple.daemonEpoch !== "epoch-new") {
+          throw { code: "SESSION_NOT_FOUND", message: "Native terminal session 'held-input' is detached" };
+        }
+        attached = true;
+      }
+      if (command === "cmd_native_terminal_send_input") {
+        if (!attached) throw { code: "SESSION_NOT_FOUND", message: "no attached surface", details: { inputWritten: false } };
+        sent.push([args.sessionId, args.input.text ?? args.input.keyEvent.key]);
+      }
+      if (command === "cmd_native_terminal_paste") {
+        if (!attached) throw { code: "SESSION_NOT_FOUND", message: "no attached surface", details: { inputWritten: false } };
+        sent.push([args.sessionId, args.text]);
+      }
+      return command === "cmd_native_terminal_set_bounds" ? PRESENTED : undefined;
+    });
+    const stale: TerminalSession = { ...session("held-input"), incarnation: "inc-1" };
+    const fresh: TerminalSession = { ...stale, daemonEpoch: "epoch-new" };
+    let show: (shown: TerminalSession, visible?: boolean) => void = () => {};
+    const onRefreshSessionIdentity = (_id: string, result: (value: AdmissionResult) => void) => {
+      result(answer({ fresh, rebind: () => show(fresh) }));
+      return () => {};
+    };
+    const pane = (shown: TerminalSession, visible = true) => <NativeTerminalVisibilityProvider visible={visible}>
+      <NativeTerminalPane session={shown} onRefreshSessionIdentity={onRefreshSessionIdentity} />
+    </NativeTerminalVisibilityProvider>;
+    const view = render(pane(stale));
+    show = (shown, visible) => view.rerender(pane(shown, visible));
+    const elapse = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    const sink = view.getByTestId("native-terminal-focus-sink");
+    const type = async (...values: string[]) => {
+      for (const value of values) await act(async () => { fireEvent.input(sink, { target: { value } }); });
+    };
+    const press = (key: { key: string; code: string; ctrlKey?: boolean }) =>
+      act(async () => { fireEvent.keyDown(sink, key); });
+    const paste = (text: string) => act(async () => {
+      fireEvent.paste(sink, { clipboardData: { types: ["text/plain"], getData: () => text, files: [] } });
+    });
+    const commitComposition = (data: string) => act(async () => {
+      fireEvent.compositionStart(sink);
+      fireEvent.compositionEnd(sink, { data });
+    });
+    await elapse(0);
+    return { view, sent, stale, elapse, type, press, paste, commitComposition,
+      show: (shown: TerminalSession, visible?: boolean) => act(async () => { show(shown, visible); }) };
+  }
+
+  it.each([
+    ["is written in order once the pane is attached", "ready", ["a", "bc"]],
+    ["is written in order when the pane is bound anew", "rebound", ["a", "bc"]],
+    ["is never written once the machine refused the pane", "blocked", []],
+    ["is never written once the pane was hidden", "hidden", []],
+  ] as const)("text typed while a stale binding is still being repaired %s", async (_what, outcome, written) => {
+    vi.useFakeTimers();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      // Given
+      const pane = await renderUnattachedPane(({ fresh, rebind }) => {
+        if (outcome === "blocked") return { kind: "blocked", reason: "CONTROL_CONFLICT" };
+        if (outcome !== "rebound") return { kind: "ready", session: fresh };
+        rebind();
+        return { kind: "rebound" };
+      });
+
+      // When: the user types before the pane's own attach is retried.
+      await pane.type("a", "b", "c");
+      expect(pane.sent).toEqual([]);
+      if (outcome === "hidden") await pane.show(pane.stale, false);
+      await pane.elapse(250);
+
+      // Then
+      expect(pane.sent).toEqual(written.map((text) => ["held-input", text]));
+      if (outcome === "hidden") await pane.show(pane.stale);
+      expect(pane.view.queryByText(NOT_SENT) !== null).toBe(written.length === 0);
+      await act(async () => { pane.view.unmount(); });
+    } finally {
+      consoleError.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops the rest of the line after a busy refusal only if it was typed before the attach", async () => {
+    vi.useFakeTimers();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const pane = await renderUnattachedPane(({ fresh }) => ({ kind: "ready", session: fresh }));
+      const answer = tauriInvoke.getMockImplementation()!;
+      let isBusy = true;
+      tauriInvoke.mockImplementation(async (command, args) => {
+        if (command === "cmd_native_terminal_send_input" && isBusy) {
+          isBusy = false;
+          throw { code: "INTERNAL_ERROR", message: "busy", details: { kind: "busy", inputWritten: false } };
+        }
+        return answer(command, args);
+      });
+      await pane.type("a", "b");
+      await pane.elapse(250);
+      await pane.press({ key: "Enter", code: "Enter" });
+      expect(pane.sent).toEqual([]);
+
+      isBusy = true;
+      await pane.type("c", "d");
+      expect(pane.sent).toEqual([["held-input", "d"]]);
+      await act(async () => { pane.view.unmount(); });
+    } finally {
+      consoleError.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("gives up everything typed behind a key that waited too long, and says so", async () => {
+    vi.useFakeTimers();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      let admitted = false;
+      const pane = await renderUnattachedPane(({ fresh }) => admitted ? { kind: "ready", session: fresh } : { kind: "cancelled" });
+      await pane.type("a");
+      await pane.elapse(9_000);
+      await pane.type("b");
+      await pane.press({ key: "Enter", code: "Enter" });
+      expect(pane.view.queryByText(NOT_SENT)).toBeNull();
+
+      // When: the first key's ten seconds are over, although the later ones waited for one.
+      await pane.elapse(1_000);
+      expect(pane.view.getByText(NOT_SENT)).toBeInTheDocument();
+      // Then: neither the rest nor what is typed on before the pane is attached runs without its head.
+      await pane.type("c");
+      admitted = true;
+      await pane.elapse(4_000);
+      expect(pane.sent).toEqual([]);
+      await pane.type("d");
+      expect(pane.sent).toEqual([["held-input", "d"]]);
+      await act(async () => { pane.view.unmount(); });
+    } finally {
+      consoleError.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("gives up held text at a refusal, also when the pane is taken back before it is attached", async () => {
+    vi.useFakeTimers();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      let admitted = false;
+      const pane = await renderUnattachedPane(({ fresh }) => admitted ? { kind: "ready", session: fresh } : { kind: "cancelled" });
+      await pane.type("a", "b");
+
+      await pane.show({ ...pane.stale, recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" } });
+      expect(pane.view.getByText(NOT_SENT)).toBeInTheDocument();
+      await pane.show(pane.stale);
+      admitted = true;
+      await pane.elapse(2_000);
+
+      expect(pane.sent).toEqual([]);
+      await pane.type("c");
+      expect(pane.sent).toEqual([["held-input", "c"]]);
+      await act(async () => { pane.view.unmount(); });
+    } finally {
+      consoleError.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["paste", "attached"], ["paste", "too late"],
+    ["IME commit", "attached"], ["IME commit", "too late"],
+  ] as const)("a %s into an unattached pane and what is typed after it share one fate (%s)", async (lane, outcome) => {
+    vi.useFakeTimers();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      let admitted = outcome === "attached";
+      const pane = await renderUnattachedPane(({ fresh }) => admitted ? { kind: "ready", session: fresh } : { kind: "cancelled" });
+      await (lane === "paste" ? pane.paste("cd /tmp/x") : pane.commitComposition("cd /tmp/x"));
+      await pane.type(" && rm -rf *");
+      await pane.press({ key: "Escape", code: "Escape" });
+      await pane.press({ key: "Enter", code: "Enter" });
+      expect(pane.sent).toEqual([]);
+
+      await pane.elapse(outcome === "attached" ? 250 : 10_000);
+      admitted = true;
+      await pane.elapse(4_000);
+
+      expect(pane.sent).toEqual(outcome === "attached"
+        ? ["cd /tmp/x", " && rm -rf *", "Escape", "Enter"].map((text) => ["held-input", text])
+        : []);
+      await act(async () => { pane.view.unmount(); });
+    } finally {
+      consoleError.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not send the end of a line whose beginning ran out of time, although the pane is attached by then", async () => {
+    vi.useFakeTimers();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      let admitted = false;
+      const pane = await renderUnattachedPane(({ fresh }) => admitted ? { kind: "ready", session: fresh } : { kind: "cancelled" });
+      await pane.type("a");
+      await pane.elapse(10_000);
+      admitted = true;
+
+      // When: the user types on without a pause while the pane is attached.
+      for (let second = 0; second < 6; second += 1) {
+        await pane.type("b");
+        await pane.elapse(1_000);
+      }
+      await pane.paste("c");
+      await pane.press({ key: "Enter", code: "Enter" });
+      expect(pane.sent).toEqual([]);
+      expect(pane.view.getByText(NOT_SENT)).toBeInTheDocument();
+
+      // Then: Enter ended that line, so the next one is sent from its first letter.
+      await pane.type("d");
+      expect(pane.sent).toEqual([["held-input", "d"]]);
+      await act(async () => { pane.view.unmount(); });
+    } finally {
+      consoleError.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not send the end of a line whose beginning was typed before the pane had a session", async () => {
+    vi.useFakeTimers();
+    const sent: unknown[] = [];
+    tauriInvoke.mockImplementation(async (command, args) => {
+      if (command === "cmd_native_terminal_send_input") sent.push(args.input.text);
+      return command === "cmd_native_terminal_set_bounds" ? PRESENTED : undefined;
+    });
+    const bound = session("late-session");
+    const view = render(<NativeTerminalPane session={{ ...bound, backendSessionId: null }} />);
+    const type = (value: string) => act(async () => {
+      fireEvent.input(view.getByTestId("native-terminal-focus-sink"), { target: { value } });
+    });
+    await type("a");
+    await act(async () => { view.rerender(<NativeTerminalPane session={bound} />); });
+    await type("b");
+    expect(sent).toEqual([]);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    await type("c");
+    expect(sent).toEqual(["c"]);
+  });
+
+  it.each([
+    ["nothing", []], ["Enter", ["b"]], ["Ctrl+C", ["b"]],
+  ] as const)("after an outage sends new typing only if the lost line was ended (%s)", async (end, expected) => {
+    vi.useFakeTimers();
+    const sent: unknown[] = [];
+    tauriInvoke.mockImplementation(async (command, args) => {
+      if (command === "cmd_native_terminal_send_input") sent.push(args.input.text);
+      return command === "cmd_native_terminal_set_bounds" ? PRESENTED : undefined;
+    });
+    const base: TerminalSession = { ...session("outage-line"), workspaceId: "ssh:host:project", remoteConnectionState: "connected" };
+    const view = render(<NativeTerminalPane session={base} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const sink = view.getByTestId("native-terminal-focus-sink");
+    await act(async () => { view.rerender(<NativeTerminalPane session={{ ...base, remoteConnectionState: "reconnecting" }} />); });
+    await act(async () => { fireEvent.input(sink, { target: { value: "a" } }); });
+    if (end === "Enter") await act(async () => { fireEvent.keyDown(sink, { key: "Enter", code: "Enter" }); });
+    if (end === "Ctrl+C") await act(async () => { fireEvent.keyDown(sink, { key: "c", code: "KeyC", ctrlKey: true }); });
+    await act(async () => { view.rerender(<NativeTerminalPane session={base} />); });
+    await act(async () => { fireEvent.input(sink, { target: { value: "b" } }); });
+    expect(sent).toEqual(expected);
+  });
+
+  it.each(["typed", "pasted"] as const)("gives up text held for the attach when what follows it is lost in an outage (%s)", async (lane) => {
+    vi.useFakeTimers();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      let admitted = false;
+      const pane = await renderUnattachedPane(({ fresh }) => admitted ? { kind: "ready", session: fresh } : { kind: "cancelled" });
+      await pane.type("a");
+      await pane.show({ ...pane.stale, workspaceId: "ssh:host:project", remoteConnectionState: "disconnected" });
+      await (lane === "typed" ? pane.type("b") : pane.paste("b"));
+      await pane.press({ key: "Enter", code: "Enter" });
+      await pane.show(pane.stale);
+
+      // When: the user types on before the pane is attached.
+      await pane.type("c");
+      await pane.press({ key: "Enter", code: "Enter" });
+      admitted = true;
+      await pane.elapse(4_000);
+
+      // Then: neither the held beginning nor the later line runs, and new typing does.
+      expect(pane.sent).toEqual([]);
+      await pane.type("d");
+      expect(pane.sent).toEqual([["held-input", "d"]]);
+      await act(async () => { pane.view.unmount(); });
+    } finally {
+      consoleError.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["is read", { kind: "text", text: "ls" }, ["ls", "Enter", "x"]],
+    ["is empty", { kind: "empty" }, ["x"]],
+    ["cannot be read", null, ["x"]],
+  ] as const)("Enter typed right after a paste waits for the clipboard and never runs alone (%s)", async (_what, content, expected) => {
+    vi.useFakeTimers();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const sent: unknown[] = [];
+    let answer!: () => void;
+    tauriInvoke.mockImplementation(async (command, args) => {
+      if (command === "cmd_native_terminal_clipboard_content") {
+        return new Promise((resolve, reject) => {
+          answer = () => { if (content) resolve(content); else reject(new Error("clipboard unavailable")); };
+        });
+      }
+      if (command === "cmd_native_terminal_paste") sent.push(args.text);
+      if (command === "cmd_native_terminal_send_input") sent.push(args.input.text ?? args.input.keyEvent.key);
+      return command === "cmd_native_terminal_set_bounds" ? PRESENTED : undefined;
+    });
+    try {
+      const view = render(<NativeTerminalPane session={session("paste-order")} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      const sink = view.getByTestId("native-terminal-focus-sink");
+      await act(async () => {
+        fireEvent.keyDown(sink, { key: "Insert", code: "Insert", shiftKey: true });
+        fireEvent.keyDown(sink, { key: "Enter", code: "Enter" });
+      });
+      expect(sent).toEqual([]);
+
+      await act(async () => { answer(); });
+      expect(view.queryByText(NOT_SENT) !== null).toBe(content?.kind !== "text");
+      await act(async () => { fireEvent.input(sink, { target: { value: "x" } }); });
+      expect(sent).toEqual(expected);
+      await act(async () => { view.unmount(); });
+    } finally {
+      consoleError.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  /** A pane whose clipboard is read only when the test answers. */
+  async function renderPastingPane(id: string) {
+    const sent: unknown[] = [];
+    const answers: ((content: unknown) => void)[] = [];
+    tauriInvoke.mockImplementation(async (command, args) => {
+      if (command === "cmd_native_terminal_clipboard_content") return new Promise((resolve) => { answers.push(resolve); });
+      if (command === "cmd_native_terminal_paste") sent.push([args.sessionId, args.text]);
+      if (command === "cmd_native_terminal_send_input") sent.push([args.sessionId, args.input.text ?? args.input.keyEvent.key]);
+      return command === "cmd_native_terminal_set_bounds" ? PRESENTED : undefined;
+    });
+    const first = session(id);
+    const pane = (shown: TerminalSession, visible = true) => <NativeTerminalVisibilityProvider visible={visible}>
+      <NativeTerminalPane session={shown} />
+    </NativeTerminalVisibilityProvider>;
+    const view = render(pane(first));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const press = (key: { key: string; code: string; ctrlKey?: boolean; shiftKey?: boolean }) =>
+      act(async () => { fireEvent.keyDown(view.getByTestId("native-terminal-focus-sink"), key); });
+    return { view, first, sent, press,
+      paste: () => press({ key: "Insert", code: "Insert", shiftKey: true }),
+      type: (value: string) => act(async () => {
+        fireEvent.input(view.getByTestId("native-terminal-focus-sink"), { target: { value } });
+      }),
+      answer: (content: unknown) => act(async () => { answers.shift()!(content); await vi.advanceTimersByTimeAsync(0); }),
+      show: (shown: TerminalSession, visible?: boolean) => act(async () => {
+        view.rerender(pane(shown, visible)); await vi.advanceTimersByTimeAsync(0);
+      }) };
+  }
+  const ENTER = { key: "Enter", code: "Enter" };
+  const LS = { kind: "text", text: "ls" };
+
+  it.each([
+    ["Ctrl+C", { key: "c", code: "KeyC", ctrlKey: true }, "c"],
+    ["Escape", { key: "Escape", code: "Escape" }, "Escape"],
+  ] as const)("%s goes out during the clipboard read and takes the paste back", async (_name, key, sentKey) => {
+    vi.useFakeTimers();
+    const pane = await renderPastingPane("paste-stop");
+    await pane.paste();
+    await pane.type("a");
+    await pane.press(ENTER);
+    await pane.press(key);
+    expect(pane.sent).toEqual([["paste-stop", sentKey]]);
+    await pane.answer(LS);
+    await pane.type("b");
+    expect(pane.sent).toEqual([["paste-stop", sentKey], ["paste-stop", "b"]]);
+  });
+
+  it.each([
+    ["read", LS, [["paste-end", "ls"], ["paste-end", "Enter"], ["paste-end", "d"]]],
+    ["empty", { kind: "empty" }, []],
+  ] as const)("Ctrl+D waits for the paste and is not sent without it (%s)", async (_what, content, expected) => {
+    vi.useFakeTimers();
+    const pane = await renderPastingPane("paste-end");
+    await pane.paste();
+    await pane.press(ENTER);
+    await pane.press({ key: "d", code: "KeyD", ctrlKey: true });
+    expect(pane.sent).toEqual([]);
+    await pane.answer(content);
+    expect(pane.sent).toEqual(expected);
+  });
+
+  it("keeps a lone paste ahead of what is typed after the pane was hidden and shown", async () => {
+    vi.useFakeTimers();
+    const pane = await renderPastingPane("paste-hide");
+    await pane.paste();
+    await pane.show(pane.first, false);
+    await pane.show(pane.first);
+    await pane.type("x");
+    await pane.press(ENTER);
+    expect(pane.sent).toEqual([]);
+    await pane.answer(LS);
+    expect(pane.sent).toEqual([["paste-hide", "ls"], ["paste-hide", "x"], ["paste-hide", "Enter"]]);
+  });
+
+  it.each([
+    ["at once", false], ["after a moment without a session", true],
+  ] as const)("does not run the rest of a line in the session that replaces the old one during the read (%s)", async (_when, unbound) => {
+    vi.useFakeTimers();
+    const pane = await renderPastingPane("paste-old");
+    await pane.paste();
+    await pane.type("a");
+    if (unbound) await pane.show({ ...pane.first, backendSessionId: null });
+    await pane.show({ ...session("paste-new"), id: pane.first.id });
+    expect(pane.view.getByText(NOT_SENT)).toBeInTheDocument();
+    await pane.answer(LS);
+    await pane.type("b");
+    await pane.press(ENTER);
+    expect(pane.sent).toEqual([]);
+    await pane.type("c");
+    expect(pane.sent).toEqual([["paste-new", "c"]]);
+  });
+
+  it("leaves another pane's line and notice alone", async () => {
+    vi.useFakeTimers();
+    const pane = await renderPastingPane("paste-left");
+    await pane.paste();
+    await pane.type("a");
+    await pane.show(session("paste-other"));
+    expect(pane.view.queryByText(NOT_SENT)).toBeNull();
+    await pane.type("b");
+    expect(pane.sent).toEqual([["paste-other", "b"]]);
+  });
+
+  it.each(["before", "after"] as const)("keeps paste and Enter in order when the clipboard is read %s the attach", async (when) => {
+    vi.useFakeTimers();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const pane = await renderUnattachedPane(({ fresh }) => ({ kind: "ready", session: fresh }));
+      const answered = tauriInvoke.getMockImplementation()!;
+      let answer!: () => void;
+      tauriInvoke.mockImplementation(async (command, args) =>
+        command === "cmd_native_terminal_clipboard_content"
+          ? new Promise((resolve) => { answer = () => resolve(LS); })
+          : answered(command, args));
+      await pane.press({ key: "Insert", code: "Insert", shiftKey: true } as { key: string; code: string });
+      await pane.press(ENTER);
+      if (when === "after") await pane.elapse(250);
+      await act(async () => { answer(); });
+      if (when === "before") {
+        expect(pane.sent).toEqual([]);
+        await pane.elapse(250);
+      }
+      expect(pane.sent).toEqual([["held-input", "ls"], ["held-input", "Enter"]]);
+      await act(async () => { pane.view.unmount(); });
+    } finally {
+      consoleError.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("takes held text and its Enter back when Ctrl+C is typed after them", async () => {
+    vi.useFakeTimers();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const pane = await renderUnattachedPane(({ fresh }) => ({ kind: "ready", session: fresh }));
+      await pane.type("a", "b");
+      await pane.press({ key: "Enter", code: "Enter" });
+      await pane.press({ key: "c", code: "KeyC", ctrlKey: true });
+      await pane.type("d");
+      expect(pane.sent).toEqual([]);
+
+      await pane.elapse(250);
+
+      expect(pane.sent).toEqual([["held-input", "c"], ["held-input", "d"]]);
+      await act(async () => { pane.view.unmount(); });
+    } finally {
+      consoleError.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("negative control: stale or failing onRefreshSessionIdentity does not spawn new shell or lose session identity", async () => {
     let ended: ((event: { payload: { sessionId: string } }) => void) | undefined;
     tauriListen.mockImplementation(async (event, handler) => {
@@ -1213,7 +1710,95 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
     tauriListen.mockImplementation(async () => () => undefined);
   });
 
+  describe("bounds refused before the window has a surface", () => {
+    const refusal = { code: "INTERNAL_ERROR", message: "Failed to get window handle" };
+    const boundsCalls = () =>
+      tauriInvoke.mock.calls.filter(([command]) => command === "cmd_native_terminal_set_bounds").length;
+    const refuse = (times: number) => {
+      let left = times;
+      tauriInvoke.mockImplementation(async (command) => {
+        if (command !== "cmd_native_terminal_set_bounds") return undefined;
+        if (left-- > 0) throw refusal;
+        return PRESENTED;
+      });
+    };
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(async () => {
+      await act(async () => { cleanup(); });
+      vi.useRealTimers();
+    });
+
+    it("presents after two refusals without a click", async () => {
+      refuse(2);
+      const view = render(<NativeTerminalPane session={session("late-window")} />);
+      await advance(0);
+      expect(boundsCalls()).toBe(1);
+      expect(view.queryByRole("alert")).toBeNull();
+
+      await advance(100);
+      expect(boundsCalls()).toBe(2);
+      expect(view.queryByRole("alert")).toBeNull();
+      await advance(200);
+      expect(boundsCalls()).toBe(3);
+      expect(view.queryByRole("alert")).toBeNull();
+      expect(view.getByTestId("native-terminal-pane")).toHaveAttribute("data-native-terminal-presented", "true");
+
+      await advance(10_000);
+      expect(boundsCalls()).toBe(3);
+    });
+
+    it("shows a lasting failure after the backoff and then stops", async () => {
+      refuse(Number.POSITIVE_INFINITY);
+      const view = render(<NativeTerminalPane session={session("no-window")} />);
+      await advance(3_099);
+      expect(view.queryByRole("alert")).toBeNull();
+      await advance(1);
+      expect(view.getByRole("alert")).toHaveTextContent(refusal.code);
+      expect(boundsCalls()).toBe(6);
+
+      await advance(10_000);
+      expect(boundsCalls()).toBe(6);
+    });
+
+    it("shows a refusal of a surface that already took bounds at once", async () => {
+      refuse(0);
+      const view = render(<NativeTerminalPane session={session("live-surface")} />);
+      await advance(0);
+      const before = boundsCalls();
+      refuse(Number.POSITIVE_INFINITY);
+      const measured = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect")
+        .mockReturnValue(new DOMRect(10, 20, 900, 600));
+      try {
+        // Less than the first backoff step.
+        await act(async () => {
+          window.dispatchEvent(new Event("resize"));
+          await vi.advanceTimersByTimeAsync(50);
+        });
+        expect(boundsCalls()).toBe(before + 1);
+        expect(view.getByRole("alert")).toHaveTextContent(refusal.code);
+      } finally {
+        measured.mockRestore();
+      }
+    });
+
+    it.each(["unmounted", "hidden"])("does not retry once the pane is %s", async (how) => {
+      refuse(Number.POSITIVE_INFINITY);
+      const pane = (visible: boolean) => <NativeTerminalVisibilityProvider visible={visible}><NativeTerminalPane session={session("gone-early")} /></NativeTerminalVisibilityProvider>;
+      const view = render(pane(true));
+      await advance(0);
+      expect(boundsCalls()).toBe(1);
+
+      await act(async () => { if (how === "hidden") view.rerender(pane(false)); else view.unmount(); });
+      await advance(10_000);
+      expect(boundsCalls()).toBe(1);
+    });
+  });
+
   it("retries failed bounds with a fresh attachment and waits for presentation", async () => {
+    vi.useFakeTimers();
+    try {
     // Given: attach succeeded, but the native surface cannot accept bounds until reattached.
     const failure = { code: "INTERNAL_ERROR", message: "native surface unavailable" };
     const recoveredBounds = deferred<typeof PRESENTED>();
@@ -1227,7 +1812,7 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
       return undefined;
     });
     const view = render(<NativeTerminalPane session={session("bounds-retry")} />);
-    await act(async () => {});
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_100); });
 
     // When: the user requests recovery without changing the pane geometry.
     await act(async () => { fireEvent.click(view.getByRole("alert")); });
@@ -1240,6 +1825,9 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
     expect(view.queryByRole("alert")).toBeNull();
     expect(view.queryByTestId("native-terminal-error-backing")).toBeNull();
     expect(lifecycleCalls()).not.toContainEqual(["cmd_native_terminal_detach", "bounds-retry"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("preserves the structured cause of a bounds failure in the visible error", async () => {
@@ -1730,6 +2318,8 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
     const newBounds = deferred<typeof PRESENTED>();
     const newBoundsStarted = deferred();
     const oldDetached = deferred();
+    const oldDetachedAgain = deferred();
+    let oldDetaches = 0;
     const newPresented = deferred();
 
     tauriCoreMocks.invoke.mockImplementation(async (cmd, args) => {
@@ -1744,7 +2334,7 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
         newPresented.resolve();
         return receipt;
       }
-      if (cmd === "cmd_native_terminal_detach" && args?.sessionId === "backend-a") oldDetached.resolve();
+      if (cmd === "cmd_native_terminal_detach" && args?.sessionId === "backend-a") (++oldDetaches === 1 ? oldDetached : oldDetachedAgain).resolve();
       return undefined;
     });
 
@@ -1761,12 +2351,13 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
         ["cmd_native_terminal_attach", "backend-b"],
       ]);
 
-    await act(async () => { newBounds.resolve(PRESENTED); await newPresented.promise; });
-    await act(async () => { oldAttach.resolve(); await oldDetached.promise; });
+    await act(async () => { newBounds.resolve(PRESENTED); await newPresented.promise; await oldDetached.promise; });
+    await act(async () => { oldAttach.resolve(); await oldDetachedAgain.promise; });
 
     expect(lifecycleCalls()).toEqual([
         ["cmd_native_terminal_attach", "backend-a"],
         ["cmd_native_terminal_attach", "backend-b"],
+        ["cmd_native_terminal_detach", "backend-a"],
         ["cmd_native_terminal_detach", "backend-a"],
       ]);
   });

@@ -3726,7 +3726,11 @@ mod tests {
                 .await
                 .expect_err("mutating Hub MCP RD tool must require owner approval");
             assert_eq!(err.code, -32000);
-            assert!(err.message.contains("owner approval"), "{tool}: {}", err.message);
+            assert!(
+                err.message.contains("owner approval"),
+                "{tool}: {}",
+                err.message
+            );
             assert_eq!(
                 err.data
                     .as_ref()

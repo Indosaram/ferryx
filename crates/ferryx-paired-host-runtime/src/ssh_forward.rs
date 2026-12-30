@@ -11,7 +11,7 @@ use super::inventory::{
     AuthStatus, HostAttach, HostView, InventoryError, Pairing, PublishedOrigin,
 };
 use super::path_select::{AttachPath, CandidatePath};
-use super::secure_http::{HttpResponse, SecureHttpSession};
+use super::secure_http::{HttpResponse, SecureHttpSession, ESTABLISH_TIMEOUT};
 use super::service::{read_capabilities, read_exchange, PairedHostService, Secret, ServiceError};
 use ferryx_foundation::ipc_error::IpcError;
 use ferryx_ssh::runtime::RemoteExecutor;
@@ -90,6 +90,11 @@ struct SshLinkState {
 }
 
 static STATE: LazyLock<Mutex<SshLinkState>> = LazyLock::new(|| Mutex::new(SshLinkState::default()));
+
+/// One link at a time per machine id. A project just added is linked by its first shell and by its
+/// shared layout together; two first pairings would each refuse or replace the other's record.
+static LINK_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Default::default);
 
 impl SshLinkState {
     /// Records that `ssh_host_id` reaches `machine_id`, replacing either side's previous pair so
@@ -749,10 +754,14 @@ impl AttachTunnel for ForwardTunnel {
                     .await?
             }
         };
-        let (response, reusable) = session
-            .request(method, path, headers, body, TUNNEL_RESPONSE_LIMIT)
-            .await
-            .map_err(|(error, _)| error)?;
+        // Other links to this machine wait for this one, so a host that stops answering must end it.
+        let (response, reusable) = tokio::time::timeout(
+            ESTABLISH_TIMEOUT,
+            session.request(method, path, headers, body, TUNNEL_RESPONSE_LIMIT),
+        )
+        .await
+        .map_err(|_| ClientError::local("TIMEOUT"))?
+        .map_err(|(error, _)| error)?;
         if reusable {
             self.session = Some(session);
         }
@@ -931,6 +940,14 @@ where
     O: Fn(&str, &str, &HostAttach) -> T,
     T: AttachTunnel,
 {
+    let lock = LINK_LOCKS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(identity.machine_id.clone())
+        .or_default()
+        .clone();
+    let _held = lock.lock().await;
+    // Read under the lock: a link that waited finds the pairing the one before it saved.
     let rows = service
         .rows_for_machine(identity.machine_id.clone())
         .await?;

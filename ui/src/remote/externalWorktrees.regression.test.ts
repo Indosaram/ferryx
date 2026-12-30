@@ -218,6 +218,12 @@ describe("external worktrees & remote chat regression contracts", () => {
         permissionMode: "auto-accept-edits",
       },
     });
+    // Only a host that reads it is told that a phone asks.
+    const opener = (capabilities: string[]) => buildRemoteSessionCreateRequest({
+      requestId: "req-ext-1", workspaceId: "ws-1", capabilities,
+    }).opener;
+    expect(opener(["sessionOpenerV1"])).toBe("viewer");
+    expect(opener(["sessionAgentLaunchV1"])).toBeUndefined();
     expect("command" in externalReq.startup).toBe(false);
     expect("args" in externalReq.startup).toBe(false);
     expect("argv" in externalReq.startup).toBe(false);

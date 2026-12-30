@@ -66,7 +66,7 @@ pub(crate) mod paired_host {
     pub use ferryx_paired_host::{direct_metrics, direct_route, direct_wire, route_view};
     pub use ferryx_paired_host_runtime::{
         account_reconcile, attach, client, file_read, file_tree, file_write, fleet_watcher,
-        inventory, platform_view, reachability, secure_http, service, ssh_config,
+        inventory, platform_view, projects, reachability, secure_http, service, ssh_config,
     };
 }
 

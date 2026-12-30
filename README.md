@@ -118,6 +118,23 @@ To run your own relay instead of the default service, follow the
 machine enrollment, and the separate desktop account and gateway settings. Local-port forwards
 for a saved SSH machine are documented in [docs/SSH_TUNNELS.md](docs/SSH_TUNNELS.md).
 
+### After a crash or reboot
+
+The Ferryx background service on the machine that runs your panes restores its tabs, splits and
+agent conversations, and opens a fresh shell with a notice where a shell was interrupted. The
+limits:
+
+- Running programs do not survive a service crash or an OS reboot, shell commands are not run
+  again, and earlier scrollback is not restored.
+- macOS and Windows restore after you log in. Linux needs an enabled user service and lingering to
+  start at boot; `ferryx-cli service status` reports both.
+- Agents the service cannot resume (such as antigravity, opencode and pi) wait until an app is open.
+- Project list and order sync across machines only while they are signed in to one account.
+- An older app may drop file or browser tabs it cannot show, closes only its own copy of a shared
+  pane, and may leave an extra idle shell when it replaces an interrupted one. Other panes showing
+  the session it closed disappear the next time the background service starts.
+- After rolling back to an older version that then crashes, panes you closed there may return.
+
 ## Is Ferryx for you?
 
 Ferryx is a good fit if you:

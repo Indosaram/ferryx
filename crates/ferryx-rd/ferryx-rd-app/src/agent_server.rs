@@ -118,8 +118,10 @@ pub trait AgentServerBackend: Send + Sync + 'static {
         Err("RD_CLIPBOARD_UNSUPPORTED: clipboard write is unsupported by this backend".to_string())
     }
     fn switch_display(&self, _display_index: u8) -> Result<ExtendedScreenInfo, String> {
-        Err("RD_DISPLAY_SWITCH_UNSUPPORTED: display switching is unsupported by this backend"
-            .to_string())
+        Err(
+            "RD_DISPLAY_SWITCH_UNSUPPORTED: display switching is unsupported by this backend"
+                .to_string(),
+        )
     }
     fn is_session_alive(&self) -> bool {
         true
@@ -579,17 +581,19 @@ async fn handle_connection(
                     let json = serde_json::to_vec(
                         &serde_json::json!({"ok": false, "error": format!("invalid display switch payload: {err}")}),
                     )?;
-                    return send_response(&mut stream, 400, "Bad Request", "application/json", &json)
-                        .await;
+                    return send_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        &json,
+                    )
+                    .await;
                 }
             };
             let (status, text, resp) = work
                 .blocking(move || match backend.switch_display(req.display_index) {
-                    Ok(info) => (
-                        200,
-                        "OK",
-                        serde_json::json!({ "ok": true, "screen": info }),
-                    ),
+                    Ok(info) => (200, "OK", serde_json::json!({ "ok": true, "screen": info })),
                     Err(err) => (
                         400,
                         "Bad Request",
@@ -647,8 +651,14 @@ async fn handle_connection(
                     let json = serde_json::to_vec(
                         &serde_json::json!({"ok": false, "error": format!("invalid clipboard payload: {err}")}),
                     )?;
-                    return send_response(&mut stream, 400, "Bad Request", "application/json", &json)
-                        .await;
+                    return send_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        &json,
+                    )
+                    .await;
                 }
             };
             let bytes = req.text.len();
@@ -694,8 +704,14 @@ async fn handle_connection(
                 Ok(options) => options,
                 Err(err) => {
                     let json = serde_json::to_vec(&serde_json::json!({"ok": false, "error": err}))?;
-                    return send_response(&mut stream, 400, "Bad Request", "application/json", &json)
-                        .await;
+                    return send_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        &json,
+                    )
+                    .await;
                 }
             };
 
@@ -821,11 +837,9 @@ async fn handle_connection(
                         });
                     }
                     let remaining = timeout_dur.saturating_sub(start.elapsed());
-                    let _ = tokio::time::timeout(
-                        remaining.min(Duration::from_millis(250)),
-                        notified,
-                    )
-                    .await;
+                    let _ =
+                        tokio::time::timeout(remaining.min(Duration::from_millis(250)), notified)
+                            .await;
                 } else {
                     if let Some(meta) = backend.get_latest_frame_metadata() {
                         if last_frame_id.is_none() || meta.frame_id != last_frame_id.unwrap() {
@@ -899,24 +913,27 @@ async fn handle_connection(
             if work.input_closed.load(Ordering::SeqCst) {
                 return reject_input(&mut stream).await;
             }
-            let (status, text, resp) =
-                match execute_agent_actions_async(&backend, &actions, &mut t, &mut cp, true).await {
-                    Ok(total_events) => (
-                        200,
-                        "OK",
-                        serde_json::json!({"ok": true, "events_sent": total_events}),
-                    ),
-                    Err(ActionDispatchError::Invalid(err)) => (
-                        400,
-                        "Bad Request",
-                        serde_json::json!({"ok": false, "error": err}),
-                    ),
-                    Err(ActionDispatchError::Backend(err)) => (
-                        500,
-                        "Internal Error",
-                        serde_json::json!({"ok": false, "error": err}),
-                    ),
-                };
+            let (status, text, resp) = match execute_agent_actions_async(
+                &backend, &actions, &mut t, &mut cp, true,
+            )
+            .await
+            {
+                Ok(total_events) => (
+                    200,
+                    "OK",
+                    serde_json::json!({"ok": true, "events_sent": total_events}),
+                ),
+                Err(ActionDispatchError::Invalid(err)) => (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({"ok": false, "error": err}),
+                ),
+                Err(ActionDispatchError::Backend(err)) => (
+                    500,
+                    "Internal Error",
+                    serde_json::json!({"ok": false, "error": err}),
+                ),
+            };
             let json = serde_json::to_vec(&resp)?;
             send_response(&mut stream, status, text, "application/json", &json).await
         }

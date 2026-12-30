@@ -1,5 +1,7 @@
 //! Agent reports are hints; only the PTY owner can admit provider metadata.
+use crate::daemon::pane_continuity::store::PaneStoreError;
 use crate::daemon::{
+    pane_continuity::records::{AgentSighting, PaneObservation},
     protocol::{
         AgentStateReport, AgentStateReportLine, DaemonRequest, DaemonResponse, TerminalStartup,
     },
@@ -202,13 +204,39 @@ impl DaemonSessionService {
             };
         }
         let owner = self.clone();
-        ferryx_foundation::blocking::run_blocking(move || {
+        let session = ferryx_foundation::blocking::run_blocking(move || {
             owner
                 .admit_agent_report(&target, &report, launch_argv)
                 .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        // A learned conversation is on disk before the report is acknowledged.
+        if !launch_argv {
+            let learned = session.provider_session.is_some()
+                && self.pane_records.get(&session.target.session_id).is_some();
+            let written = self
+                .pane_records
+                .observe(vec![PaneObservation {
+                    session_id: session.target.session_id.clone(),
+                    agent_process: None,
+                    cwd: Some(session.cwd.clone()),
+                    size: None,
+                    agent: session
+                        .agent_type
+                        .clone()
+                        .map_or(AgentSighting::Unknown, AgentSighting::Live),
+                    provider_session: session.provider_session.clone(),
+                }])
+                .await;
+            if let Err(error) = written {
+                // A draining predecessor admitted the report; its successor owns the records.
+                if learned && !matches!(error, PaneStoreError::HandedOver) {
+                    return Err(format!("PANE_RECORD_NOT_SAVED: {error}"));
+                }
+            }
+        }
+        Ok(session)
     }
 
     fn admit_agent_report(
@@ -318,7 +346,7 @@ impl DaemonSessionService {
             // pane's own directory. copilot is the exception: its store writes no cwd
             // (`MACHINE_RESUME_NO_CWD_PROOF`), so there is nothing to compare; it is published on
             // the process-discovery proof alone and a remote spawn of it stays refused.
-            crate::terminal::resume_cwd::verify_machine_resume_cwd(agent, provider, &cwd)
+            crate::terminal::resume_cwd::verify_machine_resume_cwd(agent, provider, &cwd, None)
                 .map_err(|code| code.to_string())?;
         }
         let claim =

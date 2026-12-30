@@ -17,6 +17,57 @@ export class NativeTerminalStaleGenerationError extends Error {
   }
 }
 
+/** Input given up together with earlier input that could not be sent; none of it was written. */
+export class NativeTerminalInputDiscardedError extends NativeTerminalStaleGenerationError {
+  constructor(message = "Terminal input was discarded before it was sent") {
+    super(message);
+    this.name = "NativeTerminalInputDiscardedError";
+  }
+}
+
+/** The pane has no attached surface: its daemon refused the input before any of it was written. */
+export function isUnattachedInputRefusal(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const { code, details } = error as { code?: unknown; details?: { inputWritten?: unknown; kind?: unknown } | null };
+  return code === "SESSION_NOT_FOUND" && details?.inputWritten === false && details.kind !== "busy";
+}
+
+/** Nothing of the input was written, for whatever reason; a cancelled paste was the user's own wish. */
+export function isRefusedBeforeWrite(error: unknown): boolean {
+  const details = (error as { details?: { inputWritten?: unknown; pasteCancelled?: unknown } | null } | null)?.details;
+  return details?.inputWritten === false && details.pasteCancelled !== true;
+}
+
+/** An attached pane whose daemon was busy loses only the refused input; what follows is still sent. */
+function losesRestOfLine(error: unknown): boolean {
+  return isRefusedBeforeWrite(error) && (error as { details: { kind?: unknown } }).details.kind !== "busy";
+}
+
+/** The parts of a pane's input that say whether it ends a line. */
+type LineInput = { readonly text: string } | {
+  readonly keyEvent: {
+    readonly key: string;
+    readonly action: string;
+    readonly modifiers: { readonly shift: boolean; readonly ctrl: boolean; readonly alt: boolean; readonly superKey: boolean };
+  };
+};
+
+export function isEnterInput(input: LineInput): boolean {
+  if ("text" in input) return /[\r\n]$/.test(input.text);
+  const { action, key, modifiers } = input.keyEvent;
+  return action === "Press" && key === "Enter" && !modifiers.shift && !modifiers.ctrl && !modifiers.alt && !modifiers.superKey;
+}
+
+export function isInterruptInput(input: LineInput): boolean {
+  if ("text" in input) return input.text === "\u0003";
+  const { action, key, modifiers } = input.keyEvent;
+  return action === "Press" && key.toLowerCase() === "c" && modifiers.ctrl && !modifiers.alt && !modifiers.superKey;
+}
+
+/** A pause this long after lost input means the user stopped typing that line. */
+export const LOST_LINE_QUIET_MS = 2_000;
+export const LOST_INPUT_NOTICE = "Your last input was not sent. Type it again.";
+
 export type TerminalInputDropReason =
   | "dropped"
   | "outage"
@@ -130,12 +181,16 @@ interface SessionQueueState {
   running: boolean;
   /** True while the input lane's in-flight item is a paste. */
   inputRunningPaste: boolean;
+  /** True while the input lane's in-flight item is text, a key or a paste, not a mouse event. */
+  inputRunning: boolean;
   preeditRunning: boolean;
   controlRunning: boolean;
   inputLane: LaneExecutionState;
   preeditLane: LaneExecutionState;
   controlLane: LaneExecutionState;
   activeGeneration: number | null;
+  /** When input was last given up; what is typed on belongs to the same line (see getLostInputAt). */
+  lostInputAt: number | null;
   /** Set by clear() while a lane is still running; the entry is dropped once it goes idle. */
   cleared?: boolean;
   lastHeadBlockedLogAt?: number;
@@ -162,7 +217,10 @@ export interface NativeTerminalEnqueueOptions {
   readonly lane?: NativeTerminalInputLane;
   /**
    * Called when the operation fails. Resolving true re-executes the same item once while it
-   * still holds the session lane, so later items cannot overtake it.
+   * still holds the session lane, so later items cannot overtake it. Rejecting, or failing again
+   * after that, gives up the queued items behind it too: what follows lost input must not run
+   * without it. A NativeTerminalInputDiscardedError says the caller has discarded those already.
+   * Input refused before any of it was written is given up with everything behind it as well.
    */
   readonly recover?: (error: unknown) => Promise<boolean>;
   /**
@@ -216,12 +274,14 @@ function createSessionState(activeGeneration: number | null): SessionQueueState 
     pointerEntries: 0,
     running: false,
     inputRunningPaste: false,
+    inputRunning: false,
     preeditRunning: false,
     controlRunning: false,
     inputLane: { runningSince: null, runningRequestId: null },
     preeditLane: { runningSince: null, runningRequestId: null },
     controlLane: { runningSince: null, runningRequestId: null },
     activeGeneration,
+    lostInputAt: null,
   };
 }
 
@@ -258,6 +318,7 @@ export class NativeTerminalInputQueueManager {
   private readonly maxPasteBytes: number;
   private readonly maxControlEntries: number;
   private readonly sessions = new Map<string, SessionQueueState>();
+  private readonly attachPending = new Set<string>();
   private nextItemId = 1;
 
   constructor(options?: NativeTerminalInputQueueOptions) {
@@ -357,6 +418,7 @@ export class NativeTerminalInputQueueManager {
       const remaining: QueuedItem[] = [];
       for (const item of items) {
         if (item.generation !== null && item.generation < currentGeneration) {
+          if (item.kind === "input") state.lostInputAt = Date.now();
           releaseItem(state, item);
           item.reject(new NativeTerminalStaleGenerationError());
           notifySuperseded(item.supersededResolvers, undefined);
@@ -370,6 +432,70 @@ export class NativeTerminalInputQueueManager {
     if (state.controlItems.length > 0) state.controlItems = keepCurrent(state.controlItems);
     // Dropping stale items may unblock a queued item of the other lane.
     this.pump(sessionId);
+  }
+
+  /**
+   * When input of this session was last given up, or null. Until its line is over, further input
+   * is the tail of a line without its head and must not be sent (see isTailOfLostLine).
+   */
+  public getLostInputAt(sessionId: string): number | null {
+    return this.sessions.get(sessionId)?.lostInputAt ?? null;
+  }
+
+  /** While a pane is being attached, neither a pause nor Enter ends a lost line. */
+  public setAttachPending(sessionId: string, isPending: boolean): void {
+    if (isPending) this.attachPending.add(sessionId);
+    else this.attachPending.delete(sessionId);
+  }
+
+  /**
+   * The one rule for every writer: whether this input must be dropped as the tail of a lost line.
+   * Ctrl+C ends the line at once and is sent; Enter is dropped and ends it; a pause ends it.
+   * A paste is passed as null, because a line break inside it does not end the line.
+   */
+  public isTailOfLostLine(sessionId: string, input: LineInput | string | null): boolean {
+    const lostAt = this.getLostInputAt(sessionId);
+    if (lostAt === null) return false;
+    const typed = typeof input === "string" ? { text: input } : input;
+    const isAttaching = this.attachPending.has(sessionId);
+    const isOver = (typed !== null && isInterruptInput(typed)) || (!isAttaching && Date.now() - lostAt >= LOST_LINE_QUIET_MS);
+    if (isOver || (!isAttaching && typed !== null && isEnterInput(typed))) this.endLostInput(sessionId);
+    else this.markInputLost(sessionId);
+    return !isOver;
+  }
+
+  public markInputLost(sessionId: string): void {
+    this.getOrCreateState(sessionId).lostInputAt = Date.now();
+  }
+
+  public endLostInput(sessionId: string): void {
+    const state = this.sessions.get(sessionId);
+    if (state) state.lostInputAt = null;
+  }
+
+  /**
+   * Rejects everything still queued for the session; an item in flight is left to its own end.
+   * What is typed on counts as lost too, unless the user ended the line (`isLineOver`).
+   */
+  public discardQueued(sessionId: string, isLineOver = false): void {
+    const state = this.sessions.get(sessionId);
+    if (!state) return;
+    if (isLineOver) state.lostInputAt = null;
+    else if (
+      state.inputRunning || state.controlRunning || state.controlItems.length > 0 ||
+      state.items.some((item) => item.kind === "input")
+    ) {
+      // Preedit (cleared on every blur) and mouse items carry no text, so they cost no line its beginning.
+      state.lostInputAt = Date.now();
+    }
+    const items = [...state.items, ...state.controlItems];
+    state.items = [];
+    state.controlItems = [];
+    for (const item of items) {
+      releaseItem(state, item);
+      item.reject(new NativeTerminalInputDiscardedError());
+      notifySuperseded(item.supersededResolvers, undefined);
+    }
   }
 
   public clear(sessionId: string): void {
@@ -395,6 +521,7 @@ export class NativeTerminalInputQueueManager {
       this.sessions.delete(sessionId);
     } else {
       state.cleared = true;
+      state.lostInputAt = null;
     }
   }
 
@@ -403,6 +530,7 @@ export class NativeTerminalInputQueueManager {
       this.clear(sessionId);
     }
     this.sessions.clear();
+    this.attachPending.clear();
     resetTerminalInputDropCountsForTest();
   }
 
@@ -706,6 +834,7 @@ export class NativeTerminalInputQueueManager {
     if (laneKind === "input") {
       state.running = running;
       state.inputRunningPaste = running && item.lane === "paste";
+      state.inputRunning = running && item.kind === "input";
     } else if (laneKind === "preedit") {
       state.preeditRunning = running;
     } else {
@@ -766,7 +895,7 @@ export class NativeTerminalInputQueueManager {
           notifySuperseded(item.supersededResolvers, undefined);
         } else {
           try {
-            const result = await this.executeWithRecovery(item, state);
+            const result = await this.executeWithRecovery(sessionId, item, state);
             item.resolve(result);
             notifySuperseded(item.supersededResolvers, result);
           } catch (error: unknown) {
@@ -811,21 +940,43 @@ export class NativeTerminalInputQueueManager {
     })();
   }
 
-  private async executeWithRecovery(item: QueuedItem, state: SessionQueueState): Promise<unknown> {
+  private async executeWithRecovery(sessionId: string, item: QueuedItem, state: SessionQueueState): Promise<unknown> {
     const run = () =>
       item.coalesce ? item.coalesce.send(item.coalesce.text, item.requestId) : item.execute(item.requestId);
     try {
       return await run();
     } catch (error: unknown) {
-      if (!item.recover || !(await item.recover(error))) throw error;
-      if (
-        item.generation !== null &&
-        state.activeGeneration !== null &&
-        item.generation < state.activeGeneration
-      ) {
-        throw new NativeTerminalStaleGenerationError();
+      if (!item.recover) {
+        if (item.kind === "input" && losesRestOfLine(error)) this.discardQueued(sessionId);
+        throw error;
       }
-      return run();
+      // A control key may pass a paste that is being written, never one that waits for its pane.
+      const isPaste = item.lane === "paste";
+      if (isPaste) state.inputRunningPaste = false;
+      let recovered = false;
+      try {
+        recovered = await item.recover(error);
+        if (recovered) {
+          if (
+            item.generation !== null &&
+            state.activeGeneration !== null &&
+            item.generation < state.activeGeneration
+          ) {
+            throw new NativeTerminalStaleGenerationError();
+          }
+          const retried = run();
+          if (isPaste) {
+            state.inputRunningPaste = true;
+            this.pump(sessionId);
+          }
+          return await retried;
+        }
+      } catch (recoveryError: unknown) {
+        if (!(recoveryError instanceof NativeTerminalInputDiscardedError)) this.discardQueued(sessionId);
+        throw recoveryError;
+      }
+      if (losesRestOfLine(error)) this.discardQueued(sessionId);
+      throw error;
     }
   }
 }

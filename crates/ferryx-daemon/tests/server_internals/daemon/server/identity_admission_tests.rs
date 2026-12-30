@@ -512,6 +512,7 @@ async fn machine_owned_mhc_ingress_child() {
                 cwd_relative: None,
                 startup: crate::remote::machine_protocol::Startup::Shell,
                 shell: None,
+                opener: None,
             },
             "device".into(),
             "digest".into(),

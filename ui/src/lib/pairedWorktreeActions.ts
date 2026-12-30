@@ -26,9 +26,8 @@ export function createPairedWorktreeActions(project: RegisteredProject, supplied
   const workspaceId = project.remoteWorkspaceId;
   let pending: { requestId: string; kind: "create" | "delete" } | null = null;
   let revision: string | null = null;
-  async function ready() {
+  function ready() {
     if (!adapter) throw new PairedOperationError("PAIRED_HOST_UNAVAILABLE");
-    await adapter.capabilities();
     return adapter;
   }
   function owned(row: { workspaceId: string } & Omit<Worktree, "workspaceId">): Worktree {
@@ -53,7 +52,7 @@ export function createPairedWorktreeActions(project: RegisteredProject, supplied
   }
   return {
     async create(slug: string): Promise<Worktree> {
-      const a = await ready();
+      const a = ready();
       if (pending) return (await reconcile(a, "create"))!;
       const requestId = safeRandomUUID();
       try {
@@ -68,7 +67,7 @@ export function createPairedWorktreeActions(project: RegisteredProject, supplied
       const branchParts = worktree.branch?.replace(/^refs\/heads\//, "").split("/");
       const branchWsId = branchParts && isManagedBranchPrefix(branchParts[0]) ? branchParts[1] : null;
       if (!identity || identity.wsId !== workspaceId || (branchWsId && branchWsId !== workspaceId)) throw new PairedOperationError("INVALID_NAMESPACE");
-      const a = await ready();
+      const a = ready();
       const status = await a.worktreeStatus(workspaceId, identity);
       if (status.workspaceId !== workspaceId || status.worktree.wsId !== identity.wsId || status.worktree.slug !== identity.slug) throw new PairedOperationError("CROSS_HOST_RESULT");
       if (!status.branchDeletion) throw new PairedOperationError("INVALID_NAMESPACE");
@@ -76,7 +75,7 @@ export function createPairedWorktreeActions(project: RegisteredProject, supplied
       return status.branchDeletion;
     },
     async deleteSafe(worktree: Worktree) {
-      const a = await ready();
+      const a = ready();
       if (pending) { await reconcile(a, "delete"); return; }
       const identity = worktreeIdentity(worktree);
       const branchParts = worktree.branch?.replace(/^refs\/heads\//, "").split("/");

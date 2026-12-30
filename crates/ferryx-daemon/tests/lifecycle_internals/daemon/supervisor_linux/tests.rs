@@ -1104,3 +1104,123 @@ fn busy_or_unreadable_legacy_unit_is_kept_for_an_absent_owner() {
         "an unreadable unit state is never treated as idle"
     );
 }
+
+/// Answers `show-user` with `linger` and `enable-linger` with `enable`, recording every call. A
+/// successful enable turns later `show-user` answers to `yes`.
+struct FakeLoginctl {
+    linger: Result<&'static str, &'static str>,
+    enable: Result<(), &'static str>,
+    calls: std::cell::RefCell<Vec<Vec<String>>>,
+}
+
+impl FakeLoginctl {
+    fn new(linger: Result<&'static str, &'static str>, enable: Result<(), &'static str>) -> Self {
+        Self {
+            linger,
+            enable,
+            calls: Default::default(),
+        }
+    }
+
+    fn enables(&self) -> usize {
+        self.calls
+            .borrow()
+            .iter()
+            .filter(|call| call.iter().any(|arg| arg == "enable-linger"))
+            .count()
+    }
+}
+
+impl Loginctl for FakeLoginctl {
+    fn run(&self, args: &[&str]) -> Result<String, String> {
+        self.calls.borrow_mut().push(call(args));
+        if args.contains(&"enable-linger") {
+            return self.enable.map(|()| String::new()).map_err(str::to_string);
+        }
+        if self.enable.is_ok() && self.enables() > 0 {
+            return Ok("yes".to_string());
+        }
+        self.linger.map(str::to_string).map_err(str::to_string)
+    }
+}
+
+/// `is-enabled` for exactly the listed units; every other unit answers like a disabled one.
+struct EnabledUnits(&'static [&'static str]);
+
+impl Systemctl for EnabledUnits {
+    fn run(&self, args: &[&str]) -> Result<String, String> {
+        match args {
+            ["is-enabled", unit] if self.0.contains(unit) => Ok("enabled".to_string()),
+            _ => Err("disabled".to_string()),
+        }
+    }
+}
+
+const MISSING: &str = "loginctl: No such file or directory (os error 2)";
+const DENIED: &str = "Could not enable linger: Interactive authentication required.";
+
+fn boot(loginctl: &FakeLoginctl, enabled: &'static [&'static str]) -> BootStart {
+    let dir = tempfile::tempdir().unwrap();
+    install_legacy_unit(dir.path());
+    boot_start_with(
+        &EnabledUnits(enabled),
+        loginctl,
+        dir.path(),
+        DEFAULT_UNIT_NAME,
+        Some("dev"),
+    )
+}
+
+#[test]
+fn linger_already_on_is_left_alone() {
+    let loginctl = FakeLoginctl::new(Ok("yes"), Ok(()));
+    assert_eq!(enable_linger_with(&loginctl, "dev"), Ok(()));
+    assert_eq!(loginctl.enables(), 0);
+    let report = boot(&loginctl, &["ferryx-daemon.service"]);
+    assert_eq!(report.state, BootStartState::AfterReboot);
+    assert_eq!(report.fix, None);
+}
+
+#[test]
+fn linger_off_is_enabled_without_a_prompt_or_sudo() {
+    let loginctl = FakeLoginctl::new(Ok("no"), Ok(()));
+    assert_eq!(enable_linger_with(&loginctl, "dev"), Ok(()));
+    assert_eq!(
+        loginctl.calls.borrow().last(),
+        Some(&call(&["--no-ask-password", "enable-linger", "dev"]))
+    );
+    let report = boot(&loginctl, &["ferryx-daemon.service"]);
+    assert_eq!(report.state, BootStartState::AfterReboot);
+}
+
+#[test]
+fn denied_linger_reports_the_command() {
+    let loginctl = FakeLoginctl::new(Ok("no"), Err(DENIED));
+    assert_eq!(
+        enable_linger_with(&loginctl, "dev"),
+        Err(DENIED.to_string())
+    );
+    let report = boot(&loginctl, &["ferryx-daemon.service"]);
+    assert_eq!(report.state, BootStartState::Never);
+    assert_eq!(report.fix, Some(linger_command("dev")));
+}
+
+#[test]
+fn missing_loginctl_reports_the_command() {
+    let loginctl = FakeLoginctl::new(Err(MISSING), Err(MISSING));
+    assert_eq!(
+        enable_linger_with(&loginctl, "dev"),
+        Err(MISSING.to_string())
+    );
+    let report = boot(&loginctl, &["ferryx-daemon.service"]);
+    assert_eq!(report.state, BootStartState::Never);
+    assert_eq!(report.fix, Some(linger_command("dev")));
+}
+
+#[test]
+fn a_unit_that_is_not_enabled_will_not_start() {
+    let loginctl = FakeLoginctl::new(Ok("yes"), Ok(()));
+    let report = boot(&loginctl, &[]);
+    assert_eq!(report.state, BootStartState::Never);
+    assert_eq!(report.fix.as_deref(), Some("ferryx-cli service install"));
+}

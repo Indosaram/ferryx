@@ -74,6 +74,7 @@ impl DaemonServer {
             .push(crate::paired_host::file_write::PAIRED_FILE_WRITE_PROXY_CAPABILITY.into());
         capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_LIST_PROXY_CAPABILITY.into());
         capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_MKDIR_PROXY_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::WORKSPACE_VIEW_CAPABILITY.into());
         #[cfg(unix)]
         capabilities.push("sessionOwnershipTransferV1".into());
         capabilities.push(crate::agent_control::AGENT_CONTROL_CAPABILITY.into());
@@ -171,6 +172,9 @@ impl DaemonServer {
         capabilities.push(crate::daemon::protocol::LOCAL_SPLIT_LIFECYCLE_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::CLOSE_WORKSPACE_SESSIONS_CAPABILITY.into());
         capabilities.push(crate::daemon::control::CONTROL_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::PANE_CONTINUITY_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::PAIRED_CLOSE_INTENT_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::LAYOUT_CURRENT_READ_CAPABILITY.into());
         capabilities
     }
 
@@ -221,8 +225,13 @@ impl DaemonServer {
                     })),
                 },
             }
+        } else if let Some(response) = self
+            .session_service
+            .describe_processless(session_id, self.epoch)
+        {
+            response
         } else {
-            DaemonResponse::Error {
+            let missing = DaemonResponse::Error {
                 message: format!("Session '{session_id}' not found"),
                 code: Some("SESSION_NOT_FOUND".to_string()),
                 details: Some(serde_json::json!({
@@ -232,7 +241,8 @@ impl DaemonServer {
                     "recoveryOutcome": "retryable",
                     "reason": "scoped_missing",
                 })),
-            }
+            };
+            self.session_service.name_replacement(missing, session_id)
         }
     }
 }

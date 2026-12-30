@@ -175,9 +175,22 @@ impl Leased {
         assert_eq!(created.unwrap()["bot"]["supervisorId"], name);
     }
 
+    /// Hosts `id` and returns how it stands once its takeover ended. The daemon itself answers
+    /// after 15 s that a slower one still runs; asking again then changes nothing.
     async fn host(&self, id: &str) -> Result<Value, (String, String)> {
-        self.ask(json!({"action": "host", "supervisorId": id}))
-            .await
+        let request = json!({"action": "host", "supervisorId": id});
+        let mut hosted = self.ask(request.clone()).await?;
+        if hosted["reason"]["code"] == "SUPERVISOR_HUB_STARTING" {
+            let mut followed = lease_followed().subscribe();
+            within("the takeover ends", followed.wait_for(|followed| *followed))
+                .await
+                .unwrap();
+            let mut now = self.ask(request).await?;
+            for key in ["holder", "stopped", "reason"] {
+                hosted[key] = now[key].take();
+            }
+        }
+        Ok(hosted)
     }
 
     async fn listed(&self, id: &str) -> Value {
@@ -739,7 +752,8 @@ impl Leased {
         home: &std::path::Path,
         peer: Arc<dyn cp::MovePeer>,
     ) {
-        self.ask(json!({"action": "unhost"})).await.unwrap();
+        let left = self.ask(json!({"action": "unhost"})).await.unwrap();
+        self.handed_on(&left).await;
         let data = home.join("data");
         crate::remote::auth::TEST_REMOTE_DIR.with(|dir| *dir.borrow_mut() = Some(data));
         let (session, pulls) = (Arc::clone(relay), Arc::clone(&peer));
@@ -977,6 +991,28 @@ impl Leased {
             "{missed:?} {left}"
         );
         assert!(final_release::kept(&bot("work")).await.unwrap().is_some());
+    }
+
+    /// A switch waits 2 s for the relay to answer the old bot's release. A slower answer leaves the
+    /// release kept (`answer` says so), and the daemon's follower, which no test daemon runs by
+    /// itself, sends it: this returns once the relay answered that.
+    async fn handed_on(&self, answer: &Value) {
+        let handover = &answer["handover"];
+        if handover["code"] != "HANDOVER_PENDING" {
+            return;
+        }
+        let left = bot(handover["supervisorId"].as_str().unwrap());
+        let forgotten = final_release::FORGOTTEN.with(Arc::clone);
+        let state = Arc::clone(self.machine.server.remote_state());
+        let follower = tokio::spawn(crate::hub_runtime::bots::follow_hosting(state));
+        // An earlier drop may have left its signal behind, so the file decides.
+        let sent = async {
+            while final_release::kept(&left).await != Ok(None) {
+                forgotten.notified().await;
+            }
+        };
+        within(&format!("the kept release is answered: {answer}"), sent).await;
+        follower.abort();
     }
 
     /// The relay answers again, and a daemon that knows only what is on disk runs one session.
@@ -1734,10 +1770,17 @@ async fn a_group_change_reaches_the_running_memory_driver() {
     use crate::hub_runtime::memory_sync;
     let machine = Machine::opening().await;
     let data = machine.home.path().join("data");
+    // The daemon loads the store of the bot it starts with in a task of its own. Loads take turns,
+    // so this one waits for a load under way: it may have read the process's home already, and
+    // would open that home's bot in `data` once the paths are set. Without paths no store opens,
+    // so the answer does not matter. A load that starts later reads this machine's home.
+    let _ = within(
+        "the daemon's first memory load ends",
+        memory_sync::reload_active_bot(),
+    )
+    .await;
     memory_sync::use_test_paths(Some((machine.home.path().to_owned(), data.clone())));
-    // Before the starter: the daemon loads the store of the bot it starts with in a task of its
-    // own, which this may overtake. The unhost waits for a load under way, and a later one finds
-    // the group of its time running.
+    // Before the starter: a load that starts later finds the group of its time running.
     machine.ask(json!({"action": "unhost"})).await.unwrap();
     let drivers: Arc<parking_lot::Mutex<Vec<String>>> = Default::default();
     let log = Arc::clone(&drivers);

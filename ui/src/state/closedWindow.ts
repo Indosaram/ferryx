@@ -1,0 +1,172 @@
+import { isAccountPlaceholderWorkspaceId } from "../lib/effectiveProjects";
+import { hasLiveWorkspaceSessions } from "../lib/projectPromotion";
+import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
+import type { PersistedWorkspaceSession, RegisteredProject, TerminalSession, TerminalSessionList, Worktree } from "../lib/types";
+import { withTimeout } from "../lib/withTimeout";
+import { createLayoutState } from "./layout";
+import { isRecordedEnded, ownerHeldSessions } from "./ownerHeldSessions";
+import { canonicalPath, shownPanes, type ShownPane } from "./shownPanes";
+import { isWorkspaceUnread, OWNER_ANSWER_TIMEOUT_MS, prepareDiskRestoredState, readSavedWorkspace } from "./workspaceRestore";
+import { getWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
+import { wakeLocalSessionRecovery, type WorkspaceAction, type WorkspaceState } from "./workspaceStore";
+
+const hasBackend = (session: TerminalSession) =>
+  Boolean(session.backendSessionId) && !isStandbyBackendSessionId(session.backendSessionId);
+
+/** Whether `shown` is already the pane `moving` would become. A copied window shares its pane ids. */
+const isSamePane = (shown: TerminalSession, moving: TerminalSession): boolean =>
+  (hasBackend(moving) && shown.backendSessionId === moving.backendSessionId) ||
+  (Boolean(moving.ownerSessionId) && shown.ownerSessionId === moving.ownerSessionId) ||
+  (shown.id === moving.id && !hasBackend(moving));
+
+/** Under a new pane id when another pane here has it; an attach keeps its generation as a floor. */
+function withFreeId(session: TerminalSession, taken: WorkspaceState["sessions"]): TerminalSession {
+  if (!taken[session.id]) return session;
+  const id = `session:${crypto.randomUUID()}`;
+  return { ...session, id, ...(session.attachTuple
+    ? { attachTuple: { ...session.attachTuple, frontendSessionId: id, paneIdentity: id, bindingKey: "" } } : {}) };
+}
+
+export type MoveOptions = {
+  /** The list as it is now; a project removed from it keeps none of its panes. */
+  projects: readonly RegisteredProject[];
+  /** The project this window shows; asked again after every wait, because the user may switch. */
+  openWorkspaceId: () => string;
+  /** The paired twin an SSH project was folded into: folding took it off the list, nobody removed it. */
+  duplicateOf?: (project: RegisteredProject) => string | undefined;
+  /** Set for every look at a file but the first after its close: asks which of its sessions are still there. */
+  listTerminalSessions?: () => Promise<TerminalSessionList>;
+  /**
+   * With `listTerminalSessions`: keep panes that sleep without a session, which no owner can look
+   * up. Only for a project that was not settled yet, where nobody can have closed them since.
+   */
+  keepAsleep?: boolean;
+};
+
+/** What became of one project of a closed window's file. */
+export type MovedProject = {
+  /** Its panes are shown here now and have to be saved. */
+  changed: boolean;
+  /** Every session the file named in it. */
+  named: Set<string>;
+  /** Its owner could not say: nothing moved, and it must stay in the file. */
+  unknown: boolean;
+  /** With `unknown`: it is the open project, whose own tabs have to be restored first. */
+  unread?: boolean;
+  /** Set when the list has only the twin it was folded into; the caller lists it again. */
+  folded?: RegisteredProject;
+};
+
+/**
+ * Moves the terminal panes of one project of a deliberately closed window into this one, each as a
+ * background tab of its own worktree: running, restoring, asleep or unlisted alike, so that this
+ * window settles them as it settles its own. Only a pane recorded as ended, or one shown here
+ * already, stays out.
+ *
+ * With `listTerminalSessions` only panes their owner lists as running, restoring or resumable move;
+ * one closed since the file was written stays closed.
+ */
+export async function moveClosedWindowPanes(
+  closed: PersistedWorkspaceSession,
+  workspaceId: string,
+  /** This window's own saved session, for a project it has not read yet. */
+  loadOwn: () => Promise<PersistedWorkspaceSession | null>,
+  dispatch: (workspaceId: string, action: WorkspaceAction) => void,
+  { projects, openWorkspaceId, duplicateOf, listTerminalSessions, keepAsleep }: MoveOptions,
+): Promise<MovedProject> {
+  const named = new Set<string>();
+  const saved = await readSavedWorkspace(workspaceId, closed);
+  if (!saved) return { changed: false, named, unknown: false };
+  const all = shownPanes(saved);
+  for (const { session } of all) if (session.backendSessionId) named.add(session.backendSessionId);
+  let open = all.filter(({ session }) => !isRecordedEnded(session, workspaceId));
+  if (open.length === 0) return { changed: false, named, unknown: false };
+  // Shown here already: it still has to be saved, whatever its owner says, and is never added again.
+  const snapshot = getWorkspaceSnapshot(workspaceId);
+  const shownNow = snapshot ? shownPanes(snapshot) : [];
+  const before = new Set(open.filter(({ session }) => shownNow.some((pane) => isSamePane(pane.session, session)))
+    .map(({ session }) => session.id));
+  let owner = projects.find((candidate) => candidate.workspaceId === workspaceId);
+  let folded: RegisteredProject | undefined;
+  if (!owner) {
+    const { repoRoot, gitRoot, gitRemote, gitCommonDir, target, remoteWorkspaceId } = closed.workspaces[workspaceId]!;
+    // The git identity groups it under its twin's heading before it is ever opened.
+    const ssh = target?.kind === "ssh" && repoRoot
+      ? { workspaceId, repoRoot, gitRoot, gitRemote, gitCommonDir, target } : undefined;
+    if (ssh && duplicateOf?.(ssh) !== undefined) {
+      // Without a live pane it would fold again at once and take the moved tabs with it.
+      if (!hasLiveWorkspaceSessions(Object.fromEntries(open.map(({ session }) => [session.id, session])))) {
+        return { changed: false, named, unknown: true };
+      }
+      owner = folded = ssh;
+    } else {
+      // An account entry this desktop cannot open now is listed under its key (`<machine>/<id there>`)
+      // instead of the project's own id, until the key leaves the document.
+      const ownerId = remoteWorkspaceId ?? workspaceId;
+      const mayBeUnavailable = projects.some(({ workspaceId: id }) =>
+        isAccountPlaceholderWorkspaceId(id) && id.slice(id.indexOf("/") + 1) === ownerId);
+      return { changed: false, named, unknown: mayBeUnavailable };
+    }
+  }
+  if (listTerminalSessions) {
+    let unlookable = false;
+    const held = await withTimeout(
+      ownerHeldSessions(workspaceId, owner, listTerminalSessions, () => { unlookable = true; }),
+      OWNER_ANSWER_TIMEOUT_MS, "closed window's sessions",
+    ).catch((error: unknown) => {
+      console.warn("The owner of a closed window's panes did not answer:", workspaceId, error);
+      return null;
+    });
+    if (!held) return { changed: false, named, unknown: true };
+    const asleep = (session: TerminalSession) => !hasBackend(session) && !session.ownerSessionId;
+    open = open.filter(({ session }) =>
+      before.has(session.id) || (keepAsleep && asleep(session)) || held(session, false));
+    if (unlookable) return { changed: false, named, unknown: true };
+    if (open.length === 0) return { changed: false, named, unknown: false };
+  }
+  // The mounted store ignores a snapshot written here, so panes added to the open project before its
+  // own tabs are restored would be saved over them.
+  const isUnreadOpen = () => openWorkspaceId() === workspaceId && isWorkspaceUnread(workspaceId);
+  if (isUnreadOpen()) return { changed: false, named, unknown: true, unread: true };
+  const needsOwn = () => !getWorkspaceSnapshot(workspaceId) || isWorkspaceUnread(workspaceId);
+  /** Undefined while this window's own saved tabs were not needed. */
+  let ownState: WorkspaceState | null | undefined;
+  if (needsOwn()) {
+    const own = await loadOwn();
+    ownState = own ? await readSavedWorkspace(workspaceId, own) : null;
+  }
+  // That was the last wait: from here on nothing else can change the workspace or the open project.
+  if (isUnreadOpen()) return { changed: false, named, unknown: true, unread: true };
+  if (!getWorkspaceSnapshot(workspaceId) || (ownState && isWorkspaceUnread(workspaceId))) {
+    setWorkspaceSnapshot(workspaceId, ownState ? prepareDiskRestoredState(workspaceId, ownState)
+      : { ...saved, workspaceId, sessions: {}, layout: createLayoutState(), worktreeLayouts: {}, activityBySessionId: {} });
+  }
+  const here = getWorkspaceSnapshot(workspaceId)!;
+  const shownHere = shownPanes(here);
+  const moving: ShownPane[] = open
+    .filter(({ session }) => !before.has(session.id) && !shownHere.some((pane) => isSamePane(pane.session, session)))
+    .map((pane) => ({ ...pane, session: withFreeId(pane.session, here.sessions) }));
+  // Shown already, perhaps by an attempt whose save failed: it still has to be saved.
+  if (moving.length === 0) return { changed: true, named, unknown: false, folded };
+  // A background tab wakes when it is opened, whatever the restore policy says about visible ones.
+  const { sessions } = prepareDiskRestoredState(workspaceId,
+    { ...saved, sessions: Object.fromEntries(moving.map(({ session }) => [session.id, session])) }, "lazy");
+  for (const { tab, session, worktreePath } of moving) {
+    const key = canonicalPath(worktreePath);
+    const findRow = (rows: readonly Worktree[] | undefined) => rows?.find((row) => canonicalPath(row.path) === key);
+    let row = findRow(getWorkspaceSnapshot(workspaceId)?.worktrees);
+    if (!row) {
+      row = findRow(saved.worktrees) ?? { path: worktreePath, head: "", branch: null, bare: false, detached: false, locked: null, prunable: null };
+      dispatch(workspaceId, { type: "ADD_WORKTREES", worktrees: [row] });
+    }
+    dispatch(workspaceId, {
+      type: "ADD_TAB_WITH_SESSION",
+      tab: { id: `tab:${crypto.randomUUID()}`, label: tab.label, ...(tab.customLabel ? { customLabel: tab.customLabel } : {}), sessionId: session.id },
+      session: sessions[session.id],
+      targetWorktreePath: row.path,
+      activate: false,
+    });
+  }
+  wakeLocalSessionRecovery(workspaceId);
+  return { changed: true, named, unknown: false, folded };
+}

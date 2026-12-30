@@ -4,7 +4,9 @@
 //! long-poll that parks up to 25 s, which a shared daemon connection and a project admission slot
 //! cannot afford to hold.
 use super::*;
-use crate::daemon::session_service::{validate_layout_tabs, validate_layout_workspace_id};
+use crate::daemon::session_service::{
+    validate_layout_tabs, validate_layout_workspace_id, LayoutPutError,
+};
 use crate::remote::machine_protocol::validate_shared_worktree_key;
 
 /// Query string of the layout long-poll.
@@ -47,9 +49,9 @@ pub async fn get(
         .clone();
     let worktree_key = query.worktree_key.as_deref();
     let Some(after_revision) = query.after_revision else {
-        return response(
-            200,
-            serde_json::json!({"layout": sessions.layout_for(&query.workspace_id, worktree_key)}),
+        return answer(
+            sessions.layout_for(&query.workspace_id, worktree_key).await,
+            &id,
         );
     };
     let revoked = match state.auth_manager.device_revocation(&device) {
@@ -65,7 +67,14 @@ pub async fn get(
             worktree_key,
             after_revision,
             crate::daemon::session_service::LAYOUT_LONG_POLL_TIMEOUT,
-        ) => response(200, serde_json::json!({"layout": layout})),
+        ) => answer(layout, &id),
+    }
+}
+
+fn answer(layout: Option<crate::remote::machine_protocol::SharedLayout>, id: &str) -> Response {
+    match layout {
+        Some(layout) => response(200, serde_json::json!({"layout": layout})),
+        None => failure("MACHINE_SERVICE_UNAVAILABLE", id),
     }
 }
 
@@ -97,18 +106,24 @@ pub async fn put(
         .expect("authorized services")
         .sessions
         .clone();
-    match sessions.put_layout_for(
-        &request.workspace_id,
-        request.worktree_key.as_deref(),
-        request.base_revision,
-        request.tabs,
-    ) {
+    match sessions
+        .put_layout_for(
+            &request.workspace_id,
+            request.worktree_key.as_deref(),
+            request.base_revision,
+            request.tabs,
+        )
+        .await
+    {
         Ok(layout) => response(200, serde_json::json!({"layout": layout})),
         // A stale base carries the stored document, so the client rebases without a second read.
-        Err(layout) => response(409, serde_json::json!({"layout": layout, "conflict": true})),
+        Err(LayoutPutError::Conflict(layout)) => {
+            response(409, serde_json::json!({"layout": layout, "conflict": true}))
+        }
+        Err(LayoutPutError::Unavailable) => failure("MACHINE_SERVICE_UNAVAILABLE", &id),
     }
 }
 
-async fn wait_for_revocation(mut revoked: tokio::sync::watch::Receiver<bool>) {
+pub(super) async fn wait_for_revocation(mut revoked: tokio::sync::watch::Receiver<bool>) {
     let _ = revoked.wait_for(|revoked| *revoked).await;
 }

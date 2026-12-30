@@ -16,6 +16,29 @@ use std::{
 };
 
 pub fn failure(code: &str, request: &str) -> Response {
+    failure_with(code, request, Default::default())
+}
+
+/// The not-found answer for a session id that `replacement` took over.
+pub(crate) fn replaced_failure(replacement: String, request: &str) -> Response {
+    let mut details = serde_json::Map::new();
+    details.insert("replacementSessionId".into(), replacement.into());
+    failure_with("SESSION_NOT_FOUND", request, details)
+}
+
+/// The not-found answer for a pane whose end is on record. Readers without `paneEnded` see the
+/// plain refusal.
+fn ended_failure(end: crate::machine_backend::EndedPane, request: &str) -> Response {
+    let mut details = serde_json::Map::new();
+    end.describe(&mut details);
+    failure_with("SESSION_NOT_FOUND", request, details)
+}
+
+fn failure_with(
+    code: &str,
+    request: &str,
+    details: serde_json::Map<String, serde_json::Value>,
+) -> Response {
     let status = match code {
         "UNAUTHORIZED" => 401,
         "MACHINE_ACCESS_REQUIRED" | "PROCESS_PROTECTED" | "PERMISSION_DENIED" => 403,
@@ -32,14 +55,15 @@ pub fn failure(code: &str, request: &str) -> Response {
         | "PARENT_SESSION_MISMATCH"
         | "AGENT_SESSION_CONFLICT"
         | "AGENT_CONTINUE_CONFLICT"
-        | "PROCESS_IDENTITY_MISMATCH" => 409,
+        | "PROCESS_IDENTITY_MISMATCH"
+        | crate::daemon::protocol::PANE_NOT_RESTORABLE => 409,
         "AGENT_RESUME_UNSUPPORTED"
         | "AGENT_CONTINUE_UNSUPPORTED"
         | "AGENT_LAUNCH_UNSUPPORTED"
         | "AGENT_NOT_INSTALLED"
         | "MACHINE_OWNER_UNSUPPORTED" => 422,
         "CAPACITY_EXCEEDED" => 429,
-        "MACHINE_SERVICE_UNAVAILABLE" | "HOST_UNAVAILABLE" => 503,
+        "MACHINE_SERVICE_UNAVAILABLE" | "HOST_UNAVAILABLE" | "HANDOVER_BUSY" => 503,
         "TIMEOUT" => 504,
         "PAYLOAD_TOO_LARGE" => 413,
         _ => 400,
@@ -52,7 +76,7 @@ pub fn failure(code: &str, request: &str) -> Response {
                 message: code.into(),
                 retryable: matches!(status, 429 | 503 | 504),
                 request_id: request.into(),
-                details: Default::default(),
+                details: details.into_iter().collect(),
             },
         },
     )
@@ -127,6 +151,7 @@ fn decode_create(body: &[u8]) -> Result<CreateSessionRequest, String> {
             "cwdRelative",
             "startup",
             "shell",
+            "opener",
         ],
     )?;
     if !value["worktree"].is_null() {
@@ -226,6 +251,50 @@ pub async fn close(
     // Keep malformed path rejection behind authenticated admission too.
     mutation(state, headers, request, Some(path.map(|p| p.0))).await
 }
+/// `RetryPaneRestore`, admitted exactly as session create is.
+pub async fn restore(
+    State(state): State<Arc<RemoteGatewayState>>,
+    path: Result<Path<String>, axum::extract::rejection::PathRejection>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let admission = workspace_api::admit(state.clone(), headers, true, &id).await?;
+    let Path(session_id) = path.map_err(|_| failure("INVALID_REQUEST", &id))?;
+    let sessions = state
+        .machine_services
+        .as_ref()
+        .expect("admitted")
+        .sessions
+        .clone();
+    let mut revoked = admission.revoked.clone();
+    let deadline = tokio::time::Instant::from_std(admission.deadline);
+    // A restore that has started is not cancelled with its request.
+    let task =
+        ferryx_foundation::task::spawn(
+            async move { sessions.retry_pane_restore(&session_id).await },
+        );
+    tokio::select! {
+        biased;
+        _ = revoked.wait_for(|v| *v) => Err(failure("UNAUTHORIZED", &id).into()),
+        result = tokio::time::timeout_at(deadline, task) => match result {
+            Ok(Ok(Ok(()))) => Ok(
+                (StatusCode::NO_CONTENT, [("cache-control", "no-store")]).into_response()
+            ),
+            Ok(Ok(Err(refused))) => Err(match refused.survivor {
+                Some((pid, command)) => {
+                    let mut details = serde_json::Map::new();
+                    details.insert("survivorPid".into(), pid.into());
+                    details.insert("survivorCommand".into(), command.into());
+                    failure_with(&refused.code, &id, details)
+                }
+                None => failure(&refused.code, &id),
+            }
+            .into()),
+            Ok(Err(_)) => Err(failure("OPERATION_OUTCOME_UNKNOWN", &id).into()),
+            Err(_) => Err(failure("TIMEOUT", &id).into()),
+        }
+    }
+}
 async fn mutation(
     state: Arc<RemoteGatewayState>,
     headers: HeaderMap,
@@ -300,7 +369,8 @@ async fn mutation(
             None
         };
         let close = if close_id.is_some() {
-            keys(&value, &["requestId", "daemonEpoch"]).map_err(|e| failure(&e, &id))?;
+            keys(&value, &["requestId", "daemonEpoch", "removePanes"])
+                .map_err(|e| failure(&e, &id))?;
             Some(
                 serde_json::from_value::<CloseSessionRequest>(value)
                     .map_err(|_| failure("INVALID_REQUEST", &id))?,
@@ -321,6 +391,13 @@ async fn mutation(
         if let Some(record) = previous {
             if record.kind != kind || record.digest != digest {
                 return Err(failure("REQUEST_CONFLICT", &id));
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                let probe = services.workspaces.transaction_probe.read().clone();
+                if let Some(probe) = probe {
+                    probe(&format!("sessionReplayed:{id}"));
+                }
             }
             return Ok(replay(record));
         }
@@ -360,6 +437,7 @@ async fn mutation(
                     digest: &digest,
                     id: &session_id,
                     expected_epoch: close.daemon_epoch,
+                    remove_panes: close.remove_panes,
                     check: check.clone(),
                 })
                 .await
@@ -383,7 +461,13 @@ async fn mutation(
                 })
                 .await
                 .map_err(|_| failure("OPERATION_OUTCOME_UNKNOWN", &id))?;
-                return Err(failure(&error, &id));
+                // A peer must see the bare code to know it may try again.
+                let code = if error.starts_with("HANDOVER_BUSY") {
+                    "HANDOVER_BUSY"
+                } else {
+                    error.as_str()
+                };
+                return Err(failure(code, &id));
             }
         } else {
             let request = create.expect("create");
@@ -404,7 +488,18 @@ async fn mutation(
                     check.clone(),
                 )
                 .await
-                .map_err(|e| failure(&e, &id))?;
+                .map_err(|refused| match refused.existing_session_id {
+                    Some(existing) => {
+                        let mut details = serde_json::Map::new();
+                        details.insert("existingSessionId".into(), existing.into());
+                        if let Some((pid, command)) = refused.survivor {
+                            details.insert("survivorPid".into(), pid.into());
+                            details.insert("survivorCommand".into(), command.into());
+                        }
+                        failure_with(&refused.code, &id, details)
+                    }
+                    None => failure(&refused.code, &id),
+                })?;
         }
         check().map_err(|e| failure(&e, &id))?;
         let record = reconcile(services.workspaces.clone(), device.id.clone(), id.clone())
@@ -499,6 +594,7 @@ async fn read(
         Arc::new(tokio::sync::Notify::new()),
     );
     let cancelled = cancel.0.clone();
+    let request_id = id.clone();
     let task = ferryx_foundation::task::spawn(async move {
         let check = || {
             if *admission.revoked.borrow() {
@@ -516,10 +612,23 @@ async fn read(
                     .filter(|requested| *requested != 0 && *requested <= epoch.0)
                     .map(crate::scoped_contracts::Epoch)
                     .unwrap_or(epoch);
-                json(
-                    200,
-                    sessions.machine_detail_routed(&path, detail_epoch).await?,
-                )
+                match sessions.machine_detail_routed(&path, detail_epoch).await {
+                    // An expired answer does not tell a closed pane from a lost one.
+                    Ok(SessionDetail::Expired { target }) => match sessions.ended_pane(&path) {
+                        Some(end) => ended_failure(end, &request_id),
+                        None => json(200, SessionDetail::Expired { target }),
+                    },
+                    Ok(detail) => json(200, detail),
+                    // A recorded end outranks a replacement: no list names an ended pane.
+                    Err(code) if code == "SESSION_NOT_FOUND" => {
+                        match (sessions.ended_pane(&path), sessions.replaced_session(&path)) {
+                            (Some(end), _) => ended_failure(end, &request_id),
+                            (None, Some(replacement)) => replaced_failure(replacement, &request_id),
+                            (None, None) => return Err(code),
+                        }
+                    }
+                    Err(code) => return Err(code),
+                }
             }
             None => {
                 let mut rows = sessions.machine_sessions_routed(epoch).await?;

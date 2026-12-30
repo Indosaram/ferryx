@@ -2,7 +2,7 @@ use crate::browser::model::{
     BrowserAutomationAction, BrowserAutomationRequest, CreateBrowserRequest,
 };
 use crate::browser::BrowserManager;
-use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
+use crate::daemon::protocol::{DaemonRequest, DaemonResponse, MCP_REQUEST_PREFIX};
 use crate::daemon::DaemonClient;
 use crate::ipc::project::register_canonical_project;
 use crate::ipc::{run_blocking, IpcError};
@@ -300,7 +300,8 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                 // --- Terminals / PTY Sessions ---
                 "ferryx_terminal_list" => {
                     let summaries = daemon.list_session_summaries().await.map_err(ipc_to_mcp)?;
-                    let value = serde_json::to_value(summaries.unwrap_or_default())
+                    let sessions = summaries.map(|list| list.sessions).unwrap_or_default();
+                    let value = serde_json::to_value(sessions)
                         .map_err(|e| McpToolError::internal("SERIALIZE_ERROR", e.to_string()))?;
                     Ok(McpToolCallResult::ok_json(&value))
                 }
@@ -325,9 +326,10 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                         .and_then(Value::as_u64)
                         .and_then(|v| u16::try_from(v).ok())
                         .unwrap_or(36);
+                    let request_id = format!("{MCP_REQUEST_PREFIX}{}", uuid::Uuid::new_v4());
                     let resp = daemon
                         .send_request(DaemonRequest::Spawn {
-                            client_request_id: uuid::Uuid::new_v4().to_string(),
+                            client_request_id: request_id,
                             workspace_id,
                             worktree: None,
                             cwd,
@@ -1162,19 +1164,17 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                     let lease_key = match host.as_deref() {
                         None => None,
                         Some(raw) => {
-                            let canonical = self
-                                .daemon_client
-                                .paired_host_list()
-                                .await
-                                .ok()
-                                .and_then(|hosts| {
-                                    hosts.into_iter().find_map(|h| {
-                                        (h.host_id.eq_ignore_ascii_case(raw)
-                                            || h.machine_id.eq_ignore_ascii_case(raw)
-                                            || h.display_label.eq_ignore_ascii_case(raw))
-                                        .then_some(h.host_id)
-                                    })
-                                });
+                            let canonical =
+                                self.daemon_client.paired_host_list().await.ok().and_then(
+                                    |hosts| {
+                                        hosts.into_iter().find_map(|h| {
+                                            (h.host_id.eq_ignore_ascii_case(raw)
+                                                || h.machine_id.eq_ignore_ascii_case(raw)
+                                                || h.display_label.eq_ignore_ascii_case(raw))
+                                            .then_some(h.host_id)
+                                        })
+                                    },
+                                );
                             Some(canonical.unwrap_or_else(|| raw.to_owned()))
                         }
                     };
@@ -1287,10 +1287,7 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                         .await
                         .map_err(|err| {
                             let code = err.code.to_string();
-                            if matches!(
-                                code.as_str(),
-                                "RD_DRIVER_EXPIRED" | "RD_DRIVER_REQUIRED"
-                            ) {
+                            if matches!(code.as_str(), "RD_DRIVER_EXPIRED" | "RD_DRIVER_REQUIRED") {
                                 self.rd_leases.lock().remove(&lease_key);
                             }
                             ipc_to_mcp(err)

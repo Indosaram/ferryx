@@ -20,6 +20,7 @@ import {
   type Worktree,
 } from "../lib/types";
 import { unmanagedWorktreeDeleteError } from "../lib/unmanagedWorktree";
+import { TerminationNotice } from "./ConfirmCloseTabDialog";
 import { useModalDialog } from "./useModalDialog";
 
 // allow: SIZE_OK — owns one indivisible flow: the single-worktree delete lifecycle
@@ -69,6 +70,10 @@ type WorktreeDeleteDialogProps = {
   onClose: () => void;
   onDeleted: () => void;
   services?: WorktreeDeleteServices;
+  /** Ends the panes an SSH worktree still runs, so its owner releases the lock they hold. */
+  endPanes?: (worktree: Worktree, lockHolder?: string | null) => Promise<boolean>;
+  /** What `endPanes` would end in this window. */
+  openPanes?: { terminals: number; agents: number; elsewhere: number };
   initialDirty?: boolean;
   dirtyFiles?: DirtyFile[];
 };
@@ -102,6 +107,8 @@ export function WorktreeDeleteDialog({
   onClose,
   onDeleted,
   services,
+  endPanes,
+  openPanes,
   initialDirty = false,
   dirtyFiles: knownDirtyFiles,
 }: WorktreeDeleteDialogProps) {
@@ -115,9 +122,9 @@ export function WorktreeDeleteDialog({
       : paired
         ? createDefaultServices(worktree.workspaceId ?? workspaceId, true)
         : isRemoteWorkspace
-          ? createRemoteWorktreeDeleteServices(worktree.workspaceId ?? workspaceId)
+          ? createRemoteWorktreeDeleteServices(worktree.workspaceId ?? workspaceId, endPanes)
           : createDefaultServices(worktree.workspaceId ?? workspaceId, false)),
-    [services, project, paired, isRemoteWorkspace, worktree.workspaceId, workspaceId],
+    [services, project, paired, isRemoteWorkspace, worktree.workspaceId, workspaceId, endPanes],
   );
   const actionError = (cause: unknown): StructuredIpcError => cause instanceof PairedOperationError
     ? { code: cause.code, message: pairedActionMessage(cause) } : toIpcError(cause);
@@ -323,6 +330,14 @@ export function WorktreeDeleteDialog({
           <div data-testid="worktree-delete-path" className="break-all rounded-md border border-border bg-muted/40 px-3 py-2 font-mono text-foreground">
             {worktree.path}
           </div>
+          {sshWorktree && openPanes ? (
+            <TerminationNotice
+              liveSessionCount={openPanes.terminals}
+              activeAgentCount={openPanes.agents}
+              elsewhereCount={openPanes.elsewhere}
+              outcome="may be terminated if the worktree is still in use."
+            />
+          ) : null}
 
           {busy && !preview ? <div className="rounded-md border border-border bg-background/50 px-3 py-4 text-muted-foreground">Loading deletion preview…</div> : null}
 

@@ -1407,7 +1407,7 @@ async fn test_get_active_running_sessions_independent_of_desktop() {
     // No active desktop selection at all.
     assert!(state.active_selection().is_none());
 
-    let cache = WorkspaceSnapshotCache::build(&registry);
+    let cache = WorkspaceSnapshotCache::build(&registry, None);
     let sessions = get_active_running_sessions(&state, &cache, &[]).await;
 
     assert_eq!(
@@ -1532,7 +1532,7 @@ fn state_with_restored_ssh(
         terminal_service.remote().details(session_id).unwrap().state,
         crate::terminal::remote::RemoteConnectionState::Reconnecting
     );
-    (state, WorkspaceSnapshotCache::build(&registry))
+    (state, WorkspaceSnapshotCache::build(&registry, None))
 }
 
 #[cfg(unix)]
@@ -1673,7 +1673,7 @@ async fn remote_sessions_use_the_desktop_tab_label_as_the_title() {
         ..Default::default()
     });
 
-    let cache = WorkspaceSnapshotCache::build(&registry);
+    let cache = WorkspaceSnapshotCache::build(&registry, None);
     let sessions = get_active_running_sessions(&state, &cache, &[]).await;
 
     assert_eq!(sessions.len(), 1);
@@ -2466,6 +2466,39 @@ async fn test_workspace_worktrees_scoped_request_and_not_found() {
 
     let _ = stop.send(());
     let _ = task.await;
+}
+
+/// A workspace whose listing fails keeps the rows it had; one that was replaced does not.
+#[test]
+fn a_failed_listing_keeps_the_rows_of_the_previous_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = WorkspaceRegistry::new();
+    // One workspace is listed directly, several by workers.
+    for name in ["one", "two"] {
+        let repo = root.path().join(name);
+        std::fs::create_dir(&repo).unwrap();
+        crate::worktree::run_git(&repo, &["init", "--quiet"]).unwrap();
+        registry.register(name, &repo).unwrap();
+        let before = WorkspaceSnapshotCache::build(&registry, None);
+        assert!(before.workspaces.iter().all(|ws| ws.worktrees.len() == 1));
+
+        let head = repo.join(".git").join("HEAD");
+        let saved = std::fs::read(&head).unwrap();
+        std::fs::write(&head, "not a ref\n").unwrap();
+        let after = WorkspaceSnapshotCache::build(&registry, Some(&before));
+        for (known, listed) in before.workspaces.iter().zip(&after.workspaces) {
+            assert_eq!(known.workspace_id, listed.workspace_id);
+            assert_eq!(known.worktrees, listed.worktrees);
+        }
+        let mut replaced = before.clone();
+        for workspace in &mut replaced.workspaces {
+            workspace.root = root.path().join("elsewhere");
+        }
+        let after = WorkspaceSnapshotCache::build(&registry, Some(&replaced));
+        let broken = after.workspaces.iter().find(|ws| ws.workspace_id == name);
+        assert!(broken.unwrap().worktrees.is_empty());
+        std::fs::write(&head, saved).unwrap();
+    }
 }
 
 #[tokio::test]

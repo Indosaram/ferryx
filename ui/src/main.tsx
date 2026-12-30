@@ -108,7 +108,7 @@ async function boot() {
       tailscaleDiscovery,
       { installDesktopLaneLifecycleTransport },
       { startPerfCounters },
-      { getStartupSettledSnapshot, subscribeStartupSettled },
+      { scheduleStartupBootstraps },
     ] = await Promise.all([
       import("./lib/storageKeys"),
       import("./lib/nativeShortcutTable"),
@@ -135,27 +135,21 @@ async function boot() {
     void bootstrapPairedHostInventory();
     // Paired-host probes and Tailscale discovery are secondary: they wait until the window has
     // painted its first meaningful content (or settled on an empty project or a boot error), so
-    // they never compete with the session restore that decides when the window is revealed.
+    // they never compete with the session restore that decides when the window is revealed. Only a
+    // project on a paired machine starts the paired ones earlier: its restore needs them.
     let stopDiscovery: (() => void) | null = null;
-    const runSecondaryBootstraps = () => {
-      void bootstrapPairedHostReachability();
-      void bootstrapPairedHostPlatforms();
-      void bootstrapPairedHostRoute();
-      if (tailscaleDiscovery) stopDiscovery = tailscaleDiscovery.startTailscaleDiscovery();
-    };
-    let unsubscribeSettled: (() => void) | null = null;
-    if (getStartupSettledSnapshot().settled) {
-      runSecondaryBootstraps();
-    } else {
-      unsubscribeSettled = subscribeStartupSettled(() => {
-        if (!getStartupSettledSnapshot().settled) return;
-        unsubscribeSettled?.();
-        unsubscribeSettled = null;
-        runSecondaryBootstraps();
-      });
-    }
+    const stopStartupBootstraps = scheduleStartupBootstraps({
+      pairedHosts: () => {
+        void bootstrapPairedHostReachability();
+        void bootstrapPairedHostPlatforms();
+        void bootstrapPairedHostRoute();
+      },
+      secondary: () => {
+        if (tailscaleDiscovery) stopDiscovery = tailscaleDiscovery.startTailscaleDiscovery();
+      },
+    });
     import.meta.hot?.dispose(() => {
-      unsubscribeSettled?.();
+      stopStartupBootstraps();
       stopDiscovery?.();
     });
     installDesktopLaneLifecycleTransport();

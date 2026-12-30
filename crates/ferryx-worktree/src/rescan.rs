@@ -584,7 +584,15 @@ fn sweep_workspace_with_probe<F>(
 where
     F: Fn(&Path) -> ProbeOutcome,
 {
-    if !manager.is_git_backed() {
+    let git_backed = match manager.git_backing() {
+        Ok(git_backed) => git_backed,
+        Err(error) => {
+            // Unknown: keep the baseline, so no row is reported as removed.
+            tracing::warn!(workspace_id = %workspace_id, %error, "worktree rescan failed");
+            return Vec::new();
+        }
+    };
+    if !git_backed {
         // A plain folder has no worktrees, but it keeps a baseline so a later
         // `git init` surfaces its main checkout (and a removed `.git` prunes
         // the rows) instead of passing as a silent first observation.

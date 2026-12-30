@@ -5638,8 +5638,16 @@ async fn observe_entry_surfaces_triage_prompt_action_and_inbox_ask_secret() {
             machine_attach_pubkey_b64: STANDARD.encode([9u8; 32]),
         }),
     };
+    // The ask announces itself after its refresh of open_ask_items.
+    let announced = Arc::new(tokio::sync::Notify::new());
+    let announce = Arc::clone(&announced);
+    state.set_desktop_event_sink(Arc::new(move |event: &str, payload: serde_json::Value| {
+        if event == SUPERVISOR_CHANGED_EVENT && payload["sessionId"] == session_id {
+            announce.notify_one();
+        }
+    }));
     let state_bg = Arc::clone(&state);
-    let secret_task = tokio::spawn(async move {
+    let mut secret_task = tokio::spawn(async move {
         team_ask(
             &state_bg,
             AskPayload {
@@ -5667,13 +5675,14 @@ async fn observe_entry_surfaces_triage_prompt_action_and_inbox_ask_secret() {
             }),
         }
     }
-    // Wait until open_ask_items reflects the open ask.
-    for _ in 0..50 {
-        if team.open_ask_items.lock().contains_key(session_id) {
-            break;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::select! {
+            () = announced.notified() => {}
+            ended = &mut secret_task => panic!("the held ask ended early: {ended:?}"),
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    })
+    .await
+    .expect("the open ask is announced");
     assert!(team.open_ask_items.lock().contains_key(session_id));
 
     // 2. Seed an episode, triage mark, and PromptAction.

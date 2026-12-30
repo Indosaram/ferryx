@@ -407,6 +407,13 @@ pub struct Session {
     /// hosts and for an agent pane). Read live when the inventory is listed, never journaled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground: Option<ForegroundProgram>,
+    /// The host's continuity record of this pane. Never journaled; absent from older hosts.
+    #[serde(
+        default,
+        deserialize_with = "crate::daemon::protocol::deserialize_lenient_continuity",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub continuity: Option<crate::daemon::protocol::PaneContinuity>,
 }
 pub use ferryx_terminal::foreground::ForegroundProgram;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -713,6 +720,9 @@ pub const EXTERNAL_WORKTREE_SPAWN_CAPABILITY: &str = "externalWorktreeSpawnV1";
 /// a shell pane starts instead of the host's default shell.
 pub const SHELL_PREFERENCE_CAPABILITY: &str = "terminalShellPreferenceV1";
 
+/// Capability name a host advertises when `POST /api/v1/sessions` accepts `opener`.
+pub const SESSION_OPENER_CAPABILITY: &str = "sessionOpenerV1";
+
 /// Capability name a host advertises when `POST /api/v1/sessions` accepts
 /// `startup: { "kind": "agentLaunch", ... }` to launch a fresh agent pane.
 pub const SESSION_AGENT_LAUNCH_CAPABILITY: &str = "sessionAgentLaunchV1";
@@ -890,6 +900,54 @@ impl SharedLayout {
     }
 }
 
+/// Longest URL a standalone tab may carry.
+const MAX_SHARED_URL_BYTES: usize = 8 * 1024;
+/// Longest pane kind, DAG run id or host id a standalone tab may carry.
+const MAX_SHARED_CONTENT_ID_BYTES: usize = 512;
+
+/// What a standalone (non-terminal) tab shows. It is kept out of `pane_tree`, which an older
+/// client reads as a terminal tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedTabContent {
+    /// A kind this build does not know is stored as published.
+    pub pane_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Workspace-relative POSIX path a `file` tab shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_rel_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dag_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+}
+
+/// Whether a standalone tab's content is within bounds and names no absolute path or file data.
+pub fn validate_shared_tab_content(content: &SharedTabContent) -> bool {
+    let id = |value: &str| {
+        !value.is_empty()
+            && value.len() <= MAX_SHARED_CONTENT_ID_BYTES
+            && !value.chars().any(char::is_control)
+    };
+    let url = |value: &str| {
+        let scheme = value.split(':').next().unwrap_or_default();
+        value.len() <= MAX_SHARED_URL_BYTES
+            && !value.chars().any(char::is_control)
+            && !scheme.eq_ignore_ascii_case("file")
+            && !scheme.eq_ignore_ascii_case("data")
+            && !scheme.eq_ignore_ascii_case("javascript")
+    };
+    id(&content.pane_kind)
+        && content.url.as_deref().is_none_or(url)
+        && content
+            .file_rel_path
+            .as_deref()
+            .is_none_or(validate_shared_file_rel_path)
+        && content.dag_run_id.as_deref().is_none_or(id)
+        && content.host_id.as_deref().is_none_or(id)
+}
+
 /// One tab. `pane_tree` is null for tabs that own no panes (non-terminal kinds).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -899,6 +957,8 @@ pub struct SharedTab {
     pub label: String,
     pub pinned: bool,
     pub pane_tree: Option<SharedPane>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<SharedTabContent>,
 }
 
 /// A pane tree node. Field names and the split shape mirror the desktop's `PaneNode`.
@@ -1002,6 +1062,107 @@ pub struct LayoutPutRequest {
 pub struct LayoutPutOutcome {
     pub layout: SharedLayout,
     pub conflict: bool,
+}
+
+/// Most worktree keys, and most reads, one view write may carry.
+pub const MAX_WORKSPACE_VIEW_ENTRIES: usize = 1024;
+const MAX_PANE_MARK_ID_BYTES: usize = 512;
+
+/// What a pane mark says about its pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PaneMarkState {
+    Unread,
+    NeedsInput,
+}
+
+/// One pane's newest unread or needs-input episode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneMark {
+    pub leaf_id: String,
+    pub state: PaneMarkState,
+    pub episode_id: String,
+    /// Epoch ms when this episode was read; absent while it is unread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<u64>,
+}
+
+/// One workspace's view document: worktree order and pane marks, never paths or titles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceView {
+    pub workspace_id: String,
+    pub revision: u64,
+    /// Worktree keys in sidebar order; empty until a desktop stores one.
+    #[serde(default)]
+    pub worktree_order: Vec<String>,
+    #[serde(default)]
+    pub marks: Vec<PaneMark>,
+}
+
+impl WorkspaceView {
+    /// The document a workspace that was never written reads as.
+    pub fn empty(workspace_id: &str) -> Self {
+        Self {
+            workspace_id: workspace_id.to_owned(),
+            revision: 0,
+            worktree_order: Vec::new(),
+            marks: Vec::new(),
+        }
+    }
+}
+
+/// A client's statement that it saw one episode of one pane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneMarkRead {
+    pub leaf_id: String,
+    pub episode_id: String,
+}
+
+/// `PUT /api/v1/workspace/view` body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceViewPutRequest {
+    #[serde(deserialize_with = "required")]
+    pub workspace_id: String,
+    pub base_revision: u64,
+    /// Absent leaves the stored order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_order: Option<Vec<String>>,
+    #[serde(default)]
+    pub read: Vec<PaneMarkRead>,
+}
+
+/// One completed view write: the stored document, and whether the caller's base lost.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceViewPutOutcome {
+    pub view: WorkspaceView,
+    pub conflict: bool,
+}
+
+/// Whether a view write holds only well-formed, distinct worktree keys and bounded mark ids.
+pub fn validate_workspace_view_put(
+    worktree_order: Option<&[String]>,
+    read: &[PaneMarkRead],
+) -> bool {
+    let id = |value: &str| {
+        !value.is_empty()
+            && value.len() <= MAX_PANE_MARK_ID_BYTES
+            && !value.chars().any(char::is_control)
+    };
+    worktree_order.is_none_or(|keys| {
+        let mut seen = std::collections::HashSet::new();
+        keys.len() <= MAX_WORKSPACE_VIEW_ENTRIES
+            && keys
+                .iter()
+                .all(|key| validate_shared_worktree_key(key) && seen.insert(key))
+    }) && read.len() <= MAX_WORKSPACE_VIEW_ENTRIES
+        && read
+            .iter()
+            .all(|read| id(&read.leaf_id) && id(&read.episode_id))
 }
 
 /// Major version of the team-machine wire schema. Peers on different majors cannot talk.

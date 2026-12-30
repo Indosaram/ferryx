@@ -1431,8 +1431,14 @@ mod tests {
         // full 60s after the run was already recorded as failed.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
+            // The orphan belongs to pid 1 now, which in a container may never reap it: a killed
+            // child that is only a zombie runs nothing. The state follows the command name.
+            let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit_once(')')
+                    .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+            });
             let alive = unsafe { libc::kill(pid, 0) } == 0;
-            if !alive {
+            if !alive || zombie {
                 break;
             }
             assert!(

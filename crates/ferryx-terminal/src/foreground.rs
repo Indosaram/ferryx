@@ -38,6 +38,12 @@ pub enum AgentProcessEdge {
 /// REPL) is released within a couple of seconds instead of never.
 const OTHER_RELEASE_LISTINGS: u8 = 2;
 
+/// How many successive listings one process whose arguments cannot be read keeps the answer
+/// unknown. An exec is over by the next listing; a process that stays unreadable (another
+/// user's) must not hold an agent that quit. The foreground observer asks for as many
+/// follow-up listings after an unknown answer, so an idle pane gets the final one too.
+pub const UNREAD_LISTINGS: u8 = 2;
+
 #[derive(Default)]
 pub struct ProcessTransition {
     /// The canonical agent observed since the last release, `None` once no agent owns the pane.
@@ -743,6 +749,8 @@ struct Process {
     name: String,
     /// When the process started, in the backend's own unit; with the pid it names one process.
     started: Option<u64>,
+    /// Exited and not reaped yet: listed by name, but it runs nothing.
+    exited: bool,
     /// The full command line, read on first use: a classification only inspects the rows in
     /// the pane's foreground group or under its shell.
     command: std::sync::OnceLock<String>,
@@ -765,6 +773,18 @@ impl Process {
                 })
                 .unwrap_or_else(|| self.name.clone())
         })
+    }
+
+    /// Whether [`Self::command`] is only the name standing in for arguments that may name an
+    /// agent: an interpreter read in the middle of its exec, or one that changed while it was
+    /// read. An interpreter that really runs without arguments still reads as its name.
+    fn may_hide_an_agent(&self) -> bool {
+        !self.exited
+            && self.command() == self.name
+            && match self.pid.and_then(listing::command_line) {
+                Some(now) => now != self.name,
+                None => is_interpreter(&self.name),
+            }
     }
 }
 
@@ -871,6 +891,171 @@ impl ListingIndex {
     }
 }
 
+#[cfg(unix)]
+impl ProcessSnapshot {
+    /// The processes of `agent`'s family in the session `leader` started. Every pane child leads a
+    /// session of its own, which its foreground and background jobs stay in after it is gone.
+    pub fn agents_in_session<'a>(
+        &'a self,
+        leader: u32,
+        agent: &'a str,
+    ) -> impl Iterator<Item = u32> + 'a {
+        self.processes.iter().filter_map(move |process| {
+            let pid = process
+                .pid
+                .filter(|pid| *pid != leader && !process.exited)?;
+            // SAFETY: getsid takes a plain pid and only reads kernel state.
+            let session = unsafe { libc::getsid(pid as libc::pid_t) };
+            (session == leader as libc::pid_t && runs_agent(process.command(), agent))
+                .then_some(pid)
+        })
+    }
+}
+
+#[cfg(windows)]
+impl ProcessSnapshot {
+    /// The living `agent` behind `pid`: that process itself, or, when it is a shell, an agent
+    /// still running under it.
+    pub fn living(&self, pid: u32, agent: &str) -> Option<u32> {
+        let rows: Vec<Listed> = self
+            .processes
+            .iter()
+            .map(|process| {
+                (
+                    process.pid,
+                    process.parent,
+                    process.created,
+                    process.name.as_str(),
+                )
+            })
+            .collect();
+        let command = |pid: u32| {
+            let process = self.processes.iter().find(|process| process.pid == pid)?;
+            process.command().map(str::to_owned)
+        };
+        living_in(&rows, pid, agent, command, listing::has_exited)
+    }
+
+    /// The start time of `pid` in the unit of `process_start_time`, read without opening it.
+    pub fn start_time(&self, pid: u32) -> Option<u64> {
+        let process = self.processes.iter().find(|process| process.pid == pid)?;
+        u64::try_from(process.created?).ok()
+    }
+
+    /// The living agent of a command line that resumes `conversation`.
+    pub fn resuming(&self, agent: &str, conversation: &str) -> Option<u32> {
+        self.processes
+            .iter()
+            .filter(|process| {
+                process
+                    .command()
+                    .is_some_and(|command| names_conversation(command, agent, conversation))
+            })
+            .find_map(|process| {
+                let found = self.living(process.pid, agent)?;
+                let row = self.processes.iter().find(|row| row.pid == found)?;
+                is_agent_process(&row.name, row.command(), agent).then_some(found)
+            })
+    }
+}
+
+/// Whether the program itself is `agent`, not one that merely mentions it (an editor showing
+/// its transcript).
+#[cfg(any(windows, test))]
+fn is_agent_process(name: &str, command: Option<&str>, agent: &str) -> bool {
+    !is_shell(name)
+        && agent_identity(name)
+            .or_else(|| command.and_then(agent_identity))
+            .is_some_and(|found| same_agent_family(found, agent))
+}
+
+/// `(pid, parent, creation time, image name)` of one listed process.
+#[cfg(any(windows, test))]
+type Listed<'a> = (u32, u32, Option<i64>, &'a str);
+
+/// `exited` is asked only about a process that would be the answer: one that ended after it was
+/// listed runs nothing, but what it started may.
+#[cfg(any(windows, test))]
+fn living_in(
+    rows: &[Listed<'_>],
+    pid: u32,
+    agent: &str,
+    command: impl Fn(u32) -> Option<String>,
+    exited: impl Fn(u32) -> bool,
+) -> Option<u32> {
+    let root = rows.iter().find(|row| row.0 == pid)?;
+    if !is_shell(root.3) && !exited(pid) {
+        return Some(pid);
+    }
+    let mut tree = vec![(pid, root.2)];
+    let mut next = 0;
+    while let Some(&(parent, born)) = tree.get(next) {
+        next += 1;
+        for &(child, of, created, name) in rows {
+            // A reused parent pid is not this parent: a child is never older.
+            let older = born.zip(created).is_some_and(|(born, own)| own < born);
+            if of != parent || older || tree.iter().any(|(seen, _)| *seen == child) {
+                continue;
+            }
+            tree.push((child, created));
+            if is_shell(name) || is_named(executable_name(name), &["conhost", "OpenConsole"]) {
+                continue;
+            }
+            // A child whose command line cannot be read may be the agent.
+            let line = command(child);
+            let blocks = line.is_none() || is_agent_process(name, line.as_deref(), agent);
+            if blocks && !exited(child) {
+                return Some(child);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+fn names_conversation(command: &str, agent: &str, conversation: &str) -> bool {
+    !conversation.is_empty()
+        && command.contains(conversation)
+        && command.to_ascii_lowercase().contains(agent)
+}
+
+/// The command line of one process, where it can be read.
+pub fn process_command(pid: u32) -> Option<String> {
+    #[cfg(unix)]
+    {
+        listing::command_line(pid)
+    }
+    #[cfg(windows)]
+    {
+        listing::command_line(pid, None)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Whether `pid` is known to run nothing any more; one this user may not query counts as running.
+#[cfg(windows)]
+pub fn process_exited(pid: u32) -> bool {
+    listing::has_exited(pid)
+}
+
+pub fn runs_agent(command: &str, agent: &str) -> bool {
+    agent_identity(command).is_some_and(|found| same_agent_family(found, agent))
+}
+
+/// Whether `command` is an interactive shell or a shell wrapper.
+pub fn is_shell_command(command: &str) -> bool {
+    command_tokens(command).first().is_some_and(|program| {
+        matches!(
+            executable_name(program).trim_start_matches('-'),
+            "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "tcsh" | "csh" | "nu"
+        )
+    })
+}
+
 /// Capture the process listing one tick's observations share.
 ///
 /// A failed capture is unknown ownership for every session in that tick: report no
@@ -910,6 +1095,15 @@ pub fn observe_with_snapshot(
     snapshot: &ProcessSnapshot,
 ) -> std::io::Result<Option<Observation>> {
     platform::observe_with_snapshot(session, snapshot)
+}
+
+/// [`observe_with_snapshot`], and whether no agent can be left in the pane.
+#[cfg(windows)]
+pub fn observe_for_quit(
+    session: &PtySession,
+    snapshot: &ProcessSnapshot,
+) -> std::io::Result<Option<(Observation, bool)>> {
+    platform::observe_for_quit(session, snapshot)
 }
 
 /// Runners whose first non-flag argument names what the pane is doing (`bun dev`, `cargo test`).
@@ -1076,13 +1270,61 @@ mod platform {
             .slave_tty_name()
             .as_deref()
             .and_then(listing::pane_tty);
-        let observed = classify_indexed(&snapshot.processes, &snapshot.index, shell, group, tty);
+        /// Each pane's [`Unread`], keyed by its shell's pid; only panes that have any.
+        static UNREAD: parking_lot::Mutex<Vec<(u32, Unread)>> = parking_lot::Mutex::new(Vec::new());
+        let observed = {
+            let mut panes = UNREAD.lock();
+            panes.retain(|(pid, _)| snapshot.processes.iter().any(|p| p.pid == Some(*pid)));
+            let mut unread = match panes.iter().position(|(pid, _)| *pid == shell) {
+                Some(index) => panes.swap_remove(index).1,
+                None => Unread::default(),
+            };
+            let observed = classify_indexed(
+                &snapshot.processes,
+                &snapshot.index,
+                shell,
+                group,
+                tty,
+                &mut unread,
+            );
+            if !unread.0.is_empty() {
+                panes.push((shell, unread));
+            }
+            observed
+        };
         // Ownership can change while this session is classified. A mixed snapshot is
         // unknown, not an Other edge that would erase the observed agent.
         if session.foreground_process_group()? != Some(group) {
             return Ok(None);
         }
         Ok(observed)
+    }
+
+    /// The pane's processes that may be an agent the last listing could not recognise, by pid and
+    /// start time, and how many listings in a row showed each so.
+    #[derive(Default)]
+    struct Unread(Vec<(Option<u32>, Option<u64>, u8)>);
+
+    impl Unread {
+        /// Takes the processes one listing could not read; whether any of them may still be read
+        /// by the next.
+        fn observe<'a>(&mut self, unread: impl Iterator<Item = &'a Process>) -> bool {
+            self.0 = unread
+                .map(|process| {
+                    let earlier = self
+                        .0
+                        .iter()
+                        .find(|(pid, started, _)| {
+                            *pid == process.pid && *started == process.started
+                        })
+                        .map_or(0, |(_, _, listings)| *listings);
+                    (process.pid, process.started, earlier.saturating_add(1))
+                })
+                .collect();
+            self.0
+                .iter()
+                .any(|(_, _, listings)| *listings <= UNREAD_LISTINGS)
+        }
     }
 
     #[cfg(test)]
@@ -1092,7 +1334,8 @@ mod platform {
         group: u32,
         tty: Option<u64>,
     ) -> Option<Observation> {
-        classify_indexed(processes, &ListingIndex::new(processes), shell, group, tty)
+        let index = ListingIndex::new(processes);
+        classify_indexed(processes, &index, shell, group, tty, &mut Unread::default())
     }
 
     /// Classifies the pane whose shell is `shell`, whose foreground group is `group` and whose
@@ -1104,8 +1347,11 @@ mod platform {
         shell: u32,
         group: u32,
         tty: Option<u64>,
+        unread: &mut Unread,
     ) -> Option<Observation> {
         let mut shell_foreground = false;
+        // The pane's processes that may be an agent this listing could not recognise.
+        let mut unrecognised = Vec::new();
         // The foreground group always has a member; a shared listing taken before the group
         // formed has none, and that mixed snapshot is unknown rather than an Other edge.
         let mut group_listed = false;
@@ -1129,14 +1375,21 @@ mod platform {
                 pid != Some(shell) && (parent == Some(shell) || pgid == Some(group) || on_pane);
             // A suspended/background agent is still alive: do not call shell ownership exit.
             if pgid == Some(group) || parent == Some(shell) {
-                if let Some(name) = agent_identity(process.command()) {
+                // An exited process still listed (nobody reaped it) is no longer an agent.
+                let agent = (!process.exited)
+                    .then(|| agent_identity(process.command()))
+                    .flatten();
+                if let Some(name) = agent {
                     agents.push((pid, parent, pgid == Some(group), name));
+                } else if pid != Some(shell) && process.may_hide_an_agent() {
+                    unrecognised.push(process);
                 }
             }
             if pid == Some(shell) && pgid == Some(group) && is_shell(process.command()) {
                 shell_foreground = true;
             }
         }
+        let unrecognised = unread.observe(unrecognised.into_iter());
         // The parent map serves only the agent ancestry walk; a listing without an agent row
         // (the common case) never pays for hashing the whole table.
         let picked = if agents.is_empty() {
@@ -1151,7 +1404,9 @@ mod platform {
                 shell_alone: false,
             });
         }
-        if !group_listed {
+        // The shell in front ends an agent at once, and an agent started by a wrapper shares the
+        // shell's group: one that could not be read yet is unknown, not gone.
+        if !group_listed || (shell_foreground && unrecognised) {
             return None;
         }
         Some(if shell_foreground {
@@ -1184,7 +1439,124 @@ mod platform {
                 tty,
                 name: String::new(),
                 started: None,
+                exited: false,
                 command: std::sync::OnceLock::from(command.to_string()),
+            }
+        }
+
+        /// The return-shell wrapper and its agent share one group, so the wrapper reads as the
+        /// shell in front whenever the agent is not recognised.
+        #[test]
+        fn an_agent_whose_arguments_cannot_be_read_is_not_gone() {
+            let pane = Some(PTS3);
+            // No system hands out this pid, so its command line cannot be read.
+            let unread = |name: &str| {
+                let mut process = row(999_999_999, 100, 100, pane, "");
+                process.name = name.to_string();
+                process.command = std::sync::OnceLock::new();
+                [row(100, 1, 100, pane, "/bin/sh -c wrapper"), process]
+            };
+            let running = [
+                row(100, 1, 100, pane, "/bin/sh -c wrapper"),
+                row(200, 100, 100, pane, "node /opt/bin/codex"),
+            ];
+            let mut transition = ProcessTransition::default();
+            let mut memory = Unread::default();
+            let mut foreground = |rows: &[Process]| {
+                let index = ListingIndex::new(rows);
+                classify_indexed(rows, &index, 100, 100, pane, &mut memory)
+                    .map(|observed| observed.foreground)
+            };
+            assert_eq!(
+                transition.observe(foreground(&running)),
+                Some(AgentProcessEdge::Observed)
+            );
+            for _ in 0..UNREAD_LISTINGS {
+                assert_eq!(transition.observe(foreground(&unread("node"))), None);
+                assert!(transition.holds_agent());
+            }
+            // Once it is read, a later exec of the same process counts from the start again.
+            assert_eq!(transition.observe(foreground(&running)), None);
+            assert_eq!(transition.observe(foreground(&unread("node"))), None);
+            assert!(transition.holds_agent());
+            // A program that runs no scripts hides no agent, and the prompt still ends one.
+            assert_eq!(foreground(&unread("sleep")), Some(Foreground::Shell));
+            assert_eq!(
+                transition.observe(foreground(&running[..1])),
+                Some(AgentProcessEdge::Released)
+            );
+        }
+
+        /// A background `sudo python3` (its arguments are never readable) or a child nobody reaps
+        /// must not hold an agent that quit.
+        #[test]
+        fn a_child_that_is_never_readable_does_not_hold_the_agent() {
+            let pane = Some(PTS3);
+            let listing = |agent: bool, exited: bool| {
+                // No system hands out this pid, so its command line cannot be read.
+                let mut child = row(999_999_999, 100, 300, pane, "");
+                child.name = "python3".to_string();
+                child.exited = exited;
+                child.command = std::sync::OnceLock::new();
+                let mut rows = vec![row(100, 1, 100, pane, "-bash"), child];
+                if agent {
+                    rows.push(row(200, 100, 200, pane, "node /opt/bin/codex"));
+                }
+                rows
+            };
+            let observe = |memory: &mut Unread, group: u32, rows: &[Process]| {
+                let index = ListingIndex::new(rows);
+                classify_indexed(rows, &index, 100, group, pane, memory)
+                    .map(|observed| observed.foreground)
+            };
+            let agent = Some(Foreground::Agent {
+                pid: 200,
+                agent: "codex",
+            });
+
+            // The child starts as the agent quits: unknown for the first listings only.
+            let mut memory = Unread::default();
+            for _ in 0..UNREAD_LISTINGS {
+                assert_eq!(observe(&mut memory, 100, &listing(false, false)), None);
+            }
+            for _ in 0..2 {
+                assert_eq!(
+                    observe(&mut memory, 100, &listing(false, false)),
+                    Some(Foreground::Shell)
+                );
+            }
+
+            // The listings that showed it beside the agent count too, so the exit shows at once.
+            let mut memory = Unread::default();
+            for _ in 0..UNREAD_LISTINGS {
+                assert_eq!(observe(&mut memory, 200, &listing(true, false)), agent);
+            }
+            assert_eq!(
+                observe(&mut memory, 100, &listing(false, false)),
+                Some(Foreground::Shell)
+            );
+
+            // A zombie runs nothing, whatever its name: neither an interpreter that may hide an
+            // agent nor an agent, under the shell or in the shell's own group.
+            assert_eq!(
+                observe(&mut Unread::default(), 100, &listing(false, true)),
+                Some(Foreground::Shell)
+            );
+            for (name, group) in [("claude", 300), ("claude", 100), ("codex", 100)] {
+                let mut rows = [
+                    row(100, 1, 100, pane, "-bash"),
+                    row(200, 100, group, pane, name),
+                ];
+                assert!(matches!(
+                    observe(&mut Unread::default(), 100, &rows),
+                    Some(Foreground::Agent { pid: 200, .. })
+                ));
+                rows[1].exited = true;
+                assert_eq!(
+                    observe(&mut Unread::default(), 100, &rows),
+                    Some(Foreground::Shell),
+                    "an exited {name} in group {group}"
+                );
             }
         }
 
@@ -1226,6 +1598,7 @@ mod platform {
                     tty: None,
                     name: String::new(),
                     started: None,
+                    exited: false,
                     command: std::sync::OnceLock::new(),
                 },
             ];
@@ -1310,6 +1683,7 @@ mod platform {
                 tty: Some(PTS3),
                 name: "claude".to_string(),
                 started: None,
+                exited: false,
                 command: std::sync::OnceLock::new(),
             };
             assert_eq!(unreadable.command(), "claude");
@@ -1328,6 +1702,7 @@ mod platform {
                 tty: None,
                 name: name.to_string(),
                 started,
+                exited: false,
                 command: std::sync::OnceLock::new(),
             };
             let own = listing::row(std::process::id()).expect("this process is listed");
@@ -1377,6 +1752,13 @@ mod platform {
         session: &PtySession,
         snapshot: &ProcessSnapshot,
     ) -> std::io::Result<Option<Observation>> {
+        Ok(observe_for_quit(session, snapshot)?.map(|(observed, _)| observed))
+    }
+
+    pub(super) fn observe_for_quit(
+        session: &PtySession,
+        snapshot: &ProcessSnapshot,
+    ) -> std::io::Result<Option<(Observation, bool)>> {
         /// Each pane's [`Lineage`], keyed by its shell's pid. A shell no longer listed has
         /// exited, and its memory with it.
         static LINEAGES: parking_lot::Mutex<Vec<(u32, Lineage)>> =
@@ -1390,7 +1772,7 @@ mod platform {
             Some(index) => lineages.swap_remove(index).1,
             None => Lineage::default(),
         };
-        let observed = classify(&snapshot.processes, shell, &mut own, &lineages);
+        let observed = classify_quit(&snapshot.processes, shell, &mut own, &lineages);
         lineages.push((shell, own));
         Ok(observed)
     }
@@ -1601,14 +1983,58 @@ mod platform {
         same_session && after_shell && orphaned
     }
 
-    /// Classifies the pane whose shell is `shell` against the whole process table, with the
-    /// memory of its own earlier listings and those of the `others` panes (keyed by shell pid).
+    #[cfg(test)]
     fn classify(
         processes: &[Process],
         shell: u32,
         lineage: &mut Lineage,
         others: &[(u32, Lineage)],
     ) -> Option<Observation> {
+        classify_quit(processes, shell, lineage, others).map(|(observed, _)| observed)
+    }
+
+    /// Whether `orphan` or anything under it is an agent, or cannot be read and so may be one.
+    fn may_hold_agent(processes: &[Process], orphan: &Process) -> bool {
+        let mut tree = vec![orphan];
+        let mut next = 0;
+        while let Some(&process) = tree.get(next) {
+            next += 1;
+            if !is_named(executable_name(&process.name), &["conhost", "OpenConsole"])
+                && (agent_identity(&process.name).is_some()
+                    || process
+                        .command()
+                        .is_none_or(|command| agent_identity(command).is_some()))
+            {
+                return true;
+            }
+            for child in processes {
+                if child_of(child, process) && !tree.iter().any(|seen| seen.pid == child.pid) {
+                    tree.push(child);
+                }
+            }
+        }
+        false
+    }
+
+    /// A reused parent pid is not this parent: a child is never older.
+    fn child_of(child: &Process, parent: &Process) -> bool {
+        child.parent == parent.pid
+            && child
+                .created
+                .zip(parent.created)
+                .is_none_or(|(child, parent)| child >= parent)
+    }
+
+    /// Classifies the pane whose shell is `shell` against the whole process table, with the
+    /// memory of its own earlier listings and those of the `others` panes (keyed by shell pid).
+    /// The flag says that no agent can be left in the pane: unlike `shell_alone`, it ignores an
+    /// orphan that is readably something else.
+    fn classify_quit(
+        processes: &[Process],
+        shell: u32,
+        lineage: &mut Lineage,
+        others: &[(u32, Lineage)],
+    ) -> Option<(Observation, bool)> {
         // A complete descendant snapshot supplies positive child-exit evidence;
         // shell-with-no-descendants is the conservative fallback.
         let shell_row = processes
@@ -1624,7 +2050,10 @@ mod platform {
         loop {
             let before = descendants.len();
             for p in processes {
-                if descendants.contains(&p.parent) && !descendants.contains(&p.pid) {
+                let linked = processes
+                    .iter()
+                    .any(|parent| descendants.contains(&parent.pid) && child_of(p, parent));
+                if linked && !descendants.contains(&p.pid) {
                     descendants.push(p.pid);
                 }
             }
@@ -1676,19 +2105,25 @@ mod platform {
         }
         lineage.record(processes, shell, &descendants, &orphans, &elsewhere);
         if let Some((pid, agent)) = agent {
-            return Some(Observation {
+            let observed = Observation {
                 foreground: Foreground::Agent { pid, agent },
                 shell_alone: false,
-            });
+            };
+            return Some((observed, false));
         }
-        Some(Observation {
+        let observed = Observation {
             foreground: if in_front {
                 Foreground::Shell
             } else {
                 Foreground::Other
             },
             shell_alone: in_front && orphans.is_empty(),
-        })
+        };
+        let no_agent = in_front
+            && !orphans
+                .iter()
+                .any(|orphan| may_hold_agent(processes, orphan));
+        Some((observed, no_agent))
     }
 
     #[cfg(test)]
@@ -1722,6 +2157,32 @@ mod platform {
                 foreground: Foreground::Shell,
                 shell_alone: alone,
             })
+        }
+
+        #[test]
+        fn a_process_older_than_the_shell_is_not_its_child() {
+            // 40 outlived a dead shell whose pid the pane's shell now has.
+            let listing = [at(100, 30, "pwsh.exe", 200), at(40, 100, "claude.exe", 100)];
+            assert_eq!(first(&listing, 100), shell(true));
+        }
+
+        #[test]
+        fn only_an_orphan_that_may_be_an_agent_keeps_a_quit_unproven() {
+            let gone = |orphan: Process| {
+                let listing = [row(100, 30, "pwsh.exe"), orphan];
+                classify_quit(&listing, 100, &mut Lineage::default(), &[])
+                    .map(|(observed, no_agent)| (observed.shell_alone, no_agent))
+            };
+            let readable = |name: &str, command: &str| {
+                let mut process = row(500, 400, name);
+                process.command = std::sync::OnceLock::from(Some(command.to_string()));
+                process
+            };
+            let server = readable("node.exe", "node server.js");
+            assert_eq!(gone(server), Some((false, true)));
+            let agent = readable("claude.exe", "claude --resume x");
+            assert_eq!(gone(agent), Some((false, false)));
+            assert_eq!(gone(row(500, 400, "node.exe")), Some((false, false)));
         }
 
         #[test]
@@ -1941,6 +2402,74 @@ mod platform {
         _: &ProcessSnapshot,
     ) -> std::io::Result<Option<Observation>> {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod conversation_tests {
+    use super::{is_agent_process, living_in, names_conversation};
+
+    #[test]
+    fn a_program_showing_the_transcript_is_not_the_agent() {
+        let editor = r"notepad.exe C:\Users\a\.claude\projects\p\c0ffee-1.jsonl";
+        assert!(names_conversation(editor, "claude", "c0ffee-1"));
+        assert!(!is_agent_process("notepad.exe", Some(editor), "claude"));
+        assert!(is_agent_process(
+            "claude.exe",
+            Some("claude --resume c0ffee-1"),
+            "claude"
+        ));
+    }
+
+    #[test]
+    fn a_wrapper_shell_blocks_only_while_an_agent_lives_under_it() {
+        let shell = (10, 1, Some(100), "powershell.exe");
+        let agent = (11, 10, Some(101), "claude.exe");
+        let helper = (12, 10, Some(102), "conhost.exe");
+        let none = |_: u32| Some(String::from("helper"));
+        let runs = |_: u32| false;
+        let unreadable = (14, 10, Some(103), "node.exe");
+        assert_eq!(
+            living_in(&[shell, unreadable], 10, "claude", |_| None, runs),
+            Some(14)
+        );
+        // It ended after the listing was taken; an agent it started still counts.
+        let ended = |pid: u32| pid == 14;
+        assert_eq!(
+            living_in(&[shell, unreadable], 10, "claude", |_| None, ended),
+            None
+        );
+        let orphan = (15, 14, Some(104), "claude.exe");
+        let rows = [shell, unreadable, orphan];
+        assert_eq!(living_in(&rows, 10, "claude", |_| None, ended), Some(15));
+        assert_eq!(living_in(&rows, 14, "claude", |_| None, ended), Some(15));
+        assert_eq!(
+            living_in(&[shell, agent, helper], 10, "claude", none, runs),
+            Some(11)
+        );
+        assert_eq!(living_in(&[shell, helper], 10, "claude", none, runs), None);
+        assert_eq!(living_in(&[agent], 11, "claude", none, runs), Some(11));
+        assert_eq!(living_in(&[shell], 11, "claude", none, runs), None);
+        // Older than the shell: the parent pid was reused.
+        let stranger = (13, 10, Some(99), "claude.exe");
+        assert_eq!(
+            living_in(&[shell, stranger], 10, "claude", none, runs),
+            None
+        );
+    }
+
+    #[test]
+    fn a_resume_command_line_names_its_conversation_through_any_wrapper() {
+        let shell = r"powershell.exe -NoExit -Command & 'C:\bin\Claude.cmd' '--resume' 'c0ffee-1'";
+        assert!(names_conversation(shell, "claude", "c0ffee-1"));
+        assert!(!names_conversation(shell, "claude", "c0ffee-2"));
+        assert!(!names_conversation(shell, "codex", "c0ffee-1"));
+        assert!(!names_conversation(
+            "notepad c0ffee-1.txt",
+            "claude",
+            "c0ffee-1"
+        ));
+        assert!(!names_conversation(shell, "claude", ""));
     }
 }
 
@@ -3094,13 +3623,14 @@ mod tests {
             .and_then(listing::pane_tty)
             .expect("pane terminal");
         // The exec follows the marker by microseconds: re-list until it has happened. Each pass
-        // is a fresh listing, so this waits for the state itself, bounded. The wait reads only
-        // what the listing itself recorded: the command line is read later and must not decide
-        // which listing is used.
+        // is a fresh listing, so this waits for the state itself, bounded. Linux names the process
+        // before its arguments can be read, so the exec is over only once they can. Which they
+        // are is left to the assertions.
         let snapshot = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                let snapshot = ferryx_foundation::blocking::run_blocking(|| {
-                    Ok(capture_process_snapshot().unwrap())
+                let (snapshot, arguments) = ferryx_foundation::blocking::run_blocking(move || {
+                    let snapshot = capture_process_snapshot().unwrap();
+                    Ok((snapshot, listing::command_line(group)))
                 })
                 .await
                 .unwrap();
@@ -3108,7 +3638,7 @@ mod tests {
                     .processes
                     .iter()
                     .any(|row| row.pid == Some(group) && row.name == "sleep");
-                if execed {
+                if execed && arguments.is_some() {
                     return snapshot;
                 }
                 tokio::task::yield_now().await;

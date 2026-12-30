@@ -33,6 +33,8 @@ use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use crate::daemon::supervisor::BootStart;
+
 /// Unit name used when no QA override is set.
 pub const DEFAULT_UNIT_NAME: &str = "ferryx-daemon";
 const NOTIFY_SOCKET_ENV: &str = "NOTIFY_SOCKET";
@@ -671,6 +673,113 @@ pub(crate) fn ensure(name: &str, path: &Path, executable: &Path) -> Result<bool,
     ensure_generation_with(&UserSystemctl, name, path, &content)
 }
 
+/// The units that can carry login autostart: every generation unit of `base` in `unit_dir`, and the
+/// legacy base unit `<base>.service` when its file exists.
+fn login_units(unit_dir: &Path, base: &str) -> Vec<String> {
+    let mut units: Vec<String> = generation_units_in(unit_dir, base)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    if unit_dir.join(format!("{base}.service")).exists() {
+        units.push(base.to_string());
+    }
+    units
+}
+
+/// `loginctl`, injectable like [`Systemctl`].
+pub trait Loginctl {
+    fn run(&self, args: &[&str]) -> Result<String, String>;
+}
+
+/// The real `loginctl`.
+#[cfg(target_os = "linux")]
+pub(crate) struct UserLoginctl;
+
+#[cfg(target_os = "linux")]
+impl Loginctl for UserLoginctl {
+    fn run(&self, args: &[&str]) -> Result<String, String> {
+        let output = std::process::Command::new("loginctl")
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("loginctl {}: {e}", args.join(" ")))?;
+        if !output.status.success() {
+            return Err(format!(
+                "loginctl {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+}
+
+/// The user whose linger setting applies to this process.
+#[cfg(target_os = "linux")]
+pub(crate) fn login_user() -> Option<String> {
+    std::env::var("USER")
+        .ok()
+        .or_else(|| std::env::var("LOGNAME").ok())
+        .filter(|user| !user.is_empty())
+}
+
+/// Whether `user`'s systemd user manager starts at boot, without a login.
+pub fn linger_enabled(loginctl: &dyn Loginctl, user: &str) -> Result<bool, String> {
+    loginctl
+        .run(&["show-user", user, "-p", "Linger", "--value"])
+        .map(|value| value.trim() == "yes")
+}
+
+/// Turns linger on for `user` when it is not on already. Never prompts and never elevates: a user
+/// who is not permitted to gets the error, and [`linger_command`] names what an administrator runs.
+pub fn enable_linger_with(loginctl: &dyn Loginctl, user: &str) -> Result<(), String> {
+    if linger_enabled(loginctl, user) == Ok(true) {
+        return Ok(());
+    }
+    loginctl
+        .run(&["--no-ask-password", "enable-linger", user])
+        .map(|_| ())
+}
+
+/// The command reported (never run by Ferryx) when linger is off.
+pub fn linger_command(user: &str) -> String {
+    format!("sudo loginctl enable-linger {user}")
+}
+
+/// Whether the daemon starts after a reboot: a unit of `base` is enabled for login and `user` has
+/// linger on. `is-enabled` exits non-zero for a disabled unit; `enabled-runtime` does not survive a
+/// reboot, so only `enabled` counts.
+pub fn boot_start_with(
+    systemctl: &dyn Systemctl,
+    loginctl: &dyn Loginctl,
+    unit_dir: &Path,
+    base: &str,
+    user: Option<&str>,
+) -> BootStart {
+    let enabled = login_units(unit_dir, base).iter().any(|name| {
+        systemctl
+            .run(&["is-enabled", &format!("{name}.service")])
+            .is_ok_and(|state| state.trim() == "enabled")
+    });
+    if !enabled {
+        return BootStart::never(
+            "the systemd user unit is not enabled",
+            Some("ferryx-cli service install".to_string()),
+        );
+    }
+    let Some(user) = user else {
+        return BootStart::never("cannot determine the login user", None);
+    };
+    match linger_enabled(loginctl, user) {
+        Ok(true) => BootStart::after_reboot(),
+        Ok(false) => BootStart::never("linger is off", Some(linger_command(user))),
+        Err(error) => BootStart::never(
+            format!("linger could not be checked: {error}"),
+            Some(linger_command(user)),
+        ),
+    }
+}
+
 /// Autostart opt-out: `disable` (never `--now`) on every generation unit of `base` in `unit_dir`
 /// and on the legacy base unit `<base>.service` when its file exists. No unit is stopped, no unit
 /// file is removed, and nothing is reloaded, so a running daemon keeps its process, PTYs and
@@ -681,14 +790,7 @@ pub fn remove_login_autostart_with(
     unit_dir: &Path,
     base: &str,
 ) -> Result<(), String> {
-    let mut units: Vec<String> = generation_units_in(unit_dir, base)
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
-    if unit_dir.join(format!("{base}.service")).exists() {
-        units.push(base.to_string());
-    }
-    let failures: Vec<String> = units
+    let failures: Vec<String> = login_units(unit_dir, base)
         .iter()
         .filter_map(|name| {
             systemctl

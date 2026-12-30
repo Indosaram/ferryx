@@ -1,6 +1,7 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import * as switchDebugModule from "./switchDebug";
 import {
+  NativeTerminalInputDiscardedError,
   NativeTerminalInputQueueManager,
   NativeTerminalQueueOverflowError,
   NativeTerminalStaleGenerationError,
@@ -283,6 +284,117 @@ describe("NativeTerminalInputQueueManager", () => {
     recovery.resolve(true);
     await Promise.all([a, b, c]);
     expect(writes).toEqual(["A", "B", "C"]);
+  });
+
+  it("gives up what is queued behind an item whose recovery failed, in either lane", async () => {
+    const recovery = createDeferred<boolean>();
+    const later = vi.fn(async () => undefined);
+    const head = queue.enqueue("session-1", null, 1, async () => { throw new Error("not written"); }, undefined, "input", undefined, {
+      recover: () => recovery.promise,
+    });
+    const text = queue.enqueue("session-1", null, 1, later);
+    const control = queue.enqueue("session-1", null, 1, later, undefined, "input", undefined, { lane: "control" });
+    const settled = Promise.allSettled([head, text, control]);
+
+    recovery.reject(new Error("still detached"));
+
+    const [first, ...rest] = await settled;
+    expect(first).toMatchObject({ status: "rejected", reason: new Error("still detached") });
+    for (const result of rest) {
+      expect(result).toMatchObject({ status: "rejected", reason: expect.any(NativeTerminalInputDiscardedError) });
+    }
+    expect(later).not.toHaveBeenCalled();
+    expect(queue.getQueuedCount("session-1")).toBe(0);
+    await queue.enqueue("session-1", null, 1, later);
+    expect(later).toHaveBeenCalledOnce();
+  });
+
+  it("gives up what is queued behind any caller's input that an unattached pane refused", async () => {
+    const refusal = createDeferred<void>();
+    const later = vi.fn(async () => undefined);
+    const head = queue.enqueue("session-1", null, 1, () => refusal.promise, undefined, "human-broadcast-input");
+    const settled = Promise.allSettled([head, queue.enqueue("session-1", null, 1, later)]);
+    expect(queue.getLostInputAt("session-1")).toBeNull();
+
+    refusal.reject({ code: "SESSION_NOT_FOUND", message: "detached", details: { inputWritten: false } });
+
+    expect((await settled)[1]).toMatchObject({ status: "rejected", reason: expect.any(NativeTerminalInputDiscardedError) });
+    expect(later).not.toHaveBeenCalled();
+    expect(queue.getLostInputAt("session-1")).not.toBeNull();
+  });
+
+  it("gives up the tail of any input refused before it was written, and tells other writers", async () => {
+    const later = vi.fn(async () => undefined);
+    const head = queue.enqueue("session-1", null, 1, async () => {
+      throw { code: "INTERNAL_ERROR", message: "refused", details: { inputWritten: false } };
+    }, undefined, "input", undefined, { recover: async () => false });
+    await Promise.allSettled([head, queue.enqueue("session-1", null, 1, later)]);
+    expect(later).not.toHaveBeenCalled();
+    expect(queue.isTailOfLostLine("session-1", "tail\r")).toBe(true);
+    expect(queue.isTailOfLostLine("session-1", "next")).toBe(false);
+  });
+
+  it.each([
+    ["with recovery", { recover: async () => false }],
+    ["without recovery", undefined],
+  ] as const)("loses only the refused input when the daemon of an attached pane is busy (%s)", async (_what, options) => {
+    const busy = { code: "INTERNAL_ERROR", message: "busy", details: { kind: "busy", inputWritten: false } };
+    const later = vi.fn(async () => undefined);
+    const refused = queue.enqueue("session-1", null, 1, async () => { throw busy; }, undefined, "input", undefined, options);
+    const next = queue.enqueue("session-1", null, 1, later);
+    await expect(refused).rejects.toBe(busy);
+    await next;
+    expect(later).toHaveBeenCalledTimes(1);
+    expect(queue.isTailOfLostLine("session-1", "typed on")).toBe(false);
+  });
+
+  it("ends a lost line by one rule for keys and text, and not while the pane is being attached", () => {
+    const enter = { keyEvent: { key: "Enter", action: "Press", modifiers: { shift: false, ctrl: false, alt: false, superKey: false } } };
+    for (const end of ["\r", enter]) {
+      queue.setAttachPending("session-1", true);
+      queue.markInputLost("session-1");
+      expect(queue.isTailOfLostLine("session-1", end)).toBe(true);
+      expect(queue.isTailOfLostLine("session-1", "tail")).toBe(true);
+
+      queue.setAttachPending("session-1", false);
+      expect(queue.isTailOfLostLine("session-1", end)).toBe(true);
+      expect(queue.isTailOfLostLine("session-1", "next")).toBe(false);
+    }
+  });
+
+  it("loses no line when only an IME preview or a mouse event is discarded", async () => {
+    const pending = createDeferred<void>();
+    const preedit = queue.enqueuePreedit("session-1", null, 1, () => pending.promise);
+    const mouse = queue.enqueue("session-1", null, 32, () => pending.promise, undefined, "mouse", undefined, { pointer: true });
+    const settled = Promise.allSettled([preedit, mouse]);
+    queue.discardQueued("session-1");
+    expect(queue.getLostInputAt("session-1")).toBeNull();
+
+    const text = queue.enqueue("session-1", null, 1, () => pending.promise);
+    queue.discardQueued("session-1");
+    expect(queue.getLostInputAt("session-1")).not.toBeNull();
+    pending.resolve();
+    await Promise.allSettled([settled, text]);
+  });
+
+  it("lets no control key pass a paste that waits for its pane", async () => {
+    const recovery = createDeferred<boolean>();
+    const writes: string[] = [];
+    const waiting = createDeferred<void>();
+    let isAttached = false;
+    const paste = queue.enqueue("session-1", null, 1, async () => {
+      if (!isAttached) throw new Error("not written");
+      writes.push("paste");
+    }, undefined, "paste", undefined, { lane: "paste", recover: () => { waiting.resolve(); return recovery.promise; } });
+    await waiting.promise;
+    const escape = queue.enqueue("session-1", null, 1, async () => { writes.push("escape"); }, undefined, "input", undefined, { lane: "control" });
+    await Promise.resolve();
+    expect(writes).toEqual([]);
+
+    isAttached = true;
+    recovery.resolve(true);
+    await Promise.all([paste, escape]);
+    expect(writes).toEqual(["paste", "escape"]);
   });
 
   it("bounds wheel/mouse items separately so they never evict keystrokes", async () => {

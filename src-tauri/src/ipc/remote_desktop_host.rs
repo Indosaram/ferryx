@@ -58,13 +58,8 @@ pub async fn cmd_rd_host_resolve_handoff<R: Runtime>(
     request_id: Option<String>,
     outcome: Option<String>,
 ) -> Result<RdHostState, IpcError> {
-    ferryx_rd_viewer::host::host_resolve_handoff(
-        &app,
-        daemon.inner().as_ref(),
-        request_id,
-        outcome,
-    )
-    .await
+    ferryx_rd_viewer::host::host_resolve_handoff(&app, daemon.inner().as_ref(), request_id, outcome)
+        .await
 }
 
 #[tauri::command]

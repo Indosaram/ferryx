@@ -1,5 +1,6 @@
 import { getAgentReconnectAffordance } from "./agentResumeAffordance";
 import { loadGeneralSettings } from "./generalSettings";
+import { isOwnerManagedPane } from "./paneContinuity";
 import { isTransientRemoteReconnectError } from "./pairedRemoteWatcher";
 import { isPairedWorkspaceId, isRemoteWorkspaceId } from "./remoteProject";
 import { isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON } from "./sessionLifecycle";
@@ -70,6 +71,7 @@ export function collectAutoResumeCandidates(
   const sessions = allSessions ?? state.sessions;
   const rawCandidates = Object.values(sessions).filter((session) =>
     (allowedSessionIds === undefined || allowedSessionIds.has(session.id)) &&
+    !isOwnerManagedPane(session) &&
     (session.backendSessionId === null || isStandbyBackendSessionId(session.backendSessionId)) &&
     typeof session.agentType === "string" &&
     session.agentType.trim().length > 0,

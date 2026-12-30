@@ -51,8 +51,22 @@ pub async fn probe(
             }
             err
         })?;
-    let fields = parse_fields(&output, &marker, 6)?;
+    let fields = parse_fields(&output, &marker, 7)?;
     environment.platform.validate_path(fields[0])?;
+    if !fields[6].is_empty() {
+        let mut err = error(
+            IpcErrorCode::GitError,
+            "directory",
+            &format!(
+                "Git could not read the project on the SSH host: {}",
+                fields[6].trim()
+            ),
+        );
+        if let Some(details) = err.details.as_mut() {
+            details["stderr"] = fields[6].trim().into();
+        }
+        return Err(err);
+    }
     for path in [fields[1], fields[3]] {
         if !path.is_empty() {
             environment.platform.validate_path(path)?;
@@ -70,17 +84,41 @@ pub async fn probe(
     })
 }
 
+/// Prints the marker, the folder, the five Git facts (empty outside a checkout), and why Git could
+/// not tell. That last field is empty when Git answered, and when no `.git` is in the folder or
+/// above it: without one the folder is no project even where Git is missing. A `.git` folder
+/// without a `HEAD` is none. Beside any other one "not a git repository" is no answer, since Git
+/// also says that when a linked Git directory is unmounted; nor is it in a folder that cannot be
+/// searched.
 fn project_probe_script(platform: RemotePlatform, path: &str, marker: &str) -> String {
     match platform {
         RemotePlatform::Posix => format!(
             "p={}; [ -d \"$p\" ] || exit 1; \
              root=$(readlink -f \"$p\" 2>/dev/null) || root=$(cd \"$p\" && pwd -P) || exit 1; \
              cd / 2>/dev/null || true; \
-             _fg() {{ _r=$1; shift; _n=0; while :; do _o=$(git -C \"$_r\" \"$@\" 2>&1); _rc=$?; \
+             _fg() {{ _r=$1; shift; _n=0; while :; do _o=$(LC_ALL=C git -C \"$_r\" \"$@\" 2>&1); _rc=$?; \
              if [ $_rc -eq 0 ]; then printf '%s' \"$_o\"; return 0; fi; \
              case \"$_o\" in *\"Unable to read current working directory\"*|*\"Interrupted system call\"*) \
-             _n=$((_n+1)); [ $_n -lt 4 ] || return $_rc; sleep 0.2 ;; *) return $_rc ;; esac; done; }}; \
-             gitroot=$(_fg \"$root\" rev-parse --show-toplevel) || gitroot=; \
+             _n=$((_n+1)); [ $_n -lt 4 ] && {{ sleep 0.2; continue; }} ;; esac; \
+             printf '%s' \"$_o\"; return $_rc; done; }}; \
+             giterr=; \
+             if gitroot=$(_fg \"$root\" rev-parse --show-toplevel); then :; else \
+                 giterr=${{gitroot:-git failed}}; gitroot=; \
+                 _d=$root; while [ -x \"${{_d:-/}}\" ]; do \
+                     _g=$_d/.git; \
+                     if [ -e \"$_g\" ] || [ -L \"$_g\" ]; then \
+                         if [ ! -d \"$_g\" ] || [ ! -x \"$_g\" ] || [ -e \"$_g/HEAD\" ] || [ -L \"$_g/HEAD\" ]; then break; fi; \
+                     fi; \
+                     if [ -z \"$_d\" ]; then giterr=; break; fi; \
+                     _d=${{_d%/*}}; \
+                 done; \
+                 case \"$giterr\" in \
+                     *\"must be run in a work tree\"*) giterr= ;; \
+                     *\"Stopping at filesystem boundary\"*) \
+                         _m=$(df -P \"$root\" 2>/dev/null | tail -n 1); _n=$(df -P \"${{_d:-/}}\" 2>/dev/null | tail -n 1); \
+                         if [ -n \"$_m\" ] && [ -n \"$_n\" ] && [ \"${{_m%% *}} ${{_m##* }}\" != \"${{_n%% *}} ${{_n##* }}\" ]; then giterr=; fi ;; \
+                 esac; \
+             fi; \
              remotes=; common=; branch=; head=; \
              if [ -n \"$gitroot\" ]; then \
                  remotes=$(_fg \"$root\" remote -v) || remotes=; \
@@ -93,14 +131,14 @@ fn project_probe_script(platform: RemotePlatform, path: &str, marker: &str) -> S
                  if [ -z \"$branch\" ]; then branch=$(_fg \"$root\" symbolic-ref --quiet --short HEAD) || branch=; fi; \
                  head=$(_fg \"$root\" rev-parse --verify HEAD) || head=; \
              fi; \
-             printf '{marker}\\000%s\\000%s\\000%s\\000%s\\000%s\\000%s\\000' \"$root\" \"$gitroot\" \"$remotes\" \"$common\" \"$branch\" \"$head\"",
+             printf '{marker}\\000%s\\000%s\\000%s\\000%s\\000%s\\000%s\\000%s\\000' \"$root\" \"$gitroot\" \"$remotes\" \"$common\" \"$branch\" \"$head\" \"$giterr\"",
             direct::quote_posix(path)
         ),
         RemotePlatform::Windows => format!(
             "{POWERSHELL_GIT}\n$p={}; $item=Get-Item -LiteralPath $p -Force; \
              if (!$item.PSIsContainer) {{ throw 'Remote path is not a directory' }}; \
-             $root=$item.FullName; $gitroot=''; $remotes=''; $common=''; $branch=''; $head=''; \
-             if (Get-Command git -ErrorAction SilentlyContinue) {{ \
+             $root=$item.FullName; $gitroot=''; $remotes=''; $common=''; $branch=''; $head=''; $giterr=''; $env:LC_ALL='C'; \
+             if (!(Get-Command git -ErrorAction SilentlyContinue)) {{ $giterr='git was not found on the host' }} else {{ \
                  $g=Invoke-FerryxGit @('-C',$root,'rev-parse','--show-toplevel'); \
                  if ($g.Code -eq 0) {{ $gitroot=$g.Output.TrimEnd([char[]]\"`r`n\"); \
                      $g=Invoke-FerryxGit @('-C',$root,'remote','-v'); \
@@ -118,8 +156,31 @@ fn project_probe_script(platform: RemotePlatform, path: &str, marker: &str) -> S
                      }}; \
                      $g=Invoke-FerryxGit @('-C',$root,'rev-parse','--verify','HEAD'); \
                      if ($g.Code -eq 0) {{ $head=$g.Output.TrimEnd([char[]]\"`r`n\") }} \
+                 }} else {{ \
+                     $giterr=[string]$g.Error; \
+                     if (!$giterr.Trim()) {{ $giterr='git failed' }}; \
+                     if ($giterr -match 'must be run in a work tree') {{ $giterr='' }} \
                  }} \
-             }}; [Console]::Write(('{marker}',$root,$gitroot,$remotes,$common,$branch,$head,'' -join [char]0))",
+             }}; \
+             if ($giterr) {{ \
+                 $exists={{ param($e) try {{ [void][IO.File]::GetAttributes($e); $true }} catch {{ \
+                     $b=$_.Exception.GetBaseException(); \
+                     if (($b -is [IO.FileNotFoundException]) -or ($b -is [IO.DirectoryNotFoundException])) {{ $false }} else {{ throw }} \
+                 }} }}; \
+                 $found=$false; $d=$item; \
+                 try {{ \
+                     while ($d -and !$found) {{ \
+                         $m=[IO.Path]::Combine($d.FullName,'.git'); \
+                         if (& $exists $m) {{ \
+                             $folder=([IO.File]::GetAttributes($m) -band [IO.FileAttributes]::Directory) -ne 0; \
+                             $found=!$folder -or (& $exists ([IO.Path]::Combine($m,'HEAD'))) \
+                         }}; \
+                         $d=$d.Parent \
+                     }} \
+                 }} catch {{ $found=$true }}; \
+                 if (!$found) {{ $giterr='' }} \
+             }}; \
+             [Console]::Write(('{marker}',$root,$gitroot,$remotes,$common,$branch,$head,$giterr,'' -join [char]0))",
             powershell_data(path)
         ),
     }
@@ -1785,7 +1846,7 @@ mod installer_tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let fields = super::parse_fields(&output.stdout, marker, 6).unwrap();
+        let fields = super::parse_fields(&output.stdout, marker, 7).unwrap();
         let expected_root = real_repo
             .canonicalize()
             .unwrap()
@@ -1798,6 +1859,83 @@ mod installer_tests {
         assert_eq!(fields[3], format!("{expected_root}/.git"));
         assert_eq!(fields[4], "main");
         assert!(!fields[5].is_empty());
+        assert_eq!(fields[6], "");
+    }
+
+    /// A git that is missing or refuses to answer says nothing about a folder with a `.git`; a
+    /// folder without one is a plain folder in both cases.
+    #[test]
+    fn project_probe_reports_a_git_that_could_not_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let repo = dir.path().join("repo");
+        let inner = repo.join("inner");
+        let plain = dir.path().join("plain");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        // An empty `.git` folder is no repository.
+        std::fs::create_dir_all(plain.join(".git")).unwrap();
+        for path in [&bin, &inner, &plain] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let fake = bin.join("git");
+        let path = std::env::var("PATH").unwrap();
+        let probe = |folder: &Path| {
+            let marker = "FERRYX_DIR_V2_TEST";
+            let script = super::project_probe_script(
+                RemotePlatform::Posix,
+                folder.to_str().unwrap(),
+                marker,
+            );
+            // The stand-in shadows any real git.
+            let output = Command::new("/bin/sh")
+                .args(["-c", &script])
+                .env("PATH", format!("{}:{path}", bin.display()))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let fields = super::parse_fields(&output.stdout, marker, 7).unwrap();
+            assert_eq!(fields[1], "");
+            fields[6].to_string()
+        };
+        for (body, answer) in [
+            (
+                "echo 'fatal: detected dubious ownership in repository' >&2; exit 128",
+                "fatal: detected dubious ownership in repository",
+            ),
+            ("echo 'git: not found' >&2; exit 127", "git: not found"),
+            ("exit 1", "git failed"),
+        ] {
+            std::fs::write(&fake, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(probe(&repo), answer);
+            assert_eq!(probe(&inner), answer);
+            assert_eq!(probe(&plain), "");
+        }
+        let refusal = "fatal: not a git repository (or any of the parent directories): .git";
+        std::fs::write(
+            &fake,
+            format!("#!/bin/sh\necho '{refusal}' >&2; exit 128\n"),
+        )
+        .unwrap();
+        assert_eq!(probe(&plain), "");
+        assert_eq!(probe(&repo), refusal);
+
+        // The real Git, in a checkout whose Git directory is unmounted.
+        std::fs::remove_file(&fake).unwrap();
+        let linked = dir.path().join("linked");
+        std::fs::create_dir(&linked).unwrap();
+        std::fs::write(linked.join(".git"), "gitdir: ../unmounted/.git\n").unwrap();
+        assert!(!probe(&linked).is_empty());
+        assert_eq!(probe(&plain), "");
+
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Permissions do not hold root back, for whom the folder is a plain one.
+        let searchable = std::fs::metadata(locked.join(".")).is_ok();
+        assert_eq!(probe(&locked).is_empty(), searchable);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 }
 

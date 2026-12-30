@@ -1,6 +1,9 @@
 //! Startup, listener serving, owner publication and graceful shutdown.
 
 use super::*;
+use crate::daemon::pane_continuity::generation::{
+    read_generation, read_previous_owner, DaemonStart, Generation, GenerationStart, PreviousOwner,
+};
 
 /// QA gate (local-split-qa): while the file named by FERRYX_QA_OWNER_PUBLISH_HOLD exists, every
 /// owner.json publication attempt fails, so a test controls exactly how long the record stays
@@ -116,6 +119,64 @@ async fn maybe_prepare_stale_gui_session_handover(socket_path: &Path) -> Option<
 }
 
 impl DaemonServer {
+    /// Stamps this daemon into the pane records after recording any gap an older daemon left, and
+    /// watches the draining predecessors. A failure keeps the previous header, so the next start
+    /// judges it again.
+    async fn open_pane_generation(
+        &self,
+        handover: bool,
+        predecessor: Option<(u32, u64)>,
+        previous_owner: Option<PreviousOwner>,
+    ) -> Option<Generation> {
+        let mut held: std::collections::HashSet<String> =
+            self.terminal_service.list_sessions().into_iter().collect();
+        let mut predecessor_pids: Vec<u32> = predecessor.iter().map(|(pid, _)| *pid).collect();
+        for peer in self.session_router.legacy_peers() {
+            held.extend(peer.session_ids());
+            predecessor_pids.extend(
+                peer.handshake_identity()
+                    .map(|(pid, _)| pid)
+                    .or_else(|| peer.pid()),
+            );
+        }
+        predecessor_pids.retain(|pid| *pid != std::process::id());
+        let start = if handover {
+            DaemonStart::Handover {
+                predecessor_epoch: predecessor.map_or(0, |(_, epoch)| epoch),
+            }
+        } else {
+            DaemonStart::Cold
+        };
+        let stamper = self.session_service.remote_sessions_stamper();
+        let (store, epoch) = (Arc::clone(&stamper.store), stamper.epoch);
+        let remote_sessions = stamper.remote_sessions.clone();
+        let read = ferryx_foundation::task::spawn_blocking(move || {
+            let start = GenerationStart {
+                epoch,
+                start,
+                crash_log: crate::daemon::crash_supervisor::RestartLog::for_runtime()
+                    .map(|log| log.path().to_path_buf()),
+                remote_sessions,
+                previous_owner,
+                held,
+                predecessor_pids,
+            };
+            read_generation(&store, start)
+        })
+        .await;
+        match read {
+            Ok(pending) => {
+                self.session_service
+                    .open_pane_generation_or_defer(Arc::new(pending))
+                    .await
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Reading the pane records failed");
+                None
+            }
+        }
+    }
+
     /// Records why this daemon is going away, then flushes the state that outlives it.
     ///
     /// Local PTYs die with the process, so the only durable state worth writing is the remote
@@ -124,6 +185,16 @@ impl DaemonServer {
     /// 2026-10-07 incident had to be reconstructed from, and it could not be.
     pub async fn shutdown_gracefully(&self, reason: &str) {
         tracing::warn!(reason, "Daemon shutting down");
+        // First, so PTYs that exit because the machine is going down keep their records.
+        // Records another daemon stamped, with no stamp of ours held, have not been judged yet:
+        // writing them would hide from the next start that an older daemon ran in between.
+        let store = Arc::clone(&self.session_service.pane_continuity);
+        let header_epoch = store.records().header.daemon_epoch;
+        if header_epoch != 0 && header_epoch != self.epoch && !store.holds_generation() {
+            self.session_service.pane_records.stop_recording_exits();
+        } else {
+            self.session_service.pane_records.mark_stopping().await;
+        }
         // Runs beside the other steps; the exit waits for it below.
         let cron = crate::hub_runtime::settle_cron_before_exit();
         // Stop the daemon browser agent endpoint and flush/release the single-writer authority
@@ -326,6 +397,10 @@ impl DaemonServer {
                     && get_legacy_runtime_dir().as_deref() == Some(parent)
             });
 
+        // The daemon handing over to this one; its handshake names its pid and epoch.
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut predecessor: Option<Arc<crate::daemon::proxy::LegacyPeer>> = None;
+
         if let Some(ref legacy_path) = handover_from {
             crate::daemon::logging::mark_handover_successor();
             tracing::info!(
@@ -343,6 +418,10 @@ impl DaemonServer {
                 legacy_path.clone(),
                 Vec::new(),
             ));
+            #[cfg(unix)]
+            {
+                predecessor = Some(Arc::clone(&legacy_peer));
+            }
 
             #[cfg(unix)]
             if crate::daemon::handover::is_v5_ownership_transfer_enabled() {
@@ -667,7 +746,8 @@ impl DaemonServer {
                         // Dropping it here marks the session's output channel closed, and the lifecycle
                         // watcher would then close the session -- terminating the very child this
                         // handover exists to preserve.
-                        self.terminal_service.pump_adopted_output(session_id, output_rx);
+                        self.terminal_service
+                            .pump_adopted_output(session_id, output_rx);
                     }
 
                     #[cfg(feature = "local-split-qa")]
@@ -1114,13 +1194,25 @@ impl DaemonServer {
             .await?;
             self.handover_manager.set_lock_files(lock_files);
         }
+        // The store was read at construction. The previous owner may have written since, and
+        // writes nothing once its locks are ours, so this read is the one to serve. A committed
+        // successor must not end its start over it.
+        if let Err(error) = self.session_service.pane_continuity.reload().await {
+            tracing::error!(%error, "Could not reload the pane continuity files");
+        }
         // Publish who owns the locks so launchers can tell this daemon from a reused pid, and
         // clear the launcher's pending-start marker. A failure only weakens admission to
         // Unknown (never a second start), so it is logged rather than fatal.
         let admission_paths = crate::daemon::owner_admission::AdmissionPaths::for_runtime();
         // A failed publication is retried every second on its own task (todo 8); serving does
         // not wait for it.
-        Arc::clone(&self).spawn_owner_publication(admission_paths);
+        // Read first: the publication replaces what the previous daemon left.
+        let owner_path = admission_paths.owner.clone();
+        let previous_owner =
+            ferryx_foundation::task::spawn_blocking(move || read_previous_owner(&owner_path))
+                .await
+                .unwrap_or_default();
+        Arc::clone(&self).spawn_owner_publication(admission_paths, previous_owner);
 
         // Durable admission opens before a single listener exists: the data listener, the
         // one-release legacy listener and the control endpoint all start accepting below, and a
@@ -1454,10 +1546,6 @@ impl DaemonServer {
         }
         self.spawn_workspace_boot_scan();
 
-        // One release of compatibility: GUIs from before the rename dial /tmp/rorca-{uid}.
-        #[cfg(unix)]
-        Arc::clone(&self).spawn_legacy_socket_listener(inherited_legacy_compat.take());
-
         // control-v1: bound right after the data listener, only while this process holds the
         // daemon locks. A committed HandoverCandidate binds it here too: without it the next GUI
         // would see a pre-plan daemon and could never upgrade it again.
@@ -1488,6 +1576,16 @@ impl DaemonServer {
             }
         }
 
+        // Before anything below writes `remote_sessions.json`.
+        let identity = predecessor.and_then(|peer| peer.handshake_identity());
+        let generation = self
+            .open_pane_generation(handover_from.is_some(), identity, previous_owner)
+            .await;
+        #[cfg(unix)]
+        self.session_service
+            .record_adopted_panes(self.terminal_service.take_adopted_ends())
+            .await;
+
         if handover_from.is_none() {
             self.restore_remote_sessions_at(self.remote_sessions_path.clone())
                 .await?;
@@ -1513,6 +1611,15 @@ impl DaemonServer {
             self.import_input_ack_snapshots().await;
         }
 
+        // Every session this daemon has is known by now, and nothing has been accepted yet.
+        self.session_service
+            .plan_pane_recovery(handover_from.is_some(), generation)
+            .await;
+        // One release of compatibility: GUIs from before the rename dial /tmp/rorca-{uid}. This
+        // listener accepts at once, so it opens only now that recovery is planned.
+        #[cfg(unix)]
+        Arc::clone(&self).spawn_legacy_socket_listener(inherited_legacy_compat.take());
+
         // Both platform listeners share this call site: unix binds the socket path, every other
         // platform binds a loopback TCP port. This runs before the readiness signal below: a
         // client released by that signal can spawn a pane immediately, and the pane reads its
@@ -1523,6 +1630,7 @@ impl DaemonServer {
         self.reconcile_pane_custody().await;
         let agent_state_ingress = self.spawn_agent_state_listener();
         self.spawn_foreground_observer();
+        self.session_service.spawn_pane_record_sync();
         // A pane spawned as another pane's child reports its block or stall to that parent.
         crate::daemon::parent_notice::spawn(&self.remote_state);
         #[cfg(feature = "mail")]
@@ -1582,6 +1690,13 @@ impl DaemonServer {
             if let Some(tx) = ready_tx {
                 let _ = tx.send(());
             }
+        });
+        // Planned panes come back once clients can watch them.
+        let restoring = Arc::clone(&self.session_service);
+        ferryx_foundation::task::spawn(async move {
+            Arc::clone(&restoring).run_pane_restores().await;
+            // After the restores: the pane records are open for writing by then.
+            restoring.finish_recorded_removals().await;
         });
 
         ferryx_foundation::task::spawn(async {
@@ -1875,6 +1990,7 @@ impl DaemonServer {
     pub(super) fn spawn_owner_publication(
         self: Arc<Self>,
         paths: crate::daemon::owner_admission::AdmissionPaths,
+        unmarked: Option<PreviousOwner>,
     ) -> tokio::task::JoinHandle<u32> {
         use crate::daemon::owner_admission::{
             current_generation_key, publish_owner, publish_owner_until_published,
@@ -1901,7 +2017,7 @@ impl DaemonServer {
                                     "Injected owner.json publication hold",
                                 ));
                             }
-                            publish_owner(&paths, &generation_key, epoch)
+                            publish_owner(&paths, &generation_key, epoch, unmarked)
                                 .map_err(ferryx_foundation::ipc_error::IpcError::internal)
                         })
                         .await

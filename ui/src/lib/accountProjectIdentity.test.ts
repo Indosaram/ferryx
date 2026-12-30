@@ -9,6 +9,7 @@ import {
   type AccountProjectIdentity,
   type AccountProjectIdentityDependencies,
 } from "./accountProjectIdentity";
+import { applySidebarIntent, emptyAccountSidebarDocument } from "./accountSidebarSync";
 import { remoteHostKey, type HostEndpoint, type RemoteHostState } from "../state/remoteHostStore";
 import type { RegisteredProject } from "./tauri";
 
@@ -115,6 +116,32 @@ describe("account project identity", () => {
     const sshHosts = [{ id: "ssh-c", label: "build-box", hostname: "10.0.0.9" }];
     expect(identity.accountProjectKey(ssh, SELF, remote(host(PEER)), sshHosts)).toBeNull();
     expect(deps.hostProjects).not.toHaveBeenCalled();
+  });
+
+  it("lists local, paired and SSH-on-paired projects in the account document's order", async () => {
+    const peer = host(PEER);
+    const { identity } = setup({ hostProjects: vi.fn(async () => [inventoryRow(peer.hostId, "over-ssh", "/srv/over-ssh")]) });
+    const state = remote(peer);
+    const sshHosts = [{ id: "ssh-b", label: "machine-b", hostname: "machine-b" }];
+    const local: RegisteredProject = { workspaceId: "local", repoRoot: "/Users/a/local", gitRoot: null };
+    const paired: RegisteredProject = {
+      workspaceId: MINTED, remoteWorkspaceId: "paired", repoRoot: "/x", target: { kind: "pairedDaemon", hostId: peer.hostId },
+    };
+    const ssh: RegisteredProject = { workspaceId: "ssh:box:/srv/over-ssh", repoRoot: "/srv/over-ssh", target: { kind: "ssh", hostId: "ssh-b" } };
+    const answered = nextChange(identity);
+    identity.accountProjectKey(ssh, SELF, state, sshHosts);
+    await answered;
+    const entries = [local, paired, ssh].map((project) => {
+      const key = identity.accountProjectKey(project, SELF, state, sshHosts)!;
+      const [machineId, workspaceId] = key.split("/");
+      return entry(machineId, workspaceId);
+    });
+
+    const imported = applySidebarIntent(emptyAccountSidebarDocument(), { type: "importLocal", projects: entries }, SELF);
+    const reordered = applySidebarIntent(imported, { type: "reorderProjects", keys: [entries[2].key, entries[0].key, entries[1].key] }, SELF);
+
+    expect(imported.projects.map((project) => project.key)).toEqual(["machine-a/local", "machine-b/paired", "machine-b/over-ssh"]);
+    expect(reordered.projects.map((project) => project.key)).toEqual(["machine-b/over-ssh", "machine-a/local", "machine-b/paired"]);
   });
 
   it("gives ids the account server rejects no key", () => {
@@ -323,7 +350,7 @@ describe("account project identity", () => {
       .toEqual({ key: "machine-a/gone", machineId: SELF, workspaceId: "gone", label: "Gone", unavailable: "notOnThisMachine" });
     const unreadable = setup({ catalogProjects: vi.fn(async () => { throw new Error("catalog unreadable"); }) });
     expect(await unreadable.identity.projectFromAccountEntry(entry(SELF, "gone"), SELF, remote()))
-      .toMatchObject({ unavailable: "notOnThisMachine" });
+      .toMatchObject({ unavailable: "notRead" });
     expect(missing.deps.addLocalProject).not.toHaveBeenCalled();
     expect(unreadable.deps.addLocalProject).not.toHaveBeenCalled();
   });

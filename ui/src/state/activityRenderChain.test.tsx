@@ -80,6 +80,7 @@ vi.mock("@tauri-apps/api/window", () => ({
 }));
 
 vi.mock("../lib/tauri", () => ({
+  onPairedCloseRefused: vi.fn(async () => () => {}),
   DEFAULT_WORKSPACE_ID: "default",
   isTauriRuntime: () => false,
   spawnTerminal: vi.fn(async () => "backend-default"),

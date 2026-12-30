@@ -648,8 +648,12 @@ impl RemoteApprovalService {
         })
         .await
         .unwrap_or_else(|_| "Headless machine".to_owned());
-        self.inner.lock().target_machine_name = Some(resolved.clone());
-        resolved
+        // A name set during the lookup wins over the looked-up one.
+        self.inner
+            .lock()
+            .target_machine_name
+            .get_or_insert(resolved)
+            .clone()
     }
 
     async fn resolve_target_device_id(&self) -> Option<String> {

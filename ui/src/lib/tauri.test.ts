@@ -33,6 +33,7 @@ import {
   getWorktreeStatus,
   listProjectRefs,
   previewGitHubIssue,
+  listTerminalInventory,
   listTerminalSessions,
   onNativeTerminalScrollbar,
   onNativeTerminalBell,
@@ -81,6 +82,7 @@ import {
   supervisorAnswer,
   startSupervisor,
   enableAgentControlOwner,
+  replacementSessionId,
 } from "./tauri";
 import { registerDurableNativeBinding, resetNativeTerminalLifecycleForTest } from "./nativeTerminalLifecycle";
 
@@ -661,6 +663,17 @@ describe("Tauri IPC wrapper contract", () => {
     expect(core.invoke).toHaveBeenNthCalledWith(2, "cmd_terminal_list", undefined);
   });
 
+  it("says whether the terminal inventory is complete, and rejects where the shell lacks it", async () => {
+    core.invoke.mockResolvedValueOnce({ completeness: "partial", sessions: [{ sessionId: "terminal-1", worktreePath: "/repo" }] });
+    const listed = await listTerminalInventory();
+    expect(core.invoke).toHaveBeenCalledWith("cmd_terminal_inventory", undefined);
+    expect([...listed]).toEqual([{ sessionId: "terminal-1", worktreePath: "/repo" }]);
+    expect(listed.completeness).toBe("partial");
+
+    core.invoke.mockRejectedValueOnce("Command cmd_terminal_inventory not found");
+    await expect(listTerminalInventory()).rejects.toBeDefined();
+  });
+
   it("coalesces overlapping terminal session listings into one in-flight call and one follow-up", async () => {
     const resolvers: Array<(value: unknown) => void> = [];
     core.invoke.mockImplementation((command: string) => {
@@ -1239,5 +1252,15 @@ describe("supervisor panel IPC wrappers", () => {
       "cmd_agent_control_enable_owner",
       "cmd_supervisor_start",
     ]);
+  });
+});
+
+describe("replacementSessionId", () => {
+  it("reads the replacing session from a not-found error and ignores a missing or malformed one", () => {
+    const notFound = (details?: Record<string, unknown>) => ({ code: "SESSION_NOT_FOUND", message: "gone", details });
+    expect(replacementSessionId(notFound({ replacementSessionId: "new-session" }))).toBe("new-session");
+    expect(replacementSessionId(notFound())).toBeNull();
+    expect(replacementSessionId(notFound({ replacementSessionId: "" }))).toBeNull();
+    expect(replacementSessionId(notFound({ replacementSessionId: 7 }))).toBeNull();
   });
 });

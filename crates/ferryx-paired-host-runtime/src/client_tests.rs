@@ -925,6 +925,40 @@ async fn predecessor_epoch_and_additive_capabilities_are_preserved() {
     assert_eq!(rows.sessions[0].target.daemon_epoch, Epoch(7));
 }
 #[tokio::test]
+async fn a_session_asked_for_at_epoch_zero_answers_with_its_own_epoch() {
+    let row = json!({"status":"exited","exit":{"code":0,"signal":null},"session":{"target":{"machineId":"a","daemonEpoch":"7","sessionId":"s"},"workspaceId":"w","worktree":null,"cwd":"/repo","cols":80,"rows":24,"running":false,"providerSession":null,"startSequence":"0","endSequence":"0"}});
+    let route = Router::new().route(
+        "/api/v1/sessions/s",
+        get(move || {
+            let row = row.clone();
+            async move { Json(row) }
+        }),
+    );
+    let (root, service, host, task) = provenance_fixture(route).await;
+    let client = MachineClient::new();
+    let ask = |daemon_epoch| {
+        client.execute(
+            &service,
+            request(
+                &host,
+                Operation::Session {
+                    session_id: "s".into(),
+                    daemon_epoch,
+                },
+            ),
+        )
+    };
+    let unnamed = ask(Epoch(0)).await;
+    let other = ask(Epoch(8)).await;
+    cleanup(root, task).await;
+    assert!(matches!(
+        unnamed.unwrap().result,
+        OperationResult::Session(m::SessionDetail::Exited { session, .. })
+            if session.target.daemon_epoch == Epoch(7)
+    ));
+    assert_eq!(other.unwrap_err().code, "PAIRED_HOST_WRONG_MACHINE");
+}
+#[tokio::test]
 async fn gatefix_remote_error_never_projects_bearer_text() {
     for code in ["WORKTREE_REMOVED_BRANCH_RETAINED", "fixture-secret"] {
         let route = Router::new().route("/api/v1/fs/directories", get(move |headers: axum::http::HeaderMap| async move {
@@ -999,6 +1033,146 @@ fn the_agent_control_refusal_marker_survives_the_projection() {
     let not_forbidden =
         project_remote_error(error("NOT_FOUND", json!({"refusal": "agentControl"})));
     assert!(not_forbidden.details.is_empty());
+}
+
+#[test]
+fn a_replacement_session_id_survives_the_projection_only_on_not_found() {
+    let project = |code: &str, replacement: serde_json::Value| {
+        project_remote_error(m::MachineError {
+            code: code.into(),
+            message: "Bearer fixture-secret".into(),
+            retryable: false,
+            request_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into(),
+            details: json!({"replacementSessionId": replacement, "secret": "fixture-secret"})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        })
+    };
+    assert_eq!(
+        serde_json::to_value(project("SESSION_NOT_FOUND", json!("new-session")).details).unwrap(),
+        json!({"replacementSessionId": "new-session"})
+    );
+    for malformed in [json!(""), json!(7), json!("../etc"), json!("a".repeat(129))] {
+        assert!(project("SESSION_NOT_FOUND", malformed).details.is_empty());
+    }
+    assert!(project("NOT_FOUND", json!("new-session"))
+        .details
+        .is_empty());
+    assert_eq!(
+        project("PANE_NOT_RESTORABLE", json!("new-session")).code,
+        "PANE_NOT_RESTORABLE"
+    );
+}
+
+#[test]
+fn a_recorded_pane_end_survives_the_projection_only_on_not_found() {
+    let project = |code: &str, end: serde_json::Value| {
+        project_remote_error(m::MachineError {
+            code: code.into(),
+            message: "Bearer fixture-secret".into(),
+            retryable: false,
+            request_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into(),
+            details: json!({"paneEnded": end, "secret": "fixture-secret"})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        })
+    };
+    for end in ["closed", "exited"] {
+        assert_eq!(
+            serde_json::to_value(project("SESSION_NOT_FOUND", json!(end)).details).unwrap(),
+            json!({ "paneEnded": end })
+        );
+    }
+    for (mark, kept) in [
+        (
+            json!(true),
+            json!({"paneEnded": "exited", "paneMayReturn": true}),
+        ),
+        (
+            json!(false),
+            json!({"paneEnded": "exited", "paneMayReturn": false}),
+        ),
+        (json!("fixture-secret"), json!({"paneEnded": "exited"})),
+    ] {
+        let error = project_remote_error(m::MachineError {
+            code: "SESSION_NOT_FOUND".into(),
+            message: "gone".into(),
+            retryable: false,
+            request_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into(),
+            details: json!({"paneEnded": "exited", "paneMayReturn": mark})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        });
+        assert_eq!(serde_json::to_value(error.details).unwrap(), kept);
+    }
+    for malformed in [json!("fixture-secret"), json!(7), json!(null)] {
+        assert!(project("SESSION_NOT_FOUND", malformed).details.is_empty());
+    }
+    assert!(project("NOT_FOUND", json!("closed")).details.is_empty());
+}
+
+#[test]
+fn a_live_conversation_owner_survives_the_projection_only_on_a_conflict() {
+    let project = |code: &str, existing: serde_json::Value| {
+        project_remote_error(m::MachineError {
+            code: code.into(),
+            message: "Bearer fixture-secret".into(),
+            retryable: false,
+            request_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into(),
+            details: json!({"existingSessionId": existing, "secret": "fixture-secret"})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        })
+    };
+    assert_eq!(
+        serde_json::to_value(project("AGENT_SESSION_CONFLICT", json!("live-session")).details)
+            .unwrap(),
+        json!({"existingSessionId": "live-session"})
+    );
+    assert!(project("AGENT_SESSION_CONFLICT", json!("../etc"))
+        .details
+        .is_empty());
+    assert!(project("SESSION_NOT_FOUND", json!("live-session"))
+        .details
+        .is_empty());
+}
+
+#[test]
+fn a_surviving_agent_is_named_to_the_paired_client() {
+    let project = |code: &str| {
+        project_remote_error(m::MachineError {
+            code: code.into(),
+            message: "Bearer fixture-secret".into(),
+            retryable: false,
+            request_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into(),
+            details: json!({
+                "existingSessionId": "live-session",
+                "survivorPid": 4242,
+                "survivorCommand": "claude\u{1b} --resume",
+                "secret": "fixture-secret",
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        })
+    };
+    assert_eq!(
+        serde_json::to_value(project("AGENT_SESSION_CONFLICT").details).unwrap(),
+        json!({
+            "existingSessionId": "live-session",
+            "survivorPid": 4242,
+            "survivorCommand": "claude --resume",
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(project("PANE_NOT_RESTORABLE").details).unwrap(),
+        json!({"survivorPid": 4242, "survivorCommand": "claude --resume"})
+    );
+    assert!(project("SESSION_NOT_FOUND").details.is_empty());
 }
 
 /// A holder's typed supervisor refusal reaches the standby as its code; a standby refusal keeps
@@ -1123,7 +1297,7 @@ async fn gatefix_create_only_peer_receives_zero_socket_requests() {
         after_sequence: None,
     };
     let result = MachineClient::new()
-        .attach_terminal(&service, &descriptor)
+        .attach_terminal(&service, &descriptor, false)
         .await;
     cleanup(root, task).await;
     assert_eq!(
@@ -1137,6 +1311,64 @@ async fn gatefix_create_only_peer_receives_zero_socket_requests() {
     };
     assert_eq!(error.code, "PAIRED_HOST_CAPABILITY_UNAVAILABLE");
     assert_eq!(serde_json::to_value(error).unwrap()["ambiguous"], false);
+}
+
+/// A host that refuses a pane another device controls names the holder and offers the takeover
+/// only to a client that asks for the typed refusal; the flag is on the one attach that wants it.
+#[tokio::test]
+async fn a_control_conflict_keeps_its_holder_and_only_a_takeover_attach_says_so() {
+    type Seen = Vec<(Option<String>, String)>;
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Seen::new()));
+    let recorded = seen.clone();
+    let route = Router::new()
+        .route("/api/v1/sessions/s", get(|| async { Json(json!({"status":"running","session":{"target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"workspaceId":"w","worktree":null,"cwd":"/fixture","cols":80,"rows":24,"running":true,"providerSession":null,"startSequence":"0","endSequence":"0"}})) }))
+        .route("/api/v1/terminal/s", get(move |headers: axum::http::HeaderMap, axum::extract::RawQuery(query): axum::extract::RawQuery| { let recorded = recorded.clone(); async move {
+            let format = headers.get("x-ferryx-refusal-format").and_then(|value| value.to_str().ok()).map(str::to_owned);
+            recorded.lock().unwrap().push((format, query.unwrap_or_default()));
+            (axum::http::StatusCode::CONFLICT, Json(json!({"code":"CONTROL_CONFLICT","message":"fixture-secret","details":{"holder":"Studio\n","takeover":true,"takenGeneration":4,"token":"fixture-secret"}})))
+        }}));
+    let (root, service, host, task) = fixture_identity_capabilities(
+        route,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        vec!["terminalCreateV1", "terminalStreamV1"],
+    )
+    .await;
+    let descriptor = crate::terminal_transport::Descriptor {
+        host_id: host.host_id,
+        generation: host.generation,
+        target: m::RemoteTerminalTarget {
+            machine_id: "a".into(),
+            daemon_epoch: Epoch(1),
+            session_id: "s".into(),
+        },
+        after_sequence: None,
+    };
+    let mut refusals = Vec::new();
+    for takeover in [true, false] {
+        refusals.push(
+            MachineClient::new()
+                .attach_terminal(&service, &descriptor, takeover)
+                .await
+                .err(),
+        );
+    }
+    cleanup(root, task).await;
+    for refusal in refusals {
+        let refusal = refusal.expect("the host refuses both attaches");
+        assert_eq!(refusal.code, "CONTROL_CONFLICT");
+        let details = refusal.machine_error.unwrap().details;
+        assert_eq!(details.get("holder"), Some(&json!("Studio")));
+        assert_eq!(details.get("takeover"), Some(&json!(true)));
+        assert_eq!(details.get("takenGeneration"), Some(&json!(4)));
+        assert_eq!(details.get("token"), None);
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "one dial per attach");
+    assert!(seen
+        .iter()
+        .all(|(format, _)| format.as_deref() == Some("json")));
+    assert!(seen[0].1.contains("takeover=1"), "{}", seen[0].1);
+    assert!(!seen[1].1.contains("takeover"), "{}", seen[1].1);
 }
 
 /// A create that names a shell needs a host that reads `shell`; an older host is refused before
@@ -1155,6 +1387,7 @@ fn create_with_a_shell_requires_the_shell_preference_capability() {
             cwd_relative: None,
             startup: m::Startup::Shell,
             shell: shell.map(str::to_owned),
+            opener: None,
         },
     };
     assert_eq!(
@@ -1164,6 +1397,16 @@ fn create_with_a_shell_requires_the_shell_preference_capability() {
     assert_eq!(
         create(None).route().unwrap().capability,
         Some("terminalCreateV1")
+    );
+    let mut named = create(None);
+    let Operation::CreateSession { request } = &mut named else {
+        unreachable!("a create")
+    };
+    request.opener = Some(m::SessionOpener::Viewer);
+    assert_eq!(serde_json::to_value(&*request).unwrap()["opener"], "viewer");
+    assert_eq!(
+        named.route().unwrap().capability,
+        Some(m::SESSION_OPENER_CAPABILITY)
     );
 }
 
@@ -1524,7 +1767,7 @@ async fn gatefix_p06_relay_allocation_failure_surfaces_typed_error_without_ws_re
         };
 
         let result = MachineClient::new()
-            .attach_terminal(&service, &descriptor)
+            .attach_terminal(&service, &descriptor, false)
             .await;
         cleanup(root, relay).await;
 
@@ -2515,6 +2758,7 @@ fn discover_repos_route_and_desktop_id_rewrite() {
 
 fn layout_tab(id: &str, session: &str) -> m::SharedTab {
     m::SharedTab {
+        content: None,
         id: id.into(),
         kind: "terminal".into(),
         label: id.into(),
@@ -2625,6 +2869,76 @@ fn layout_operations_route_to_the_layout_capability() {
     let body: serde_json::Value = serde_json::from_slice(route.body.as_ref().unwrap()).unwrap();
     assert_eq!(body["worktreeKey"], "wt:feature-a");
     assert_eq!(body["baseRevision"], 1);
+}
+
+#[test]
+fn view_operations_route_to_the_workspace_view_capability() {
+    let poll = Operation::ViewGet {
+        workspace_id: "ws-1".into(),
+        after_revision: Some(2),
+    };
+    assert!(!poll.is_mutation());
+    let route = poll.route().expect("route succeeds");
+    assert_eq!(route.capability, Some("workspaceViewV1"));
+    assert_eq!(route.segments, vec!["workspace", "view"]);
+    assert_eq!(route.budget_secs, Some(40));
+
+    let write = Operation::ViewPut {
+        workspace_id: "ws-1".into(),
+        base_revision: 2,
+        worktree_order: Some(vec!["main".into()]),
+        read: vec![],
+    };
+    assert!(write.is_mutation());
+    let route = write.route().expect("route succeeds");
+    assert_eq!(route.method, Method::PUT);
+    assert!(route.conflict_is_answer);
+    assert!(route.idempotent);
+    let body: serde_json::Value = serde_json::from_slice(route.body.as_ref().unwrap()).unwrap();
+    assert_eq!(body["baseRevision"], 2);
+    assert_eq!(body["worktreeOrder"], json!(["main"]));
+}
+
+/// The fixture is the exact `operation` object the UI test asserts it passes to
+/// `paired_host_operation`.
+#[test]
+fn ui_revision_operations_deserialize_at_the_command_boundary() {
+    let operations: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../docs/evidence/paired-daemon/fixtures/revision-operations.json"
+    ))
+    .expect("fixture parses");
+    let parsed: Vec<Operation> = operations
+        .into_iter()
+        .map(|operation| {
+            serde_json::from_value::<OperationRequest>(
+                json!({"hostId": "host-1", "generation": "7", "operation": operation}),
+            )
+            .expect("the UI's request deserializes")
+            .operation
+        })
+        .collect();
+
+    assert!(matches!(
+        parsed.as_slice(),
+        [
+            Operation::LayoutGet {
+                after_revision: Some(4),
+                ..
+            },
+            Operation::LayoutPut {
+                base_revision: 4,
+                ..
+            },
+            Operation::ViewGet {
+                after_revision: Some(2),
+                ..
+            },
+            Operation::ViewPut {
+                base_revision: 2,
+                ..
+            },
+        ]
+    ));
 }
 
 #[test]
@@ -2989,7 +3303,7 @@ async fn sockets_without_an_attach_key_open_no_socket() {
         after_sequence: None,
     };
     let terminal = MachineClient::new()
-        .attach_terminal(&service, &descriptor)
+        .attach_terminal(&service, &descriptor, false)
         .await;
     assert_eq!(
         terminal.err().map(|error| error.code),
@@ -3150,6 +3464,64 @@ fn resource_processes_and_kill_process_routes_are_e2e_only_and_preserve_error_co
     }
 }
 
+#[tokio::test]
+async fn a_failed_capability_probe_sends_no_close() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let failures = std::sync::Arc::new(AtomicUsize::new(0));
+    let changes = std::sync::Arc::new(AtomicUsize::new(0));
+    let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        .await
+        .unwrap();
+    let (probe, seen) = (failures.clone(), changes.clone());
+    let gateway = Router::new()
+        .route(
+            "/api/v1/capabilities",
+            get(move || {
+                let failing = probe
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok();
+                async move {
+                    use axum::response::IntoResponse;
+                    if failing {
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    } else {
+                        Json(caps("a")).into_response()
+                    }
+                }
+            }),
+        )
+        .fallback(move |method: axum::http::Method| {
+            if method != axum::http::Method::GET {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+            async { axum::http::StatusCode::NOT_FOUND }
+        });
+    let relay = MockE2eRelay::spawn("a", gateway).await;
+    let service = PairedHostService::open_test_loopback(root.path().join("data"));
+    let host = relay.pair(&service).await;
+    failures.store(1, Ordering::SeqCst);
+
+    let closed = crate::daemon_route::close_session_as(
+        &service,
+        &host.host_id,
+        host.generation,
+        &m::RemoteTerminalTarget {
+            machine_id: "a".into(),
+            daemon_epoch: Epoch(7),
+            session_id: uuid::Uuid::new_v4().to_string(),
+        },
+        true,
+        &uuid::Uuid::new_v4().to_string(),
+    )
+    .await;
+
+    assert!(closed.is_err(), "{closed:?}");
+    assert_eq!(changes.load(Ordering::SeqCst), 0, "a close was sent");
+    cleanup(root, relay).await;
+}
+
 #[test]
 fn rd_agent_error_envelopes_preserve_typed_rd_codes_through_projection() {
     for (status, code) in [
@@ -3162,9 +3534,15 @@ fn rd_agent_error_envelopes_preserve_typed_rd_codes_through_projection() {
         (reqwest::StatusCode::CONFLICT, "RD_DRIVER_EXPIRED"),
         (reqwest::StatusCode::CONFLICT, "RD_HANDOFF_ACTIVE"),
         (reqwest::StatusCode::FORBIDDEN, "RD_PERMISSION_DENIED"),
-        (reqwest::StatusCode::PAYLOAD_TOO_LARGE, "RD_SCREENSHOT_TOO_LARGE"),
+        (
+            reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+            "RD_SCREENSHOT_TOO_LARGE",
+        ),
         (reqwest::StatusCode::SERVICE_UNAVAILABLE, "RD_NO_DISPLAY"),
-        (reqwest::StatusCode::SERVICE_UNAVAILABLE, "RD_SESSION_DISCONNECTED"),
+        (
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "RD_SESSION_DISCONNECTED",
+        ),
     ] {
         let envelope = m::ErrorEnvelope {
             error: m::MachineError {

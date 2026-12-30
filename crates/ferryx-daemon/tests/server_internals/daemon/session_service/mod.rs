@@ -26,7 +26,7 @@ pub mod session_metadata_events;
 pub mod session_metadata_provider;
 
 mod layout_store_tests;
-mod machine_tests;
+pub(crate) mod machine_tests;
 mod pane_custody_tests;
 mod remote_request_sweep_tests;
 mod tests;

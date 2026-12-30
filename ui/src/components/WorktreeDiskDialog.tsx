@@ -57,6 +57,7 @@ export type WorktreeDiskDialogProps = {
   projectName?: string;
   repoRoot?: string | null;
   onClose: () => void;
+  onWorktreeDeleted?: (worktreePath: string) => void;
   services?: WorktreeDiskServices;
 };
 
@@ -153,6 +154,7 @@ export function WorktreeDiskDialog({
   projectName,
   repoRoot,
   onClose,
+  onWorktreeDeleted,
   services,
 }: WorktreeDiskDialogProps) {
   const resolvedServices = useMemo(() => services ?? createDefaultServices(), [services]);
@@ -356,6 +358,7 @@ export function WorktreeDiskDialog({
   const handleRowDeleted = (deletedPath: string) => {
     removeRowRef.current(deletedPath);
     setDeletingRow(null);
+    onWorktreeDeleted?.(deletedPath);
   };
 
   return (

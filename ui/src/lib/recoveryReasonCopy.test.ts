@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
-import { formatOutageDuration, recoveryReasonCode, recoveryReasonCopy, spawnFailureReason } from "./recoveryReasonCopy";
+import { formatOutageDuration, projectConnectFailureCopy, recoveryReasonCode, recoveryReasonCopy, spawnFailureReason } from "./recoveryReasonCopy";
 
 describe("recoveryReasonCopy", () => {
   it("maps known wire codes to readable sentences and exposes code only via recoveryReasonCode", () => {
@@ -37,6 +37,7 @@ describe("recoveryReasonCopy", () => {
     expect(outdated).toContain("2026.1216.1");
     expect(outdated).toContain("2026.1217.1");
     expect(spawnFailureReason({ code: "IO_ERROR", message: "Disk full" })).toBe("Disk full");
+    for (const message of ["", "IO_ERROR"]) expect(spawnFailureReason({ code: "IO_ERROR", message })).toBe("Something went wrong. Try again.");
   });
 
   it("explains a failed Ferryx install by its stage, and by the installer's error otherwise", () => {
@@ -46,7 +47,23 @@ describe("recoveryReasonCopy", () => {
     expect(new Set(staged).size).toBe(staged.length);
     expect(staged).not.toContain("raw");
     expect(reason({ stage: "install", stderrTail: "progress\nError: no space left\n    hint" })).toContain("no space left");
+    expect(reason({ stage: "install", exitCode: 126, stderrTail: "/home/ann/.token: refused\n" })).toBe("Ferryx couldn't be installed on this machine.");
     expect(reason({ stage: "install", stderrTail: "" })).not.toContain("raw");
+  });
+
+  it("names the machine that did not answer and never prints a code", () => {
+    const copy = (code: string, message = code, details?: Record<string, unknown>) =>
+      projectConnectFailureCopy({ code, message, details }, "Studio");
+    const silent = copy("TIMEOUT");
+    expect(silent).toContain("Studio");
+    expect(copy("HOST_UNAVAILABLE")).toBe(silent);
+    expect(copy("IO_ERROR", "SSH operation timed out", { stage: "environment", executor: "sh" })).toBe(silent);
+    const ssh = (stderr: string) => copy("IO_ERROR", `SSH command failed (exit 255): ${stderr}`,
+      { stage: "environment", exitCode: 255, stderr });
+    expect(ssh("ssh: connect to host studio port 22: Connection refused")).toBe(silent);
+    expect(ssh("dev@studio: Permission denied (publickey).")).toContain("Permission denied");
+    expect(copy("PROJECT_NOT_FOUND", "Studio has no such project.")).toBe("Studio has no such project.");
+    for (const code of ["TIMEOUT", "UNAUTHORIZED", "SOME_FUTURE_ERROR_CODE"]) expect(copy(code)).not.toContain(code);
   });
 
   it("formats outage durations compactly", () => {

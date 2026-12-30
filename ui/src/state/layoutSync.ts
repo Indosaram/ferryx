@@ -9,16 +9,22 @@ import {
   isTerminalTab,
   type LayoutState,
   type PaneContent,
+  type PaneContinuity,
   type PersistedTab,
   type TabPaneLayout,
   type TerminalSession,
+  type TerminalTab,
   type Worktree,
   type WorkspaceTab,
 } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import { mapLimit } from "../lib/mapLimit";
+import { canonicalSessionId } from "../lib/pairedSessionOwners";
+import { isPairedProxySessionId, isPairedWorkspaceId, isPendingSshSessionId, isRemoteWorkspaceId } from "../lib/remoteProject";
 import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
-import { normalizeLayout } from "./layout";
+import type { MachineSession } from "../lib/pairedDaemonContracts";
+import { isOwnerUnreached } from "../lib/workspaceView";
+import { defaultContentForTab, withTabOrder } from "./layout";
 import { clampRatio, collectLeafIds, type PaneDirection } from "./paneTree";
 
 /** Leaf kinds the shared document may name; mirrors the Rust `SHARED_PANE_KINDS` contract. */
@@ -84,6 +90,18 @@ export type SharedTab = {
   pinned: boolean;
   /** `null` for non-terminal tabs: only terminal tabs carry a pane tree. */
   paneTree: SharedPane | null;
+  /** What a standalone (non-terminal) tab shows. Never part of `paneTree`, which older clients read as a terminal. */
+  content?: SharedTabContent;
+};
+
+/** Mirrors the Rust `SharedTabContent`. A `paneKind` this build does not know is carried unchanged. */
+export type SharedTabContent = {
+  paneKind: string;
+  url?: string;
+  /** Workspace-relative POSIX path; never an absolute desktop path. */
+  fileRelPath?: string;
+  dagRunId?: string;
+  hostId?: string;
 };
 
 export type SharedLayout = {
@@ -105,6 +123,8 @@ export type LayoutSyncSession = {
   readonly lastBackendSessionId?: string | null;
   readonly agentType?: string | null;
   readonly providerSession?: AgentProviderSession | null;
+  /** The owner's session id behind a paired proxy. */
+  readonly ownerSessionId?: string | null;
 };
 
 /**
@@ -129,7 +149,8 @@ export function findFrontendSessionId(
   for (const session of Object.values(sessions)) {
     if (!session) continue;
     // A pane minted for this host session keeps answering for it after it adopted a local proxy.
-    if (session.backendSessionId === backendSessionId || session.id === layoutSyncSessionId(backendSessionId)) return session.id;
+    if (session.backendSessionId === backendSessionId || session.ownerSessionId === backendSessionId
+      || session.id === layoutSyncSessionId(backendSessionId)) return session.id;
     if (!retained && !session.backendSessionId && session.lastBackendSessionId === backendSessionId) retained = session.id;
   }
   return retained;
@@ -137,17 +158,14 @@ export function findFrontendSessionId(
 
 export type LayoutSyncSessions = Readonly<Record<string, LayoutSyncSession | undefined>>;
 
-export const EMPTY_SHARED_LAYOUT = (workspaceId: string): SharedLayout => ({
-  workspaceId,
-  revision: 0,
-  tabs: [],
-});
-
 const MAX_SHARED_WORKTREE_KEY_BYTES = 4 + 128;
 const MAX_SHARED_FILE_REL_PATH_BYTES = 512;
 /** Mirrors the Rust layout validation bounds for a leaf's conversation identity. */
 const MAX_SHARED_AGENT_TYPE_BYTES = 64;
 const MAX_SHARED_PROVIDER_SESSION_ID_BYTES = 512;
+/** Mirrors the Rust bounds on a standalone tab's content strings. */
+const MAX_SHARED_URL_BYTES = 8 * 1024;
+const MAX_SHARED_CONTENT_ID_BYTES = 512;
 const SHARED_PROVIDER_SESSION_KEYS: readonly AgentProviderSessionKey[] = ["session_id", "conversation_id"];
 const WORKTREE_SLUG_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -185,15 +203,18 @@ export function isValidSharedFileRelPath(path: string): boolean {
  */
 function canonicalWirePath(path: string): string {
   if (!path) return "";
-  if (/^\\\\\?\\/.test(path) || /^[a-zA-Z]:[\\/]/.test(path)) {
-    return path
-      .replace(/^\\\\\?\\UNC\\/i, "\\\\")
-      .replace(/^\\\\\?\\/, "")
-      .replace(/\\/g, "/")
-      .replace(/\/+$/, "")
-      .toLowerCase();
-  }
+  if (/^\\\\\?\\/.test(path) || /^[a-zA-Z]:[\\/]/.test(path)) return comparableWindowsPath(path);
   return path.replace(/\/+$/, "");
+}
+
+/** One spelling of a Windows path: no `\\?\` prefix, forward slashes, lower case. */
+function comparableWindowsPath(path: string): string {
+  return path
+    .replace(/\\/g, "/")
+    .replace(/^\/\/\?\/UNC\//i, "//")
+    .replace(/^\/\/\?\//, "")
+    .replace(/\/+$/, "")
+    .toLowerCase();
 }
 
 /** Canonical form used to key local `worktreeLayouts` entries; never published. */
@@ -244,7 +265,8 @@ export function wireWorktreeKey(
   if (typeof slug === "string" && WORKTREE_SLUG_PATTERN.test(slug) && !slug.includes("..")) return `wt:${slug}`;
   const path = worktree?.path;
   if (typeof path !== "string" || !path) return undefined;
-  if (path === "." || (typeof repoRoot === "string" && repoRoot !== "" && isSameWorktreePath(path, repoRoot))) return "main";
+  if (path === "." || (typeof repoRoot === "string" && repoRoot !== ""
+    && (isSameWorktreePath(path, repoRoot) || canonicalWirePath(path) === canonicalWirePath(repoRoot)))) return "main";
   return `ext:${worktreePathDigest(path)}`;
 }
 
@@ -308,7 +330,10 @@ export function toSharedLayout(
       label: tab.label,
       pinned: tab.pinned === true,
     };
-    if (!isTerminalTab(tab)) return { ...base, paneTree: null };
+    if (!isTerminalTab(tab)) {
+      const content = sharedTabContent(tab, workspaceRoot);
+      return { ...base, paneTree: null, ...(content ? { content } : {}) };
+    }
     const tabLayout = workspaceLayout.layoutsByTabId?.[tab.id];
     if (!tabLayout) return { ...base, paneTree: null };
     return {
@@ -316,6 +341,210 @@ export function toSharedLayout(
       paneTree: toSharedPane(tabLayout.root, tabLayout.sessionIdsByLeafId, tabLayout.contentsByLeafId, resolveLeaf, workspaceRoot),
     };
   });
+}
+
+/**
+ * A page address as the document stores it: without credentials, token parameters or a fragment
+ * when it carries any of those, and otherwise exactly as written.
+ */
+export function sharedUrl(url: string): string {
+  const hash = url.indexOf("#");
+  const page = hash < 0 ? url : url.slice(0, hash);
+  const fragment = hash < 0 ? "" : url.slice(hash);
+  let kept = page;
+  try {
+    const parsed = new URL(page);
+    // `code` alone is an ordinary page parameter; with `state` the address is an OAuth callback.
+    const callback = parsed.searchParams.has("code") && parsed.searchParams.has("state");
+    const secret = [...parsed.searchParams.keys()].filter((name) =>
+      SECRET_PAGE_PARAMS.has(name.toLowerCase()) || (callback && name === "code"));
+    if (secret.length > 0 || parsed.username || parsed.password) {
+      parsed.username = "";
+      parsed.password = "";
+      for (const name of secret) parsed.searchParams.delete(name);
+      kept = parsed.toString();
+    }
+  } catch {
+    // Not an absolute URL: it carries no parameters this can name.
+  }
+  // A plain route stays; a fragment that carries a token goes whole.
+  const secretFragment = SECRET_FRAGMENT.test(fragment) || (/[#&?]code=/i.test(fragment) && /[#&?]state=/i.test(fragment));
+  return secretFragment ? kept : kept + fragment;
+}
+
+const SECRET_PAGE_PARAMS = new Set([
+  "token", "ticket", "pin", "access_token", "auth_token", "jwt", "id_token", "refresh_token",
+  "client_secret", "api_key", "apikey", "password", "secret", "sig", "signature",
+  "x-amz-signature", "x-amz-security-token",
+]);
+
+const SECRET_FRAGMENT = /[#&?;/](token|ticket|pin|access_token|auth_token|jwt|id_token|refresh_token|client_secret|api_key|apikey|password|secret|sig|signature)=|\/\/[^/]*:[^/]*@/i;
+
+/** The owner refuses a whole put beyond these; mirrors the Rust layout validation. */
+function fitsOwnerLimits(tabs: SharedTab[]): boolean {
+  const depth = (pane: SharedPane): number =>
+    pane.type === "leaf" ? 1 : 1 + Math.max(depth(pane.first), depth(pane.second));
+  return tabs.length <= 128
+    && tabs.every((tab) => !tab.paneTree || (paneLeaves(tab.paneTree).length <= 32 && depth(tab.paneTree) <= 16));
+}
+
+/** The host refuses a whole put over one content string outside these bounds. */
+function fitsContent(value: string, maxBytes: number): boolean {
+  return utf8Length(value) <= maxBytes && !/[\u0000-\u001f\u007f-\u009f]/.test(value);
+}
+
+/** What a standalone tab publishes, or `null` when nothing about it can travel to another machine. */
+function sharedTabContent(
+  tab: Exclude<WorkspaceTab, TerminalTab>,
+  workspaceRoot?: string | null,
+): SharedTabContent | null {
+  if (tab.kind === "browser") {
+    const url = nonEmpty(tab.url);
+    // `file:` names a path on this machine and `data:` carries file contents.
+    if (!url || /^(file|data|javascript):/i.test(url) || !fitsContent(url, MAX_SHARED_URL_BYTES)) return null;
+    return { paneKind: "browser", url: sharedUrl(url) };
+  }
+  if (tab.kind === "file") {
+    // A remote preview's `path` is this machine's cached copy; the origin names the workspace file.
+    const fileRelPath = sharedFileRelPath(tab.remote?.path ?? tab.path, workspaceRoot);
+    return fileRelPath ? { paneKind: "file", fileRelPath } : null;
+  }
+  if (tab.kind === "remoteDesktop") {
+    const hostId = nonEmpty(tab.hostId);
+    return hostId && fitsContent(hostId, MAX_SHARED_CONTENT_ID_BYTES) ? { paneKind: "remoteDesktop", hostId } : null;
+  }
+  return null;
+}
+
+/** A tab this window has never shown, built from its content; `null` when it cannot be shown here. */
+function rebuildStandaloneTab(sharedTab: SharedTab, options: ApplySharedLayoutOptions): WorkspaceTab | null {
+  const content = sharedTab.content;
+  if (!content || content.paneKind !== sharedTab.kind) return null;
+  const base = { id: sharedTab.id, label: sharedTab.label || sharedTab.id, pinned: sharedTab.pinned ? true : undefined };
+  if (content.paneKind === "browser" && content.url) {
+    // Derived from the tab id, so applying the document again names the same browser session.
+    const browserId = `browser-shared-${sharedTab.id.replace(/[^A-Za-z0-9_-]/g, "-")}`;
+    return { ...base, kind: "browser", browserId, url: content.url };
+  }
+  if (content.paneKind === "file" && content.fileRelPath && options.workspaceRoot) {
+    const path = joinWorkspacePath(options.workspaceRoot, content.fileRelPath);
+    const workspaceId = options.workspaceId ?? null;
+    const remote = workspaceId && (isRemoteWorkspaceId(workspaceId) || isPairedWorkspaceId(workspaceId))
+      ? { workspaceId, path, sessionId: null }
+      : undefined;
+    return {
+      ...base, kind: "file", path, backendSessionId: "", line: null, col: null,
+      workspaceId, previewId: sharedTab.id, ...(remote ? { remote } : {}),
+    };
+  }
+  if (content.paneKind === "remoteDesktop" && content.hostId) {
+    return { ...base, kind: "remoteDesktop", hostId: content.hostId, sessionId: "" };
+  }
+  return null;
+}
+
+/** `tab` showing what the document names, keeping its id and live objects; `null` when nothing applies. */
+function followContent(tab: WorkspaceTab, sharedTab: SharedTab, options: ApplySharedLayoutOptions): WorkspaceTab | null {
+  const content = sharedTab.content;
+  if (!content || content.paneKind !== tab.kind) return null;
+  if (tab.kind === "browser") return content.url ? { ...tab, url: content.url } : null;
+  if (tab.kind === "remoteDesktop") return content.hostId ? { ...tab, hostId: content.hostId } : null;
+  if (tab.kind === "file") {
+    const rebuilt = rebuildStandaloneTab(sharedTab, options);
+    if (rebuilt?.kind !== "file") return null;
+    return { ...tab, path: rebuilt.path, remote: rebuilt.remote, line: null, col: null };
+  }
+  return null;
+}
+
+/** A document tab this window does not show, with the position it had. */
+export type UnshownSharedTab = { index: number; tab: SharedTab };
+
+const tabIdsOf = (tabs: readonly SharedTab[]): string[] => tabs.map((tab) => tab.id);
+
+/**
+ * The fewest ids of `to` whose moves turn the order of `from` into that of `to`; ids in only one are
+ * ignored. Where several answers are as short, `likely` is the one that moved.
+ */
+function movedIds(from: readonly string[], to: readonly string[], likely: string | null = null): Set<string> {
+  const common = to.filter((id) => from.includes(id));
+  const places = common.map((id) => from.indexOf(id));
+  // The longest run of ids that kept their order, by where it ends: those stayed, the rest moved.
+  type Run = { ids: string[]; weight: number };
+  const runs: Run[] = [];
+  let kept: Run = { ids: [], weight: 0 };
+  common.forEach((id, index) => {
+    let run: Run = { ids: [], weight: 0 };
+    for (let before = 0; before < index; before += 1) {
+      if (places[before] < places[index] && runs[before].weight > run.weight) run = runs[before];
+    }
+    runs.push({ ids: [...run.ids, id], weight: run.weight + (id === likely ? 1 : 2) });
+    if (runs[index].weight > kept.weight) kept = runs[index];
+  });
+  const stayed = new Set(kept.ids);
+  return new Set(common.filter((id) => !stayed.has(id)));
+}
+
+/** Where `sequence[index]` goes in `target`: beside its nearest neighbour there, the one before it first. */
+function slotFor(
+  target: readonly string[], sequence: readonly string[], index: number, skip: ReadonlySet<string> = new Set(),
+): number {
+  const find = (id: string) => (skip.has(id) ? -1 : target.indexOf(id));
+  for (let before = index - 1; before >= 0; before -= 1) {
+    const at = find(sequence[before]);
+    if (at >= 0) return at + 1;
+  }
+  for (let after = index + 1; after < sequence.length; after += 1) {
+    const at = find(sequence[after]);
+    if (at >= 0) return at;
+  }
+  return target.length;
+}
+
+/** `order` with the ids of `sequence` in that sequence, moving as few as possible. */
+function inSequence(order: readonly string[], sequence: readonly string[], likely: string | null = null): string[] {
+  const moved = movedIds(order, sequence, likely);
+  const next = order.filter((id) => !moved.has(id));
+  if (!sequence.some((id) => next.includes(id))) return next;
+  sequence.forEach((id, index) => {
+    if (!next.includes(id)) next.splice(slotFor(next, sequence, index), 0, id);
+  });
+  return next;
+}
+
+/**
+ * The tabs of a window in the order of the document it shows last (`reference`), changed only where
+ * one of its groups holds them otherwise. How the groups lie side by side is this window's own view
+ * and never reads as a move. `active` tells which tab was dragged where the groups alone do not: a
+ * tab dropped in another group becomes the active one.
+ */
+export function inDocumentOrder(
+  tabs: SharedTab[], groups: readonly (readonly string[])[], reference: readonly string[], active: string | null = null,
+): SharedTab[] {
+  const byId = new Map(tabs.map((tab) => [tab.id, tab]));
+  let order = [...new Set(reference)].filter((id) => byId.has(id));
+  for (const group of groups) order = inSequence(order, group.filter((id) => byId.has(id)), active);
+  // Left are the tabs of groups the document names nothing of.
+  const shown = tabIdsOf(tabs);
+  shown.forEach((id, index) => {
+    if (!order.includes(id)) order.splice(slotFor(order, shown, index), 0, id);
+  });
+  return order.flatMap((id) => byId.get(id) ?? []);
+}
+
+/** The tree-less tabs of `doc` that `layout` has no tab for; the window publishes them back unchanged. */
+export function unshownSharedTabs(doc: SharedLayout, layout: LayoutState): UnshownSharedTab[] {
+  const shown = new Set(layout.tabs.map((tab) => tab.id));
+  return doc.tabs.flatMap((tab, index) => (!tab.paneTree && !shown.has(tab.id) ? [{ index, tab }] : []));
+}
+
+export function withUnshownTabs(tabs: SharedTab[], unshown: readonly UnshownSharedTab[]): SharedTab[] {
+  if (unshown.length === 0) return tabs;
+  const merged = [...tabs];
+  for (const { index, tab } of unshown) {
+    if (!merged.some((candidate) => candidate.id === tab.id)) merged.splice(Math.min(index, merged.length), 0, tab);
+  }
+  return merged;
 }
 
 function toSharedPane(
@@ -391,7 +620,7 @@ function sharedLeafMetadata(
   if (content.kind === "browser") {
     const browserId = nonEmpty(content.browser?.browserId ?? content.browserId);
     const url = nonEmpty(content.browser?.url ?? content.url);
-    return { paneKind: "browser", ...(browserId ? { browserId } : {}), ...(url ? { url } : {}) };
+    return { paneKind: "browser", ...(browserId ? { browserId } : {}), ...(url ? { url: sharedUrl(url) } : {}) };
   }
   if (content.kind === "file") {
     const fileRelPath = sharedFileRelPath(content.path, workspaceRoot);
@@ -419,13 +648,30 @@ export type SharedLeaf = Extract<SharedPane, { type: "leaf" }>;
 /** Resolves a terminal leaf's backend session to a local frontend session; `leaf` names it. */
 export type ResolveLayoutSession = (backendSessionId: string, leaf: SharedLeaf) => string | null;
 
-function forEachSharedLeaf(node: SharedPane, visit: (leaf: SharedLeaf) => void): void {
+export function forEachSharedLeaf(node: SharedPane, visit: (leaf: SharedLeaf) => void): void {
   if (node.type === "leaf") {
     visit(node);
     return;
   }
   forEachSharedLeaf(node.first, visit);
   forEachSharedLeaf(node.second, visit);
+}
+
+/**
+ * The local session each leaf of `doc` shows here now. Tabs may reuse one another's leaf ids (every
+ * new tab starts with the same one), so a leaf is only ever looked up within its own tab.
+ */
+export function sessionsShownAt(layout: LayoutState, doc: SharedLayout): Map<SharedLeaf, string> {
+  const shown = new Map<SharedLeaf, string>();
+  for (const tab of doc.tabs) {
+    const sessionIds = layout.layoutsByTabId?.[tab.id]?.sessionIdsByLeafId;
+    if (!tab.paneTree || !sessionIds) continue;
+    forEachSharedLeaf(tab.paneTree, (leaf) => {
+      const sessionId = sessionIds[leaf.leafId];
+      if (sessionId) shown.set(leaf, sessionId);
+    });
+  }
+  return shown;
 }
 
 /**
@@ -452,13 +698,11 @@ export function createLeafSessionResolver(
       if (known) claimed.add(known);
     });
   }
-  const boundLeafIds = new Map<string, Set<string>>();
+  const shownAt = sessionsShownAt(layout, doc);
+  const paneCount = new Map<string, number>();
   for (const tabLayout of Object.values(layout.layoutsByTabId ?? {})) {
-    for (const [leafId, sessionId] of Object.entries(tabLayout?.sessionIdsByLeafId ?? {})) {
-      if (!sessionId) continue;
-      const leaves = boundLeafIds.get(sessionId) ?? new Set<string>();
-      leaves.add(leafId);
-      boundLeafIds.set(sessionId, leaves);
+    for (const sessionId of Object.values(tabLayout?.sessionIdsByLeafId ?? {})) {
+      if (sessionId) paneCount.set(sessionId, (paneCount.get(sessionId) ?? 0) + 1);
     }
   }
   const holderOf = (leaf: SharedLeaf): string | null => {
@@ -466,9 +710,10 @@ export function createLeafSessionResolver(
     if (!wanted) return null;
     for (const session of Object.values(sessions)) {
       if (!session || claimed.has(session.id)) continue;
+      // A leaf that waited for its session is rebuilt under the pane id it now has.
+      if (isPendingSshSessionId(session.backendSessionId)) continue;
       if (session.providerSession?.key !== wanted.key || session.providerSession.id !== wanted.id) continue;
-      const leaves = boundLeafIds.get(session.id);
-      if (leaves && [...leaves].some((leafId) => leafId !== leaf.leafId)) continue;
+      if ((paneCount.get(session.id) ?? 0) > (shownAt.get(leaf) === session.id ? 1 : 0)) continue;
       return session.id;
     }
     return null;
@@ -490,7 +735,13 @@ function joinWorkspacePath(root: string | null | undefined, relative: string): s
 }
 
 /** Where a rebuilt document lands: the workspace root turns a `file` leaf's relative path back into one. */
-export type ApplySharedLayoutOptions = { workspaceRoot?: string | null };
+export type ApplySharedLayoutOptions = {
+  workspaceRoot?: string | null;
+  /** The local workspace id; a remote one makes a rebuilt `file` tab fetch from its host. */
+  workspaceId?: string | null;
+  /** Existing standalone tabs that take the document's content; see `createStandaloneFollow`. */
+  follow?: ReadonlySet<string>;
+};
 
 /**
  * Rebuilds local tabs and pane trees from a shared document. Leaves keep the frontend
@@ -513,27 +764,42 @@ export function applySharedLayout(
   for (const sharedTab of doc.tabs) {
     const existing = existingTabs.get(sharedTab.id);
     if (!sharedTab.paneTree) {
-      // Non-terminal tabs carry no pane tree, so only a tab already present locally can
-      // be rebuilt: browser/file panes own local objects the document cannot describe.
-      if (!existing || isTerminalTab(existing)) continue;
-      const existingLayout = currentLayout.layoutsByTabId?.[sharedTab.id];
-      tabs.push({ ...existing, label: sharedTab.label || existing.label, pinned: sharedTab.pinned || undefined });
+      // A tab already present keeps its live local objects; a new one is built from its content.
+      if (!existing) {
+        const rebuilt = rebuildStandaloneTab(sharedTab, options);
+        if (rebuilt) tabs.push(rebuilt);
+        continue;
+      }
+      if (isTerminalTab(existing)) continue;
+      let existingLayout = currentLayout.layoutsByTabId?.[sharedTab.id];
+      const kept: WorkspaceTab = { ...existing, label: sharedTab.label || existing.label, pinned: sharedTab.pinned || undefined };
+      const followed = options.follow?.has(sharedTab.id) ? followContent(kept, sharedTab, options) : null;
+      if (followed && existingLayout?.contentsByLeafId) {
+        existingLayout = {
+          ...existingLayout,
+          contentsByLeafId: Object.fromEntries(Object.entries(existingLayout.contentsByLeafId).map(
+            ([leafId, content]) => [leafId, content.kind === followed.kind ? defaultContentForTab(followed) : content],
+          )),
+        };
+      }
+      tabs.push(followed ?? kept);
       if (existingLayout) layoutsByTabId[sharedTab.id] = existingLayout;
       continue;
     }
     const tabLayout = rebuildPaneLayout(sharedTab.paneTree, reuse, resolveSession, unattached,
       currentLayout.layoutsByTabId?.[sharedTab.id], options.workspaceRoot);
     layoutsByTabId[sharedTab.id] = tabLayout;
-    tabs.push(rebuildTab(existing, sharedTab, tabLayout));
+    tabs.push(rebuildTab(existing, sharedTab, tabLayout, currentLayout.layoutsByTabId?.[sharedTab.id]));
   }
 
   const activeTabId = currentLayout.activeTabId && tabs.some((tab) => tab.id === currentLayout.activeTabId)
     ? currentLayout.activeTabId
     : tabs[0]?.id ?? null;
 
-  // Tab groups are view state too, so they stay local: normalizeLayout prunes any group entry
-  // whose tab left the document, and a workspace that never had groups stays on its default.
-  const layout = normalizeLayout({
+  // Which group holds a tab is view state too, so it stays local: normalizing prunes any group entry
+  // whose tab left the document, and a workspace that never had groups stays on its default. The
+  // order of the tabs is the document's.
+  const layout = withTabOrder({
     tabs,
     activeTabId,
     layoutsByTabId,
@@ -541,7 +807,7 @@ export function applySharedLayout(
     tabGroups: currentLayout.tabGroups,
     tabGroupLayout: currentLayout.tabGroupLayout,
     focusedGroupId: currentLayout.focusedGroupId,
-  });
+  }, doc.tabs.map((tab) => tab.id));
 
   return { layout, unattachedBackendSessionIds: [...unattached] };
 }
@@ -634,15 +900,28 @@ function primaryTerminalSessionId(tabLayout: TabPaneLayout): string {
   return "";
 }
 
+/**
+ * The session a kept tab names: its own while a pane shows it, else the one that replaced it in its
+ * pane, else the first pane's. Closing a tab also closes this session, so it is never one that no
+ * pane of the tab shows; a tab without a terminal session names none.
+ */
+function keptTabSessionId(tabSessionId: string, tabLayout: TabPaneLayout, previous: TabPaneLayout | undefined): string {
+  const shown = Object.values(tabLayout.sessionIdsByLeafId).filter(Boolean);
+  if (shown.includes(tabSessionId)) return tabSessionId;
+  const replacedLeaf = Object.entries(previous?.sessionIdsByLeafId ?? {}).find(([, sessionId]) => sessionId === tabSessionId)?.[0];
+  return (replacedLeaf && tabLayout.sessionIdsByLeafId[replacedLeaf]) || shown[0] || "";
+}
+
 function rebuildTab(
   existing: WorkspaceTab | undefined,
   sharedTab: SharedTab,
   tabLayout: TabPaneLayout,
+  previous: TabPaneLayout | undefined,
 ): WorkspaceTab {
   const label = sharedTab.label || existing?.label || sharedTab.id;
   const pinned = sharedTab.pinned ? true : undefined;
   if (existing && isTerminalTab(existing)) {
-    return { ...existing, label, pinned };
+    return { ...existing, label, pinned, sessionId: keptTabSessionId(existing.sessionId, tabLayout, previous) };
   }
   // A remote document that mints this tab still has to name a real session: a tab whose
   // `sessionId` stays empty has no pane the window can attach to.
@@ -662,6 +941,14 @@ function rebuildPaneLayout(
 
   const visit = (node: SharedPane): TabPaneLayout["root"] => {
     if (node.type === "leaf") {
+      // The document holds a redacted address: the window that opened the page keeps its own.
+      const open = previous?.contentsByLeafId?.[node.leafId];
+      const openUrl = open?.kind === "browser" ? open.browser?.url ?? open.url : undefined;
+      if (open && node.paneKind === "browser" && node.url && openUrl && sharedUrl(openUrl) === node.url) {
+        sessionIdsByLeafId[node.leafId] = "";
+        contentsByLeafId[node.leafId] = open;
+        return { type: "leaf", leafId: node.leafId };
+      }
       const restored = restoreLeafContent(node, workspaceRoot);
       if (restored) {
         // A non-terminal leaf owns no backend session: an empty frontend id is the "no PTY"
@@ -785,6 +1072,7 @@ export function decodeSharedLayout(value: unknown): SharedLayout {
       label: tab.label,
       pinned: tab.pinned,
       paneTree,
+      ...decodeTabContent(tab.content),
     }];
   });
   return {
@@ -793,6 +1081,20 @@ export function decodeSharedLayout(value: unknown): SharedLayout {
     revision: revision as number,
     tabs,
   };
+}
+
+function decodeTabContent(value: unknown): { content?: SharedTabContent } {
+  if (value === undefined || value === null) return {};
+  const content = asRecord(value, "tab.content");
+  if (typeof content.paneKind !== "string" || !content.paneKind) invalid("tab.content.paneKind");
+  if (isSharedPaneKind(content.paneKind)) {
+    decodeOptionalText(content.url, "tab.content.url");
+    decodeOptionalText(content.dagRunId, "tab.content.dagRunId");
+    decodeOptionalText(content.hostId, "tab.content.hostId");
+    const fileRelPath = decodeOptionalText(content.fileRelPath, "tab.content.fileRelPath");
+    if (fileRelPath && !isValidSharedFileRelPath(fileRelPath)) invalid("tab.content.fileRelPath");
+  }
+  return { content: content as SharedTabContent };
 }
 
 /** `undefined` for a legacy document; anything present must be a key the host would accept. */
@@ -879,6 +1181,7 @@ export type LayoutSyncTransport = {
 /** The persisted shape of one workspace, as far as layout publishing needs it. */
 export type PersistedLayoutSource = {
   workspaceId: string;
+  repoRoot?: string;
   target?: { kind: string } | null;
   layout: { tabs: ReadonlyArray<PersistedTab>; layoutsByTabId?: LayoutState["layoutsByTabId"] };
   terminalSessions: Record<string, {
@@ -944,10 +1247,13 @@ export async function publishPersistedLayouts(
           expandedLeafId: pane.expandedLeafId ?? null,
         };
       }
-      const tabs = toSharedLayout(
+      const mine = toSharedLayout(
         { tabs: workspace.layout.tabs, layoutsByTabId, activeTabId: null } as unknown as LayoutState,
         sessions,
+        undefined,
+        workspace.repoRoot,
       );
+      const { tabs } = mergeLayouts({ base: [], seen: [], mine, theirs: [] });
       if (tabs.length === 0) return null;
       const result = await transport.put(0, tabs);
       return result.conflict ? null : workspace.workspaceId;
@@ -960,14 +1266,50 @@ const PUBLISH_LAYOUT_CONCURRENCY = 4;
 
 export type LayoutSyncLoopOptions = {
   transport: LayoutSyncTransport;
-  /** Host-local workspaces publish first; a paired client never publishes over revision 0. */
+  /** Host-local workspaces publish first; see `canSeed` for a paired client. */
   isPaired: boolean;
-  /** Reads the current local document (already stripped of view state). */
-  readLocal: () => SharedTab[];
-  /** Applies a remote document to the local layout. */
-  applyRemote: (doc: SharedLayout) => void;
+  /** The sessions the document's owner lists; `null` or a rejection when it cannot say. `asked` are the doubted ones. */
+  ownerSessions?: (asked: ReadonlySet<string>) => Promise<OwnerSessionList | null>;
+  /** Whether a session's end is on record; proof that it is gone, whatever the owner's list says. */
+  hasEnded?: (backendSessionId: string) => boolean;
+  /** Asks whether a session is over that the owner's list cannot judge. */
+  isOver?: (backendSessionId: string) => Promise<boolean>;
+  /** Whether the owner takes its first document from a paired client; `null` while not known yet. */
+  canSeed?: () => boolean | null;
+  /** Whether the owner says which panes wait for a tab. The loop then asks now and again and places them. */
+  placesTabless?: () => boolean;
+  /**
+   * What this window shows, already stripped of view state. A pane the document cannot name yet
+   * carries its local id or none. `null` while the window shows something else.
+   */
+  readLocal: () => SharedTab[] | null;
+  /**
+   * Shows `doc` here; a promise holds polls and puts until it is shown. May answer with what this
+   * window reads back for it; otherwise `readLocal` is asked.
+   */
+  applyRemote: (doc: SharedLayout) => unknown;
+  /** The document accepted this window's publish. */
+  onPublished?: (doc: SharedLayout) => void;
   onError?: (error: unknown) => void;
   debounceMs?: number;
+  /** What an earlier loop for the same document left behind (see `LayoutSyncLoop.memory`). */
+  resume?: LayoutSyncMemory;
+  /** The layout as it was before anyone could edit it here; without it, what `readLocal` answers first. */
+  start?: SharedTab[];
+};
+
+type SentLayout = { revision: number; tabs: string; mine: SharedTab[] };
+
+/** What tells the unsent edits of a layout from the document, kept while nothing syncs it. */
+export type LayoutSyncMemory = {
+  known: SharedLayout | null;
+  seen: SharedTab[] | null;
+  unanswered: SentLayout[];
+  doubted: ReadonlySet<string>;
+  /** The layout when it was last read. */
+  mine: SharedTab[];
+  /** Every session a document or this window named: such a pane is not placed again. */
+  named: ReadonlySet<string>;
 };
 
 export type LayoutSyncLoop = {
@@ -976,15 +1318,576 @@ export type LayoutSyncLoop = {
   stop: () => void;
   /** A local layout change: publish it once the debounce elapses. */
   localChanged: () => void;
+  /** The owner's session list changed: a pane in it may still need a tab. */
+  panesChanged: () => void;
   /** Publishes now; resolves once this publish settled. */
   flush: () => Promise<void>;
   revision: () => number;
+  /** For the next loop of this document, which then takes up the edits this one did not send. */
+  memory: () => LayoutSyncMemory;
+};
+
+/** Which session each leaf of a document names. */
+function leafSessions(tabs: SharedTab[]): string {
+  const sessions: string[] = [];
+  for (const tab of tabs) {
+    if (tab.paneTree) forEachSharedLeaf(tab.paneTree, (leaf) => sessions.push(`${tab.id}\t${leaf.leafId}\t${leaf.backendSessionId}`));
+  }
+  return sessions.sort().join("\n");
+}
+
+/** How long one request holds up the others; the transports give up on a request by then. */
+const ANSWER_WAIT_MS = 15_000;
+
+/** Whether `promise` settled before `ms` passed. */
+export function settledWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), ms);
+    const settled = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    void promise.then(settled, settled);
+  });
+}
+
+/** JSON with sorted keys: the owner writes the same document with its own key order. */
+export function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_key, part: unknown) =>
+    part && typeof part === "object" && !Array.isArray(part)
+      ? Object.fromEntries(Object.entries(part).sort(([a], [b]) => (a < b ? -1 : 1)))
+      : part);
+}
+
+const MAX_UNANSWERED_PUTS = 8;
+
+/** Consecutive conflicts an edit is re-sent over before it waits for the next local change. */
+const MAX_REBASES = 4;
+/** The longest wait before an owner that could not answer is asked again. */
+const MAX_UNDECIDED_RETRY_MS = 30_000;
+/** How long a first document waits for a complete list before it is written from this window's named panes. */
+const INCOMPLETE_LIST_WAIT_MS = 15_000;
+
+/** When an owner that could not say which panes nobody gave a tab is asked again. */
+const PLACEMENT_RETRY_MS = 30_000;
+/** How long such a pane stays without one, so that the desktop that opened it can publish its own. */
+const PLACEMENT_GRACE_MS = 10_000;
+/** Pane changes the owner announces within this time are one question. */
+const PLACEMENT_COALESCE_MS = 200;
+
+function paneLeaves(pane: SharedPane | null): SharedLeaf[] {
+  if (!pane) return [];
+  return pane.type === "leaf" ? [pane] : [...paneLeaves(pane.first), ...paneLeaves(pane.second)];
+}
+
+/** `pane` with each leaf `map` answers; a split that lost a side collapses. */
+function mapPane(pane: SharedPane | null, map: (leaf: SharedLeaf) => SharedLeaf | null): SharedPane | null {
+  if (!pane) return null;
+  if (pane.type === "leaf") return map(pane);
+  const first = mapPane(pane.first, map);
+  const second = mapPane(pane.second, map);
+  if (!first || !second) return first ?? second;
+  return { ...pane, first, second };
+}
+
+/** Puts `leaf` into `target` where `source` has it: beside the same neighbours, as far as they are there. */
+function insertLeaf(target: SharedPane | null, source: SharedPane, leaf: SharedLeaf): SharedPane {
+  if (!target) return leaf;
+  const path: { split: Extract<SharedPane, { type: "split" }>; inFirst: boolean }[] = [];
+  const find = (node: SharedPane): boolean => {
+    if (node.type === "leaf") return node.leafId === leaf.leafId;
+    for (const inFirst of [true, false]) {
+      if (find(inFirst ? node.first : node.second)) {
+        path.push({ split: node, inFirst });
+        return true;
+      }
+    }
+    return false;
+  };
+  find(source);
+  const present = new Set(paneLeaves(target).map((item) => item.leafId));
+  for (const { split, inFirst } of path) {
+    const siblings = new Set(paneLeaves(inFirst ? split.second : split.first).map((item) => item.leafId));
+    const anchor = [...siblings].find((leafId) => present.has(leafId));
+    if (!anchor) continue;
+    const beside = (node: SharedPane): SharedPane => {
+      const leafIds = paneLeaves(node).map((item) => item.leafId);
+      if (!leafIds.includes(anchor)) return node;
+      // The largest part of the target that is all neighbours keeps its shape.
+      if (node.type === "leaf" || leafIds.every((leafId) => siblings.has(leafId))) {
+        return { ...split, first: inFirst ? leaf : node, second: inFirst ? node : leaf };
+      }
+      return { ...node, first: beside(node.first), second: beside(node.second) };
+    };
+    return beside(target);
+  }
+  return { type: "split", direction: path[0]?.split.direction ?? "horizontal", ratio: 0.5, first: target, second: leaf };
+}
+
+/** A session the document's owner lists, as far as its layout documents need it. */
+export type OwnerLayoutSession = {
+  sessionId: string;
+  running: boolean;
+  /** The pane is kept without a process and may get one back. */
+  held: boolean;
+  recoveredFrom?: string | null;
+  inWorktree: boolean;
+  /** Opened for someone, and never named by any document: a complete list of the owner says so. */
+  awaitsTab?: boolean;
+  /** No desktop opened it, so none is about to publish it. Not told by an older owner. */
+  unclaimed?: boolean;
+  /** Runs for a supervisor, not for a person: it gets no tab by itself. */
+  background?: boolean;
+  label?: string | null;
+  agentType?: string | null;
+  providerSession?: AgentProviderSession | null;
+};
+
+/** Rows name the sessions there are. A session they miss is no proof that it ended. */
+export type OwnerSessionList = {
+  rows: readonly OwnerLayoutSession[];
+  complete: boolean;
+  /** The asked sessions whose end the owner recorded: only they are closed. */
+  ended: ReadonlySet<string>;
+  /** The asked sessions the owner has no trace of. They stay in this window and are not asked about again. */
+  lost?: ReadonlySet<string>;
+  /** The asked sessions whose process crashed: their panes stay until a person closes them. */
+  crashed?: ReadonlySet<string>;
 };
 
 /**
- * Keeps one document in step with the local layout. Local changes are published against the
- * last revision seen; every publish and poll updates that revision, and a document this loop
- * itself produced is never re-applied to the layout it came from.
+ * A pane the owner keeps: a failed or interrupted restore still shows its notice and Retry. A
+ * closed or ended pane is not listed at all, and a restored one that no longer runs has ended.
+ */
+export function isHeldPane(continuity: PaneContinuity | null | undefined): boolean {
+  return continuity?.owned === true && continuity.state !== "restored" && continuity.state !== "none";
+}
+
+/** The slug of the managed checkout holding `path`; mirrors the layouts of `worktree_naming.rs`. */
+function managedWorktreeSlug(path: string): string | null {
+  const managed = /(?:^|\/)(?:\.orca-worktrees\/wt-([^/]+)|\.(?:ferryx|orca)-worktrees\/[^/]+\/([^/]+))(?=\/|$)/g;
+  // A managed checkout can hold others; the deepest one is meant.
+  const match = [...path.matchAll(managed)].pop();
+  return match ? match[1] ?? match[2] : null;
+}
+
+/** `path` relative to `parent`: empty for the same directory, `null` when it lies outside. */
+function pathBelow(path: string, parent: string): string | null {
+  if (path === parent) return "";
+  return path.startsWith(`${parent}/`) ? path.slice(parent.length + 1) : null;
+}
+
+type OwnerLayoutRow = Pick<MachineSession, "cwd" | "running" | "continuity"> & {
+  target: Pick<MachineSession["target"], "sessionId">;
+} & Partial<Pick<MachineSession, "worktree" | "title" | "agentType" | "providerSession" | "launchProviderSession">>;
+
+/** The owner's session list as the documents of the worktree `wireKey` see it. */
+export function ownerLayoutSessions(
+  rows: readonly OwnerLayoutRow[],
+  wireKey: string,
+  repoRoot: string,
+  /** Where this worktree is; known from the key alone only for the main checkout. */
+  worktreePath: string | null = wireKey === "main" ? repoRoot : null,
+  /** Every known worktree of the project: a session belongs to the deepest one holding it. */
+  worktreePaths: readonly string[] = [],
+): OwnerLayoutSession[] {
+  const windows = /^([A-Za-z]:|[\\/]{2})/.test(repoRoot);
+  const comparable = (path: string) => (windows ? comparableWindowsPath(path) : path.replace(/\/+$/, ""));
+  const root = comparable(repoRoot);
+  const absolute = (path: string) => {
+    const spelled = comparable(path);
+    // Sessions the owner started itself can name a directory relative to the repository.
+    return /^(\/|[A-Za-z]:)/.test(spelled) || spelled === "" && path !== "" ? spelled
+      : `${root}/${spelled.replace(/^\.(\/|$)/, "")}`.replace(/\/+$/, "");
+  };
+  const here = worktreePath === null ? null : absolute(worktreePath);
+  const others = worktreePaths.map(absolute).filter((path) => here !== null && pathBelow(path, here));
+  const keySlug = (slug: string) => (windows ? `wt:${slug}`.toLowerCase() === wireKey.toLowerCase() : `wt:${slug}` === wireKey);
+  const placed = (cwd: string): boolean => {
+    const path = absolute(cwd);
+    const inside = here === null ? null : pathBelow(path, here);
+    // Only what lies below this worktree can be another one: its own path may be a managed one.
+    if (inside !== null) return !managedWorktreeSlug(inside) && !others.some((other) => pathBelow(path, other) !== null);
+    const slug = managedWorktreeSlug(pathBelow(path, root) ?? "");
+    return slug !== null && keySlug(slug);
+  };
+  const ownSlug = here === null ? null : managedWorktreeSlug(here);
+  const managed = (slug: string) => keySlug(slug) || (ownSlug !== null && (windows ? slug.toLowerCase() : slug) === ownSlug);
+  return rows.map((row) => ({
+    sessionId: row.target.sessionId,
+    running: row.running,
+    held: isHeldPane(row.continuity),
+    recoveredFrom: row.continuity?.recoveredFrom,
+    inWorktree: row.worktree ? managed(row.worktree.slug) : placed(row.cwd),
+    background: row.continuity?.background,
+    label: row.title,
+    agentType: row.agentType,
+    providerSession: row.providerSession ?? row.launchProviderSession,
+  }));
+}
+
+const OWNER_PANE_PREFIX = "pane:owner-";
+
+/** A pane written for a session no window had placed: it gives way to the pane that shows it. */
+const isOwnerPlaced = (leaf: SharedLeaf) => leaf.leafId.startsWith(OWNER_PANE_PREFIX);
+
+/** A leaf id is unique within its tab only. */
+const paneKey = (tabId: string, leafId: string) => `${tabId}\u0000${leafId}`;
+
+function leavesByKey(tabs: readonly SharedTab[]): Map<string, SharedLeaf> {
+  return new Map(tabs.flatMap((tab) => paneLeaves(tab.paneTree).map((leaf) => [paneKey(tab.id, leaf.leafId), leaf] as const)));
+}
+
+const same = (left: unknown, right: unknown) => canonicalJson(left) === canonicalJson(right);
+
+/** A tab only this window can show (Mail, a remote browser, a file outside the workspace). */
+const isWindowOnly = (tab: SharedTab) => !tab.paneTree && !tab.content && tab.kind !== "terminal";
+
+/** Whether the owner still has a pane's session. `unknown` neither publishes the pane nor closes it. */
+type Existence = "live" | "gone" | "unknown";
+
+export type LayoutMergeInput = {
+  /** The document this window's edits started from; `null` when it has seen none. */
+  base: SharedTab[] | null;
+  /** `base` stands for the layout this window started with (see `startBaseline`), not for a document. */
+  isStart?: boolean;
+  /** What this window read back when it showed `base`: its edits are what differs from this. */
+  seen: SharedTab[] | null;
+  mine: SharedTab[];
+  /** What this window sent since `base` without an answer: `theirs` may hold any of it. */
+  offered?: SharedTab[];
+  /** The document the edits go onto. */
+  theirs: SharedTab[];
+  /** Whether a backend id means nothing outside this machine. */
+  isLocalId?: (backendSessionId: string) => boolean;
+  /** Asked about a pane that only this window has. */
+  confirm?: (key: string, backendSessionId: string) => Existence;
+  /** The id a session replaced by the owner has now. */
+  currentId?: (backendSessionId: string) => string;
+  /** The panes this window started with under another session than `theirs`, or none (see `startBaseline`). */
+  contested?: ReadonlyMap<string, SharedLeaf>;
+  /** Asked about the session `theirs` has in a contested pane that was replaced or closed here. */
+  isOver?: (backendSessionId: string) => boolean;
+};
+
+export type MergedLayout = {
+  /** The document: what `theirs` holds, plus this window's edits that it can name. */
+  tabs: SharedTab[];
+  /** The same with the panes only this window can show or name for now. */
+  view: SharedTab[];
+  /** Panes held back until they have an id valid on the owner. */
+  unnamed: ReadonlySet<string>;
+  /** Panes held back only because the owner could not say whether they still exist. */
+  unconfirmed: ReadonlySet<string>;
+};
+
+/**
+ * Puts this window's edits (`seen` to `mine`) onto `theirs`. Every leaf of the document comes either
+ * from `theirs` or from a pane here that has an id valid on the owner, and a session gets one leaf.
+ * What either side closed stays closed, what either side added stays, and a pane the document cannot
+ * name yet stays in the view only, so it neither blocks the others nor gets lost.
+ *
+ * In a contested pane an edit made here wins only over a session that is over. Otherwise another
+ * desktop may have opened that one: it keeps the pane, and a session opened here gets its own tab.
+ */
+export function mergeLayouts({
+  base, isStart = false, seen, mine, offered = [], theirs, isLocalId = () => false, confirm = () => "live",
+  currentId = (id) => id, contested = new Map(), isOver = () => false,
+}: LayoutMergeInput): MergedLayout {
+  const baseTabs = new Map((base ?? []).map((tab) => [tab.id, tab]));
+  const seenTabs = new Map((seen ?? mine).map((tab) => [tab.id, tab]));
+  const mineTabs = new Map(mine.map((tab) => [tab.id, tab]));
+  const theirTabs = new Map(theirs.map((tab) => [tab.id, tab]));
+  const baseLeaves = leavesByKey(base ?? []);
+  const seenLeaves = leavesByKey(seen ?? mine);
+  const mineLeaves = leavesByKey(mine);
+  const hadLeaves = new Map([...leavesByKey(offered), ...seenLeaves]);
+  const hadTabs = new Set([...offered.map((tab) => tab.id), ...seenTabs.keys()]);
+  const theirLeaves = leavesByKey(theirs);
+
+  // The owner renames a leaf in place when it restarts the pane's session.
+  const renamed = new Map<string, string>();
+  for (const [key, leaf] of baseLeaves) {
+    const now = theirLeaves.get(key)?.backendSessionId;
+    if (leaf.backendSessionId && now && now !== leaf.backendSessionId) renamed.set(leaf.backendSessionId, now);
+  }
+  const current = (id: string) => currentId(renamed.get(id) ?? id);
+  const nameless = (leaf: SharedLeaf) => !leaf.paneKind
+    && (!leaf.backendSessionId || isStandbyBackendSessionId(leaf.backendSessionId) || isLocalId(leaf.backendSessionId));
+  /** The session a leaf shows, as the owner knows it; empty for a leaf that has none. */
+  const sessionOf = (leaf: SharedLeaf) => (leaf.paneKind || nameless(leaf) ? "" : current(leaf.backendSessionId));
+  const sessionsOf = (leaves: Iterable<SharedLeaf>) => new Set([...leaves].map(sessionOf).filter(Boolean));
+  const baseSessions = sessionsOf(baseLeaves.values());
+  const mineSessions = sessionsOf(mineLeaves.values());
+  const theirSessions = sessionsOf(theirLeaves.values());
+
+  // A pane can move to another tab, so a close is judged by its session as well as by its place.
+  const closedSessions = new Set([...hadLeaves]
+    .filter(([key]) => !mineLeaves.has(key))
+    .map(([, leaf]) => sessionOf(leaf))
+    .filter((session) => session && !mineSessions.has(session)));
+  /** The session a leaf shows in whatever form it is named; empty when this window cannot tell. */
+  const identityOf = (leaf: SharedLeaf) => {
+    const backendSessionId = canonicalSessionId(current(leaf.backendSessionId));
+    return nameless({ ...leaf, backendSessionId }) ? "" : backendSessionId;
+  };
+  const mineIdentities = new Set([...mineLeaves.values()].map(identityOf));
+  /** The contested panes where this window's edit applies, and those whose session here needs another place. */
+  const won = new Set<string>();
+  const displaced: [key: string, leaf: SharedLeaf][] = [];
+  for (const [key, start] of contested) {
+    const their = theirLeaves.get(key);
+    if (!their) continue;
+    const own = mineLeaves.get(key);
+    const before = identityOf(start);
+    const now = own ? identityOf(own) : "";
+    // Untouched, without a session, or moved to another place.
+    if (own ? !now || now === before : before && mineIdentities.has(before)) continue;
+    // The session it started with, restored under a new id, or the one it was attached to here.
+    const isSame = [before, now].some((id) => id && id === identityOf(their));
+    if (isSame || (isOver(sessionOf(their)) && !(own && confirm(key, sessionOf(own)) === "gone"))) won.add(key);
+    else if (own) displaced.push([key, own]);
+  }
+  const closedHere = (key: string, leaf: SharedLeaf) =>
+    ((contested.has(key) ? won : hadLeaves).has(key) && !mineLeaves.has(key)) || closedSessions.has(sessionOf(leaf));
+
+  /** This window's leaf where it says more than the document's: a change here, or a missing id. */
+  const pick = (key: string, their: SharedLeaf): SharedLeaf => {
+    const own = mineLeaves.get(key);
+    if (!own || nameless(own)) return their;
+    if (won.has(key)) return own;
+    const before = seenLeaves.get(key);
+    const changed = before !== undefined && !same(own, before) && same(their, baseLeaves.get(key));
+    return changed || nameless(their) ? own : their;
+  };
+  const staying = new Map([...theirLeaves]
+    .filter(([key, leaf]) => !closedHere(key, leaf))
+    .map(([key, leaf]) => [key, pick(key, leaf)] as const));
+  /** Sessions that a leaf a window placed shows. */
+  const placedByWindow = sessionsOf([...staying.values()].filter((leaf) => !isOwnerPlaced(leaf)));
+
+  const added = new Set<string>();
+  const held = new Set<string>();
+  const unconfirmed = new Set<string>();
+  for (const [key, leaf] of mineLeaves) {
+    const known = baseLeaves.get(key);
+    // Gone from the document while this pane kept its session: another window closed or moved it.
+    if (theirLeaves.has(key) || (known && (nameless(leaf) || sessionOf(leaf) === sessionOf(known)))) continue;
+    if (nameless(leaf)) held.add(key);
+    else if (leaf.paneKind) added.add(key);
+    else {
+      const session = sessionOf(leaf);
+      if (placedByWindow.has(session) || (baseSessions.has(session) && !theirSessions.has(session))) continue;
+      const existence = theirSessions.has(session) ? "live" : confirm(key, session);
+      if (existence === "live") {
+        added.add(key);
+        if (!isOwnerPlaced(leaf)) placedByWindow.add(session);
+      }
+      if (existence === "unknown") {
+        held.add(key);
+        unconfirmed.add(key);
+      }
+    }
+  }
+  const openedHere: { tab: SharedTab; existence: Existence }[] = [];
+  for (const [key, leaf] of displaced) {
+    const session = sessionOf(leaf);
+    if (theirSessions.has(session) || placedByWindow.has(session)) continue;
+    const own = mine.find((tab) => paneLeaves(tab.paneTree).some((item) => paneKey(tab.id, item.leafId) === key));
+    const tab = ownerTab(session, own?.label ?? "", leaf);
+    const existence = confirm(paneKey(tab.id, `${OWNER_PANE_PREFIX}${session}`), session);
+    if (existence === "gone") continue;
+    placedByWindow.add(session);
+    openedHere.push({ tab, existence });
+  }
+  const placed = new Set<string>();
+  const taken = new Set<string>();
+  const place = (key: string): SharedLeaf | null => {
+    const leaf = staying.get(key) ?? (added.has(key) ? mineLeaves.get(key) : undefined);
+    if (!leaf || placed.has(key)) return null;
+    const session = sessionOf(leaf);
+    if (session && (taken.has(session) || (isOwnerPlaced(leaf) && placedByWindow.has(session)))) return null;
+    placed.add(key);
+    if (session) taken.add(session);
+    return session && added.has(key) ? { ...leaf, backendSessionId: session } : leaf;
+  };
+  /** The leaves of `trees` in one tree: shaped as the first, the others' own leaves beside their neighbours. */
+  const placeTrees = (tabId: string, trees: (SharedPane | null | undefined)[]): SharedPane | null => {
+    const [shape, ...rest] = trees.filter((tree): tree is SharedPane => Boolean(tree));
+    let result = mapPane(shape ?? null, (leaf) => place(paneKey(tabId, leaf.leafId)));
+    for (const tree of rest) {
+      for (const leaf of paneLeaves(tree)) {
+        const kept = place(paneKey(tabId, leaf.leafId));
+        if (kept) result = insertLeaf(result, tree, kept);
+      }
+    }
+    return result;
+  };
+
+  // Order is edited like the rest: a tab moved here goes to its new neighbours, one moved on both
+  // sides stays where the document has it.
+  const mineOrder = tabIdsOf(mine);
+  const theirMoves = base ? movedIds(tabIdsOf(base), tabIdsOf(theirs)) : new Set<string>();
+  const moved = new Set([...(seen ? movedIds(tabIdsOf(seen), mineOrder) : [])]
+    .filter((id) => theirTabs.has(id) && !theirMoves.has(id)));
+
+  const fromTheirs = theirs.flatMap((their): SharedTab[] => {
+    const own = mineTabs.get(their.id);
+    const before = seenTabs.get(their.id);
+    const known = baseTabs.get(their.id);
+    // A field only this window changed applies; one both changed is taken as the document has it.
+    const mineOf = <Key extends keyof SharedTab>(field: Key): SharedTab[Key] =>
+      own && before && known && !same(own[field], before[field]) && same(their[field], known[field]) ? own[field] : their[field];
+    const tab = { ...their, label: mineOf("label"), pinned: mineOf("pinned") };
+    if (!their.paneTree) {
+      if (hadTabs.has(their.id) && !own) return [];
+      const content = mineOf("content") ?? their.content;
+      return [content ? { ...tab, content } : tab];
+    }
+    const paneTree = placeTrees(their.id, [mineOf("paneTree"), their.paneTree, own?.paneTree]);
+    return paneTree ? [{ ...tab, paneTree }] : [];
+  });
+  const tabs = fromTheirs.filter((tab) => !moved.has(tab.id));
+  // A tab the other side moved is no sign of where its old neighbours are now.
+  const insertTab = (target: SharedTab[], index: number, tab: SharedTab) => {
+    target.splice(slotFor(tabIdsOf(target), mineOrder, index, theirMoves), 0, tab);
+  };
+  mine.forEach((own, index) => {
+    if (theirTabs.has(own.id)) {
+      const tab = moved.has(own.id) && fromTheirs.find((candidate) => candidate.id === own.id);
+      if (tab) insertTab(tabs, index, tab);
+    } else if (own.paneTree) {
+      const paneTree = placeTrees(own.id, [own.paneTree]);
+      if (paneTree) insertTab(tabs, index, { ...own, paneTree });
+    } else if (((base && !isStart) || own.kind !== "terminal") && !baseTabs.has(own.id) && !isWindowOnly(own)) {
+      insertTab(tabs, index, own);
+    }
+  });
+
+  tabs.push(...openedHere.flatMap(({ tab, existence }) => (existence === "live" ? [tab] : [])));
+
+  const view = tabs.map((tab) => ({
+    ...tab,
+    paneTree: mapPane(tab.paneTree, (leaf) => {
+      const key = paneKey(tab.id, leaf.leafId);
+      const own = mineLeaves.get(key);
+      // The pane here is between ids. It is still the one the document names while that did not change.
+      return own && nameless(own) && same(leaf, baseLeaves.get(key)) ? own : leaf;
+    }),
+  }));
+  mine.forEach((own, index) => {
+    const at = view.findIndex((tab) => tab.id === own.id);
+    if (!own.paneTree) {
+      if (at < 0 && isWindowOnly(own) && !baseTabs.has(own.id)) insertTab(view, index, own);
+      return;
+    }
+    const kept = mapPane(own.paneTree, (leaf) => (held.has(paneKey(own.id, leaf.leafId)) ? leaf : null));
+    if (!kept) return;
+    if (at < 0) {
+      insertTab(view, index, { ...own, paneTree: kept });
+      return;
+    }
+    let paneTree = view[at].paneTree;
+    for (const leaf of paneLeaves(kept)) paneTree = insertLeaf(paneTree, own.paneTree, leaf);
+    view[at] = { ...view[at], paneTree };
+  });
+  for (const { tab, existence } of openedHere) {
+    if (existence === "live") continue;
+    view.push(tab);
+    for (const leaf of paneLeaves(tab.paneTree)) unconfirmed.add(paneKey(tab.id, leaf.leafId));
+  }
+  return { tabs, view, unconfirmed, unnamed: new Set([...held].filter((key) => !unconfirmed.has(key))) };
+}
+
+/**
+ * What this window's next edits are measured against, once it shows `merged`, which is `theirs` with
+ * its unsent edits. A tab it did not edit is taken as it reads back here, so whatever the window
+ * cannot show or reads differently is never mistaken for an edit; an edited one as `theirs` has it.
+ * The order likewise: as it reads back here, unless it holds a move `theirs` does not have.
+ */
+function editBaseline(theirs: SharedTab[], merged: SharedTab[], shown: SharedTab[]): SharedTab[] {
+  const mergedTabs = new Map(merged.map((tab) => [tab.id, tab]));
+  const shownTabs = new Map(shown.map((tab) => [tab.id, tab]));
+  const tabs = theirs.flatMap((their) => (same(mergedTabs.get(their.id), their) ? shownTabs.get(their.id) ?? [] : [their]));
+  if (movedIds(tabIdsOf(theirs), tabIdsOf(merged)).size > 0) return tabs;
+  const byId = new Map(tabs.map((tab) => [tab.id, tab]));
+  return inSequence(tabIdsOf(tabs), tabIdsOf(shown).filter((id) => byId.has(id))).flatMap((id) => byId.get(id) ?? []);
+}
+
+/**
+ * What the edits of a window that has seen no document yet are measured against: the layout it
+ * started with, as far as `theirs` still says the same. A pane that shows another session there was
+ * is `contested`, as is one that started without a session. What `theirs` lacks is left out of
+ * `base`: the layout may be old, so that is no sign that another window closed it.
+ */
+function startBaseline(start: SharedTab[], theirs: SharedTab[]): Pick<LayoutMergeInput, "contested"> & { base: SharedTab[]; seen: SharedTab[] } {
+  const theirTabs = new Set(tabIdsOf(theirs));
+  const theirLeaves = leavesByKey(theirs);
+  const cut = (tabs: SharedTab[], map: (leaf: SharedLeaf, their: SharedLeaf | undefined) => SharedLeaf | null) =>
+    tabs.map((tab) => ({
+      ...tab, paneTree: mapPane(tab.paneTree, (leaf) => map(leaf, theirLeaves.get(paneKey(tab.id, leaf.leafId)))),
+    }));
+  const isSame = (leaf: SharedLeaf, their: SharedLeaf) =>
+    canonicalSessionId(leaf.backendSessionId) === canonicalSessionId(their.backendSessionId);
+  const isReplaced = (leaf: SharedLeaf, their: SharedLeaf) =>
+    !leaf.paneKind && Boolean(their.backendSessionId) && !isSame(leaf, their);
+  return {
+    contested: new Map([...leavesByKey(start)].filter(([key, leaf]) => {
+      const their = theirLeaves.get(key);
+      return their !== undefined && isReplaced(leaf, their);
+    })),
+    // The same session can carry another description, which is no other pane.
+    base: cut(start.filter((tab) => theirTabs.has(tab.id)), (leaf, their) =>
+      (!their || isReplaced(leaf, their) ? null : isSame(leaf, their) && !leaf.paneKind ? their : leaf)),
+    seen: cut(start, (leaf, their) => (their && isReplaced(leaf, their) ? null : leaf)),
+  };
+}
+
+/**
+ * `tabs` without what `last` held and `now` lacks. A parked layout can lose a pane without anyone
+ * closing it, so only what was already gone while the layout was shown counts as closed here.
+ */
+export function withoutLost(tabs: SharedTab[], last: SharedTab[], now: SharedTab[]): SharedTab[] {
+  const lastTabs = new Set(last.map((tab) => tab.id));
+  const nowTabs = new Set(now.map((tab) => tab.id));
+  const lastLeaves = leavesByKey(last);
+  const nowLeaves = leavesByKey(now);
+  return tabs.flatMap((tab) => {
+    if (!tab.paneTree) return lastTabs.has(tab.id) && !nowTabs.has(tab.id) ? [] : [tab];
+    const paneTree = mapPane(tab.paneTree, (leaf) => {
+      const key = paneKey(tab.id, leaf.leafId);
+      return lastLeaves.has(key) && !nowLeaves.has(key) ? null : leaf;
+    });
+    return paneTree ? [{ ...tab, paneTree }] : [];
+  });
+}
+
+/** The tab for a session that has no place. Its ids come from the session, so two windows writing at once name the same tab. */
+function ownerTab(session: string, label: string, leaf: Partial<SharedLeaf>): SharedTab {
+  return {
+    id: `tab:owner-${session}`,
+    kind: "terminal",
+    label: label || "Terminal",
+    pinned: false,
+    paneTree: { ...leaf, type: "leaf", leafId: `${OWNER_PANE_PREFIX}${session}`, backendSessionId: session },
+  };
+}
+
+/** Adds the running panes of the worktree that `tabs` does not name, each in a tab of its own. */
+export function withUnplacedSessions(tabs: SharedTab[], named: SharedTab[], owner: OwnerSessionList): SharedTab[] {
+  const sessions = new Set([...leavesByKey(named).values()].map((leaf) => leaf.backendSessionId));
+  const missing = owner.rows.filter((row) => row.inWorktree && !row.background && (row.running || row.held)
+    && !named.some((tab) => tab.id === `tab:owner-${row.sessionId}`)
+    && !sessions.has(row.sessionId) && !(row.recoveredFrom && sessions.has(row.recoveredFrom)));
+  return [...tabs, ...missing.map((row) => ownerTab(row.sessionId, row.label ?? "",
+    sharedAgentIdentity({ id: row.sessionId, backendSessionId: row.sessionId, ...row })))];
+}
+
+/**
+ * Keeps one document in step with the local layout. Local changes are published against the last
+ * revision seen, and every document, whether it came from a poll or answers a put, takes one path:
+ * this window's unsent edits are put onto it, then it is recorded and shown. Polls and puts take
+ * turns on that path, so neither ever judges a layout the other is still changing.
  *
  * A failed poll or publish is reported and the loop keeps going: a transient host or transport
  * failure must not silently stop syncing for the rest of the session.
@@ -992,35 +1895,72 @@ export type LayoutSyncLoop = {
 export function createLayoutSyncLoop({
   transport,
   isPaired,
+  ownerSessions,
+  hasEnded = () => false,
+  isOver: askIsOver = async () => false,
+  canSeed,
+  placesTabless,
   readLocal,
   applyRemote,
+  onPublished,
   onError,
   debounceMs = 300,
+  resume,
+  start: startedWith,
 }: LayoutSyncLoopOptions): LayoutSyncLoop {
-  let revision = 0;
-  let discovered = false;
+  // The document last read from or accepted by the owner; `null` until it answered once.
+  let known: SharedLayout | null = null;
+  // What this window read back when it showed that document (see `editBaseline`); before the first
+  // one, the layout it started with.
+  let seen: SharedTab[] | null = null;
+  // Panes kept out of the document until the owner lists them.
+  let doubted: ReadonlySet<string> = new Set();
+  // A read document still being merged and shown.
+  let adopting: Promise<unknown> | null = null;
+  let publishing: Promise<void> | null = null;
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
-  let publishing: Promise<void> | null = null;
   // A local change that still has to be published.
   let pending = false;
-  let publishedRevision: number | null = null;
-  // Tabs of the document the daemon last handed us or that we last sent it. Publishing the
-  // very same document again would only bump the revision and wake every other window.
-  let knownTabs: string | null = null;
+  let rebases = 0;
+  // Attempts in a row before the owner said whether it takes a first document.
+  let undecided = 0;
+  // Questions about panes wait on a timer of their own, which no local edit shortens. While it runs,
+  // only a session that was not asked about yet is asked about.
+  let questionTimer: ReturnType<typeof setTimeout> | null = null;
+  let questionRounds = 0;
+  let askedAbout: ReadonlySet<string> = new Set();
+  const lost = new Set<string>();
+  const named = new Set<string>(resume?.named);
+  // When each pane still without a tab was first listed.
+  let tablessSince = new Map<string, number>();
+  let hasRead = false;
+  let placementTimer: ReturnType<typeof setTimeout> | null = null;
+  let placementAt = 0;
+  // The owner could not be read for a while, so an announcement may have been missed.
+  let missedPanes = false;
+  let placementDue = false;
+  // When an incomplete list first held back the first document.
+  let incompleteSince: number | null = null;
+  // Puts not answered since the last recorded document: the owner may have saved any of them.
+  let unanswered: SentLayout[] = [];
+  let lastMine: SharedTab[] = resume?.mine ?? [];
+  const savedUnanswered = (doc: SharedLayout) =>
+    unanswered.find((sent) => sent.revision === doc.revision && sent.tabs === canonicalJson(doc.tabs));
   // A pending back-off after an empty poll. Its timer is separate from the publish debounce so a
   // local change can never cancel the pause and strand the poll loop.
   let paused: (() => void) | null = null;
 
   // A host that is down would otherwise report the same failure every second.
-  let failing = false;
-  function fail(error: unknown) {
-    if (failing) return;
-    failing = true;
+  // The session list fails on its own: a document that still arrives does not end that run.
+  const failing = new Set<"document" | "sessions">();
+  function fail(error: unknown, source: "document" | "sessions" = "document") {
+    if (failing.has(source)) return;
+    failing.add(source);
     onError?.(error);
   }
-  function healthy() {
-    failing = false;
+  function healthy(source: "document" | "sessions" = "document") {
+    failing.delete(source);
   }
 
   function clearTimer() {
@@ -1029,108 +1969,502 @@ export function createLayoutSyncLoop({
     timer = null;
   }
 
+  function remembered(tabs: SharedTab[]) {
+    for (const leaf of leavesByKey(tabs).values()) if (leaf.backendSessionId) named.add(leaf.backendSessionId);
+  }
+
   function record(doc: SharedLayout) {
-    revision = doc.revision;
-    discovered = true;
-    knownTabs = JSON.stringify(doc.tabs);
+    known = doc;
+    remembered(doc.tabs);
+    unanswered = [];
+    if (doc.revision > 0) incompleteSince = null;
+  }
+
+  /** This window's own earlier write: what it showed then is what its edits since differ from. */
+  function recordOwn(doc: SharedLayout, sent: { mine: SharedTab[] }) {
+    record(doc);
+    seen = editBaseline(doc.tabs, doc.tabs, sent.mine);
+    pending = true;
   }
 
   /** `null` when the local layout could not be read: publishing then would blank the document. */
   function localDocument(): SharedTab[] | null {
     try {
-      return readLocal();
+      const tabs = readLocal();
+      if (tabs) {
+        lastMine = tabs;
+        remembered(tabs);
+      }
+      return tabs;
     } catch (error) {
       fail(error);
       return null;
     }
   }
 
+  const resumed = resume ? localDocument() : null;
+  if (resume && resumed) {
+    known = resume.known;
+    seen = resume.seen && withoutLost(resume.seen, resume.mine, resumed);
+    unanswered = resume.unanswered.map((sent) => ({ ...sent, mine: withoutLost(sent.mine, resume.mine, resumed) }));
+    doubted = resume.doubted;
+    pending = true;
+  } else if (!resume) {
+    seen = startedWith ?? localDocument();
+  }
+  // The document may have changed in any way since, so the first read asks for whatever it is.
+  let unread = true;
+
+  type Rebased = {
+    merged: MergedLayout;
+    mine: SharedTab[];
+    owner: OwnerSessionList | null;
+    confirm: (key: string, backendSessionId: string) => Existence;
+  };
+
+  const isLocalId = isPaired ? isPairedProxySessionId : undefined;
+
+  /**
+   * This window's edits since `base` on top of `theirs`. With `check`, a pane only this window has is
+   * published only once the owner lists it: another window may have closed it in a document this one
+   * never saw. With `later` such a pane stays in the view and the owner is asked by the next
+   * publish instead. With `fromStart` this window has seen no document yet, so its edits are those
+   * since it started, and `base` is not used. With `seed`, the panes of the worktree that no window placed are added. With
+   * `place` the owner is asked for panes that wait for a tab even when no other question is open.
+   */
+  async function rebase(
+    theirs: SharedTab[], base: SharedTab[] | null,
+    { check, seed, place = false, later = false, fromStart = false }:
+      { check: boolean; seed: boolean; place?: boolean; later?: boolean; fromStart?: boolean },
+  ): Promise<Rebased | null> {
+    const before = localDocument();
+    if (before === null) return null;
+    const isStart = fromStart && seen !== null;
+    const since = fromStart && seen ? startBaseline(seen, theirs) : { base, seen };
+    const questioned = new Set<string>();
+    // As doubted when asked: the answer still judges these panes after the document was sent.
+    const doubts = doubted;
+    const doubtful = (key: string) => check || doubts.has(key);
+    const presume = (key: string, session: string): Existence => {
+      if (!doubtful(key)) return "live";
+      if (hasEnded(session)) return "gone";
+      // Without a list the owner itself drops what it closed.
+      if (!ownerSessions) return "live";
+      if (!lost.has(session)) questioned.add(session);
+      return "unknown";
+    };
+    const offered = unanswered.flatMap((sent) => sent.mine);
+    // Which side a contested pane belongs to is asked before the document is shown.
+    const contenders = new Set<string>();
+    const presumeOver = (session: string) => {
+      if (hasEnded(session)) return true;
+      contenders.add(session);
+      if (ownerSessions) questioned.add(session);
+      return false;
+    };
+    const presumed = mergeLayouts({
+      ...since, isStart, mine: before, offered, theirs, isLocalId, confirm: presume, isOver: presumeOver,
+    });
+    const due = questionTimer === null;
+    const asked = new Set([...questioned].filter((session) => due || !askedAbout.has(session)));
+    if (!ownerSessions || (later && contenders.size === 0) || (asked.size === 0 && !seed && !place)) return { merged: presumed, mine: before, owner: null, confirm: presume };
+    askedAbout = new Set([...(due ? [] : askedAbout), ...asked]);
+
+    const answer: { owner: OwnerSessionList | null } = { owner: null };
+    const listing = ownerSessions(asked).then((list) => {
+      healthy("sessions");
+      answer.owner = list;
+    }, (error: unknown) => fail(error, "sessions"));
+    const over = new Set<string>();
+    const judging = Promise.all([...contenders].map(async (session) => {
+      if (await askIsOver(session).catch(() => false)) over.add(session);
+    }));
+    await settledWithin(Promise.all([listing, judging]), ANSWER_WAIT_MS);
+    const { owner } = answer;
+    const mine = localDocument();
+    if (mine === null) return null;
+    const live = new Map<string, string>();
+    for (const row of owner?.rows ?? []) {
+      if (!row.running && !row.held) continue;
+      live.set(row.sessionId, row.sessionId);
+      if (row.recoveredFrom) live.set(row.recoveredFrom, row.sessionId);
+    }
+    for (const session of owner?.lost ?? []) lost.add(session);
+    for (const session of live.keys()) lost.delete(session);
+    // The list can only judge panes that were here when it was asked for.
+    const listedFor = leavesByKey(before);
+    const currentId = (id: string) => live.get(id) ?? id;
+    const judged = new Set([...listedFor.values()].map((leaf) => currentId(leaf.backendSessionId)));
+    const confirm = (key: string, session: string): Existence => {
+      if (!doubtful(key) || live.has(session)) return "live";
+      if (hasEnded(session)) return "gone";
+      // A pane opened since is new; one that only got its id since is asked about again.
+      if (!judged.has(session)) return listedFor.has(key) ? "unknown" : "live";
+      return owner?.ended.has(session) ? "gone" : "unknown";
+    };
+    const isOver = (session: string) => !live.has(session) && (hasEnded(session) || over.has(session)
+      || [owner?.ended, owner?.crashed, owner?.lost].some((sessions) => sessions?.has(session)));
+    const merged = mergeLayouts({ ...since, isStart, mine, offered, theirs, isLocalId, confirm, currentId, isOver });
+    const placeable = owner && tabless(owner, merged.tabs, mine);
+    // A first document adds every pane, but one that a tab may be about to name, here or on another desktop, waits for it.
+    const unplaced = seed && owner?.complete && placesTabless?.() === true
+      ? { ...owner, rows: owner.rows.filter((row) => !tablessSince.has(row.sessionId) || placeable?.rows.includes(row)) }
+      : seed && owner?.complete ? owner : placeable;
+    if (unplaced) {
+      const tabs = withUnplacedSessions(merged.tabs, merged.tabs, unplaced);
+      return { merged: { ...merged, tabs, view: withUnplacedSessions(merged.view, merged.tabs, unplaced) }, mine, owner, confirm };
+    }
+    return { merged, mine, owner, confirm };
+  }
+
+  /**
+   * The listed panes that no desktop opened, or that waited long enough for the one that did. Nothing about them is
+   * kept: the owner says which pane no document ever named, so a restart forgets none and a closed
+   * tab never returns.
+   */
+  function tabless(owner: OwnerSessionList, tabs: SharedTab[], mine: SharedTab[]): OwnerSessionList | null {
+    const now = Date.now();
+    // A pane here that still waits for its id, as after a start, can be any of the listed ones.
+    const isNaming = [...leavesByKey(mine).values()].some((leaf) => leaf.backendSessionId && isLocalId?.(leaf.backendSessionId));
+    const shown = new Set([...leavesByKey(tabs).values()].map((leaf) => leaf.backendSessionId));
+    const waiting = owner.rows.filter((row) => row.awaitsTab && row.running && row.inWorktree
+      && [row.sessionId, row.recoveredFrom].every((id) => !id || (!named.has(id) && !shown.has(id))));
+    tablessSince = new Map(waiting.map((row) => [row.sessionId, tablessSince.get(row.sessionId) ?? now]));
+    const waited = (row: OwnerLayoutSession) => now - (tablessSince.get(row.sessionId) ?? now);
+    const rows = waiting.filter((row) => (row.unclaimed && !isNaming) || waited(row) >= PLACEMENT_GRACE_MS);
+    if (waiting.length > rows.length) {
+      placeLater(Math.min(...waiting.filter((row) => !rows.includes(row)).map((row) => PLACEMENT_GRACE_MS - waited(row))));
+    }
+    return rows.length > 0 ? { ...owner, rows } : null;
+  }
+
+  /**
+   * Shows what `merged` made of the recorded `doc` (always, for a document from elsewhere). Answers
+   * whether it holds edits that `doc` does not.
+   */
+  async function show(
+    doc: SharedLayout, merged: MergedLayout, mine: SharedTab[], { check = false } = {},
+  ): Promise<boolean> {
+    doubt(merged, check);
+    let shown = mine;
+    if (check || !same(merged.view, mine)) {
+      try {
+        const answer: unknown = await applyRemote({ ...doc, tabs: merged.view });
+        shown = Array.isArray(answer) ? answer as SharedTab[] : localDocument() ?? merged.view;
+      } catch (error) {
+        // A rejection here would end the poll loop and this window would never sync again.
+        onError?.(error);
+        shown = localDocument() ?? mine;
+      }
+    }
+    lastMine = shown;
+    seen = editBaseline(doc.tabs, merged.tabs, shown);
+    if (isQuestioned(merged)) askLater();
+    else stopAsking();
+    return !same(merged.tabs, doc.tabs);
+  }
+
+  /** Remembers which panes of `merged` are not proven. One judged without an id is judged again once it has one. */
+  function doubt(merged: MergedLayout, check: boolean) {
+    doubted = new Set([...merged.unconfirmed, ...[...merged.unnamed].filter((key) => check || doubted.has(key))]);
+  }
+
+  /** Whether `merged` holds a pane that another question about it can still settle. */
+  function isQuestioned(merged: MergedLayout): boolean {
+    if (merged.unconfirmed.size === 0) return false;
+    const leaves = leavesByKey(merged.view);
+    return [...merged.unconfirmed].some((key) => !lost.has(leaves.get(key)?.backendSessionId ?? ""));
+  }
+
+  /** Every entry is for the current base, of which the owner saves at most one. */
+  function remember(sent: SentLayout): void {
+    if (unanswered.some((other) => other.revision === sent.revision && other.tabs === sent.tabs)) return;
+    unanswered.push(sent);
+    // Any may be it, so the bound keeps the first sends (made as the owner went away) and the
+    // latest (made as it came back).
+    if (unanswered.length > MAX_UNANSWERED_PUTS) unanswered.splice(MAX_UNANSWERED_PUTS / 2, 1);
+  }
+
   async function publishNow(): Promise<void> {
+    // Publishing before then would put the old layout back over that document.
+    if (adopting) await adopting;
     if (stopped) return;
-    // A paired client has nothing to publish over: the host owns the first document.
-    if (isPaired && revision === 0) return;
-    const tabs = localDocument();
-    if (tabs === null) return;
+    const first = isPaired && (known?.revision ?? 0) === 0;
+    if (first) {
+      // Without the owner's list and consent the host writes the first one.
+      if (!ownerSessions || !canSeed) return;
+      // Revision 0 is known only once the owner answered a read.
+      if (!known) {
+        retryPublish();
+        return;
+      }
+      const allowed = canSeed();
+      if (allowed === false) return;
+      if (allowed === null) {
+        retryConsent();
+        return;
+      }
+    }
+    const place = placementDue;
+    placementDue = false;
+    const base = known;
+    const baseTabs = base?.tabs ?? [];
+    seen ??= [];
+    const rebased = await rebase(baseTabs, baseTabs, { check: first, seed: first, place });
+    if (stopped) return;
+    if (place && !rebased?.owner?.complete) placeLater(PLACEMENT_RETRY_MS);
+    if (!rebased) return;
+    const { merged, mine } = rebased;
+    const { tabs } = merged;
+    if (first && rebased.owner?.complete) {
+      incompleteSince = null;
+      if (tabs.length === 0) {
+        if (isQuestioned(merged)) askLater();
+        else stopAsking();
+        return;
+      }
+    } else if (first) {
+      // An owner may never get to a complete list. Then the panes shown here that its list names are
+      // published; the others stay in this window and are asked about again.
+      if (rebased.owner) incompleteSince ??= Date.now();
+      if (!rebased.owner || incompleteSince === null || tabs.length === 0
+        || Date.now() - incompleteSince < INCOMPLETE_LIST_WAIT_MS) {
+        askLater();
+        return;
+      }
+    }
     // The daemon already holds exactly this document. Revision 0 is always published once: it
     // is the document a paired client waits for before it can show anything at all.
-    if (revision > 0 && JSON.stringify(tabs) === knownTabs) return;
-    const baseRevision = revision;
+    if (base && base.revision > 0 && same(tabs, baseTabs)) {
+      await show(base, merged, mine);
+      return;
+    }
+    if (!fitsOwnerLimits(tabs)) {
+      // The owner would refuse it every time: say so once and wait for a smaller layout.
+      fail(Object.assign(new Error("SHARED_LAYOUT_TOO_LARGE"), { code: "SHARED_LAYOUT_TOO_LARGE" }));
+      return;
+    }
+    // Another window can write this very document first. Taking it for this window's own must not
+    // turn a pane the owner misses into a new one.
+    doubt(merged, first);
+    const baseRevision = base?.revision ?? 0;
+    remember({ revision: baseRevision + 1, tabs: canonicalJson(tabs), mine });
     let result: { layout: SharedLayout; conflict: boolean };
     try {
       result = await transport.put(baseRevision, tabs);
     } catch (error) {
       fail(error);
+      if (place) placeLater(PLACEMENT_RETRY_MS);
+      // An unreachable document owner keeps the edit pending: it takes it once it answers again,
+      // or answers with a conflict if the document moved meanwhile.
+      if (!stopped && isOwnerUnreached(error)) retryPublish();
       throw error;
     }
     if (stopped) return;
+    const { layout } = result;
     if (result.conflict) {
-      // The local change was computed against a document that no longer exists. Accept the
-      // host's document instead of re-putting: the other writer's change stays authoritative.
-      record(result.layout);
-      applyRemote(result.layout);
+      // The document in the way is an earlier put of this window: send the newer edit on top.
+      const sent = savedUnanswered(layout);
+      if (sent) {
+        recordOwn(layout, sent);
+        if (place) placeLater(PLACEMENT_RETRY_MS);
+        return;
+      }
+      // Another writer got there first: re-apply this window's changes onto its document.
+      const onto = await rebase(layout.tabs, baseTabs, { check: true, seed: first, place, fromStart: baseRevision === 0 });
+      if (stopped) return;
+      if (place && !onto?.owner?.complete) placeLater(PLACEMENT_RETRY_MS);
+      if (!onto) {
+        retryPublish();
+        return;
+      }
+      record(layout);
+      if (!(await show(layout, onto.merged, onto.mine, { check: true }))) return;
+      rebases += 1;
+      if (rebases <= MAX_REBASES) pending = true;
+      else retryPublish();
       return;
     }
+    rebases = 0;
     healthy();
-    publishedRevision = result.layout.revision;
-    record(result.layout);
+    record(layout);
+    onPublished?.(layout);
+    // The owner may answer with other leaves than were sent (a started, replaced or closed session),
+    // and later polls equal this document and are dropped, so the answer is judged like any other.
+    const now = localDocument();
+    if (now === null) {
+      seen = editBaseline(layout.tabs, layout.tabs, mine);
+      return;
+    }
+    const answered = mergeLayouts({
+      base: tabs, seen: mine, mine: now, theirs: layout.tabs, isLocalId, confirm: rebased.confirm,
+    });
+    if (await show(layout, answered, now)) pending = true;
   }
 
   function flush(): Promise<void> {
     clearTimer();
-    if (!pending) return publishing ?? Promise.resolve();
+    // An edit made while a put is in flight stays pending and is sent once that put settles.
+    if (publishing) return publishing;
+    if (!pending) return Promise.resolve();
     pending = false;
-    if (!publishing) {
-      publishing = publishNow().finally(() => {
-        publishing = null;
-      });
-    }
+    publishing = publishNow().finally(() => {
+      publishing = null;
+      // A running timer (debounce or retry) sends it itself.
+      if (pending && timer === null && !stopped) return flush();
+    });
     return publishing;
   }
 
-  function localChanged() {
-    if (stopped) return;
+  function schedulePublish(delayMs: number) {
     pending = true;
     clearTimer();
     timer = setTimeout(() => {
       timer = null;
       void flush().catch(() => {});
-    }, debounceMs);
+    }, delayMs);
+  }
+
+  function retryPublish() {
+    // A newer local change already has its own timer.
+    if (timer === null) schedulePublish(POLL_RETRY_MS);
+  }
+
+  function retryConsent() {
+    if (timer === null) schedulePublish(Math.min(POLL_RETRY_MS * 2 ** undecided++, MAX_UNDECIDED_RETRY_MS));
+  }
+
+  /** Looks once for panes without a tab, after `delayMs` or when an earlier look is due. */
+  function placeLater(delayMs: number) {
+    if (stopped || !placesTabless?.()) return;
+    const at = Date.now() + delayMs;
+    if (placementTimer !== null) {
+      if (placementAt <= at) return;
+      clearTimeout(placementTimer);
+    }
+    placementAt = at;
+    placementTimer = setTimeout(() => {
+      placementTimer = null;
+      if (!placesTabless?.()) return;
+      if (!known) {
+        placeLater(PLACEMENT_GRACE_MS);
+        return;
+      }
+      placementDue = true;
+      pending = true;
+      // A running timer sends it itself.
+      if (timer === null) void flush().catch(() => {});
+    }, delayMs);
+  }
+
+  /** The owner announced that its session list changed. */
+  function panesChanged() {
+    placeLater(PLACEMENT_COALESCE_MS);
+  }
+
+  function askLater() {
+    if (questionTimer !== null || stopped) return;
+    questionTimer = setTimeout(() => {
+      questionTimer = null;
+      pending = true;
+      // A running timer sends it itself.
+      if (timer === null) void flush().catch(() => {});
+    }, Math.min(POLL_RETRY_MS * 2 ** questionRounds++, MAX_UNDECIDED_RETRY_MS));
+  }
+
+  function stopAsking() {
+    if (questionTimer !== null) clearTimeout(questionTimer);
+    questionTimer = null;
+    questionRounds = 0;
+    askedAbout = new Set();
+  }
+
+  function localChanged() {
+    if (stopped) return;
+    localDocument();
+    rebases = 0;
+    undecided = 0;
+    schedulePublish(debounceMs);
+  }
+
+  /** Judges a document read while the loop held `held` and asked past `after`; answers whether it was news. */
+  async function adopt(doc: SharedLayout, after: number | null, held: SharedLayout | null): Promise<boolean> {
+    // This window's own write whose answer was lost; an edit made since goes on top of it.
+    const sent = savedUnanswered(doc);
+    if (sent) {
+      recordOwn(doc, sent);
+      return true;
+    }
+    // The daemon renames a leaf without a new revision once a forwarded session starts; nothing
+    // else at the same revision is news.
+    if (known && doc.revision === known.revision && leafSessions(doc.tabs) === leafSessions(known.tabs)) return false;
+    // A put answered while this read was out: the read is no older than what was asked for but
+    // older than what is held now, not a restarted owner. One that did restart answers the next
+    // read, which asks past what it holds.
+    // A read that asked for whatever there is, is late once another document was recorded since.
+    const isLate = after === null ? known !== held : doc.revision >= after;
+    if (known && isLate && doc.revision < known.revision) return true;
+    if (doc.revision === 0) {
+      // An owner without a document gets this window's: everything here is an addition to it. What
+      // changed here since the start still counts against a first document from another window.
+      if (known) seen = [];
+      record(doc);
+      if (!isPaired || ownerSessions) pending = true;
+      return true;
+    }
+    // A lower revision comes from an owner that lost documents. What it lacks was not closed.
+    const base = known && doc.revision < known.revision ? [] : known?.tabs ?? null;
+    const seed = isPaired && known?.revision === 0 && ownerSessions !== undefined && canSeed?.() === true;
+    const rebased = await rebase(doc.tabs, base, { check: true, seed, later: !isPaired, fromStart: (known?.revision ?? 0) === 0 });
+    if (stopped || !rebased) return false;
+    record(doc);
+    const ahead = await show(doc, rebased.merged, rebased.mine, { check: true });
+    if (stopped) return true;
+    // Shown without waiting for the owner's list: ask for it now.
+    if (!isPaired && rebased.merged.unconfirmed.size > 0) schedulePublish(0);
+    else if (ahead) schedulePublish(debounceMs);
+    return true;
   }
 
   /** One long poll: resolves once a document arrived, the poll ended, or the loop stopped. */
-  async function pollOnce(): Promise<SharedLayout | null> {
-    const after = discovered ? revision : null;
+  async function pollOnce(): Promise<boolean> {
+    const held = known;
+    const after = unread ? null : held?.revision ?? null;
     let doc: SharedLayout | null;
     try {
       doc = await transport.get(after);
     } catch (error) {
       if (!stopped) fail(error);
-      return null;
+      missedPanes = true;
+      return false;
     }
-    if (stopped) return null;
-    if (!doc) return null;
+    if (missedPanes) {
+      missedPanes = false;
+      panesChanged();
+    }
+    if (stopped || !doc) return false;
+    unread = false;
+    // What the owner supports is known now, which a paired client learns with its first answer.
+    if (!hasRead) {
+      hasRead = true;
+      placeLater(PLACEMENT_GRACE_MS);
+    }
     // Any successful read proves the transport works, even when the document is unchanged.
     healthy();
-    discovered = true;
-    if (doc.revision === revision) return null;
-    // Layouts live in daemon memory only, so a restart or a handover hands back a lower
-    // revision - usually 0. Any revision that differs from the last one seen is authoritative,
-    // a lower one included: keeping the old number would leave the loop waiting forever on a
-    // store that only ever holds revision 0.
-    const regressed = doc.revision < revision;
-    if (regressed) publishedRevision = null;
-    const own = doc.revision === publishedRevision;
-    if (own) publishedRevision = null;
-    record(doc);
-    if (regressed && doc.revision === 0) {
-      // A fresh daemon forgot every layout. The host owns the document and rewrites it here; a
-      // paired client must not publish over revision 0, and applying the empty document would
-      // only blank its view until the host's publish arrives.
-      if (!isPaired) await publishNow().catch(() => {});
-      return doc;
+    // The owner wakes long polls before it answers a put, so this may be the window's own write:
+    // judge it only once that answer is recorded. A put still unanswered after the wait leaves the
+    // document unjudged: the loop pauses and reads it again, until the transport ends the request.
+    while (publishing) {
+      if (!(await settledWithin(publishing, ANSWER_WAIT_MS))) return false;
     }
-    if (!own) applyRemote(doc);
-    return doc;
+    if (stopped) return false;
+    const adoption = adopt(doc, after, held).finally(() => {
+      adopting = null;
+    });
+    adopting = adoption.catch(() => {});
+    const news = await adoption;
+    if (pending && timer === null && !stopped) await flush().catch(() => {});
+    return news && !stopped;
   }
 
   function pause(): Promise<void> {
@@ -1146,36 +2480,26 @@ export function createLayoutSyncLoop({
   }
 
   async function start(): Promise<void> {
-    if (stopped) return;
-    if (!discovered) {
-      // Learn the current revision before deciding who publishes the first document.
-      await pollOnce();
-      if (stopped) return;
-      // The host owns the empty document and publishes it; a paired client never does.
-      if (!isPaired && revision === 0) {
-        await publishNow().catch(() => {});
-        if (stopped) return;
-      }
-    }
     while (!stopped) {
-      const doc = await pollOnce();
-      if (stopped) return;
-      // A poll that returned nothing either failed or timed out host-side; either way a
+      // A poll that brought nothing either failed or timed out host-side; either way a
       // bounded pause keeps a broken transport from spinning.
-      if (!doc) await pause();
+      if (!(await pollOnce()) && !stopped) await pause();
     }
   }
-
 
   return {
     start,
     stop() {
       stopped = true;
       clearTimer();
+      stopAsking();
+      if (placementTimer !== null) clearTimeout(placementTimer);
       paused?.();
     },
     localChanged,
+    panesChanged,
     flush,
-    revision: () => revision,
+    revision: () => known?.revision ?? 0,
+    memory: () => ({ known, seen, unanswered, doubted, mine: lastMine, named }),
   };
 }

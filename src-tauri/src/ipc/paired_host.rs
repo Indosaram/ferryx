@@ -61,6 +61,7 @@ pub async fn cmd_retry_paired_session<R: tauri::Runtime>(
     backend_session_id: String,
     daemon_epoch: String,
     incarnation: String,
+    takeover: Option<bool>,
 ) -> std::result::Result<PairedSessionRetryResult, crate::ipc::IpcError> {
     use crate::daemon::protocol::DaemonResponse;
 
@@ -69,6 +70,7 @@ pub async fn cmd_retry_paired_session<R: tauri::Runtime>(
             backend_session_id.clone(),
             daemon_epoch.clone(),
             incarnation.clone(),
+            takeover.unwrap_or(false),
         )
         .await?;
     let retry_res = match res {
@@ -163,11 +165,16 @@ pub async fn cmd_retry_paired_session<R: tauri::Runtime>(
 pub async fn cmd_paired_terminal_reattach(
     daemon: State<'_, Arc<DaemonClient>>,
     descriptor: crate::terminal::paired_daemon::Descriptor,
+    workspace_id: Option<String>,
 ) -> std::result::Result<String, crate::paired_host::client::ClientError> {
-    daemon
-        .paired_terminal_reattach(descriptor)
-        .await
-        .map(|(session_id, _generation)| session_id)
+    let host_id = descriptor.host_id.clone();
+    let owner_session_id = descriptor.target.session_id.clone();
+    let (session_id, _generation) = daemon
+        .paired_terminal_reattach_in(descriptor, workspace_id)
+        .await?;
+    ferryx_terminal_runtime::ipc_terminal::forget_pending_cleanups(&host_id, &owner_session_id)
+        .await;
+    Ok(session_id)
 }
 
 #[cfg(feature = "desktop")]

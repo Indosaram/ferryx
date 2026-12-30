@@ -66,6 +66,91 @@ pub struct SessionSummaryEntry {
     /// See `DaemonSessionDetails::target_epoch`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_epoch: Option<String>,
+    /// See [`PaneContinuity`]. Absent from older daemons.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_continuity",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub continuity: Option<PaneContinuity>,
+}
+
+/// Capability name of a host that restores its own panes after an abnormal loss.
+pub const PANE_CONTINUITY_CAPABILITY: &str = "paneContinuityV1";
+/// The daemon keeps a user close of a paired session until its owner answers. An older daemon
+/// only detaches the proxy and reports the close as done.
+pub const PAIRED_CLOSE_INTENT_CAPABILITY: &str = "pairedCloseIntentV1";
+/// The daemon refuses a `LayoutGet { mustBeCurrent: true }` it could only answer with the copy it
+/// keeps of an unreachable target's layout. An older daemon ignores the field.
+pub const LAYOUT_CURRENT_READ_CAPABILITY: &str = "layoutCurrentReadV1";
+
+/// Capability name of a host that holds each workspace's worktree order and unread marks.
+pub const WORKSPACE_VIEW_CAPABILITY: &str = "workspaceViewV1";
+
+/// Error code of a `RetryPaneRestore` for a pane that cannot be restored.
+pub const PANE_NOT_RESTORABLE: &str = "PANE_NOT_RESTORABLE";
+
+/// How the owning daemon's recovery of one pane stands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PaneContinuityState {
+    #[default]
+    None,
+    Restoring,
+    Restored,
+    Interrupted,
+    Failed,
+}
+
+/// How the request ids of panes opened by the MCP server start; no desktop shows those by itself.
+pub const MCP_REQUEST_PREFIX: &str = "mcp-";
+
+/// The owning daemon's continuity record of one pane, as its session rows carry it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneContinuity {
+    pub state: PaneContinuityState,
+    /// The owning daemon restores this pane itself, so a client must not resume it.
+    pub owned: bool,
+    /// The lost session this one replaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The workspace whose layouts have to show this running pane: it was opened for someone, and
+    /// no layout ever named it. Absent from older daemons, and for a pane that needs no tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaits_tab_in: Option<String>,
+    /// With `awaits_tab_in`: no desktop opened the pane, or the one that did had its time, so none is
+    /// about to give it a tab and any may do so at once. Not told by older daemons.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unclaimed: bool,
+    /// A supervisor started this pane for its own work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
+    /// In the answer about a session that exited: whether a later start of the daemon can offer the
+    /// pane again, so that no client drops its tab. Absent from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub may_return: Option<bool>,
+}
+
+/// `deserialize_with` of every `continuity` field. A malformed value, or a state added by a newer
+/// host, reads as absent so that it never takes the session row or its list down with it.
+pub fn deserialize_lenient_continuity<'de, D>(
+    deserializer: D,
+) -> Result<Option<PaneContinuity>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+/// `details` of the not-found answer for a session id that another one replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplacementSessionDetails {
+    pub replacement_session_id: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

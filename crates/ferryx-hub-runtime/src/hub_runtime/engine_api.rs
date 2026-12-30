@@ -586,6 +586,14 @@ pub async fn lane_lifecycle_local(
             "the supervisor hub is not open in this daemon",
         ));
     };
+    lane_lifecycle_on(&hub, operation, body).await
+}
+
+async fn lane_lifecycle_on(
+    hub: &ferryx_hub::Hub,
+    operation: &str,
+    body: Value,
+) -> Result<(u16, Value), ferryx_hub::supervisor::request::RequestFailure> {
     let answer =
         ferryx_hub::lanes::lifecycle_api::desktop_request(hub.pool.clone(), operation, body).await;
     let written = answer.0 == 200 && lifecycle_writes(operation);

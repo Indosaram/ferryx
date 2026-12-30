@@ -18,7 +18,10 @@
  * prune what the UI already knows.
  */
 
+import { isPaneEnded } from "../lib/paneContinuity";
 import type { SessionForeground } from "./sessionLabel";
+import { decodePaneContinuity } from "../lib/pairedDaemonContracts";
+import type { PaneContinuity } from "../lib/types";
 
 export type SessionActivityState = "working" | "waiting" | "done";
 
@@ -33,6 +36,8 @@ export type SessionActivitySource = "context_tabs" | "agent_state";
 export type SessionInventoryCompleteness = "complete" | "partial" | "unknown";
 
 export type RemoteSessionInventoryEntry = {
+  /** Earlier ids of this pane seen across restores (`mergeSessionInventory`). */
+  readonly replacedIds?: readonly string[];
   readonly machineId: string;
   readonly workspaceId: string;
   readonly worktreeSlug: string | null;
@@ -56,6 +61,8 @@ export type RemoteSessionInventoryEntry = {
   /** Program outcome of an unacknowledged `done`; dropped when the session is opened. */
   readonly activityOutcome?: SessionActivityOutcome;
   readonly activityKind?: SessionBlockedKind;
+  /** The owning daemon's continuity record; absent from older hosts. */
+  readonly continuity?: PaneContinuity;
 };
 
 export type RemoteSessionInventory = {
@@ -251,6 +258,11 @@ export function emptyInventory(machineId: string): RemoteSessionInventory {
   };
 }
 
+/** Running, or still held by its host: restoring, or ended and retryable. Closed and exited panes are not. */
+export function isListedPane(entry: Pick<RemoteSessionInventoryEntry, "running" | "continuity">): boolean {
+  return entry.running || entry.continuity?.state === "restoring" || isPaneEnded(entry.continuity);
+}
+
 export type ParseSessionsResult =
   | { ok: true; inventory: RemoteSessionInventory }
   | { ok: false; error: string };
@@ -325,6 +337,7 @@ export function parseSessionsPayload(
       agentType: text(row.agentType ?? row.agent_type),
       providerSessionId: text(record(row.providerSession ?? row.provider_session)?.id),
       activityState: null,
+      ...decodePaneContinuity(row.continuity),
     });
   }
   const unavailable = Array.isArray(body.unavailableWorkspaceIds)
@@ -406,7 +419,22 @@ export function mergeSessionInventory(
     const candidateFromAnswer = incomingKeys.has(key) && !existingFromAnswer;
     if (candidateFromAnswer) bySession.set(key, entry);
   }
-  const mergedEntries = [...bySession.values()];
+  // Every id a row is known to have replaced, carried across restores. A replaced row never
+  // stays beside its replacement, even when a partial answer omits it.
+  const replacedBy = (entry: RemoteSessionInventoryEntry): string[] => {
+    const from = entry.continuity?.recoveredFrom;
+    const known = previous.entries
+      .filter((before) => before.sessionId === entry.sessionId || before.sessionId === from)
+      .flatMap((before) => [...(before.replacedIds ?? []),
+        ...(before.continuity?.recoveredFrom ? [before.continuity.recoveredFrom] : [])]);
+    return [...new Set([...(from ? [from] : []), ...known])].filter((id) => id !== entry.sessionId);
+  };
+  const named = [...bySession.values()].map((entry) => {
+    const replacedIds = replacedBy(entry);
+    return replacedIds.length > 0 ? { ...entry, replacedIds } : entry;
+  });
+  const gone = new Set(named.flatMap((entry) => entry.replacedIds ?? []));
+  const mergedEntries = named.filter((entry) => !gone.has(entry.sessionId));
 
   return {
     machineId: incoming.machineId,

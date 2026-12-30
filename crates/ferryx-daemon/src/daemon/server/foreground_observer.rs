@@ -38,6 +38,8 @@ pub struct ForegroundWatch {
     /// Activity since the last listing asked for one; when it began.
     pub wanted_since: Option<tokio::time::Instant>,
     pub last_listed: Option<tokio::time::Instant>,
+    /// Listings in a row that left this pane's foreground unknown.
+    pub unknown_answers: u8,
 }
 
 impl ForegroundWatch {
@@ -53,6 +55,20 @@ impl ForegroundWatch {
             self.last_listed
                 .map_or(settled, |at| settled.max(at + FOREGROUND_LISTING_INTERVAL)),
         )
+    }
+
+    /// Takes a listing's answer. An unknown one asks for another listing, so a program that ended
+    /// in a pane that stays silent does not wait for the safety listing; a pane whose answer
+    /// stays unknown stops asking.
+    pub fn answered(&mut self, known: bool, now: tokio::time::Instant) {
+        if known {
+            self.unknown_answers = 0;
+            return;
+        }
+        self.unknown_answers = self.unknown_answers.saturating_add(1);
+        if self.unknown_answers <= crate::terminal::foreground::UNREAD_LISTINGS {
+            self.wanted_since.get_or_insert(now);
+        }
     }
 
     /// Whether the pane's marker is still worth re-reading at `now`.
@@ -296,6 +312,7 @@ impl DaemonServer {
                             last_activity: None,
                             wanted_since: Some(now),
                             last_listed: None,
+                            unknown_answers: 0,
                         });
                     if touched.contains(id) {
                         watch.last_activity = Some(now);
@@ -398,6 +415,9 @@ impl DaemonServer {
                         for (id, observation) in observations {
                             match observation {
                                 Ok(observed) => {
+                                    if let Some(watch) = watches.get_mut(&id) {
+                                        watch.answered(observed.is_some(), now);
+                                    }
                                     let observation = observed.map(|observed| observed.foreground);
                                     let alone_after = observed
                                         .filter(|observed| observed.shell_alone)

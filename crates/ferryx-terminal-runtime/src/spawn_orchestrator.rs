@@ -26,14 +26,15 @@ use ferryx_paired_host_runtime::projects::{
 use ferryx_worktree::WorkspaceRegistry;
 
 use crate::ipc_terminal::{
-    apply_recovered_paired_workspace_id, effective_paired_repo_root, execute_cleanup_close,
-    get_cached_cwd, infer_worktree_slug, is_retryable_paired_transport_error,
-    map_remote_agent_launch_error, paired_remote_startup, paired_spawn_epoch,
-    paired_spawn_needs_preflight_projects, qa_pinned_shell, reconcile_ambiguous_create,
-    require_agent_launch, require_setup_command, require_terminal_continue,
-    resolve_paired_spawn_target, resolve_spawn_cwd, send_paired_create_session,
-    should_attempt_paired_workspace_recovery, should_reconcile_create_error, spawn_dimension,
-    strip_paired_remote_prefix, DEFAULT_SPAWN_COLS, DEFAULT_SPAWN_ROWS,
+    apply_recovered_paired_workspace_id, close_abandoned_session, effective_paired_repo_root,
+    forget_pending_cleanups, get_cached_cwd, infer_worktree_slug,
+    is_retryable_paired_transport_error, map_remote_agent_launch_error, paired_remote_startup,
+    paired_spawn_epoch, paired_spawn_needs_preflight_projects, qa_pinned_shell,
+    reconcile_ambiguous_create, require_agent_launch, require_setup_command,
+    require_terminal_continue, resolve_paired_spawn_target, resolve_spawn_cwd,
+    send_paired_create_session, should_attempt_paired_workspace_recovery,
+    should_reconcile_create_error, spawn_dimension, strip_paired_remote_prefix, SessionWatch,
+    DEFAULT_SPAWN_COLS, DEFAULT_SPAWN_ROWS,
 };
 
 /// Runs the non-`create_only` SSH / paired-host / local daemon spawn orchestration and returns the
@@ -413,6 +414,7 @@ pub async fn spawn_terminal_headless<L: DaemonLifecycle>(
             cwd_relative: initial_cwd_relative,
             startup: paired_startup,
             shell: None,
+            opener: None,
         };
 
         let mut active_request_id = client_request_id.clone();
@@ -606,6 +608,7 @@ pub async fn spawn_terminal_headless<L: DaemonLifecycle>(
             after_sequence: None,
         };
 
+        let watch = SessionWatch::before_attach(daemon_client, &descriptor).await;
         let (proxy_session_id, _gen) = match daemon_client
             .paired_terminal_reattach(descriptor.clone())
             .await
@@ -628,14 +631,11 @@ pub async fn spawn_terminal_headless<L: DaemonLifecycle>(
                 match daemon_client.paired_terminal_reattach(descriptor).await {
                     Ok(result) => result,
                     Err(reattach_error) => {
-                        let cleanup_req_id = uuid::Uuid::new_v4().to_string();
-                        let _cleanup_outcome = execute_cleanup_close(
+                        close_abandoned_session(
                             daemon_client,
-                            &host_id,
+                            &watch,
                             host.generation,
-                            &remote_session.target.session_id,
                             remote_session.target.daemon_epoch,
-                            cleanup_req_id,
                         )
                         .await;
                         return Err(map_client_error(
@@ -649,14 +649,11 @@ pub async fn spawn_terminal_headless<L: DaemonLifecycle>(
             Err(reattach_error) => {
                 // The remote PTY was already created above; a failed reattach must
                 // not leak an idle shell on the paired machine.
-                let cleanup_req_id = uuid::Uuid::new_v4().to_string();
-                let _cleanup_outcome = execute_cleanup_close(
+                close_abandoned_session(
                     daemon_client,
-                    &host_id,
+                    &watch,
                     host.generation,
-                    &remote_session.target.session_id,
                     remote_session.target.daemon_epoch,
-                    cleanup_req_id,
                 )
                 .await;
                 return Err(map_client_error(
@@ -666,6 +663,8 @@ pub async fn spawn_terminal_headless<L: DaemonLifecycle>(
                 ));
             }
         };
+
+        forget_pending_cleanups(&host_id, &remote_session.target.session_id).await;
 
         // Durably store project info for future sessions
         {
@@ -773,6 +772,7 @@ pub async fn spawn_terminal_headless<L: DaemonLifecycle>(
                 generation,
                 stream_attachments: None,
                 target_epoch: Some(target_epoch.to_string()),
+                continuity: remote_session.continuity,
             },
         })
     } else {

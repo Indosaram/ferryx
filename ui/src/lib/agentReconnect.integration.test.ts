@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { reconnectAgentSession, clearAgentReconnectInflightForTests } from "./agentReconnect";
-import { scheduleAgentAutoResume, resetAgentAutoResumeGuard } from "./agentAutoResume";
+import { collectAutoResumeCandidates, scheduleAgentAutoResume, resetAgentAutoResumeGuard } from "./agentAutoResume";
+import { planLocalPaneUpdate } from "./localPaneRebind";
 import { saveGeneralSettings, resetGeneralSettings } from "./generalSettings";
 import { workspaceReducer } from "../state/workspaceStore";
+import { createLayoutState } from "../state/layout";
 import { deserializeWorkspaceState, serializeWorkspaceState } from "./sessionPersistence";
 import { createAppReconnectDependencies } from "./appReconnectDependencies";
 import { describeTerminal, closeTerminal, type TerminalDescribeResult } from "./tauri";
@@ -29,6 +31,21 @@ function coldAgent(): TerminalSession {
 }
 
 describe("agent reconnect cross-layer contracts", () => {
+  it("does not resume an agent the daemon restores itself after its pane moved", () => {
+    const session: TerminalSession = { ...coldAgent(), backendSessionId: "old-backend", lifecycle: "working" };
+    const state: WorkspaceState = { workspaceId: "ws", worktrees: [], activeWorktreePath: "/repo",
+      sessions: { [session.id]: session },
+      layout: createLayoutState([{ id: "tab", sessionId: session.id, label: "Agent", kind: "terminal" }]) };
+    const action = planLocalPaneUpdate(session, [{ sessionId: "new-backend", daemonEpoch: "new", running: true,
+      continuity: { state: "restored", owned: true, recoveredFrom: "old-backend" } }]);
+    const next = workspaceReducer(state, action!);
+
+    expect(next.sessions[session.id]).toMatchObject({ backendSessionId: "new-backend",
+      providerSession: session.providerSession, continuity: { owned: true } });
+    expect(collectAutoResumeCandidates({ ...next, sessions: { [session.id]:
+      { ...next.sessions[session.id], lifecycle: "exited", backendSessionId: null } } })).toEqual([]);
+  });
+
   it.each(["ws", "ssh:host:project", "daemon:host:project"])("retains pane layout and provider identity when recovering %s", async (workspaceId) => {
     clearAgentReconnectInflightForTests();
     const session = { ...coldAgent(), workspaceId, backendSessionId: "standby:local-agent" };
