@@ -6827,13 +6827,13 @@ mod tests {
     }
 
     impl GridFrameSink for TestGridSink {
-        type Frame = super::screen_mirror::MirrorFrame;
+        type Frame = crate::screen_mirror::MirrorFrame;
 
         fn scrollback(&self) -> usize {
             self.back
         }
 
-        fn frame(&mut self, frame: super::screen_mirror::MirrorFrame) -> Self::Frame {
+        fn frame(&mut self, frame: crate::screen_mirror::MirrorFrame) -> Self::Frame {
             frame
         }
     }
