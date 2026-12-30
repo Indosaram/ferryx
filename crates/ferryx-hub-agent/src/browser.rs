@@ -392,19 +392,14 @@ pub async fn execute_at(port: u16, args: &Value) -> Result<Value> {
 }
 
 #[cfg(any(feature = "hub-slack", feature = "hub-discord", feature = "hub-voice"))]
-fn cdp_http_client() -> Result<&'static reqwest::Client> {
-    static CLIENT: std::sync::OnceLock<std::result::Result<reqwest::Client, String>> =
-        std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .no_proxy()
-                .timeout(std::time::Duration::from_secs(10))
-                .build()
-                .map_err(|error| error.to_string())
-        })
-        .as_ref()
-        .map_err(|error| HubError::message(error.clone()))
+fn cdp_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
 }
 
 #[cfg(any(feature = "hub-slack", feature = "hub-discord", feature = "hub-voice"))]
@@ -413,12 +408,15 @@ async fn execute_cdp(port: u16, args: &Value) -> Result<Value> {
         .get("action")
         .and_then(Value::as_str)
         .ok_or_else(|| HubError::message("missing 'action'"))?;
-    let client = cdp_http_client()?;
+    let client = cdp_client();
+    let timeout = std::time::Duration::from_secs(10);
     let list_url = format!("http://127.0.0.1:{port}/json/list");
-    let resp =
-        client.get(&list_url).send().await.map_err(|error| {
-            HubError::message(format!("CDP not reachable on port {port}: {error}"))
-        })?;
+    let resp = client
+        .get(&list_url)
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|error| HubError::message(format!("CDP not reachable on port {port}: {error}")))?;
     if !resp.status().is_success() {
         return Err(HubError::message(format!(
             "CDP returned {} for page listing",
@@ -464,10 +462,12 @@ async fn execute_cdp(port: u16, args: &Value) -> Result<Value> {
                 "http://127.0.0.1:{port}/json/new?{}",
                 urlencoding_query(&url)
             );
-            let opened =
-                client.put(&open).send().await.map_err(|error| {
-                    HubError::message(format!("failed to open new tab: {error}"))
-                })?;
+            let opened = client
+                .put(&open)
+                .timeout(timeout)
+                .send()
+                .await
+                .map_err(|error| HubError::message(format!("failed to open new tab: {error}")))?;
             if !opened.status().is_success() {
                 return Err(HubError::message(format!(
                     "CDP returned {} while opening a tab",

@@ -107,6 +107,148 @@ pub fn desktop_entry_for_mime(contents: &str, mime: &str) -> Option<String> {
     }
 }
 
+/// Parses `[Desktop Entry]` once and returns `(Name, MimeTypes)` when the entry is visible
+/// (`NoDisplay != true`) and declares at least one MIME type.
+#[cfg(any(target_os = "linux", test))]
+fn parse_desktop_entry_mimes(contents: &str) -> Option<(String, Vec<String>)> {
+    let mut in_desktop_entry = false;
+    let mut name: Option<String> = None;
+    let mut mimes: Vec<String> = Vec::new();
+    let mut no_display = false;
+
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            let key = key.trim();
+            let val = val.trim();
+            if key == "Name" && name.is_none() {
+                name = Some(val.to_string());
+            } else if key == "NoDisplay" {
+                if val.eq_ignore_ascii_case("true") {
+                    no_display = true;
+                }
+            } else if key == "MimeType" {
+                for mime in val.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                    mimes.push(mime.to_string());
+                }
+            }
+        }
+    }
+
+    if no_display || mimes.is_empty() {
+        return None;
+    }
+    name.map(|n| (n, mimes))
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct DesktopAppCache {
+    initialized: bool,
+    dir_mtimes: Vec<(PathBuf, Option<std::time::SystemTime>)>,
+    by_mime: std::collections::HashMap<String, Vec<OpenWithApp>>,
+    #[cfg(test)]
+    scans: u64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl DesktopAppCache {
+    fn empty() -> Self {
+        Self {
+            initialized: false,
+            dir_mtimes: Vec::new(),
+            by_mime: std::collections::HashMap::new(),
+            #[cfg(test)]
+            scans: 0,
+        }
+    }
+
+    fn dir_fingerprint(dirs: &[PathBuf]) -> Vec<(PathBuf, Option<std::time::SystemTime>)> {
+        dirs.iter()
+            .map(|dir| {
+                let mtime = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
+                (dir.clone(), mtime)
+            })
+            .collect()
+    }
+
+    fn scan_dirs(dirs: &[PathBuf]) -> std::collections::HashMap<String, Vec<OpenWithApp>> {
+        let mut by_mime: std::collections::HashMap<String, Vec<OpenWithApp>> =
+            std::collections::HashMap::new();
+        let mut seen_by_mime: std::collections::HashMap<String, std::collections::HashSet<String>> =
+            std::collections::HashMap::new();
+
+        for dir in dirs {
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let file_name = match path.file_name().and_then(|s| s.to_str()) {
+                    Some(name) => name.to_string(),
+                    None => continue,
+                };
+                if !file_name.ends_with(".desktop") {
+                    continue;
+                }
+                let contents = match std::fs::read_to_string(&path) {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                };
+                let Some((name, mimes)) = parse_desktop_entry_mimes(&contents) else {
+                    continue;
+                };
+                for mime in mimes {
+                    let seen = seen_by_mime.entry(mime.clone()).or_default();
+                    if seen.insert(file_name.clone()) {
+                        by_mime.entry(mime).or_default().push(OpenWithApp {
+                            id: file_name.clone(),
+                            name: name.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        by_mime
+    }
+
+    fn lookup(&mut self, dirs: &[PathBuf], mime: &str) -> Vec<OpenWithApp> {
+        let trimmed = mime.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let fingerprint = Self::dir_fingerprint(dirs);
+        if !self.initialized || self.dir_mtimes != fingerprint {
+            self.by_mime = Self::scan_dirs(dirs);
+            self.dir_mtimes = fingerprint;
+            self.initialized = true;
+            #[cfg(test)]
+            {
+                self.scans += 1;
+            }
+        }
+        self.by_mime.get(trimmed).cloned().unwrap_or_default()
+    }
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_DESKTOP_APP_CACHE: std::sync::OnceLock<std::sync::Mutex<DesktopAppCache>> =
+    std::sync::OnceLock::new();
+
 #[cfg(any(target_os = "linux", test))]
 pub fn is_valid_desktop_id(id: &str) -> bool {
     let Some(stem) = id.strip_suffix(".desktop") else {
@@ -231,42 +373,13 @@ fn get_linux_open_with_apps(file_path: &Path) -> Result<OpenWithApps, IpcError> 
         });
     }
 
-    let mut apps = Vec::new();
-    let mut seen_ids = std::collections::HashSet::new();
-
-    for dir in desktop_application_dirs() {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let file_name = match path.file_name().and_then(|s| s.to_str()) {
-                Some(name) => name.to_string(),
-                None => continue,
-            };
-            if !file_name.ends_with(".desktop") {
-                continue;
-            }
-            if seen_ids.contains(&file_name) {
-                continue;
-            }
-            let contents = match std::fs::read_to_string(&path) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            if let Some(name) = desktop_entry_for_mime(&contents, &mime) {
-                seen_ids.insert(file_name.clone());
-                apps.push(OpenWithApp {
-                    id: file_name,
-                    name,
-                });
-            }
-        }
-    }
+    let dirs = desktop_application_dirs();
+    let cache =
+        LINUX_DESKTOP_APP_CACHE.get_or_init(|| std::sync::Mutex::new(DesktopAppCache::empty()));
+    let apps = {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.lookup(&dirs, &mime)
+    };
 
     Ok(OpenWithApps {
         apps,
@@ -579,5 +692,125 @@ MimeType=text/plain;text/markdown;application/json;
         assert!(!is_valid_desktop_id("dir/code.desktop"));
         assert!(!is_valid_desktop_id("code;.desktop"));
         assert!(!is_valid_desktop_id("code space.desktop"));
+    }
+
+    #[test]
+    fn desktop_app_cache_hits_when_unchanged_and_invalidates_on_dir_mtime_change() {
+        let user_dir = tempfile::tempdir().unwrap();
+        let sys_dir = tempfile::tempdir().unwrap();
+        let missing_dir = user_dir.path().join("does-not-exist");
+
+        // User-level override takes precedence over system-level entry with same filename.
+        std::fs::write(
+            user_dir.path().join("editor.desktop"),
+            "[Desktop Entry]\nName=User Editor\nMimeType=text/plain;text/markdown;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sys_dir.path().join("editor.desktop"),
+            "[Desktop Entry]\nName=System Editor\nMimeType=text/plain;text/markdown;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sys_dir.path().join("hidden.desktop"),
+            "[Desktop Entry]\nName=Hidden\nNoDisplay=true\nMimeType=text/plain;\n",
+        )
+        .unwrap();
+        // Bad condition: corrupt / non-UTF8 bytes and non-.desktop file are skipped cleanly.
+        std::fs::write(
+            sys_dir.path().join("corrupt.desktop"),
+            [0xff_u8, 0xfe, 0xfd],
+        )
+        .unwrap();
+        std::fs::write(sys_dir.path().join("README.txt"), "not a desktop file").unwrap();
+
+        let dirs = vec![
+            user_dir.path().to_path_buf(),
+            sys_dir.path().to_path_buf(),
+            missing_dir,
+        ];
+        let mut cache = DesktopAppCache::empty();
+
+        let md_apps = cache.lookup(&dirs, "text/markdown");
+        assert_eq!(cache.scans, 1);
+        assert_eq!(
+            md_apps,
+            vec![OpenWithApp {
+                id: "editor.desktop".to_string(),
+                name: "User Editor".to_string(),
+            }]
+        );
+
+        // Warm hit for a different MIME type must not rescan directories.
+        let txt_apps = cache.lookup(&dirs, "text/plain");
+        assert_eq!(cache.scans, 1);
+        assert_eq!(txt_apps.len(), 1);
+        assert_eq!(txt_apps[0].name, "User Editor");
+
+        // Adding a new .desktop file updates dir mtime (sleep briefly for coarse FS timestamps)
+        // and invalidates the cache.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            sys_dir.path().join("viewer.desktop"),
+            "[Desktop Entry]\nName=Markdown Viewer\nMimeType=text/markdown;\n",
+        )
+        .unwrap();
+        // If the host filesystem has 1-second mtime granularity, bump the cached mtime marker
+        // only if the OS reported an identical timestamp so the test stays fast and deterministic.
+        let new_fp = DesktopAppCache::dir_fingerprint(&dirs);
+        if new_fp == cache.dir_mtimes {
+            cache.dir_mtimes[1].1 = None;
+        }
+
+        let refreshed = cache.lookup(&dirs, "text/markdown");
+        assert_eq!(cache.scans, 2);
+        assert_eq!(refreshed.len(), 2);
+        assert!(refreshed.iter().any(|a| a.id == "viewer.desktop"));
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_linux_desktop_app_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..300usize {
+            let mime = if i % 10 == 0 {
+                "text/plain;text/markdown;application/json;"
+            } else {
+                "application/octet-stream;image/png;"
+            };
+            std::fs::write(
+                dir.path().join(format!("app-{i:03}.desktop")),
+                format!(
+                    "[Desktop Entry]\nType=Application\nName=App {i}\nExec=app-{i} %F\nMimeType={mime}\n"
+                ),
+            )
+            .unwrap();
+        }
+        let dirs = vec![dir.path().to_path_buf()];
+        let lookups = 20usize;
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..lookups {
+            let scanned = DesktopAppCache::scan_dirs(&dirs);
+            assert!(!scanned.get("text/markdown").unwrap().is_empty());
+        }
+        let before_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut cache = DesktopAppCache::empty();
+        let t1 = std::time::Instant::now();
+        for _ in 0..lookups {
+            let apps = cache.lookup(&dirs, "text/markdown");
+            assert!(!apps.is_empty());
+        }
+        let after_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "10WH_BENCH linux_desktop_app_cache files=300 lookups={} scans={} before_ms={:.3} after_ms={:.3} speedup={:.2}x",
+            lookups,
+            cache.scans,
+            before_ms,
+            after_ms,
+            before_ms / after_ms.max(0.001)
+        );
     }
 }

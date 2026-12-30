@@ -1,7 +1,9 @@
 use ferryx_rd_app::{PairingRecord, PairingStoreError};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use thiserror::Error;
+
+const PAIRING_KEY_PREFIX: &str = "ferryx_rd_pairing_";
 
 #[derive(Debug, Error)]
 pub enum SecureStorageError {
@@ -20,6 +22,23 @@ pub trait SecureStorageBackend: Send + Sync {
     fn retrieve_secret(&self, key: &str) -> Result<Option<Vec<u8>>, SecureStorageError>;
     fn delete_secret(&self, key: &str) -> Result<(), SecureStorageError>;
     fn list_keys(&self) -> Result<Vec<String>, SecureStorageError>;
+
+    /// Store a secret with an optional human-readable label (e.g. Keychain `kSecAttrLabel`).
+    /// Backends without separate label metadata fall back to `store_secret`.
+    fn store_secret_with_label(
+        &self,
+        key: &str,
+        secret: &[u8],
+        _label: Option<&str>,
+    ) -> Result<(), SecureStorageError> {
+        self.store_secret(key, secret)
+    }
+
+    /// List `(key, optional_label)` pairs in a single backend round-trip.
+    /// Backends without label metadata return `(key, None)`.
+    fn list_keys_with_labels(&self) -> Result<Vec<(String, Option<String>)>, SecureStorageError> {
+        Ok(self.list_keys()?.into_iter().map(|k| (k, None)).collect())
+    }
 }
 
 #[derive(Default)]
@@ -69,29 +88,61 @@ impl SecureStorageBackend for MockSecureStorage {
     }
 }
 
+#[derive(Default)]
+struct PairingCache {
+    /// Cached valid pairing records keyed by `record.id`.
+    by_id: HashMap<String, PairingRecord>,
+    /// True once `load_all` has hydrated the full set of valid records from the backend.
+    all_loaded: bool,
+}
+
 pub struct MobilePairingStore {
     backend: Box<dyn SecureStorageBackend>,
+    cache: RwLock<PairingCache>,
 }
 
 impl MobilePairingStore {
     pub fn new(backend: Box<dyn SecureStorageBackend>) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            cache: RwLock::new(PairingCache::default()),
+        }
+    }
+
+    pub fn invalidate_cache(&self) {
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        cache.by_id.clear();
+        cache.all_loaded = false;
     }
 
     pub fn save_record(&self, record: &PairingRecord) -> Result<(), SecureStorageError> {
         record.key_array()?;
         let serialized = serde_json::to_vec(record)?;
-        let key = format!("ferryx_rd_pairing_{}", record.id);
-        self.backend.store_secret(&key, &serialized)?;
+        let key = format!("{PAIRING_KEY_PREFIX}{}", record.id);
+        self.backend
+            .store_secret_with_label(&key, &serialized, Some(&record.name))?;
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        cache.by_id.insert(record.id.clone(), record.clone());
         Ok(())
     }
 
     pub fn load_record(&self, id: &str) -> Result<Option<PairingRecord>, SecureStorageError> {
-        let key = format!("ferryx_rd_pairing_{id}");
+        {
+            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(record) = cache.by_id.get(id) {
+                return Ok(Some(record.clone()));
+            }
+            if cache.all_loaded {
+                return Ok(None);
+            }
+        }
+        let key = format!("{PAIRING_KEY_PREFIX}{id}");
         match self.backend.retrieve_secret(&key)? {
             Some(bytes) => {
                 let record: PairingRecord = serde_json::from_slice(&bytes)?;
                 record.key_array()?;
+                let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+                cache.by_id.insert(id.to_string(), record.clone());
                 Ok(Some(record))
             }
             None => Ok(None),
@@ -99,23 +150,44 @@ impl MobilePairingStore {
     }
 
     pub fn delete_record(&self, id: &str) -> Result<(), SecureStorageError> {
-        let key = format!("ferryx_rd_pairing_{id}");
-        self.backend.delete_secret(&key)
+        let key = format!("{PAIRING_KEY_PREFIX}{id}");
+        self.backend.delete_secret(&key)?;
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        cache.by_id.remove(id);
+        Ok(())
     }
 
     pub fn load_all(&self) -> Result<Vec<PairingRecord>, SecureStorageError> {
+        {
+            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            if cache.all_loaded {
+                return Ok(cache.by_id.values().cloned().collect());
+            }
+        }
         let mut records = Vec::new();
+        let mut hydrated = HashMap::new();
         for key in self.backend.list_keys()? {
-            if key.starts_with("ferryx_rd_pairing_") {
-                if let Some(bytes) = self.backend.retrieve_secret(&key)? {
+            if let Some(id) = key.strip_prefix(PAIRING_KEY_PREFIX) {
+                let cached = {
+                    let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+                    cache.by_id.get(id).cloned()
+                };
+                if let Some(record) = cached {
+                    hydrated.insert(record.id.clone(), record.clone());
+                    records.push(record);
+                } else if let Some(bytes) = self.backend.retrieve_secret(&key)? {
                     if let Ok(record) = serde_json::from_slice::<PairingRecord>(&bytes) {
                         if record.key_array().is_ok() {
+                            hydrated.insert(record.id.clone(), record.clone());
                             records.push(record);
                         }
                     }
                 }
             }
         }
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        cache.by_id = hydrated;
+        cache.all_loaded = true;
         Ok(records)
     }
 
@@ -123,10 +195,80 @@ impl MobilePairingStore {
         &self,
         host_name: &str,
     ) -> Result<Option<PairingRecord>, SecureStorageError> {
-        Ok(self
-            .load_all()?
-            .into_iter()
-            .rfind(|record| record.name.eq_ignore_ascii_case(host_name) || record.id == host_name))
+        // 1. Check in-memory cache first (0 backend calls on warm hit).
+        {
+            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(record) = cache.by_id.get(host_name) {
+                return Ok(Some(record.clone()));
+            }
+            if let Some(record) = cache
+                .by_id
+                .values()
+                .find(|record| record.name.eq_ignore_ascii_case(host_name))
+            {
+                return Ok(Some(record.clone()));
+            }
+            if cache.all_loaded {
+                return Ok(None);
+            }
+        }
+
+        // 2. O(1) direct ID lookup (1 backend call instead of 1 + N).
+        match self.load_record(host_name) {
+            Ok(Some(record)) => return Ok(Some(record)),
+            Ok(None)
+            | Err(SecureStorageError::Serialization(_))
+            | Err(SecureStorageError::PairingError(_)) => {}
+            Err(err) => return Err(err),
+        }
+
+        // 3. Single-round-trip attribute/label scan: fetch only matching labels
+        //    first, then fall back to legacy unlabeled entries if needed.
+        let entries = self.backend.list_keys_with_labels()?;
+        let mut unlabeled_keys = Vec::new();
+        for (key, label) in entries {
+            if !key.starts_with(PAIRING_KEY_PREFIX) {
+                continue;
+            }
+            match label {
+                Some(ref lbl) if lbl.eq_ignore_ascii_case(host_name) => {
+                    if let Some(bytes) = self.backend.retrieve_secret(&key)? {
+                        if let Ok(record) = serde_json::from_slice::<PairingRecord>(&bytes) {
+                            if record.key_array().is_ok() {
+                                let matched = record.name.eq_ignore_ascii_case(host_name)
+                                    || record.id == host_name;
+                                let mut cache =
+                                    self.cache.write().unwrap_or_else(|e| e.into_inner());
+                                cache.by_id.insert(record.id.clone(), record.clone());
+                                if matched {
+                                    return Ok(Some(record));
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(_) => {}
+                None => unlabeled_keys.push(key),
+            }
+        }
+
+        for key in unlabeled_keys {
+            if let Some(bytes) = self.backend.retrieve_secret(&key)? {
+                if let Ok(record) = serde_json::from_slice::<PairingRecord>(&bytes) {
+                    if record.key_array().is_ok() {
+                        let matched =
+                            record.name.eq_ignore_ascii_case(host_name) || record.id == host_name;
+                        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+                        cache.by_id.insert(record.id.clone(), record.clone());
+                        if matched {
+                            return Ok(Some(record));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(None)
     }
 
     #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -162,6 +304,7 @@ mod security_ffi {
         pub static kSecClassGenericPassword: CFTypeRef;
         pub static kSecAttrService: CFStringRef;
         pub static kSecAttrAccount: CFStringRef;
+        pub static kSecAttrLabel: CFStringRef;
         pub static kSecValueData: CFStringRef;
         pub static kSecReturnData: CFStringRef;
         pub static kSecReturnAttributes: CFStringRef;
@@ -336,11 +479,13 @@ impl IosKeychainStorage {
             service: service.into(),
         }
     }
-}
 
-#[cfg(any(target_os = "ios", target_os = "macos"))]
-impl SecureStorageBackend for IosKeychainStorage {
-    fn store_secret(&self, key: &str, secret: &[u8]) -> Result<(), SecureStorageError> {
+    fn store_secret_inner(
+        &self,
+        key: &str,
+        secret: &[u8],
+        label: Option<&str>,
+    ) -> Result<(), SecureStorageError> {
         unsafe {
             let service_cf = make_cf_string(&self.service).ok_or_else(|| {
                 SecureStorageError::PlatformError("Failed to allocate CFString for service".into())
@@ -351,8 +496,16 @@ impl SecureStorageBackend for IosKeychainStorage {
             let data_cf = make_cf_data(secret).ok_or_else(|| {
                 SecureStorageError::PlatformError("Failed to allocate CFData for secret".into())
             })?;
+            let label_cf = match label {
+                Some(lbl) => Some(make_cf_string(lbl).ok_or_else(|| {
+                    SecureStorageError::PlatformError(
+                        "Failed to allocate CFString for label".into(),
+                    )
+                })?),
+                None => None,
+            };
 
-            let pairs = [
+            let mut pairs = vec![
                 (
                     security_ffi::kSecClass as security_ffi::CFTypeRef,
                     security_ffi::kSecClassGenericPassword,
@@ -374,6 +527,12 @@ impl SecureStorageBackend for IosKeychainStorage {
                     security_ffi::kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
                 ),
             ];
+            if let Some(ref lbl_cf) = label_cf {
+                pairs.push((
+                    security_ffi::kSecAttrLabel as security_ffi::CFTypeRef,
+                    lbl_cf.0,
+                ));
+            }
             let dict = make_cf_dictionary(&pairs).ok_or_else(|| {
                 SecureStorageError::PlatformError("Failed to allocate CFDictionary".into())
             })?;
@@ -399,10 +558,16 @@ impl SecureStorageBackend for IosKeychainStorage {
                         "Failed to allocate query CFDictionary".into(),
                     )
                 })?;
-                let update_pairs = [(
+                let mut update_pairs = vec![(
                     security_ffi::kSecValueData as security_ffi::CFTypeRef,
                     data_cf.0,
                 )];
+                if let Some(ref lbl_cf) = label_cf {
+                    update_pairs.push((
+                        security_ffi::kSecAttrLabel as security_ffi::CFTypeRef,
+                        lbl_cf.0,
+                    ));
+                }
                 let update_dict = make_cf_dictionary(&update_pairs).ok_or_else(|| {
                     SecureStorageError::PlatformError(
                         "Failed to allocate update CFDictionary".into(),
@@ -424,6 +589,22 @@ impl SecureStorageBackend for IosKeychainStorage {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+impl SecureStorageBackend for IosKeychainStorage {
+    fn store_secret(&self, key: &str, secret: &[u8]) -> Result<(), SecureStorageError> {
+        self.store_secret_inner(key, secret, None)
+    }
+
+    fn store_secret_with_label(
+        &self,
+        key: &str,
+        secret: &[u8],
+        label: Option<&str>,
+    ) -> Result<(), SecureStorageError> {
+        self.store_secret_inner(key, secret, label)
     }
 
     fn retrieve_secret(&self, key: &str) -> Result<Option<Vec<u8>>, SecureStorageError> {
@@ -521,6 +702,14 @@ impl SecureStorageBackend for IosKeychainStorage {
     }
 
     fn list_keys(&self) -> Result<Vec<String>, SecureStorageError> {
+        Ok(self
+            .list_keys_with_labels()?
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect())
+    }
+
+    fn list_keys_with_labels(&self) -> Result<Vec<(String, Option<String>)>, SecureStorageError> {
         unsafe {
             let service_cf = make_cf_string(&self.service).ok_or_else(|| {
                 SecureStorageError::PlatformError("Failed to allocate CFString for service".into())
@@ -563,7 +752,7 @@ impl SecureStorageBackend for IosKeychainStorage {
             }
             let wrapper = CfWrapper(result);
             let count = security_ffi::CFArrayGetCount(wrapper.0);
-            let mut keys = Vec::with_capacity(count as usize);
+            let mut entries = Vec::with_capacity(count as usize);
             for i in 0..count {
                 let dict = security_ffi::CFArrayGetValueAtIndex(wrapper.0, i);
                 if !dict.is_null() {
@@ -573,12 +762,21 @@ impl SecureStorageBackend for IosKeychainStorage {
                     );
                     if !account_val.is_null() {
                         if let Some(key_str) = cf_string_to_string(account_val) {
-                            keys.push(key_str);
+                            let label_val = security_ffi::CFDictionaryGetValue(
+                                dict,
+                                security_ffi::kSecAttrLabel as security_ffi::CFTypeRef,
+                            );
+                            let label_opt = if !label_val.is_null() {
+                                cf_string_to_string(label_val)
+                            } else {
+                                None
+                            };
+                            entries.push((key_str, label_opt));
                         }
                     }
                 }
             }
-            Ok(keys)
+            Ok(entries)
         }
     }
 }
@@ -648,5 +846,267 @@ mod tests {
             Some(record.clone())
         );
         assert_eq!(store.find_by_host("Laptop").unwrap(), None);
+    }
+
+    type LabeledEntries = Arc<Mutex<HashMap<String, (Vec<u8>, Option<String>)>>>;
+    type Counter = Arc<std::sync::atomic::AtomicUsize>;
+
+    struct CountingLabeledBackend {
+        entries: LabeledEntries,
+        retrieves: Counter,
+        lists: Counter,
+    }
+
+    impl CountingLabeledBackend {
+        fn new() -> (Self, LabeledEntries, Counter, Counter) {
+            let entries = Arc::new(Mutex::new(HashMap::new()));
+            let retrieves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let lists = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            (
+                Self {
+                    entries: Arc::clone(&entries),
+                    retrieves: Arc::clone(&retrieves),
+                    lists: Arc::clone(&lists),
+                },
+                entries,
+                retrieves,
+                lists,
+            )
+        }
+    }
+
+    impl SecureStorageBackend for CountingLabeledBackend {
+        fn store_secret(&self, key: &str, secret: &[u8]) -> Result<(), SecureStorageError> {
+            self.store_secret_with_label(key, secret, None)
+        }
+
+        fn store_secret_with_label(
+            &self,
+            key: &str,
+            secret: &[u8],
+            label: Option<&str>,
+        ) -> Result<(), SecureStorageError> {
+            let mut map = self.entries.lock().unwrap();
+            map.insert(
+                key.to_string(),
+                (secret.to_vec(), label.map(str::to_string)),
+            );
+            Ok(())
+        }
+
+        fn retrieve_secret(&self, key: &str) -> Result<Option<Vec<u8>>, SecureStorageError> {
+            self.retrieves
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let map = self.entries.lock().unwrap();
+            Ok(map.get(key).map(|(bytes, _)| bytes.clone()))
+        }
+
+        fn delete_secret(&self, key: &str) -> Result<(), SecureStorageError> {
+            let mut map = self.entries.lock().unwrap();
+            map.remove(key);
+            Ok(())
+        }
+
+        fn list_keys(&self) -> Result<Vec<String>, SecureStorageError> {
+            self.lists
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let map = self.entries.lock().unwrap();
+            Ok(map.keys().cloned().collect())
+        }
+
+        fn list_keys_with_labels(
+            &self,
+        ) -> Result<Vec<(String, Option<String>)>, SecureStorageError> {
+            self.lists
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let map = self.entries.lock().unwrap();
+            Ok(map
+                .iter()
+                .map(|(k, (_, lbl))| (k.clone(), lbl.clone()))
+                .collect())
+        }
+    }
+
+    fn make_record(id: &str, name: &str, key_byte: u8) -> PairingRecord {
+        PairingRecord {
+            id: id.into(),
+            name: name.into(),
+            key: vec![key_byte; 32],
+            added_at_unix_ms: 1700000000000,
+            last_endpoint: None,
+            endpoint_aliases: Vec::new(),
+            relay_url: None,
+            relay_host_id: None,
+            trust: ferryx_rd_proto::PairingTrust::Owner,
+        }
+    }
+
+    #[test]
+    fn find_by_host_uses_o1_direct_lookup_and_cache_over_many_hosts() {
+        let (backend, _entries, retrieves, lists) = CountingLabeledBackend::new();
+        let store = MobilePairingStore::new(Box::new(backend));
+        for i in 0..100 {
+            store
+                .save_record(&make_record(
+                    &format!("host-id-{i:03}"),
+                    &format!("Workstation-{i:03}"),
+                    (i % 250) as u8 + 1,
+                ))
+                .unwrap();
+        }
+
+        // Cold cache: direct ID lookup should do 1 retrieve and 0 lists.
+        store.invalidate_cache();
+        retrieves.store(0, std::sync::atomic::Ordering::Relaxed);
+        lists.store(0, std::sync::atomic::Ordering::Relaxed);
+        let found = store.find_by_host("host-id-057").unwrap().unwrap();
+        assert_eq!(found.name, "Workstation-057");
+        assert_eq!(retrieves.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(lists.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // Warm cache: repeated ID and name lookups hit memory with 0 backend calls.
+        let found_again = store.find_by_host("workstation-057").unwrap().unwrap();
+        assert_eq!(found_again.id, "host-id-057");
+        assert_eq!(retrieves.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(lists.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // Cold cache name lookup with labels: 1 direct ID miss + 1 list + 1 matching retrieve.
+        store.invalidate_cache();
+        retrieves.store(0, std::sync::atomic::Ordering::Relaxed);
+        lists.store(0, std::sync::atomic::Ordering::Relaxed);
+        let found_by_name = store.find_by_host("WORKSTATION-088").unwrap().unwrap();
+        assert_eq!(found_by_name.id, "host-id-088");
+        assert_eq!(lists.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(retrieves.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        // Cold cache negative lookup against 100 labeled items: 1 direct miss + 1 list, 0 extra retrieves.
+        store.invalidate_cache();
+        retrieves.store(0, std::sync::atomic::Ordering::Relaxed);
+        lists.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(store.find_by_host("NonExistentHost").unwrap(), None);
+        assert_eq!(lists.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(retrieves.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn find_by_host_handles_legacy_unlabeled_and_corrupt_entries() {
+        let (backend, entries, _retrieves, _lists) = CountingLabeledBackend::new();
+        {
+            let mut map = entries.lock().unwrap();
+            // Legacy item saved without kSecAttrLabel
+            let legacy = make_record("legacy-id-1", "LegacyMac", 0x77);
+            map.insert(
+                format!("{PAIRING_KEY_PREFIX}legacy-id-1"),
+                (serde_json::to_vec(&legacy).unwrap(), None),
+            );
+            // Corrupt JSON entry
+            map.insert(
+                format!("{PAIRING_KEY_PREFIX}corrupt-json"),
+                (b"{not-valid-json".to_vec(), Some("CorruptHost".into())),
+            );
+            // Invalid key length entry
+            let mut bad_key = make_record("bad-key-id", "BadKeyHost", 0x11);
+            bad_key.key = vec![0x11; 5];
+            map.insert(
+                format!("{PAIRING_KEY_PREFIX}bad-key-id"),
+                (
+                    serde_json::to_vec(&bad_key).unwrap(),
+                    Some("BadKeyHost".into()),
+                ),
+            );
+            // Unrelated keychain entry
+            map.insert(
+                "other_app_secret".into(),
+                (b"irrelevant".to_vec(), Some("LegacyMac".into())),
+            );
+        }
+
+        let store = MobilePairingStore::new(Box::new(backend));
+        let found = store.find_by_host("legacymac").unwrap().unwrap();
+        assert_eq!(found.id, "legacy-id-1");
+        assert_eq!(store.find_by_host("CorruptHost").unwrap(), None);
+        assert_eq!(store.find_by_host("BadKeyHost").unwrap(), None);
+        assert_eq!(store.find_by_host("corrupt-json").unwrap(), None);
+        let all = store.load_all().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, "legacy-id-1");
+    }
+
+    #[test]
+    fn cache_stays_coherent_across_updates_deletes_and_invalidation() {
+        let (backend, _entries, retrieves, lists) = CountingLabeledBackend::new();
+        let store = MobilePairingStore::new(Box::new(backend));
+        let rec_v1 = make_record("host-1", "OldName", 0x10);
+        store.save_record(&rec_v1).unwrap();
+        let _ = store.load_all().unwrap();
+
+        // Warm load_all should not hit backend again.
+        retrieves.store(0, std::sync::atomic::Ordering::Relaxed);
+        lists.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(store.load_all().unwrap().len(), 1);
+        assert_eq!(retrieves.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(lists.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // Update record name & key: cache must reflect new name and drop old name.
+        let rec_v2 = make_record("host-1", "NewName", 0x20);
+        store.save_record(&rec_v2).unwrap();
+        assert_eq!(store.find_by_host("OldName").unwrap(), None);
+        assert_eq!(store.find_by_host("NewName").unwrap(), Some(rec_v2.clone()));
+
+        // Delete record: cache must immediately return None.
+        store.delete_record("host-1").unwrap();
+        assert_eq!(store.load_record("host-1").unwrap(), None);
+        assert_eq!(store.find_by_host("NewName").unwrap(), None);
+        assert!(store.load_all().unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_mobile_pairing_store_find_by_host() {
+        const HOSTS: usize = 100;
+        const ITERS: usize = 5_000;
+        let (backend, _entries, retrieves, lists) = CountingLabeledBackend::new();
+        let store = MobilePairingStore::new(Box::new(backend));
+        for i in 0..HOSTS {
+            store
+                .save_record(&make_record(
+                    &format!("host-id-{i:03}"),
+                    &format!("Workstation-{i:03}"),
+                    (i % 250) as u8 + 1,
+                ))
+                .unwrap();
+        }
+
+        // Cold O(1) ID lookups (invalidate between iterations to measure cold backend path).
+        retrieves.store(0, std::sync::atomic::Ordering::Relaxed);
+        lists.store(0, std::sync::atomic::Ordering::Relaxed);
+        let t0 = std::time::Instant::now();
+        for i in 0..ITERS {
+            store.invalidate_cache();
+            let id = format!("host-id-{:03}", i % HOSTS);
+            let found = store.find_by_host(&id).unwrap();
+            assert!(found.is_some());
+        }
+        let cold_id_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let cold_id_calls = retrieves.load(std::sync::atomic::Ordering::Relaxed)
+            + lists.load(std::sync::atomic::Ordering::Relaxed);
+
+        // Warm cached lookups.
+        let _ = store.load_all().unwrap();
+        retrieves.store(0, std::sync::atomic::Ordering::Relaxed);
+        lists.store(0, std::sync::atomic::Ordering::Relaxed);
+        let t1 = std::time::Instant::now();
+        for i in 0..ITERS {
+            let name = format!("Workstation-{:03}", i % HOSTS);
+            let found = store.find_by_host(&name).unwrap();
+            assert!(found.is_some());
+        }
+        let warm_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let warm_calls = retrieves.load(std::sync::atomic::Ordering::Relaxed)
+            + lists.load(std::sync::atomic::Ordering::Relaxed);
+
+        println!(
+            "10WH_BENCH ferryx-rd-mobile find_by_host hosts={HOSTS} iters={ITERS} cold_id_ms={cold_id_ms:.2} cold_id_backend_calls={cold_id_calls} warm_ms={warm_ms:.2} warm_backend_calls={warm_calls}"
+        );
     }
 }

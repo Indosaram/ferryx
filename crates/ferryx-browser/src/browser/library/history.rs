@@ -12,6 +12,7 @@
 //! Import lane contract: [`HistoryStore::import`] takes plain [`ImportedVisit`] values (url,
 //! title, visit time in ms since the Unix epoch, visit count).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -21,7 +22,14 @@ const FILE_NAME: &str = "history.sqlite";
 /// Per-URL visit rows kept for range deletes; older rows are trimmed per URL beyond this.
 pub const VISITS_PER_URL: i64 = 50;
 /// Current schema version (`PRAGMA user_version`).
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+/// Maximum rows per transaction during bulk history imports to bound WAL growth.
+const IMPORT_CHUNK_SIZE: usize = 5_000;
+/// Maximum URL ids per `IN (...)` batch when loading visits for sync export.
+const VISIT_BATCH_SIZE: usize = 500;
+/// Meta key recording when the last bulk import inserted rows, so incremental sync knows when to
+/// fall back to a full history export for historical imported timestamps.
+const META_LAST_IMPORT_AT: &str = "last_import_at";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -138,6 +146,10 @@ fn escape_like(term: &str) -> String {
         .replace('_', "\\_")
 }
 
+fn quote_fts5_term(term: &str) -> String {
+    format!("\"{}\"", term.replace('"', "\"\""))
+}
+
 /// Upserts one url row and adds its visit on `conn`, which the caller wraps in a transaction.
 fn insert_row(
     conn: &Connection,
@@ -147,29 +159,35 @@ fn insert_row(
     count: u32,
 ) -> Result<(), HistoryError> {
     let title = title.map(str::trim).filter(|title| !title.is_empty());
-    conn.execute(
-        "INSERT INTO urls (url, title, visit_count, last_visited_at, guid, updated_at, device_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?4, '')
-         ON CONFLICT(url) DO UPDATE SET
-             title = COALESCE(excluded.title, urls.title),
-             visit_count = urls.visit_count + excluded.visit_count,
-             last_visited_at = MAX(urls.last_visited_at, excluded.last_visited_at),
-             updated_at = MAX(urls.updated_at, excluded.updated_at),
-             device_id = ''",
-        params![url, title, count.max(1), visited_at, history_guid(url)],
-    )?;
-    let url_id: i64 = conn.query_row("SELECT id FROM urls WHERE url = ?1", [url], |row| {
-        row.get(0)
-    })?;
-    conn.execute(
-        "INSERT INTO visits (url_id, visited_at) VALUES (?1, ?2)",
-        params![url_id, visited_at],
-    )?;
-    conn.execute(
-        "DELETE FROM visits WHERE url_id = ?1 AND id NOT IN
-             (SELECT id FROM visits WHERE url_id = ?1 ORDER BY visited_at DESC LIMIT ?2)",
-        params![url_id, VISITS_PER_URL],
-    )?;
+    let (url_id, visit_count): (i64, i64) = {
+        let mut upsert = conn.prepare_cached(
+            "INSERT INTO urls (url, title, visit_count, last_visited_at, guid, updated_at, device_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?4, '')
+             ON CONFLICT(url) DO UPDATE SET
+                 title = COALESCE(excluded.title, urls.title),
+                 visit_count = urls.visit_count + excluded.visit_count,
+                 last_visited_at = MAX(urls.last_visited_at, excluded.last_visited_at),
+                 updated_at = MAX(urls.updated_at, excluded.updated_at),
+                 device_id = ''
+             RETURNING id, visit_count",
+        )?;
+        upsert.query_row(
+            params![url, title, count.max(1), visited_at, history_guid(url)],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?
+    };
+    {
+        let mut insert_visit =
+            conn.prepare_cached("INSERT INTO visits (url_id, visited_at) VALUES (?1, ?2)")?;
+        insert_visit.execute(params![url_id, visited_at])?;
+    }
+    if visit_count > VISITS_PER_URL {
+        let mut trim = conn.prepare_cached(
+            "DELETE FROM visits WHERE url_id = ?1 AND id NOT IN
+                 (SELECT id FROM visits WHERE url_id = ?1 ORDER BY visited_at DESC LIMIT ?2)",
+        )?;
+        trim.execute(params![url_id, VISITS_PER_URL])?;
+    }
     Ok(())
 }
 
@@ -194,6 +212,7 @@ impl HistoryStore {
         conn.busy_timeout(std::time::Duration::from_secs(2))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
              CREATE TABLE IF NOT EXISTS urls (
                  id INTEGER PRIMARY KEY,
                  url TEXT NOT NULL UNIQUE,
@@ -217,8 +236,12 @@ impl HistoryStore {
         Ok(store)
     }
 
-    /// Version 0 -> 1: sync columns on `urls` (backfilled from each row), the tombstone and
-    /// cleared-range tables. Additive and in one transaction, so a failure leaves version 0.
+    /// Runs additive schema migrations in one transaction so a failure leaves the previous version.
+    ///
+    /// * Version 0 -> 1: sync columns on `urls` (backfilled from each row), `tombstones` and
+    ///   `cleared_ranges` tables.
+    /// * Version 1 -> 2: covering visit-time index, `urls(updated_at)` index for delta sync, and
+    ///   external-content FTS5 trigram index `urls_fts` with sync triggers + one-time rebuild.
     fn migrate(&mut self) -> Result<(), HistoryError> {
         let version: i64 = self
             .conn
@@ -229,36 +252,64 @@ impl HistoryStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(
-            "ALTER TABLE urls ADD COLUMN guid TEXT;
-             ALTER TABLE urls ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;
-             ALTER TABLE urls ADD COLUMN device_id TEXT NOT NULL DEFAULT '';
-             UPDATE urls SET updated_at = last_visited_at;
-             CREATE TABLE IF NOT EXISTS tombstones (
-                 url TEXT PRIMARY KEY,
-                 guid TEXT NOT NULL,
-                 deleted_at INTEGER NOT NULL,
-                 device_id TEXT NOT NULL DEFAULT ''
-             );
-             CREATE TABLE IF NOT EXISTS cleared_ranges (
-                 id TEXT PRIMARY KEY,
-                 from_ms INTEGER NOT NULL,
-                 to_ms INTEGER NOT NULL,
-                 created_at INTEGER NOT NULL,
-                 device_id TEXT NOT NULL DEFAULT ''
-             );",
-        )?;
-        {
-            let urls: Vec<(i64, String)> = tx
-                .prepare("SELECT id, url FROM urls")?
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<Result<_, _>>()?;
-            let mut update = tx.prepare("UPDATE urls SET guid = ?2 WHERE id = ?1")?;
-            for (id, url) in urls {
-                update.execute(params![id, history_guid(&url)])?;
+        if version < 1 {
+            tx.execute_batch(
+                "ALTER TABLE urls ADD COLUMN guid TEXT;
+                 ALTER TABLE urls ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE urls ADD COLUMN device_id TEXT NOT NULL DEFAULT '';
+                 UPDATE urls SET updated_at = last_visited_at;
+                 CREATE TABLE IF NOT EXISTS tombstones (
+                     url TEXT PRIMARY KEY,
+                     guid TEXT NOT NULL,
+                     deleted_at INTEGER NOT NULL,
+                     device_id TEXT NOT NULL DEFAULT ''
+                 );
+                 CREATE TABLE IF NOT EXISTS cleared_ranges (
+                     id TEXT PRIMARY KEY,
+                     from_ms INTEGER NOT NULL,
+                     to_ms INTEGER NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     device_id TEXT NOT NULL DEFAULT ''
+                 );",
+            )?;
+            {
+                let urls: Vec<(i64, String)> = tx
+                    .prepare("SELECT id, url FROM urls")?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<_, _>>()?;
+                let mut update = tx.prepare("UPDATE urls SET guid = ?2 WHERE id = ?1")?;
+                for (id, url) in urls {
+                    update.execute(params![id, history_guid(&url)])?;
+                }
             }
+            tx.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS urls_by_guid ON urls(guid);")?;
         }
-        tx.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS urls_by_guid ON urls(guid);")?;
+        if version < 2 {
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS visits_by_url_time ON visits(url_id, visited_at DESC);
+                 CREATE INDEX IF NOT EXISTS urls_by_updated ON urls(updated_at);
+                 CREATE VIRTUAL TABLE IF NOT EXISTS urls_fts USING fts5(
+                     url,
+                     title,
+                     content='urls',
+                     content_rowid='id',
+                     tokenize='trigram'
+                 );
+                 CREATE TRIGGER IF NOT EXISTS urls_fts_ai AFTER INSERT ON urls BEGIN
+                     INSERT INTO urls_fts(rowid, url, title) VALUES (new.id, new.url, new.title);
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS urls_fts_ad AFTER DELETE ON urls BEGIN
+                     INSERT INTO urls_fts(urls_fts, rowid, url, title)
+                     VALUES ('delete', old.id, old.url, old.title);
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS urls_fts_au AFTER UPDATE OF url, title ON urls BEGIN
+                     INSERT INTO urls_fts(urls_fts, rowid, url, title)
+                     VALUES ('delete', old.id, old.url, old.title);
+                     INSERT INTO urls_fts(rowid, url, title) VALUES (new.id, new.url, new.title);
+                 END;
+                 INSERT INTO urls_fts(urls_fts) VALUES('rebuild');",
+            )?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(())
@@ -328,8 +379,40 @@ impl HistoryStore {
         limit: usize,
     ) -> Result<Vec<HistoryEntry>, HistoryError> {
         let now = now_ms();
-        let terms: Vec<String> = query
-            .split_whitespace()
+        let before_ms = before.unwrap_or(i64::MAX);
+        let limit = limit.min(10_000);
+        let raw_terms: Vec<&str> = query.split_whitespace().collect();
+        let use_fts = !raw_terms.is_empty()
+            && raw_terms
+                .iter()
+                .all(|term| term.chars().count() >= 3 && !term.contains('\0'));
+        if use_fts {
+            let match_expr = raw_terms
+                .iter()
+                .map(|term| quote_fts5_term(term))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut statement = self.conn.prepare_cached(
+                "SELECT urls.url, urls.title, urls.visit_count, urls.last_visited_at
+                 FROM urls_fts
+                 JOIN urls ON urls.id = urls_fts.rowid
+                 WHERE urls_fts MATCH ?2 AND urls.last_visited_at < ?1
+                 ORDER BY urls.last_visited_at DESC
+                 LIMIT ?3",
+            )?;
+            let rows = statement.query_map(
+                params![
+                    before_ms,
+                    match_expr,
+                    i64::try_from(limit).unwrap_or(10_000)
+                ],
+                |row| Self::map_entry(row, now),
+            )?;
+            return Ok(rows.collect::<Result<Vec<_>, _>>()?);
+        }
+
+        let terms: Vec<String> = raw_terms
+            .into_iter()
             .map(|t| format!("%{}%", escape_like(&t.to_lowercase())))
             .collect();
         let mut sql = String::from(
@@ -341,12 +424,9 @@ impl HistoryStore {
                 " AND (lower(url) LIKE ?{n} ESCAPE '\\' OR lower(COALESCE(title, '')) LIKE ?{n} ESCAPE '\\')"
             ));
         }
-        sql.push_str(&format!(
-            " ORDER BY last_visited_at DESC LIMIT {}",
-            limit.min(10_000)
-        ));
+        sql.push_str(&format!(" ORDER BY last_visited_at DESC LIMIT {limit}"));
         let mut statement = self.conn.prepare(&sql)?;
-        let mut values: Vec<rusqlite::types::Value> = vec![before.unwrap_or(i64::MAX).into()];
+        let mut values: Vec<rusqlite::types::Value> = vec![before_ms.into()];
         values.extend(terms.into_iter().map(rusqlite::types::Value::from));
         let rows = statement.query_map(rusqlite::params_from_iter(values), |row| {
             Self::map_entry(row, now)
@@ -407,9 +487,10 @@ impl HistoryStore {
         tx.execute(
             "UPDATE urls SET
                  last_visited_at = (SELECT MAX(visited_at) FROM visits WHERE visits.url_id = urls.id),
-                 visit_count = MIN(visit_count, (SELECT COUNT(*) FROM visits WHERE visits.url_id = urls.id))
+                 visit_count = MIN(visit_count, (SELECT COUNT(*) FROM visits WHERE visits.url_id = urls.id)),
+                 updated_at = MAX(updated_at, ?3)
              WHERE last_visited_at >= ?1 AND last_visited_at < ?2",
-            params![from, to],
+            params![from, to, now_ms()],
         )?;
         Self::record_cleared_range(&tx, from, to)?;
         tx.commit()?;
@@ -424,6 +505,38 @@ impl HistoryStore {
         Ok(())
     }
 
+    /// Loads up to [`VISITS_PER_URL`] deduplicated newest-first visit timestamps per URL id in
+    /// bounded `IN (...)` batches using the covering `visits_by_url_time(url_id, visited_at DESC)`
+    /// index.
+    fn load_visits_batched(&self, url_ids: &[i64]) -> Result<HashMap<i64, Vec<i64>>, HistoryError> {
+        let cap = usize::try_from(VISITS_PER_URL).unwrap_or(50);
+        let mut by_url: HashMap<i64, Vec<i64>> = HashMap::with_capacity(url_ids.len());
+        if url_ids.is_empty() {
+            return Ok(by_url);
+        }
+        for chunk in url_ids.chunks(VISIT_BATCH_SIZE) {
+            let mut sql = String::from("SELECT url_id, visited_at FROM visits WHERE url_id IN (");
+            for (index, _) in chunk.iter().enumerate() {
+                if index > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+            }
+            sql.push_str(") ORDER BY url_id, visited_at DESC");
+            let mut statement = self.conn.prepare(&sql)?;
+            let mut rows = statement.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+            while let Some(row) = rows.next()? {
+                let url_id: i64 = row.get(0)?;
+                let visited_at: i64 = row.get(1)?;
+                let times = by_url.entry(url_id).or_default();
+                if times.len() < cap && times.last() != Some(&visited_at) {
+                    times.push(visited_at);
+                }
+            }
+        }
+        Ok(by_url)
+    }
+
     /// Live URLs visited at or after `since` (newest first, at most `limit`) plus every
     /// tombstone newer than `since`: what this device offers to sync.
     pub fn sync_export(
@@ -431,66 +544,110 @@ impl HistoryStore {
         since: i64,
         limit: usize,
     ) -> Result<Vec<HistoryUrlState>, HistoryError> {
-        let mut out = Vec::new();
-        {
-            let mut urls = self.conn.prepare(
+        self.sync_export_filtered(since, None, limit)
+    }
+
+    /// Delta sync export for steady-state pushes after a completed sync: returns only live URLs
+    /// within the retention window (`last_visited_at >= since_last_visited`) whose `updated_at >=
+    /// since_updated_at` (indexed by `urls_by_updated`), plus tombstones with `deleted_at >=
+    /// since_updated_at.max(since_last_visited)`.
+    pub fn sync_export_updated_since(
+        &self,
+        since_last_visited: i64,
+        since_updated_at: i64,
+        limit: usize,
+    ) -> Result<Vec<HistoryUrlState>, HistoryError> {
+        self.sync_export_filtered(since_last_visited, Some(since_updated_at), limit)
+    }
+
+    fn sync_export_filtered(
+        &self,
+        since_last_visited: i64,
+        since_updated_at: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<HistoryUrlState>, HistoryError> {
+        type Row = (
+            i64,
+            Option<String>,
+            String,
+            Option<String>,
+            u32,
+            i64,
+            String,
+            Option<i64>,
+        );
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows: Vec<Row> = if let Some(updated_since) = since_updated_at {
+            let mut urls = self.conn.prepare_cached(
+                "SELECT urls.id, urls.guid, urls.url, urls.title, urls.visit_count, urls.updated_at,
+                        urls.device_id, tombstones.deleted_at
+                 FROM urls LEFT JOIN tombstones ON tombstones.url = urls.url
+                 WHERE urls.updated_at >= ?1 AND urls.last_visited_at >= ?2
+                 ORDER BY urls.last_visited_at DESC LIMIT ?3",
+            )?;
+            let mapped = urls.query_map(
+                params![updated_since, since_last_visited, limit_i64],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                },
+            )?;
+            mapped.collect::<Result<_, _>>()?
+        } else {
+            let mut urls = self.conn.prepare_cached(
                 "SELECT urls.id, urls.guid, urls.url, urls.title, urls.visit_count, urls.updated_at,
                         urls.device_id, tombstones.deleted_at
                  FROM urls LEFT JOIN tombstones ON tombstones.url = urls.url
                  WHERE urls.last_visited_at >= ?1 ORDER BY urls.last_visited_at DESC LIMIT ?2",
             )?;
-            let mut visits = self.conn.prepare(
-                "SELECT visited_at FROM visits WHERE url_id = ?1 ORDER BY visited_at DESC LIMIT ?2",
-            )?;
-            type Row = (
-                i64,
-                Option<String>,
-                String,
-                Option<String>,
-                u32,
-                i64,
-                String,
-                Option<i64>,
-            );
-            let rows: Vec<Row> = urls
-                .query_map(
-                    params![since, i64::try_from(limit).unwrap_or(i64::MAX)],
-                    |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                            row.get(6)?,
-                            row.get(7)?,
-                        ))
-                    },
-                )?
-                .collect::<Result<_, _>>()?;
-            for (id, guid, url, title, visit_count, updated_at, device_id, deleted_at) in rows {
-                let mut times: Vec<i64> = visits
-                    .query_map(params![id, VISITS_PER_URL], |row| row.get(0))?
-                    .collect::<Result<_, _>>()?;
-                times.dedup();
-                out.push(HistoryUrlState {
-                    guid: guid.unwrap_or_else(|| history_guid(&url)),
-                    url,
-                    title,
-                    visit_count,
-                    visits: times,
-                    updated_at,
-                    device_id,
-                    deleted_at,
-                });
-            }
+            let mapped = urls.query_map(params![since_last_visited, limit_i64], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            })?;
+            mapped.collect::<Result<_, _>>()?
+        };
+
+        let url_ids: Vec<i64> = rows.iter().map(|row| row.0).collect();
+        let mut visits_by_url = self.load_visits_batched(&url_ids)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, guid, url, title, visit_count, updated_at, device_id, deleted_at) in rows {
+            let times = visits_by_url.remove(&id).unwrap_or_default();
+            out.push(HistoryUrlState {
+                guid: guid.unwrap_or_else(|| history_guid(&url)),
+                url,
+                title,
+                visit_count,
+                visits: times,
+                updated_at,
+                device_id,
+                deleted_at,
+            });
         }
-        let mut tombstones = self.conn.prepare(
+
+        let tombstone_since = since_updated_at
+            .map(|updated_since| updated_since.max(since_last_visited))
+            .unwrap_or(since_last_visited);
+        let mut tombstones = self.conn.prepare_cached(
             "SELECT guid, url, deleted_at, device_id FROM tombstones
              WHERE deleted_at >= ?1 AND NOT EXISTS (SELECT 1 FROM urls WHERE urls.url = tombstones.url)",
         )?;
-        let dead = tombstones.query_map([since], |row| {
+        let dead = tombstones.query_map([tombstone_since], |row| {
             let deleted_at: i64 = row.get(2)?;
             Ok(HistoryUrlState {
                 guid: row.get(0)?,
@@ -507,6 +664,14 @@ impl HistoryStore {
             out.push(state?);
         }
         Ok(out)
+    }
+
+    /// Timestamp (ms since Unix epoch) of the most recent bulk history import that inserted rows,
+    /// if any.
+    pub fn last_import_at(&self) -> Result<Option<i64>, HistoryError> {
+        Ok(self
+            .meta(META_LAST_IMPORT_AT)?
+            .and_then(|value| value.parse::<i64>().ok()))
     }
 
     /// The live state of one URL by GUID, or its tombstone.
@@ -675,17 +840,27 @@ impl HistoryStore {
     /// Bulk insert for importers and the one-time localStorage migration. Returns rows inserted.
     pub fn import(&mut self, visits: &[ImportedVisit]) -> Result<usize, HistoryError> {
         let mut inserted = 0;
-        for visit in visits {
-            if !is_recordable_url(&visit.url) || visit.visited_at <= 0 {
-                continue;
+        for chunk in visits.chunks(IMPORT_CHUNK_SIZE) {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for visit in chunk {
+                if !is_recordable_url(&visit.url) || visit.visited_at <= 0 {
+                    continue;
+                }
+                insert_row(
+                    &tx,
+                    visit.url.trim(),
+                    visit.title.as_deref(),
+                    visit.visited_at,
+                    visit.visit_count,
+                )?;
+                inserted += 1;
             }
-            self.insert(
-                visit.url.trim(),
-                visit.title.as_deref(),
-                visit.visited_at,
-                visit.visit_count,
-            )?;
-            inserted += 1;
+            tx.commit()?;
+        }
+        if inserted > 0 {
+            self.set_meta(META_LAST_IMPORT_AT, &now_ms().to_string())?;
         }
         Ok(inserted)
     }
@@ -727,6 +902,13 @@ impl HistoryStore {
             "INSERT INTO meta (key, value) VALUES (?1, ?2)",
             params![key, stamp],
         )?;
+        if inserted > 0 {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![META_LAST_IMPORT_AT, now_ms().to_string()],
+            )?;
+        }
         tx.commit()?;
         Ok(Some(inserted))
     }
@@ -735,28 +917,39 @@ impl HistoryStore {
     /// the same time is a duplicate and is not added again. Returns (inserted, duplicates).
     pub fn import_new(&mut self, visits: &[ImportedVisit]) -> Result<(usize, usize), HistoryError> {
         let (mut inserted, mut duplicates) = (0, 0);
-        for visit in visits {
-            let url = visit.url.trim();
-            if !is_recordable_url(url) || visit.visited_at <= 0 {
-                continue;
+        for chunk in visits.chunks(IMPORT_CHUNK_SIZE) {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for visit in chunk {
+                let url = visit.url.trim();
+                if !is_recordable_url(url) || visit.visited_at <= 0 {
+                    continue;
+                }
+                let seen: bool = {
+                    let mut check = tx.prepare_cached(
+                        "SELECT EXISTS (SELECT 1 FROM urls WHERE url = ?1 AND (last_visited_at = ?2
+                             OR EXISTS (SELECT 1 FROM visits WHERE visits.url_id = urls.id AND visited_at = ?2)))",
+                    )?;
+                    check.query_row(params![url, visit.visited_at], |row| row.get(0))?
+                };
+                if seen {
+                    duplicates += 1;
+                    continue;
+                }
+                insert_row(
+                    &tx,
+                    url,
+                    visit.title.as_deref(),
+                    visit.visited_at,
+                    visit.visit_count,
+                )?;
+                inserted += 1;
             }
-            let seen: bool = self.conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM urls WHERE url = ?1 AND (last_visited_at = ?2
-                     OR EXISTS (SELECT 1 FROM visits WHERE visits.url_id = urls.id AND visited_at = ?2)))",
-                params![url, visit.visited_at],
-                |row| row.get(0),
-            )?;
-            if seen {
-                duplicates += 1;
-                continue;
-            }
-            self.insert(
-                url,
-                visit.title.as_deref(),
-                visit.visited_at,
-                visit.visit_count,
-            )?;
-            inserted += 1;
+            tx.commit()?;
+        }
+        if inserted > 0 {
+            self.set_meta(META_LAST_IMPORT_AT, &now_ms().to_string())?;
         }
         Ok((inserted, duplicates))
     }

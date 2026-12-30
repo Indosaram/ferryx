@@ -1284,10 +1284,13 @@ async fn desktop_scope_retains_offline_members_without_registering_or_deleting_l
     assert!(!before.desktop_local_snapshot_exists);
     let (observed_tx, observed_rx) = tokio::sync::oneshot::channel();
     let observed_tx = std::sync::Mutex::new(Some(observed_tx));
+    let observed_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_count_hook = observed_count.clone();
     let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
     let release_rx = std::sync::Mutex::new(release_rx);
     *service.transaction_probe.write() = Some(std::sync::Arc::new(move |stage| {
         if stage == "eventInventoryObserved" {
+            observed_count_hook.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             if let Some(tx) = observed_tx.lock().unwrap().take() {
                 tx.send(()).unwrap();
                 release_rx
@@ -1333,14 +1336,27 @@ async fn desktop_scope_retains_offline_members_without_registering_or_deleting_l
     .await
     .unwrap();
     release_tx.send(()).unwrap();
-    let stale = read.await.unwrap();
-    let stale: serde_json::Value = serde_json::from_slice(
-        &axum::body::to_bytes(stale.into_body(), 65536)
+    let recovered = read.await.unwrap();
+    assert_eq!(recovered.status().as_u16(), 200);
+    assert_eq!(
+        observed_count.load(std::sync::atomic::Ordering::Acquire),
+        2
+    );
+    let recovered: super::machine_protocol::Projects = serde_json::from_slice(
+        &axum::body::to_bytes(recovered.into_body(), 65536)
             .await
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(stale["error"]["code"], "STALE_REVISION");
+    assert!(recovered.desktop_local_snapshot_exists);
+    assert_eq!(
+        recovered
+            .projects
+            .iter()
+            .map(|p| p.workspace_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "b"]
+    );
     *service.transaction_probe.write() = None;
     for unavailable in [false, true, false] {
         let response =
@@ -1564,4 +1580,386 @@ async fn session_reads_are_isolated_from_saturated_project_reads_and_worktree_ga
     drop(state);
     drop(server);
     root.close().unwrap();
+}
+
+#[tokio::test]
+async fn dirty_worktree_observation_does_not_invalidate_project_inventory_or_other_workspace_delete()
+{
+    use axum::{
+        body::Bytes,
+        extract::{Path, Query, State},
+        http::HeaderMap,
+    };
+    let (root, server, token, ws_a, ws_b, wt_b_path) = ferryx_foundation::blocking::run_blocking(
+        || {
+            let root = tempfile::tempdir().unwrap();
+            let repo_a = root.path().join("repo-a");
+            let repo_b = root.path().join("repo-b");
+            for repo in [&repo_a, &repo_b] {
+                std::fs::create_dir_all(repo).unwrap();
+                crate::worktree::run_git(repo, &["init", "--quiet"]).unwrap();
+                crate::worktree::run_git(
+                    repo,
+                    &[
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.invalid",
+                        "commit",
+                        "--allow-empty",
+                        "-m",
+                        "init",
+                    ],
+                )
+                .unwrap();
+            }
+            let server = DaemonServer::new_with_paths(
+                Some(root.path().join("data/config")),
+                Some(root.path().join("data/auth")),
+            );
+            let state = server.remote_state();
+            let pin = state
+                .auth_manager
+                .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
+                .unwrap();
+            let (token, _) = state
+                .auth_manager
+                .exchange_pairing_code(&pin, "cross-workspace-isolation")
+                .unwrap();
+            let workspaces = &state.machine_services.as_ref().unwrap().workspaces;
+            let ws_a = workspaces
+                .register_machine(repo_a.to_str().unwrap())
+                .unwrap();
+            let ws_b = workspaces
+                .register_machine(repo_b.to_str().unwrap())
+                .unwrap();
+            let manager_a = workspaces.worktree_manager(&ws_a, false).unwrap();
+            let wt_a = manager_a.worktree_path_for(&ws_a, "keep-a").unwrap();
+            manager_a
+                .create_worktree(crate::worktree::CreateWorktreeOptions {
+                    ws_id: ws_a.clone(),
+                    slug: "keep-a".into(),
+                    path: wt_a,
+                    base_ref: None,
+                })
+                .unwrap();
+            let manager_b = workspaces.worktree_manager(&ws_b, false).unwrap();
+            let wt_b = manager_b.worktree_path_for(&ws_b, "dirty-b").unwrap();
+            manager_b
+                .create_worktree(crate::worktree::CreateWorktreeOptions {
+                    ws_id: ws_b.clone(),
+                    slug: "dirty-b".into(),
+                    path: wt_b.clone(),
+                    base_ref: None,
+                })
+                .unwrap();
+            Ok((root, server, token, ws_a, ws_b, wt_b))
+        },
+    )
+    .await
+    .unwrap();
+
+    let state = server.remote_state().clone();
+    let service = state.machine_services.as_ref().unwrap().workspaces.clone();
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+
+    let preview_a = super::workspace_api::worktrees::read(
+        state.clone(),
+        headers.clone(),
+        Some(format!("workspaceId={ws_a}&wsId={ws_a}&slug=keep-a")),
+        true,
+    )
+    .await;
+    assert_eq!(preview_a.status().as_u16(), 200);
+    let preview_a: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(preview_a.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let preview_a_revision = preview_a["revision"].clone();
+    let catalog_rev_before = service.catalog().unwrap().revision;
+
+    let (observed_tx, observed_rx) = tokio::sync::oneshot::channel();
+    let observed_tx = std::sync::Mutex::new(Some(observed_tx));
+    let observed_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_count_hook = observed_count.clone();
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let release_rx = std::sync::Mutex::new(release_rx);
+    *service.transaction_probe.write() = Some(std::sync::Arc::new(move |stage| {
+        if stage == "eventInventoryObserved" {
+            observed_count_hook.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if let Some(tx) = observed_tx.lock().unwrap().take() {
+                tx.send(()).unwrap();
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+            }
+        }
+    }));
+
+    let racing_state = state.clone();
+    let racing_headers = headers.clone();
+    let projects_read = tokio::spawn(async move {
+        super::workspace_api::list_scoped(
+            State(racing_state),
+            Query(serde_json::from_value(serde_json::json!({})).unwrap()),
+            racing_headers,
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), observed_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let wt_b_dirty1 = wt_b_path.join("agent-edit.txt");
+    ferryx_foundation::blocking::run_blocking(move || {
+        std::fs::write(&wt_b_dirty1, "dirty").unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let list_b = super::workspace_api::worktrees::read(
+        state.clone(),
+        headers.clone(),
+        Some(format!("workspaceId={ws_b}")),
+        false,
+    )
+    .await;
+    let release_guard = release_tx.send(());
+    let projects_resp = projects_read.await.unwrap();
+    *service.transaction_probe.write() = None;
+    release_guard.unwrap();
+    assert_eq!(list_b.status().as_u16(), 200);
+    let list_b_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(list_b.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let list_b_rev = list_b_body["revision"].clone();
+    assert_eq!(
+        service.catalog().unwrap().revision,
+        catalog_rev_before,
+        "dirty worktree observation on ws_b must not bump global catalog.revision"
+    );
+    assert_eq!(projects_resp.status().as_u16(), 200);
+    assert_eq!(
+        observed_count.load(std::sync::atomic::Ordering::Acquire),
+        1,
+        "GET /projects must succeed on first probe with zero STALE_REVISION retries"
+    );
+
+    let delete_a = super::workspace_api::worktrees::mutate_worktree(
+        state.clone(),
+        headers.clone(),
+        Bytes::from(
+            serde_json::json!({
+                "requestId": uuid::Uuid::new_v4().to_string(),
+                "workspaceId": ws_a,
+                "worktree": { "wsId": ws_a, "slug": "keep-a" },
+                "deleteBranch": true,
+                "expectedRevision": preview_a_revision,
+            })
+            .to_string(),
+        ),
+        true,
+    )
+    .await;
+    assert_eq!(delete_a.status().as_u16(), 204);
+
+    let catalog_rev_after_delete_a = service.catalog().unwrap().revision;
+    let wt_b_dirty2 = wt_b_path.join("agent-edit-2.txt");
+    ferryx_foundation::blocking::run_blocking(move || {
+        std::fs::write(&wt_b_dirty2, "more dirty").unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let stale_delete_b = super::workspace_api::worktrees::mutate_worktree(
+        state.clone(),
+        headers.clone(),
+        Bytes::from(
+            serde_json::json!({
+                "requestId": uuid::Uuid::new_v4().to_string(),
+                "workspaceId": ws_b,
+                "worktree": { "wsId": ws_b, "slug": "dirty-b" },
+                "deleteBranch": false,
+                "destructive": true,
+                "expectedRevision": list_b_rev,
+            })
+            .to_string(),
+        ),
+        true,
+    )
+    .await;
+    assert_eq!(stale_delete_b.status().as_u16(), 409);
+    let stale_b_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(stale_delete_b.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stale_b_body["error"]["code"], "STALE_REVISION");
+
+    let ws_b_repo = service.catalog().unwrap().workspaces[&ws_b]
+        .repo_root
+        .clone();
+    let sync_svc = service.clone();
+    let sync_ws_b = ws_b.clone();
+    ferryx_foundation::blocking::run_blocking(move || {
+        sync_svc
+            .sync_desktop_local_projects(vec![super::workspace_catalog::DesktopLocalProject {
+                workspace_id: sync_ws_b,
+                repo_root: ws_b_repo,
+            }])
+            .unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let catalog_rev_before_dirty3 = service.catalog().unwrap().revision;
+    assert!(catalog_rev_before_dirty3.0 > catalog_rev_after_delete_a.0);
+    let wt_b_dirty3 = wt_b_path.join("agent-edit-3.txt");
+    ferryx_foundation::blocking::run_blocking(move || {
+        std::fs::write(&wt_b_dirty3, "even more dirty").unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let list_b_3 = super::workspace_api::worktrees::read(
+        state.clone(),
+        headers.clone(),
+        Some(format!("workspaceId={ws_b}")),
+        false,
+    )
+    .await;
+    assert_eq!(list_b_3.status().as_u16(), 200);
+    let list_b_3_rev: u64 = serde_json::from_slice::<serde_json::Value>(
+        &axum::body::to_bytes(list_b_3.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap()["revision"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let unregister_b = super::workspace_api::unregister(
+        State(state.clone()),
+        Path(ws_b.clone()),
+        headers.clone(),
+        Bytes::from(
+            serde_json::json!({
+                "requestId": uuid::Uuid::new_v4().to_string(),
+                "expectedRevision": catalog_rev_before_dirty3,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(unregister_b.status().as_u16(), 204);
+    let final_catalog = service.catalog().unwrap();
+    assert!(!final_catalog.workspaces.contains_key(&ws_b));
+    assert!(!final_catalog.ownership.contains_key(&ws_b));
+    assert!(!final_catalog.worktree_observations.contains_key(&ws_b));
+    assert!(final_catalog
+        .desktop_local_projects
+        .as_ref()
+        .is_some_and(|members| members.iter().all(|m| m.workspace_id != ws_b)));
+    assert!(
+        final_catalog.revision.0 >= list_b_3_rev,
+        "HTTP unregister must preserve ws_b's worktree revision high-water mark ({list_b_3_rev})"
+    );
+    assert_eq!(
+        service.worktree_manager(&ws_b, false).err().as_deref(),
+        Some("PROJECT_NOT_FOUND")
+    );
+
+    drop(service);
+    drop(state);
+    drop(server);
+    ferryx_foundation::blocking::run_blocking(move || {
+        root.close().unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn list_scoped_returns_stale_revision_when_all_retry_attempts_race() {
+    use axum::{
+        extract::{Query, State},
+        http::HeaderMap,
+    };
+    let (root, server, token) = ferryx_foundation::blocking::run_blocking(|| {
+        let root = tempfile::tempdir().unwrap();
+        let server = DaemonServer::new_with_paths(
+            Some(root.path().join("data/config")),
+            Some(root.path().join("data/auth")),
+        );
+        let state = server.remote_state();
+        let pin = state
+            .auth_manager
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
+            .unwrap();
+        let (token, _) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "bounded-stale")
+            .unwrap();
+        Ok((root, server, token))
+    })
+    .await
+    .unwrap();
+    let state = server.remote_state().clone();
+    let service = state.machine_services.as_ref().unwrap().workspaces.clone();
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts_hook = attempts.clone();
+    let mutator = service.clone();
+    let base_dir = root.path().to_path_buf();
+    *service.transaction_probe.write() = Some(std::sync::Arc::new(move |stage| {
+        if stage == "eventInventoryObserved" {
+            let n = attempts_hook.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let dir = base_dir.join(format!("racing-{n}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            mutator
+                .register(&format!("racing-{n}"), dir.to_str().unwrap())
+                .unwrap();
+        }
+    }));
+
+    let response = super::workspace_api::list_scoped(
+        State(state.clone()),
+        Query(serde_json::from_value(serde_json::json!({})).unwrap()),
+        headers,
+    )
+    .await;
+    *service.transaction_probe.write() = None;
+    assert_eq!(response.status().as_u16(), 409);
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::Acquire), 3);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["error"]["code"], "STALE_REVISION");
+
+    drop(service);
+    drop(state);
+    drop(server);
+    ferryx_foundation::blocking::run_blocking(move || {
+        root.close().unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
 }

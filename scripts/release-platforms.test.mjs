@@ -1686,8 +1686,41 @@ function createMacFinalizeFixture(tmp, { notaryStatus = "Accepted", micDriver = 
       return { status: 0, stdout: "", stderr: "" };
     }
     if (command === "hdiutil") {
-      const srcFolder = args[args.indexOf("-srcfolder") + 1];
-      writeFileSync(args[args.length - 1], JSON.stringify(snapshotTree(srcFolder)));
+      const sub = args[0];
+      if (sub === "create") {
+        const srcFolder = args[args.indexOf("-srcfolder") + 1];
+        const outPath = args[args.length - 1];
+        const fmt = args.includes("-format") ? args[args.indexOf("-format") + 1] : "UDZO";
+        if (fmt === "UDRW") {
+          const volDir = `${outPath}.vol`;
+          rmSync(volDir, { recursive: true, force: true });
+          cpSync(srcFolder, volDir, { recursive: true });
+          writeFileSync(outPath, volDir);
+        } else {
+          writeFileSync(outPath, JSON.stringify(snapshotTree(srcFolder)));
+        }
+        return { status: 0, stdout: "", stderr: "" };
+      }
+      if (sub === "attach") {
+        const rwPath = args[args.length - 1];
+        const volDir = readFileSync(rwPath, "utf8");
+        const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>system-entities</key><array>
+  <dict><key>dev-entry</key><string>/dev/disk99s1</string><key>mount-point</key><string>${volDir}</string></dict>
+</array></dict></plist>`;
+        return { status: 0, stdout: plist, stderr: "" };
+      }
+      if (sub === "detach") {
+        return { status: 0, stdout: "", stderr: "" };
+      }
+      if (sub === "convert") {
+        const rwPath = args[1];
+        const volDir = readFileSync(rwPath, "utf8");
+        const outPath = args[args.indexOf("-o") + 1];
+        writeFileSync(outPath, JSON.stringify(snapshotTree(volDir)));
+        rmSync(volDir, { recursive: true, force: true });
+        return { status: 0, stdout: "", stderr: "" };
+      }
       return { status: 0, stdout: "", stderr: "" };
     }
     if (command === "xcrun" && args[0] === "notarytool") {
@@ -1999,7 +2032,7 @@ test(`recreateDmgFromApp: packages ${appName} as Ferryx.app`, () => {
     cpSync(fixture.appPath, appPath, { recursive: true });
     const stagingDir = join(fixture.workspaceDir, "dmg-staging");
 
-    const { volumeName } = recreateDmgFromApp({
+    const { volumeName, styled } = recreateDmgFromApp({
       appPath,
       dmgPath: fixture.dmgPath,
       stagingDir,
@@ -2007,15 +2040,24 @@ test(`recreateDmgFromApp: packages ${appName} as Ferryx.app`, () => {
     });
 
     assert.equal(volumeName, "Ferryx");
+    assert.equal(styled, true);
     const snapshot = JSON.parse(readFileSync(fixture.dmgPath, "utf8"));
     assert.equal(snapshot["Ferryx.app/Contents/MacOS/ferryx"], "macho:main+signed");
-    assert.deepEqual([...new Set(Object.keys(snapshot).map((entry) => entry.split(/[\\/]/)[0]))].sort(), ["Applications", "Ferryx.app"]);
+    assert.deepEqual(
+      [...new Set(Object.keys(snapshot).map((entry) => entry.split(/[\\/]/)[0]))].sort(),
+      [".DS_Store", ".VolumeIcon.icns", ".background.tiff", "Applications", "Ferryx.app"],
+    );
+    assert.ok(snapshot[".DS_Store"].includes("Bud1"), "DMG .DS_Store must carry a Bud1 header");
     assert.equal(readFileSync(join(appPath, "Contents", "MacOS", "ferryx"), "utf8"), "macho:main+signed");
     assert.equal(existsSync(stagingDir), false, "staging directory must be cleaned up");
     assert.match(
       fixture.calls.find((c) => c.startsWith("hdiutil create")),
       /-volname Ferryx .*-srcfolder .*dmg-staging/,
     );
+    assert.ok(fixture.calls.some((c) => c.startsWith("hdiutil attach")));
+    assert.ok(fixture.calls.some((c) => c.startsWith("xattr -wx com.apple.FinderInfo")));
+    assert.ok(fixture.calls.some((c) => c.startsWith("hdiutil detach")));
+    assert.ok(fixture.calls.some((c) => c.startsWith("hdiutil convert")));
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

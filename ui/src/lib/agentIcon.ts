@@ -48,6 +48,10 @@ export const AGENT_LOGO_ALIASES: Record<string, keyof typeof SUPPORTED_AGENT_LOG
   omp: "pi",
   mhc: "maho",
   claude_code: "claude",
+  // Harness ids the hub gives one agent reached another way.
+  "claude-acp": "claude",
+  "agy-acp": "antigravity",
+  "omo-compatible": "omo",
 };
 
 // Brands whose official mark carries no color of its own (Cursor, xAI, OpenCode,

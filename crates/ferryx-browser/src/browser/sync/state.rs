@@ -11,9 +11,10 @@
 //! Every call does blocking I/O; open one handle per operation from a blocking thread. SQLite's
 //! WAL lets the background sync and an IPC call use separate handles at once.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -67,6 +68,7 @@ impl SyncState {
             .map_err(SyncError::local)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
              CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS mirror (
                  collection TEXT NOT NULL,
@@ -178,6 +180,97 @@ impl SyncState {
                 params![collection, id, version, hash],
             )
             .map_err(SyncError::local)?;
+        Ok(())
+    }
+
+    /// Loads every mirrored `(id -> (version, hash))` entry for `collection` in a single scan.
+    ///
+    /// # Errors
+    /// [`SyncError::Local`] on a database failure.
+    pub fn load_mirror_map(
+        &self,
+        collection: &str,
+    ) -> Result<HashMap<String, (i64, String)>, SyncError> {
+        let mut statement = self
+            .conn
+            .prepare_cached("SELECT id, version, hash FROM mirror WHERE collection = ?1")
+            .map_err(SyncError::local)?;
+        let rows = statement
+            .query_map([collection], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (row.get::<_, i64>(1)?, row.get::<_, String>(2)?),
+                ))
+            })
+            .map_err(SyncError::local)?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (id, entry) = row.map_err(SyncError::local)?;
+            map.insert(id, entry);
+        }
+        Ok(map)
+    }
+
+    /// Persists a batch of `(collection, id, version, hash)` mirror updates and optionally
+    /// advances `config.cursor` (when `cursor > config.cursor`) atomically in one `IMMEDIATE`
+    /// transaction.
+    ///
+    /// # Errors
+    /// [`SyncError::Local`] on a database failure.
+    pub fn set_mirrors_batch(
+        &self,
+        entries: &[(String, String, i64, String)],
+        cursor: Option<i64>,
+    ) -> Result<(), SyncError> {
+        if entries.is_empty() {
+            let Some(next_cursor) = cursor else {
+                return Ok(());
+            };
+            let mut config = self.config()?;
+            if next_cursor <= config.cursor {
+                return Ok(());
+            }
+            config.cursor = next_cursor;
+            return self.set_config(&config);
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(SyncError::local)?;
+        {
+            let mut statement = tx
+                .prepare_cached(
+                    "INSERT INTO mirror (collection, id, version, hash) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(collection, id) DO UPDATE SET version = excluded.version, hash = excluded.hash",
+                )
+                .map_err(SyncError::local)?;
+            for (collection, id, version, hash) in entries {
+                statement
+                    .execute(params![collection, id, version, hash])
+                    .map_err(SyncError::local)?;
+            }
+        }
+        if let Some(next_cursor) = cursor {
+            let current: Option<String> = tx
+                .query_row("SELECT value FROM meta WHERE key = 'config'", [], |row| {
+                    row.get(0)
+                })
+                .optional()
+                .map_err(SyncError::local)?;
+            let mut config = match current {
+                Some(text) => serde_json::from_str(&text).unwrap_or_default(),
+                None => SyncConfig::default(),
+            };
+            if next_cursor > config.cursor {
+                config.cursor = next_cursor;
+                let text = serde_json::to_string(&config).map_err(SyncError::local)?;
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES ('config', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [text],
+                )
+                .map_err(SyncError::local)?;
+            }
+        }
+        tx.commit().map_err(SyncError::local)?;
         Ok(())
     }
 

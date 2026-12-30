@@ -180,7 +180,7 @@ export function retryAfterSecondsFrom(error: unknown): number | undefined {
 
 /** Backoff before the one automatic re-read of a retryable projects refusal. */
 export const PROJECTS_RETRY_BACKOFF_MS = 400;
-const RETRYABLE_PROJECTS_CODES = new Set(["CAPACITY_EXCEEDED", "TIMEOUT"]);
+const RETRYABLE_PROJECTS_CODES = new Set(["CAPACITY_EXCEEDED", "TIMEOUT", "STALE_REVISION"]);
 
 /** The structured `{ code, message, retryable }` body of a refused projects read, if it sent one. */
 function projectsRefusalBody(res: { status: number; body: Uint8Array }): { code?: string; message?: string; retryable?: boolean } {
@@ -597,10 +597,18 @@ export function useAccountWorktrees(
         }
         const desktopLocalSnapshotExists = projsData.desktopLocalSnapshotExists === true;
         if (!autoScoped && desktopLocalSnapshotExists) {
-          const scoped = await localTunnel.transport.fetchLike("/api/v1/workspace/projects?scope=desktopLocal", {
+          let scoped = await localTunnel.transport.fetchLike("/api/v1/workspace/projects?scope=desktopLocal", {
             headers: { Authorization: `Bearer ${pair.token}` },
           });
-          if (scoped.status < 200 || scoped.status >= 300) throw new Error("Desktop projects query failed");
+          if (isRetryableProjectsRefusal(scoped)) {
+            await new Promise<void>((done) => setTimeout(done, PROJECTS_RETRY_BACKOFF_MS));
+            if (!isGenerationAlive()) return;
+            scoped = await localTunnel.transport.fetchLike("/api/v1/workspace/projects?scope=desktopLocal", {
+              headers: { Authorization: `Bearer ${pair.token}` },
+            });
+          }
+          if (!isGenerationAlive()) return;
+          if (scoped.status < 200 || scoped.status >= 300) throw projectsRefusal(scoped);
           projsData = JSON.parse(new TextDecoder().decode(scoped.body));
           if (!isGenerationAlive()) return;
         }

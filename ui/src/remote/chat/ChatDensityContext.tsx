@@ -39,6 +39,8 @@ export interface ChatDensityClasses {
   readonly userBubble: string;
   /** Outer composer form container (single column on desktop; framed panel on mobile). */
   readonly composerForm: string;
+  /** The card an answer's prose sits in; a phone gives the prose the whole width instead. */
+  readonly assistantBubble: string;
   /** Footer horizontal gutter shared by the decision dock and composer. */
   readonly footerGutter: string;
   /** Inner composer width and padding wrapper around the card. */
@@ -156,7 +158,8 @@ const DESKTOP: ChatDensityClasses = {
   columnWidth: "max-w-[46rem]",
   streamPadding: "px-5 pt-4 pb-3",
   userRow: "max-w-[80%]",
-  userBubble: "rounded-2xl p-3 text-sm leading-relaxed",
+  userBubble: "rounded-2xl px-3.5 py-2 text-sm leading-relaxed",
+  assistantBubble: "min-w-0 w-fit max-w-full rounded-2xl border border-chat-border bg-chat-surface px-4 py-3 [&_.chat-markdown>:last-child]:mb-0",
   composerForm: "mx-auto flex w-full max-w-[46rem] flex-col pb-3 pt-1 select-none",
   footerGutter: "px-5",
   composerInner: "flex w-full flex-col",
@@ -166,7 +169,7 @@ const DESKTOP: ChatDensityClasses = {
   composerLeftGroup: "shrink-0 items-center gap-1",
   composerRightGroup: "min-w-0 flex-1 flex-wrap items-center justify-end gap-1",
   sessionOptionsWrap: "min-w-0 flex-wrap gap-0.5",
-  pill: "h-7 rounded-lg bg-transparent px-2 text-xs text-chat-foreground-secondary hover:bg-chat-surface-hover hover:text-chat-foreground",
+  pill: "h-7 rounded-lg bg-transparent px-1.5 text-[13px] font-medium text-chat-foreground-secondary hover:bg-chat-surface-hover hover:text-chat-foreground",
   optionRow: "min-h-8 text-[13px]",
   optionInput: "h-8 text-xs",
   iconButton: "size-7",
@@ -222,19 +225,18 @@ const MOBILE: ChatDensityClasses = {
   streamPadding: "px-3 pt-4 pb-3 sm:px-5",
   userRow: "max-w-[88%]",
   userBubble: "rounded-2xl border border-chat-border/50 px-3.5 py-2.5 text-base leading-[1.6]",
+  assistantBubble: "",
   composerForm:
     "mx-auto mb-2 flex w-[calc(100%-1.5rem)] max-w-[60rem] flex-col rounded-xl bg-chat-composer-panel pb-safe select-none",
   footerGutter: "",
   composerInner: "mx-auto flex w-full max-w-[780px] flex-col px-3 py-2",
   composerSurface: "rounded-[20px]",
   input: "min-h-11 px-3.5 pt-2.5 text-base",
-  composerControlsRow: "flex-wrap px-2 pb-1.5 pt-0.5",
-  // Its own width decides the wrap: when the model name and the voice controls do not share a line,
-  // the actions move below instead of squeezing the name to a letter.
-  composerLeftGroup: "min-w-0 max-w-full grow flex-nowrap items-center gap-1 overflow-x-auto scrollbar-none [mask-image:linear-gradient(to_right,black_calc(100%-24px),transparent)]",
-  composerRightGroup: "ml-auto shrink-0 items-center gap-1",
+  composerControlsRow: "px-2 pb-1.5 pt-0.5",
+  composerLeftGroup: "min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto scrollbar-none [mask-image:linear-gradient(to_right,black_calc(100%-24px),transparent)]",
+  composerRightGroup: "shrink-0 items-center gap-1",
   sessionOptionsWrap: "shrink-0 flex-nowrap gap-1",
-  pill: "min-h-11 rounded-full bg-chat-surface-raised px-3.5 text-[13.5px] text-chat-foreground hover:bg-chat-surface-hover",
+  pill: "min-h-11 min-w-11 justify-center rounded-full bg-transparent px-2.5 text-[13.5px] text-chat-foreground-secondary hover:bg-chat-surface-hover hover:text-chat-foreground",
   optionRow: "min-h-11 text-[15px]",
   optionInput: "min-h-11 text-base",
   iconButton: "size-11",

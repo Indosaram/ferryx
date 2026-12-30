@@ -56,6 +56,137 @@ export function decodeFrames(buffer: Uint8Array): { messages: Uint8Array[]; rest
   };
 }
 
+/**
+ * O(1)-amortized streaming decoder for 4-byte big-endian length-prefixed frames.
+ * Avoids quadratic concat/copy churn when a frame arrives across many small chunks,
+ * peeking the 4-byte header across chunk boundaries and materializing each complete
+ * frame once into a clean local Uint8Array.
+ */
+export class FrameDecoder {
+  private chunks: Uint8Array[] = [];
+  private headIndex = 0;
+  private headOffset = 0;
+  private bufferedBytes = 0;
+
+  get pendingBytes(): number {
+    return this.bufferedBytes;
+  }
+
+  push(chunk: Uint8Array): void {
+    if (chunk.length === 0) return;
+    this.chunks.push(chunk);
+    this.bufferedBytes += chunk.length;
+  }
+
+  private peekUint32BE(): number {
+    const first = this.chunks[this.headIndex]!;
+    const avail = first.length - this.headOffset;
+    if (avail >= 4) {
+      const o = this.headOffset;
+      return (
+        ((first[o]! << 24) |
+          (first[o + 1]! << 16) |
+          (first[o + 2]! << 8) |
+          first[o + 3]!) >>> 0
+      );
+    }
+    let value = 0;
+    let remaining = 4;
+    let ci = this.headIndex;
+    let co = this.headOffset;
+    while (remaining > 0) {
+      const c = this.chunks[ci]!;
+      value = value * 256 + c[co]!;
+      co += 1;
+      remaining -= 1;
+      if (co === c.length) {
+        ci += 1;
+        co = 0;
+      }
+    }
+    return value >>> 0;
+  }
+
+  private consume(count: number): void {
+    let remaining = count;
+    while (remaining > 0) {
+      const c = this.chunks[this.headIndex]!;
+      const avail = c.length - this.headOffset;
+      if (remaining < avail) {
+        this.headOffset += remaining;
+        this.bufferedBytes -= remaining;
+        return;
+      }
+      remaining -= avail;
+      this.bufferedBytes -= avail;
+      this.headIndex += 1;
+      this.headOffset = 0;
+    }
+    this.compact();
+  }
+
+  private readExact(count: number): Uint8Array {
+    const out = new Uint8Array(count);
+    let written = 0;
+    while (written < count) {
+      const c = this.chunks[this.headIndex]!;
+      const avail = c.length - this.headOffset;
+      const take = Math.min(avail, count - written);
+      out.set(c.subarray(this.headOffset, this.headOffset + take), written);
+      written += take;
+      this.headOffset += take;
+      this.bufferedBytes -= take;
+      if (this.headOffset === c.length) {
+        this.headIndex += 1;
+        this.headOffset = 0;
+      }
+    }
+    this.compact();
+    return out;
+  }
+
+  private compact(): void {
+    if (this.headIndex === this.chunks.length) {
+      this.chunks.length = 0;
+      this.headIndex = 0;
+      this.headOffset = 0;
+    } else if (this.headIndex >= 64 && this.headIndex * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.headIndex);
+      this.headIndex = 0;
+    }
+  }
+
+  pullFrame(): Uint8Array | null {
+    if (this.bufferedBytes < 4) return null;
+    const frameLen = this.peekUint32BE();
+    if (frameLen > MAX_HANDSHAKE_MESSAGE) {
+      throw new Error(
+        `FRAME_TOO_LARGE: declared frame length ${frameLen} exceeds MAX_HANDSHAKE_MESSAGE (${MAX_HANDSHAKE_MESSAGE})`,
+      );
+    }
+    if (this.bufferedBytes < 4 + frameLen) return null;
+    this.consume(4);
+    return this.readExact(frameLen);
+  }
+
+  pullFrames(): Uint8Array[] {
+    const messages: Uint8Array[] = [];
+    while (true) {
+      const frame = this.pullFrame();
+      if (frame === null) break;
+      messages.push(frame);
+    }
+    return messages;
+  }
+
+  clear(): void {
+    this.chunks.length = 0;
+    this.headIndex = 0;
+    this.headOffset = 0;
+    this.bufferedBytes = 0;
+  }
+}
+
 export interface NoisePrimitives {
   generateEphemeralKey(): Promise<{ publicKey: Uint8Array; privateKey: Uint8Array }>;
   x25519(privateKey: Uint8Array, publicKey: Uint8Array): Promise<Uint8Array>;

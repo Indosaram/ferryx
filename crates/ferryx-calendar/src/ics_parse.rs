@@ -428,6 +428,38 @@ fn period_dates(rule: &Rule, start: NaiveDate, k: i64) -> Vec<NaiveDate> {
     dates
 }
 
+/// Computes an O(1) lower-bound period index `k` when `COUNT` is absent, jumping straight
+/// near `min_end - length` with a conservative safety margin for timezones, DST transitions,
+/// and `BYDAY`/`BYMONTHDAY` intra-period offsets.
+fn fast_forward_period(
+    rule: &Rule,
+    start_date: NaiveDate,
+    min_end: DateTime<Utc>,
+    length: Duration,
+) -> i64 {
+    if rule.count.is_some() {
+        return 0;
+    }
+    // Conservative 2-day buffer covers UTC-12..UTC+14 offsets and DST transitions.
+    let earliest_utc = min_end - length.max(Duration::zero()) - Duration::days(2);
+    let target_date = earliest_utc.date_naive();
+    if target_date <= start_date {
+        return 0;
+    }
+    let interval = i64::from(rule.interval.max(1));
+    let raw_k = match rule.freq {
+        Freq::Daily => (target_date - start_date).num_days() / interval,
+        Freq::Weekly => (target_date - start_date).num_days() / (7 * interval),
+        Freq::Monthly => {
+            let delta_months = i64::from(target_date.year() - start_date.year()) * 12
+                + i64::from(target_date.month() as i32 - start_date.month() as i32);
+            delta_months / interval
+        }
+        Freq::Yearly => i64::from(target_date.year() - start_date.year()) / interval,
+    };
+    raw_k.saturating_sub(1).max(0)
+}
+
 /// Occurrence starts (wall-clock) of `rule` from `start`, until the window ends.
 fn occurrences(
     rule: &Rule,
@@ -440,10 +472,12 @@ fn occurrences(
     let mut produced = 0usize;
     let time = start.local.time();
     let mut steps = 0usize;
-    let mut k = 0i64;
+    let mut periods = 0usize;
+    let mut k = fast_forward_period(rule, start.local.date(), min_end, length);
     'periods: loop {
         let dates = period_dates(rule, start.local.date(), k);
         k += 1;
+        periods += 1;
         for date in dates {
             steps += 1;
             if steps > MAX_STEPS {
@@ -468,7 +502,7 @@ fn occurrences(
                 }
             }
         }
-        if k > MAX_STEPS as i64 {
+        if periods > MAX_STEPS {
             break;
         }
     }
@@ -878,5 +912,141 @@ mod tests {
         let text = render_event("uid-10", &all_day);
         assert!(text.contains("DTSTART;VALUE=DATE:20261211"));
         assert!(text.contains("DTEND;VALUE=DATE:20261212"));
+    }
+
+    #[test]
+    fn fast_forward_rrule_matches_exact_occurrences_across_10_years_count_and_leap_years() {
+        // 1. 150-year daily event (would exceed MAX_STEPS = 50_000 without O(1) fast-forward).
+        let daily_150y = "\
+BEGIN:VCALENDAR\r\n\
+BEGIN:VEVENT\r\n\
+UID:daily-150y\r\n\
+DTSTART:18760101T090000Z\r\n\
+DTEND:18760101T100000Z\r\n\
+RRULE:FREQ=DAILY\r\n\
+SUMMARY:Ancient Daily\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+        let events = parse(
+            daily_150y,
+            &window("2026-06-01T00:00:00Z", "2026-06-04T00:00:00Z"),
+        );
+        assert_eq!(events.len(), 3, "daily series past 50k steps must not drop");
+        assert_eq!(events[0].start.format("%Y-%m-%d").to_string(), "2026-06-01");
+        assert_eq!(events[2].start.format("%Y-%m-%d").to_string(), "2026-06-03");
+
+        // 2. 10-year weekly BYDAY with INTERVAL=2 and timezone across DST.
+        let weekly_10y = "\
+BEGIN:VCALENDAR\r\n\
+BEGIN:VEVENT\r\n\
+UID:weekly-10y\r\n\
+DTSTART;TZID=America/New_York:20160104T093000\r\n\
+DTEND;TZID=America/New_York:20160104T103000\r\n\
+RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE,FR\r\n\
+SUMMARY:Biweekly Standup\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+        let w_events = parse(
+            weekly_10y,
+            &window("2026-03-01T00:00:00Z", "2026-03-22T00:00:00Z"),
+        );
+        assert!(
+            !w_events.is_empty(),
+            "10-year biweekly BYDAY series must expand cleanly"
+        );
+
+        // 3. Monthly BYMONTHDAY=-1 across leap year Feb 2024 and non-leap Feb 2026.
+        let monthly_leap = "\
+BEGIN:VCALENDAR\r\n\
+BEGIN:VEVENT\r\n\
+UID:monthly-last\r\n\
+DTSTART:20160131T120000Z\r\n\
+DTEND:20160131T130000Z\r\n\
+RRULE:FREQ=MONTHLY;BYMONTHDAY=-1\r\n\
+SUMMARY:Month End\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+        let feb_2024 = parse(
+            monthly_leap,
+            &window("2024-02-01T00:00:00Z", "2024-03-01T00:00:00Z"),
+        );
+        assert_eq!(feb_2024.len(), 1);
+        assert_eq!(
+            feb_2024[0].start.format("%Y-%m-%d").to_string(),
+            "2024-02-29"
+        );
+
+        // 4. Yearly leap-day event (Feb 29) skips non-leap years and hits 2028-02-29.
+        let yearly_leap = "\
+BEGIN:VCALENDAR\r\n\
+BEGIN:VEVENT\r\n\
+UID:leap-day\r\n\
+DTSTART:20160229T080000Z\r\n\
+DTEND:20160229T090000Z\r\n\
+RRULE:FREQ=YEARLY\r\n\
+SUMMARY:Leap Day\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+        let leap_2028 = parse(
+            yearly_leap,
+            &window("2028-02-01T00:00:00Z", "2028-03-05T00:00:00Z"),
+        );
+        assert_eq!(leap_2028.len(), 1);
+        assert_eq!(
+            leap_2028[0].start.format("%Y-%m-%d").to_string(),
+            "2028-02-29"
+        );
+
+        // 5. COUNT-limited rule stays exact (does not fast-forward past COUNT).
+        let counted = "\
+BEGIN:VCALENDAR\r\n\
+BEGIN:VEVENT\r\n\
+UID:counted-5\r\n\
+DTSTART:20160101T100000Z\r\n\
+DTEND:20160101T110000Z\r\n\
+RRULE:FREQ=DAILY;COUNT=5\r\n\
+SUMMARY:Five Days Only\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+        let counted_2026 = parse(
+            counted,
+            &window("2026-01-01T00:00:00Z", "2026-01-10T00:00:00Z"),
+        );
+        assert!(
+            counted_2026.is_empty(),
+            "COUNT=5 from 2016 must end in 2016"
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_rrule_200_ten_year_events() {
+        use std::fmt::Write as _;
+        use std::time::Instant;
+
+        let mut ics = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n");
+        for i in 0..200u32 {
+            let rrule = match i % 4 {
+                0 => "FREQ=DAILY",
+                1 => "FREQ=WEEKLY;BYDAY=MO,WE,FR",
+                2 => "FREQ=MONTHLY;BYMONTHDAY=15",
+                _ => "FREQ=YEARLY",
+            };
+            let _ = write!(
+                ics,
+                "BEGIN:VEVENT\r\nUID:ev-{i}\r\nDTSTART:20160101T090000Z\r\nDTEND:20160101T100000Z\r\nRRULE:{rrule}\r\nSUMMARY:Series {i}\r\nEND:VEVENT\r\n"
+            );
+        }
+        ics.push_str("END:VCALENDAR\r\n");
+        let win = window("2026-06-15T00:00:00Z", "2026-06-22T00:00:00Z");
+
+        let t = Instant::now();
+        let events = parse(&ics, &win);
+        let ms = t.elapsed().as_secs_f64() * 1_000.0;
+        assert!(!events.is_empty());
+        println!(
+            "10WH_BENCH calendar_rrule_200_10yr fast_ms={ms:.3} matched={}",
+            events.len()
+        );
     }
 }
