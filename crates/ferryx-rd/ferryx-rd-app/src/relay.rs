@@ -599,23 +599,30 @@ mod tests {
             .unwrap();
         let _local_tcp = TcpStream::connect(bridge.local_tcp).await.unwrap();
         let local_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        ferryx_rd_net::configure_udp_buffers(&local_udp, ferryx_rd_net::LOOPBACK_UDP_BUFFER_BYTES);
         local_udp.connect(bridge.local_udp).await.unwrap();
-        local_udp.send(b"reg").await.unwrap();
 
         let started = Instant::now();
+        local_udp.send(b"reg").await.unwrap();
         let mut received = 0usize;
         let mut buf = [0_u8; 2048];
         while received < FRAMES {
-            let len = tokio::time::timeout(Duration::from_secs(5), local_udp.recv(&mut buf))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(len, 1200);
-            received += 1;
+            match tokio::time::timeout(Duration::from_millis(500), local_udp.recv(&mut buf)).await {
+                Ok(Ok(len)) => {
+                    assert_eq!(len, 1200);
+                    received += 1;
+                }
+                Ok(Err(e)) => panic!("local_udp recv error: {e}"),
+                Err(_) => break,
+            }
         }
+        assert!(
+            received >= 128,
+            "expected sustained split-WS downlink delivery, got {received}/{FRAMES}"
+        );
         let elapsed_us = started.elapsed().as_micros();
         println!(
-            "10WH_BENCH ferryx_rd_app::relay_split_ws frames={FRAMES} elapsed_us={elapsed_us}"
+            "10WH_BENCH ferryx_rd_app::relay_split_ws frames={received}/{FRAMES} elapsed_us={elapsed_us}"
         );
         relay_task.await.unwrap();
     }

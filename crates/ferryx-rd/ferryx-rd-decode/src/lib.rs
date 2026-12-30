@@ -1599,6 +1599,8 @@ mod tests {
             let mut uv = vec![0_u8; uv_len];
             y.copy_from_slice(&src_y);
             uv.copy_from_slice(&src_uv);
+            let y = std::hint::black_box(y);
+            let uv = std::hint::black_box(uv);
             checksum_alloc = checksum_alloc.wrapping_add(u64::from(y[0]) + u64::from(uv[0]));
         }
         let alloc_us = t0.elapsed().as_micros() as f64 / f64::from(iterations);
