@@ -618,15 +618,15 @@ fn partial_delta_flag_update_for_known_message_avoids_refetch() {
         .iter()
         .find(|m| m.remote_id.as_deref() == Some("known-0"))
         .unwrap();
-    assert!(known0.flags.iter().any(|f| f == "\\Seen"));
-    assert!(known0.flags.iter().any(|f| f == "\\Flagged"));
+    assert!(known0.flags.iter().any(|f| f == "Seen"));
+    assert!(known0.flags.iter().any(|f| f == "Flagged"));
     let known1 = list
         .messages
         .iter()
         .find(|m| m.remote_id.as_deref() == Some("known-1"))
         .unwrap();
-    assert!(!known1.flags.iter().any(|f| f == "\\Seen"));
-    assert!(!known1.flags.iter().any(|f| f == "\\Flagged"));
+    assert!(!known1.flags.iter().any(|f| f == "Seen"));
+    assert!(!known1.flags.iter().any(|f| f == "Flagged"));
 }
 
 #[test]
