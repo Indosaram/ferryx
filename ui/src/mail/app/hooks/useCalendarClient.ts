@@ -6,7 +6,14 @@ import type { CalendarEvent, GoogleCalendarEntry, CalendarCategory, AccountSumma
 import { useToast } from "../components/ui/Toast";
 import { useMailToasterId } from "../pane_scope";
 import { useTranslation } from "react-i18next";
-import * as chrono from "chrono-node";
+type ChronoModule = typeof import("chrono-node");
+let chronoPromise: Promise<ChronoModule> | null = null;
+function loadChrono(): Promise<ChronoModule> {
+  if (!chronoPromise) {
+    chronoPromise = import("chrono-node");
+  }
+  return chronoPromise;
+}
 import { listen } from "../events";
 import { mailIntlLocale } from "../components/ui/utils";
 
@@ -368,8 +375,9 @@ export function useCalendarClient({
 
   const [quickAddPreview, setQuickAddPreview] = useState<any>(null);
 
-  const parseQuickAdd = useCallback((text: string) => {
+  const parseQuickAdd = useCallback(async (text: string) => {
     if (!text.trim()) return null;
+    const chrono = await loadChrono();
     const chronoAny: any = chrono;
     let parsed = chronoAny.ko ? chronoAny.ko.parse(text) : [];
     if (parsed.length === 0) {
@@ -430,21 +438,27 @@ export function useCalendarClient({
       setQuickAddPreview(null);
       return;
     }
+    let cancelled = false;
     const timer = setTimeout(() => {
-      const parsed = parseQuickAdd(quickAddText);
-      if (parsed) {
-        setQuickAddPreview({
-          summary: parsed.summary,
-          start: formatSlotLabel(parsed.start.getTime()),
-          end: formatSlotLabel(parsed.end.getTime()),
-          location: parsed.location,
-          isAssumed: parsed.isAssumed,
-        });
-      } else {
-        setQuickAddPreview(null);
-      }
+      void parseQuickAdd(quickAddText).then((parsed) => {
+        if (cancelled) return;
+        if (parsed) {
+          setQuickAddPreview({
+            summary: parsed.summary,
+            start: formatSlotLabel(parsed.start.getTime()),
+            end: formatSlotLabel(parsed.end.getTime()),
+            location: parsed.location,
+            isAssumed: parsed.isAssumed,
+          });
+        } else {
+          setQuickAddPreview(null);
+        }
+      });
     }, 200);
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [quickAddText, parseQuickAdd]);
 
   const handleQuickAdd = async (e: React.FormEvent) => {
@@ -452,7 +466,7 @@ export function useCalendarClient({
     if (!quickAddText.trim() || !effectiveAccountId) return;
 
     try {
-      const parsed = parseQuickAdd(quickAddText);
+      const parsed = await parseQuickAdd(quickAddText);
       if (!parsed) {
         toast("warning", "Couldn't parse exact time, opening full form");
         if (onCreateEvent) {

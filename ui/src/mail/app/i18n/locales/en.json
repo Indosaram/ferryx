@@ -746,7 +746,8 @@
     "thread": {
       "conversation": "Conversation",
       "loadingMessage": "Loading message…",
-      "loadFailed": "Failed to load message"
+      "loadFailed": "Failed to load message",
+      "expandAllUnread": "Expand {{count}} older unread messages"
     },
     "list": {
       "messageCount_one": "{{count}} message",

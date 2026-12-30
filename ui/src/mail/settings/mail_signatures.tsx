@@ -1,6 +1,6 @@
 // Copyright 2026 Maho Browser. All rights reserved.
 
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {lazy, Suspense, useCallback, useEffect, useRef, useState} from 'react';
 import {useTranslation} from 'react-i18next';
 import { useConfirm } from '../app/components/ui/ConfirmDialog';
 import {Plus, Trash2, Edit2, Loader2} from 'lucide-react';
@@ -11,7 +11,9 @@ import {classifyMailSettingsFailure, createMailSettingsContentState, mailSetting
 import type {PaneDefinition} from './models';
 import type {MahoSettingsStore} from './store';
 import {sanitizeEmailHtml} from '../app/utils/sanitizeHtml';
-import {RichTextEditor} from '../app/components/compose/RichTextEditor';
+const RichTextEditor = lazy(() =>
+  import('../app/components/compose/RichTextEditor').then((m) => ({default: m.RichTextEditor})),
+);
 
 interface Signature {
   id: string;
@@ -186,13 +188,15 @@ export function MailSignaturesPane({pane, store}: {pane: PaneDefinition; store: 
                   <span id="signature-body-label" className="text-xs font-medium">{t('mailSettings.signatures.htmlContent')}</span>
                   {/* The same rich text editor as compose: formatting, links and line breaks, no raw HTML. */}
                   <div role="group" aria-labelledby="signature-body-label" className="rounded-md border border-border bg-background">
-                    <RichTextEditor
-                      key={editingSig.id ?? 'new'}
-                      content={editingSig.body_html || ''}
-                      onChange={(html) => setEditingSig((current) => current ? {...current, body_html: html} : current)}
-                      placeholder={t('mailSettings.signatures.htmlPlaceholder')}
-                      ariaLabel={t('mailSettings.signatures.htmlContent')}
-                    />
+                    <Suspense fallback={<div className="min-h-[200px] animate-pulse bg-muted/30" />}>
+                      <RichTextEditor
+                        key={editingSig.id ?? 'new'}
+                        content={editingSig.body_html || ''}
+                        onChange={(html) => setEditingSig((current) => current ? {...current, body_html: html} : current)}
+                        placeholder={t('mailSettings.signatures.htmlPlaceholder')}
+                        ariaLabel={t('mailSettings.signatures.htmlContent')}
+                      />
+                    </Suspense>
                   </div>
                 </div>
                 {editingSig.body_html ? (

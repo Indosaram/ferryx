@@ -34,7 +34,7 @@ import type { UseSettingsReturn } from "./hooks/useSettings";
 
 type Density = "comfortable" | "compact";
 
-import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { clearStashedDraft, hasStashedDraft, returnDraft, subscribeReturnedDrafts, takeStashedDraft } from "./source_drafts";
 import { useTranslation } from "react-i18next";
 import "./theme/app.css";
@@ -50,9 +50,12 @@ import { AuthExpiredBanner } from "./components/common/AuthExpiredBanner";
 import { OutgoingQueuePanel } from "./components/common/OutgoingQueuePanel";
 import { ScheduledSendPrompt } from "./components/common/ScheduledSendPrompt";
 import { ScheduleHandoffPanel } from "./components/common/ScheduleHandoffPanel";
-import { ComposeModal } from "./components/compose/ComposeModal";
-
-import { AddAccountModal } from "./components/account/AddAccountModal";
+const ComposeModal = lazy(() =>
+  import("./components/compose/ComposeModal").then((m) => ({ default: m.ComposeModal })),
+);
+const AddAccountModal = lazy(() =>
+  import("./components/account/AddAccountModal").then((m) => ({ default: m.AddAccountModal })),
+);
 import type { ReplyContext, EmailSummary, ComposeEmailRequest, SmartCategory, CalendarEvent, ComposeAttachment, ComposeStateSnapshot, SendRequestedOptions } from "./types";
 import { errorToastMessage, useToast, Toaster } from "./components/ui/Toast";
 import { UNDO_WINDOW_MS, useDeferredCommits } from "./hooks/useDeferredCommits";
@@ -79,22 +82,36 @@ import {
   getPopoutType,
   getPopoutEmailId,
 } from "./hooks/usePopoutWindow";
-import { ReaderWindow } from "./components/reader/ReaderWindow";
-import { ComposeWindow } from "./components/compose/ComposeWindow";
+const ReaderWindow = lazy(() =>
+  import("./components/reader/ReaderWindow").then((m) => ({ default: m.ReaderWindow })),
+);
+const ComposeWindow = lazy(() =>
+  import("./components/compose/ComposeWindow").then((m) => ({ default: m.ComposeWindow })),
+);
 import { useAppLifecycle } from "./hooks/useAppLifecycle";
 import { useNotificationSound } from "./hooks/useNotificationSound";
 import { useNotifications } from "./hooks/useNotifications";
 import { OnboardingScreen } from "./components/account/OnboardingScreen";
 import { SnoozePicker } from "./components/common/SnoozePicker";
 import { UndoSendToast } from "./components/common/UndoSendToast";
-import { OnboardingTour } from "./components/common/OnboardingTour";
+const OnboardingTour = lazy(() =>
+  import("./components/common/OnboardingTour").then((m) => ({ default: m.OnboardingTour })),
+);
 
 import { Menu } from "lucide-react";
 import { LiveRegion } from "./components/common/LiveRegion";
-import { CalendarEventDetail } from "./components/calendar/CalendarEventDetail";
-import { RecurringScopeDialog } from "./components/calendar/RecurringScopeDialog";
-import { CreateEventDialog } from "./components/calendar/CreateEventDialog";
-import { CalendarGrid } from "./components/calendar/CalendarGrid";
+const CalendarEventDetail = lazy(() =>
+  import("./components/calendar/CalendarEventDetail").then((m) => ({ default: m.CalendarEventDetail })),
+);
+const RecurringScopeDialog = lazy(() =>
+  import("./components/calendar/RecurringScopeDialog").then((m) => ({ default: m.RecurringScopeDialog })),
+);
+const CreateEventDialog = lazy(() =>
+  import("./components/calendar/CreateEventDialog").then((m) => ({ default: m.CreateEventDialog })),
+);
+const CalendarGrid = lazy(() =>
+  import("./components/calendar/CalendarGrid").then((m) => ({ default: m.CalendarGrid })),
+);
 import { CommandPalette } from "./components/ui/CommandPalette";
 import type { PaletteCommand } from "./hooks/useCommandRegistry";
 import {
@@ -2157,28 +2174,30 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
           <main id="main-content" tabIndex={-1} className={cn("mail-reader-pane min-w-0 flex-1", syntheticView === "calendar" || mail.selectedEmail || mail.emailLoading || mail.authRecoveryError ? "mail-reader-pane--reading" : "mail-reader-pane--idle")}>
             {syntheticView === "calendar" ? (
               <div className="flex w-full">
-                <CalendarGrid
-                  accountId={mail.selectedAccountId ?? ""}
-                  accounts={mail.accounts}
-                  onSelectEvent={(event) => setSelectedEvent(event)}
-                  onEditEvent={(event) => {
-                    if (event.recurrence_rule || event.recurring_event_id) {
-                      setRecurringPrompt({ event, mode: "edit" });
-                      return;
+                <Suspense fallback={<MailPaneSkeleton label={t("calendar.title")} />}>
+                  <CalendarGrid
+                    accountId={mail.selectedAccountId ?? ""}
+                    accounts={mail.accounts}
+                    onSelectEvent={(event) => setSelectedEvent(event)}
+                    onEditEvent={(event) => {
+                      if (event.recurrence_rule || event.recurring_event_id) {
+                        setRecurringPrompt({ event, mode: "edit" });
+                        return;
+                      }
+                      setEditEvent(event);
+                      setShowCreateEvent(true);
+                    }}
+                    requestRecurringScope={(event, mode) =>
+                      new Promise((resolve) => setRecurringPrompt({ event, mode, resolve }))
                     }
-                    setEditEvent(event);
-                    setShowCreateEvent(true);
-                  }}
-                  requestRecurringScope={(event, mode) =>
-                    new Promise((resolve) => setRecurringPrompt({ event, mode, resolve }))
-                  }
-                  onCreateEvent={(summary) => {
-                    setEditEvent(null);
-                    setInitialEventSummary(summary || "");
-                    setShowCreateEvent(true);
-                  }}
-                  onReauthorize={() => setShowAddAccount(true)}
-                />
+                    onCreateEvent={(summary) => {
+                      setEditEvent(null);
+                      setInitialEventSummary(summary || "");
+                      setShowCreateEvent(true);
+                    }}
+                    onReauthorize={() => setShowAddAccount(true)}
+                  />
+                </Suspense>
               </div>
             ) : (
               <EmailContent
@@ -2226,42 +2245,50 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
 
       {drawerOpen && <div className="mail-navigation-drawer"><MobileDrawer isOpen onClose={() => setDrawerOpen(false)}>{sidebarContent}</MobileDrawer></div>}
 
-      <ComposeModal
-        isOpen={composeOpen}
-        onClose={closeCompose}
-        accountId={composeAccountId || mail.selectedAccountId || ""}
-        accountEmail={mail.accounts.find((a) => a.id === (composeAccountId || mail.selectedAccountId))?.email}
-        accounts={mail.accounts}
-        sourceAccountId={composeAccountId || mail.selectedEmail?.email.account_id}
-        replyTo={composeReplyTo}
-        forwardFrom={composeForward}
-        forwardEmailUid={composeForwardUid}
-        forwardFolderId={composeForwardFolderId}
-        initialBody={composeDraftBody}
-        initialBodyHtml={composeDraftBodyHtml}
-        initialBodyIsComplete={composeBodyIsComplete}
-        initialRestored={composeRestored}
-        initialAttachments={composeAttachments}
-        initialTo={composeInitialTo}
-        initialDraftId={composeInitialDraftId ?? undefined}
-        initialSubject={composeInitialSubject}
-        initialCc={composeInitialCc}
-        initialBcc={composeInitialBcc}
-        initialReadReceipt={composeReadReceipt}
-        initialPgpEncrypt={composeSecurity.pgpEncrypt}
-        initialSmimeSign={composeSecurity.smimeSign}
-        initialSmimeEncrypt={composeSecurity.smimeEncrypt}
-        initialInReplyTo={composeInReplyTo}
-        initialReferences={composeReferences}
-        onSendRequested={handleSendRequested}
-        fullscreen={belowMd}
-      />
-      <AddAccountModal
-        isOpen={showAddAccount}
-        onClose={() => setShowAddAccount(false)}
-        onAccountAdded={mail.loadAccounts}
-        fullscreen={belowMd}
-      />
+      {composeOpen && (
+        <Suspense fallback={null}>
+          <ComposeModal
+            isOpen={composeOpen}
+            onClose={closeCompose}
+            accountId={composeAccountId || mail.selectedAccountId || ""}
+            accountEmail={mail.accounts.find((a) => a.id === (composeAccountId || mail.selectedAccountId))?.email}
+            accounts={mail.accounts}
+            sourceAccountId={composeAccountId || mail.selectedEmail?.email.account_id}
+            replyTo={composeReplyTo}
+            forwardFrom={composeForward}
+            forwardEmailUid={composeForwardUid}
+            forwardFolderId={composeForwardFolderId}
+            initialBody={composeDraftBody}
+            initialBodyHtml={composeDraftBodyHtml}
+            initialBodyIsComplete={composeBodyIsComplete}
+            initialRestored={composeRestored}
+            initialAttachments={composeAttachments}
+            initialTo={composeInitialTo}
+            initialDraftId={composeInitialDraftId ?? undefined}
+            initialSubject={composeInitialSubject}
+            initialCc={composeInitialCc}
+            initialBcc={composeInitialBcc}
+            initialReadReceipt={composeReadReceipt}
+            initialPgpEncrypt={composeSecurity.pgpEncrypt}
+            initialSmimeSign={composeSecurity.smimeSign}
+            initialSmimeEncrypt={composeSecurity.smimeEncrypt}
+            initialInReplyTo={composeInReplyTo}
+            initialReferences={composeReferences}
+            onSendRequested={handleSendRequested}
+            fullscreen={belowMd}
+          />
+        </Suspense>
+      )}
+      {showAddAccount && (
+        <Suspense fallback={null}>
+          <AddAccountModal
+            isOpen={showAddAccount}
+            onClose={() => setShowAddAccount(false)}
+            onAccountAdded={mail.loadAccounts}
+            fullscreen={belowMd}
+          />
+        </Suspense>
+      )}
       <ShortcutCheatsheet isOpen={showCheatsheet} onClose={() => setShowCheatsheet(false)} entries={cheatsheetEntries} />
       <CommandPalette open={showCommandPalette} onClose={() => setShowCommandPalette(false)} commands={paletteCommands} />
       <SnoozePicker
@@ -2279,30 +2306,37 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
         />
       ))}
       <ScheduledSendPrompt refreshKey={outgoingRefresh} />
-      <OnboardingTour />
-      <CreateEventDialog
-        isOpen={showCreateEvent}
-        onClose={() => {
-          setShowCreateEvent(false);
-          setEditEvent(null);
-          setInitialEventSummary("");
-        }}
-        // The unified all-accounts view has no selected account; fall back like
-        // useCalendarClient does so creates never send an empty account_id.
-        accountId={
-          editEvent?.account_id ||
-          mail.selectedAccountId ||
-          mail.accounts.find((a) => a.auth_type === "oauth2_gmail" || a.provider === "gmail")?.id ||
-          ""
-        }
-        editEvent={editEvent}
-        initialSummary={initialEventSummary}
-        onEventSaved={() => {
-          void handleSelectSynthetic("calendar");
-        }}
-      />
+      <Suspense fallback={null}>
+        <OnboardingTour />
+      </Suspense>
+      {showCreateEvent && (
+        <Suspense fallback={null}>
+          <CreateEventDialog
+            isOpen={showCreateEvent}
+            onClose={() => {
+              setShowCreateEvent(false);
+              setEditEvent(null);
+              setInitialEventSummary("");
+            }}
+            // The unified all-accounts view has no selected account; fall back like
+            // useCalendarClient does so creates never send an empty account_id.
+            accountId={
+              editEvent?.account_id ||
+              mail.selectedAccountId ||
+              mail.accounts.find((a) => a.auth_type === "oauth2_gmail" || a.provider === "gmail")?.id ||
+              ""
+            }
+            editEvent={editEvent}
+            initialSummary={initialEventSummary}
+            onEventSaved={() => {
+              void handleSelectSynthetic("calendar");
+            }}
+          />
+        </Suspense>
+      )}
       {selectedEvent && (
-        <CalendarEventDetail
+        <Suspense fallback={null}>
+          <CalendarEventDetail
           event={selectedEvent}
           accountEmail={mail.accounts.find((a) => a.id === mail.selectedAccountId)?.email ?? ""}
           onClose={() => setSelectedEvent(null)}
@@ -2344,11 +2378,13 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
             setEditEvent(event);
             setShowCreateEvent(true);
           }}
-        />
+          />
+        </Suspense>
       )}
 
       {recurringPrompt && (
-        <RecurringScopeDialog
+        <Suspense fallback={null}>
+          <RecurringScopeDialog
           open={true}
           mode={recurringPrompt.mode}
           onCancel={() => {
@@ -2375,7 +2411,8 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
               setShowCreateEvent(true);
             }
           }}
-        />
+          />
+        </Suspense>
       )}
     </div>
   );
@@ -2635,10 +2672,20 @@ function RootView() {
     const type = getPopoutType();
     if (type === "reader") {
       const emailId = getPopoutEmailId();
-      if (emailId) return <ReaderWindow emailId={emailId} />;
+      if (emailId) {
+        return (
+          <Suspense fallback={<MailPaneSkeleton label="Mail" />}>
+            <ReaderWindow emailId={emailId} />
+          </Suspense>
+        );
+      }
     }
     if (type === "compose") {
-      return <ComposeWindow />;
+      return (
+        <Suspense fallback={<MailPaneSkeleton label="Compose" />}>
+          <ComposeWindow />
+        </Suspense>
+      );
     }
   }
   return <App />;
