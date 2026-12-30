@@ -2777,6 +2777,9 @@ function WorkspaceApp({
   const cachedLoadedSessionRef = useRef<PersistedWorkspaceSession | null>(null);
   // Fingerprint of the last document that reached disk; an identical save is skipped.
   const lastSavedSessionFingerprintRef = useRef<string | null>(null);
+  // Inactive workspaces already confirmed to hold a daemon layout at revision > 0.
+  const publishedLayoutWorkspaceIdsRef = useRef<Set<string>>(new Set());
+  const publishedLayoutDaemonEpochRef = useRef<string | null>(null);
   const persistSessionStrict = useCallback((workspaceId: string, repoRoot: string, currentState: WorkspaceState, current?: () => boolean) => {
     return enqueueStrictPersistence(saveChainRef, async () => {
         if (current && !current()) throw new Error("Recovery admission cancelled");
@@ -2804,10 +2807,22 @@ function WorkspaceApp({
         // Layout sync: workspaces this window is not showing still have to reach the daemon, or
         // a paired client could never sync them (it never publishes over revision 0).
         if (isNativeRuntime && isPrimary) {
+          // A new local daemon epoch means the daemon may have restarted with fresh revision-0
+          // layouts, so re-check inactive workspaces once for the new epoch.
+          const activeEpoch = Object.values(currentState.sessions).find(
+            (candidate) => candidate.daemonEpoch,
+          )?.daemonEpoch ?? null;
+          if (activeEpoch && activeEpoch !== publishedLayoutDaemonEpochRef.current) {
+            if (publishedLayoutDaemonEpochRef.current !== null) {
+              publishedLayoutWorkspaceIdsRef.current.clear();
+            }
+            publishedLayoutDaemonEpochRef.current = activeEpoch;
+          }
           void publishPersistedLayouts(
             Object.values(session.workspaces),
             layoutSyncHostTransport,
             activeProjectRef.current?.workspaceId ?? null,
+            { confirmedPublished: publishedLayoutWorkspaceIdsRef.current },
           ).catch((error) => console.error("Layout sync publish failed:", error));
         }
     });
