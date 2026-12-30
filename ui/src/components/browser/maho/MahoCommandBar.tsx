@@ -389,7 +389,7 @@ export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoComm
   let cutoffScore = -Infinity;
   let cutoffRecency = -Infinity;
   let cutoffTitle = "";
-  let actionDuplicateRow: { key: string; row: MahoCommandBarResult } | null = null;
+  const actionDuplicate: { entry: { key: string; row: MahoCommandBarResult } | null } = { entry: null };
   const compactTopK = () => {
     if (byUrl.size <= MAX_RESULTS) return;
     const sorted = [...byUrl.entries()].sort((a, b) => compareRows(a[1], b[1]));
@@ -417,8 +417,8 @@ export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoComm
     if (!existing || candidate.score > existing.score) {
       byUrl.set(key, candidate);
       if (!allTabs && isPotentialActionDuplicate(prepared.rawParts)) {
-        if (!actionDuplicateRow || compareRows(candidate, actionDuplicateRow.row) < 0) {
-          actionDuplicateRow = { key, row: candidate };
+        if (!actionDuplicate.entry || compareRows(candidate, actionDuplicate.entry.row) < 0) {
+          actionDuplicate.entry = { key, row: candidate };
         }
       }
       if (!allTabs && byUrl.size >= MAX_RESULTS * 4) {
@@ -502,8 +502,8 @@ export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoComm
     }
   }
 
-  if (actionDuplicateRow && !byUrl.has(actionDuplicateRow.key)) {
-    byUrl.set(actionDuplicateRow.key, actionDuplicateRow.row);
+  if (actionDuplicate.entry && !byUrl.has(actionDuplicate.entry.key)) {
+    byUrl.set(actionDuplicate.entry.key, actionDuplicate.entry.row);
   }
   const ranked = [...byUrl.values()].sort(compareRows);
 
