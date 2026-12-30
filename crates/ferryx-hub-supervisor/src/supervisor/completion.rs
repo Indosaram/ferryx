@@ -442,6 +442,7 @@ impl CompletionDriver {
             &self.pool,
             self.asker.as_ref(),
             &goal.goal_id,
+            goal.revision,
             &run.request_id,
         )
         .await?
@@ -461,6 +462,7 @@ impl CompletionDriver {
             &self.pool,
             self.asker.as_ref(),
             &goal.goal_id,
+            goal.revision,
             &run.request_id,
             || {
                 verdict_ask(

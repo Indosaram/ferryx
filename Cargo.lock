@@ -4641,7 +4641,6 @@ name = "ferryx-hub-supervisor"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
  "chrono",
  "chrono-tz",
  "ferryx-calendar",

@@ -147,8 +147,9 @@ impl Asker for ScriptedSupervisor {
                 let pool = self.pool.lock().unwrap().clone().expect("bound to a pool");
                 let attempt = id
                     .strip_prefix(&format!("goal-verdict:{goal_id}:"))
-                    .expect("an ask names its goal")
-                    .trim_end_matches(":again");
+                    .and_then(|rest| rest.rsplit_once(":r"))
+                    .expect("an ask names its goal and revision")
+                    .0;
                 goal_verdict::record(
                     &pool,
                     &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
@@ -2205,6 +2206,51 @@ async fn attempt_of(pool: &SqlitePool, goal: &str) -> String {
     .unwrap()
 }
 
+async fn revision_of(pool: &SqlitePool, goal: &str) -> i64 {
+    goal_of(pool, goal).await.unwrap().unwrap().revision
+}
+
+/// An approval after a `VERDICT_MISSING` hold asks for the verdict again instead of holding the
+/// goal at once on the two asks that already ended.
+#[tokio::test]
+async fn a_released_missing_verdict_is_asked_afresh() {
+    let (pool, goal, control, _repo) = verifying_goal().await;
+    let supervisor = ScriptedSupervisor::new(&[
+        Turn::Ends("cancelled"),
+        Turn::Ends("cancelled"),
+        Turn::Runs,
+    ]);
+    for _ in 0..3 {
+        grade(&pool, &goal, &supervisor, &control).await;
+    }
+    assert_eq!(goal_state(&pool, &goal).await.0, RunState::AwaitingOwner);
+    let held = revision_of(&pool, &goal).await;
+    transition_goal(
+        &pool,
+        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        &goal,
+        held,
+        RunState::AwaitingOwner,
+        RunState::Verifying,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        grade(&pool, &goal, &supervisor, &control).await,
+        skip(VERDICT_PENDING)
+    );
+    let attempt = attempt_of(&pool, &goal).await;
+    let revision = revision_of(&pool, &goal).await;
+    let asks = supervisor.asks();
+    assert_eq!(asks.len(), 3);
+    assert_eq!(
+        asks[2].0,
+        goal_verdict::ask_id(&goal, revision, &attempt, false)
+    );
+}
+
 /// Ferryx's checks and the worker's report go to the supervisor's session once, the report and
 /// the evidence fenced as untrusted data; until it answers, the goal waits and nothing is asked
 /// or run again.
@@ -2240,7 +2286,8 @@ async fn a_verdict_is_asked_once_with_worker_output_fenced_as_data() {
     let asks = supervisor.asks();
     assert_eq!(asks.len(), 1);
     let attempt = attempt_of(&pool, &goal).await;
-    assert_eq!(asks[0].0, goal_verdict::ask_id(&goal, &attempt, false));
+    let revision = revision_of(&pool, &goal).await;
+    assert_eq!(asks[0].0, goal_verdict::ask_id(&goal, revision, &attempt, false));
     let text = &asks[0].1;
     assert!(text.contains(&format!("goalId \"{goal}\"")), "{text}");
     assert!(text.contains(&format!("attempt \"{attempt}\"")), "{text}");
@@ -2282,7 +2329,8 @@ async fn a_missing_verdict_is_asked_once_more_then_goes_to_the_owner() {
     let asks = supervisor.asks();
     assert_eq!(asks.len(), 2, "asked once more");
     let attempt = attempt_of(&pool, &goal).await;
-    assert_eq!(asks[1].0, goal_verdict::ask_id(&goal, &attempt, true));
+    let revision = revision_of(&pool, &goal).await;
+    assert_eq!(asks[1].0, goal_verdict::ask_id(&goal, revision, &attempt, true));
     assert!(asks[1].1.contains("the owner stopped the turn"), "{}", asks[1].1);
     assert_eq!(goal_state(&pool, &goal).await.0, RunState::Verifying);
 
@@ -2313,7 +2361,8 @@ async fn a_verdict_from_another_turn_attempt_or_time_is_refused() {
         skip(VERDICT_PENDING)
     );
     let attempt = attempt_of(&pool, &goal).await;
-    let asked = goal_verdict::ask_id(&goal, &attempt, false);
+    let revision = revision_of(&pool, &goal).await;
+    let asked = goal_verdict::ask_id(&goal, revision, &attempt, false);
     let give = |turn: String, attempt: String| {
         let pool = pool.clone();
         let goal = goal.clone();
@@ -2336,7 +2385,7 @@ async fn a_verdict_from_another_turn_attempt_or_time_is_refused() {
     let refused = give("lane-events:1".into(), attempt.clone()).await.unwrap_err();
     assert_eq!(refused.code, goal_verdict::VERDICT_NOT_ASKED);
     let older = "an-older-attempt".to_owned();
-    let refused = give(goal_verdict::ask_id(&goal, &older, false), older)
+    let refused = give(goal_verdict::ask_id(&goal, revision, &older, false), older)
         .await
         .unwrap_err();
     assert_eq!(refused.code, goal_verdict::VERDICT_STALE);
@@ -2358,7 +2407,7 @@ async fn a_verdict_from_another_turn_attempt_or_time_is_refused() {
     ));
     close_claims(&pool).await;
     assert_eq!(goal_state(&pool, &goal).await.0, RunState::Completed);
-    let again = goal_verdict::ask_id(&goal, &attempt, true);
+    let again = goal_verdict::ask_id(&goal, revision, &attempt, true);
     let refused = give(again, attempt).await.unwrap_err();
     assert_eq!(refused.code, goal_verdict::VERDICT_STALE, "too late");
 }

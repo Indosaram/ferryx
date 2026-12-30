@@ -10,7 +10,7 @@
 //! A turn that ends without a verdict (no call, a failure, a stop, a restart or a handover in
 //! the middle) is asked once more; when that one ends without a verdict too, or the session cannot
 //! be asked at all, [`judgment`] reports it [`Judgment::Missing`] with the reason, and the goal is
-//! held for the owner. No goal closes without a verdict and none waits without a visible reason.
+//! held for the owner; so is one whose ask waits in a session the owner stopped. No goal closes without a verdict and none waits without a visible reason.
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -20,6 +20,7 @@ use sqlx::SqlitePool;
 
 use super::admission::OperationClass;
 use super::messages::{Messages, Origin, Place, Reply, SenderIn, Submission};
+use super::pane_session::{SessionState, SESSION_UNKNOWN};
 use super::work_call::WorkToolRejection;
 use super::{ChannelProvider, SupervisorError, SupervisorRuntime};
 
@@ -107,20 +108,25 @@ fn route() -> Result<Arc<Messages>, String> {
 #[async_trait]
 impl Asker for PaneAsker {
     async fn state(&self, id: &str) -> Result<Option<AskState>, String> {
-        let message = route()?
-            .message(id)
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(message.map(|message| {
-            if message.state.is_final() {
-                AskState::Ended(match message.detail {
-                    Some(detail) => format!("{}: {detail}", message.state.as_str()),
-                    None => message.state.as_str().to_owned(),
-                })
-            } else {
-                AskState::Running
-            }
-        }))
+        let route = route()?;
+        let Some(message) = route.message(id).await.map_err(|error| error.to_string())? else {
+            return Ok(None);
+        };
+        if message.state.is_final() {
+            return Ok(Some(AskState::Ended(match message.detail {
+                Some(detail) => format!("{}: {detail}", message.state.as_str()),
+                None => message.state.as_str().to_owned(),
+            })));
+        }
+        // Nothing but the owner starts a session he stopped, so the ask would wait unseen.
+        match route.sessions().load(&message.session).await {
+            Ok(session) if session.state == SessionState::Stopped => Err(
+                "you stopped the supervisor's session; start it and approve the goal".to_owned(),
+            ),
+            // A session with no row yet is opened when the ask is handed over.
+            Err(error) if error.code != SESSION_UNKNOWN => Err(error.to_string()),
+            _ => Ok(Some(AskState::Running)),
+        }
     }
 
     async fn submit(&self, id: &str, goal_id: &str, text: String) -> Result<(), String> {
@@ -147,10 +153,16 @@ impl Asker for PaneAsker {
     }
 }
 
-/// The request id of the ask for `attempt` of `goal_id`; `again` for the second and last one.
-pub fn ask_id(goal_id: &str, attempt: &str, again: bool) -> String {
+/// What every ask about `attempt` of `goal_id` starts with.
+fn ask_prefix(goal_id: &str, attempt: &str) -> String {
+    format!("goal-verdict:{goal_id}:{attempt}:r")
+}
+
+/// The request id of the ask for `attempt` of `goal_id` at goal `revision`; `again` for the
+/// second and last one. The revision makes a goal the owner released from a hold ask afresh.
+pub fn ask_id(goal_id: &str, revision: i64, attempt: &str, again: bool) -> String {
     let suffix = if again { ":again" } else { "" };
-    format!("goal-verdict:{goal_id}:{attempt}{suffix}")
+    format!("{}{revision}{suffix}", ask_prefix(goal_id, attempt))
 }
 
 /// The verdict recorded for `attempt` of `goal_id`.
@@ -187,13 +199,15 @@ pub async fn awaited(
     pool: &SqlitePool,
     asker: &dyn Asker,
     goal_id: &str,
+    revision: i64,
     attempt: &str,
 ) -> Result<bool, SupervisorError> {
     if recorded(pool, goal_id, attempt).await?.is_some() {
         return Ok(false);
     }
     for again in [false, true] {
-        if let Ok(Some(AskState::Running)) = asker.state(&ask_id(goal_id, attempt, again)).await {
+        let ask = ask_id(goal_id, revision, attempt, again);
+        if let Ok(Some(AskState::Running)) = asker.state(&ask).await {
             return Ok(true);
         }
     }
@@ -206,19 +220,24 @@ pub async fn judgment(
     pool: &SqlitePool,
     asker: &dyn Asker,
     goal_id: &str,
+    revision: i64,
     attempt: &str,
     text: impl FnOnce() -> String,
 ) -> Result<Judgment, SupervisorError> {
     if let Some(given) = recorded(pool, goal_id, attempt).await? {
         return Ok(Judgment::Given(given));
     }
-    let first = ask_id(goal_id, attempt, false);
+    let first = ask_id(goal_id, revision, attempt, false);
     let (id, text) = match asker.state(&first).await {
         Err(reason) => return Ok(Judgment::Missing(format!("{VERDICT_MISSING}: {reason}"))),
         Ok(Some(AskState::Running)) => return Ok(Judgment::Pending),
         Ok(None) => (first, text()),
         Ok(Some(AskState::Ended(first_end))) => {
-            let again = ask_id(goal_id, attempt, true);
+            // The turn may have given its verdict and ended since the read above.
+            if let Some(given) = recorded(pool, goal_id, attempt).await? {
+                return Ok(Judgment::Given(given));
+            }
+            let again = ask_id(goal_id, revision, attempt, true);
             match asker.state(&again).await {
                 Err(reason) => {
                     return Ok(Judgment::Missing(format!(
@@ -227,6 +246,9 @@ pub async fn judgment(
                 }
                 Ok(Some(AskState::Running)) => return Ok(Judgment::Pending),
                 Ok(Some(AskState::Ended(again_end))) => {
+                    if let Some(given) = recorded(pool, goal_id, attempt).await? {
+                        return Ok(Judgment::Given(given));
+                    }
                     return Ok(Judgment::Missing(format!(
                         "{VERDICT_MISSING}: the supervisor was asked twice and gave no verdict ({first_end}; {again_end})"
                     )))
@@ -274,16 +296,24 @@ pub async fn record(
     reason: &str,
     operations: &[OperationClass],
 ) -> Result<Value, WorkToolRejection> {
-    let asks = [ask_id(goal_id, attempt, false), ask_id(goal_id, attempt, true)];
     let Some(turn_request) = turn_request else {
         return Err(not_asked());
     };
-    let mut asked = asks.iter().any(|ask| ask == turn_request);
+    let mut asked = turn_request.starts_with(&ask_prefix(goal_id, attempt));
     if !asked {
         // The ask may have been typed into a turn another message opened.
         if let Some(route) = super::messages::installed() {
-            for ask in &asks {
-                let message = route.message(ask).await.map_err(store)?;
+            let revision: Option<i64> =
+                sqlx::query_scalar("SELECT revision FROM supervisor_goals WHERE goal_id = ?")
+                    .bind(goal_id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(store)?;
+            let asks = revision
+                .into_iter()
+                .flat_map(|at| [false, true].map(|again| ask_id(goal_id, at, attempt, again)));
+            for ask in asks {
+                let message = route.message(&ask).await.map_err(store)?;
                 if message.and_then(|message| message.joined).as_deref() == Some(turn_request) {
                     asked = true;
                 }

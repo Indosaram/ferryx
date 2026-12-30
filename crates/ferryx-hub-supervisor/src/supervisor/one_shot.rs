@@ -5,8 +5,8 @@
 //! - `mhc` (the `maho` pane agent): `--print --mode json --no-tools` ("disable all tools by
 //!   default, built-in and extension"), `--no-mcp` ("run without MCP servers, including the
 //!   built-in ones"), no extensions, skills, prompt templates, context files, memory or session.
-//! - `claude`: `--print --output-format json --tools ""` (no built-in tool),
-//!   `--strict-mcp-config` with no `--mcp-config` (no configured MCP server),
+//! - `claude`: `--print --output-format json --tools ""` (no built-in tool), `--safe-mode`
+//!   (no user hooks, plugins, MCP servers or CLAUDE.md), `--strict-mcp-config` with no `--mcp-config` (no configured MCP server),
 //!   `--permission-prompts none` (whatever would ask is denied), no slash commands or skills and
 //!   no saved session.
 //!
@@ -71,6 +71,7 @@ impl ToolsOff {
                 "json",
                 "--tools",
                 "",
+                "--safe-mode",
                 "--strict-mcp-config",
                 "--permission-prompts",
                 "none",
@@ -367,6 +368,7 @@ mod tests {
         assert!(claude.windows(2).any(|pair| pair == ["--tools", ""]));
         assert!(claude.windows(2).any(|pair| pair == ["--permission-prompts", "none"]));
         assert!(claude.iter().any(|arg| arg == "--strict-mcp-config"));
+        assert!(claude.iter().any(|arg| arg == "--safe-mode"));
         assert!(!claude.iter().any(|arg| arg == "--mcp-config"));
         assert!(!claude.iter().any(|arg| arg == "--model"));
     }

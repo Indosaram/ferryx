@@ -346,7 +346,7 @@ pub fn spawn_supervisor_wakes(
 ) -> tokio::task::JoinHandle<()> {
     let pool = launch.hub.pool.clone();
     // Settled runs are verified from their durable receipts: the deterministic state moves,
-    // then the contract's assessment and blind convergence check on fresh evidence.
+    // then fresh checks and the supervisor's verdict on them.
     // Without a pool the configured supervisor budget is not enforced and no judge_calls rows
     // are written.
     let judge = std::sync::Arc::new(
@@ -717,11 +717,6 @@ pub async fn spawn_generation(
         launch.server.remote_state(),
         &supervisor,
     ));
-    tasks.push(spawn_supervisor_wakes(
-        launch,
-        &supervisor,
-        launch.hub.pool.clone(),
-    ));
     tasks.push(spawn_claim_due_driver(launch, &supervisor));
     if let Some(autonomy) = panel_autonomy::installed_for(&launch.hub) {
         tasks.push(ferryx_foundation::task::spawn(
@@ -865,6 +860,13 @@ pub async fn spawn_generation(
             tracing::error!(code = %failure.code, message = %failure.message, "the pane session tools did not start; the supervisor's pane sessions do not run");
         }
     }
+    // After the pane sessions: a goal waiting for its verdict asks through their message route,
+    // and one that finds no route is held for the owner.
+    tasks.push(spawn_supervisor_wakes(
+        launch,
+        &supervisor,
+        launch.hub.pool.clone(),
+    ));
     // Owner memory seeding runs as this generation's task: only on
     // the lease holder, and a stand-down ends it with the generation.
     tasks.push(ferryx_foundation::task::spawn(
