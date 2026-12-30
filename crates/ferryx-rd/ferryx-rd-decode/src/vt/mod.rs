@@ -3,11 +3,12 @@ pub mod ffi;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
-use crate::{DecodeError, HardwareAcceleration, Nv12Frame, NAL_LENGTH_BYTES};
+use crate::{DecodeError, HardwareAcceleration, Nv12Frame, Nv12PlanePool, NAL_LENGTH_BYTES};
 
 struct SharedState {
     frames: Mutex<Vec<Nv12Frame>>,
     error: Mutex<Option<DecodeError>>,
+    pool: Mutex<Nv12PlanePool>,
 }
 
 impl SharedState {
@@ -15,6 +16,7 @@ impl SharedState {
         Self {
             frames: Mutex::new(Vec::new()),
             error: Mutex::new(None),
+            pool: Mutex::new(Nv12PlanePool::new()),
         }
     }
 
@@ -48,7 +50,7 @@ impl SharedState {
             source_frame_refcon as usize as i64
         };
 
-        match copy_cv_pixel_buffer_to_nv12(image_buffer, timestamp_ms) {
+        match copy_cv_pixel_buffer_to_nv12(image_buffer, timestamp_ms, &self.pool) {
             Ok(frame) => {
                 self.frames.lock().unwrap().push(frame);
             }
@@ -73,6 +75,7 @@ impl SharedState {
 fn copy_cv_pixel_buffer_to_nv12(
     pixel_buffer: ffi::CVPixelBufferRef,
     timestamp_ms: i64,
+    pool: &Mutex<Nv12PlanePool>,
 ) -> Result<Nv12Frame, DecodeError> {
     if pixel_buffer.is_null() {
         return Err(DecodeError::UnsupportedFrame);
@@ -128,17 +131,32 @@ fn copy_cv_pixel_buffer_to_nv12(
         }
 
         let uv_rows = height.div_ceil(2);
-        let mut y_plane = vec![0_u8; width * height];
-        let mut uv_plane = vec![0_u8; width * uv_rows];
+        let y_len = width
+            .checked_mul(height)
+            .ok_or(DecodeError::UnsupportedFrame)?;
+        let uv_len = width
+            .checked_mul(uv_rows)
+            .ok_or(DecodeError::UnsupportedFrame)?;
+        let (mut y_plane, mut uv_plane) = pool.lock().unwrap().take_planes(y_len, uv_len);
 
-        for row in 0..height {
-            let src_row = std::slice::from_raw_parts(y_base.add(row * y_stride), width);
-            y_plane[row * width..(row + 1) * width].copy_from_slice(src_row);
+        if y_stride == width {
+            let src = std::slice::from_raw_parts(y_base, y_len);
+            y_plane.extend_from_slice(src);
+        } else {
+            for row in 0..height {
+                let src_row = std::slice::from_raw_parts(y_base.add(row * y_stride), width);
+                y_plane.extend_from_slice(src_row);
+            }
         }
 
-        for row in 0..uv_rows {
-            let src_row = std::slice::from_raw_parts(uv_base.add(row * uv_stride), width);
-            uv_plane[row * width..(row + 1) * width].copy_from_slice(src_row);
+        if uv_stride == width {
+            let src = std::slice::from_raw_parts(uv_base, uv_len);
+            uv_plane.extend_from_slice(src);
+        } else {
+            for row in 0..uv_rows {
+                let src_row = std::slice::from_raw_parts(uv_base.add(row * uv_stride), width);
+                uv_plane.extend_from_slice(src_row);
+            }
         }
 
         Ok(Nv12Frame {
@@ -362,6 +380,24 @@ impl HevcDecoder {
 
             Ok(self.shared.take_frames())
         }
+    }
+
+    pub fn decode_into_pool(
+        &mut self,
+        access_unit: &[u8],
+        timestamp_ms: i64,
+        pool: &mut Nv12PlanePool,
+    ) -> Result<Vec<Nv12Frame>, DecodeError> {
+        {
+            let mut shared_pool = self.shared.pool.lock().unwrap();
+            std::mem::swap(&mut *shared_pool, pool);
+        }
+        let result = self.decode(access_unit, timestamp_ms);
+        {
+            let mut shared_pool = self.shared.pool.lock().unwrap();
+            std::mem::swap(&mut *shared_pool, pool);
+        }
+        result
     }
 
     pub fn flush(&mut self) -> Result<Vec<Nv12Frame>, DecodeError> {

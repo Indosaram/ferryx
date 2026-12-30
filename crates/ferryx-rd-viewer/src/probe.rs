@@ -302,6 +302,7 @@ pub async fn run(options: ProbeOptions) -> Result<serde_json::Value, String> {
     let udp = tokio::net::UdpSocket::bind(("127.0.0.1", 0))
         .await
         .map_err(|error| error.to_string())?;
+    let _ = ferryx_rd_net::configure_udp_buffers(&udp, ferryx_rd_net::LOOPBACK_UDP_BUFFER_BYTES);
     let loopback_tcp = listener.local_addr().map_err(|e| e.to_string())?.port();
     let loopback_udp = udp.local_addr().map_err(|e| e.to_string())?.port();
     let mut config = SessionConfig::direct("127.0.0.1", "ferryx-rd-probe");

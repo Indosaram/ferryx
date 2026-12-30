@@ -228,6 +228,65 @@ pub struct DecodedVideoFrame {
     pub color: Nv12ColorInfo,
 }
 
+/// Reusable scratch buffer pool for NV12 `y_plane` and `uv_plane` vectors.
+///
+/// Recycling decoded frames back into this pool eliminates per-frame 12.44 MB
+/// (4K NV12) heap allocation, zero-fill, and `mmap`/`munmap` syscall churn.
+#[derive(Debug, Default)]
+pub struct Nv12PlanePool {
+    y_plane: Vec<u8>,
+    uv_plane: Vec<u8>,
+}
+
+impl Nv12PlanePool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_capacity(y_capacity: usize, uv_capacity: usize) -> Self {
+        Self {
+            y_plane: Vec::with_capacity(y_capacity),
+            uv_plane: Vec::with_capacity(uv_capacity),
+        }
+    }
+
+    /// Borrows owned, cleared scratch buffers sized for `(y_len, uv_len)` bytes
+    /// without zero-filling. Reuses recycled allocations whenever capacity fits.
+    pub fn take_planes(&mut self, y_len: usize, uv_len: usize) -> (Vec<u8>, Vec<u8>) {
+        let mut y = std::mem::take(&mut self.y_plane);
+        let mut uv = std::mem::take(&mut self.uv_plane);
+        y.clear();
+        if y.capacity() < y_len {
+            y.reserve_exact(y_len);
+        }
+        uv.clear();
+        if uv.capacity() < uv_len {
+            uv.reserve_exact(uv_len);
+        }
+        (y, uv)
+    }
+
+    /// Returns a consumed `Nv12Frame`'s plane buffers to the pool for reuse.
+    pub fn recycle(&mut self, mut frame: Nv12Frame) {
+        frame.y_plane.clear();
+        frame.uv_plane.clear();
+        if frame.y_plane.capacity() >= self.y_plane.capacity() {
+            self.y_plane = frame.y_plane;
+        }
+        if frame.uv_plane.capacity() >= self.uv_plane.capacity() {
+            self.uv_plane = frame.uv_plane;
+        }
+    }
+
+    pub fn y_capacity(&self) -> usize {
+        self.y_plane.capacity()
+    }
+
+    pub fn uv_capacity(&self) -> usize {
+        self.uv_plane.capacity()
+    }
+}
+
 #[cfg(feature = "ffmpeg")]
 mod ffmpeg_impl {
     use std::ptr;
@@ -412,6 +471,21 @@ mod ffmpeg_impl {
             self.decode_into(access_unit, timestamp_ms, |source, timestamp, color| {
                 Ok(DecodedVideoFrame {
                     frame: copy_nv12(source, timestamp)?,
+                    color,
+                })
+            })
+        }
+
+        /// Decodes NV12 pixels with color metadata, reusing plane allocations from `pool`.
+        pub fn decode_with_color_into(
+            &mut self,
+            access_unit: &[u8],
+            timestamp_ms: i64,
+            pool: &mut super::Nv12PlanePool,
+        ) -> Result<Vec<DecodedVideoFrame>, DecodeError> {
+            self.decode_into(access_unit, timestamp_ms, |source, timestamp, color| {
+                Ok(DecodedVideoFrame {
+                    frame: copy_nv12_into(source, timestamp, pool)?,
                     color,
                 })
             })
@@ -681,6 +755,15 @@ mod ffmpeg_impl {
         frame: &frame::Video,
         timestamp_ms: i64,
     ) -> Result<Nv12Frame, DecodeError> {
+        let mut scratch = super::Nv12PlanePool::new();
+        copy_nv12_into(frame, timestamp_ms, &mut scratch)
+    }
+
+    pub(super) fn copy_nv12_into(
+        frame: &frame::Video,
+        timestamp_ms: i64,
+        pool: &mut super::Nv12PlanePool,
+    ) -> Result<Nv12Frame, DecodeError> {
         if frame.format() != Pixel::NV12 || frame.planes() < 2 {
             return Err(DecodeError::UnsupportedFrame);
         }
@@ -688,23 +771,43 @@ mod ffmpeg_impl {
         let height = frame.height() as usize;
         let y_stride = frame.stride(0);
         let uv_stride = frame.stride(1);
+        let uv_rows = height.div_ceil(2);
+        let y_len = width
+            .checked_mul(height)
+            .ok_or(DecodeError::UnsupportedFrame)?;
+        let uv_len = width
+            .checked_mul(uv_rows)
+            .ok_or(DecodeError::UnsupportedFrame)?;
+        let y_src_len = y_stride
+            .checked_mul(height)
+            .ok_or(DecodeError::UnsupportedFrame)?;
+        let uv_src_len = uv_stride
+            .checked_mul(uv_rows)
+            .ok_or(DecodeError::UnsupportedFrame)?;
         if y_stride < width
             || uv_stride < width
-            || frame.data(0).len() < y_stride * height
-            || frame.data(1).len() < uv_stride * height.div_ceil(2)
+            || frame.data(0).len() < y_src_len
+            || frame.data(1).len() < uv_src_len
         {
             return Err(DecodeError::UnsupportedFrame);
         }
-        // Built row by row into reserved capacity: no zero-fill pass over a
-        // buffer that is overwritten entirely right after.
-        let uv_rows = height.div_ceil(2);
-        let mut y_plane = Vec::with_capacity(width * height);
-        let mut uv_plane = Vec::with_capacity(width * uv_rows);
-        for row in 0..height {
-            y_plane.extend_from_slice(&frame.data(0)[row * y_stride..row * y_stride + width]);
+        // Reuses pooled plane allocations without zero-filling; takes a single
+        // bulk copy when the plane is tightly packed.
+        let (mut y_plane, mut uv_plane) = pool.take_planes(y_len, uv_len);
+        if y_stride == width {
+            y_plane.extend_from_slice(&frame.data(0)[..y_len]);
+        } else {
+            for row in 0..height {
+                y_plane.extend_from_slice(&frame.data(0)[row * y_stride..row * y_stride + width]);
+            }
         }
-        for row in 0..uv_rows {
-            uv_plane.extend_from_slice(&frame.data(1)[row * uv_stride..row * uv_stride + width]);
+        if uv_stride == width {
+            uv_plane.extend_from_slice(&frame.data(1)[..uv_len]);
+        } else {
+            for row in 0..uv_rows {
+                uv_plane
+                    .extend_from_slice(&frame.data(1)[row * uv_stride..row * uv_stride + width]);
+            }
         }
         Ok(Nv12Frame {
             width: width as u32,
@@ -920,6 +1023,15 @@ impl HevcDecoder {
         Err(DecodeError::FfmpegDisabled)
     }
 
+    pub fn decode_into_pool(
+        &mut self,
+        _access_unit: &[u8],
+        _timestamp_ms: i64,
+        _pool: &mut Nv12PlanePool,
+    ) -> Result<Vec<Nv12Frame>, DecodeError> {
+        Err(DecodeError::FfmpegDisabled)
+    }
+
     pub fn flush(&mut self) -> Result<Vec<Nv12Frame>, DecodeError> {
         Err(DecodeError::FfmpegDisabled)
     }
@@ -946,6 +1058,25 @@ impl HevcDecoder {
                 })
                 .collect()
         })
+    }
+
+    /// Native VideoToolbox decode reusing caller-owned NV12 plane buffers.
+    pub fn decode_with_color_into(
+        &mut self,
+        access_unit: &[u8],
+        timestamp_ms: i64,
+        pool: &mut Nv12PlanePool,
+    ) -> Result<Vec<DecodedVideoFrame>, DecodeError> {
+        self.decode_into_pool(access_unit, timestamp_ms, pool)
+            .map(|frames| {
+                frames
+                    .into_iter()
+                    .map(|frame| DecodedVideoFrame {
+                        frame,
+                        color: Nv12ColorInfo::default(),
+                    })
+                    .collect()
+            })
     }
 }
 
@@ -1351,6 +1482,150 @@ mod tests {
         assert_eq!(
             detect_codec(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).unwrap(),
             CodecKind::Mjpeg
+        );
+    }
+
+    #[test]
+    fn nv12_plane_pool_reuses_allocations_and_handles_resize_up_and_down() {
+        let mut pool = Nv12PlanePool::new();
+        let (mut y1, mut uv1) = pool.take_planes(1024, 512);
+        y1.extend_from_slice(&[0x11_u8; 1024]);
+        uv1.extend_from_slice(&[0x22_u8; 512]);
+        let y_ptr = y1.as_ptr();
+        let uv_ptr = uv1.as_ptr();
+
+        pool.recycle(Nv12Frame {
+            width: 32,
+            height: 32,
+            y_stride: 32,
+            uv_stride: 32,
+            y_plane: y1,
+            uv_plane: uv1,
+            timestamp_ms: 1,
+        });
+        assert!(pool.y_capacity() >= 1024);
+        assert!(pool.uv_capacity() >= 512);
+
+        // Steady-state reuse preserves exact heap pointers with cleared length.
+        let (mut y2, mut uv2) = pool.take_planes(1024, 512);
+        assert!(y2.is_empty());
+        assert!(uv2.is_empty());
+        assert_eq!(y2.as_ptr(), y_ptr);
+        assert_eq!(uv2.as_ptr(), uv_ptr);
+        y2.extend_from_slice(&[0x33_u8; 1024]);
+        uv2.extend_from_slice(&[0x44_u8; 512]);
+        pool.recycle(Nv12Frame {
+            width: 32,
+            height: 32,
+            y_stride: 32,
+            uv_stride: 32,
+            y_plane: y2,
+            uv_plane: uv2,
+            timestamp_ms: 2,
+        });
+
+        // Resolution jump grows cleanly; subsequent shrink retains high-water capacity.
+        let (y_big, uv_big) = pool.take_planes(16_384, 8_192);
+        assert!(y_big.capacity() >= 16_384);
+        assert!(uv_big.capacity() >= 8_192);
+        let big_y_ptr = y_big.as_ptr();
+        pool.recycle(Nv12Frame {
+            width: 128,
+            height: 128,
+            y_stride: 128,
+            uv_stride: 128,
+            y_plane: y_big,
+            uv_plane: uv_big,
+            timestamp_ms: 3,
+        });
+        let (y_small, uv_small) = pool.take_planes(256, 128);
+        assert_eq!(y_small.as_ptr(), big_y_ptr);
+        assert!(uv_small.capacity() >= 8_192);
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn decode_with_color_into_reuses_pooled_planes_and_matches_pixels() {
+        let access_unit: Vec<_> = include_str!("../tests/fixtures/black_16x16.hevc.hex")
+            .split_whitespace()
+            .map(|byte| u8::from_str_radix(byte, 16).unwrap())
+            .collect();
+        let mut decoder = HevcDecoder::new_software(&access_unit).unwrap();
+        let mut pool = Nv12PlanePool::new();
+
+        // Warm up decoder and pool.
+        let first = decoder
+            .decode_with_color_into(&access_unit, 1, &mut pool)
+            .unwrap()
+            .remove(0);
+        let y_ptr = first.frame.y_plane.as_ptr();
+        let uv_ptr = first.frame.uv_plane.as_ptr();
+        let expected_y = first.frame.y_plane.clone();
+        let expected_uv = first.frame.uv_plane.clone();
+        pool.recycle(first.frame);
+
+        let (mut second_list, pooled_allocs) = crate::test_alloc::allocations(|| {
+            decoder
+                .decode_with_color_into(&access_unit, 2, &mut pool)
+                .unwrap()
+        });
+        let second = second_list.remove(0);
+        assert_eq!(second.frame.y_plane.as_ptr(), y_ptr);
+        assert_eq!(second.frame.uv_plane.as_ptr(), uv_ptr);
+        assert_eq!(second.frame.y_plane, expected_y);
+        assert_eq!(second.frame.uv_plane, expected_uv);
+        assert!(
+            pooled_allocs <= 2,
+            "pooled decode must not allocate new Y/UV plane Vecs (got {pooled_allocs})"
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_nv12_plane_pool_reuse() {
+        // 4K NV12: 3840x2160 Y (8.29 MB) + 3840x1080 UV (4.15 MB) = 12.44 MB/frame.
+        let width = 3840_usize;
+        let height = 2160_usize;
+        let y_len = width * height;
+        let uv_len = width * (height / 2);
+        let src_y = vec![0x80_u8; y_len];
+        let src_uv = vec![0x80_u8; uv_len];
+        let iterations = 60_u32;
+
+        let t0 = std::time::Instant::now();
+        let mut checksum_alloc = 0_u64;
+        for _ in 0..iterations {
+            let mut y = vec![0_u8; y_len];
+            let mut uv = vec![0_u8; uv_len];
+            y.copy_from_slice(&src_y);
+            uv.copy_from_slice(&src_uv);
+            checksum_alloc = checksum_alloc.wrapping_add(u64::from(y[0]) + u64::from(uv[0]));
+        }
+        let alloc_us = t0.elapsed().as_micros() as f64 / f64::from(iterations);
+
+        let mut pool = Nv12PlanePool::with_capacity(y_len, uv_len);
+        let t1 = std::time::Instant::now();
+        let mut checksum_pool = 0_u64;
+        for i in 0..iterations {
+            let (mut y, mut uv) = pool.take_planes(y_len, uv_len);
+            y.extend_from_slice(&src_y);
+            uv.extend_from_slice(&src_uv);
+            checksum_pool = checksum_pool.wrapping_add(u64::from(y[0]) + u64::from(uv[0]));
+            pool.recycle(Nv12Frame {
+                width: width as u32,
+                height: height as u32,
+                y_stride: width,
+                uv_stride: width,
+                y_plane: y,
+                uv_plane: uv,
+                timestamp_ms: i64::from(i),
+            });
+        }
+        let pool_us = t1.elapsed().as_micros() as f64 / f64::from(iterations);
+        assert_eq!(checksum_alloc, checksum_pool);
+        eprintln!(
+            "10WH_BENCH nv12_plane_pool_4k zero_fill_us={alloc_us:.1} pooled_us={pool_us:.1} speedup={:.2}x",
+            alloc_us / pool_us.max(0.1)
         );
     }
 }

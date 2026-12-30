@@ -1650,6 +1650,7 @@ fn decode_loop(context: DecodeContext) {
         codec_policy,
     } = context;
     let mut decoder: Option<(CodecKind, HevcDecoder)> = None;
+    let mut nv12_pool = ferryx_rd_decode::Nv12PlanePool::new();
     let mut reported_backend: Option<(CodecKind, HardwareAcceleration)> = None;
     let mut announced_ready = false;
     let mut native_backend = false;
@@ -1679,20 +1680,28 @@ fn decode_loop(context: DecodeContext) {
         };
         let codec = *codec;
         let decode_started = Instant::now();
-        let (decoded, accel) =
-            match dec.decode_with_color(&frame.data, i64::from(frame.timestamp_ms)) {
-                Ok(decoded) => (decoded, dec.acceleration()),
-                Err(error) => {
-                    tracing::debug!(%error, "remote desktop decode failed");
-                    decoder = None;
-                    recover(&session, &queue);
-                    continue;
-                }
-            };
+        let (decoded, accel) = match dec.decode_with_color_into(
+            &frame.data,
+            i64::from(frame.timestamp_ms),
+            &mut nv12_pool,
+        ) {
+            Ok(decoded) => (decoded, dec.acceleration()),
+            Err(error) => {
+                tracing::debug!(%error, "remote desktop decode failed");
+                decoder = None;
+                recover(&session, &queue);
+                continue;
+            }
+        };
         let decode_us = micros(decode_started.elapsed());
-        let Some(picture) = decoded.into_iter().last() else {
+        let mut decoded_iter = decoded.into_iter();
+        let Some(mut picture) = decoded_iter.next() else {
             continue;
         };
+        for newer in decoded_iter {
+            nv12_pool.recycle(picture.frame);
+            picture = newer;
+        }
         *shared.last_frame_size.lock() = (picture.frame.width, picture.frame.height);
         if reported_backend != Some((codec, accel)) {
             reported_backend = Some((codec, accel));
@@ -1760,7 +1769,9 @@ fn decode_loop(context: DecodeContext) {
         #[cfg(not(target_os = "macos"))]
         if presented.is_none() {
             // This frame goes to the canvas, so the older picture must not follow it.
-            shared.last_picture.lock().take();
+            if let Some((_, old)) = shared.last_picture.lock().take() {
+                nv12_pool.recycle(old.frame);
+            }
         }
         let presented = presented.unwrap_or_else(|| {
             // JPEG pacing follows the window's live refresh rate.
@@ -1812,12 +1823,22 @@ fn decode_loop(context: DecodeContext) {
         }
         #[cfg(not(target_os = "macos"))]
         if native_backend {
-            *shared.last_picture.lock() = Some((frame.header.frame_id, picture));
+            let previous = shared
+                .last_picture
+                .lock()
+                .replace((frame.header.frame_id, picture));
+            if let Some((_, old)) = previous {
+                nv12_pool.recycle(old.frame);
+            }
             // The canvas took over during this frame and found only the one before.
             if shared.canvas_presentation.load(Ordering::SeqCst) {
                 shared.send_last_picture(&frames);
             }
+        } else {
+            nv12_pool.recycle(picture.frame);
         }
+        #[cfg(target_os = "macos")]
+        nv12_pool.recycle(picture.frame);
     }
 }
 
@@ -2316,6 +2337,80 @@ mod tests {
         assert_eq!(
             format_host_capture_error("encoder timeout"),
             "Host screen capture failed: encoder timeout"
+        );
+    }
+
+    #[test]
+    fn viewer_loopback_udp_buffer_and_nv12_pool_smoke() {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback udp");
+        let (rcv, snd) = ferryx_rd_net::configure_std_udp_buffers(
+            &udp,
+            ferryx_rd_net::LOOPBACK_UDP_BUFFER_BYTES,
+        );
+        assert!(rcv.is_some() && snd.is_some());
+
+        let mut pool = ferryx_rd_decode::Nv12PlanePool::new();
+        let (mut y, mut uv) = pool.take_planes(64 * 64, 64 * 32);
+        y.resize(64 * 64, 16);
+        uv.resize(64 * 32, 128);
+        let y_ptr = y.as_ptr();
+        let uv_ptr = uv.as_ptr();
+        pool.recycle(ferryx_rd_decode::Nv12Frame {
+            width: 64,
+            height: 64,
+            y_stride: 64,
+            uv_stride: 64,
+            y_plane: y,
+            uv_plane: uv,
+            timestamp_ms: 1,
+        });
+        let (y2, uv2) = pool.take_planes(64 * 64, 64 * 32);
+        assert_eq!(y2.as_ptr(), y_ptr);
+        assert_eq!(uv2.as_ptr(), uv_ptr);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_viewer_loopback_udp_burst_delivery() {
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind rx");
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+        let _ =
+            ferryx_rd_net::configure_std_udp_buffers(&rx, ferryx_rd_net::LOOPBACK_UDP_BUFFER_BYTES);
+        let _ =
+            ferryx_rd_net::configure_std_udp_buffers(&tx, ferryx_rd_net::LOOPBACK_UDP_BUFFER_BYTES);
+        rx.set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("set timeout");
+        let target = rx.local_addr().expect("rx addr");
+        let payload = [0xAB_u8; 1200];
+        let burst = 1000_usize;
+
+        let t0 = Instant::now();
+        let mut sent = 0_usize;
+        for _ in 0..burst {
+            if tx.send_to(&payload, target).is_ok() {
+                sent += 1;
+            }
+        }
+        let mut received = 0_usize;
+        let mut scratch = [0_u8; 1500];
+        while received < sent {
+            match rx.recv_from(&mut scratch) {
+                Ok((n, _)) if n == payload.len() => received += 1,
+                _ => break,
+            }
+        }
+        let elapsed_us = t0.elapsed().as_micros();
+        let drop_pct = if sent == 0 {
+            100.0
+        } else {
+            ((sent - received) as f64 / sent as f64) * 100.0
+        };
+        eprintln!(
+            "10WH_BENCH viewer_loopback_udp_4m sent={sent} received={received} drop_pct={drop_pct:.2} elapsed_us={elapsed_us}"
+        );
+        assert_eq!(
+            received, sent,
+            "4 MiB loopback UDP buffer must absorb burst"
         );
     }
 }

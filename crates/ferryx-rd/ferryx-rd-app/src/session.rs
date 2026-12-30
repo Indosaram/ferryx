@@ -506,6 +506,9 @@ pub struct ClientSession {
     /// Set while the session is ready and both sides negotiated `MIC_UPLINK`.
     mic_lane: Arc<AtomicBool>,
     udp_receive: Arc<Mutex<Option<DatagramCipher>>>,
+    /// Reusable plaintext scratch buffer for `DatagramCipher::open_datagram_into`
+    /// so authenticated UDP packets avoid per-datagram heap allocations.
+    udp_receive_scratch: Arc<Mutex<Vec<u8>>>,
     last_input_ack: Arc<Mutex<Option<(u32, bool, u8)>>>,
     udp_registered: Arc<AtomicBool>,
     registration_attempts: Arc<AtomicU32>,
@@ -551,6 +554,7 @@ impl ClientSession {
             udp_sequence: Arc::new(AtomicU32::new(0)),
             mic_lane: Arc::new(AtomicBool::new(false)),
             udp_receive: Arc::new(Mutex::new(None)),
+            udp_receive_scratch: Arc::new(Mutex::new(Vec::with_capacity(2048))),
             last_input_ack: Arc::new(Mutex::new(None)),
             udp_registered: Arc::new(AtomicBool::new(false)),
             registration_attempts: Arc::new(AtomicU32::new(0)),
@@ -2083,12 +2087,16 @@ impl ClientSession {
             .udp_receive
             .lock()
             .map_err(|_| SessionError::Poisoned)?;
+        let mut scratch = self
+            .udp_receive_scratch
+            .lock()
+            .map_err(|_| SessionError::Poisoned)?;
         let opened = cipher_guard
             .as_mut()
             .ok_or(SessionError::NotReady)?
-            .open_datagram(&datagram[..count]);
-        let (header, payload) = match opened {
-            Ok(packet) => packet,
+            .open_datagram_into(&datagram[..count], &mut scratch);
+        let header = match opened {
+            Ok(header) => header,
             Err(error) => {
                 record.event = ReceiverTraceEvent::AuthRejected;
                 record.result = match error {
@@ -2111,13 +2119,13 @@ impl ClientSession {
         self.check_direct_path(received_at)?;
         record.frame = if self.trace.enabled() {
             match header.packet_type {
-                PacketType::FrameHeader => FrameHeader::decode(&payload).ok().map(|h| h.frame_id),
-                PacketType::FrameChunk => payload
+                PacketType::FrameHeader => FrameHeader::decode(&scratch).ok().map(|h| h.frame_id),
+                PacketType::FrameChunk => scratch
                     .get(..4)
                     .and_then(|bytes| bytes.try_into().ok())
                     .map(u32::from_le_bytes),
                 PacketType::Ping => {
-                    ferryx_rd_proto::TimestampStats::decode(&payload).map(|s| s.frame_id)
+                    ferryx_rd_proto::TimestampStats::decode(&scratch).map(|s| s.frame_id)
                 }
                 _ => None,
             }
@@ -2127,7 +2135,8 @@ impl ClientSession {
         self.trace.record(received_at, record);
         // Keep this cipher generation pinned until the authenticated observation
         // is consumed; a new handshake cannot install its cipher in between.
-        let event = self.handle_packet(header, payload, Some((received_at, count)))?;
+        let event = self.handle_packet_slice(header, &scratch, Some((received_at, count)))?;
+        drop(scratch);
         drop(cipher_guard);
         drop(datagram);
         self.send_recovery_feedback(received_at)?;
@@ -2700,6 +2709,15 @@ impl ClientSession {
         payload: Vec<u8>,
         udp_observation: Option<(std::time::Instant, usize)>,
     ) -> Result<SessionEvent, SessionError> {
+        self.handle_packet_slice(header, &payload, udp_observation)
+    }
+
+    fn handle_packet_slice(
+        &self,
+        header: PacketHeader,
+        payload: &[u8],
+        udp_observation: Option<(std::time::Instant, usize)>,
+    ) -> Result<SessionEvent, SessionError> {
         let mut state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
         if state.state != SessionState::Ready {
             return Err(SessionError::NotReady);
@@ -2717,14 +2735,14 @@ impl ClientSession {
             PacketType::FrameHeader | PacketType::FrameChunk if from_udp => {
                 let frame = if header.packet_type == PacketType::FrameHeader {
                     state.frames.push_header(
-                        FrameHeader::decode(&payload)?,
+                        FrameHeader::decode(payload)?,
                         header.timestamp_ms,
                         received_at,
                     )?
                 } else {
                     state
                         .frames
-                        .push_chunk(FrameChunk::decode_owned(payload)?, received_at)?
+                        .push_chunk(FrameChunk::decode(payload)?, received_at)?
                 };
                 if let Some(started_at) = state.frames.take_completed_started_at() {
                     // Completion time comes from the same receive clock that
@@ -2752,7 +2770,7 @@ impl ClientSession {
             {
                 let frame = state
                     .frames
-                    .push_parity(ferryx_rd_proto::FrameParity::decode(&payload)?, received_at)?;
+                    .push_parity(ferryx_rd_proto::FrameParity::decode(payload)?, received_at)?;
                 if let Some(started_at) = state.frames.take_completed_started_at() {
                     state.receiver.record_assembly(started_at, received_at);
                 }
@@ -2783,7 +2801,7 @@ impl ClientSession {
                         && state.server.as_ref().is_some_and(|s| {
                             s.capabilities.contains(Capabilities::AUDIO_SOURCE_TIME)
                         });
-                let fragment = AudioFragment::decode(&payload)?;
+                let fragment = AudioFragment::decode(payload)?;
                 let frame_id = fragment.header.frame_id;
                 match state.audio.push(fragment) {
                     Some(bytes) => {
@@ -2826,7 +2844,7 @@ impl ClientSession {
                         .server
                         .as_ref()
                         .is_some_and(|s| s.capabilities.contains(Capabilities::CURSOR_SHAPE));
-                let (update, shape_id) = CursorUpdate::decode_with_shape(&payload, shaped)?;
+                let (update, shape_id) = CursorUpdate::decode_with_shape(payload, shaped)?;
                 state.cursor.update_with_shape(update, shape_id);
                 Ok(SessionEvent::Cursor(state.cursor))
             }
@@ -2837,11 +2855,11 @@ impl ClientSession {
                         .as_ref()
                         .is_some_and(|s| s.capabilities.contains(Capabilities::INPUT_ECHO))
                 {
-                    if let Some(echo) = ferryx_rd_proto::InputEcho::decode(&payload) {
+                    if let Some(echo) = ferryx_rd_proto::InputEcho::decode(payload) {
                         state.receiver.input_echo(echo, received_at);
                     }
                 }
-                if let Some(stats) = ferryx_rd_proto::TimestampStats::decode(&payload) {
+                if let Some(stats) = ferryx_rd_proto::TimestampStats::decode(payload) {
                     state.receiver.record_host(stats, received_at);
                     let client_us =
                         received_at.duration_since(state.parity.epoch).as_micros() as u64;
@@ -2860,7 +2878,7 @@ impl ClientSession {
                 Ok(SessionEvent::Ping)
             }
             PacketType::Control => {
-                let message = ControlMessage::decode(&payload)?;
+                let message = ControlMessage::decode(payload)?;
                 if let Some(capability) = message.message_type().required_capability() {
                     if !self.config.capabilities.contains(capability)
                         || !state
