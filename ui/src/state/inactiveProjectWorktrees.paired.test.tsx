@@ -37,7 +37,7 @@ it("loads paired owners without local registration and preserves rows on partial
   expect(services.listWorktrees).not.toHaveBeenCalled();
 });
 
-it("retains cached rows with stale/offline freshness metadata on disconnect, invalidates on TTL, and clears staleness on authoritative reconnect at generation N+1", async () => {
+it("retains cached rows with stale/offline freshness metadata on disconnect however long it lasts, and clears staleness on authoritative reconnect at generation N+1", async () => {
   vi.useFakeTimers();
   remoteHostStore.setState(s => ({
     ...s,
@@ -69,7 +69,6 @@ it("retains cached rows with stale/offline freshness metadata on disconnect, inv
   const services = {
     registerProject: vi.fn(async () => project),
     listWorktrees: vi.fn(async () => []),
-    pairedWorktreeTtlMs: 30_000,
   };
 
   const hook = renderHook(() => useInactiveProjectWorktrees([project], "local", [], services));
@@ -106,12 +105,12 @@ it("retains cached rows with stale/offline freshness metadata on disconnect, inv
     generation: "1",
   }));
 
-  // 3. TTL invalidation: while remaining offline, virtual time passes TTL
+  // 3. However long it stays offline
   await act(async () => {
-    vi.advanceTimersByTime(30_000);
+    vi.advanceTimersByTime(3_600_000);
   });
-  // After TTL expires, stale rows are bounded and invalidated
-  expect(hook.result.current[project.workspaceId]).toEqual([]);
+  // its rows stay, marked offline.
+  expect(hook.result.current[project.workspaceId]).toEqual([expect.objectContaining({ stale: true, offline: true })]);
 
   // 4. Reconnect with authoritative data at generation N+1 (generation: "2", online: true)
   const rowGen2 = { ...projectRootWorktree(project), workspaceId: "repo", path: "/srv/repo/feature-gen2" };
@@ -144,7 +143,7 @@ it("retains cached rows with stale/offline freshness metadata on disconnect, inv
   expect((reconnectedRows[0] as any).freshness).toBeUndefined();
 });
 
-it("replaces stale rows immediately on reconnect at generation N+1 before TTL expires", async () => {
+it("replaces stale rows immediately on reconnect at generation N+1", async () => {
   remoteHostStore.setState(s => ({
     ...s,
     nativeStatus: "ready",
@@ -197,7 +196,7 @@ it("replaces stale rows immediately on reconnect at generation N+1 before TTL ex
 
   expect((hook.result.current[project.workspaceId]?.[0] as any)?.stale).toBe(true);
 
-  // Reconnect before TTL
+  // Reconnect
   const rowGen2 = { ...projectRootWorktree(project), workspaceId: "repo", path: "/srv/repo/feature-gen2" };
   adapter.worktrees.mockResolvedValue({ worktrees: [rowGen2] });
   adapter.projects.mockResolvedValue({
@@ -225,7 +224,7 @@ it("replaces stale rows immediately on reconnect at generation N+1 before TTL ex
   expect((reconnectedRows[0] as any).freshness).toBeUndefined();
 });
 
-it("transitions cached rows to stale on event-driven relist failure (null/error) and evicts on TTL", async () => {
+it("transitions cached rows to stale on event-driven relist failure (null/error) and keeps them, not offline while the host is online", async () => {
   vi.useFakeTimers();
   remoteHostStore.setState(s => ({
     ...s,
@@ -255,7 +254,6 @@ it("transitions cached rows to stale on event-driven relist failure (null/error)
     registerProject: vi.fn(async () => project),
     listWorktrees: vi.fn(async () => []),
     onWorktreeChanged: vi.fn(async (handler: typeof changed) => { changed = handler; return () => {}; }),
-    pairedWorktreeTtlMs: 30_000,
   };
 
   const hook = renderHook(() => useInactiveProjectWorktrees([project], "local", [], services));
@@ -277,9 +275,8 @@ it("transitions cached rows to stale on event-driven relist failure (null/error)
   expect((staleRows[0] as any).disabled).toBe(true);
   expect((staleRows[0] as any).freshness?.stale).toBe(true);
 
-  // TTL expiration
   await act(async () => {
-    vi.advanceTimersByTime(30_000);
+    vi.advanceTimersByTime(3_600_000);
   });
-  expect(hook.result.current[project.workspaceId]).toEqual([]);
+  expect(hook.result.current[project.workspaceId]).toEqual([{ ...staleRows[0], path: row.path, stale: true, offline: false }]);
 });

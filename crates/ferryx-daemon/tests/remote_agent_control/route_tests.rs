@@ -664,12 +664,15 @@ impl ReferenceRouteFixture {
     ///
     /// The command carries no trailing newline: the submit route's own separately written Enter
     /// is its only terminator, so no second Enter is left to be echoed after the marker.
+    ///
+    /// PowerShell gets .NET calls: its first cmdlet loads a module, silently, which a loaded host
+    /// takes long for.
     async fn park_pane_after_marker(&self, marker: &str) {
         let (prefix, suffix) = marker
             .split_once('_')
             .expect("the marker names a prefix and a suffix the shell joins");
         let command = if cfg!(windows) {
-            format!("Write-Output ('{prefix}_' + '{suffix}'); Start-Sleep -Seconds 100000")
+            format!("[Console]::WriteLine('{prefix}_' + '{suffix}'); [Threading.Thread]::Sleep(-1)")
         } else {
             format!("printf '{prefix}_%s\\n' '{suffix}'; sleep 100000")
         };
@@ -705,24 +708,15 @@ impl ReferenceRouteFixture {
         // and this attach. That is why the window is seeded; it is not offered as the cause of a
         // failure on any particular platform. Startup cursor queries remain in this replay
         // because the terminal emulator must answer them.
-        let mut seen: Vec<u8> = attachment.snapshot.history;
-        let seeded = seen.len();
-        let gap = attachment.snapshot.gap.is_some();
-        let mut watch = attachment.receiver;
-        let mut query_window = seen.clone();
         let mut queries = 0usize;
         let mut answered = 0usize;
-        let mut last_write_error: Option<String> = None;
         // The query window is scanned BEFORE the wait for live output. On Windows the pane's
         // cursor query may have arrived before this attach and the shell does not start until it
         // is answered, so a detector that watched only live chunks would wait on a pane that is
         // waiting on the answer. The live loop below repeats the same pass for anything later.
-        if let Some(error) = self
-            .answer_cursor_queries(&query_window, &mut queries, &mut answered)
-            .await
-        {
-            last_write_error = Some(error);
-        }
+        let write_error = self
+            .answer_cursor_queries(&attachment.snapshot.history, &mut queries, &mut answered)
+            .await;
         let request_id = uuid::Uuid::new_v4().to_string();
         let (status, body) = server
             .request(
@@ -736,9 +730,34 @@ impl ReferenceRouteFixture {
             )
             .await;
         assert_eq!(status, 200, "submit: {body}");
-        let observed = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        self.expect_marker(marker, attachment, queries, answered, write_error)
+            .await;
+    }
+
+    /// Waits for the submitted line's marker on `attachment`, taken before the submit. `queries`,
+    /// `answered` and `last_write_error` are what the replay's cursor queries came to.
+    async fn expect_marker(
+        &self,
+        marker: &str,
+        attachment: crate::terminal::SessionAttachment,
+        mut queries: usize,
+        mut answered: usize,
+        mut last_write_error: Option<String>,
+    ) {
+        let mut seen: Vec<u8> = attachment.snapshot.history;
+        let seeded = seen.len();
+        let gap = attachment.snapshot.gap.is_some();
+        let mut watch = attachment.receiver;
+        let mut query_window = seen.clone();
+        // The bound is on the pane's silence, not on the whole start: a shell on a loaded host is
+        // slow to draw its prompt and the typed line, but each piece it prints shows it runs.
+        let observed = async {
             loop {
-                match watch.recv().await {
+                let next = tokio::time::timeout(std::time::Duration::from_secs(20), watch.recv());
+                let Ok(next) = next.await else {
+                    return false;
+                };
+                match next {
                     Ok(chunk) => {
                         seen.extend_from_slice(&chunk.bytes);
                         query_window.extend_from_slice(&chunk.bytes);
@@ -764,9 +783,9 @@ impl ReferenceRouteFixture {
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
                 }
             }
-        })
+        }
         .await;
-        if observed.ok() != Some(true) {
+        if !observed {
             let pane = self.pane_diagnosis().await;
             // The bytes are the one datum a count cannot carry: a query, a fragment of one, a
             // prompt and an echo of the typed line are all "some bytes and no marker".
@@ -861,10 +880,6 @@ async fn a_reference_chat_submit_through_the_relay_reaches_the_real_pane() {
             .attach_with_sequence(&fixture.session_id, None)
             .await
             .expect("attach the pane");
-        let mut seen: Vec<u8> = attachment.snapshot.history;
-        let seeded = seen.len();
-        let gap = attachment.snapshot.gap.is_some();
-        let mut watch = attachment.receiver;
         let request_id = uuid::Uuid::new_v4().to_string();
         let command = format!("printf '{marker}\\n'");
         let body = fixture.submit_mutation(
@@ -901,41 +916,7 @@ async fn a_reference_chat_submit_through_the_relay_reaches_the_real_pane() {
             "submit: {}",
             String::from_utf8_lossy(&response.body)
         );
-        let mut query_window = seen.clone();
-        let mut queries = 0usize;
-        let mut answered = 0usize;
-        let mut last_write_error = None;
-        let observed = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            loop {
-                match watch.recv().await {
-                    Ok(chunk) => {
-                        seen.extend_from_slice(&chunk.bytes);
-                        query_window.extend_from_slice(&chunk.bytes);
-                        if seen
-                            .windows(marker.len())
-                            .any(|window| window == marker.as_bytes())
-                        {
-                            return true;
-                        }
-                        if let Some(error) = fixture
-                            .answer_cursor_queries(&query_window, &mut queries, &mut answered)
-                            .await
-                        {
-                            last_write_error = Some(error);
-                            return false;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
-                }
-            }
-        })
-        .await;
-        assert_eq!(
-            observed.ok(),
-            Some(true),
-            "E2E relay submit must reach pane ({seeded} seeded, gap {gap}, queries {queries}, answered {answered}, err {last_write_error:?})"
-        );
+        fixture.expect_marker(marker, attachment, 0, 0, None).await;
     }))
     .await;
     tasks.abort_all();

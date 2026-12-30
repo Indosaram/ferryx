@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useReducer } from "react";
 import { replaceExitedShellSession, clearShellReplacementInflightForTests } from "../lib/shellReplacement";
+import { TERMINAL_UNCONFIRMED } from "../lib/recoveryReasonCopy";
 import type { TerminalSession } from "../lib/types";
 import { workspaceReducer, type WorkspaceState } from "../state/workspaceStore";
 import { TerminalPane } from "./TerminalPane";
@@ -292,6 +293,31 @@ describe("SSH reconnect after daemon exit", () => {
 
     // Then: a replacement shell is requested for this pane.
     expect(onOpenNewShell).toHaveBeenCalledExactlyOnceWith("pane");
+  });
+
+  it("claims no failed start for a pane whose terminal nobody could confirm, and offers Retry", () => {
+    const session: TerminalSession = { ...connectedWorkspace().sessions.pane, backendSessionId: null, lifecycle: "exited",
+      agentType: null, agentSessionId: null, providerSession: null, remoteConnectionState: "disconnected",
+      recoveryState: { phase: "startFailed", reason: TERMINAL_UNCONFIRMED } };
+    render(<TerminalPane session={session} active onOpenNewShell={vi.fn()} />);
+    expect(screen.getByRole("region", { name: "Terminal not connected" })).toHaveTextContent(TERMINAL_UNCONFIRMED);
+    expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+  });
+
+  it("offers a new shell, on purpose, once the server could not start the pane's terminal again", async () => {
+    const session: TerminalSession = { ...connectedWorkspace().sessions.pane, backendSessionId: null, lifecycle: "exited",
+      agentType: null, agentSessionId: null, providerSession: null, remoteConnectionState: "disconnected",
+      recoveryState: { phase: "startFailed", reason: TERMINAL_UNCONFIRMED } };
+    const onOpenNewShell = vi.fn()
+      .mockRejectedValueOnce({ code: "TERMINAL_HELD", message: "This terminal could not be started again." })
+      .mockResolvedValueOnce(undefined);
+    render(<TerminalPane session={session} active onOpenNewShell={onOpenNewShell} />);
+    expect(screen.queryByRole("button", { name: "Start a new shell" })).toBeNull();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Retry" })); });
+    expect(screen.getByRole("alert")).toHaveTextContent("could not be started again");
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Start a new shell" })); });
+    expect(onOpenNewShell.mock.calls).toEqual([["pane"], ["pane", { startNew: true }]]);
+    expect(screen.queryByRole("button", { name: "Start a new shell" })).toBeNull();
   });
 
   it("reports a failed SSH start once, as a start failure, and Retry starts the pane", async () => {

@@ -1,10 +1,19 @@
 use super::workspace_service::DaemonWorkspaceService;
-use crate::remote::machine_protocol::{drop_retired_shared_panes, SharedLayout, SharedTab};
+use crate::remote::machine_protocol::{
+    drop_retired_shared_panes, SharedLayout, SharedPane, SharedTab,
+};
 #[path = "predecessor_retire.rs"]
 pub mod predecessor_retire;
 #[path = "retained_recovery.rs"]
 mod retained_recovery;
 use crate::daemon::agent_state::AgentStateHub;
+use crate::daemon::pane_continuity::records::{
+    PaneRecorder, RestoreSpawn, SpawnedPane, MAX_ENDED_RECORDS,
+};
+use crate::daemon::pane_continuity::recovery::{self, RecoveryPlan};
+use crate::daemon::pane_continuity::store::{
+    PaneContinuityStore, PaneLayouts, PaneProcess, PaneState, PaneStoreError,
+};
 use crate::daemon::protocol::{
     AgentProviderSessionKey, DaemonRemoteEvent, DaemonResponse, DaemonSessionDetails,
     TerminalStartup,
@@ -15,10 +24,13 @@ use crate::worktree::WorktreeIdentity;
 use parking_lot::{Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Weak,
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::broadcast;
@@ -44,12 +56,16 @@ const SPAWN_REQUEST_TTL: Duration = Duration::from_secs(30);
 /// reports TIMEOUT instead of blocking indefinitely.
 const LOCAL_SPAWN_GATE_BUDGET: Duration = Duration::from_secs(10);
 
+/// The request id of a held close, and the answer that lets it go on or refuses it.
+#[cfg(any(test, feature = "test-support"))]
+pub type HeldClose = (String, tokio::sync::oneshot::Sender<Result<(), String>>);
+
 pub use ferryx_remote_gateway::machine_backend::{
     acquire_machine_controller_with, is_terminal_report, machine_controller_holder,
     validate_layout_tabs, validate_layout_workspace_id, AgentPaneRequest, AgentSpawnRecord,
-    MachineClose, MachineController, MachineSocketLease, SpawnPaneFailure,
-    LAYOUT_LONG_POLL_TIMEOUT, MAX_LAYOUT_BUCKETS, MAX_SHARED_LAYOUT_TABS, MAX_SHARED_PANE_DEPTH,
-    MAX_SHARED_PANE_LEAVES,
+    LayoutPutError, MachineClose, MachineController, MachineSocketLease, MachineSpawnFailure,
+    SpawnPaneFailure, ViewPutError, LAYOUT_LONG_POLL_TIMEOUT, MAX_LAYOUT_BUCKETS,
+    MAX_SHARED_LAYOUT_TABS, MAX_SHARED_PANE_DEPTH, MAX_SHARED_PANE_LEAVES,
 };
 
 /// One document's identity: the workspace, scoped to a worktree when the publisher named one.
@@ -63,15 +79,133 @@ fn layout_key(workspace_id: &str, worktree_key: Option<&str>) -> LayoutKey {
     (workspace_id.to_owned(), worktree_key.map(str::to_owned))
 }
 
-pub struct LayoutBucket {
-    layout: SharedLayout,
-    last_access: u64,
+/// When each stored document was last read or written. A document not used since this daemon
+/// started has no entry and counts as older than any that does.
+pub(super) type LayoutRecency = Arc<Mutex<HashMap<LayoutKey, u64>>>;
+
+fn touch_layout(recency: &LayoutRecency, key: LayoutKey) {
+    let access = LAYOUT_ACCESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    recency.lock().insert(key, access);
 }
 
-impl LayoutBucket {
-    fn touch(&mut self) {
-        self.last_access = LAYOUT_ACCESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+fn bump_layout_generation(sender: &tokio::sync::watch::Sender<u64>) {
+    sender.send_modify(|generation| {
+        *generation = generation.wrapping_add(1);
+    });
+}
+
+fn is_layout_of(layout: &SharedLayout, key: &LayoutKey) -> bool {
+    layout.workspace_id == key.0 && layout.worktree_key == key.1
+}
+
+/// Blocking work off the runtime; false when the layouts could not be written.
+async fn write_pane_removal(
+    store: &Arc<PaneContinuityStore>,
+    generation: &tokio::sync::watch::Sender<u64>,
+    session_ids: &[String],
+) -> bool {
+    let (store, generation) = (Arc::clone(store), generation.clone());
+    let session_ids = session_ids.to_vec();
+    let written = ferryx_foundation::task::spawn_blocking(move || {
+        let records = store.records();
+        let written = store.update_layouts_blocking(|file| {
+            let mut changed = false;
+            for layout in &mut file.layouts {
+                let mut tabs = layout.tabs.clone();
+                recovery::name_current_ids(&mut tabs, &records.records);
+                recovery::remove_leaves(&mut tabs, &|id| {
+                    session_ids.iter().any(|closed| closed == id)
+                });
+                if tabs != layout.tabs {
+                    layout.tabs = tabs;
+                    layout.revision = layout.revision.saturating_add(1);
+                    changed = true;
+                }
+            }
+            Ok::<_, std::convert::Infallible>(changed)
+        });
+        if matches!(written, Ok(Ok(true))) {
+            bump_layout_generation(&generation);
+        }
+        written.map(drop)
+    })
+    .await;
+    match written {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "Could not remove a closed pane from the shared layouts");
+            false
+        }
+        Err(error) => {
+            tracing::error!(%error, "The pane removal task failed");
+            false
+        }
     }
+}
+
+fn layout_holds_session(pane: &SharedPane, sessions: &HashSet<String>) -> bool {
+    match pane {
+        SharedPane::Leaf {
+            backend_session_id, ..
+        } => sessions.contains(backend_session_id),
+        SharedPane::Split { first, second, .. } => {
+            layout_holds_session(first, sessions) || layout_holds_session(second, sessions)
+        }
+    }
+}
+
+/// The document to drop from a full store: the least recently used one that shows no session in
+/// `kept`, or the least recently used one when all do. Ties go to the one written longest ago.
+fn eviction_victim(
+    layouts: &[SharedLayout],
+    recency: &HashMap<LayoutKey, u64>,
+    kept: &HashSet<String>,
+) -> Option<usize> {
+    layouts
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, layout)| {
+            let shows_kept = layout.tabs.iter().any(|tab| {
+                tab.pane_tree
+                    .as_ref()
+                    .is_some_and(|pane| layout_holds_session(pane, kept))
+            });
+            let key = (layout.workspace_id.clone(), layout.worktree_key.clone());
+            (shows_kept, recency.get(&key).copied())
+        })
+        .map(|(index, _)| index)
+}
+
+/// Puts `next` in place of the document at `position`, or appends it, evicting one from a full
+/// store.
+fn store_bucket(
+    file: &mut PaneLayouts,
+    position: Option<usize>,
+    next: SharedLayout,
+    store: &crate::daemon::pane_continuity::store::PaneContinuityStore,
+    recency: &LayoutRecency,
+    metadata: &RwLock<SessionMetaTable>,
+    terminals: &TerminalService,
+) {
+    if let Some(index) = position {
+        file.layouts.remove(index);
+    } else if file.layouts.len() >= MAX_LAYOUT_BUCKETS {
+        // Sessions that are live, or that a record can still bring back.
+        let mut kept: HashSet<String> = metadata.read().keys().cloned().collect();
+        kept.extend(terminals.list_sessions());
+        for (session_id, record) in &store.records().records {
+            if !matches!(record.state, PaneState::Closed | PaneState::Exited) {
+                kept.insert(session_id.clone());
+                kept.extend(record.replacement_id.clone());
+            }
+        }
+        let mut recency = recency.lock();
+        if let Some(index) = eviction_victim(&file.layouts, &recency, &kept) {
+            let evicted = file.layouts.remove(index);
+            recency.remove(&(evicted.workspace_id, evicted.worktree_key));
+        }
+    }
+    file.layouts.push(next);
 }
 
 /// What runs a local machine session's process on this daemon (see
@@ -107,13 +241,34 @@ async fn launch_account_pane(
     workspace_id: &str,
     startup: Option<&TerminalStartup>,
 ) -> Result<PaneSpawnOptions, SpawnError> {
-    let Some(TerminalStartup::AgentLaunch {
-        command,
-        account_id: Some(account_id),
-        ..
-    }) = startup
-    else {
-        return Ok(PaneSpawnOptions::default());
+    // A restored conversation runs under the account its pane was launched with.
+    let restored = RESTORE_SPAWN
+        .try_with(|restore| restore.account_id.clone())
+        .ok()
+        .flatten();
+    let (account_id, program) = match (startup, restored) {
+        (
+            Some(TerminalStartup::AgentLaunch {
+                command,
+                account_id: Some(account_id),
+                ..
+            }),
+            _,
+        ) => (account_id.clone(), command.trim().to_string()),
+        (
+            Some(TerminalStartup::AgentResume {
+                agent_type,
+                provider_session,
+                ..
+            }),
+            Some(account_id),
+        ) => {
+            let plan =
+                crate::terminal::shell::resolve_agent_resume_plan(agent_type, provider_session)
+                    .map_err(|error| SpawnError::InvalidAgentResume(error.to_string()))?;
+            (account_id, plan.program)
+        }
+        _ => return Ok(PaneSpawnOptions::default()),
     };
     if crate::ssh::projects::is_remote(workspace_id) {
         return Err(SpawnError::Structured(ferryx_foundation::ipc_error::IpcError::new(
@@ -121,8 +276,7 @@ async fn launch_account_pane(
             "ACCOUNT_REMOTE_UNSUPPORTED: an account can be picked only for agents on this computer",
         )));
     }
-    let account_id = account_id.clone();
-    let program = vec![command.trim().to_string()];
+    let program = vec![program];
     let (account_id, home) = ferryx_foundation::blocking::run_blocking(move || {
         let store = crate::agent_accounts::AgentAccountStore::from_env()?;
         let profile = store.profile(&account_id)?;
@@ -196,6 +350,8 @@ pub(crate) struct MachineSpawn {
 
 tokio::task_local! { pub(crate) static MACHINE_SPAWN: Arc<MachineSpawn>; }
 tokio::task_local! { static LOCAL_SPLIT_SPAWN: tokio::time::Instant; }
+// Who asks for a pane through agent control.
+tokio::task_local! { static AGENT_PANE_OPENER: crate::remote::machine_protocol::SessionOpener; }
 tokio::task_local! { static REQUESTED_SESSION_ID: Option<String>; }
 // Set around a spawn asked for by a vault-off pane: the new pane is vault-off too.
 tokio::task_local! { pub(crate) static VAULT_BARRED_CALLER: (); }
@@ -205,6 +361,9 @@ tokio::task_local! { pub(crate) static VAULT_BARRED_CALLER: (); }
 pub async fn as_vault_barred_caller<F: std::future::Future>(work: F) -> F::Output {
     VAULT_BARRED_CALLER.scope((), work).await
 }
+tokio::task_local! { pub(crate) static RESTORE_SPAWN: RestoreSpawn; }
+// The claim the recovery plan holds for a restore spawn, which uses it instead of claiming.
+tokio::task_local! { pub(crate) static RESTORE_CLAIM: Mutex<Option<SpawnClaim>>; }
 
 #[cfg(feature = "test-support")]
 pub struct SettlementTestBarrier {
@@ -257,6 +416,9 @@ pub struct StoredSessionMeta {
     /// When this daemon or its predecessor spawned the pane. Older and adopted records have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at_unix_ms: Option<u64>,
+    /// The pane record is not on disk, so the pane will not be restored after a crash.
+    #[serde(default)]
+    pub continuity_not_saved: bool,
 }
 
 fn unix_ms_now() -> u64 {
@@ -276,9 +438,10 @@ pub fn transcript_floor_of(meta: Option<&StoredSessionMeta>) -> Option<std::time
     Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(created))
 }
 
-/// Whether a person may see this pane in a listing: the one visibility rule every listing meant
-/// for people applies (the desktop's session summaries, the machine inventory the phone, remote
-/// and paired clients read, and `ferryx-cli session list`). A pane the supervisor's hub launched,
+/// Whether a person may see this pane in a listing, as its metadata tells: the half of the one
+/// visibility rule ([`DaemonSessionService::shown_to_people`]) every listing meant for people
+/// applies (the desktop's session summaries, the machine inventory the phone, remote and paired
+/// clients read, `ferryx-cli session list` and the panes a worktree delete counts and ends). A pane the supervisor's hub launched,
 /// whatever its role, lives in the hub's own workspace and is left out, so a client that knows
 /// nothing of roles never shows or adopts it. A pane a person opened stays listed, also while the
 /// supervisor writes to it, and so does a continued History chat (it has no role). The supervisor
@@ -406,6 +569,9 @@ impl SpawnClaimKeys {
                 agent_type.trim().to_ascii_lowercase(),
                 provider_session.id.trim().to_string(),
             )),
+            Some(TerminalStartup::AgentLaunch { command, args, .. }) => {
+                launched_conversation(command, args).map(|(agent, id)| (agent.to_string(), id))
+            }
             _ => None,
         };
         Self {
@@ -432,6 +598,12 @@ pub struct SpawnClaims {
 }
 
 impl SpawnClaims {
+    /// Spawns waiting for another one's claim.
+    #[cfg(feature = "test-support")]
+    pub fn waiters(&self) -> usize {
+        self.released.receiver_count()
+    }
+
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             inflight: Mutex::new(Vec::new()),
@@ -440,13 +612,28 @@ impl SpawnClaims {
         })
     }
 
-    #[cfg(all(feature = "test-support", unix))]
+    #[cfg(feature = "test-support")]
     pub fn in_flight(&self) -> usize {
         self.inflight.lock().len()
     }
+
+    /// Takes a claim without waiting; `None` while a colliding one is held.
+    pub(crate) fn hold(self: &Arc<Self>, keys: SpawnClaimKeys) -> Option<SpawnClaim> {
+        let mut inflight = self.inflight.lock();
+        if inflight.iter().any(|(_, held)| held.collides(&keys)) {
+            return None;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        inflight.push((id, keys));
+        Some(SpawnClaim {
+            claims: Arc::clone(self),
+            id,
+        })
+    }
 }
 
-struct SpawnClaim {
+/// A held spawn claim, released on drop.
+pub struct SpawnClaim {
     claims: Arc<SpawnClaims>,
     id: u64,
 }
@@ -497,7 +684,32 @@ pub struct SpawnRequestFingerprint {
     pub requested_session_id: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+/// The program a launch command names, without its directory or extension.
+pub(crate) fn command_name(command: &str) -> &str {
+    std::path::Path::new(command)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or(command)
+}
+
+/// The agent and the conversation that launch arguments name with one of the agent's resume
+/// flags. A fork starts a new conversation, so it names none.
+pub(crate) fn launched_conversation(
+    command: &str,
+    args: &[String],
+) -> Option<(&'static str, String)> {
+    let forks =
+        |arg: &String| arg == "--fork-session" || arg == "--fork" || arg.starts_with("--fork=");
+    if args.iter().any(forks) {
+        return None;
+    }
+    let agent = ferryx_agent_detect::registry::resolve(command_name(command))?.id;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let id = ferryx_scope::agent_discovery::resume_id_from_tokens(agent, &args)?;
+    Some((agent, id))
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProviderSessionClaimKey {
     agent_type: String,
     provider_key: AgentProviderSessionKey,
@@ -505,8 +717,73 @@ pub struct ProviderSessionClaimKey {
     transcript_path: Option<String>,
 }
 
+/// Lets the continuity harness show that its duplicate check fails without the claim.
+#[cfg(feature = "test-support")]
+pub(crate) fn resume_claims_are_off() -> bool {
+    std::env::var_os("FERRYX_TEST_SKIP_RESUME_CLAIM").is_some()
+}
+
+/// The conversation id names the claim; the transcript path stands in only where there is none.
+impl PartialEq for ProviderSessionClaimKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity() == other.identity()
+    }
+}
+
+impl Eq for ProviderSessionClaimKey {}
+
+impl std::hash::Hash for ProviderSessionClaimKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.identity().hash(state);
+    }
+}
+
 impl ProviderSessionClaimKey {
+    pub(crate) fn conversation(&self) -> &str {
+        &self.provider_id
+    }
+
+    fn identity(&self) -> (&str, AgentProviderSessionKey, &str, Option<&str>) {
+        let transcript = self
+            .transcript_path
+            .as_deref()
+            .filter(|_| self.provider_id.is_empty());
+        (
+            &self.agent_type,
+            self.provider_key,
+            &self.provider_id,
+            transcript,
+        )
+    }
+
+    /// The resume startup that names this conversation.
+    pub(crate) fn resume_startup(&self) -> TerminalStartup {
+        TerminalStartup::AgentResume {
+            agent_type: self.agent_type.clone(),
+            provider_session: ferryx_foundation::agent_session::AgentProviderSession {
+                launcher: None,
+                key: self.provider_key,
+                id: self.provider_id.clone(),
+                transcript_path: None,
+            },
+            profile: None,
+        }
+    }
+
     pub fn from_startup(startup: Option<&TerminalStartup>) -> Option<Self> {
+        #[cfg(feature = "test-support")]
+        if resume_claims_are_off() {
+            return None;
+        }
+        if let Some(TerminalStartup::AgentLaunch { command, args, .. }) = startup {
+            let (agent, provider_id) = launched_conversation(command, args)?;
+            return Some(Self {
+                agent_type: agent.to_string(),
+                provider_key: AgentProviderSessionKey::SessionId,
+                provider_id,
+                transcript_path: None,
+            });
+        }
         let (agent_type, provider_session) = match startup? {
             TerminalStartup::AgentResume {
                 agent_type,
@@ -699,7 +976,9 @@ pub fn classify_spawn_failure(error: SpawnError) -> SpawnPaneFailure {
                 error.message,
             ),
         },
-        SpawnError::AgentSessionConflict { .. } | SpawnError::ContinueConflict { .. } => failure(
+        SpawnError::AgentSessionConflict { .. }
+        | SpawnError::ContinueConflict { .. }
+        | SpawnError::AgentSurvived { .. } => failure(
             ScopeErrorCode::RequestConflict,
             "REQUEST_CONFLICT",
             error.to_string(),
@@ -831,6 +1110,15 @@ pub enum SpawnError {
     ContinueUnsupported,
     #[error("AGENT_CONTINUE_CONFLICT")]
     ContinueConflict { existing_session_id: String },
+    /// A conflict with an agent that runs without a session here.
+    #[error("The agent of session '{existing_session_id}' is still running as process {pid} ({command}); end that process to resume here")]
+    AgentSurvived {
+        /// Whether the refused start was a continue rather than a resume.
+        continued: bool,
+        existing_session_id: String,
+        pid: u32,
+        command: String,
+    },
     #[error("{0}")]
     Structured(ferryx_foundation::ipc_error::IpcError),
     #[error("{0}")]
@@ -1134,6 +1422,8 @@ impl DesktopPresenceState {
 /// Headless session authority; owns metadata, claims and spawn idempotency.
 /// Holds no server/gateway or AppHandle. Handover is weak to avoid a callback cycle.
 pub struct DaemonSessionService {
+    /// Lets a close run on its own task, so a caller that goes away cannot stop it half way.
+    pub(super) this: Weak<DaemonSessionService>,
     pub epoch: u64,
     pub(super) machine_identity_dir: Option<PathBuf>,
     pub workspace_service: Arc<DaemonWorkspaceService>,
@@ -1152,6 +1442,8 @@ pub struct DaemonSessionService {
     pub(super) spawn_prune_pending: Arc<std::sync::atomic::AtomicBool>,
     /// Sole authority shared by socket replacement, input, resize and HTTP close.
     pub machine_controllers: tokio::sync::Mutex<HashMap<String, MachineController>>,
+    /// Turns true once everything a spawned session's end sets off, its pane record included, is
+    /// done. Every session spawned here has one until then, a desktop pane too.
     pub machine_lifecycles: Arc<Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>>,
     pub remote_persistence_lock: Arc<tokio::sync::Mutex<()>>,
     pub remote_sessions_path: PathBuf,
@@ -1161,22 +1453,41 @@ pub struct DaemonSessionService {
     #[cfg(feature = "test-support")]
     pub launch_capability_override:
         Mutex<Option<crate::terminal::launch_startup::AgentLaunchCapabilityRecord>>,
+    /// Durable pane layouts and records, beside `remote_sessions_path`.
+    pub pane_continuity: Arc<crate::daemon::pane_continuity::store::PaneContinuityStore>,
+    /// Writes each daemon-owned pane's life into `pane_continuity`.
+    pub pane_records: Arc<PaneRecorder>,
+    /// What this start restores; filled before any client is accepted.
+    pub recovery: RecoveryPlan,
     pub(super) ssh_store_path: PathBuf,
     /// The paired-host inventory new SSH panes open their target daemon session through. Set once
     /// the daemon has installed the inventory's event sinks.
     pub(super) paired_hosts: Mutex<Option<crate::paired_host::service::PairedHostService>>,
+    /// Per-pane locks of SSH panes being moved or closed.
+    pub(super) ssh_pane_moves: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// What each SSH target last listed, for its panes another device controls.
+    pub(super) held_ssh_lists: Arc<crate::ssh::daemon_route::HeldSessionLists>,
+    /// Documents of `ssh:` workspaces are served from their target's daemon.
+    pub(super) ssh_documents: Mutex<super::ssh_layouts::SshDocuments>,
     pub session_metadata: Arc<RwLock<SessionMetaTable>>,
     pub provider_session_claims: Arc<Mutex<HashMap<ProviderSessionClaimKey, String>>>,
     pub desktop_geometries: Arc<Mutex<HashMap<String, DesktopGeometry>>>,
     pub size_drivers: Arc<Mutex<HashMap<String, SizeDriver>>>,
-    /// Layout documents per workspace and worktree. Nothing is written to disk: the desktop
-    /// republishes on start, so a fresh daemon serves every bucket at revision 0 again. LRU
-    /// eviction keeps at most MAX_LAYOUT_BUCKETS documents; an evicted bucket also restarts at
-    /// revision 0.
-    pub layouts: Arc<Mutex<HashMap<LayoutKey, LayoutBucket>>>,
-    /// Ticked by every accepted layout write (including eviction); layout long-polls park on this
+    /// Use order of the layout documents, one per workspace and worktree. The documents live in
+    /// `pane_continuity`, so they survive a restart and a handover; eviction keeps at most
+    /// MAX_LAYOUT_BUCKETS of them, and an evicted bucket starts again at revision 0.
+    pub(super) layout_recency: LayoutRecency,
+    /// Sessions closed with `removePanes`, including those that have no pane record.
+    pub(super) close_pending: Arc<tokio::sync::Notify>,
+    pub(super) close_gates: Mutex<HashMap<String, Arc<super::paired_close::CloseGate>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) machine_close_hook: Mutex<Option<tokio::sync::mpsc::UnboundedSender<HeldClose>>>,
+    pub(super) removed_panes: Arc<Mutex<VecDeque<String>>>,
+    /// Ticked by every saved layout write (including eviction); layout long-polls park on this
     /// shared channel, so no per-bucket notifier survives an evicted/forgotten document.
     pub layout_generation: tokio::sync::watch::Sender<u64>,
+    /// Worktree order and pane marks per workspace, also kept in `pane_continuity`.
+    pub workspace_views: Arc<crate::daemon::pane_continuity::view::WorkspaceViewService>,
     /// Ticked whenever a child session with spawn lineage is recorded; `parent_notice` parks on
     /// it while no watched children exist instead of waking every 2s.
     pub(super) lineage_generation: tokio::sync::watch::Sender<u64>,
@@ -1193,6 +1504,16 @@ pub struct DaemonSessionService {
     /// Runs in the spawn worker of a local spawn right before the PTY fork.
     #[cfg(feature = "test-support")]
     pub local_spawn_hook: parking_lot::Mutex<Option<LocalSpawnHook>>,
+}
+
+/// A pane's worktree identity as the machine protocol names it.
+pub(crate) fn wire_worktree(
+    identity: &WorktreeIdentity,
+) -> crate::remote::machine_protocol::WorktreeIdentity {
+    crate::remote::machine_protocol::WorktreeIdentity {
+        ws_id: identity.ws_id.clone(),
+        slug: identity.slug.clone(),
+    }
 }
 
 impl DaemonSessionService {
@@ -1558,10 +1879,10 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         target: crate::remote::machine_protocol::RemoteTerminalTarget,
         deadline: Instant,
         check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
-    ) -> futures_util::future::BoxFuture<'a, Result<String, String>> {
+    ) -> futures_util::future::BoxFuture<'a, Result<String, MachineSpawnFailure>> {
         Box::pin(
             self.0
-                .spawn_machine(request, device, digest, target, deadline, check),
+                .spawn_machine_reporting(request, device, digest, target, deadline, check),
         )
     }
 
@@ -1570,6 +1891,45 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         close: MachineClose<'a>,
     ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
         Box::pin(self.0.close_machine(close))
+    }
+
+    fn retry_pane_restore<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), MachineSpawnFailure>> {
+        Box::pin(self.0.retry_pane_restore(session_id))
+    }
+
+    fn held_pane_workspace(&self, session_id: &str) -> Option<String> {
+        self.0.held_pane_workspace(session_id)
+    }
+
+    fn workspace_panes<'a>(
+        &'a self,
+        workspace_id: &'a str,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<Vec<ferryx_remote_gateway::machine_backend::WorkspacePane>, String>,
+    > {
+        Box::pin(self.0.workspace_panes(workspace_id))
+    }
+
+    fn end_pane<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+        Box::pin(self.0.end_pane(session_id))
+    }
+
+    fn replaced_session(&self, session_id: &str) -> Option<String> {
+        self.0.known_replacement(session_id)
+    }
+
+    fn ended_pane(
+        &self,
+        session_id: &str,
+    ) -> Option<ferryx_remote_gateway::machine_backend::EndedPane> {
+        self.0.ended_pane(session_id)
     }
 
     fn machine_detail_routed<'a>(
@@ -1693,26 +2053,29 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         self.0.remote_may_resume_size(session_id, device)
     }
 
-    fn layout_for(
-        &self,
-        workspace_id: &str,
-        worktree_key: Option<&str>,
-    ) -> crate::remote::machine_protocol::SharedLayout {
-        self.0.layout_for(workspace_id, worktree_key)
+    fn layout_for<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        worktree_key: Option<&'a str>,
+    ) -> futures_util::future::BoxFuture<'a, Option<crate::remote::machine_protocol::SharedLayout>>
+    {
+        Box::pin(self.0.read_layout(workspace_id, worktree_key))
     }
 
-    fn put_layout_for(
-        &self,
-        workspace_id: &str,
-        worktree_key: Option<&str>,
+    fn put_layout_for<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        worktree_key: Option<&'a str>,
         base_revision: u64,
         tabs: Vec<crate::remote::machine_protocol::SharedTab>,
-    ) -> Result<
-        crate::remote::machine_protocol::SharedLayout,
-        crate::remote::machine_protocol::SharedLayout,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<crate::remote::machine_protocol::SharedLayout, LayoutPutError>,
     > {
-        self.0
-            .put_layout_for(workspace_id, worktree_key, base_revision, tabs)
+        Box::pin(
+            self.0
+                .write_layout(workspace_id, worktree_key, base_revision, tabs),
+        )
     }
 
     fn wait_layout_for<'a>(
@@ -1721,11 +2084,44 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         worktree_key: Option<&'a str>,
         after_revision: u64,
         timeout: Duration,
-    ) -> futures_util::future::BoxFuture<'a, crate::remote::machine_protocol::SharedLayout> {
+    ) -> futures_util::future::BoxFuture<'a, Option<crate::remote::machine_protocol::SharedLayout>>
+    {
         Box::pin(
             self.0
-                .wait_layout_for(workspace_id, worktree_key, after_revision, timeout),
+                .await_layout(workspace_id, worktree_key, after_revision, &[], timeout),
         )
+    }
+
+    fn view_for<'a>(
+        &'a self,
+        workspace_id: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Option<crate::remote::machine_protocol::WorkspaceView>>
+    {
+        self.0.read_view(workspace_id)
+    }
+
+    fn put_view<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        base_revision: u64,
+        worktree_order: Option<Vec<String>>,
+        read: Vec<crate::remote::machine_protocol::PaneMarkRead>,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<crate::remote::machine_protocol::WorkspaceView, ViewPutError>,
+    > {
+        self.0
+            .write_view(workspace_id, base_revision, worktree_order, read)
+    }
+
+    fn wait_view_for<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        after_revision: u64,
+        timeout: Duration,
+    ) -> futures_util::future::BoxFuture<'a, Option<crate::remote::machine_protocol::WorkspaceView>>
+    {
+        self.0.await_view(workspace_id, after_revision, timeout)
     }
 
     fn has_legacy_peer_for_session(&self, session_id: &str) -> bool {
@@ -1754,7 +2150,47 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
                 .0
                 .session_router
                 .find_legacy_peer_for_session(session_id)?;
-            Some(peer.close_machine_http(session_id, token, body).await)
+            let (id, token, body) = (session_id.to_string(), token.to_string(), body.to_vec());
+            let remove_panes = serde_json::from_slice::<serde_json::Value>(&body)
+                .is_ok_and(|value| value["removePanes"] == true);
+            let close = async move {
+                let answer = peer.close_machine_http(&id, &token, &body).await?;
+                if !remove_panes {
+                    return Ok::<_, String>(answer);
+                }
+                // A predecessor with the closed key list of an older release refuses the flag.
+                let answer = if answer.0 == 400 {
+                    let mut value: serde_json::Value =
+                        serde_json::from_slice(&body).map_err(|_| "INVALID_REQUEST")?;
+                    if let Some(fields) = value.as_object_mut() {
+                        fields.remove("removePanes");
+                    }
+                    let bare = serde_json::to_vec(&value).map_err(|_| "INVALID_REQUEST")?;
+                    peer.close_machine_http(&id, &token, &bare).await?
+                } else {
+                    answer
+                };
+                let gone = serde_json::from_slice::<serde_json::Value>(&answer.1)
+                    .is_ok_and(|value| value["error"]["code"] == "SESSION_NOT_FOUND");
+                Ok::<_, String>(if gone { (204, Vec::new()) } else { answer })
+            };
+            let closed = self
+                .0
+                .pane_records
+                .closing(
+                    session_id,
+                    close,
+                    |closed| !matches!(closed, Ok((status, _)) if (200..300).contains(status)),
+                )
+                .await;
+            if remove_panes && matches!(&closed, Ok(Ok((status, _))) if (200..300).contains(status))
+            {
+                self.0.remove_panes_of(vec![session_id.to_string()]).await;
+            }
+            Some(match closed {
+                Ok(closed) => closed,
+                Err(error) => Err(format!("PANE_CLOSE_NOT_SAVED: {error}")),
+            })
         })
     }
 
@@ -1810,15 +2246,68 @@ impl DaemonSessionService {
     }
 
     /// The document of one worktree bucket; `None` is the workspace-level document.
+    /// Heals a read after a failed layout write: leaves of panes closed with `removePanes` go.
+    fn without_removed(&self, mut layout: SharedLayout) -> SharedLayout {
+        let records = self.pane_continuity.records();
+        recovery::remove_leaves(&mut layout.tabs, &|id| {
+            records
+                .records
+                .get(id)
+                .is_some_and(|record| record.state == PaneState::Closed && record.remove_panes)
+        });
+        layout
+    }
+
     pub fn layout_for(&self, workspace_id: &str, worktree_key: Option<&str>) -> SharedLayout {
         let key = layout_key(workspace_id, worktree_key);
-        let mut layouts = self.layouts.lock();
-        match layouts.get_mut(&key) {
-            Some(bucket) => {
-                bucket.touch();
-                bucket.layout.clone()
+        let stored = self.pane_continuity.layouts();
+        match stored
+            .layouts
+            .iter()
+            .find(|layout| is_layout_of(layout, &key))
+        {
+            Some(layout) => {
+                touch_layout(&self.layout_recency, key);
+                self.without_removed(layout.clone())
             }
             None => SharedLayout::empty_for(workspace_id, worktree_key),
+        }
+    }
+
+    /// Keeps the document a forwarded workspace's owner answered with, under its revision.
+    pub(super) async fn cache_layout(&self, layout: SharedLayout) {
+        let key = layout_key(&layout.workspace_id, layout.worktree_key.as_deref());
+        let store = Arc::clone(&self.pane_continuity);
+        let recency = Arc::clone(&self.layout_recency);
+        let metadata = Arc::clone(&self.session_metadata);
+        let terminals = Arc::clone(&self.terminal_service);
+        let generation = self.layout_generation.clone();
+        let written = ferryx_foundation::task::spawn_blocking(move || {
+            let written = store.update_layouts_blocking(|file| {
+                let position = file
+                    .layouts
+                    .iter()
+                    .position(|stored| is_layout_of(stored, &key));
+                if position.is_some_and(|index| file.layouts[index] == layout) {
+                    touch_layout(&recency, key.clone());
+                    return Ok::<_, std::convert::Infallible>(false);
+                }
+                store_bucket(
+                    file, position, layout, &store, &recency, &metadata, &terminals,
+                );
+                touch_layout(&recency, key.clone());
+                Ok(true)
+            });
+            if matches!(written, Ok(Ok(true))) {
+                bump_layout_generation(&generation);
+            }
+            written
+        })
+        .await;
+        match written {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "Could not keep a forwarded layout"),
+            Err(error) => tracing::error!(%error, "The forwarded layout write task failed"),
         }
     }
 
@@ -1826,61 +2315,149 @@ impl DaemonSessionService {
     /// whose base is stale receives the stored document instead, so it can rebase without a
     /// second read.
     #[cfg(feature = "test-support")]
-    pub fn put_layout(
+    pub async fn put_layout(
         &self,
         workspace_id: &str,
         base_revision: u64,
         tabs: Vec<SharedTab>,
-    ) -> Result<SharedLayout, SharedLayout> {
+    ) -> Result<SharedLayout, LayoutPutError> {
         self.put_layout_for(workspace_id, None, base_revision, tabs)
+            .await
     }
 
     /// The same compare-and-set on one worktree bucket. Buckets are independent: a write to
-    /// `wt:feature-a` never advances the revision `main` reads.
-    pub fn put_layout_for(
+    /// `wt:feature-a` never advances the revision `main` reads. The new revision is on disk
+    /// before it is served or returned.
+    pub async fn put_layout_for(
         &self,
         workspace_id: &str,
         worktree_key: Option<&str>,
         base_revision: u64,
         tabs: Vec<SharedTab>,
-    ) -> Result<SharedLayout, SharedLayout> {
+    ) -> Result<SharedLayout, LayoutPutError> {
+        // A late open may rewrite the layouts, so the client sends its edit again afterwards.
+        if self.recovery_unopened() {
+            return Err(LayoutPutError::Unavailable);
+        }
         let key = layout_key(workspace_id, worktree_key);
-        let next = {
-            let mut layouts = self.layouts.lock();
-            let current = match layouts.get_mut(&key) {
-                Some(bucket) => {
-                    bucket.touch();
-                    bucket.layout.clone()
-                }
-                None => SharedLayout::empty_for(workspace_id, worktree_key),
-            };
-            if current.revision != base_revision {
-                return Err(current);
-            }
-            let next = SharedLayout {
-                workspace_id: workspace_id.to_owned(),
-                worktree_key: worktree_key.map(str::to_owned),
-                revision: current.revision.saturating_add(1),
-                tabs: drop_retired_shared_panes(tabs),
-            };
-            if !layouts.contains_key(&key) && layouts.len() >= MAX_LAYOUT_BUCKETS {
-                let oldest = layouts
+        let store = Arc::clone(&self.pane_continuity);
+        let recency = Arc::clone(&self.layout_recency);
+        let removed = Arc::clone(&self.removed_panes);
+        let intents_path = self.close_intents_path();
+        let metadata = Arc::clone(&self.session_metadata);
+        let terminals = Arc::clone(&self.terminal_service);
+        let generation = self.layout_generation.clone();
+        let mut tabs = drop_retired_shared_panes(tabs);
+        // The waiters are woken from the writing task, so a caller that goes away cannot leave a
+        // saved revision unannounced.
+        let written = ferryx_foundation::task::spawn_blocking(move || {
+            let written = store.update_layouts_blocking(|file| {
+                let position = file
+                    .layouts
                     .iter()
-                    .min_by_key(|(_, bucket)| bucket.last_access)
-                    .map(|(key, _)| key.clone())
-                    .expect("a full layout store has an eviction candidate");
-                layouts.remove(&oldest);
+                    .position(|layout| is_layout_of(layout, &key));
+                let current = match position {
+                    Some(index) => {
+                        touch_layout(&recency, key.clone());
+                        file.layouts[index].clone()
+                    }
+                    None => SharedLayout::empty_for(&key.0, key.1.as_deref()),
+                };
+                if current.revision != base_revision {
+                    return Err(current);
+                }
+                // A client that has not seen a recovery still names the replaced ids.
+                let records = store.records();
+                recovery::name_current_ids(&mut tabs, &records.records);
+                match super::paired_close::load(&intents_path) {
+                    Ok(intents) => {
+                        super::paired_close::restore_hidden(&mut tabs, &current.tabs, &intents)
+                    }
+                    Err(error) => tracing::warn!(%error, "Could not read the pending closes"),
+                }
+                let removed = removed.lock();
+                recovery::remove_leaves(&mut tabs, &|session_id| {
+                    removed.iter().any(|id| id == session_id)
+                        || records
+                            .records
+                            .get(session_id)
+                            .is_some_and(|record| record.remove_panes)
+                });
+                drop(removed);
+                let next = SharedLayout {
+                    workspace_id: key.0.clone(),
+                    worktree_key: key.1.clone(),
+                    revision: current.revision.saturating_add(1),
+                    tabs,
+                };
+                store_bucket(
+                    file,
+                    position,
+                    next.clone(),
+                    &store,
+                    &recency,
+                    &metadata,
+                    &terminals,
+                );
+                touch_layout(&recency, key.clone());
+                Ok(next)
+            });
+            if matches!(written, Ok(Ok(_))) {
+                bump_layout_generation(&generation);
             }
-            let mut bucket = LayoutBucket {
-                layout: next.clone(),
-                last_access: 0,
-            };
-            bucket.touch();
-            layouts.insert(key, bucket);
-            next
-        };
-        self.bump_layout_generation();
-        Ok(next)
+            written
+        })
+        .await;
+        match written {
+            Ok(Ok(Ok(layout))) => {
+                self.pane_records.mark_named(&layout).await;
+                Ok(layout)
+            }
+            Ok(Ok(Err(current))) => Err(LayoutPutError::Conflict(current)),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, workspace_id, "Could not save a shared layout");
+                Err(LayoutPutError::Unavailable)
+            }
+            Err(error) => {
+                tracing::error!(%error, workspace_id, "The shared layout write task failed");
+                Err(LayoutPutError::Unavailable)
+            }
+        }
+    }
+
+    /// Removes every leaf naming one of `session_ids` from every layout document, raising each
+    /// changed revision. Call it only after the close of those sessions succeeded.
+    /// `false` when the leaves are not written yet; a retry is then running.
+    pub async fn remove_panes_of(&self, session_ids: Vec<String>) -> bool {
+        {
+            let mut removed = self.removed_panes.lock();
+            removed.extend(session_ids.iter().cloned());
+            // Only panes without a record depend on this list; the oldest ones are forgotten.
+            let excess = removed.len().saturating_sub(MAX_ENDED_RECORDS);
+            removed.drain(..excess);
+        }
+        self.pane_records
+            .mark_remove_panes(session_ids.clone())
+            .await;
+        let store = Arc::clone(&self.pane_continuity);
+        let generation = self.layout_generation.clone();
+        if write_pane_removal(&store, &generation, &session_ids).await {
+            return true;
+        }
+        // The session has ended: its leaves must still go once the layouts can be written.
+        ferryx_foundation::task::spawn(async move {
+            let mut delay = Duration::from_millis(100);
+            loop {
+                tokio::time::sleep(delay).await;
+                // Writes closed by a handover reopen only if it fails.
+                store.writes_open().await;
+                if write_pane_removal(&store, &generation, &session_ids).await {
+                    break;
+                }
+                delay = (delay * 2).min(Duration::from_secs(30));
+            }
+        });
+        false
     }
 
     /// Answers at once when the stored revision is already past `after_revision`, else parks
@@ -1904,43 +2481,218 @@ impl DaemonSessionService {
         after_revision: u64,
         timeout: Duration,
     ) -> SharedLayout {
-        // Subscribing before the first read is what keeps a write that lands between the read
-        // and the park from being missed.
-        let mut generation = self.layout_generation.subscribe();
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            let current = self.layout_for(workspace_id, worktree_key);
-            // Any other revision answers at once, a lower one included: layouts live in daemon
-            // memory only, so a restart or handover starts again at 0 and a poll waiting for
-            // "newer than N" would otherwise park forever.
-            if current.revision != after_revision {
-                return current;
-            }
-            match tokio::time::timeout_at(deadline, generation.changed()).await {
-                Ok(Ok(())) => continue,
-                // The sender lives as long as the service, so a closed channel reads as a timeout.
-                Ok(Err(_)) | Err(_) => return current,
-            }
-        }
+        crate::daemon::pane_continuity::store::wait_for_other_revision(
+            self.layout_generation.subscribe(),
+            after_revision,
+            timeout,
+            || self.layout_for(workspace_id, worktree_key),
+            |layout| layout.revision,
+        )
+        .await
     }
 
     /// Forgets every document of a workspace, all worktree buckets included, when that workspace
-    /// is unregistered. Waiters parked on any of them wake and read revision 0 again.
-    pub fn forget_layout(&self, workspace_id: &str) {
-        let mut layouts = self.layouts.lock();
-        let before = layouts.len();
-        layouts.retain(|key, _| key.0 != workspace_id);
-        let removed = before != layouts.len();
-        drop(layouts);
-        if removed {
-            self.bump_layout_generation();
+    /// is unregistered. Waiters parked on any of them wake and read revision 0 again. A daemon
+    /// that handed its files to a successor has nothing to forget.
+    pub async fn forget_layout(&self, workspace_id: &str) -> Result<(), String> {
+        let store = Arc::clone(&self.pane_continuity);
+        let recency = Arc::clone(&self.layout_recency);
+        let generation = self.layout_generation.clone();
+        let workspace = workspace_id.to_owned();
+        let forgotten = ferryx_foundation::task::spawn_blocking(move || {
+            let forgotten = store.update_layouts_blocking(|file| {
+                let before = file.layouts.len();
+                file.layouts
+                    .retain(|layout| layout.workspace_id != workspace);
+                Ok::<_, std::convert::Infallible>(before != file.layouts.len())
+            });
+            if matches!(forgotten, Ok(Ok(true))) {
+                recency.lock().retain(|key, _| key.0 != workspace);
+                bump_layout_generation(&generation);
+            }
+            forgotten
+        })
+        .await;
+        self.ssh_documents.lock().forget_workspace(workspace_id);
+        match forgotten {
+            Ok(Ok(_)) | Ok(Err(PaneStoreError::HandedOver)) => Ok(()),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, workspace_id, "Could not forget the shared layouts");
+                Err(format!("MACHINE_SERVICE_UNAVAILABLE: {error}"))
+            }
+            Err(error) => Err(format!("MACHINE_SERVICE_UNAVAILABLE: {error}")),
         }
     }
 
-    fn bump_layout_generation(&self) {
-        self.layout_generation.send_modify(|generation| {
-            *generation = generation.wrapping_add(1);
-        });
+    /// Records on disk that a project is being removed, before the catalog drops it.
+    pub async fn record_removal(&self, workspace_id: &str) -> Result<(), String> {
+        let workspace = workspace_id.to_owned();
+        let recorded = self
+            .pane_continuity
+            .update_layouts(move |file| {
+                file.removals.insert(workspace);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .await;
+        match recorded {
+            Ok(Ok(())) | Err(PaneStoreError::HandedOver) => Ok(()),
+            Err(error) => {
+                tracing::warn!(%error, workspace_id, "Could not record a project removal");
+                Err(format!(
+                    "The project removal could not be recorded: {error}"
+                ))
+            }
+        }
+    }
+
+    /// Drops the records of removals that have nothing left to do.
+    async fn clear_removals(
+        &self,
+        workspace_ids: std::collections::BTreeSet<String>,
+    ) -> Result<(), String> {
+        let cleared = self
+            .pane_continuity
+            .update_layouts(move |file| {
+                file.removals.retain(|id| !workspace_ids.contains(id));
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .await;
+        match cleared {
+            Ok(Ok(())) | Err(PaneStoreError::HandedOver) => Ok(()),
+            Err(error) => Err(format!(
+                "The records of the project removal could not be cleared: {error}"
+            )),
+        }
+    }
+
+    /// The recorded removals whose project the catalog still holds, and those it no longer does.
+    pub(crate) async fn recorded_removals(
+        &self,
+    ) -> Result<
+        (
+            std::collections::BTreeSet<String>,
+            std::collections::BTreeSet<String>,
+        ),
+        String,
+    > {
+        let recorded = self.pane_continuity.layouts().removals.clone();
+        if recorded.is_empty() {
+            return Ok(Default::default());
+        }
+        let workspaces = Arc::clone(&self.workspace_service);
+        ferryx_foundation::task::spawn_blocking(move || {
+            let catalog = workspaces.catalog()?;
+            let held = |id: &String| {
+                catalog.workspaces.contains_key(id)
+                    || catalog
+                        .desktop_local_projects
+                        .iter()
+                        .flatten()
+                        .any(|project| &project.workspace_id == id)
+            };
+            Ok::<(std::collections::BTreeSet<_>, std::collections::BTreeSet<_>), String>(
+                recorded.into_iter().partition(held),
+            )
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()))
+    }
+
+    /// Finishes the removals that were cut off: forgets the layouts and closes the panes of a
+    /// recorded project the catalog no longer holds, then drops its record. The record of a
+    /// project the catalog still holds is dropped alone. Returns the removals that could not be
+    /// finished, all of them while the catalog is unreadable; their records stay.
+    ///
+    /// The closes can take long, so they do not hold `spawn_lock`: until the record is gone the
+    /// project cannot be added, so nothing can start in it.
+    pub async fn finish_recorded_removals(&self) -> std::collections::BTreeSet<String> {
+        if self.pane_continuity.layouts().removals.is_empty() {
+            return Default::default();
+        }
+        let _finishing = self.recovery.finishing_removals.lock().await;
+        let gone = {
+            // A removal in progress holds this until its own record is gone.
+            let _spawn_guard = Arc::clone(&self.spawn_lock).lock_owned().await;
+            match self.recorded_removals().await {
+                Ok((held, gone)) => {
+                    if !held.is_empty() {
+                        if let Err(error) = self.clear_removals(held).await {
+                            tracing::warn!(%error, "Could not drop the records of undone project removals");
+                        }
+                    }
+                    gone
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Could not finish the recorded project removals");
+                    return self.pane_continuity.layouts().removals.clone();
+                }
+            }
+        };
+        let mut pending = std::collections::BTreeSet::new();
+        for workspace_id in gone {
+            if let Err(error) = self.finish_removal(&workspace_id).await {
+                tracing::warn!(%error, workspace_id, "Could not finish a project removal");
+                pending.insert(workspace_id);
+            } else if !self
+                .pane_continuity
+                .layouts()
+                .removals
+                .contains(&workspace_id)
+            {
+                // A sync left the project out until now.
+                let _ = self.remote_event_tx.send(DaemonRemoteEvent {
+                    event: "desktop_local_projects_resync".into(),
+                    payload: serde_json::Value::Null,
+                });
+            }
+        }
+        pending
+    }
+
+    async fn finish_removal(&self, workspace_id: &str) -> Result<(), String> {
+        self.forget_workspace_panes(workspace_id).await?;
+        self.pane_records
+            .close_exited_of(workspace_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.clear_removals([workspace_id.to_owned()].into()).await
+    }
+
+    /// Takes over the desktop's project list. A project whose removal is still pending is left out:
+    /// listed, it would count as present and its removal as undone, which would bring its panes
+    /// back. The removal is finished in the background, and the desktop is then asked to send its
+    /// list again; it is not kept waiting, since its other requests share the connection.
+    pub async fn sync_desktop_local_projects(
+        &self,
+        mut projects: Vec<crate::remote::workspace_catalog::DesktopLocalProject>,
+    ) -> Result<(), String> {
+        let _listing = self.recovery.project_list.lock().await;
+        let (_, pending) = self.recorded_removals().await?;
+        projects.retain(|project| !pending.contains(&project.workspace_id));
+        if !pending.is_empty() && self.recovery.finishing_removals.try_lock().is_ok() {
+            let service = self.owned();
+            ferryx_foundation::task::spawn(async move {
+                service.finish_recorded_removals().await;
+            });
+        }
+        let service = Arc::clone(&self.workspace_service);
+        ferryx_foundation::blocking::run_blocking(move || {
+            service
+                .sync_desktop_local_projects(projects)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+        })
+        .await
+        .map_err(|error| error.to_string())
+    }
+
+    /// Whether an earlier removal of the workspace is unfinished and cannot be finished now.
+    /// Adding the project again would bring back the panes that removal still has to close.
+    pub async fn removal_pending(&self, workspace_id: &str) -> bool {
+        self.pane_continuity
+            .layouts()
+            .removals
+            .contains(workspace_id)
+            && self.finish_recorded_removals().await.contains(workspace_id)
     }
 
     pub fn agent_state_hub(&self) -> Arc<AgentStateHub> {
@@ -1975,7 +2727,7 @@ impl DaemonSessionService {
         *self.session_removed_sink.lock() = Some(sink);
     }
 
-    fn session_removed(&self, session_id: &str) {
+    pub(super) fn session_removed(&self, session_id: &str) {
         if let Some(hub) = self.agent_watch.lock().clone() {
             hub.unwatch(session_id);
         }
@@ -2969,23 +3721,34 @@ impl DaemonSessionService {
         let parent_barred = lineage
             .as_ref()
             .is_some_and(|lineage| self.launch_profile_store().is_barred(&lineage.parent));
-        let spawn = self.handle_spawn_requested(
-            client_request_id,
-            workspace_id,
-            SpawnOptions {
-                worktree,
-                cwd: Some(cwd),
-                cols: 120,
-                rows: 32,
-                shell: None,
-            },
-            Some(TerminalStartup::AgentLaunch {
-                command,
-                args,
-                account_id: None,
-                profile,
-            }),
-            None,
+        // A launch profile comes only from the supervisor's hub: no layout waits for the tab of a
+        // pane it opens for itself. A child pane is whatever its parent is.
+        let opener = if profile.is_some() && lineage.is_none() {
+            crate::remote::machine_protocol::SessionOpener::Supervisor
+        } else {
+            self.pane_records
+                .opener_below(lineage.as_ref().map(|lineage| lineage.parent.as_str()))
+        };
+        let spawn = AGENT_PANE_OPENER.scope(
+            opener,
+            self.handle_spawn_requested(
+                client_request_id,
+                workspace_id,
+                SpawnOptions {
+                    worktree,
+                    cwd: Some(cwd),
+                    cols: 120,
+                    rows: 32,
+                    shell: None,
+                },
+                Some(TerminalStartup::AgentLaunch {
+                    command,
+                    args,
+                    account_id: None,
+                    profile,
+                }),
+                None,
+            ),
         );
         let session_id = if parent_barred {
             VAULT_BARRED_CALLER.scope((), spawn).await
@@ -3015,9 +3778,16 @@ impl DaemonSessionService {
         role_pane_of(metadata.get(session_id)?)
     }
 
-    /// See [`shown_to_people`].
+    /// See [`shown_to_people`]. A pane whose continuity record says the supervisor started it for
+    /// its own work (a worker, a pane a worker started, a lane shell) is hidden too: that record
+    /// outlives the process, so such a pane stays out of every listing while it waits for its
+    /// restore after a crash, when its metadata is gone.
     pub fn shown_to_people(&self, session_id: &str) -> bool {
         shown_to_people(&self.session_metadata.read(), session_id)
+            && !self
+                .pane_records
+                .get(session_id)
+                .is_some_and(|record| super::pane_continuity::records::is_background(&record))
     }
 
     /// Whether a pane whose conversation is not known yet may be shown the newest transcript of
@@ -3222,7 +3992,17 @@ impl DaemonSessionService {
         let service = Arc::clone(self);
         let target = target.clone();
         ferryx_foundation::task::spawn_blocking(move || {
-            service.validate_machine_target_blocking(&target)
+            service
+                .validate_machine_target_blocking(&target)
+                .map_err(|code| {
+                    if code == "SESSION_EXPIRED"
+                        && service.expiry_is_provisional(&target.session_id)
+                    {
+                        "MACHINE_SERVICE_UNAVAILABLE".into()
+                    } else {
+                        code
+                    }
+                })
         })
         .await
         .map_err(|error| format!("Machine target validation task failed: {error}"))?
@@ -3239,6 +4019,9 @@ impl DaemonSessionService {
             .session_metadata
             .try_read_until(deadline)
             .ok_or("MACHINE_SERVICE_UNAVAILABLE")?;
+        if self.replaced_session(&target.session_id).is_some() {
+            return Err("SESSION_NOT_FOUND".into());
+        }
         let meta = metadata.get(&target.session_id).ok_or("SESSION_EXPIRED")?;
         let Some(session) = meta.machine_session.as_ref() else {
             drop(metadata);
@@ -3306,6 +4089,7 @@ impl DaemonSessionService {
             return Err("SESSION_OWNERSHIP_CHANGED".into());
         }
         let mut session = session.clone();
+        session.continuity = self.pane_continuity_of(&target.session_id);
         match self
             .machine_process(&target.session_id)
             .ok_or("SESSION_EXPIRED")?
@@ -3429,12 +4213,7 @@ impl DaemonSessionService {
             daemon_epoch: epoch,
             session_id: session_id.to_owned(),
         };
-        let worktree = meta.worktree.as_ref().map(|identity| {
-            crate::remote::machine_protocol::WorktreeIdentity {
-                ws_id: identity.ws_id.clone(),
-                slug: identity.slug.clone(),
-            }
-        });
+        let worktree = meta.worktree.as_ref().map(wire_worktree);
         // The provider an agent reported for this PTY, when one did: the same retained state
         // session details and the inbox read. The agent name is the live sighting only, so a
         // shell left behind after the agent exited is not served as that agent.
@@ -3484,6 +4263,7 @@ impl DaemonSessionService {
                 thread_title: None,
                 foreground: None,
                 launch_provider_session: None,
+                continuity: None,
             });
         }
 
@@ -3516,6 +4296,7 @@ impl DaemonSessionService {
                 thread_title: None,
                 foreground: None,
                 launch_provider_session: None,
+                continuity: self.pane_continuity_of(session_id),
             });
         }
 
@@ -3614,6 +4395,7 @@ impl DaemonSessionService {
                     thread_title: None,
                     foreground: None,
                     launch_provider_session: None,
+                    continuity: self.pane_continuity_of(session_id),
                 });
             }
         };
@@ -3639,6 +4421,7 @@ impl DaemonSessionService {
             thread_title: None,
             foreground: None,
             launch_provider_session: None,
+            continuity: self.pane_continuity_of(session_id),
         })
     }
 
@@ -3821,7 +4604,11 @@ impl DaemonSessionService {
     /// disconnection and expiry do not independently prove remote process exit.
     pub fn machine_exit_status(&self, id: &str) -> Option<crate::terminal::PtySessionState> {
         if let Some(pty) = self.machine_pty(id) {
-            return Some(pty.state());
+            let state = pty.state();
+            // The next start brings back what ends with this daemon.
+            let ends_with_daemon =
+                matches!(state, PtySessionState::Exited { .. }) && self.pane_records.is_stopping();
+            return (!ends_with_daemon).then_some(state);
         }
         if let Some(outcome) = self.terminal_service.paired().recovery_outcome(id) {
             // Only these two states prove a process fact; `blocked` and
@@ -3865,6 +4652,21 @@ impl DaemonSessionService {
         deadline: Instant,
         check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     ) -> Result<String, String> {
+        self.spawn_machine_reporting(request, device, digest, target, deadline, check)
+            .await
+            .map_err(|failure| failure.code)
+    }
+
+    /// [`Self::spawn_machine`] with the refusal details the gateway puts on the wire.
+    async fn spawn_machine_reporting(
+        &self,
+        request: crate::remote::machine_protocol::CreateSessionRequest,
+        device: String,
+        digest: String,
+        target: crate::remote::machine_protocol::RemoteTerminalTarget,
+        deadline: Instant,
+        check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+    ) -> Result<String, MachineSpawnFailure> {
         use crate::remote::machine_protocol::Startup;
         let startup = match &request.startup {
             Startup::Shell => None,
@@ -3990,36 +4792,60 @@ impl DaemonSessionService {
                 return Err("OPERATION_OUTCOME_UNKNOWN".into());
             }
         }
-        result.map_err(|e| match e {
-            SpawnError::AgentSessionConflict { .. } => "AGENT_SESSION_CONFLICT".into(),
-            SpawnError::ContinueUnsupported => {
-                crate::terminal::continue_startup::AGENT_CONTINUE_UNSUPPORTED.into()
-            }
-            SpawnError::ContinueConflict { .. } => {
-                crate::terminal::continue_startup::AGENT_CONTINUE_CONFLICT.into()
-            }
-            SpawnError::InvalidAgentResume(_) => "AGENT_RESUME_INVALID".into(),
-            SpawnError::Structured(error) => error.code.to_string(),
-            SpawnError::Other(code) => match code.as_str() {
-                "UNAUTHORIZED"
-                | "TIMEOUT"
-                | "PROJECT_NOT_FOUND"
-                | "WORKTREE_NOT_FOUND"
-                | "SESSION_NOT_FOUND"
-                | "SESSION_EXPIRED"
-                | "PARENT_SESSION_MISMATCH"
-                | "CAPACITY_EXCEEDED"
-                | "MACHINE_SERVICE_UNAVAILABLE"
-                | "OPERATION_OUTCOME_UNKNOWN"
-                | "REQUEST_CONFLICT"
-                | "AGENT_RESUME_UNSUPPORTED"
-                | "AGENT_LAUNCH_UNSUPPORTED"
-                | "AGENT_NOT_INSTALLED"
-                | "AGENT_TRANSCRIPT_UNVERIFIED"
-                | "AGENT_CWD_MISMATCH"
-                | "DAEMON_RETIRING" => code,
-                _ => "INVALID_PATH".into(),
-            },
+        result.map_err(|e| {
+            let code: String = match e {
+                SpawnError::AgentSurvived {
+                    existing_session_id,
+                    pid,
+                    command,
+                    ..
+                } => {
+                    return MachineSpawnFailure {
+                        code: "AGENT_SESSION_CONFLICT".into(),
+                        existing_session_id: Some(existing_session_id),
+                        survivor: Some((pid, command)),
+                    };
+                }
+                SpawnError::AgentSessionConflict {
+                    existing_session_id,
+                    ..
+                } => {
+                    return MachineSpawnFailure {
+                        code: "AGENT_SESSION_CONFLICT".into(),
+                        existing_session_id: Some(existing_session_id),
+                        survivor: None,
+                    };
+                }
+                SpawnError::ContinueUnsupported => {
+                    crate::terminal::continue_startup::AGENT_CONTINUE_UNSUPPORTED.into()
+                }
+                SpawnError::ContinueConflict { .. } => {
+                    crate::terminal::continue_startup::AGENT_CONTINUE_CONFLICT.into()
+                }
+                SpawnError::InvalidAgentResume(_) => "AGENT_RESUME_INVALID".into(),
+                SpawnError::Structured(error) => error.code.to_string(),
+                SpawnError::Other(code) => match code.as_str() {
+                    "UNAUTHORIZED"
+                    | "TIMEOUT"
+                    | "PROJECT_NOT_FOUND"
+                    | "WORKTREE_NOT_FOUND"
+                    | "SESSION_NOT_FOUND"
+                    | "SESSION_EXPIRED"
+                    | "PARENT_SESSION_MISMATCH"
+                    | "CAPACITY_EXCEEDED"
+                    | "MACHINE_SERVICE_UNAVAILABLE"
+                    | "OPERATION_OUTCOME_UNKNOWN"
+                    | "REQUEST_CONFLICT"
+                    | "AGENT_RESUME_UNSUPPORTED"
+                    | "AGENT_LAUNCH_UNSUPPORTED"
+                    | "AGENT_NOT_INSTALLED"
+                    | "AGENT_TRANSCRIPT_UNVERIFIED"
+                    | "AGENT_CWD_MISMATCH"
+                    | "DAEMON_RETIRING" => code,
+                    _ => "INVALID_PATH".into(),
+                },
+            };
+            code.into()
         })
     }
 
@@ -4104,66 +4930,130 @@ impl DaemonSessionService {
             .unwrap_or_default();
         record.session.start_sequence = crate::scoped_contracts::Epoch(start.unwrap_or(0));
         record.session.end_sequence = crate::scoped_contracts::Epoch(end.unwrap_or(0));
+        record.session.continuity = self.pane_continuity_of(id);
         Ok(SessionDetail::Running {
             session: record.session,
         })
     }
 
     pub async fn close_machine(&self, close: MachineClose<'_>) -> Result<(), String> {
-        use crate::remote::{machine_operation_journal::Begin, machine_protocol::*};
-        let MachineClose {
-            device,
-            request,
-            digest,
-            id,
-            expected_epoch,
-            check,
-        } = close;
-        let _retirement = self.retain_machine_request()?;
-        let _spawn = self.spawn_lock.lock().await;
-        let controllers = self.machine_controllers.lock().await;
-        check()?;
-        let mut record = self
-            .workspace_service
-            .journal
-            .session(id)?
-            .ok_or("SESSION_NOT_FOUND")?;
-        // The target keeps the epoch it was issued under across rolling handovers; that is the only
-        // epoch that names it.
-        if record.session.target.daemon_epoch != expected_epoch {
-            return Err("STALE_EPOCH".into());
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let hook = self.machine_close_hook.lock().clone();
+            if let Some(hook) = hook {
+                let (reply, answer) = tokio::sync::oneshot::channel();
+                if hook.send((close.request.to_owned(), reply)).is_ok() {
+                    answer.await.unwrap_or(Ok(()))?;
+                }
+            }
         }
-        let controller = controllers
-            .get(id)
-            .filter(|c| c.reserved())
-            .map(|c| &c.device)
-            .unwrap_or(&record.creator_device);
-        if controller != device {
-            return Err("CONTROL_CONFLICT".into());
+        let this = self.owned();
+        let (device, request) = (close.device.to_owned(), close.request.to_owned());
+        let (digest, id) = (close.digest.to_owned(), close.id.to_owned());
+        let (expected_epoch, check) = (close.expected_epoch, close.check);
+        let remove_panes = close.remove_panes;
+        ferryx_foundation::task::spawn(async move {
+            // A replaced id closes the pane that stands for it now.
+            let current = if remove_panes {
+                this.close_pane_id(&id).await
+            } else {
+                id.clone()
+            };
+            this.close_machine_pane(MachineClose {
+                device: &device,
+                request: &request,
+                digest: &digest,
+                id: &current,
+                expected_epoch,
+                remove_panes,
+                check,
+            })
+            .await?;
+            if remove_panes {
+                // A Retry can replace the pane while the close waits for a survivor to end.
+                let closed = this.close_pane_id(&id).await;
+                this.remove_panes_of(vec![id, current, closed]).await;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| "OPERATION_OUTCOME_UNKNOWN")?
+    }
+
+    /// Whether `session_id` runs no process here but has an unended record or a layout leaf.
+    fn has_only_a_trace(&self, session_id: &str) -> bool {
+        let current = self.pane_records.closable_id(session_id);
+        if self.machine_process(&current).is_some() {
+            return false;
         }
-        // Expiry is the same process fact detail and attach admission read, so a session adopted
-        // across a handover or held by the keeper is still this daemon's to end.
-        let process = self.machine_process(id);
-        if record.exit.is_none() && process.is_none() {
-            return Err("SESSION_EXPIRED".into());
+        if let Some(record) = self.pane_records.get(&current) {
+            return !matches!(record.state, PaneState::Closed | PaneState::Exited);
         }
-        let pty = match process {
-            Some(MachineProcess::Pty(pty)) => Some(pty),
-            Some(MachineProcess::Keeper) | None => None,
-        };
+        let ids = HashSet::from([session_id.to_owned()]);
+        self.pane_continuity.layouts().layouts.iter().any(|layout| {
+            layout
+                .tabs
+                .iter()
+                .filter_map(|tab| tab.pane_tree.as_ref())
+                .any(|tree| layout_holds_session(tree, &ids))
+        })
+    }
+
+    /// Whether the pane behind `session_id` is an unended session this daemon restored.
+    fn is_restored_session(&self, session_id: &str) -> bool {
+        let current = self.pane_records.closable_id(session_id);
+        self.pane_records.get(&current).is_some_and(|record| {
+            record.recovered_from.is_some()
+                && !matches!(record.state, PaneState::Closed | PaneState::Exited)
+        })
+    }
+
+    /// Records the close of a pane that has no process, then ends one that a restore started
+    /// meanwhile. No gap: a restore registers its PTY before it reads whether the pane was
+    /// closed, so it either sees the record written here or is found here.
+    pub async fn close_absent_pane(&self, id: &str, remove_panes: bool) -> Result<(), String> {
+        self.pane_records
+            .close_absent(id)
+            .await
+            .map_err(|error| format!("PANE_CLOSE_NOT_SAVED: {error}"))?;
+        #[cfg(feature = "test-support")]
+        {
+            let probe = self.workspace_service.transaction_probe.read().clone();
+            if let Some(probe) = probe {
+                probe("paneClosedAbsent");
+            }
+        }
+        let current = self.pane_records.closable_id(id);
+        if self.terminal_service.get_session(&current).is_none() {
+            return Ok(());
+        }
+        match self.close_with(&current, remove_panes).await {
+            Ok(()) | Err(crate::terminal::PtyError::SessionNotFound(_)) => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    async fn close_unjournaled(
+        &self,
+        device: &str,
+        request: &str,
+        digest: &str,
+        id: &str,
+        check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+    ) -> Result<(), String> {
+        use crate::remote::{machine_operation_journal::Begin, machine_protocol::OperationOutcome};
         let services = self.workspace_service.clone();
-        let device_owned = device.to_owned();
-        let request_owned = request.to_owned();
+        let (device, request) = (device.to_owned(), request.to_owned());
         let digest = digest.to_owned();
-        let resource = serde_json::to_string(&record.session.target).expect("target");
-        let check_begin = check.clone();
+        let resource = serde_json::json!({ "sessionId": id }).to_string();
+        let (begin_device, begin_request) = (device.clone(), request.clone());
         let begin = ferryx_foundation::blocking::run_blocking(move || {
-            check_begin().map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
+            check().map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
             services
                 .journal
                 .begin(
-                    &device_owned,
-                    &request_owned,
+                    &begin_device,
+                    &begin_request,
                     "closeSession",
                     &digest,
                     &resource,
@@ -4175,47 +5065,261 @@ impl DaemonSessionService {
         if let Begin::Existing(_) = begin {
             return Ok(());
         }
-        if record.exit.is_none() {
-            check()?;
-            self.terminal_service
-                .close_machine_session(id, check.clone())
+        match self.close_with(id, true).await {
+            Ok(()) => {}
+            // No process: the close still has to be recorded.
+            Err(crate::terminal::PtyError::SessionNotFound(_)) => self
+                .close_absent_pane(id, true)
                 .await
-                .map_err(|_| "OPERATION_OUTCOME_UNKNOWN")?;
-            let ended = match &pty {
-                Some(pty) => pty.is_reaped(),
-                // The keeper drops its runtime entry only once the child is proven gone.
-                None => !self.terminal_service.keeper_serves(id),
-            };
-            if !ended {
-                return Err("OPERATION_OUTCOME_UNKNOWN".into());
-            }
-            record.session.running = false;
-            record.exit = Some(ExitMetadata {
-                code: pty.and_then(|p| match p.state() {
-                    PtySessionState::Exited { code } => code,
-                    _ => None,
-                }),
-                signal: None,
-            });
+                .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE")?,
+            Err(_) => return Err("OPERATION_OUTCOME_UNKNOWN".into()),
         }
-        self.release_session_ownership(id);
         let services = self.workspace_service.clone();
-        let device = device.to_owned();
-        let request = request.to_owned();
-        self.wait_machine_lifecycle(id).await?;
         ferryx_foundation::blocking::run_blocking(move || {
             services
                 .journal
-                .save_session(record)
-                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
-            services
-                .journal
                 .complete(&device, &request, 204, OperationOutcome::NoContent)
-                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
-            Ok(())
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
-        .map_err(|_| "OPERATION_OUTCOME_UNKNOWN".into())
+        .map_err(|_| "OPERATION_OUTCOME_UNKNOWN".to_string())?;
+        Ok(())
+    }
+
+    /// Closes a machine pane. A surviving agent is ended only once nothing refuses the close,
+    /// and without holding the spawn or controller lock while it exits; its record keeps every
+    /// resume refused meanwhile. The close is then checked again.
+    async fn close_machine_pane(&self, close: MachineClose<'_>) -> Result<(), String> {
+        // One close of a pane at a time, so that a repeated request id finds the first one
+        // finished. The spawn and controller locks are not held over its slow part.
+        let _closing = self.lock_ssh_pane(&format!("close:{}", close.id)).await;
+        let mut survivor_ended = false;
+        loop {
+            // Processes are inspected without the locks too.
+            let survivors = self.survivors_to_end(close.id, survivor_ended).await;
+            let attempt = MachineClose {
+                check: close.check.clone(),
+                ..close
+            };
+            let Some(survivors) = self.try_close_machine_pane(attempt, survivors).await? else {
+                return Ok(());
+            };
+            super::pane_continuity::end_processes(survivors).await?;
+            survivor_ended = true;
+        }
+    }
+
+    /// One close attempt. `Some` names the processes to end before the close can be made.
+    async fn try_close_machine_pane(
+        &self,
+        close: MachineClose<'_>,
+        survivors: Result<Option<Vec<PaneProcess>>, String>,
+    ) -> Result<Option<Vec<PaneProcess>>, String> {
+        use crate::remote::{machine_operation_journal::Begin, machine_protocol::*};
+        let MachineClose {
+            device,
+            request,
+            digest,
+            id,
+            expected_epoch,
+            remove_panes,
+            check,
+        } = close;
+        let _retirement = self.retain_machine_request()?;
+        let spawn = self.spawn_lock.lock().await;
+        let controllers = self.machine_controllers.lock().await;
+        check()?;
+        let journal_record = self.workspace_service.journal.session(id)?;
+        // A replaced id was issued under an older epoch than the record that stands for it now.
+        let replaced = journal_record
+            .as_ref()
+            .is_some_and(|_| self.pane_records.was_replacement(id));
+        let plausible = expected_epoch.0 != 0 && expected_epoch.0 <= self.epoch;
+        let mut record = match journal_record {
+            Some(record) => record,
+            // A pane that is only a record or a layout leaf has nothing but this close to stop it
+            // coming back at the next start, so even a bare close ends it.
+            None if plausible && self.has_only_a_trace(id) => {
+                if let Some(survivors) = survivors? {
+                    return Ok(Some(survivors));
+                }
+                drop((controllers, spawn));
+                self.close_unjournaled(device, request, digest, id, check)
+                    .await?;
+                let current = self.pane_records.closable_id(id);
+                self.remove_panes_of(vec![id.to_owned(), current]).await;
+                return Ok(None);
+            }
+            // A restored session has no machine journal record; a bare close still ends it,
+            // and leaves the layouts alone.
+            None if plausible && self.is_restored_session(id) => {
+                let current = self.pane_records.closable_id(id);
+                if controllers
+                    .get(&current)
+                    .is_some_and(|c| c.reserved() && c.device != device)
+                    && !remove_panes
+                {
+                    return Err("CONTROL_CONFLICT".into());
+                }
+                if let Some(survivors) = survivors? {
+                    return Ok(Some(survivors));
+                }
+                drop((controllers, spawn));
+                self.close_unjournaled(device, request, digest, id, check)
+                    .await?;
+                return Ok(None);
+            }
+            // Opened on this desktop: no machine journal record names it.
+            None if remove_panes && plausible => {
+                if let Some(survivors) = survivors? {
+                    return Ok(Some(survivors));
+                }
+                drop((controllers, spawn));
+                self.close_unjournaled(device, request, digest, id, check)
+                    .await?;
+                return Ok(None);
+            }
+            None if remove_panes => return Err("STALE_EPOCH".into()),
+            None => return Err("SESSION_NOT_FOUND".into()),
+        };
+        // The target keeps the epoch it was issued under across rolling handovers; that is the only
+        // epoch that names it.
+        if record.session.target.daemon_epoch != expected_epoch
+            && !(remove_panes && replaced && plausible)
+        {
+            return Err("STALE_EPOCH".into());
+        }
+        let controller = controllers
+            .get(id)
+            .filter(|c| c.reserved())
+            .map(|c| &c.device)
+            .unwrap_or(&record.creator_device);
+        if !remove_panes && controller != device {
+            return Err("CONTROL_CONFLICT".into());
+        }
+        // Expiry is the same process fact detail and attach admission read, so a session adopted
+        // across a handover or held by the keeper is still this daemon's to end.
+        let process = self.machine_process(id);
+        // A recorded pane can be closed without a process: it may still be restored otherwise.
+        let open_pane = self
+            .pane_records
+            .get(id)
+            .is_some_and(|pane| !matches!(pane.state, PaneState::Closed | PaneState::Exited));
+        if !remove_panes && record.exit.is_none() && process.is_none() && !open_pane {
+            return Err("SESSION_EXPIRED".into());
+        }
+        if let Some(survivors) = survivors? {
+            return Ok(Some(survivors));
+        }
+        let current = self.pane_records.closable_id(id);
+        let (mut controllers, mut spawn, mut process) = (controllers, spawn, process);
+        if current != id {
+            drop((controllers, spawn));
+            self.handle_close(&current)
+                .await
+                .map_err(|error| error.to_string())?;
+            spawn = self.spawn_lock.lock().await;
+            controllers = self.machine_controllers.lock().await;
+            check()?;
+            record = self
+                .workspace_service
+                .journal
+                .session(id)?
+                .unwrap_or(record);
+            process = self.machine_process(id);
+        }
+        // Held until the close of this daemon's own PTY is recorded.
+        let _locks = (controllers, spawn);
+        let has_process = process.is_some();
+        let pty = match process {
+            Some(MachineProcess::Pty(pty)) => Some(pty),
+            Some(MachineProcess::Keeper) | None => None,
+        };
+        let services = self.workspace_service.clone();
+        let device_owned = device.to_owned();
+        let request_owned = request.to_owned();
+        let digest = digest.to_owned();
+        let resource = serde_json::to_string(&record.session.target).expect("target");
+        let check_begin = check.clone();
+        let ticket = self
+            .pane_records
+            .begin(id, PaneState::Closing)
+            .await
+            .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE")?;
+        let outcome = async {
+            let begin = ferryx_foundation::blocking::run_blocking(move || {
+                check_begin().map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
+                services
+                    .journal
+                    .begin(
+                        &device_owned,
+                        &request_owned,
+                        "closeSession",
+                        &digest,
+                        &resource,
+                    )
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+            })
+            .await
+            .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE")?;
+            if let Begin::Existing(_) = begin {
+                return Ok(());
+            }
+            if record.exit.is_none() && !has_process {
+                record.session.running = false;
+                record.exit = Some(ExitMetadata {
+                    code: None,
+                    signal: None,
+                });
+            }
+            if record.exit.is_none() {
+                check()?;
+                self.terminal_service
+                    .close_machine_session(id, check.clone())
+                    .await
+                    .map_err(|_| "OPERATION_OUTCOME_UNKNOWN")?;
+                let ended = match &pty {
+                    Some(pty) => pty.is_reaped(),
+                    // The keeper drops its runtime entry only once the child is proven gone.
+                    None => !self.terminal_service.keeper_serves(id),
+                };
+                if !ended {
+                    return Err("OPERATION_OUTCOME_UNKNOWN".to_string());
+                }
+                record.session.running = false;
+                record.exit = Some(ExitMetadata {
+                    code: pty.and_then(|p| match p.state() {
+                        PtySessionState::Exited { code } => code,
+                        _ => None,
+                    }),
+                    signal: None,
+                });
+            }
+            self.release_session_ownership(id);
+            let services = self.workspace_service.clone();
+            let device = device.to_owned();
+            let request = request.to_owned();
+            self.wait_machine_lifecycle(id).await?;
+            ferryx_foundation::blocking::run_blocking(move || {
+                services
+                    .journal
+                    .save_session(record)
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
+                services
+                    .journal
+                    .complete(&device, &request, 204, OperationOutcome::NoContent)
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
+                Ok(())
+            })
+            .await
+            .map_err(|_| "OPERATION_OUTCOME_UNKNOWN")?;
+            Ok::<(), String>(())
+        }
+        .await;
+        // A failed close whose process has ended must still end `exited`, not `closed`.
+        let alive = outcome.is_err() || self.session_is_live(id);
+        self.pane_records.settle(ticket, alive).await;
+        outcome.map(|()| None)
     }
 
     pub(crate) fn retain_machine_request(
@@ -4300,6 +5404,17 @@ impl DaemonSessionService {
             .map_err(|e| e.to_string())
     }
 
+    pub(crate) fn remote_sessions_stamper(
+        &self,
+    ) -> crate::daemon::pane_continuity::generation::RemoteSessionsStamper {
+        crate::daemon::pane_continuity::generation::RemoteSessionsStamper {
+            store: Arc::clone(&self.pane_continuity),
+            handover: self.handover_manager.clone(),
+            epoch: self.epoch,
+            remote_sessions: self.remote_sessions_path.clone(),
+        }
+    }
+
     pub async fn persist_remote_sessions_at(&self, path: PathBuf) -> Result<(), String> {
         Self::checkpoint_remote_sessions(
             path,
@@ -4307,7 +5422,9 @@ impl DaemonSessionService {
             Arc::clone(self.terminal_service.remote()),
             Arc::clone(&self.session_metadata),
         )
-        .await
+        .await?;
+        self.remote_sessions_stamper().stamp().await;
+        Ok(())
     }
 
     /// Single ownership-agnostic checkpoint used by explicit saves and watcher
@@ -4542,10 +5659,10 @@ impl DaemonSessionService {
                         state: crate::terminal::remote::RemoteConnectionState::Expired,
                         generation: 0,
                         attempts: 0,
-                        failure: Some(crate::terminal::remote::RemoteFailure {
-                            kind: crate::terminal::remote::RemoteFailureKind::Expired,
-                            message: "Remote target exited before this daemon started".into(),
-                        }),
+                        failure: Some(crate::terminal::remote::RemoteFailure::new(
+                            crate::terminal::remote::RemoteFailureKind::Expired,
+                            "Remote target exited before this daemon started",
+                        )),
                         replay_gap: None,
                         pid: None,
                     },
@@ -4606,6 +5723,8 @@ impl DaemonSessionService {
             self.watch_remote_session_with_baseline(&id, Some(baseline))?;
             self.watch_agent_session(&id);
         }
+        // Covers the legacy migration and the terminal record removals above.
+        self.remote_sessions_stamper().stamp().await;
         Ok(())
     }
 
@@ -4722,6 +5841,7 @@ impl DaemonSessionService {
         let cleanup_session_id = id.to_string();
         let terminals = Arc::downgrade(&self.terminal_service);
         let handover = self.handover_manager.clone();
+        let stamper = self.remote_sessions_stamper();
         let claims = self.provider_session_claims.clone();
         let spawn_cache = self.spawn_idempotency_cache.clone();
         let epoch = self.epoch.to_string();
@@ -4802,6 +5922,7 @@ impl DaemonSessionService {
                                 }
                             }
                         }
+                        stamper.stamp().await;
                         #[cfg(feature = "test-support")]
                         if let Some(barrier) = &barrier {
                             barrier.checkpoint("terminal_committed").await;
@@ -4846,6 +5967,7 @@ impl DaemonSessionService {
                                 }
                             }
                         }
+                        stamper.stamp().await;
                         runtime.settle_ended(&cleanup_session_id);
                         if let (Some(manager), Some(terminals)) =
                             (handover.upgrade(), terminals.upgrade())
@@ -4883,7 +6005,10 @@ impl DaemonSessionService {
                     )
                     .await
                     {
-                        Ok(()) => last_checkpointed = Some(durable_key),
+                        Ok(()) => {
+                            last_checkpointed = Some(durable_key);
+                            stamper.stamp().await;
+                        }
                         Err(error) => {
                             tracing::error!(%error, "Remote session checkpoint persistence failed");
                         }
@@ -4939,6 +6064,7 @@ impl DaemonSessionService {
                 {
                     tracing::error!(%error, "Remote session record removal failed");
                 }
+                stamper.stamp().await;
                 if let (Some(manager), Some(terminals)) = (handover.upgrade(), terminals.upgrade())
                 {
                     manager.check_retirement_if_empty(&terminals);
@@ -5058,6 +6184,7 @@ impl DaemonSessionService {
         let environment = crate::ssh::runtime::detect_for(&host, project.platform)
             .await
             .map_err(SpawnError::Structured)?;
+        self.forget_failed_ssh_logins(&host.id);
         if project
             .platform
             .unwrap_or(crate::ssh::runtime::RemotePlatform::Posix)
@@ -5138,6 +6265,7 @@ impl DaemonSessionService {
                     &view.host_id,
                     view.generation,
                     &session.target,
+                    false,
                 )
                 .await
                 {
@@ -5163,6 +6291,7 @@ impl DaemonSessionService {
                 launch_profile: None,
                 pane_name: None,
                 lineage: None,
+                continuity_not_saved: false,
                 spawned_agent: None,
                 client_request_id: request.into(),
                 machine_session: None,
@@ -5201,27 +6330,351 @@ impl DaemonSessionService {
         Ok(id)
     }
 
-    fn paired_ssh_panes_path(&self) -> PathBuf {
+    pub(super) fn paired_ssh_panes_path(&self) -> PathBuf {
         self.remote_sessions_path
             .with_file_name("paired_ssh_panes.json")
+    }
+
+    /// Pane id -> `ssh:` workspace id of the panes opened here on a session another desktop
+    /// created. Removing the project detaches them; only a close the user asks for ends them.
+    pub(super) fn adopted_ssh_panes_path(&self) -> PathBuf {
+        self.remote_sessions_path
+            .with_file_name("paired_ssh_adopted_panes.json")
     }
 
     /// Drops the durable project record of a paired pane once nothing runs behind it. Only paired
     /// ids can have one. Best effort: the pane is closed either way, so an unreadable record file
     /// (which refuses every write) must not fail the close of this or any other paired pane.
-    async fn forget_paired_ssh_pane(&self, session_id: &str) {
+    pub(super) async fn forget_paired_ssh_pane(&self, session_id: &str) {
         if !crate::terminal::paired_runtime::Runtime::owns(session_id) {
             return;
         }
         let (panes, pane) = (self.paired_ssh_panes_path(), session_id.to_owned());
-        if let Err(error) = ferryx_foundation::blocking::run_blocking(move || {
-            super::paired_ssh_panes::remove(&panes, &pane)
-                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+        let aliases = self.paired_ssh_aliases_path();
+        let adopted = self.adopted_ssh_panes_path();
+        match ferryx_foundation::blocking::run_blocking(move || {
+            let drop_records = || -> Result<Vec<String>, String> {
+                super::paired_ssh_panes::remove(&panes, &pane)?;
+                let former = super::paired_ssh_panes::remove_aliases_of(&aliases, &pane)?;
+                for old in &former {
+                    super::paired_ssh_panes::remove(&panes, old)?;
+                    super::paired_ssh_panes::remove(&adopted, old)?;
+                }
+                super::paired_ssh_panes::remove(&adopted, &pane)?;
+                Ok(former)
+            };
+            drop_records().map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
         {
-            tracing::warn!(%session_id, error = %error.message, "Could not drop the SSH pane record of a closed pane");
+            // A move interrupted after its commit leaves the former descriptor behind.
+            Ok(former) => {
+                for old in former {
+                    self.terminal_service.paired().remove_descriptor(&old);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%session_id, error = %error.message, "Could not drop the SSH pane record of a closed pane");
+            }
         }
+    }
+
+    /// Former pane id -> current pane id, for SSH panes the target daemon restored.
+    pub(super) fn paired_ssh_aliases_path(&self) -> PathBuf {
+        self.remote_sessions_path
+            .with_file_name("paired_ssh_aliases.json")
+    }
+
+    /// Serializes a pane's move to a restored session against a close under the same id.
+    ///
+    /// Lock order: `spawn_lock`, then a pane lock, then a host's close gate. Never wait for
+    /// `spawn_lock` while holding a pane lock: reading an SSH layout can rebind a pane, which
+    /// takes both, so layouts are not read under either.
+    async fn lock_ssh_pane(&self, session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = Arc::clone(
+            self.ssh_pane_moves
+                .lock()
+                .entry(session_id.to_owned())
+                .or_default(),
+        );
+        lock.lock_owned().await
+    }
+
+    /// Drops the proxy an unfinished move created, leaving the old pane for the next probe to move.
+    pub(super) async fn abandon_ssh_proxy(&self, session_id: &str) {
+        let paired = self.terminal_service.paired();
+        if let Err(detach) = paired.detach(session_id).await {
+            tracing::warn!(%session_id, %detach, "Could not stop the proxy of an unrecorded SSH pane");
+        }
+        paired.remove_descriptor(session_id);
+    }
+
+    /// The id that now stands for `session_id`. For closing only: input and attach addressed to a
+    /// replaced id are never redirected.
+    pub(super) async fn current_pane_id(&self, session_id: &str) -> String {
+        let current = self.pane_records.current_id(session_id);
+        if !crate::terminal::paired_runtime::Runtime::owns(&current) {
+            return current;
+        }
+        self.paired_ssh_alias(&current).await.unwrap_or(current)
+    }
+
+    /// [`Self::current_pane_id`] for a close, which never follows a pane to a session it does
+    /// not own.
+    pub(super) async fn close_pane_id(&self, session_id: &str) -> String {
+        let own = self.pane_records.closable_id(session_id);
+        if !crate::terminal::paired_runtime::Runtime::owns(&own) {
+            return own;
+        }
+        self.paired_ssh_alias(&own).await.unwrap_or(own)
+    }
+
+    /// The pane that replaced `session_id`, while its proxy descriptor is still held.
+    async fn paired_ssh_alias(&self, session_id: &str) -> Option<String> {
+        let (aliases, pane) = (self.paired_ssh_aliases_path(), session_id.to_owned());
+        ferryx_foundation::blocking::run_blocking(move || {
+            super::paired_ssh_panes::load(&aliases)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+        })
+        .await
+        .ok()?
+        .remove(&pane)
+        .filter(|current| self.terminal_service.paired().descriptor(current).is_some())
+    }
+
+    fn replaced_ssh_status(
+        &self,
+        current: &str,
+        continuity: Option<crate::daemon::protocol::PaneContinuity>,
+    ) -> Option<crate::terminal::paired_runtime::PairedSessionStatus> {
+        let descriptor = self.terminal_service.paired().descriptor(current)?;
+        Some(crate::terminal::paired_runtime::PairedSessionStatus {
+            state: crate::terminal::remote::RemoteConnectionState::Reconnecting,
+            generation: 0,
+            failure: None,
+            ended_on_target: None,
+            continuity: None,
+            replacement: Some(
+                ferryx_daemon_client::terminal::paired_runtime::PairedReplacement {
+                    session_id: current.to_owned(),
+                    daemon_epoch: descriptor.target.daemon_epoch.0.to_string(),
+                    incarnation: crate::remote::machine_protocol::proxy_incarnation(current),
+                    continuity,
+                },
+            ),
+        })
+    }
+
+    /// The status of an SSH pane whose target session is gone or already replaced. The target
+    /// daemon restores its own panes, so this follows its answer: the pane moves to the restored
+    /// session, waits while the target restores or cannot be asked, or is reported as ended
+    /// without a client resume. `None` keeps the proxy's own status, which is all a pane of a
+    /// target that does not restore panes ever gets. A pane another device controls hears nothing
+    /// from its target, so it is looked up too, and keeps its refusal while it still runs there.
+    pub(super) async fn restored_ssh_pane_status(
+        &self,
+        session_id: &str,
+        outcome: Option<&crate::terminal::paired_runtime::PairedRecoveryOutcome>,
+    ) -> Option<crate::terminal::paired_runtime::PairedSessionStatus> {
+        use crate::ssh::daemon_route::{self, LostSession};
+        use crate::terminal::paired_runtime::PairedSessionStatus;
+        use crate::terminal::remote::{RemoteConnectionState, RemoteFailure, RemoteFailureKind};
+        use ferryx_daemon_client::terminal::paired_runtime::is_remote_session_gone_code;
+        if let Some(current) = self.paired_ssh_alias(session_id).await {
+            return self.replaced_ssh_status(&current, None);
+        }
+        let refusal = outcome?.blocked_reason.as_deref()?;
+        let held = refusal == "CONTROL_CONFLICT";
+        if !held && !is_remote_session_gone_code(refusal) {
+            return None;
+        }
+        let descriptor = self.paired_ssh_descriptor(session_id).await?;
+        let service = self.paired_hosts.lock().clone()?;
+        let waiting = PairedSessionStatus {
+            state: RemoteConnectionState::Reconnecting,
+            generation: 0,
+            failure: None,
+            replacement: None,
+            ended_on_target: None,
+            continuity: None,
+        };
+        let (host_id, generation) = (&descriptor.host_id, descriptor.generation);
+        let list = || daemon_route::list_target_sessions(&service, host_id, generation);
+        // A held pane is asked about again and again while nothing happens to it, so all of a
+        // host's share one list.
+        let listed = if held {
+            self.held_ssh_lists.get(host_id, generation, list).await
+        } else {
+            list().await
+        };
+        let found = match &listed {
+            Some(sessions) => {
+                daemon_route::locate_lost_session(
+                    &service,
+                    host_id,
+                    generation,
+                    &descriptor.target,
+                    sessions,
+                )
+                .await
+            }
+            None => LostSession::Pending,
+        };
+        match found {
+            LostSession::Replaced(session) => {
+                match self.rebind_paired_ssh_pane(session_id, &session).await {
+                    Ok(current) => self.replaced_ssh_status(&current, session.continuity.clone()),
+                    Err(error) => {
+                        tracing::warn!(%session_id, error = %error.message, "Could not move an SSH pane to the session its target restored");
+                        (!held).then_some(waiting)
+                    }
+                }
+            }
+            LostSession::Pending => (!held).then_some(waiting),
+            LostSession::Gone {
+                target_restores: true,
+                ended,
+                continuity,
+            } => Some(PairedSessionStatus {
+                ended_on_target: ended,
+                continuity,
+                state: RemoteConnectionState::Expired,
+                // Not an `expired` failure: that would make the client resume the pane.
+                failure: Some(RemoteFailure::new(RemoteFailureKind::Disconnected, refusal)),
+                ..waiting
+            }),
+            LostSession::Gone {
+                target_restores: false,
+                ..
+            } => None,
+        }
+    }
+
+    /// Moves an SSH pane from its lost target session to `session`: a proxy and its durable
+    /// descriptor for the new target, then every record of the pane, then the old proxy goes.
+    /// Nothing on disk names the new id before its descriptor is there, and the alias write is the
+    /// commit: before it the old pane is intact, after it the old id resolves to the new one.
+    /// Returns the new pane id; a second caller gets the same one.
+    pub async fn rebind_paired_ssh_pane(
+        &self,
+        old: &str,
+        session: &crate::remote::machine_protocol::Session,
+    ) -> Result<String, ferryx_foundation::ipc_error::IpcError> {
+        use ferryx_foundation::ipc_error::IpcError;
+        let _spawn_guard = Arc::clone(&self.spawn_lock).lock_owned().await;
+        let _moving = self.lock_ssh_pane(old).await;
+        if let Some(current) = self.paired_ssh_alias(old).await {
+            return Ok(current);
+        }
+        let descriptor = self
+            .paired_ssh_descriptor(old)
+            .await
+            .ok_or_else(|| IpcError::internal("SSH pane is closed"))?;
+        let service = self
+            .paired_hosts
+            .lock()
+            .clone()
+            .ok_or_else(|| IpcError::internal("MACHINE_SERVICE_UNAVAILABLE"))?;
+        let (cols, rows) = self
+            .desktop_geometries
+            .lock()
+            .get(old)
+            .map_or((session.cols, session.rows), |size| (size.cols, size.rows));
+        self.ensure_agent_sink();
+        let paired = self.terminal_service.paired();
+        let (current, _) = paired
+            .get_or_rearm(
+                crate::terminal::paired_daemon::Descriptor {
+                    host_id: descriptor.host_id,
+                    generation: descriptor.generation,
+                    target: session.target.clone(),
+                    after_sequence: None,
+                },
+                self.terminal_service.output_hub().clone(),
+                service,
+                Some((cols, rows)),
+            )
+            .map_err(|error| IpcError::internal(error.code))?;
+        if let Err(error) = paired.persist_descriptors().await {
+            self.abandon_ssh_proxy(&current).await;
+            return Err(IpcError::internal(error));
+        }
+        let workspace = self
+            .session_metadata
+            .read()
+            .get(old)
+            .map(|meta| meta.workspace_id.clone());
+        let (panes, aliases) = (self.paired_ssh_panes_path(), self.paired_ssh_aliases_path());
+        let adopted = self.adopted_ssh_panes_path();
+        let (from, to, known) = (old.to_owned(), current.clone(), workspace.clone());
+        let recorded = ferryx_foundation::blocking::run_blocking(move || {
+            let record = || -> Result<Option<String>, String> {
+                let workspace = match known {
+                    Some(workspace) => Some(workspace),
+                    None => super::paired_ssh_panes::load(&panes)?.remove(&from),
+                };
+                if let Some(mark) = super::paired_ssh_panes::load(&adopted)?.get(&from) {
+                    super::paired_ssh_panes::insert(&adopted, &to, mark)?;
+                } else if super::paired_ssh_panes::load(&panes)?.contains_key(&from) {
+                    // What replaces a pane of this desktop is its own too, even when a layout
+                    // read opened the replacement first and took it for another desktop's.
+                    super::paired_ssh_panes::remove(&adopted, &to)?;
+                }
+                if let Some(workspace) = &workspace {
+                    super::paired_ssh_panes::insert(&panes, &to, workspace)?;
+                }
+                if let Err(error) = super::paired_ssh_panes::replace(&aliases, &from, &to) {
+                    super::paired_ssh_panes::remove(&panes, &to)?;
+                    return Err(error);
+                }
+                // Past the commit: a record left under the old id goes when the pane closes.
+                if let Err(error) = super::paired_ssh_panes::remove(&panes, &from)
+                    .and_then(|()| super::paired_ssh_panes::remove(&adopted, &from))
+                {
+                    tracing::warn!(session_id = %from, %error, "Kept the record of a replaced SSH pane");
+                }
+                Ok(workspace)
+            };
+            record().map_err(IpcError::internal)
+        })
+        .await;
+        let workspace = match recorded {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                self.abandon_ssh_proxy(&current).await;
+                return Err(error);
+            }
+        };
+        {
+            let mut metadata = self.session_metadata.write();
+            if let Some(meta) = metadata.remove(old) {
+                if let Some(claim) = meta.provider_claim.clone() {
+                    self.provider_session_claims
+                        .lock()
+                        .insert(claim, current.clone());
+                }
+                metadata.insert(current.clone(), meta);
+            }
+        }
+        if let Some(workspace) = workspace {
+            self.session_router.register_workspace(
+                &current,
+                &workspace,
+                Some(self.ssh_store_path.clone()),
+            );
+        }
+        self.record_desktop_geometry(&current, cols, rows);
+        self.release_session_ownership(old);
+        if let Err(error) = self.terminal_service.close_session(old).await {
+            tracing::warn!(session_id = %old, %error, "Could not stop the proxy of a replaced SSH pane");
+        }
+        paired.remove_descriptor(old);
+        if let Err(error) = paired.flush_descriptors().await {
+            tracing::error!(%error, "Could not save the descriptor of a restored SSH pane");
+        }
+        self.session_removed(old);
+        self.agent_states.remove(old);
+        Ok(current)
     }
 
     /// Retires the capability minted for `principal` when the pane it was minted for never
@@ -5241,11 +6694,24 @@ impl DaemonSessionService {
     /// PTYs of a workspace the user removed. Idempotent: unregistering an
     /// unknown workspace (e.g. after a daemon restart) succeeds as a no-op.
     pub async fn handle_unregister_workspace(&self, workspace_id: &str) -> Result<(), String> {
+        // One already being finished ends first: it would drop the record made here.
+        let recorded = self
+            .pane_continuity
+            .layouts()
+            .removals
+            .contains(workspace_id);
+        let _finishing = if recorded {
+            Some(self.recovery.finishing_removals.lock().await)
+        } else {
+            None
+        };
         let _spawn_guard = Arc::clone(&self.spawn_lock).lock_owned().await;
-        self.forget_layout(workspace_id);
         // SSH owns a separate inventory, but still needs the session cleanup
         // below. Never send remote identities through the local catalog gate.
         if !crate::ssh::projects::is_remote(workspace_id) {
+            let _listing = self.recovery.project_list.lock().await;
+            // Stays when the catalog write fails: that write may still have reached the disk.
+            self.record_removal(workspace_id).await?;
             let workspaces = Arc::clone(&self.workspace_service);
             let workspace = workspace_id.to_string();
             ferryx_foundation::blocking::run_blocking(move || {
@@ -5256,7 +6722,20 @@ impl DaemonSessionService {
             .await
             .map_err(|error| error.to_string())?;
         }
-        self.close_workspace_sessions_locked(workspace_id).await
+        // Only once the catalog has dropped the project: a removal that fails or is cut off before
+        // that leaves the project with its layout. One cut off or failing here keeps its record
+        // and is finished from it.
+        self.forget_workspace_panes(workspace_id).await?;
+        self.clear_removals([workspace_id.to_owned()].into()).await
+    }
+
+    /// Forgets the layouts of a workspace and closes its panes; see
+    /// [`Self::close_workspace_sessions`] for what the caller has to hold.
+    /// A failed layout write is reported after the sessions are closed, so it strands none of them.
+    async fn forget_workspace_panes(&self, workspace_id: &str) -> Result<(), String> {
+        let forgotten = self.forget_layout(workspace_id).await;
+        self.close_workspace_sessions(workspace_id).await?;
+        forgotten
     }
 
     /// Terminates every live session the daemon owns for a workspace and
@@ -5265,13 +6744,94 @@ impl DaemonSessionService {
     /// unregistering it from any daemon. Idempotent.
     pub async fn handle_close_workspace_sessions(&self, workspace_id: &str) -> Result<(), String> {
         let _spawn_guard = Arc::clone(&self.spawn_lock).lock_owned().await;
-        self.forget_layout(workspace_id);
-        self.close_workspace_sessions_locked(workspace_id).await
+        self.forget_workspace_panes(workspace_id).await
     }
 
-    /// The session half of a workspace removal; the caller holds `spawn_lock`
-    /// so no spawn can add a session of the workspace meanwhile.
-    async fn close_workspace_sessions_locked(&self, workspace_id: &str) -> Result<(), String> {
+    async fn workspace_panes(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<ferryx_remote_gateway::machine_backend::WorkspacePane>, String> {
+        let mut cwds: std::collections::BTreeMap<String, Option<PathBuf>> = self
+            .session_metadata
+            .read()
+            .iter()
+            .filter(|(_, meta)| meta.workspace_id == workspace_id)
+            .map(|(id, meta)| (id.clone(), Some(meta.cwd.clone())))
+            .collect();
+        for id in self.pane_records.open_ids_of(workspace_id) {
+            if let Some(record) = self.pane_records.get(&id) {
+                cwds.entry(id).or_insert(Some(PathBuf::from(record.cwd)));
+            }
+        }
+        // The supervisor's panes are not the project's: no worktree delete counts or ends them.
+        cwds.retain(|id, _| self.shown_to_people(id));
+        if crate::ssh::projects::is_remote(workspace_id) {
+            // After a restart only the durable record still ties an SSH pane to its project.
+            let panes = self.paired_ssh_panes_path();
+            let durable = ferryx_foundation::blocking::run_blocking(move || {
+                super::paired_ssh_panes::load(&panes)
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+            })
+            .await
+            .map_err(|error| error.message)?;
+            for (id, project) in durable {
+                if project == workspace_id {
+                    cwds.entry(id).or_insert(None);
+                }
+            }
+        }
+        let mut panes: Vec<_> = cwds
+            .into_iter()
+            .map(
+                |(id, cwd)| ferryx_remote_gateway::machine_backend::WorkspacePane {
+                    owner_session_id: self
+                        .terminal_service
+                        .paired()
+                        .descriptor(&id)
+                        .map(|descriptor| descriptor.target.session_id),
+                    held_elsewhere: self
+                        .terminal_service
+                        .paired()
+                        .recovery_outcome(&id)
+                        .is_some_and(|outcome| outcome.held_elsewhere()),
+                    id,
+                    cwd: cwd.filter(|cwd| !cwd.as_os_str().is_empty()),
+                    worktree: None,
+                    layout_key: None,
+                },
+            )
+            .collect();
+        if panes.iter().any(|pane| pane.cwd.is_none()) {
+            self.locate_ssh_panes(workspace_id, &mut panes).await;
+        }
+        Ok(panes)
+    }
+
+    /// Ends a pane of this daemon for a user and removes it from every layout.
+    async fn end_pane(&self, id: &str) -> Result<(), String> {
+        let current = self.close_pane_id(id).await;
+        let closed = match self.close_with(&current, true).await {
+            // No process: the close still has to be recorded.
+            Err(crate::terminal::PtyError::SessionNotFound(_)) => {
+                self.close_absent_pane(&current, true).await
+            }
+            closed => closed.map_err(|error| error.to_string()),
+        };
+        // A paired session's leaves go once its owner has answered.
+        if closed.is_ok() && !crate::terminal::paired_runtime::Runtime::owns(&current) {
+            self.remove_panes_of(vec![id.to_owned(), current]).await;
+        } else if closed.is_ok() {
+            let waiting = self.close_intents().await;
+            if waiting.iter().any(|intent| intent.names(&current)) {
+                return Err(ferryx_remote_gateway::machine_backend::CLOSE_UNCONFIRMED.into());
+            }
+        }
+        closed
+    }
+
+    /// The session half of a workspace removal. The caller holds `spawn_lock`, or a removal record
+    /// keeps the workspace out of the catalog, so no spawn can add a session of it meanwhile.
+    async fn close_workspace_sessions(&self, workspace_id: &str) -> Result<(), String> {
         let mut owned_sessions: Vec<String> = self
             .session_metadata
             .read()
@@ -5303,20 +6863,43 @@ impl DaemonSessionService {
                 Err(error) => first_error = Some(error.message),
             }
         }
+        // A pane with no process is still a pane that could be restored.
+        for session_id in self.pane_records.open_ids_of(workspace_id) {
+            if !owned_sessions.contains(&session_id) {
+                owned_sessions.push(session_id);
+            }
+        }
         for session_id in owned_sessions {
             let closed = if self.session_router.is_local_session(&session_id) {
-                self.handle_close(&session_id)
+                self.close_for_workspace_removal(&session_id)
                     .await
                     .map_err(|e| e.to_string())
             } else if let Some(peer) = self
                 .session_router
                 .find_legacy_peer_for_session(&session_id)
             {
-                peer.close(&session_id).await.map_err(|message| {
-                    format!("failed to close peer session '{session_id}': {message}")
-                })
+                let id = session_id.clone();
+                let close = async move { peer.close(&id).await };
+                match self
+                    .pane_records
+                    .closing(&session_id, close, |closed| closed.is_err())
+                    .await
+                {
+                    Ok(closed) => closed.map_err(|message| {
+                        format!("failed to close peer session '{session_id}': {message}")
+                    }),
+                    Err(error) => Err(error.to_string()),
+                }
             } else {
-                Ok(())
+                // Its process can have outlived the daemon that ran it.
+                match self.end_survivor(&session_id).await {
+                    Ok(()) => self
+                        .pane_records
+                        .close_absent(&session_id)
+                        .await
+                        .map_err(|error| error.to_string()),
+                    failed => failed,
+                }
             };
             if let Err(error) = closed {
                 first_error.get_or_insert(error);
@@ -5480,13 +7063,24 @@ impl DaemonSessionService {
                 probe("sessionBeforeSpawnGate");
             }
         }
+        // Before any gate, so other spawns go on meanwhile. A local split starts no agent.
+        let exited_agents = self
+            .await_closing_agents(
+                startup.as_ref(),
+                workspace_id,
+                worktree.as_ref(),
+                machine
+                    .as_ref()
+                    .map(|machine| tokio::time::Instant::from_std(machine.deadline)),
+            )
+            .await;
         let local_split = LOCAL_SPLIT_SPAWN.try_with(|_| ()).is_ok();
         // A local spawn is admitted per workspace before it touches the global lock or a claim,
-        // in the same order a local split takes (split_admission -> spawn_lock -> claim): a claim
-        // holder then never waits for admission, so no claim wait can close a cycle. Untimed, like
-        // the global lock it replaces; the spawn's own budgets start once it is admitted. A local
-        // split already holds this gate for its whole create.
-        let admission = if machine.is_none() && remote.is_none() && !local_split {
+        // in the same order a local split takes (split_admission -> spawn_lock -> claim). A claim
+        // waiter gives the gates back, because a recovery spawn holds its claim before it is
+        // admitted. Untimed, like the global lock it replaces; the spawn's own budgets start once
+        // it is admitted. A local split already holds this gate for its whole create.
+        let mut admission = if machine.is_none() && remote.is_none() && !local_split {
             Some(self.split_admission.gate(workspace_id).lock_owned().await)
         } else {
             None
@@ -5586,16 +7180,21 @@ impl DaemonSessionService {
                     .map(|machine| tokio::time::Instant::from_std(machine.deadline))
             });
         let request_claim = loop {
+            if let Ok(Some(claim)) = RESTORE_CLAIM.try_with(|held| held.lock().take()) {
+                break claim;
+            }
             let mut released = {
                 let mut inflight = self.spawn_claims.inflight.lock();
-                if let Some(session_id) =
-                    self.replay_spawn_request(client_request_id, &spawn_fingerprint, now)?
-                {
-                    return Ok(session_id);
-                }
+                // Checked first: a spawn in flight may have cached its id before its pane
+                // record is on disk.
                 if inflight.iter().any(|(_, held)| held.collides(&claim_keys)) {
                     self.spawn_claims.released.subscribe()
                 } else {
+                    if let Some(session_id) =
+                        self.replay_spawn_request(client_request_id, &spawn_fingerprint, now)?
+                    {
+                        return Ok(session_id);
+                    }
                     if let Some(id) = &requested_session_id {
                         if self.session_metadata.read().contains_key(id) {
                             self.release_if_dead(id);
@@ -5638,8 +7237,9 @@ impl DaemonSessionService {
                     };
                 }
             };
-            // A local spawn does not keep the global lock while it waits for another spawn.
-            let relock = machine.is_none() && remote.is_none() && _spawn_guard.take().is_some();
+            // A waiter keeps neither gate: the holder may be a recovery spawn that needs both.
+            let readmit = admission.take().is_some();
+            let relock = _spawn_guard.take().is_some();
             // The sender lives as long as `self`, so `changed` only ends on a release.
             match claim_deadline {
                 Some(deadline) => {
@@ -5651,8 +7251,23 @@ impl DaemonSessionService {
                     let _ = released.changed().await;
                 }
             }
+            if readmit {
+                admission = Some(self.split_admission.gate(workspace_id).lock_owned().await);
+            }
             if relock {
-                _spawn_guard = Some(Arc::clone(&self.spawn_lock).lock_owned().await);
+                let lock = Arc::clone(&self.spawn_lock).lock_owned();
+                _spawn_guard = Some(match &machine {
+                    Some(machine) => tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(machine.deadline),
+                        lock,
+                    )
+                    .await
+                    .map_err(|_| SpawnError::Other("TIMEOUT".into()))?,
+                    None => lock.await,
+                });
+            }
+            if let Some(machine) = &machine {
+                (machine.check)()?;
             }
         };
         // Machine and SSH spawns keep the global lock for their whole life (journal order,
@@ -5697,6 +7312,15 @@ impl DaemonSessionService {
                 }
             })?;
 
+        // An agent that outlived its daemon holds no claim, only its pane record.
+        self.refuse_beside_survivor(
+            startup.as_ref(),
+            workspace_id,
+            worktree.as_ref(),
+            &exited_agents,
+        )
+        .await?;
+
         if let Some((project, host)) = remote {
             return self
                 .spawn_remote(
@@ -5718,9 +7342,10 @@ impl DaemonSessionService {
             (machine.check)()?;
         }
         let resume_startup = startup.clone();
-        let machine_resume = machine.is_some();
+        // A restore is proven like a machine resume, in the spawn worker.
+        let proven_in_worker = machine.is_some() || RESTORE_SPAWN.try_with(|_| ()).is_ok();
         let resume_cwd = ferryx_foundation::blocking::run_blocking(move || {
-            if machine_resume {
+            if proven_in_worker {
                 return Ok(None);
             }
             crate::terminal::resume_cwd::resolve_agent_resume_cwd(resume_startup.as_ref()).map_err(
@@ -5767,6 +7392,22 @@ impl DaemonSessionService {
         #[cfg(feature = "test-support")]
         let local_spawn_hook = self.local_spawn_hook.lock().clone();
         let spawn_prune_pending = Arc::clone(&self.spawn_prune_pending);
+        let restore = RESTORE_SPAWN.try_with(Clone::clone).ok();
+        if let Some(restore) = &restore {
+            if self.pane_records.restore_cancelled(&restore.recovered_from) {
+                return Err(SpawnError::Other("PANE_RESTORE_CANCELLED".into()));
+            }
+        }
+        let pane_records = Arc::clone(&self.pane_records);
+        let publish_pane_change = self.pane_change_publisher();
+        let announce_pane = self.local_pane_announcer();
+        let opener = AGENT_PANE_OPENER
+            .try_with(|opener| *opener)
+            .ok()
+            .or_else(|| machine.as_ref().and_then(|machine| machine.request.opener));
+        let account_id = pane_options.account_id.clone();
+        let unsaved_restore = Arc::new(AtomicBool::new(false));
+        let unsaved_restore_flag = Arc::clone(&unsaved_restore);
         let uncommitted = Arc::new(parking_lot::Mutex::new(None::<String>));
         let uncommitted_session = Arc::clone(&uncommitted);
         // Mint before entering the blocking spawn worker: the broker's owner dispatch is async.
@@ -6012,7 +7653,7 @@ impl DaemonSessionService {
                         }
                     }
                 }
-                let resume_cwd = if machine.is_some() {
+                let resume_cwd = if machine.is_some() || restore.is_some() {
                     if let Some((agent_type, provider_session, continue_mode)) = match &spawn_startup {
                         Some(TerminalStartup::AgentResume {
                             agent_type,
@@ -6053,6 +7694,10 @@ impl DaemonSessionService {
                         {
                             return Err(if continue_mode.is_some() {
                                 SpawnError::ContinueUnsupported
+                            } else if restore.is_some() {
+                                SpawnError::Other(
+                                    crate::terminal::launch_startup::AGENT_NOT_INSTALLED.to_string(),
+                                )
                             } else {
                                 SpawnError::Other("AGENT_RESUME_UNSUPPORTED".to_string())
                             });
@@ -6067,6 +7712,10 @@ impl DaemonSessionService {
                                 agent_type,
                                 provider_session,
                                 &requested,
+                                pane_options
+                                    .resolved_account_home
+                                    .as_ref()
+                                    .map(|home| home.variable()),
                             )
                             .map_err(|code| SpawnError::Other(code.to_string()))?,
                         )
@@ -6097,15 +7746,21 @@ impl DaemonSessionService {
                     let canonical = fs::canonicalize(&custom_path).map_err(|e| {
                         SpawnError::Other(format!("Cannot canonicalize CWD {custom_cwd_str}: {e}"))
                     })?;
-                    resolve_spawn_cwd(
-                        custom_cwd_str,
-                        &canonical,
-                        &default_cwd,
-                        &mgr,
-                        from_session_store,
-                        external_worktree_verified,
-                    )
-                    .map_err(SpawnError::Other)?
+                    // A restored shell returns to the directory the daemon saw it in, which
+                    // the user may have reached outside the workspace.
+                    if restore.is_some() && spawn_startup.is_none() {
+                        canonical
+                    } else {
+                        resolve_spawn_cwd(
+                            custom_cwd_str,
+                            &canonical,
+                            &default_cwd,
+                            &mgr,
+                            from_session_store,
+                            external_worktree_verified,
+                        )
+                        .map_err(SpawnError::Other)?
+                    }
                 } else {
                     default_cwd.clone()
                 };
@@ -6340,6 +7995,7 @@ impl DaemonSessionService {
                             attribution_bin: pane_options.attribution_bin,
                             ..Default::default()
                         },
+                        restore.as_ref().and_then(|restore| restore.notice.as_deref()),
                     )
                     .map_err(|e| SpawnError::Other(e.to_string()))?;
                 let pid = terminal_service
@@ -6391,7 +8047,7 @@ impl DaemonSessionService {
                 }
                 let on_worktree_exit = pane_options.on_worktree_exit;
                 #[cfg(feature = "test-support")]
-                if machine.is_some() {
+                if machine.is_some() || restore.is_some() {
                     let probe = workspace_service.transaction_probe.read().clone();
                     if let Some(probe) = probe {
                         probe("sessionSpawned");
@@ -6441,6 +8097,7 @@ impl DaemonSessionService {
                             thread_title: None,
                             foreground: None,
                             launch_provider_session: None,
+                            continuity: None,
                         },
                         exit: None,
                         agent_stamps: None,
@@ -6453,6 +8110,26 @@ impl DaemonSessionService {
                     }
                     _ => None,
                 };
+                // Held in memory before anything can see the pane, so an exit or a close that
+                // beats the write applies to it. Written once the spawn gates are released.
+                let pane_pty = terminal_service.get_session(&session_id);
+                pane_records.stage_spawned(
+                    SpawnedPane {
+                        session_id: &session_id,
+                        workspace_id: &workspace_id_owned,
+                        worktree: worktree.clone(),
+                        cwd: resolved_cwd.to_string_lossy().into_owned(),
+                        size: pane_pty.as_ref().map_or((cols, rows), |pty| pty.get_size()),
+                        client_request_id: &client_request_id,
+                        account_id,
+                        shell: shell.as_deref(),
+                        startup: spawn_startup.as_ref(),
+                        pid: pane_pty.as_ref().and_then(|pty| pty.pid()),
+                        restore: restore.as_ref(),
+                    }
+                    .into_record(),
+                    opener,
+                );
                 session_router.register_workspace(&session_id, &workspace_id_owned, ssh_store);
                 spawn_idempotency_cache.lock().insert(
                     client_request_id.to_string(),
@@ -6473,6 +8150,7 @@ impl DaemonSessionService {
                         launch_profile,
                         pane_name: None,
                         lineage: None,
+                        continuity_not_saved: false,
                         spawned_agent: launched_agent,
                         client_request_id: client_request_id.to_string(),
                         machine_session: durable.as_ref().map(|r| r.session.clone()),
@@ -6517,6 +8195,7 @@ impl DaemonSessionService {
                         .insert(claim, session_id.clone());
                 }
 
+                let exit_records = Arc::clone(&pane_records);
                 let cleanup_session_id = session_id.clone();
                 let cleanup_router = Arc::clone(&session_router);
                 let cleanup_cache = Arc::clone(&spawn_idempotency_cache);
@@ -6530,6 +8209,9 @@ impl DaemonSessionService {
                 let handover_manager = handover_manager.clone();
                 let terminal_service = Arc::clone(&terminal_service);
                 let exited_pty = terminal_service.get_session(&session_id);
+                // The spawn's own exit slot: a shell that ends at once may already have left the
+                // session registry, and the slot still receives its code.
+                let exit_slot = terminal_service.output_hub().exit_status(&session_id);
                 let (spawn_cols, spawn_rows) = exited_pty
                     .as_ref()
                     .map(|pty| pty.get_size())
@@ -6545,15 +8227,10 @@ impl DaemonSessionService {
                 let lifecycle_workspaces = workspace_service.clone();
                 let durable_exit = durable.clone();
                 let metadata_target = durable.as_ref().map(|record| record.session.target.clone());
-                let lifecycle_done = if machine.is_some() {
-                    let (done, receiver) = tokio::sync::watch::channel(false);
-                    machine_lifecycles
-                        .lock()
-                        .insert(session_id.clone(), receiver);
-                    Some(done)
-                } else {
-                    None
-                };
+                let (lifecycle_done, lifecycle) = tokio::sync::watch::channel(false);
+                machine_lifecycles
+                    .lock()
+                    .insert(session_id.clone(), lifecycle);
                 // Persist before starting exit publication, so a fast exit cannot be overwritten
                 // by the initial running record. Even on failure, install lifecycle cleanup.
                 let persisted = match (&machine, durable) {
@@ -6645,15 +8322,35 @@ impl DaemonSessionService {
                             tracing::warn!(%error, "Machine metadata subscription failed")
                         }
                     }
+                    let exit_code = exit_slot
+                        .and_then(|slot| {
+                            let code = *slot.read();
+                            code
+                        })
+                        .or_else(|| {
+                            exited_pty.as_ref().and_then(|p| match p.state() {
+                                PtySessionState::Exited { code } => code,
+                                _ => None,
+                            })
+                        });
+                    // Beside the exit events, so that no client waits for this disk write. The
+                    // lifecycle is not done before it is.
+                    let exit_recorded = {
+                        let session_id = cleanup_session_id.clone();
+                        // Before the journal says so, which asks whether the exit is final.
+                        exit_records.note_end(&session_id, handed_over);
+                        ferryx_foundation::task::spawn(async move {
+                            exit_records
+                                .process_ended(&session_id, exit_code, handed_over)
+                                .await;
+                        })
+                    };
                     let had_durable_exit = durable_exit.is_some();
                     let gui_exit_workspaces = Arc::clone(&lifecycle_workspaces);
                     if let Some(mut record) = durable_exit.filter(|_| !handed_over) {
                         record.session.running = false;
                         record.exit = Some(crate::remote::machine_protocol::ExitMetadata {
-                            code: exited_pty.as_ref().and_then(|p| match p.state() {
-                                PtySessionState::Exited { code } => code,
-                                _ => None,
-                            }),
+                            code: exit_code,
                             signal: None,
                         });
                         if let Err(error) = ferryx_foundation::blocking::run_blocking(move || {
@@ -6759,14 +8456,15 @@ impl DaemonSessionService {
                         .lock()
                         .remove(&cleanup_session_id);
                     cleanup_size_drivers.lock().remove(&cleanup_session_id);
+                    if let Err(error) = exit_recorded.await {
+                        tracing::error!(%error, session_id = %cleanup_session_id, "Recording the pane exit failed");
+                    }
                     cleanup_prune.store(true, std::sync::atomic::Ordering::Release);
                     if let Some(manager) = handover_manager.upgrade() {
                         manager.check_retirement_if_empty(&terminal_service);
                     }
-                    if let Some(done) = lifecycle_done {
-                        done.send_replace(true);
-                        machine_lifecycles.lock().remove(&cleanup_session_id);
-                    }
+                    lifecycle_done.send_replace(true);
+                    machine_lifecycles.lock().remove(&cleanup_session_id);
                 });
 
                 if persisted.is_ok() {
@@ -6782,6 +8480,71 @@ impl DaemonSessionService {
                 }
                 Ok(session_id)
             })();
+            let mut result = result;
+            // The record write holds no spawn, admission or workspace gate.
+            drop(_workspace_gate);
+            drop(catalog_gate);
+            drop(_admission);
+            drop(_spawn_guard);
+            match &result {
+                Err(_) => {
+                    if let Some(session_id) = uncommitted_session.lock().as_deref() {
+                        pane_records.discard(session_id);
+                    }
+                }
+                Ok(session_id) => {
+                    let session_id = session_id.clone();
+                    let saved = pane_records.flush_blocking();
+                    match (&restore, saved) {
+                        (Some(restore), Ok(()))
+                            if pane_records.restore_cancelled(&restore.recovered_from) =>
+                        {
+                            *uncommitted_session.lock() = Some(session_id);
+                            result = Err(SpawnError::Other("PANE_RESTORE_CANCELLED".into()));
+                        }
+                        (Some(_), Err(error)) => {
+                            pane_records.discard(&session_id);
+                            unsaved_restore_flag.store(true, Ordering::Release);
+                            *uncommitted_session.lock() = Some(session_id);
+                            result = Err(SpawnError::Other(format!(
+                                "PANE_RECORD_NOT_SAVED: {error}"
+                            )));
+                        }
+                        (None, Err(error)) => {
+                            tracing::warn!(
+                                %error,
+                                %session_id,
+                                "This pane will not be restored after a crash until it is saved"
+                            );
+                            // Each statement releases the table before clients are told to read it.
+                            let marked = session_metadata.write().get_mut(&session_id).map(|meta| {
+                                meta.continuity_not_saved = true;
+                                meta.workspace_id.clone()
+                            });
+                            if let Some(workspace_id) = marked {
+                                publish_pane_change(&workspace_id, &session_id);
+                            }
+                            let metadata = Arc::clone(&session_metadata);
+                            let publish = publish_pane_change.clone();
+                            let saved_id = session_id.clone();
+                            pane_records.retry_until_saved(session_id, move || {
+                                let cleared = metadata.write().get_mut(&saved_id).map(|meta| {
+                                    meta.continuity_not_saved = false;
+                                    meta.workspace_id.clone()
+                                });
+                                if let Some(workspace_id) = cleared {
+                                    publish(&workspace_id, &saved_id);
+                                }
+                            });
+                        }
+                        // Paired desktops hear `sessionStarted`. A restore announces itself.
+                        (None, Ok(())) if pane_records.awaits_tab(&session_id) => {
+                            announce_pane(&session_id);
+                        }
+                        (_, Ok(())) => {}
+                    }
+                }
+            }
             Ok(result)
         })
         .await
@@ -6793,7 +8556,14 @@ impl DaemonSessionService {
         }
         let uncommitted_to_close = uncommitted.lock().take();
         if let Some(session_id) = uncommitted_to_close {
-            if let Err(error) = self.handle_close(&session_id).await {
+            // A restore that could not be saved must not record a close: the lost pane stays
+            // restorable.
+            if unsaved_restore.load(Ordering::Acquire) {
+                if let Err(error) = self.terminal_service.close_session(&session_id).await {
+                    tracing::warn!(%session_id, %error, "Failed to close an unrecorded restore");
+                }
+                self.release_session_ownership(&session_id);
+            } else if let Err(error) = self.handle_close(&session_id).await {
                 tracing::warn!(%session_id, %error, "Failed to close a spawned session whose journal commit failed");
             }
         }
@@ -6817,17 +8587,102 @@ impl DaemonSessionService {
         Ok(())
     }
 
-    pub async fn handle_close(&self, session_id: &str) -> Result<(), crate::terminal::PtyError> {
-        self.handle_close_for(session_id, crate::terminal::session::ClosePurpose::Pane)
-            .await
+    pub(super) fn owned(&self) -> Arc<Self> {
+        self.this.upgrade().expect("a borrowed service is alive")
     }
 
-    /// [`Self::handle_close`] for `purpose`: a stop of the pane's work also ends its process tree.
-    pub async fn handle_close_for(
+    pub async fn handle_close(&self, session_id: &str) -> Result<(), crate::terminal::PtyError> {
+        self.close_with(session_id, false).await
+    }
+
+    /// The close of a workspace removal. A pane on a session this desktop did not create, or one
+    /// the SSH target's own desktop opened, keeps running there and is only detached here.
+    async fn close_for_workspace_removal(
+        &self,
+        session_id: &str,
+    ) -> Result<(), crate::terminal::PtyError> {
+        let this = self.owned();
+        let session_id = session_id.to_string();
+        ferryx_foundation::task::spawn(async move {
+            this.close_pane(
+                &session_id,
+                crate::terminal::session::ClosePurpose::Pane,
+                false,
+                true,
+            )
+            .await
+        })
+        .await
+        .map_err(|error| crate::terminal::PtyError::Other(error.to_string()))?
+    }
+
+    /// A user close: also ends a pane on an SSH target's daemon with `removePanes`. The layouts
+    /// of this daemon are the caller's to update, with [`Self::remove_panes_of`].
+    pub async fn close_with(
+        &self,
+        session_id: &str,
+        remove_panes: bool,
+    ) -> Result<(), crate::terminal::PtyError> {
+        self.close_for(
+            session_id,
+            crate::terminal::session::ClosePurpose::Pane,
+            remove_panes,
+        )
+        .await
+    }
+
+    /// [`Self::close_with`] for `purpose`: a stop of the pane's work also ends its process tree.
+    pub async fn close_for(
         &self,
         session_id: &str,
         purpose: crate::terminal::session::ClosePurpose,
+        remove_panes: bool,
     ) -> Result<(), crate::terminal::PtyError> {
+        let this = self.owned();
+        let session_id = session_id.to_string();
+        ferryx_foundation::task::spawn(async move {
+            this.close_pane(&session_id, purpose, remove_panes, false)
+                .await
+        })
+        .await
+        .map_err(|error| crate::terminal::PtyError::Other(error.to_string()))?
+    }
+
+    async fn close_pane(
+        &self,
+        session_id: &str,
+        purpose: crate::terminal::session::ClosePurpose,
+        remove_panes: bool,
+        removing_project: bool,
+    ) -> Result<(), crate::terminal::PtyError> {
+        // A pending SSH leaf has neither a pane record nor a paired proxy here.
+        if let Some(closed) = self.close_pending_pane(session_id).await {
+            return closed.map_err(|code| {
+                crate::terminal::PtyError::Other(format!("REMOTE_CLOSE_FAILED: {code}"))
+            });
+        }
+        let _moving = if crate::terminal::paired_runtime::Runtime::owns(session_id) {
+            Some(self.lock_ssh_pane(session_id).await)
+        } else {
+            None
+        };
+        let current = self.close_pane_id(session_id).await;
+        let session_id = current.as_str();
+        self.end_survivor(session_id)
+            .await
+            .map_err(crate::terminal::PtyError::Other)?;
+        if remove_panes && crate::terminal::paired_runtime::Runtime::owns(session_id) {
+            return self.close_with_intent(session_id).await.map_err(|code| {
+                crate::terminal::PtyError::Other(format!("REMOTE_CLOSE_FAILED: {code}"))
+            });
+        }
+        let ticket = self
+            .pane_records
+            .begin(session_id, PaneState::Closing)
+            .await
+            .map_err(|error| {
+                crate::terminal::PtyError::Other(format!("PANE_CLOSE_NOT_SAVED: {error}"))
+            })?;
         let remote = self.terminal_service.remote().contains(session_id);
         // A pane on an SSH target's own daemon is a paired proxy. Closing it must end the PTY
         // on the target too, whatever asked for the close (pane close, Remove Project, split
@@ -6841,7 +8696,10 @@ impl DaemonSessionService {
             .close_session_for(session_id, purpose)
             .await;
         let target_closed = match descriptor {
-            Some(descriptor) => self.close_paired_ssh_target(session_id, descriptor).await,
+            Some(descriptor) => {
+                self.close_paired_ssh_target(session_id, descriptor, remove_panes, removing_project)
+                    .await
+            }
             // No descriptor: nothing on a target to stop, so a durable record has nothing to keep.
             None => {
                 self.forget_paired_ssh_pane(session_id).await;
@@ -6853,8 +8711,10 @@ impl DaemonSessionService {
         // (host unreachable or target already gone), so its ownership must be released too.
         // A paired SSH pane is forgotten the same way.
         if closed.is_err() && !remote && !paired_ssh {
+            self.pane_records.settle(ticket, true).await;
             return closed;
         }
+        self.pane_records.settle(ticket, false).await;
         self.release_session_ownership(session_id);
         self.session_removed(session_id);
         self.agent_states.remove(session_id);
@@ -6904,6 +8764,21 @@ impl DaemonSessionService {
             .then_some(descriptor)
     }
 
+    /// Fails on an unreadable mark file, so that nothing is ended on a guess.
+    async fn is_adopted_ssh_pane(
+        &self,
+        session_id: &str,
+    ) -> Result<bool, crate::terminal::PtyError> {
+        let (adopted, pane) = (self.adopted_ssh_panes_path(), session_id.to_owned());
+        ferryx_foundation::blocking::run_blocking(move || {
+            super::paired_ssh_panes::load(&adopted)
+                .map(|panes| panes.contains_key(&pane))
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+        })
+        .await
+        .map_err(|error| crate::terminal::PtyError::Other(error.message))
+    }
+
     /// Ends the target PTY behind a paired SSH pane, then drops the pane's stored descriptor and
     /// its durable project record. Both stay while the target has not confirmed the stop, so a
     /// later Remove Project or pane close (after a restart too) retries it instead of orphaning
@@ -6912,33 +8787,64 @@ impl DaemonSessionService {
         &self,
         session_id: &str,
         descriptor: crate::terminal::paired_daemon::Descriptor,
+        remove_panes: bool,
+        removing_project: bool,
     ) -> Result<(), crate::terminal::PtyError> {
+        if removing_project && self.is_adopted_ssh_pane(session_id).await? {
+            // Not this desktop's process: no close is sent, whoever holds control of it.
+            self.terminal_service.paired().remove_descriptor(session_id);
+            self.forget_paired_ssh_pane(session_id).await;
+            return Ok(());
+        }
         let service = self.paired_hosts.lock().clone().ok_or_else(|| {
             crate::terminal::PtyError::Other("MACHINE_SERVICE_UNAVAILABLE".into())
         })?;
-        crate::ssh::daemon_route::close_session(
+        let closed = crate::ssh::daemon_route::close_session(
             &service,
             &descriptor.host_id,
             descriptor.generation,
             &descriptor.target,
+            remove_panes,
         )
-        .await
-        .map_err(|error| {
-            crate::terminal::PtyError::Other(format!(
-                "REMOTE_CLOSE_FAILED: {} (host {}, session {})",
-                error.code, descriptor.host_id, descriptor.target.session_id
-            ))
-        })?;
+        .await;
+        if let Err(error) = closed {
+            // The target's own session is refused, not lost: it stays reachable over there.
+            if !(removing_project && error.code == "SESSION_STILL_RUNNING") {
+                return Err(crate::terminal::PtyError::Other(format!(
+                    "REMOTE_CLOSE_FAILED: {} (host {}, session {})",
+                    error.code, descriptor.host_id, descriptor.target.session_id
+                )));
+            }
+        }
         self.terminal_service.paired().remove_descriptor(session_id);
         self.forget_paired_ssh_pane(session_id).await;
         Ok(())
     }
 
-    pub(super) async fn handle_hibernate(
+    pub async fn handle_hibernate(
         &self,
         session_id: &str,
     ) -> Result<(), crate::terminal::PtyError> {
-        self.terminal_service.hibernate_session(session_id).await?;
+        let this = self.owned();
+        let session_id = session_id.to_string();
+        ferryx_foundation::task::spawn(async move { this.hibernate_pane(&session_id).await })
+            .await
+            .map_err(|error| crate::terminal::PtyError::Other(error.to_string()))?
+    }
+
+    async fn hibernate_pane(&self, session_id: &str) -> Result<(), crate::terminal::PtyError> {
+        let ticket = self
+            .pane_records
+            .begin(session_id, PaneState::Hibernated)
+            .await
+            .map_err(|error| {
+                crate::terminal::PtyError::Other(format!("PANE_HIBERNATE_NOT_SAVED: {error}"))
+            })?;
+        if let Err(error) = self.terminal_service.hibernate_session(session_id).await {
+            // The record decides between its old state and an exit seen meanwhile.
+            self.pane_records.settle(ticket, true).await;
+            return Err(error);
+        }
         self.release_session_ownership(session_id);
         self.unwatch_agent_session(session_id);
         self.agent_states.remove(session_id);
@@ -7192,6 +9098,7 @@ impl DaemonSessionService {
                 launch_profile: None,
                 pane_name: None,
                 lineage: None,
+                continuity_not_saved: false,
                 spawned_agent: None,
                 client_request_id: uuid::Uuid::new_v4().to_string(),
                 machine_session: None,
@@ -7217,6 +9124,26 @@ impl DaemonSessionService {
         self.handle_close(session_id).await
     }
 
+    /// Every close a paired desktop sends here waits for the test's answer.
+    #[cfg(feature = "test-support")]
+    pub fn hold_machine_closes_for_test(&self) -> tokio::sync::mpsc::UnboundedReceiver<HeldClose> {
+        let (hook, held) = tokio::sync::mpsc::unbounded_channel();
+        *self.machine_close_hook.lock() = Some(hook);
+        held
+    }
+
+    /// Leaves `request` as an owner that began it and crashed before recording its outcome does.
+    #[cfg(feature = "test-support")]
+    pub fn leave_outcome_unknown_for_test(&self, device: &str, request: &str) {
+        let journal = &self.workspace_service.journal;
+        journal
+            .begin(device, request, "closeSession", "lost", "lost")
+            .expect("journal begin");
+        journal
+            .mark_unknown(device, request)
+            .expect("journal unknown");
+    }
+
     /// What a daemon restart leaves of a pane: its durable records, but no in-memory one.
     #[cfg(feature = "test-support")]
     pub fn forget_in_memory_ownership_for_test(&self, id: &str) {
@@ -7224,8 +9151,70 @@ impl DaemonSessionService {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn mark_ssh_pane_adopted_for_test(&self, id: &str, workspace_id: &str) {
+        super::paired_ssh_panes::insert(&self.adopted_ssh_panes_path(), id, workspace_id)
+            .expect("mark the SSH pane");
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn adopted_ssh_panes_for_test(&self) -> std::collections::BTreeMap<String, String> {
+        super::paired_ssh_panes::load(&self.adopted_ssh_panes_path()).expect("adopted SSH panes")
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn durable_ssh_panes_for_test(&self) -> std::collections::BTreeMap<String, String> {
         super::paired_ssh_panes::load(&self.paired_ssh_panes_path()).expect("durable SSH panes")
+    }
+
+    /// The row this daemon's session list and describe give a pane without a process.
+    #[cfg(feature = "test-support")]
+    pub fn processless_details_for_test(
+        &self,
+        id: &str,
+    ) -> Option<crate::daemon::protocol::DaemonResponse> {
+        self.processless_ids()
+            .iter()
+            .any(|listed| listed == id)
+            .then(|| self.describe_processless(id, 0))?
+    }
+
+    /// The host announced that its sessions changed, as its watcher reports it.
+    #[cfg(feature = "test-support")]
+    pub fn announce_ssh_host_change_for_test(&self, host_id: &str) {
+        self.held_ssh_lists.forget(host_id);
+    }
+
+    /// The status request of an SSH pane whose attach was refused with `refusal`.
+    #[cfg(feature = "test-support")]
+    pub async fn restored_ssh_pane_status_for_test(
+        &self,
+        session_id: &str,
+        refusal: &str,
+    ) -> Option<crate::terminal::paired_runtime::PairedSessionStatus> {
+        let outcome = crate::terminal::paired_runtime::PairedRecoveryOutcome {
+            backend_session_id: session_id.to_owned(),
+            daemon_epoch: self.epoch.to_string(),
+            incarnation: String::new(),
+            generation: None,
+            state: "blocked".into(),
+            blocked_reason: Some(refusal.to_owned()),
+            holder: None,
+            takeover: false,
+            taken_generation: None,
+            exit_code: None,
+        };
+        self.restored_ssh_pane_status(session_id, Some(&outcome))
+            .await
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn ssh_store_path_for_test(&self) -> PathBuf {
+        self.ssh_store_path.clone()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn durable_ssh_aliases_for_test(&self) -> std::collections::BTreeMap<String, String> {
+        super::paired_ssh_panes::load(&self.paired_ssh_aliases_path()).expect("durable SSH aliases")
     }
 
     #[cfg(feature = "test-support")]
@@ -7249,7 +9238,7 @@ impl DaemonSessionService {
         self.spawn_idempotency_cache.lock().len()
     }
 
-    #[cfg(all(feature = "test-support", unix))]
+    #[cfg(feature = "test-support")]
     pub fn provider_claim_len_for_test(&self) -> usize {
         self.provider_session_claims.lock().len()
     }
@@ -7280,6 +9269,7 @@ impl DaemonSessionService {
                 launch_profile: None,
                 pane_name: None,
                 lineage: None,
+                continuity_not_saved: false,
                 spawned_agent: None,
                 client_request_id: client_request_id.to_string(),
                 machine_session: None,
@@ -7350,6 +9340,7 @@ impl DaemonSessionService {
                     generation: Some(details.generation.to_string()),
                     stream_attachments: None,
                     target_epoch: None,
+                    continuity: self.pane_continuity_of(session_id),
                 },
             };
         }
@@ -7404,6 +9395,7 @@ impl DaemonSessionService {
                         generation: generation.map(|g| g.0.to_string()),
                         stream_attachments: None,
                         target_epoch: Some(descriptor.target.daemon_epoch.0.to_string()),
+                        continuity: None,
                     },
                 };
             }
@@ -7540,6 +9532,7 @@ impl DaemonSessionService {
                 generation: None,
                 stream_attachments: None,
                 target_epoch: None,
+                continuity: self.pane_continuity_of(session_id),
             },
         }
     }
@@ -7619,6 +9612,7 @@ fn keeper_describe_ok(
             generation: Some(status.epoch.to_string()),
             stream_attachments: None,
             target_epoch: None,
+            continuity: service.pane_continuity_of(session_id),
         },
     }
 }

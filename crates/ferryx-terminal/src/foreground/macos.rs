@@ -11,6 +11,9 @@ const KINFO_PROC_SIZE: usize = 648;
 /// `kp_proc.p_starttime` (`struct timeval`: 64-bit seconds, then 32-bit microseconds), the
 /// first member of `kp_proc`'s leading union.
 const P_STARTTIME: usize = 0;
+/// `kp_proc.p_stat`, one byte, and its value for a process nobody has reaped yet.
+const P_STAT: usize = 36;
+const SZOMB: u8 = 5;
 /// `kp_proc.p_pid`.
 const P_PID: usize = 40;
 /// `kp_proc.p_comm`, `MAXCOMLEN + 1` bytes.
@@ -129,6 +132,7 @@ fn process(record: &[u8]) -> Process {
         started: seconds
             .zip(micros)
             .map(|(seconds, micros)| seconds * 1_000_000 + micros),
+        exited: record[P_STAT] == SZOMB,
         command: std::sync::OnceLock::new(),
     }
 }

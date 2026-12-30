@@ -838,6 +838,7 @@ fn session_meta_table_indexes_sessions_by_request() {
         created_at_unix_ms: None,
         lineage: None,
         spawned_agent: None,
+        continuity_not_saved: false,
         machine_session: None,
         client_request_id: request.into(),
         workspace_id: "ws".into(),

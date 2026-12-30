@@ -1,5 +1,6 @@
 // allow: SIZE_OK — Daemon wire protocol framing, request/response models, and stream encoding
 use crate::remote::auth::{DeviceInfo, DevicePermission};
+use crate::remote::machine_protocol::Completeness;
 use crate::remote::protocol::RemoteActiveDesktopSelection;
 use crate::remote::state::{RemoteGatewayConfig, RemoteNetworkMode};
 use crate::session::PersistedWorkspaceSession;
@@ -48,6 +49,17 @@ pub use ferryx_foundation::agent_session::{
 
 /// Advertised only while this daemon owns the in-process keyferryx writer lock.
 pub const VAULT_BROKER_CAPABILITY: &str = crate::vault::VAULT_BROKER_CAPABILITY;
+
+fn unstated_completeness() -> Completeness {
+    Completeness::Partial
+}
+
+/// The sessions a daemon could describe, and whether these are all it holds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionSummaries {
+    pub completeness: Completeness,
+    pub sessions: Vec<SessionSummaryEntry>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -205,6 +217,13 @@ pub struct DaemonSessionDetails {
     /// The serving daemon's own epoch is a different value and changes when it is replaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_epoch: Option<String>,
+    /// See [`PaneContinuity`]. Absent from older daemons.
+    #[serde(
+        default,
+        deserialize_with = "ferryx_daemon_protocol::protocol::deserialize_lenient_continuity",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub continuity: Option<PaneContinuity>,
 }
 
 pub struct DaemonSessionDetailsParams {
@@ -282,6 +301,7 @@ impl DaemonSessionDetails {
             generation: None,
             stream_attachments: None,
             target_epoch: None,
+            continuity: None,
         }
     }
 }
@@ -873,6 +893,14 @@ pub enum DaemonRequest {
         worktree_key: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after_revision: Option<u64>,
+        /// Leaf ids of the polling client's document that still wait for a pane. The poll is
+        /// answered at once when the stored document no longer shows one of them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending_leaves: Vec<String>,
+        /// Asks for an error instead of the copy kept for an unreachable SSH target. Only a read
+        /// without `after_revision` honours it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        must_be_current: bool,
     },
     #[serde(rename_all = "camelCase")]
     LayoutPut {
@@ -881,6 +909,23 @@ pub enum DaemonRequest {
         worktree_key: Option<String>,
         base_revision: u64,
         tabs: Vec<crate::remote::machine_protocol::SharedTab>,
+    },
+    /// Reads one workspace's view document (worktree order and pane marks), parking while its
+    /// revision is `after_revision` (long-poll).
+    #[serde(rename_all = "camelCase")]
+    WorkspaceViewGet {
+        workspace_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_revision: Option<u64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    WorkspaceViewPut {
+        workspace_id: String,
+        base_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_order: Option<Vec<String>>,
+        #[serde(default)]
+        read: Vec<crate::remote::machine_protocol::PaneMarkRead>,
     },
     #[serde(rename_all = "camelCase")]
     CreateWorktree {
@@ -975,6 +1020,10 @@ pub enum DaemonRequest {
         /// so an older daemon, which ignores the field, reads the same request.
         #[serde(default, skip_serializing_if = "ClosePurpose::is_pane")]
         purpose: ClosePurpose,
+        /// The user closed the session: once it is closed, remove every layout leaf that shows
+        /// it. A close without it ends the session and leaves the layouts to the client.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remove_panes: bool,
     },
     #[serde(rename_all = "camelCase")]
     Hibernate {
@@ -990,6 +1039,11 @@ pub enum DaemonRequest {
     },
     #[serde(rename_all = "camelCase")]
     RetryRemoteSession {
+        session_id: String,
+    },
+    /// Restores a `failed` or `interrupted` pane. Repeating it is harmless.
+    #[serde(rename_all = "camelCase")]
+    RetryPaneRestore {
         session_id: String,
     },
     #[serde(rename_all = "camelCase")]
@@ -1384,8 +1438,13 @@ pub enum DaemonRequest {
     PairedHostPlatformList,
     /// Gated by `pairedHostRouteV1`; an older daemon never receives it.
     PairedHostRouteList,
+    #[serde(rename_all = "camelCase")]
     PairedTerminalReattach {
         descriptor: crate::terminal::paired_daemon::Descriptor,
+        /// The `ssh:` project the pane is shown in, to be recorded as one of its panes. Absent
+        /// from an older client and for any other pane; an older daemon ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<String>,
     },
     PairedTerminalDetach {
         session_id: String,
@@ -1395,6 +1454,10 @@ pub enum DaemonRequest {
         backend_session_id: String,
         daemon_epoch: String,
         incarnation: String,
+        /// The user asked to take the pane from the device that controls it. Good for the one
+        /// attach this retry starts; an older daemon ignores it and retries as usual.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        takeover: bool,
     },
     PairedRecoveryOutcome {
         backend_session_id: String,
@@ -2332,6 +2395,15 @@ pub enum DaemonResponse {
         layout: crate::remote::machine_protocol::SharedLayout,
     },
     #[serde(rename_all = "camelCase")]
+    WorkspaceViewOk {
+        view: crate::remote::machine_protocol::WorkspaceView,
+    },
+    /// The caller's base revision was stale; `view` is the stored document to rebase onto.
+    #[serde(rename_all = "camelCase")]
+    WorkspaceViewConflict {
+        view: crate::remote::machine_protocol::WorkspaceView,
+    },
+    #[serde(rename_all = "camelCase")]
     CreateWorktreeOk {
         worktree: crate::worktree::Worktree,
     },
@@ -2404,6 +2476,7 @@ pub enum DaemonResponse {
         failure: crate::terminal::remote::RemoteFailure,
     },
     RetryRemoteSessionOk,
+    RetryPaneRestoreOk,
     #[cfg(feature = "local-split-qa")]
     #[serde(rename_all = "camelCase")]
     QaPairedOwnerAuditOk {
@@ -2485,6 +2558,10 @@ pub enum DaemonResponse {
     #[serde(rename_all = "camelCase")]
     ListSessionSummariesOk {
         epoch: u64,
+        /// `Partial` when a session the daemon still routes could not be described and is left
+        /// out. An older daemon leaves them out without saying so, so its silence is `Partial`.
+        #[serde(default = "unstated_completeness")]
+        completeness: Completeness,
         sessions: Vec<SessionSummaryEntry>,
     },
     #[serde(rename_all = "camelCase")]
@@ -3381,6 +3458,7 @@ mod tests {
                 daemon_epoch: Some("7".into()),
                 incarnation: Some("inc-1".into()),
                 target_epoch: Some("41".into()),
+                continuity: None,
             },
             SessionSummaryEntry {
                 session_id: "legacy".into(),
@@ -3389,10 +3467,12 @@ mod tests {
                 daemon_epoch: None,
                 incarnation: None,
                 target_epoch: None,
+                continuity: None,
             },
         ];
         let response = serde_json::to_string(&DaemonResponse::ListSessionSummariesOk {
             epoch: 9,
+            completeness: Completeness::Complete,
             sessions: sessions.clone(),
         })
         .unwrap();
@@ -3401,13 +3481,26 @@ mod tests {
         match serde_json::from_str::<DaemonResponse>(&response).unwrap() {
             DaemonResponse::ListSessionSummariesOk {
                 epoch,
+                completeness,
                 sessions: decoded,
             } => {
                 assert_eq!(epoch, 9);
+                assert_eq!(completeness, Completeness::Complete);
                 assert_eq!(decoded, sessions);
             }
             other => panic!("unexpected response: {other:?}"),
         }
+        // An older daemon does not say whether it left a session out.
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(
+                r#"{"type":"listSessionSummariesOk","epoch":9,"sessions":[]}"#
+            )
+            .unwrap(),
+            DaemonResponse::ListSessionSummariesOk {
+                completeness: Completeness::Partial,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -4583,17 +4676,35 @@ mod tests {
             backend_session_id: "daemon-session:host/session".into(),
             daemon_epoch: "10".into(),
             incarnation: "actor-incarnation".into(),
+            takeover: false,
         };
         let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            json.get("takeover"),
+            None,
+            "an ordinary retry stays byte-identical for older daemons"
+        );
         assert_eq!(json["type"], "retryPairedSession");
         assert_eq!(json["backendSessionId"], "daemon-session:host/session");
         assert_eq!(json["daemonEpoch"], "10");
         assert_eq!(json["incarnation"], "actor-incarnation");
         let decoded: DaemonRequest = serde_json::from_value(json).unwrap();
         assert!(
-            matches!(decoded, DaemonRequest::RetryPairedSession { backend_session_id, daemon_epoch, incarnation }
+            matches!(decoded, DaemonRequest::RetryPairedSession { backend_session_id, daemon_epoch, incarnation, takeover: false }
             if backend_session_id == "daemon-session:host/session" && daemon_epoch == "10" && incarnation == "actor-incarnation")
         );
+        let takeover: DaemonRequest = serde_json::from_value(serde_json::json!({
+            "type": "retryPairedSession",
+            "backendSessionId": "daemon-session:host/session",
+            "daemonEpoch": "10",
+            "incarnation": "actor-incarnation",
+            "takeover": true
+        }))
+        .unwrap();
+        assert!(matches!(
+            takeover,
+            DaemonRequest::RetryPairedSession { takeover: true, .. }
+        ));
 
         let response = DaemonResponse::RetryPairedSessionResult {
             admitted: false,
@@ -5708,6 +5819,7 @@ mod tests {
                 generation: None,
                 stream_attachments: None,
                 target_epoch: None,
+                continuity: None,
             },
         };
         let desc_resp_json = serde_json::to_string(&desc_resp).expect("serialize describe resp");

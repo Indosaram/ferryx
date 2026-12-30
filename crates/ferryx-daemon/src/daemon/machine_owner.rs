@@ -55,7 +55,7 @@ impl DaemonSessionService {
         }
     }
 
-    pub(crate) async fn machine_detail_routed(
+    pub async fn machine_detail_routed(
         self: &Arc<Self>,
         id: &str,
         epoch: Epoch,
@@ -63,11 +63,24 @@ impl DaemonSessionService {
         if let Some(peer) = self.session_router.find_legacy_peer_for_session(id) {
             return Self::legacy_peer_machine_detail(&peer, id).await;
         }
+        if self.replaced_session(id).is_some() {
+            return Err("SESSION_NOT_FOUND".into());
+        }
         let service = self.clone();
         let id = id.to_owned();
-        ferryx_foundation::blocking::run_blocking(move || Ok(service.machine_detail(&id, epoch)))
-            .await
-            .map_err(machine_service_join_failed)?
+        ferryx_foundation::blocking::run_blocking(move || {
+            if let Ok(catalog) = service.workspace_service.catalog() {
+                if let Some(session) = service.processless_session(&id, epoch, &catalog) {
+                    return Ok(Ok(SessionDetail::Running { session }));
+                }
+            }
+            Ok(service
+                .machine_detail(&id, epoch)
+                .and_then(|detail| service.judged_exit(detail))
+                .map(|detail| service.tell_may_return(detail)))
+        })
+        .await
+        .map_err(machine_service_join_failed)?
     }
 
     /// Routed lookup restricted to machine-journal-owned sessions on this daemon (no
@@ -239,6 +252,7 @@ impl DaemonSessionService {
             let meta = crate::daemon::session_service::StoredSessionMeta {
                 created_at_unix_ms: None,
                 lineage: None,
+                continuity_not_saved: false,
                 spawned_agent: None,
                 client_request_id: format!("adopted:{session_id}"),
                 machine_session: None,
@@ -284,7 +298,12 @@ impl DaemonSessionService {
                         .find_legacy_peer_for_session(&session.target.session_id)
                         .is_none()
                     {
-                        match service.machine_detail(&session.target.session_id, epoch)? {
+                        let detail = service.machine_detail(&session.target.session_id, epoch)?;
+                        // Not an end yet; a pane recovery has taken over is listed below.
+                        let Ok(detail) = service.judged_exit(detail) else {
+                            continue;
+                        };
+                        match detail {
                             SessionDetail::Running { session: current }
                             | SessionDetail::Exited {
                                 session: current, ..
@@ -324,10 +343,24 @@ impl DaemonSessionService {
                                 Err(_) => {}
                             }
                         }
+                        for session_id in service.processless_ids() {
+                            if let Some(row) =
+                                service.processless_session(&session_id, epoch, &catalog)
+                            {
+                                sessions.retain(|s| s.target.session_id != session_id);
+                                sessions.push(row);
+                            }
+                        }
                     }
                     Err(_) => {
                         completeness = Completeness::Partial;
                     }
+                }
+
+                // Until the earlier panes have been looked at, an absent pane proves nothing. Nor
+                // does one that ends while this daemon stops.
+                if service.recovery_unplanned() || service.pane_records.is_stopping() {
+                    completeness = Completeness::Partial;
                 }
 
                 sessions.retain(|session| service.shown_to_people(&session.target.session_id));

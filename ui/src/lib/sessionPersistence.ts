@@ -1,3 +1,5 @@
+import { OWNER_ENDED_REASON } from "./paneContinuity";
+import { LAST_SESSION_ASKED, TERMINAL_UNCONFIRMED } from "./recoveryReasonCopy";
 import { hasValidProjectTarget } from "./projectIdentity";
 import { isHubPane } from "./rolePanes";
 import { localSplitIntent } from "./localSplitLifecycle";
@@ -85,7 +87,7 @@ export function sessionPersistenceKey(sessions: Record<string, TerminalSession>)
   return Object.entries(sessions)
     .map(
       ([id, session]) =>
-        `${id}:${session.backendSessionId ?? ""}:${session.lastBackendSessionId ?? ""}:${session.daemonEpoch ?? ""}:${session.incarnation ?? ""}:${getSessionProcessState(session)}:${session.lifecycle}:${session.agentType ?? ""}:${session.providerSession?.key ?? ""}:${session.providerSession?.id ?? ""}:${session.providerSession?.launcher ?? ""}:${session.providerSession?.transcriptPath ?? ""}:${JSON.stringify(localSplitIntent(session) ?? null)}:${JSON.stringify(session.attachTuple ?? null)}`,
+        `${id}:${session.recoveryState?.phase === "startFailed" ? session.recoveryState.reason : ""}:${session.backendSessionId ?? ""}:${session.lastBackendSessionId ?? ""}:${session.daemonEpoch ?? ""}:${session.incarnation ?? ""}:${getSessionProcessState(session)}:${session.lifecycle}:${session.agentType ?? ""}:${session.providerSession?.key ?? ""}:${session.providerSession?.id ?? ""}:${session.providerSession?.launcher ?? ""}:${session.providerSession?.transcriptPath ?? ""}:${session.ownerSessionId ?? ""}:${JSON.stringify(localSplitIntent(session) ?? null)}:${JSON.stringify(session.attachTuple ?? null)}`,
     )
     .join(",");
 }
@@ -472,6 +474,9 @@ export function serializeWorkspaceState(
       agentType,
       agentSessionId: sess.agentSessionId ?? null,
       providerSession: sess.providerSession ?? null,
+      ...(sess.ownerSessionId ? { ownerSessionId: sess.ownerSessionId } : {}),
+      ...(sess.recoveryState?.phase === "startFailed" ? { startFailure: sess.recoveryState.reason } : {}),
+      ...(sess.continuity?.reason === OWNER_ENDED_REASON ? { continuity: sess.continuity } : {}),
       recentScrollback: getSessionRecentScrollback(id),
       createdAt,
       incarnation: sess.incarnation ?? null,
@@ -559,6 +564,7 @@ export type LiveSessionInventoryItem =
       running?: boolean;
       affirmativeExit?: boolean;
       recoveryAuthority?: RecoveryAuthorityEvidence | null;
+      continuity?: import("./types").PaneContinuity | null;
     };
 
 export type LiveSessionInventory =
@@ -601,7 +607,7 @@ export function deserializeWorkspaceState(
   const fallbackProfileId = browserSettings.defaultProfileId;
 
   let globalLiveEpoch: string | null = null;
-  const liveSessionMap = new Map<string, { daemonEpoch: string | null; running: boolean; incarnation?: string | null; recoveryAuthority?: RecoveryAuthorityEvidence | null }>();
+  const liveSessionMap = new Map<string, { daemonEpoch: string | null; running: boolean; incarnation?: string | null; recoveryAuthority?: RecoveryAuthorityEvidence | null; continuity?: import("./types").PaneContinuity | null }>();
   const hasLiveSessionQuery = liveBackendSessionIds !== null && liveBackendSessionIds !== undefined;
   let isAuthoritative = hasLiveSessionQuery;
   if (typeof liveBackendSessionIds === "object" && liveBackendSessionIds !== null) {
@@ -661,6 +667,7 @@ export function deserializeWorkspaceState(
             running: isRunning,
             incarnation: item.incarnation ?? null,
             recoveryAuthority: item.recoveryAuthority ?? null,
+            continuity: item.continuity ?? null,
           });
         }
       }
@@ -679,6 +686,7 @@ export function deserializeWorkspaceState(
             running: isRunning,
             incarnation: item.incarnation ?? null,
             recoveryAuthority: item.recoveryAuthority ?? null,
+            continuity: item.continuity ?? null,
           });
         }
       }
@@ -696,10 +704,31 @@ export function deserializeWorkspaceState(
     locked: wt.isLocked ? "locked" : null,
     prunable: null,
   }));
+  // A pane can outlive its worktree's row. Its row comes back with it, and the next complete listing
+  // decides with the owner whether it stays.
+  const listedPaths = new Set(worktrees.map((wt) => wt.path));
+  if (listedPaths.size > 0) {
+    const panePaths = new Set(Object.values(ws.terminalSessions ?? {}).map((session) => session.worktreePath));
+    for (const path of Object.keys(ws.worktreeLayouts ?? {})) {
+      if (listedPaths.has(path) || !panePaths.has(path)) continue;
+      worktrees.push({ ...(worktrees[0].workspaceId ? { workspaceId } : {}), path, head: "", branch: null,
+        bare: false, detached: false, locked: null, prunable: null });
+    }
+  }
   const knownWorktreePaths = new Set(worktrees.map((wt) => wt.path));
 
   const sessions: Record<string, TerminalSession> = {};
-  for (const [mapKey, sess] of Object.entries(ws.terminalSessions || {})) {
+  for (const [mapKey, persisted] of Object.entries(ws.terminalSessions || {})) {
+    // A saved local pane whose session the daemon replaced restores as the current one.
+    const savedId = persisted.backendSessionId;
+    const replaced = ws.target?.kind !== "ssh" && ws.target?.kind !== "pairedDaemon" && !workspaceId.startsWith("ssh:") &&
+      savedId && !liveSessionMap.has(savedId)
+      ? [...liveSessionMap].find(([, row]) => row.continuity?.recoveredFrom === savedId)
+      : undefined;
+    const sess = replaced
+      ? { ...persisted, backendSessionId: replaced[0], daemonEpoch: replaced[1].daemonEpoch,
+          incarnation: replaced[1].incarnation ?? null, lastOutputSequence: null }
+      : persisted;
     const localSessionId = sess.localSessionId || mapKey || sess.sessionId || "";
     if (!localSessionId) continue;
     // A pane the supervisor's hub launched, saved by a build that adopted it, is not restored: its
@@ -927,6 +956,10 @@ export function deserializeWorkspaceState(
       agentType: migratedAgentType,
       agentSessionId,
       providerSession: restoredProviderSession,
+      ...(isPairedSession && sess.ownerSessionId ? { ownerSessionId: sess.ownerSessionId } : {}),
+      ...(!isSshSession && !isPairedSession && persistedBackendSessionId && liveSessionMap.get(persistedBackendSessionId)?.continuity
+        ? { continuity: liveSessionMap.get(persistedBackendSessionId)!.continuity }
+        : sess.continuity ? { continuity: sess.continuity } : {}),
       reconnectLifecycle: isBlockedConflict ? "failed" : "idle",
       reconnectError: isBlockedConflict
         ? {
@@ -938,6 +971,18 @@ export function deserializeWorkspaceState(
       reconnectRequestId: null,
       ...(isRemoteGone
         ? {}
+        : isSshSession && !persistedBackendSessionId && sess.continuity?.reason === OWNER_ENDED_REASON
+        ? { lifecycle: "exited" as const, remoteConnectionState: "expired" as const }
+        : isSshSession && !persistedBackendSessionId && realPublicationBackendId(sess.lastBackendSessionId)
+        // The pane had this terminal; what became of it is asked before anything is said.
+        ? { lifecycle: "exited" as const, recoveryState: { phase: "recovering" as const, reason: LAST_SESSION_ASKED } }
+        : isSshSession && !persistedBackendSessionId
+        // No id was saved, but a terminal may run whose start was not saved in time.
+        ? {
+            lifecycle: "exited" as const,
+            remoteConnectionState: "disconnected" as const,
+            recoveryState: { phase: "startFailed" as const, reason: sess.startFailure ?? TERMINAL_UNCONFIRMED },
+          }
         : isSshSession || isPairedSession
         ? { remoteConnectionState: persistedBackendSessionId ? "reconnecting" : "legacyLost" }
         : isBlockedConflict

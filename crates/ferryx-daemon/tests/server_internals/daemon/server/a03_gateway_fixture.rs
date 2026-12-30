@@ -131,6 +131,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::paired_host::file_write::PAIRED_FILE_WRITE_PROXY_CAPABILITY);
     capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_LIST_PROXY_CAPABILITY);
     capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_MKDIR_PROXY_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::WORKSPACE_VIEW_CAPABILITY);
     // Mirrors the daemon's GetCapabilities surface: handover advertises ownership transfer.
     #[cfg(unix)]
     capabilities.push("sessionOwnershipTransferV1");
@@ -201,6 +202,8 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);
     #[cfg(feature = "remote-desktop")]
     capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_MIC_CAPABILITY);
+    #[cfg(feature = "remote-desktop")]
+    capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_AGENT_CAPABILITY);
     // Mirrors GetCapabilities: vaultBrokerV1 is present when the broker holds its writer lock
     // (enabled via FERRYX_VAULT_HOME in tests) and absent when disabled or stopped.
     if server.vault.is_ready() {
@@ -220,6 +223,9 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::daemon::protocol::LOCAL_SPLIT_LIFECYCLE_CAPABILITY);
     capabilities.push(crate::daemon::protocol::CLOSE_WORKSPACE_SESSIONS_CAPABILITY);
     capabilities.push(crate::daemon::control::CONTROL_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::PANE_CONTINUITY_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::PAIRED_CLOSE_INTENT_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::LAYOUT_CURRENT_READ_CAPABILITY);
     capabilities
 }
 
@@ -327,11 +333,11 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
         ensure!(value["accessScope"] == serde_json::to_value(expected)?, "capability scope mismatch");
         let machine_terminal_ready = server.remote_state.machine_services.as_ref().is_some_and(|services| services.workspaces.catalog().is_ok() && services.workspaces.journal.session_revision().is_ok());
         let expected_capabilities = if machine {
-            let mut capabilities = vec!["directoryBrowseV1", "machineWorkspaceV1", "managedWorktreesV1", "worktreeRetireV1", "agentStateResetV1", "sshWorktreeDeleteV1", "pairedPasteUploadV1", "pairedPasteUploadV2", "pairedFileReadV1", "pairedFileWriteV1", "vaultSyncV1", "vaultCausalV1", "remoteApprovalV1", "pairedFileListV1", "pairedFileMkdirV1", "layoutSyncV1"];
+            let mut capabilities = vec!["directoryBrowseV1", "machineWorkspaceV1", "managedWorktreesV1", "worktreeRetireV1", "agentStateResetV1", "sshWorktreeDeleteV1", "pairedPasteUploadV1", "pairedPasteUploadV2", "pairedFileReadV1", "pairedFileWriteV1", "vaultSyncV1", "vaultCausalV1", "remoteApprovalV1", "pairedFileListV1", "pairedFileMkdirV1", "layoutSyncV1", "workspaceViewV1", "paneContinuityV1"];
             capabilities.push(crate::remote::repo_discovery::REPO_DISCOVERY_CAPABILITY);
             capabilities.push(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
             capabilities.push(crate::remote::resources_api::RESOURCE_PROCESSES_CAPABILITY);
-            if machine_terminal_ready { capabilities.push("terminalCreateV1"); capabilities.push("terminalStreamV1"); capabilities.push(crate::remote::machine_protocol::EXTERNAL_WORKTREE_SPAWN_CAPABILITY); capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY); capabilities.push(crate::remote::machine_protocol::SESSION_AGENT_LAUNCH_CAPABILITY); capabilities.push(crate::remote::machine_protocol::SHELL_PREFERENCE_CAPABILITY); capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1); capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1); capabilities.push(crate::remote::reference_chat::REFERENCE_IMAGE_V1_CAPABILITY); capabilities.push(crate::remote::reference_chat::REFERENCE_WORKSPACE_FILES_V1_CAPABILITY); capabilities.push("worktreeFileReadV2"); capabilities.push(crate::remote::reference_chat::control::REFERENCE_COMPOSER_CONTROL_CAPABILITY); capabilities.push(crate::remote::reference_chat::REFERENCE_SEND_QUEUE_V1); }
+            if machine_terminal_ready { capabilities.push("terminalCreateV1"); capabilities.push("terminalStreamV1"); capabilities.push(crate::remote::machine_protocol::EXTERNAL_WORKTREE_SPAWN_CAPABILITY); capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY); capabilities.push(crate::remote::machine_protocol::SESSION_AGENT_LAUNCH_CAPABILITY); capabilities.push(crate::remote::machine_protocol::SHELL_PREFERENCE_CAPABILITY); capabilities.push(crate::remote::machine_protocol::SESSION_OPENER_CAPABILITY); capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1); capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1); capabilities.push(crate::remote::reference_chat::REFERENCE_IMAGE_V1_CAPABILITY); capabilities.push(crate::remote::reference_chat::REFERENCE_WORKSPACE_FILES_V1_CAPABILITY); capabilities.push("worktreeFileReadV2"); capabilities.push(crate::remote::reference_chat::control::REFERENCE_COMPOSER_CONTROL_CAPABILITY); capabilities.push(crate::remote::reference_chat::REFERENCE_SEND_QUEUE_V1); }
             // DAG streaming is advertised whenever the catalog that resolves remote
             // roots is readable, independent of terminal readiness.
             if server.remote_state.machine_services.as_ref().is_some_and(|services| services.workspaces.catalog().is_ok()) {
@@ -383,6 +389,7 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
             #[cfg(feature = "remote-desktop")]
             if server.remote_state.remote_desktop.is_capable().await {
                 capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);
+                capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_AGENT_CAPABILITY);
             }
             capabilities.extend(crate::daemon::protocol::TEAM_MACHINE_CAPABILITIES);
             // The grant pairs the host owner (Machine+Control, no account machine id), so mail is offered.

@@ -1478,6 +1478,23 @@ mod tests {
         }
     }
 
+    /// An approval notice left in a shared channel is never answered there: the owner's reply
+    /// is taken (no turn runs) and told where to answer, and the pane gets nothing.
+    #[tokio::test]
+    async fn an_owner_reply_to_an_approval_in_a_shared_channel_answers_nothing() {
+        let pool = crate::storage::memory().await.unwrap();
+        post_watch_notice(&pool, "C1", "100.1", "local:pane", Some("prompt-1")).await;
+        let control = crate::agent_control::RecordingControl::default();
+        let mut in_channel = watch_admitted("2");
+        in_channel.key = SessionKey::new("slack", Some("T1"), "C1", Some("100.1"), "UOWNER");
+        in_channel.channel = "C1".into();
+        in_channel.event =
+            json!({"channel": "C1", "ts": "100.2", "thread_ts": "100.1", "user": "UOWNER"});
+        in_channel.dm = false;
+        assert!(answers_the_notice(&control, &pool, &in_channel).await);
+        assert!(control.ops().is_empty(), "{:?}", control.ops());
+    }
+
     #[tokio::test]
     async fn a_notice_reply_survives_the_prompt_going_away() {
         let pool = crate::storage::memory().await.unwrap();

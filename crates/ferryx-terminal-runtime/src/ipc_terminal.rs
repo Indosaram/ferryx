@@ -7,14 +7,16 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ferryx_daemon_client::daemon::client::{DaemonClient, DaemonLifecycle, DaemonSpawnResult};
 use ferryx_daemon_client::daemon::protocol::{
-    clip_stage_budget, DaemonSessionDetails, PaneAttachTuple, SplitOperationResult, TerminalStartup,
+    clip_stage_budget, DaemonSessionDetails, PaneAttachTuple, PaneContinuity, SplitOperationResult,
+    TerminalStartup,
 };
-use ferryx_daemon_client::remote::machine_protocol;
+use ferryx_daemon_client::remote::machine_protocol::{self, Completeness};
 use ferryx_foundation::blocking::run_blocking;
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use ferryx_foundation::scoped_contracts::Epoch;
@@ -448,6 +450,13 @@ pub struct TerminalSessionSummary {
     /// See `DaemonSessionDetails::target_epoch`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_epoch: Option<String>,
+    /// See `DaemonSessionDetails::continuity`.
+    #[serde(
+        default,
+        deserialize_with = "ferryx_daemon_client::daemon::protocol::deserialize_lenient_continuity",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub continuity: Option<PaneContinuity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1151,6 +1160,7 @@ async fn resolve_pending_create_terminal<L: DaemonLifecycle>(
                 let close_req = machine_protocol::CloseSessionRequest {
                     request_id: uuid::Uuid::new_v4().to_string(),
                     daemon_epoch: session.target.daemon_epoch,
+                    remove_panes: false,
                 };
                 let close_res = client
                     .paired_host_operation(OperationRequest {
@@ -1321,6 +1331,7 @@ pub async fn reconcile_ambiguous_create<L: DaemonLifecycle>(
                             let close_req = machine_protocol::CloseSessionRequest {
                                 request_id: uuid::Uuid::new_v4().to_string(),
                                 daemon_epoch: session.target.daemon_epoch,
+                                remove_panes: false,
                             };
                             let _ = daemon_client
                                 .paired_host_operation(OperationRequest {
@@ -1554,6 +1565,30 @@ pub fn clear_exhausted_cleanups_for_test() {
     EXHAUSTED_CLEANUPS.lock().clear();
 }
 
+/// Notes that a pane took the session over: attempts still running leave it open, and its retried
+/// closes are dropped.
+pub async fn forget_pending_cleanups(host_id: &str, session_id: &str) {
+    ensure_pending_cleanups_loaded();
+    for watched in WATCHED_SESSIONS.lock().iter() {
+        if watched.is(host_id, session_id) {
+            watched.attached.store(true, Ordering::SeqCst);
+        }
+    }
+    let removed = {
+        let mut guard = PENDING_CLEANUPS.lock();
+        let before = guard.len();
+        guard.retain(|record| record.host_id != host_id || record.session_id != session_id);
+        guard.len() != before
+    };
+    if removed {
+        let _ = run_blocking(|| {
+            persist_pending_cleanups();
+            Ok::<(), IpcError>(())
+        })
+        .await;
+    }
+}
+
 pub async fn start_cleanup_reaper<L: DaemonLifecycle>(daemon_client: Arc<DaemonClient<L>>) {
     ensure_pending_cleanups_loaded();
     // P11: schedule the cleanup reaper from a real lifecycle. One reaper per
@@ -1574,6 +1609,116 @@ pub async fn start_cleanup_reaper<L: DaemonLifecycle>(daemon_client: Arc<DaemonC
     });
 }
 
+struct WatchedSession {
+    host_id: String,
+    session_id: String,
+    attached: AtomicBool,
+    closing: AtomicBool,
+}
+
+impl WatchedSession {
+    fn is(&self, host_id: &str, session_id: &str) -> bool {
+        self.host_id == host_id && self.session_id == session_id
+    }
+}
+
+static WATCHED_SESSIONS: Mutex<Vec<Arc<WatchedSession>>> = Mutex::new(Vec::new());
+
+/// One attempt's hold on the host session it was handed, from before its attach to its end. A host
+/// answers several attempts with the same session, so the one that gives up must not close a
+/// session another attached meanwhile or is still attaching.
+pub struct SessionWatch(Arc<WatchedSession>);
+
+impl SessionWatch {
+    /// Starts the watch of an attempt that is about to attach `descriptor`. A late create answer can
+    /// name a session another attempt attached before this watch existed, which only the daemon's
+    /// proxies still show. The daemon is asked before this attempt attaches, so the proxy found is
+    /// never its own. An unanswered question counts as attached: a running pane outweighs an idle
+    /// session.
+    pub async fn before_attach<L: DaemonLifecycle>(
+        daemon_client: &DaemonClient<L>,
+        descriptor: &crate::paired_daemon::Descriptor,
+    ) -> Self {
+        let host_id = &descriptor.host_id;
+        let session_id = &descriptor.target.session_id;
+        let watch = Self::start(host_id, session_id);
+        let attached = match machine_protocol::proxy_backend_id(host_id, &descriptor.target) {
+            Ok(proxy_id) => daemon_client
+                .paired_terminal_descriptor(proxy_id)
+                .await
+                .map(|held| held.is_some())
+                .map_err(|error| error.code),
+            Err(error) => Err(error.to_string()),
+        };
+        if attached.as_ref().copied().unwrap_or(true) {
+            watch.0.attached.store(true, Ordering::SeqCst);
+        }
+        if let Err(error) = attached {
+            tracing::warn!(
+                %host_id,
+                %session_id,
+                %error,
+                "Could not tell whether a pane holds the session; it stays open if this attach fails"
+            );
+        }
+        watch
+    }
+
+    fn start(host_id: &str, session_id: &str) -> Self {
+        let watched = Arc::new(WatchedSession {
+            host_id: host_id.to_owned(),
+            session_id: session_id.to_owned(),
+            attached: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+        });
+        WATCHED_SESSIONS.lock().push(watched.clone());
+        Self(watched)
+    }
+
+    fn attached_elsewhere(&self) -> bool {
+        self.0.attached.load(Ordering::SeqCst)
+    }
+
+    /// Whether closing the session falls to this attempt. Of several that give up, the last does.
+    fn claim_close(&self) -> bool {
+        let mut watched = WATCHED_SESSIONS.lock();
+        let held = self.attached_elsewhere()
+            || watched.iter().any(|other| {
+                !Arc::ptr_eq(other, &self.0)
+                    && other.is(&self.0.host_id, &self.0.session_id)
+                    && !other.closing.load(Ordering::SeqCst)
+            });
+        if held {
+            watched.retain(|other| !Arc::ptr_eq(other, &self.0));
+        } else {
+            self.0.closing.store(true, Ordering::SeqCst);
+        }
+        !held
+    }
+}
+
+impl Drop for SessionWatch {
+    fn drop(&mut self) {
+        WATCHED_SESSIONS
+            .lock()
+            .retain(|other| !Arc::ptr_eq(other, &self.0));
+    }
+}
+
+/// Closes the session of an attempt that could not attach it; `None` when it is left to a newer one.
+pub async fn close_abandoned_session<L: DaemonLifecycle>(
+    daemon_client: &DaemonClient<L>,
+    watch: &SessionWatch,
+    generation: Epoch,
+    daemon_epoch: Epoch,
+) -> Option<CleanupOutcome> {
+    if !watch.claim_close() {
+        return None;
+    }
+    let request_id = uuid::Uuid::new_v4().to_string();
+    Some(send_cleanup_close(daemon_client, watch, generation, daemon_epoch, request_id).await)
+}
+
 pub async fn execute_cleanup_close<L: DaemonLifecycle>(
     daemon_client: &DaemonClient<L>,
     host_id: &str,
@@ -1582,15 +1727,40 @@ pub async fn execute_cleanup_close<L: DaemonLifecycle>(
     daemon_epoch: Epoch,
     cleanup_request_id: String,
 ) -> CleanupOutcome {
+    let watch = SessionWatch::start(host_id, session_id);
+    watch.0.closing.store(true, Ordering::SeqCst);
+    send_cleanup_close(
+        daemon_client,
+        &watch,
+        generation,
+        daemon_epoch,
+        cleanup_request_id,
+    )
+    .await
+}
+
+async fn send_cleanup_close<L: DaemonLifecycle>(
+    daemon_client: &DaemonClient<L>,
+    watch: &SessionWatch,
+    generation: Epoch,
+    daemon_epoch: Epoch,
+    cleanup_request_id: String,
+) -> CleanupOutcome {
+    let WatchedSession {
+        host_id,
+        session_id,
+        ..
+    } = &*watch.0;
     let close_req = machine_protocol::CloseSessionRequest {
         request_id: cleanup_request_id.clone(),
         daemon_epoch,
+        remove_panes: false,
     };
     let op_req = OperationRequest {
-        host_id: host_id.to_string(),
+        host_id: host_id.clone(),
         generation,
         operation: Operation::CloseSession {
-            session_id: session_id.to_string(),
+            session_id: session_id.clone(),
             request: close_req,
         },
     };
@@ -1603,66 +1773,45 @@ pub async fn execute_cleanup_close<L: DaemonLifecycle>(
                 || matches!(e.code.as_str(), "TIMEOUT" | "OPERATION_OUTCOME_UNKNOWN") =>
         {
             let journal_req = OperationRequest {
-                host_id: host_id.to_string(),
+                host_id: host_id.clone(),
                 generation,
                 operation: Operation::Operation {
                     request_id: cleanup_request_id.clone(),
                 },
             };
-            match daemon_client.paired_host_operation(journal_req).await {
-                Ok(resp) => {
-                    let completed_no_content = matches!(
-                        resp.result,
-                        OperationResult::Operation(machine_protocol::Operation::Completed {
-                            ref outcome,
-                            ..
-                        }) if matches!(**outcome, machine_protocol::OperationOutcome::NoContent)
-                    );
-                    if completed_no_content {
-                        CleanupOutcome::Success
-                    } else {
-                        let mut guard = PENDING_CLEANUPS.lock();
-                        guard.push(CleanupRecord {
-                            host_id: host_id.to_string(),
-                            generation,
-                            session_id: session_id.to_string(),
-                            daemon_epoch,
-                            cleanup_request_id: cleanup_request_id.clone(),
-                            attempts: 1,
-                            resolved: false,
-                        });
-                        drop(guard);
-                        persist_pending_cleanups();
-                        CleanupOutcome::Unknown {
-                            host_id: host_id.to_string(),
-                            generation,
-                            session_id: session_id.to_string(),
-                            daemon_epoch,
-                            cleanup_request_id,
-                        }
-                    }
-                }
-                _ => {
-                    let mut guard = PENDING_CLEANUPS.lock();
-                    guard.push(CleanupRecord {
-                        host_id: host_id.to_string(),
+            let journal = daemon_client.paired_host_operation(journal_req).await;
+            let completed_no_content = matches!(
+                journal.map(|response| response.result),
+                Ok(OperationResult::Operation(machine_protocol::Operation::Completed {
+                    ref outcome,
+                    ..
+                })) if matches!(**outcome, machine_protocol::OperationOutcome::NoContent)
+            );
+            if completed_no_content {
+                return CleanupOutcome::Success;
+            }
+            {
+                // Checked under the lock `forget_pending_cleanups` takes after it notes an attach.
+                let mut pending = PENDING_CLEANUPS.lock();
+                if !watch.attached_elsewhere() {
+                    pending.push(CleanupRecord {
+                        host_id: host_id.clone(),
                         generation,
-                        session_id: session_id.to_string(),
+                        session_id: session_id.clone(),
                         daemon_epoch,
                         cleanup_request_id: cleanup_request_id.clone(),
                         attempts: 1,
                         resolved: false,
                     });
-                    drop(guard);
-                    persist_pending_cleanups();
-                    CleanupOutcome::Unknown {
-                        host_id: host_id.to_string(),
-                        generation,
-                        session_id: session_id.to_string(),
-                        daemon_epoch,
-                        cleanup_request_id,
-                    }
                 }
+            }
+            persist_pending_cleanups();
+            CleanupOutcome::Unknown {
+                host_id: host_id.clone(),
+                generation,
+                session_id: session_id.clone(),
+                daemon_epoch,
+                cleanup_request_id,
             }
         }
         Err(e) => CleanupOutcome::Failed { error: e.code },
@@ -1691,7 +1840,10 @@ pub async fn reap_cleanup_unknowns<L: DaemonLifecycle>(daemon_client: &DaemonCli
         item.attempts += 1;
         // Persist the attempt bump before the network await: a crash mid-await
         // keeps both the record and its attempt progression on disk.
-        upsert_pending_cleanups(item.clone());
+        if !update_pending_cleanup(&item) {
+            // A pane took the session over since the snapshot.
+            continue;
+        }
         persist_pending_cleanups();
 
         let journal_req = OperationRequest {
@@ -1720,11 +1872,12 @@ pub async fn reap_cleanup_unknowns<L: DaemonLifecycle>(daemon_client: &DaemonCli
                 }
             }
             Err(e) => {
-                if e.code == "OPERATION_NOT_FOUND" {
+                if e.code == "OPERATION_NOT_FOUND" && update_pending_cleanup(&item) {
                     let retry_req_id = uuid::Uuid::new_v4().to_string();
                     let close_req = machine_protocol::CloseSessionRequest {
                         request_id: retry_req_id,
                         daemon_epoch: item.daemon_epoch,
+                        remove_panes: false,
                     };
                     let retry_op = OperationRequest {
                         host_id: item.host_id.clone(),
@@ -1753,16 +1906,17 @@ fn retain_pending_cleanups(cleanup_request_id: &str) {
         .retain(|r| r.cleanup_request_id != cleanup_request_id);
 }
 
-fn upsert_pending_cleanups(record: CleanupRecord) {
+/// Writes the record back; false when it is no longer pending.
+fn update_pending_cleanup(record: &CleanupRecord) -> bool {
     let mut guard = PENDING_CLEANUPS.lock();
-    if let Some(existing) = guard
+    let Some(existing) = guard
         .iter_mut()
         .find(|r| r.cleanup_request_id == record.cleanup_request_id)
-    {
-        *existing = record;
-    } else {
-        guard.push(record);
-    }
+    else {
+        return false;
+    };
+    *existing = record.clone();
+    true
 }
 
 pub fn split_stage_deadline(remaining_ms: u64, cap: u64) -> Result<tokio::time::Instant, IpcError> {
@@ -1835,12 +1989,21 @@ pub async fn get_terminal_cwd<L: DaemonLifecycle>(
     Ok(TerminalCwdResponse { cwd })
 }
 
+/// The daemon's sessions, and whether it could describe every one it holds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalSessionInventory {
+    pub completeness: Completeness,
+    pub sessions: Vec<TerminalSessionSummary>,
+}
+
 pub async fn list_terminal_sessions<L: DaemonLifecycle>(
     daemon_client: &DaemonClient<L>,
-) -> Result<Vec<TerminalSessionSummary>, IpcError> {
+) -> Result<TerminalSessionInventory, IpcError> {
     use futures_util::stream::{self, StreamExt};
-    if let Some(entries) = daemon_client.list_session_summaries().await? {
-        return Ok(entries
+    if let Some(summaries) = daemon_client.list_session_summaries().await? {
+        let sessions = summaries
+            .sessions
             .into_iter()
             .map(|entry| TerminalSessionSummary {
                 session_id: entry.session_id,
@@ -1849,12 +2012,18 @@ pub async fn list_terminal_sessions<L: DaemonLifecycle>(
                 daemon_epoch: entry.daemon_epoch,
                 incarnation: entry.incarnation,
                 target_epoch: entry.target_epoch,
+                continuity: entry.continuity,
             })
-            .collect());
+            .collect();
+        return Ok(TerminalSessionInventory {
+            completeness: summaries.completeness,
+            sessions,
+        });
     }
     const DESCRIBE_CONCURRENCY: usize = 8;
     let session_ids = daemon_client.list_sessions().await?;
-    let summaries: Vec<TerminalSessionSummary> = stream::iter(session_ids)
+    let listed = session_ids.len();
+    let sessions: Vec<TerminalSessionSummary> = stream::iter(session_ids)
         .map(|session_id| async move {
             let (details, daemon_epoch) = daemon_client
                 .describe_session_identity(&session_id)
@@ -1867,13 +2036,22 @@ pub async fn list_terminal_sessions<L: DaemonLifecycle>(
                 daemon_epoch,
                 incarnation: details.incarnation,
                 target_epoch: details.target_epoch,
+                continuity: details.continuity,
             })
         })
         .buffered(DESCRIBE_CONCURRENCY)
         .filter_map(std::future::ready)
         .collect()
         .await;
-    Ok(summaries)
+    let completeness = if sessions.len() == listed {
+        Completeness::Complete
+    } else {
+        Completeness::Partial
+    };
+    Ok(TerminalSessionInventory {
+        completeness,
+        sessions,
+    })
 }
 
 #[cfg(test)]
@@ -2182,12 +2360,286 @@ mod tests {
         eprintln!("INITIAL_PTY_SIZE={}", size.trim());
     }
 
+    /// Serializes the tests that use the process-wide cleanup lists.
+    #[cfg(unix)]
+    static CLEANUPS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// The session the fake daemon answers every create with.
+    #[cfg(unix)]
+    fn created_session(workspace_id: String) -> machine_protocol::Session {
+        machine_protocol::Session {
+            title: None,
+            agent_type: None,
+            target: machine_protocol::RemoteTerminalTarget {
+                machine_id: "machine".into(),
+                daemon_epoch: Epoch(1),
+                session_id: "created".into(),
+            },
+            workspace_id,
+            worktree: None,
+            cwd: "/remote".into(),
+            cols: 80,
+            rows: 24,
+            running: true,
+            provider_session: None,
+            launch_provider_session: None,
+            start_sequence: Epoch(0),
+            end_sequence: Epoch(0),
+            pid: None,
+            thread_title: None,
+            foreground: None,
+            continuity: None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn paired_host() -> ferryx_paired_host_runtime::inventory::HostView {
+        use ferryx_paired_host_runtime::inventory::{AuthStatus, GrantScope, HostView};
+        HostView {
+            host_id: "host".into(),
+            relay_origin: "https://relay.example".into(),
+            machine_id: "machine".into(),
+            display_label: "host".into(),
+            grant_scope: GrantScope::Machine,
+            generation: Epoch(1),
+            auth_status: AuthStatus::Paired,
+            online: true,
+            ssh_host_id: None,
+            device_id: None,
+            unavailable_reason: None,
+            published_origins: Vec::new(),
+        }
+    }
+
+    /// A daemon that answers every close as ambiguous, every journal query as unknown and every
+    /// attach as busy. With `attach` a pane attaches the session before the journal answer, and
+    /// before a create is answered with it.
+    #[cfg(unix)]
+    fn serve_ambiguous_closes(
+        listener: tokio::net::UnixListener,
+        attach: Option<(&'static str, &'static str)>,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        use ferryx_daemon_client::daemon::protocol::{
+            DaemonRequest, DaemonResponse, DAEMON_PROTOCOL_VERSION,
+        };
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served = closes.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let closes = served.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let refuse = |code: &str, ambiguous: bool| {
+                            DaemonResponse::PairedHostOperationError {
+                                error: ClientError {
+                                    code: code.into(),
+                                    machine_error: None,
+                                    ambiguous,
+                                    request_id: None,
+                                },
+                            }
+                        };
+                        let response = match serde_json::from_str(&line).unwrap() {
+                            DaemonRequest::Handshake { .. } => DaemonResponse::HandshakeOk {
+                                version: DAEMON_PROTOCOL_VERSION,
+                                pid: std::process::id(),
+                                epoch: 1,
+                                binary_path: None,
+                                binary_mtime_ms: None,
+                                daemon_version: None,
+                                capabilities: Vec::new(),
+                                admission_time_unix_ms: None,
+                            },
+                            DaemonRequest::GetCapabilities => DaemonResponse::CapabilitiesOk {
+                                capabilities: vec!["pairedHostInventoryV1".into()],
+                            },
+                            DaemonRequest::PairedHostOperation { request } => {
+                                match request.operation {
+                                    Operation::CreateSession { request } => {
+                                        if let Some((host_id, session_id)) = attach {
+                                            let _newer = SessionWatch::start(host_id, session_id);
+                                            forget_pending_cleanups(host_id, session_id).await;
+                                        }
+                                        DaemonResponse::PairedHostOperationOk {
+                                            response: OperationResponse {
+                                                host_id: "host".into(),
+                                                generation: Epoch(1),
+                                                result: OperationResult::CreateSession(
+                                                    created_session(request.workspace_id),
+                                                ),
+                                            },
+                                        }
+                                    }
+                                    Operation::CloseSession { .. } => {
+                                        closes.fetch_add(1, Ordering::SeqCst);
+                                        refuse("TIMEOUT", true)
+                                    }
+                                    Operation::Operation { .. } => {
+                                        if let Some((host_id, session_id)) = attach {
+                                            forget_pending_cleanups(host_id, session_id).await;
+                                        }
+                                        refuse("OPERATION_NOT_FOUND", false)
+                                    }
+                                    other => panic!("unexpected operation {other:?}"),
+                                }
+                            }
+                            DaemonRequest::PairedHostList => DaemonResponse::PairedHostListOk {
+                                hosts: vec![paired_host()],
+                            },
+                            DaemonRequest::PairedTerminalDescriptor { session_id } => {
+                                let target = created_session("ws".into()).target;
+                                let proxy_id =
+                                    machine_protocol::proxy_backend_id("host", &target).unwrap();
+                                assert_eq!(session_id, proxy_id);
+                                DaemonResponse::PairedTerminalDescriptorOk {
+                                    descriptor: attach.map(|_| crate::paired_daemon::Descriptor {
+                                        host_id: "host".into(),
+                                        generation: Epoch(1),
+                                        target,
+                                        after_sequence: None,
+                                    }),
+                                }
+                            }
+                            DaemonRequest::PairedTerminalReattach { .. } => {
+                                refuse("PAIRED_PROXY_BUSY", false)
+                            }
+                            _ => panic!("unexpected request {line}"),
+                        };
+                        let mut bytes = serde_json::to_vec(&response).unwrap();
+                        bytes.push(b'\n');
+                        if write.write_all(&bytes).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        closes
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_abandoned_session_is_closed_only_by_the_last_attempt_that_failed_to_attach_it() {
+        use ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle;
+        let _guard = CLEANUPS_LOCK.lock().await;
+        clear_pending_cleanups_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("abandoned.sock");
+        let closes = serve_ambiguous_closes(tokio::net::UnixListener::bind(&socket).unwrap(), None);
+        let client = DaemonClient::<ConnectOnlyLifecycle>::new_with_socket(socket);
+        let close = |watch| close_abandoned_session(&client, watch, Epoch(1), Epoch(1));
+
+        // A newer attempt attached it.
+        let older = SessionWatch::start("host", "attached");
+        let newer = SessionWatch::start("host", "attached");
+        forget_pending_cleanups("host", "attached").await;
+        drop(newer);
+        assert!(close(&older).await.is_none());
+
+        // A newer attempt is still attaching it, and then fails as well.
+        let older = SessionWatch::start("host", "shared");
+        let newer = SessionWatch::start("host", "shared");
+        assert!(close(&older).await.is_none());
+        assert_eq!(closes.load(Ordering::SeqCst), 0);
+        assert!(close(&newer).await.is_some());
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+        assert_eq!(get_pending_cleanups().len(), 1);
+        clear_pending_cleanups_for_test();
+    }
+
+    /// Spawns on the paired host with an attach that fails as busy; returns how many closes it sent.
+    #[cfg(unix)]
+    async fn closes_of_a_spawn_that_cannot_attach(
+        attach: Option<(&'static str, &'static str)>,
+    ) -> usize {
+        use ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle;
+        let _guard = CLEANUPS_LOCK.lock().await;
+        clear_pending_cleanups_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("spawn.sock");
+        let closes =
+            serve_ambiguous_closes(tokio::net::UnixListener::bind(&socket).unwrap(), attach);
+        let client = DaemonClient::<ConnectOnlyLifecycle>::new_with_socket(socket);
+        let request = SpawnTerminalRequest {
+            workspace_id: "daemon:project".into(),
+            worktree: None,
+            cwd: None,
+            cols: None,
+            rows: None,
+            client_request_id: None,
+            shell: None,
+            startup: Some(TerminalStartup::PairedDaemon {
+                host_id: "host".into(),
+                remote_workspace_id: "ws".into(),
+            }),
+            inherit_from_session_id: None,
+            create_only: None,
+            prepared_local_split: None,
+            remaining_ms: None,
+            session_id: None,
+        };
+        let error = crate::spawn_orchestrator::spawn_terminal_headless(
+            &client,
+            &ferryx_worktree::WorkspaceRegistry::new(),
+            request,
+            None,
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            serde_json::to_value(&error.code).unwrap(),
+            "PAIRED_PROXY_BUSY"
+        );
+        clear_pending_cleanups_for_test();
+        closes.load(Ordering::SeqCst)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_create_answer_later_than_another_attempts_attach_does_not_close_its_session() {
+        let attached = Some(("host", "created"));
+        assert_eq!(closes_of_a_spawn_that_cannot_attach(attached).await, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_created_session_that_no_pane_holds_is_closed_when_its_attach_fails() {
+        assert_eq!(closes_of_a_spawn_that_cannot_attach(None).await, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ambiguous_close_is_not_retried_once_a_pane_attached_the_session() {
+        use ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle;
+        let _guard = CLEANUPS_LOCK.lock().await;
+        clear_pending_cleanups_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("attached.sock");
+        let closes = serve_ambiguous_closes(
+            tokio::net::UnixListener::bind(&socket).unwrap(),
+            Some(("host", "taken")),
+        );
+        let client = DaemonClient::<ConnectOnlyLifecycle>::new_with_socket(socket);
+
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let outcome =
+            execute_cleanup_close(&client, "host", Epoch(1), "taken", Epoch(1), request_id).await;
+
+        assert!(matches!(outcome, CleanupOutcome::Unknown { .. }));
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+        assert!(get_pending_cleanups().is_empty());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn p11_reap_keeps_unresolved_cleanup_in_authoritative_and_persisted_state() {
         use ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle;
-        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        let _env_guard = ENV_LOCK.lock().await;
+        let _env_guard = CLEANUPS_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("FERRYX_PAIRED_PENDING_CLEANUPS_DIR", dir.path());
         clear_pending_cleanups_for_test();
@@ -2636,6 +3088,7 @@ mod tests {
             cwd_relative: Some("sub".into()),
             startup: machine_protocol::Startup::Shell,
             shell: None,
+            opener: None,
         };
         apply_recovered_paired_workspace_id(&mut req, "fresh-ws-id", "new-req-id".into());
         assert_eq!(req.request_id, "new-req-id");

@@ -704,6 +704,7 @@ async fn probe_liveness_now_evicts_mux_ignoring_ping_even_while_sibling_data_str
 
 fn resume_host(enabled: bool) -> Arc<ResumeHost> {
     Arc::new(ResumeHost {
+        gateways: Default::default(),
         streams: ResumeRegistry::default(),
         enabled,
     })
@@ -819,6 +820,40 @@ async fn a_gateway_connection_stays_open_across_a_detach() {
     send_mux(&mut io, 1, MuxKind::Data, b"after").await;
     expect_bytes(&mut gateway, b"after").await;
     assert!(gateways.try_recv().is_err(), "no second gateway connection");
+}
+
+#[tokio::test]
+async fn a_resumed_mux_dials_the_gateway_of_the_resuming_session() {
+    let host = resume_host(true);
+    let (before_tx, mut before) = mpsc::unbounded_channel();
+    let (after_tx, mut after) = mpsc::unbounded_channel();
+    let (pipe, mut io) = ResumePipe::new(ResumeConfig::client());
+    let id = mint_resume_id();
+
+    let mut client = host_session(&host, owner(1, "7"), before_tx).await;
+    assert_eq!(
+        hello(&mut client, ResumeOp::Open, &id).await,
+        ResumeReply::Accepted
+    );
+    let first = carry(client, &pipe).await;
+    first.abort();
+    assert!(first.await.expect_err("aborted").is_cancelled());
+
+    // The gateway restarted in between, so the resuming session dials somewhere else.
+    let mut client = host_session(&host, owner(1, "7"), after_tx).await;
+    assert_eq!(
+        hello(&mut client, ResumeOp::Resume, &id).await,
+        ResumeReply::Accepted
+    );
+    let _second = carry(client, &pipe).await;
+    send_mux(&mut io, 1, MuxKind::Open, &[]).await;
+    send_mux(&mut io, 1, MuxKind::Data, b"request").await;
+    let mut gateway = tokio::time::timeout(Duration::from_secs(5), after.recv())
+        .await
+        .expect("gateway opened in time")
+        .expect("gateway");
+    expect_bytes(&mut gateway, b"request").await;
+    assert!(before.try_recv().is_err(), "the old gateway was not dialed");
 }
 
 #[tokio::test]

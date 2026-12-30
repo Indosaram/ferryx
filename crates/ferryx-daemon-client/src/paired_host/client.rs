@@ -74,6 +74,10 @@ pub enum Operation {
         session_id: String,
         request: m::CloseSessionRequest,
     },
+    /// Asks the host to restore a failed or interrupted pane again (`paneContinuityV1`).
+    RestorePane {
+        session_id: String,
+    },
     Operation {
         request_id: String,
     },
@@ -102,6 +106,23 @@ pub enum Operation {
         worktree_key: Option<String>,
         base_revision: u64,
         tabs: Vec<m::SharedTab>,
+    },
+    /// The host's view document for one workspace (`workspaceViewV1`): worktree order and pane
+    /// marks. With `after_revision` this long-polls until the host's revision differs.
+    ViewGet {
+        workspace_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_revision: Option<u64>,
+    },
+    /// Writes worktree order and reads. Never journaled: a stale base is answered with the
+    /// host's stored document.
+    ViewPut {
+        workspace_id: String,
+        base_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_order: Option<Vec<String>>,
+        #[serde(default)]
+        read: Vec<m::PaneMarkRead>,
     },
     /// Writes one byte range of a host file. Offset writes are idempotent and are not journaled.
     FileWrite {
@@ -307,6 +328,7 @@ pub enum OperationResult {
     Session(m::SessionDetail),
     CreateSession(m::Session),
     CloseSession(()),
+    RestorePane(()),
     Operation(m::Operation),
     PasteUploadChunk(m::PasteUploadChunkResult),
     FileRead(m::FileReadResult),
@@ -317,6 +339,10 @@ pub enum OperationResult {
     Layout(m::SharedLayout),
     /// A layout write whose base revision the host had already moved past.
     LayoutConflict(m::SharedLayout),
+    /// The host's stored view document.
+    View(m::WorkspaceView),
+    /// A view write the host refused; the document is the one it kept.
+    ViewConflict(m::WorkspaceView),
     AgentControl(serde_json::Value),
     /// The paired host's answer to a browser command, tab listing or tab open.
     Browser(serde_json::Value),
@@ -450,10 +476,12 @@ impl Operation {
             Self::RegisterProject { .. }
                 | Self::UnregisterProject { .. }
                 | Self::LayoutPut { .. }
+                | Self::ViewPut { .. }
                 | Self::CreateWorktree { .. }
                 | Self::DeleteWorktree { .. }
                 | Self::CreateSession { .. }
                 | Self::CloseSession { .. }
+                | Self::RestorePane { .. }
                 | Self::KillProcess { .. }
                 | Self::ExecJobStart { .. }
                 | Self::ExecJobSignal { .. }
@@ -737,9 +765,15 @@ impl Operation {
                 path = "sessions";
                 r.capability = Some("terminalCreateV1");
             }
+            Self::RestorePane { .. } => {
+                path = "sessions";
+                r.capability = Some(crate::daemon::protocol::PANE_CONTINUITY_CAPABILITY);
+            }
             Self::CreateSession { request } => {
                 path = "sessions";
                 r.capability = Some(match request.startup {
+                    // A host that reads this key serves every startup below.
+                    _ if request.opener.is_some() => m::SESSION_OPENER_CAPABILITY,
                     m::Startup::AgentContinue { .. } => {
                         crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY
                     }
@@ -797,6 +831,23 @@ impl Operation {
             Self::LayoutPut { .. } => {
                 path = "workspace/layout";
                 r.capability = Some(m::LAYOUT_SYNC_CAPABILITY);
+            }
+            Self::ViewGet {
+                workspace_id,
+                after_revision,
+            } => {
+                path = "workspace/view";
+                r.capability = Some(crate::daemon::protocol::WORKSPACE_VIEW_CAPABILITY);
+                r.query.push(("workspaceId".into(), workspace_id.clone()));
+                if let Some(revision) = after_revision {
+                    r.query.push(("afterRevision".into(), revision.to_string()));
+                    // The host parks up to 25 s before it answers; outlast that park.
+                    r.budget_secs = Some(40);
+                }
+            }
+            Self::ViewPut { .. } => {
+                path = "workspace/view";
+                r.capability = Some(crate::daemon::protocol::WORKSPACE_VIEW_CAPABILITY);
             }
             Self::DagStream { .. } => {
                 path = "capabilities";
@@ -1071,6 +1122,10 @@ impl Operation {
             Self::Session { session_id, .. } | Self::CloseSession { session_id, .. } => {
                 r.segments.push(session_id.clone())
             }
+            Self::RestorePane { session_id } => {
+                r.segments.push(session_id.clone());
+                r.segments.push("restore".into());
+            }
             Self::AgentControl { op, .. } => match op {
                 ferryx_agent_control_proto::AgentControlOp::Read { session_id }
                 | ferryx_agent_control_proto::AgentControlOp::Send { session_id, .. }
@@ -1142,6 +1197,7 @@ impl Operation {
             Self::DeleteWorktree { request } => body!(request, Method::DELETE),
             Self::CreateSession { request } => body!(request, Method::POST),
             Self::CloseSession { request, .. } => body!(request, Method::DELETE),
+            Self::RestorePane { .. } => r.method = Method::POST,
             Self::PasteUploadChunk { request } => body!(request, Method::POST),
             Self::FileRead { request } => {
                 r.method = Method::POST;
@@ -1191,6 +1247,24 @@ impl Operation {
                 if let Some(key) = worktree_key {
                     body["worktreeKey"] = serde_json::Value::String(key.clone());
                 }
+                r.body = Some(
+                    serde_json::to_vec(&body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                );
+            }
+            Self::ViewPut {
+                workspace_id,
+                base_revision,
+                worktree_order,
+                read,
+            } => {
+                r.conflict_is_answer = true;
+                r.method = Method::PUT;
+                let body = m::WorkspaceViewPutRequest {
+                    workspace_id: workspace_id.clone(),
+                    base_revision: *base_revision,
+                    worktree_order: worktree_order.clone(),
+                    read: read.clone(),
+                };
                 r.body = Some(
                     serde_json::to_vec(&body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
@@ -1387,6 +1461,7 @@ impl Operation {
                 // A layout write is a base-revision compare-and-set, so replaying it can only
                 // produce the same accepted revision or the same conflict document.
                 Self::LayoutPut { .. }
+                    | Self::ViewPut { .. }
                     | Self::FileRead { .. }
                     | Self::FileWrite { .. }
                     | Self::FileList { .. }

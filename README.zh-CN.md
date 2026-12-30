@@ -100,6 +100,21 @@ ferryx-cli account login --email you@example.com --origin https://your-account-s
 
 如需使用自己的中继服务而不是默认服务，请遵循[自托管中继指南](https://ferryx.dev/docs/self-hosted-relay/)，了解 TLS、邮件投递、机器注册，以及独立的桌面账户和网关设置。已保存 SSH 机器的本地端口转发说明见 [docs/SSH_TUNNELS.md](docs/SSH_TUNNELS.md)。
 
+### 崩溃或重启之后
+
+运行窗格的那台机器上的 Ferryx 后台服务会恢复标签页、分屏和代理对话；如果某个 shell 被中断，
+会打开一个新的 shell 并给出提示。限制如下：
+
+- 服务崩溃或系统重启后，正在运行的程序不会保留，shell 命令不会重新执行，之前的回滚内容也不会恢复。
+- macOS 和 Windows 在你登录后恢复。Linux 要在开机时启动，需要启用用户服务并开启 lingering；
+  `ferryx-cli service status` 会报告这两项。
+- 服务无法续接的代理（例如 antigravity、opencode 和 pi）要等应用打开后才会恢复。
+- 仅当各机器登录同一账户时，项目列表及顺序才会同步。
+- 旧版应用可能丢弃它无法显示的文件或浏览器标签页，关闭共享窗格时只关闭自己的那一份，
+  替换被中断的 shell 时还可能多留下一个空闲 shell。仍显示被它关闭的会话的其他窗格，
+  会在后台服务下次启动时消失。
+- 回退到旧版本后如果该版本崩溃，你在其中关闭的窗格可能会重新出现。
+
 ## Ferryx 适合你吗？
 
 如果你符合以下情况，Ferryx 会很合适：

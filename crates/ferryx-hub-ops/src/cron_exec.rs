@@ -1487,10 +1487,14 @@ mod tests {
         // full 60s after the run was already recorded as failed.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            // An exited child whose new parent never reaps it (PID 1 of a container without an
-            // init) still answers signal 0 as a zombie; it is gone all the same.
-            let alive = unsafe { libc::kill(pid, 0) } == 0 && !exited_unreaped(pid);
-            if !alive {
+            // The orphan belongs to pid 1 now, which in a container may never reap it: a killed
+            // child that is only a zombie runs nothing. The state follows the command name.
+            let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit_once(')')
+                    .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+            });
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive || zombie {
                 break;
             }
             assert!(
@@ -1500,20 +1504,6 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Whether `pid` exited and only waits to be reaped (state `Z` in `/proc`). Always false
-    /// where there is no `/proc`.
-    #[cfg(unix)]
-    fn exited_unreaped(pid: i32) -> bool {
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|stat| {
-                // The command name in parentheses may hold spaces; the state follows its end.
-                let state = stat.rsplit_once(')')?.1.trim_start().chars().next()?;
-                Some(state == 'Z')
-            })
-            .unwrap_or(false)
     }
 
     struct Capture(std::sync::Mutex<String>);

@@ -187,6 +187,16 @@ impl Hub {
         )
     }
 
+    /// Whether `session` is the owner's own DM, the one messenger place an approval is answered
+    /// in. Without a configured owner, or when the configured id names a shared channel, there is
+    /// none: the approval is answered in the app, and the messenger only points there.
+    fn owner_dm(&self, session: &SessionKey) -> bool {
+        self.configured_owner_id()
+            .is_some_and(|owner| owner == session.channel_id && session.thread_id.is_none())
+            && !crate::chat::adapter::adapter_for(&session.platform)
+                .is_some_and(|adapter| adapter.is_shared(&session.channel_id))
+    }
+
     /// Where informational notices go (failures, results, auto-recovered cron jobs): the home
     /// channel of the home platform, or the owner DM when it has none, so nothing is lost.
     pub fn home_session(&self) -> SessionKey {
@@ -305,11 +315,21 @@ impl Hub {
         let report = notice_report(notice);
         let mut text = format!("{}\n{}", report.body, notice.text);
         let mut tx = self.pool.begin_write().await?;
+        // An approval is answered only in the owner's DM or the app: anywhere else the notice
+        // only points there, with no buttons, no numbered options and nothing a reply could answer.
+        let pointer = notice.approval.is_some() && !self.owner_dm(session);
+        if pointer {
+            text = format!(
+                "{}\n{}",
+                report.body,
+                crate::chat::notice::answer_in_app_or_dm()
+            );
+        }
         // The messenger's answer buttons (stored where the blocks go), or, without buttons, the
         // options numbered in the notice text.
         let adapter = crate::chat::adapter::adapter_for(&session.platform);
         let mut blocks = None;
-        if let (Some(adapter), Some(card)) = (adapter, notice.approval.as_ref()) {
+        if let (Some(adapter), Some(card), false) = (adapter, notice.approval.as_ref(), pointer) {
             text = adapter.notice_text(&text, card);
             blocks = adapter.buttons(&text, card);
             if blocks.is_some() {
@@ -340,7 +360,7 @@ impl Hub {
                 .await?
             }
         };
-        if let (Some(id), true) = (id, owner_actionable(&notice.kind)) {
+        if let (Some(id), true) = (id, owner_actionable(&notice.kind) && !pointer) {
             // The notice's own message is where the owner answers it: record which pane the
             // reply belongs to in this same transaction, so a reply can never outrun the row.
             crate::report_feedback::bind_notice(&mut tx, &session.platform, &report, id, notice)
@@ -833,7 +853,7 @@ mod tests {
     #[tokio::test]
     async fn one_prompt_with_a_card_is_a_single_notice() {
         let pool = crate::storage::memory().await.unwrap();
-        let hub = hub(pool.clone(), std::time::Duration::ZERO);
+        let hub = hub_with(pool.clone(), std::time::Duration::ZERO, home_config());
         let mut observation = blocked(Some("Proceed?"));
         observation.approval = Some(crate::sessions::watch::ApprovalCard {
             session_id: "pane".into(),
@@ -867,6 +887,46 @@ mod tests {
             "the plain escalation line is not also queued: {}",
             outbox[0].2
         );
+    }
+
+    /// An approval is answered only in the owner's DM or the app. With no owner DM (none
+    /// configured, or an owner id that names a shared channel) the messenger gets a pointer: no
+    /// buttons, no options and no binding a reply could answer, while the approval stays open.
+    #[tokio::test]
+    async fn an_approval_with_no_owner_dm_is_only_pointed_to() {
+        for config in [
+            HubConfig::default(),
+            HubConfig {
+                messengers: crate::config::messenger_settings([("ownerSlackId", "C0SHARED")]),
+                ..HubConfig::default()
+            },
+        ] {
+            let pool = crate::storage::memory().await.unwrap();
+            let hub = hub_with(pool.clone(), std::time::Duration::ZERO, config);
+            let mut observation = blocked(Some("Delete the release branch?"));
+            observation.approval = Some(crate::sessions::watch::ApprovalCard {
+                session_id: "pane".into(),
+                prompt_id: "prompt-1".into(),
+                screen_revision: "rev-1".into(),
+                options: vec!["Yes".into(), "No".into()],
+            });
+            hub.ingest(&observation).await.unwrap();
+            let outbox = crate::chat::reply::pending(&pool).await.unwrap();
+            assert_eq!(outbox.len(), 1, "{outbox:?}");
+            assert!(!outbox[0].2.contains("Delete the release branch?"));
+            let blocks: Option<String> =
+                sqlx::query_scalar("SELECT blocks_json FROM chat_outbox WHERE id = ?")
+                    .bind(outbox[0].0)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(blocks, None, "no buttons outside the owner's DM");
+            let bindings: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM watch_notice_bindings")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(bindings, 0, "a reply to the pointer answers nothing");
+        }
     }
 
     #[tokio::test]

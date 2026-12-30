@@ -642,6 +642,7 @@ async fn an_adopted_pane_that_exits_loses_its_secret_files() {
                 startup: None,
                 requested_session_id: None,
             },
+            continuity_not_saved: false,
         },
     );
     let ended = successor
@@ -700,6 +701,7 @@ fn spawned_meta(
             startup: None,
             requested_session_id: None,
         },
+        continuity_not_saved: false,
     }
 }
 

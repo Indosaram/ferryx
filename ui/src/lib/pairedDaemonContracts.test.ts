@@ -23,6 +23,21 @@ describe("machine target boundary", () => {
     expect(decodeMachineJson("session", JSON.stringify(wire))).toEqual(wire);
   });
 
+  it("reads pane continuity when present, leaves it out when absent, malformed, or from a newer host", () => {
+    const fixture = fixtures.find(item => item.kind === "session");
+    if (!fixture) throw new Error("Missing session fixture");
+    const decode = (wire: unknown) => decodeMachineJson("session", JSON.stringify(wire));
+    expect(decode(fixture.value)).not.toHaveProperty("continuity");
+    expect(decode({ ...fixture.value, continuity: null })).not.toHaveProperty("continuity");
+    const wire = { ...fixture.value, continuity: { state: "restored", owned: true, recoveredFrom: "lost-session", reason: "notSaved",
+      awaitsTabIn: "project-a", unclaimed: true, background: true, mayReturn: false } };
+    expect(decode(wire)).toEqual(wire);
+    for (const continuity of ["restored", { owned: true }, { state: "restored" }, { state: "resurrected", owned: true },
+      { state: "restored", owned: "yes" }, { state: "restored", owned: true, recoveredFrom: 7 }]) {
+      expect(decode({ ...fixture.value, continuity })).toEqual(fixture.value);
+    }
+  });
+
   it.each(identities)("parses Rust-owned full hash identity for $hostId", fixture => {
     const digest = (parts: readonly string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
     expect(`daemon:${digest(["pairedDaemon", fixture.hostId, fixture.remoteWorkspaceId])}`).toBe(fixture.workspaceId);

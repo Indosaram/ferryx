@@ -90,6 +90,7 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
   loadSession: native.loadSession,
   saveSession: native.saveSession,
   listTerminalSessions: native.listTerminalSessions,
+  listTerminalInventory: native.listTerminalSessions,
   getHostBootTimeMs: vi.fn(async () => null),
   isTauriRuntime: native.isTauriRuntime,
   observeAttention: native.observeAttention,

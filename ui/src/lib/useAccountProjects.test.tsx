@@ -1,4 +1,5 @@
-import { act, cleanup, render } from "@testing-library/react";
+import { accountSidebarSyncedKeysStorageKey } from "./storageKeys";
+import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RegisteredProject } from "./tauri";
 import type { SshHost } from "./sshHosts";
@@ -119,6 +120,8 @@ vi.mock("./accountProjectIdentity", async (importOriginal) => ({
   }),
 }));
 
+const { createAccountProjectIdentity, desktopAccountProjectIdentityDependencies } = await vi.importActual<typeof import("./accountProjectIdentity")>("./accountProjectIdentity");
+
 describe("useAccountProjects SSH-to-paired dedup guard", () => {
   beforeEach(() => {
     window.localStorage.clear();
@@ -194,6 +197,27 @@ describe("useAccountProjects SSH-to-paired dedup guard", () => {
     expect(latest?.projects?.map((p) => p.workspaceId)).toEqual(["daemon:5e8f", "ssh:omarchy"]);
   });
 
+  it("lists a live folded ssh:* row whose twin's key is already synced, without a key of its own", async () => {
+    let latest = null as AccountProjects | null;
+    const onResult = (value: AccountProjects) => { latest = value; };
+    const local = [duplicateSsh];
+    // The row's key is decided and is the twin's.
+    mocks.accountProjectKey.mockReturnValue("machine-pro-acct:/Volumes/T9-Mac/project/ferryx");
+    const view = render(<Harness localProjects={local} liveSshWorkspaceIds={new Set()} onResult={onResult} />);
+    await waitFor(() => expect(latest?.projects?.map((p) => p.workspaceId)).toEqual(["daemon:5e8f"]));
+    const twinKey = latest!.keyOf(duplicateSsh)!;
+    expect(twinKey).toBe("machine-pro-acct:/Volumes/T9-Mac/project/ferryx");
+    localStorage.setItem(accountSidebarSyncedKeysStorageKey("acct-1"), JSON.stringify([twinKey]));
+    act(() => { window.dispatchEvent(new StorageEvent("storage")); });
+
+    view.rerender(<Harness localProjects={local} liveSshWorkspaceIds={new Set(["ssh:a2e5"])} onResult={onResult} />);
+    await waitFor(() => expect(latest?.projects?.map((p) => p.workspaceId)).toEqual(["daemon:5e8f", "ssh:a2e5"]));
+    expect(latest!.keyOf(duplicateSsh)).toBeNull();
+
+    view.rerender(<Harness localProjects={local} liveSshWorkspaceIds={new Set()} onResult={onResult} />);
+    await waitFor(() => expect(latest?.projects?.map((p) => p.workspaceId)).toEqual(["daemon:5e8f"]));
+  });
+
   it("preserves duplicate local ssh:* during live-PTY holdover when listed in liveSshWorkspaceIds", async () => {
     // Assigned from the render callback, so keep the declared type instead of narrowing to null.
     let latest = null as AccountProjects | null;
@@ -217,6 +241,67 @@ describe("useAccountProjects SSH-to-paired dedup guard", () => {
       "ssh:a2e5",
       "ssh:omarchy",
     ]);
+  });
+
+  it("offers no list of this machine's projects while one of them could not be read", async () => {
+    const entry = { key: "machine-air/own", machineId: "machine-air", workspaceId: "own", repoRoot: "/own", name: "own" };
+    const lists = [mocks.snapshot.confirmed.projects, mocks.snapshot.document.projects];
+    lists.forEach((list) => list.push(entry));
+    let latest = null as AccountProjects | null;
+    const show = async () => {
+      const view = render(<Harness localProjects={[]} liveSshWorkspaceIds={new Set()} onResult={(value) => { latest = value; }} />);
+      await waitFor(() => expect(latest?.projects?.map((project) => project.workspaceId)).toContain("daemon:5e8f"));
+      const own = latest?.ownProjects;
+      view.unmount();
+      latest = null;
+      return own;
+    };
+    try {
+      const identity = createAccountProjectIdentity({
+        ...desktopAccountProjectIdentityDependencies,
+        localProjects: () => [],
+        catalogProjects: async () => { throw new Error("daemon restarting"); },
+      });
+      type Args = Parameters<typeof identity.projectFromAccountEntry>;
+      mocks.resolveProject.mockImplementation((entry: Args[0], self: Args[1], remoteState: Args[2], revision: Args[3]) =>
+        entry.workspaceId === "own" ? identity.projectFromAccountEntry(entry, self, remoteState, revision) : Promise.resolve(daemonProject));
+      expect(await show()).toBeNull();
+    } finally {
+      lists.forEach((list) => list.splice(list.indexOf(entry), 1));
+    }
+    // An entry that is really gone leaves a complete list without it.
+    expect(await show()).toEqual([]);
+  });
+
+  it("reads this machine's id and its own projects again on focus after a failed start", async () => {
+    const { selfMachineId } = await import("./accountProjectIdentity");
+    vi.mocked(selfMachineId).mockResolvedValueOnce(null);
+    const entry = { key: "machine-air/own", machineId: "machine-air", workspaceId: "own", repoRoot: "/own", name: "own" };
+    const lists = [mocks.snapshot.confirmed.projects, mocks.snapshot.document.projects];
+    lists.forEach((list) => list.push(entry));
+    let readable = false;
+    mocks.resolveProject.mockImplementation(async (asked: { workspaceId: string }) => {
+      if (asked.workspaceId !== "own") return daemonProject;
+      if (!readable) throw new Error("daemon restarting");
+      return { workspaceId: "own", repoRoot: "/own" };
+    });
+    let latest = null as AccountProjects | null;
+    try {
+      await act(async () => {
+        render(<Harness localProjects={[]} liveSshWorkspaceIds={new Set()} onResult={(value) => { latest = value; }} />);
+      });
+      expect(latest?.active).toBe(false);
+
+      act(() => { window.dispatchEvent(new Event("focus")); });
+      await waitFor(() => expect(latest?.projects?.map((project) => project.workspaceId)).toContain("daemon:5e8f"));
+      expect(latest?.ownProjects).toBeNull();
+
+      readable = true;
+      act(() => { window.dispatchEvent(new Event("focus")); });
+      await waitFor(() => expect(latest?.ownProjects?.map((project) => project.workspaceId)).toEqual(["own"]));
+    } finally {
+      lists.forEach((list) => list.splice(list.indexOf(entry), 1));
+    }
   });
 
   it("backfills an already-imported local ssh:* project once its machine recovers and never resurrects it after removal", async () => {

@@ -42,6 +42,7 @@ import { DEFAULT_WORKSPACE_ID, type RegisteredProject } from "./tauri";
 /** The text a placeholder row shows through the sidebar's listing-failure slot. */
 export const ACCOUNT_PLACEHOLDER_REASONS: Record<AccountProjectUnavailable, string> = {
   notOnThisMachine: "No longer registered on this machine",
+  notRead: "This machine's project list could not be read",
   serviceTooOld: "This machine's background service needs an update",
   notPaired: "Its machine is not paired with this desktop",
   machineOffline: "Its machine is offline",
@@ -190,7 +191,12 @@ export interface AccountProjects {
   readonly sessionsKept: readonly SessionsKeptEntry[];
 }
 
-type Resolved = { accountId: string; rows: ReadonlyMap<string, AccountProjectResolution> };
+type Resolved = {
+  accountId: string;
+  rows: ReadonlyMap<string, AccountProjectResolution>;
+  /** False while an entry of this machine could not be read: its own list is not complete then. */
+  ownResolved: boolean;
+};
 
 /**
  * Materializes the account sidebar document into this window's project list. Until the account's
@@ -225,8 +231,16 @@ export function useAccountProjects(
   useEffect(() => {
     if (!accountId || self) return;
     let cancelled = false;
-    selfMachineId().then((machineId) => { if (!cancelled) setSelf(machineId); }, () => undefined);
-    return () => { cancelled = true; };
+    const read = () => {
+      selfMachineId().then((machineId) => { if (!cancelled) setSelf(machineId); }, () => undefined);
+    };
+    read();
+    // A daemon that could not say at start may say it now.
+    window.addEventListener("focus", read);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", read);
+    };
   }, [accountId, self]);
   useEffect(() => forgetSelfMachineId, []);
   // Asked again whenever the account or machine changes: the daemon may have been replaced since.
@@ -411,17 +425,26 @@ export function useAccountProjects(
     const entries = document.projects;
     // Every self entry missing from the local list reads the same catalog: one daemon call a pass.
     const catalog = identity.catalogOnce();
+    let ownResolved = true;
+    // This machine's own list could not be read: ask again when the window is next used.
+    const readAgain = () => bumpIdentity();
     void Promise.all(entries.map((entry) =>
-      identity.projectFromAccountEntry(entry, self, remoteState, snapshot.revision, catalog).catch((): AccountProjectResolution => ({
-        key: entry.key, machineId: entry.machineId, workspaceId: entry.workspaceId, label: entry.label, unavailable: "machineOffline",
-      })),
+      identity.projectFromAccountEntry(entry, self, remoteState, snapshot.revision, catalog).catch((): AccountProjectResolution => {
+        if (entry.machineId === self) ownResolved = false;
+        return { key: entry.key, machineId: entry.machineId, workspaceId: entry.workspaceId, label: entry.label, unavailable: "machineOffline" };
+      }),
     )).then((rows) => {
       if (cancelled) return;
+      if (rows.some((row) => isAccountProjectPlaceholder(row) && (row.unavailable === "notRead" || row.unavailable === "serviceTooOld"))) ownResolved = false;
+      if (!ownResolved) window.addEventListener("focus", readAgain);
       const next = new Map(entries.map((entry, index) => [entry.key, rows[index]] as const));
-      setResolved((previous) => previous?.accountId === accountId &&
-        JSON.stringify([...previous.rows]) === JSON.stringify([...next]) ? previous : { accountId, rows: next });
+      setResolved((previous) => previous?.accountId === accountId && previous.ownResolved === ownResolved &&
+        JSON.stringify([...previous.rows]) === JSON.stringify([...next]) ? previous : { accountId, rows: next, ownResolved });
     });
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", readAgain);
+    };
   }, [accountId, document, identity, identityVersion, imported, localProjects, remoteState, self, snapshot.revision]);
 
   const stableProjects = useRef<{ json: string; value: RegisteredProject[] } | null>(null);
@@ -457,13 +480,18 @@ export function useAccountProjects(
     // decided is not shown: its host is not listed, and it may have been removed elsewhere.
     const waiting = new Set(unkeyed);
     const duplicateOf = pairedDuplicateMatcher(projects, sshHosts, remoteState);
+    // SSH rows kept beside their twin: they have no key of their own, so removing one is local.
+    const heldOver = new Set<string>();
     for (const project of localProjects) {
       if (keyByWorkspaceId.has(project.workspaceId)) continue;
       // An SSH row of a paired machine whose project is listed above folds into it
       // (`useSshProjectPromotion`); only a live PTY keeps it shown until that session ends.
-      if (!liveSshWorkspaceIds?.has(project.workspaceId) && duplicateOf(project) !== undefined) continue;
+      const folding = duplicateOf(project) !== undefined;
+      if (folding && !liveSshWorkspaceIds?.has(project.workspaceId)) continue;
+      if (folding) heldOver.add(project.workspaceId);
       const key = localKeyOf(project);
-      const shown = key === null || waiting.has(project.workspaceId) ||
+      // The twin's key may be recorded as synced; that must not hide a row with running programs.
+      const shown = folding || key === null || waiting.has(project.workspaceId) ||
         (key === undefined && project.target?.kind !== "pairedDaemon") ||
         (typeof key === "string" && project.target?.kind === "ssh" && !syncedKeys.has(key));
       if (!shown) continue;
@@ -472,8 +500,9 @@ export function useAccountProjects(
     }
     return {
       projects: keepStable(stableProjects, projects),
-      ownProjects: keepStable(stableOwn, rows ? own : null),
+      ownProjects: keepStable(stableOwn, rows && resolved?.ownResolved ? own : null),
       keyByWorkspaceId,
+      heldOver,
       failures,
     };
     // identityVersion and remoteState change what localKeyOf answers for SSH and paired rows.
@@ -500,7 +529,8 @@ export function useAccountProjects(
   }, []);
 
   const keyOf = useCallback(
-    (project: RegisteredProject) => source?.keyByWorkspaceId.get(project.workspaceId) ?? localKeyOf(project) ?? null,
+    (project: RegisteredProject) => source?.heldOver.has(project.workspaceId) ? null
+      : source?.keyByWorkspaceId.get(project.workspaceId) ?? localKeyOf(project) ?? null,
     [localKeyOf, source],
   );
   const entryOf = useCallback((project: RegisteredProject) => {

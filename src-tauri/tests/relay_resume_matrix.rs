@@ -734,6 +734,7 @@ impl Rig {
                     cwd_relative: None,
                     startup: Startup::Shell,
                     shell: None,
+                    opener: None,
                 },
             })
             .await
@@ -749,7 +750,10 @@ impl Rig {
         };
         let session_id = match ask(
             &self.client,
-            DaemonRequest::PairedTerminalReattach { descriptor },
+            DaemonRequest::PairedTerminalReattach {
+                descriptor,
+                workspace_id: None,
+            },
         )
         .await
         {

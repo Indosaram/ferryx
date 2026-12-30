@@ -1,6 +1,7 @@
 //! Machine-only project routes. Blocking transactions share the daemon admission gate.
 pub mod layout;
 pub mod ssh_worktrees;
+pub mod view;
 pub mod worktrees;
 use super::{
     auth::{DeviceAccessScope, DevicePermission},
@@ -271,6 +272,10 @@ fn status(code: &str) -> u16 {
         | "WORKTREE_SUPERVISOR_WORK"
         | "DIRTY_WORKTREE"
         | "WORKTREE_LOCKED"
+        | "WORKTREE_PANES_UNKNOWN"
+        | "WORKTREE_PANES_CHANGED"
+        | "WORKTREE_PANE_CLOSE_FAILED"
+        | "WORKTREE_PANES_CLOSING"
         | "UNMERGED_BRANCH"
         | "WORKTREE_EXISTS"
         | "WORKTREE_REMOVED_BRANCH_RETAINED"
@@ -867,6 +872,329 @@ pub fn parse_remote_origin_url(config: &str) -> Option<Option<String>> {
     Some(found)
 }
 
+fn strip_single_trailing_newline(raw: &str) -> Option<&str> {
+    let s = raw.strip_suffix('\n').unwrap_or(raw);
+    let s = s.strip_suffix('\r').unwrap_or(s);
+    (!s.contains('\n') && !s.contains('\r')).then_some(s)
+}
+
+fn resolve_git_path_canonical(base: &std::path::Path, raw: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(raw);
+    let resolved = if path.is_absolute() {
+        path
+    } else {
+        crate::worktree::git::normalize_path_for_git(base).join(path)
+    };
+    std::fs::canonicalize(&resolved).ok()
+}
+
+#[cfg(unix)]
+fn has_matching_owner_uid(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.uid() == unsafe { libc::geteuid() })
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn has_matching_owner_uid(_path: &std::path::Path) -> bool {
+    true
+}
+
+fn is_valid_git_head_file(head_path: &std::path::Path) -> bool {
+    match std::fs::symlink_metadata(head_path) {
+        Ok(meta) if meta.is_file() => {}
+        _ => return false,
+    }
+    let Some(raw) = read_small_text(head_path, 4096) else {
+        return false;
+    };
+    let Some(line) = strip_single_trailing_newline(&raw) else {
+        return false;
+    };
+    if is_git_oid(line) {
+        return true;
+    }
+    let Some(target) = line.strip_prefix("ref:") else {
+        return false;
+    };
+    let ref_name = target.trim_start_matches([' ', '\t']);
+    !ref_name.is_empty()
+        && ref_name.starts_with("refs/")
+        && !ref_name
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        && !ref_name.contains('\\')
+        && !ref_name
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+}
+
+fn is_valid_git_dir_layout(git_dir: &std::path::Path, common_dir: &std::path::Path) -> bool {
+    is_valid_git_head_file(&git_dir.join("HEAD"))
+        && common_dir.join("objects").is_dir()
+        && common_dir.join("refs").is_dir()
+        && !common_dir.join("reftable").exists()
+}
+
+fn config_requires_git_fallback(dir: &std::path::Path) -> bool {
+    if dir.join("config.worktree").exists() {
+        return true;
+    }
+    let config_path = dir.join("config");
+    let config = match std::fs::symlink_metadata(&config_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Ok(meta) if meta.is_file() => match read_small_text(&config_path, 256 * 1024) {
+            Some(text) => text,
+            None => return true,
+        },
+        _ => return true,
+    };
+    if config.starts_with('\u{feff}') {
+        return true;
+    }
+    let mut in_core = false;
+    for raw_line in config.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') {
+            let Some(end) = line.find(']') else {
+                return true;
+            };
+            let trailing = line[end + 1..].trim();
+            if !trailing.is_empty() && !trailing.starts_with('#') && !trailing.starts_with(';') {
+                return true;
+            }
+            let raw_header = &line[1..end];
+            if raw_header.is_empty() || raw_header != raw_header.trim() {
+                return true;
+            }
+            let header = raw_header.to_ascii_lowercase();
+            if header == "include"
+                || header.starts_with("include ")
+                || header.starts_with("include\t")
+                || header.starts_with("include.")
+                || header.starts_with("includeif")
+                || header == "extensions"
+            {
+                return true;
+            }
+            in_core = header == "core";
+            continue;
+        }
+        if line.ends_with('\\') {
+            return true;
+        }
+        // Implicit booleans (e.g. `bare`, `worktreeConfig`) and syntax errors must fall back to git.
+        let Some((key, value)) = line.split_once('=') else {
+            return true;
+        };
+        let key = key.trim();
+        if key.eq_ignore_ascii_case("worktreeconfig") {
+            return true;
+        }
+        if in_core {
+            if key.eq_ignore_ascii_case("worktree") {
+                return true;
+            }
+            if key.eq_ignore_ascii_case("bare") && !value.trim().eq_ignore_ascii_case("false") {
+                return true;
+            }
+            if key.eq_ignore_ascii_case("repositoryformatversion") && value.trim() != "0" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_common_dir_fast(git_dir: &std::path::Path) -> Option<PathBuf> {
+    let commondir_file = git_dir.join("commondir");
+    match std::fs::symlink_metadata(&commondir_file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(git_dir.to_path_buf()),
+        Ok(meta) if meta.is_file() => {
+            let raw = read_small_text(&commondir_file, 4096)?;
+            let target = strip_single_trailing_newline(&raw)?;
+            if target.is_empty() || target.trim() != target {
+                return None;
+            }
+            let resolved = resolve_git_path_canonical(git_dir, target)?;
+            resolved.is_dir().then_some(resolved)
+        }
+        _ => None,
+    }
+}
+
+/// Fast-path Git discovery without spawning `git rev-parse`.
+/// Returns:
+/// - `Some(Some((top, git_dir, common_dir)))` when `root` is unambiguously a valid Git repo or
+///   linked worktree root;
+/// - `Some(None)` when neither `root` nor any ancestor contains `.git` (plain directory);
+/// - `None` when Git env overrides, mismatched owner UID, nested `.git` ancestors, custom config,
+///   or corrupt/unusual `.git` metadata require falling back to `git rev-parse`.
+fn resolve_git_dirs_fast(root: &std::path::Path) -> Option<Option<(PathBuf, PathBuf, String)>> {
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+    ] {
+        if std::env::var_os(var).is_some() {
+            return None;
+        }
+    }
+    resolve_git_dirs_fast_inner(root)
+}
+
+fn resolve_git_dirs_fast_inner(
+    root: &std::path::Path,
+) -> Option<Option<(PathBuf, PathBuf, String)>> {
+    let dot_git = root.join(".git");
+    match std::fs::symlink_metadata(&dot_git) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut cursor = root.parent();
+            while let Some(ancestor) = cursor {
+                match std::fs::symlink_metadata(ancestor.join(".git")) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        cursor = ancestor.parent();
+                    }
+                    _ => return None,
+                }
+            }
+            Some(None)
+        }
+        Ok(meta) if meta.is_dir() => {
+            if !has_matching_owner_uid(root) || !has_matching_owner_uid(&dot_git) {
+                return None;
+            }
+            let git_dir = std::fs::canonicalize(&dot_git).ok()?;
+            let common_dir = resolve_common_dir_fast(&git_dir)?;
+            if !has_matching_owner_uid(&common_dir)
+                || !is_valid_git_dir_layout(&git_dir, &common_dir)
+                || config_requires_git_fallback(&common_dir)
+                || (git_dir != common_dir && config_requires_git_fallback(&git_dir))
+            {
+                return None;
+            }
+            Some(Some((
+                root.to_path_buf(),
+                git_dir,
+                common_dir.to_string_lossy().into_owned(),
+            )))
+        }
+        Ok(meta) if meta.is_file() => {
+            if !has_matching_owner_uid(root) || !has_matching_owner_uid(&dot_git) {
+                return None;
+            }
+            let raw = read_small_text(&dot_git, 4096)?;
+            let line = strip_single_trailing_newline(&raw)?;
+            let target = line.strip_prefix("gitdir: ")?;
+            if target.is_empty() || target.trim() != target {
+                return None;
+            }
+            let git_dir = resolve_git_path_canonical(root, target)?;
+            if !git_dir.is_dir() || !has_matching_owner_uid(&git_dir) {
+                return None;
+            }
+            let common_dir = resolve_common_dir_fast(&git_dir)?;
+            if !has_matching_owner_uid(&common_dir)
+                || !is_valid_git_dir_layout(&git_dir, &common_dir)
+                || config_requires_git_fallback(&common_dir)
+                || (git_dir != common_dir && config_requires_git_fallback(&git_dir))
+            {
+                return None;
+            }
+            Some(Some((
+                root.to_path_buf(),
+                git_dir,
+                common_dir.to_string_lossy().into_owned(),
+            )))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorktreeAdminEntry {
+    name: String,
+    gitdir: Option<String>,
+    head_raw: Option<String>,
+    head_resolved: Option<(Option<String>, Option<String>)>,
+    locked: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorktreeAdminFingerprint {
+    repos: Vec<(String, Vec<WorktreeAdminEntry>)>,
+}
+
+/// Subprocess-free fingerprint of linked worktree admin metadata (`<common_dir>/worktrees`)
+/// across every ready Git project. Returns `None` when a repo's worktrees directory cannot be
+/// read so callers conservatively emit an inventory invalidation rather than suppressing it.
+pub(crate) fn worktree_admin_fingerprint(projects: &Projects) -> Option<WorktreeAdminFingerprint> {
+    let mut common_dirs: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for project in &projects.projects {
+        if project.availability == Availability::Ready {
+            if let Some(common_dir) = project.git_common_dir.as_deref() {
+                common_dirs.insert(common_dir);
+            }
+        }
+    }
+    let mut repos = Vec::with_capacity(common_dirs.len());
+    for common_dir in common_dirs {
+        let common_path = std::path::Path::new(common_dir);
+        if common_path.join("reftable").exists() {
+            return None;
+        }
+        let worktrees_dir = common_path.join("worktrees");
+        let mut entries = Vec::new();
+        match std::fs::read_dir(&worktrees_dir) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+            Ok(read_dir) => {
+                for item in read_dir {
+                    let item = item.ok()?;
+                    let entry_path = item.path();
+                    let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
+                        return None;
+                    };
+                    if !meta.is_dir() {
+                        continue;
+                    }
+                    let name = item.file_name().to_string_lossy().into_owned();
+                    let gitdir = read_small_text(&entry_path.join("gitdir"), 4096);
+                    let head_raw = read_small_text(&entry_path.join("HEAD"), 4096);
+                    let head_resolved = read_git_head_files(&entry_path, common_path);
+                    let locked_path = entry_path.join("locked");
+                    let locked = match std::fs::symlink_metadata(&locked_path) {
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                        Ok(_) => Some(read_small_text(&locked_path, 4096).unwrap_or_default()),
+                        Err(_) => return None,
+                    };
+                    entries.push(WorktreeAdminEntry {
+                        name,
+                        gitdir,
+                        head_raw,
+                        head_resolved,
+                        locked,
+                    });
+                }
+            }
+        }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        repos.push((common_dir.to_owned(), entries));
+    }
+    Some(WorktreeAdminFingerprint { repos })
+}
+
 fn read_remote_origin_url(common_dir: &std::path::Path) -> Option<Option<String>> {
     if std::env::var_os("GIT_CONFIG_PARAMETERS").is_some()
         || std::env::var_os("GIT_CONFIG_COUNT").is_some()
@@ -932,36 +1260,45 @@ fn project(
     };
     if p.availability == Availability::Ready {
         let probe = (|| {
-            let Some(rev_out) = git(
-                root,
-                &[
-                    "rev-parse",
-                    "--show-toplevel",
-                    "--git-dir",
-                    "--git-common-dir",
-                ],
-                context,
-            )?
-            else {
-                if root.join(".git").exists() {
-                    p.availability = Availability::Invalid;
-                }
-                return Ok(());
-            };
-            let (top, git_dir, common_dir) = match resolve_rev_parse_paths(root, &rev_out) {
-                Some(values) => values,
+            let (top, git_dir, common_dir) = match resolve_git_dirs_fast(root) {
+                Some(Some(values)) => values,
+                Some(None) => return Ok(()),
                 None => {
-                    let Some(top) = git(root, &["rev-parse", "--show-toplevel"], context)? else {
+                    let Some(rev_out) = git(
+                        root,
+                        &[
+                            "rev-parse",
+                            "--show-toplevel",
+                            "--git-dir",
+                            "--git-common-dir",
+                        ],
+                        context,
+                    )?
+                    else {
                         if root.join(".git").exists() {
                             p.availability = Availability::Invalid;
                         }
                         return Ok(());
                     };
-                    let common = git(root, &["rev-parse", "--git-common-dir"], context)?
-                        .filter(|raw| !raw.is_empty())
-                        .map(|raw| resolve_git_path(root, &raw).to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    (resolve_git_path(root, &top), PathBuf::new(), common)
+                    match resolve_rev_parse_paths(root, &rev_out) {
+                        Some(values) => values,
+                        None => {
+                            let Some(top) = git(root, &["rev-parse", "--show-toplevel"], context)?
+                            else {
+                                if root.join(".git").exists() {
+                                    p.availability = Availability::Invalid;
+                                }
+                                return Ok(());
+                            };
+                            let common = git(root, &["rev-parse", "--git-common-dir"], context)?
+                                .filter(|raw| !raw.is_empty())
+                                .map(|raw| {
+                                    resolve_git_path(root, &raw).to_string_lossy().into_owned()
+                                })
+                                .unwrap_or_default();
+                            (resolve_git_path(root, &top), PathBuf::new(), common)
+                        }
+                    }
                 }
             };
             if std::fs::canonicalize(&top).ok().as_deref() != Some(root) {
@@ -1021,6 +1358,13 @@ enum ProjectListScope {
 pub async fn event_projects(
     service: Arc<crate::daemon::workspace_service::DaemonWorkspaceService>,
 ) -> Result<Projects, String> {
+    let (projects, _) = event_projects_with_worktree_fingerprint(service).await?;
+    Ok(projects)
+}
+
+pub(crate) async fn event_projects_with_worktree_fingerprint(
+    service: Arc<crate::daemon::workspace_service::DaemonWorkspaceService>,
+) -> Result<(Projects, Option<WorktreeAdminFingerprint>), String> {
     let permit = service
         .project_reads
         .clone()
@@ -1039,7 +1383,12 @@ pub async fn event_projects(
     };
     ferryx_foundation::blocking::run_blocking(move || {
         let (_permit, _grant) = (permit, grant);
-        Ok(project_inventory(&service, &context, ProjectListScope::All))
+        let projects = match project_inventory(&service, &context, ProjectListScope::All) {
+            Ok(projects) => projects,
+            Err(error) => return Ok(Err(error)),
+        };
+        let fingerprint = worktree_admin_fingerprint(&projects);
+        Ok(Ok((projects, fingerprint)))
     })
     .await
     .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".to_owned())?
@@ -1379,6 +1728,15 @@ pub async fn sidebar(State(state): State<Arc<RemoteGatewayState>>, headers: Head
                     model
                 });
                 let mut body = serde_json::json!({ "model": model });
+                // The saved rows stay; the reader overlays what the owner daemon holds now.
+                if !services.workspaces.sidebar.desktop_connected() {
+                    body["live"] = false.into();
+                    // Their registry rows remain, so the reader must not add them back.
+                    match services.workspaces.removed_desktop_projects() {
+                        Ok(removed) => body["removedProjects"] = removed.into(),
+                        Err(error) => tracing::warn!(%error, "Removed projects unreadable"),
+                    }
+                }
                 if let Some(lifecycle) = lifecycle {
                     body["lifecycle"] = lifecycle;
                 }
@@ -1735,4 +2093,193 @@ pub async fn operation(
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod fast_git_probe_tests {
+    use super::*;
+
+    fn create_valid_git_dir(git_dir: &std::path::Path) {
+        std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+        std::fs::create_dir_all(git_dir.join("refs")).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
+
+    #[test]
+    fn resolve_git_dirs_fast_covers_plain_standard_worktree_and_fallbacks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+
+        // Plain directory without any ancestor `.git` resolves directly without spawning git.
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(resolve_git_dirs_fast_inner(&plain), Some(None));
+
+        // Standard repo with a branch whose name contains "worktree" still hits the fast path.
+        let repo = base.join("repo");
+        let git_dir = repo.join(".git");
+        create_valid_git_dir(&git_dir);
+        std::fs::write(
+            git_dir.join("config"),
+            "[core]\n\tbare = false\n[branch \"feat/worktree-fix\"]\n\tremote = origin\n",
+        )
+        .unwrap();
+        let expected_common = git_dir.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_git_dirs_fast_inner(&repo),
+            Some(Some((
+                repo.clone(),
+                git_dir.clone(),
+                expected_common.clone()
+            )))
+        );
+
+        // Nested subdirectory falls back to git rev-parse so Invalid detection matches Git.
+        let nested = repo.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(resolve_git_dirs_fast_inner(&nested), None);
+
+        // Linked worktree (.git file + relative commondir, including CRLF) resolves directly.
+        let wt_git_dir = git_dir.join("worktrees").join("wt1");
+        let wt = base.join("wt1");
+        std::fs::create_dir_all(&wt_git_dir).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt_git_dir.join("HEAD"), "ref: refs/heads/feat\r\n").unwrap();
+        std::fs::write(wt_git_dir.join("commondir"), "../..\r\n").unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: ../repo/.git/worktrees/wt1\r\n").unwrap();
+        assert_eq!(
+            resolve_git_dirs_fast_inner(&wt),
+            Some(Some((wt.clone(), wt_git_dir, expected_common)))
+        );
+
+        // Invalid `.git` file formats must fall back to git rev-parse.
+        for bad_gitfile in [
+            "gitdir:../repo/.git/worktrees/wt1\n",
+            "  gitdir: ../repo/.git/worktrees/wt1\n",
+            "\ngitdir: ../repo/.git/worktrees/wt1\n",
+            "gitdir: ../repo/.git/worktrees/wt1 \n",
+        ] {
+            std::fs::write(wt.join(".git"), bad_gitfile).unwrap();
+            assert_eq!(
+                resolve_git_dirs_fast_inner(&wt),
+                None,
+                "invalid gitdir file must fall back: {bad_gitfile:?}"
+            );
+        }
+
+        // Corrupt `.git` missing HEAD, objects/, refs/, or with invalid HEAD falls back.
+        let no_head = base.join("no-head");
+        std::fs::create_dir_all(no_head.join(".git/objects")).unwrap();
+        std::fs::create_dir_all(no_head.join(".git/refs")).unwrap();
+        assert_eq!(resolve_git_dirs_fast_inner(&no_head), None);
+
+        let no_objects = base.join("no-objects");
+        std::fs::create_dir_all(no_objects.join(".git/refs")).unwrap();
+        std::fs::write(no_objects.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(resolve_git_dirs_fast_inner(&no_objects), None);
+
+        let no_refs = base.join("no-refs");
+        std::fs::create_dir_all(no_refs.join(".git/objects")).unwrap();
+        std::fs::write(no_refs.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(resolve_git_dirs_fast_inner(&no_refs), None);
+
+        let bad_head = base.join("bad-head");
+        create_valid_git_dir(&bad_head.join(".git"));
+        for bad_head_content in [
+            "not-a-valid-head\n",
+            "\nref: refs/heads/main\n",
+            "ref: refs/heads/bad name\n",
+        ] {
+            std::fs::write(bad_head.join(".git/HEAD"), bad_head_content).unwrap();
+            assert_eq!(
+                resolve_git_dirs_fast_inner(&bad_head),
+                None,
+                "invalid HEAD must fall back: {bad_head_content:?}"
+            );
+        }
+
+        // Config edge cases (implicit booleans, inline directives, extensions, BOM, format v1).
+        for cfg in [
+            "[core]\n\tbare = true\n",
+            "[core]\n\tbare\n",
+            "[core] bare = true\n",
+            "[core]\n\tworktree = /tmp/other\n",
+            "[core] worktree = /tmp/other\n",
+            "[core]\n\trepositoryformatversion = 1\n",
+            "[ core ]\n\tbare = false\n",
+            "[include]\n\tpath = extra.gitconfig\n",
+            "[include.extra]\n\tpath = extra.gitconfig\n",
+            "[includeIf \"gitdir:/tmp/\"]\n\tpath = extra.gitconfig\n",
+            "[extensions]\n\tworktreeConfig = true\n",
+            "[extensions]\n\tworktreeConfig\n",
+            "\u{feff}[core]\n\tbare = true\n",
+        ] {
+            std::fs::write(git_dir.join("config"), cfg).unwrap();
+            assert_eq!(
+                resolve_git_dirs_fast_inner(&repo),
+                None,
+                "config must fall back: {cfg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn worktree_admin_fingerprint_detects_linked_worktree_add_branch_lock_and_remove() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo = base.join("repo");
+        let git_dir = repo.join(".git");
+        create_valid_git_dir(&git_dir);
+
+        let projects = Projects {
+            revision: crate::scoped_contracts::Epoch(1),
+            completeness: Completeness::Complete,
+            desktop_local_snapshot_exists: false,
+            projects: vec![Project {
+                workspace_id: "repo".into(),
+                repo_root: repo.to_string_lossy().into(),
+                git_root: Some(repo.to_string_lossy().into()),
+                git_common_dir: Some(git_dir.to_string_lossy().into()),
+                git_remote: None,
+                git_branch: Some("main".into()),
+                git_head: None,
+                availability: Availability::Ready,
+                revision: crate::scoped_contracts::Epoch(1),
+            }],
+            unavailable_workspace_ids: Vec::new(),
+        };
+
+        let fp0 = worktree_admin_fingerprint(&projects).unwrap();
+        let wt_admin = git_dir.join("worktrees").join("feat");
+        std::fs::create_dir_all(&wt_admin).unwrap();
+        std::fs::write(wt_admin.join("gitdir"), "/tmp/wt/.git\n").unwrap();
+        std::fs::write(wt_admin.join("HEAD"), "ref: refs/heads/feat\n").unwrap();
+        let fp1 = worktree_admin_fingerprint(&projects).unwrap();
+        assert_ne!(fp0, fp1, "adding linked worktree must change fingerprint");
+
+        std::fs::write(wt_admin.join("HEAD"), "ref: refs/heads/feat-2\n").unwrap();
+        let fp2 = worktree_admin_fingerprint(&projects).unwrap();
+        assert_ne!(
+            fp1, fp2,
+            "switching linked worktree branch must change fingerprint"
+        );
+
+        std::fs::write(wt_admin.join("locked"), "busy\n").unwrap();
+        let fp3 = worktree_admin_fingerprint(&projects).unwrap();
+        assert_ne!(fp2, fp3, "locking linked worktree must change fingerprint");
+
+        std::fs::remove_dir_all(&wt_admin).unwrap();
+        let fp4 = worktree_admin_fingerprint(&projects).unwrap();
+        assert_eq!(
+            fp4, fp0,
+            "removing linked worktree restores baseline fingerprint"
+        );
+
+        std::fs::create_dir_all(git_dir.join("reftable")).unwrap();
+        assert_eq!(
+            worktree_admin_fingerprint(&projects),
+            None,
+            "reftable repo conservatively disables fingerprint suppression"
+        );
+    }
 }

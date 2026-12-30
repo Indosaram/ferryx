@@ -370,6 +370,36 @@ pub struct DaemonSessionRequest {
     pub shell: Option<String>,
 }
 
+/// Registers `repo_path` as a project of the target daemon and returns the target's own id for it.
+/// The request id derives from `client_request_id`, so a repeat replays the host journal.
+pub async fn register_project(
+    service: &PairedHostService,
+    view: &HostView,
+    client_request_id: &str,
+    repo_path: String,
+) -> Result<String, crate::client::ClientError> {
+    use crate::client::{ClientError, MachineClient, Operation, OperationRequest, OperationResult};
+    let registered = MachineClient::new()
+        .execute(
+            service,
+            OperationRequest {
+                host_id: view.host_id.clone(),
+                generation: view.generation,
+                operation: Operation::RegisterProject {
+                    request: ferryx_daemon_client::remote::machine_protocol::RegisterRequest {
+                        request_id: derived_request_id(client_request_id, "register"),
+                        repo_path,
+                    },
+                },
+            },
+        )
+        .await?;
+    match registered.result {
+        OperationResult::RegisterProject(project) => Ok(project.remote_workspace_id),
+        _ => Err(ClientError::local("PAIRED_HOST_INVALID_RESPONSE")),
+    }
+}
+
 /// Registers the project on the target daemon and creates the session there. Both request ids
 /// derive from the client request id, so a retried spawn replays the host journal instead of
 /// opening a second PTY.
@@ -399,21 +429,14 @@ pub async fn create_session(
         )
     };
     let unexpected = || IpcError::internal("Paired host returned an unexpected response");
-    let registered = execute(Operation::RegisterProject {
-        request: m::RegisterRequest {
-            request_id: derived_request_id(&request.client_request_id, "register"),
-            repo_path: request.repo_path,
-        },
-    })
-    .await
-    .map_err(client_error)?;
-    let OperationResult::RegisterProject(project) = registered.result else {
-        return Err(unexpected());
-    };
+    let remote_workspace_id =
+        register_project(service, view, &request.client_request_id, request.repo_path)
+            .await
+            .map_err(client_error)?;
     let created = execute(Operation::CreateSession {
         request: m::CreateSessionRequest {
             request_id: derived_request_id(&request.client_request_id, "create"),
-            workspace_id: project.remote_workspace_id,
+            workspace_id: remote_workspace_id,
             worktree: None,
             worktree_path: None,
             cols: request.cols,
@@ -422,6 +445,7 @@ pub async fn create_session(
             cwd_relative: request.cwd_relative,
             startup: request.startup,
             shell: request.shell,
+            opener: None,
         },
     })
     .await
@@ -442,8 +466,39 @@ pub async fn close_session(
     host_id: &str,
     generation: ferryx_foundation::scoped_contracts::Epoch,
     target: &ferryx_daemon_client::remote::machine_protocol::RemoteTerminalTarget,
+    remove_panes: bool,
 ) -> Result<(), crate::client::ClientError> {
-    let error = match close_once(service, host_id, generation, target).await {
+    let request_id = uuid::Uuid::new_v4().to_string();
+    close_session_as(
+        service,
+        host_id,
+        generation,
+        target,
+        remove_panes,
+        &request_id,
+    )
+    .await
+}
+
+/// [`close_session`] under a request id the caller keeps, so a resend is the same close.
+pub async fn close_session_as(
+    service: &PairedHostService,
+    host_id: &str,
+    generation: ferryx_foundation::scoped_contracts::Epoch,
+    target: &ferryx_daemon_client::remote::machine_protocol::RemoteTerminalTarget,
+    remove_panes: bool,
+    request_id: &str,
+) -> Result<(), crate::client::ClientError> {
+    let error = match close_once(
+        service,
+        host_id,
+        generation,
+        target,
+        remove_panes,
+        request_id,
+    )
+    .await
+    {
         Err(error) if error.code == "PAIRED_HOST_STALE_GENERATION" => error,
         other => return other,
     };
@@ -457,10 +512,32 @@ pub async fn close_session(
     match current {
         None => Ok(()),
         Some(current) if current != generation => {
-            close_once(service, host_id, current, target).await
+            close_once(service, host_id, current, target, remove_panes, request_id).await
         }
         Some(_) => Err(error),
     }
+}
+
+/// Whether a session list proves that nothing runs under `session_id`. A partial list may omit a
+/// running session, so only a complete one does; the close stays pending otherwise.
+fn listing_shows_stopped(
+    listed: &ferryx_daemon_client::remote::machine_protocol::Sessions,
+    session_id: &str,
+) -> Result<(), crate::client::ClientError> {
+    use ferryx_daemon_client::remote::machine_protocol::Completeness;
+    if listed
+        .sessions
+        .iter()
+        .any(|row| row.running && row.target.session_id == session_id)
+    {
+        return Err(crate::client::ClientError::local("SESSION_STILL_RUNNING"));
+    }
+    if listed.completeness != Completeness::Complete {
+        return Err(crate::client::ClientError::local(
+            "MACHINE_SERVICE_UNAVAILABLE",
+        ));
+    }
+    Ok(())
 }
 
 async fn close_once(
@@ -468,8 +545,27 @@ async fn close_once(
     host_id: &str,
     generation: ferryx_foundation::scoped_contracts::Epoch,
     target: &ferryx_daemon_client::remote::machine_protocol::RemoteTerminalTarget,
+    remove_panes: bool,
+    request_id: &str,
 ) -> Result<(), crate::client::ClientError> {
-    use crate::client::{MachineClient, Operation, OperationRequest};
+    use crate::client::{MachineClient, Operation, OperationRequest, OperationResult};
+    use ferryx_daemon_client::daemon::protocol::PANE_CONTINUITY_CAPABILITY;
+    // A host without the capability refuses the unknown key, so it gets a bare close.
+    // A failed probe says nothing about the host: the close stays unsent.
+    let remove_panes = remove_panes && {
+        let answer = MachineClient::new()
+            .execute(
+                service,
+                OperationRequest {
+                    host_id: host_id.to_string(),
+                    generation,
+                    operation: Operation::Capabilities,
+                },
+            )
+            .await?;
+        matches!(answer.result, OperationResult::Capabilities(capabilities)
+            if capabilities.capabilities.iter().any(|name| name == PANE_CONTINUITY_CAPABILITY))
+    };
     let result = MachineClient::new()
         .execute(
             service,
@@ -479,8 +575,9 @@ async fn close_once(
                 operation: Operation::CloseSession {
                     session_id: target.session_id.clone(),
                     request: ferryx_daemon_client::remote::machine_protocol::CloseSessionRequest {
-                        request_id: uuid::Uuid::new_v4().to_string(),
+                        request_id: request_id.to_owned(),
                         daemon_epoch: target.daemon_epoch,
+                        remove_panes,
                     },
                 },
             },
@@ -488,6 +585,26 @@ async fn close_once(
         .await;
     match result {
         Ok(_) => Ok(()),
+        // A target refuses a bare close of a session it opened itself with the same answer as a
+        // missing one, so only its session list proves that nothing runs under this id.
+        Err(error) if error.code == "SESSION_NOT_FOUND" => {
+            let listed = MachineClient::new()
+                .execute(
+                    service,
+                    OperationRequest {
+                        host_id: host_id.to_string(),
+                        generation,
+                        operation: Operation::Sessions { workspace_id: None },
+                    },
+                )
+                .await?;
+            let OperationResult::Sessions(sessions) = listed.result else {
+                return Err(crate::client::ClientError::local(
+                    "PAIRED_HOST_INVALID_RESPONSE",
+                ));
+            };
+            listing_shows_stopped(&sessions, &target.session_id)
+        }
         Err(error) if close_answer_means_gone(&error.code) => Ok(()),
         Err(error) => Err(error),
     }
@@ -501,6 +618,292 @@ pub fn close_answer_means_gone(code: &str) -> bool {
         code,
         "SESSION_NOT_FOUND" | "STALE_EPOCH" | "SESSION_EXPIRED"
     )
+}
+
+/// What a target daemon says about a session whose paired proxy can no longer attach.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LostSession {
+    /// The target restored the pane as this running session.
+    Replaced(Box<ferryx_daemon_client::remote::machine_protocol::Session>),
+    /// The target is still restoring it, or could not be asked.
+    Pending,
+    /// The target runs nothing for it. `target_restores` means the target brings back its own
+    /// panes, so no client may resume this one.
+    Gone {
+        target_restores: bool,
+        /// The end a target that restores its panes recorded for this one. A row it still lists,
+        /// such as a failed restore, leaves this unset.
+        ended: Option<ferryx_daemon_client::terminal::paired_runtime::TargetPaneEnd>,
+        /// Why the target could not restore a pane it still lists.
+        continuity: Option<ferryx_daemon_client::daemon::protocol::PaneContinuity>,
+    },
+}
+
+/// The answer for a session the target neither runs nor lists. Without a recorded end the pane
+/// may simply have been lost, so it stays on the client's resume path.
+fn gone_session(
+    capabilities: &[String],
+    ended: Option<ferryx_daemon_client::terminal::paired_runtime::TargetPaneEnd>,
+) -> LostSession {
+    use ferryx_daemon_client::daemon::protocol::PANE_CONTINUITY_CAPABILITY;
+    let ended = ended.filter(|_| {
+        capabilities
+            .iter()
+            .any(|name| name == PANE_CONTINUITY_CAPABILITY)
+    });
+    LostSession::Gone {
+        target_restores: ended.is_some(),
+        ended,
+        continuity: None,
+    }
+}
+
+/// The row that replaced `lost`, if `sessions` lists one: the id the target named for it, or the
+/// row recovered from it. `None` means the list says nothing about the lost session.
+pub fn classify_replacement(
+    sessions: &ferryx_daemon_client::remote::machine_protocol::Sessions,
+    lost: &str,
+    named: Option<&str>,
+) -> Option<LostSession> {
+    use ferryx_daemon_client::daemon::protocol::PaneContinuityState as State;
+    let row = sessions.sessions.iter().find(|row| {
+        row.target.session_id != lost
+            && (named == Some(row.target.session_id.as_str())
+                || row
+                    .continuity
+                    .as_ref()
+                    .is_some_and(|c| c.recovered_from.as_deref() == Some(lost)))
+    })?;
+    if row.running {
+        return Some(LostSession::Replaced(Box::new(row.clone())));
+    }
+    Some(match &row.continuity {
+        Some(continuity) if continuity.state == State::Restoring => LostSession::Pending,
+        // A pane the target does not restore itself stays on the client's resume path.
+        Some(continuity) => LostSession::Gone {
+            target_restores: continuity.owned,
+            ended: None,
+            continuity: Some(continuity.clone()),
+        },
+        None => LostSession::Gone {
+            target_restores: false,
+            ended: None,
+            continuity: None,
+        },
+    })
+}
+
+/// What the target's list alone says about `lost`. While the target still runs it, the refusal that
+/// brought us here is out of date, or says that another device controls it.
+fn settled_by_list(
+    sessions: &ferryx_daemon_client::remote::machine_protocol::Sessions,
+    lost: &ferryx_daemon_client::remote::machine_protocol::RemoteTerminalTarget,
+) -> Option<LostSession> {
+    if sessions
+        .sessions
+        .iter()
+        .any(|row| row.running && row.target == *lost)
+    {
+        return Some(LostSession::Pending);
+    }
+    classify_replacement(sessions, &lost.session_id, None)
+}
+
+type SessionList = Option<Arc<ferryx_daemon_client::remote::machine_protocol::Sessions>>;
+
+/// Everything the target lists; `None` when it could not be asked.
+pub async fn list_target_sessions(
+    service: &PairedHostService,
+    host_id: &str,
+    generation: ferryx_foundation::scoped_contracts::Epoch,
+) -> SessionList {
+    use crate::client::{MachineClient, Operation, OperationRequest, OperationResult};
+    let request = OperationRequest {
+        host_id: host_id.to_owned(),
+        generation,
+        operation: Operation::Sessions { workspace_id: None },
+    };
+    match MachineClient::new().execute(service, request).await {
+        Ok(listed) => match listed.result {
+            OperationResult::Sessions(sessions) => Some(Arc::new(sessions)),
+            _ => None,
+        },
+        Err(_) => None,
+    }
+}
+
+/// How long one list answers for the panes of a host. A desktop asks for its held panes one after
+/// another, every 30 s: long enough for one such round, too short to reach into the next.
+const HELD_LIST_TTL: Duration = Duration::from_secs(10);
+
+/// The last list of each host, shared by the panes another device controls there. A host that
+/// announces a change is listed again, and one that did not answer is not asked once per pane.
+#[derive(Default)]
+pub struct HeldSessionLists(Mutex<HeldLists>);
+
+#[derive(Default)]
+struct HeldLists {
+    changes: u64,
+    by_host: HashMap<String, HeldList>,
+}
+
+struct HeldList {
+    generation: ferryx_foundation::scoped_contracts::Epoch,
+    listed_at: tokio::time::Instant,
+    sessions: SessionList,
+}
+
+impl HeldSessionLists {
+    pub async fn get<F: Future<Output = SessionList>>(
+        &self,
+        host_id: &str,
+        generation: ferryx_foundation::scoped_contracts::Epoch,
+        list: impl FnOnce() -> F,
+    ) -> SessionList {
+        let changes = {
+            let lists = self.lock();
+            if let Some(known) = lists.by_host.get(host_id).filter(|known| {
+                known.generation == generation && known.listed_at.elapsed() < HELD_LIST_TTL
+            }) {
+                return known.sessions.clone();
+            }
+            lists.changes
+        };
+        let sessions = list().await;
+        let mut lists = self.lock();
+        // A change announced meanwhile may be missing from this list.
+        if lists.changes == changes {
+            lists.by_host.insert(
+                host_id.to_owned(),
+                HeldList {
+                    generation,
+                    listed_at: tokio::time::Instant::now(),
+                    sessions: sessions.clone(),
+                },
+            );
+        }
+        sessions
+    }
+
+    /// The host announced that its sessions changed.
+    pub fn forget(&self, host_id: &str) {
+        let mut lists = self.lock();
+        lists.changes += 1;
+        lists.by_host.remove(host_id);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HeldLists> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Asks the target what became of `lost`, whose attach it refused, given what it lists. Only a
+/// session that list does not settle is looked up by itself.
+pub async fn locate_lost_session(
+    service: &PairedHostService,
+    host_id: &str,
+    generation: ferryx_foundation::scoped_contracts::Epoch,
+    lost: &ferryx_daemon_client::remote::machine_protocol::RemoteTerminalTarget,
+    sessions: &ferryx_daemon_client::remote::machine_protocol::Sessions,
+) -> LostSession {
+    use crate::client::{MachineClient, Operation, OperationRequest, OperationResult};
+    use ferryx_daemon_client::remote::machine_protocol as m;
+    if let Some(found) = settled_by_list(sessions, lost) {
+        return found;
+    }
+    let client = MachineClient::new();
+    let execute = |operation| {
+        client.execute(
+            service,
+            OperationRequest {
+                host_id: host_id.to_owned(),
+                generation,
+                operation,
+            },
+        )
+    };
+    use ferryx_daemon_client::terminal::paired_runtime::TargetPaneEnd;
+    let mut ended = None;
+    // Whether the target's next start can offer the pane again; one that does not say may.
+    let mut may_return = true;
+    match execute(Operation::Session {
+        session_id: lost.session_id.clone(),
+        daemon_epoch: lost.daemon_epoch,
+    })
+    .await
+    {
+        Ok(described) => match described.result {
+            OperationResult::Session(m::SessionDetail::Exited { session, exit }) => {
+                may_return = session
+                    .continuity
+                    .and_then(|continuity| continuity.may_return)
+                    .unwrap_or(exit.code != Some(0));
+                ended = Some(TargetPaneEnd::Ended)
+            }
+            OperationResult::Session(m::SessionDetail::Expired { .. }) => {}
+            // The target still runs it: the refusal that brought us here is out of date.
+            _ => return LostSession::Pending,
+        },
+        Err(error) => {
+            let named = error
+                .machine_error
+                .as_ref()
+                .and_then(|refusal| refusal.details.get("replacementSessionId"))
+                .and_then(serde_json::Value::as_str);
+            if let Some(named) = named {
+                return classify_replacement(sessions, &lost.session_id, Some(named))
+                    .unwrap_or(LostSession::Pending);
+            }
+            if !close_answer_means_gone(&error.code) {
+                return LostSession::Pending;
+            }
+            let detail = |name: &str| {
+                error
+                    .machine_error
+                    .as_ref()
+                    .and_then(|refusal| refusal.details.get(name))
+            };
+            may_return = detail("paneMayReturn")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            ended = match detail("paneEnded").and_then(serde_json::Value::as_str) {
+                Some("closed") => Some(TargetPaneEnd::Closed),
+                Some("exited") => Some(TargetPaneEnd::Ended),
+                _ => None,
+            };
+        }
+    }
+    // A recorded end is proof by itself; any other absence needs a complete list.
+    if ended.is_none() && sessions.completeness != m::Completeness::Complete {
+        return LostSession::Pending;
+    }
+    let Ok(answered) = execute(Operation::Capabilities).await else {
+        return LostSession::Pending;
+    };
+    let OperationResult::Capabilities(capabilities) = answered.result else {
+        return LostSession::Pending;
+    };
+    let mut gone = gone_session(&capabilities.capabilities, ended);
+    if let LostSession::Gone {
+        ended: Some(TargetPaneEnd::Ended),
+        continuity,
+        ..
+    } = &mut gone
+    {
+        *continuity = Some(ferryx_daemon_client::daemon::protocol::PaneContinuity {
+            state: ferryx_daemon_client::daemon::protocol::PaneContinuityState::None,
+            owned: true,
+            recovered_from: None,
+            reason: None,
+            awaits_tab_in: None,
+            unclaimed: false,
+            background: false,
+            may_return: Some(may_return),
+        });
+    }
+    gone
 }
 
 /// A UUID the host journal accepts, stable for one client request and purpose.

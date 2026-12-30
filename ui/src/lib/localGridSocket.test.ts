@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createLocalGridSocket } from "./localGridSocket";
+import { terminalInputQueue } from "./nativeTerminalInputQueue";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({
@@ -17,6 +18,26 @@ function deferred() {
 afterEach(() => vi.restoreAllMocks());
 
 describe("local grid input", () => {
+  it("does not send the end of a line whose beginning the native pane lost", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const nextSent = deferred();
+    const writes: unknown[] = [];
+    invoke.mockImplementation((command: string, args: { data?: string }) => {
+      if (command === "cmd_terminal_write") { writes.push(args.data); nextSent.resolve(); }
+      return Promise.resolve("stream");
+    });
+    terminalInputQueue.markInputLost("swapped");
+    const onInputLost = vi.fn();
+    const socket = createLocalGridSocket("swapped", onInputLost);
+    socket.send("tail");
+    socket.send("\r");
+    socket.send("next");
+    await nextSent.promise;
+    socket.close();
+    expect(writes).toEqual(["next"]);
+    expect(onInputLost.mock.calls).toEqual([[true], [true], [false]]);
+  });
+
   it("serializes writes across sockets for the same session without blocking other sessions", async () => {
     const started = deferred();
     const release = deferred();

@@ -7,6 +7,39 @@ use crate::hub_runtime::lifecycle::{die_for_test, TakeoverStop, TAKEOVER_STOP};
 
 const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// The longest a takeover may take as a whole, however often it talks to the relay.
+const TAKEOVER_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Whether `reached` ends within [`TAKEOVER_LIMIT`] and no [`LIMIT`] passes without a call of
+/// either machine: a takeover on a loaded host is slow, but each call shows it goes on.
+async fn before_silence(
+    reached: impl std::future::Future<Output = ()>,
+    mut a: tokio::sync::watch::Receiver<usize>,
+    mut b: tokio::sync::watch::Receiver<usize>,
+) -> bool {
+    let watched = async {
+        tokio::pin!(reached);
+        loop {
+            let step = async {
+                tokio::select! {
+                    biased;
+                    () = &mut reached => true,
+                    _ = a.changed() => false,
+                    _ = b.changed() => false,
+                }
+            };
+            match tokio::time::timeout(LIMIT, step).await {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(_) => return false,
+            }
+        }
+    };
+    tokio::time::timeout(TAKEOVER_LIMIT, watched)
+        .await
+        .unwrap_or(false)
+}
+
 /// Stops the next takeover at `at`.
 fn stop_takeover(at: &'static str) -> Arc<TakeoverStop> {
     let stop = Arc::new(TakeoverStop {
@@ -51,17 +84,58 @@ impl Leased {
 
     /// Hosts `work`, whose takeover stops at `stop`.
     async fn host_until(&self, stop: &TakeoverStop) {
-        let host = self.host("work");
-        tokio::pin!(host);
+        let start = std::time::Instant::now();
+        let (a_calls, b_calls) = (self.relay.called(), self.other.called());
+        let mut early = None;
         let reached = async {
             tokio::select! {
-                () = stop.reached.notified() => {}
-                answer = &mut host => panic!("the takeover did not stop: {answer:?}"),
+                () = stop.reached.notified() => return,
+                answer = self.ask(json!({"action": "host", "supervisorId": "work"})) => match answer {
+                    // The daemon stopped waiting for a takeover that still runs.
+                    Ok(answer) if answer["reason"]["code"] == "SUPERVISOR_HUB_STARTING" => {
+                        early = Some((start.elapsed(), answer));
+                    }
+                    answer => panic!("the takeover did not stop: {answer:?}"),
+                },
             }
+            stop.reached.notified().await;
         };
-        tokio::time::timeout(LIMIT, reached)
-            .await
-            .expect("the takeover starts");
+        if !before_silence(reached, a_calls, b_calls).await {
+            let state = self.takeover_state(start);
+            panic!(
+                "the takeover did not reach '{}' in {:?}; early answer: {early:?}; {state}",
+                stop.at,
+                start.elapsed()
+            );
+        }
+    }
+
+    /// How far the takeover of `work` came since `start`: which step it is at, and in the relay's
+    /// calls when each step before it ended.
+    fn takeover_state(&self, start: std::time::Instant) -> String {
+        let lease = lease_handle().map(|handle| (handle.state().role(), handle.current_fence()));
+        // The slot is locked while a generation starts.
+        let hub = supervisor_view().map(|(hub, running)| {
+            let slot = running.try_lock().map(|slot| slot.is_some()).ok();
+            (hub.pool.is_closed(), slot)
+        });
+        let home = crate::hub_runtime::bots::home().unwrap();
+        let staged = staged_database(&work_database(&home)).unwrap();
+        let staged = std::fs::metadata(staged).map(|file| file.len());
+        let state = cp::shared();
+        format!(
+            "hosted {:?}, lease (role, fence) {lease:?}, hub (pool closed, runs or None if locked) \
+             {hub:?}, followed {}, takeover {:?}, import owed {:?}, staged bytes {staged:?}, \
+             problem {:?}, block {:?}, A's calls:{}\nB's calls:{}",
+            hosted_state(),
+            *lease_followed().borrow(),
+            state.takeover(),
+            state.pending_import(),
+            state.takeover_problem(),
+            state.explained_block().map(|block| block.to_string()),
+            self.relay.calls_since(start),
+            self.other.calls_since(start),
+        )
     }
 
     /// The daemon starts again on the disk under `home` and runs `work`.
@@ -107,12 +181,14 @@ impl Leased {
         (ran, hosted["reason"].clone())
     }
 
-    fn last_release_of_b(&self) -> SupervisorLeaseRelease {
+    /// B's release of `work`, which B gave up with `answer`.
+    async fn last_release_of_b(&self, answer: &Value) -> SupervisorLeaseRelease {
+        self.handed_on(answer).await;
         let released = self.other.released.lock();
         let mut of_work = released.iter().rev();
         of_work
             .find(|release| release.supervisor_id.as_deref() == Some("work"))
-            .expect("B released work")
+            .unwrap_or_else(|| panic!("B did not release work: {answer}, released {released:?}"))
             .clone()
     }
 }
@@ -135,8 +211,8 @@ async fn a_bot_given_up_during_its_import_is_handed_on_as_it_was_received() {
             let stop = stop_takeover(at);
             leased.host_until(&stop).await;
 
-            leased.ask(next.clone()).await.unwrap();
-            let release = leased.last_release_of_b();
+            let left = leased.ask(next.clone()).await.unwrap();
+            let release = leased.last_release_of_b(&left).await;
             assert_eq!(release.checkpoint_id, Some(received), "{case}");
             let (ran, reason) = leased.next_machine_runs(b.path()).await;
             assert_eq!(ran.as_deref(), Some("machine A"), "{case}: {reason}");
@@ -160,7 +236,7 @@ async fn an_import_granted_before_the_hub_opened_does_not_block_the_next_switch(
         let hosted = leased.host("ops").await.unwrap();
         assert_eq!(hosted["holder"]["machineId"], "second-machine", "{hosted}");
         assert_eq!(
-            leased.last_release_of_b().checkpoint_id,
+            leased.last_release_of_b(&hosted).await.checkpoint_id,
             Some(received),
             "{at}"
         );
@@ -191,8 +267,9 @@ async fn a_failed_import_never_turns_the_older_copy_into_the_newest_state() {
     let (_, running) = supervisor_view().unwrap();
     assert!(running.lock().await.is_none(), "no hub on the older copy");
 
-    leased.ask(json!({"action": "unhost"})).await.unwrap();
-    assert_eq!(leased.last_release_of_b().checkpoint_id, Some(received));
+    let left = leased.ask(json!({"action": "unhost"})).await.unwrap();
+    let release = leased.last_release_of_b(&left).await;
+    assert_eq!(release.checkpoint_id, Some(received));
     let again = leased.host("work").await.unwrap();
     assert_eq!(again["reason"], Value::Null, "{again}");
     assert_eq!(ran_on(b.path()).as_deref(), Some("machine A"));

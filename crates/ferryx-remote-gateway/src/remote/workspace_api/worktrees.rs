@@ -1,4 +1,5 @@
 use super::*;
+use crate::machine_backend::MachineServices;
 use crate::worktree::{CreateWorktreeOptions, WorkspaceRegistry, WorktreeError, WorktreeManager};
 use serde::Deserialize;
 
@@ -121,7 +122,7 @@ pub fn identity(workspace: &str, identity: &WorktreeIdentity) -> Result<(), Stri
     Ok(())
 }
 pub fn rows(workspace: &str, manager: &WorktreeManager) -> Result<Vec<Worktree>, String> {
-    if !manager.is_git_backed() {
+    if !manager.git_backing().map_err(domain)? {
         return Ok(vec![Worktree {
             workspace_id: workspace.into(),
             managed: false,
@@ -184,7 +185,17 @@ pub fn rows(workspace: &str, manager: &WorktreeManager) -> Result<Vec<Worktree>,
         // A deleted or archived checkout stays in `git worktree list` until it is pruned; like
         // `WorktreeManager::list_worktrees`, it is never listed as a row.
         .filter(|row| !crate::worktree::naming::is_retired_checkout(manager.repo_root(), &row.path))
-        .map(|row| {
+        .map(|mut row| {
+            // Git calls every checkout it cannot see prunable. One whose folder exists but cannot
+            // be read is not gone.
+            if row.prunable.is_some()
+                && matches!(
+                    manager.canonical_allowed_path(&row.path),
+                    Err(WorktreeError::Io(_))
+                )
+            {
+                row.prunable = None;
+            }
             let info = row.orca_info();
             let identity = info
                 .filter(|i| i.ws_id == workspace && row.path != manager.repo_root())
@@ -406,6 +417,49 @@ pub fn sessions(state: &RemoteGatewayState, path: &std::path::Path) -> Result<Ve
         Ok(live)
     })
 }
+
+/// Ends the panes a deleted checkout leaves behind. None of them runs, since a running one refuses
+/// the deletion, but one waiting for its restore would come back in a folder that is gone.
+async fn end_left_panes(services: Arc<MachineServices>, workspace: String, path: PathBuf) {
+    let sessions = &services.sessions;
+    let mut panes = match sessions.workspace_panes(&workspace).await {
+        Ok(panes) => panes,
+        Err(error) => {
+            tracing::warn!(%error, "panes of a deleted worktree are left open");
+            return;
+        }
+    };
+    panes.retain(|pane| {
+        let cwd = pane.cwd.as_deref();
+        cwd.is_some_and(|cwd| path_is_within_worktree(cwd, &path))
+    });
+    let ids: Vec<String> = panes.into_iter().map(|pane| pane.id).collect();
+    close_each(&ids, |id| sessions.end_pane(id)).await;
+}
+
+/// Gives every pane its close even when another one fails, and answers the failures.
+pub(super) async fn close_each<'a, F>(
+    panes: &'a [String],
+    mut close: impl FnMut(&'a str) -> F,
+) -> Vec<String>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    let mut closes = Vec::with_capacity(panes.len());
+    for id in panes {
+        closes.push(close(id));
+    }
+    let mut failures = Vec::new();
+    let answers = futures_util::future::join_all(closes).await;
+    for (id, answer) in panes.iter().zip(answers) {
+        if let Err(error) = answer {
+            tracing::warn!(session_id = %id, %error, "a pane could not be closed for a worktree deletion");
+            failures.push(error);
+        }
+    }
+    failures
+}
+
 pub async fn read(
     state: Arc<RemoteGatewayState>,
     headers: HeaderMap,
@@ -966,6 +1020,13 @@ pub async fn mutate_worktree(
                                 destructive,
                             )
                             .map(|_| ());
+                        if removal.is_ok() || !path.exists() {
+                            tokio::runtime::Handle::current().spawn(end_left_panes(
+                                state.machine_services.clone().expect("services"),
+                                payload.workspace_id.clone(),
+                                path.clone(),
+                            ));
+                        }
                         // These are refused before anything is touched (the checkout turned
                         // dirty after the check above, for one): answer them, not "unknown".
                         if matches!(
@@ -1046,7 +1107,7 @@ pub async fn mutate_worktree(
                             OperationOutcome::NoContent
                         }
                     } else {
-                        if !manager.is_git_backed() {
+                        if !manager.git_backing().map_err(domain)? {
                             return Err("NOT_A_GIT_REPOSITORY".into());
                         }
                         if path.exists() {

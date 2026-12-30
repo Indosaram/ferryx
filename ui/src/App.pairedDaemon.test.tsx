@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RegisteredProject } from "./lib/tauri";
 import type { RegisteredRemoteProject } from "./lib/remoteProject";
@@ -47,6 +47,8 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
   getInitialProject: async () => ({ workspaceId: "local", repoRoot: "/local", gitRoot: null }),
   detectAgents: async () => [],
   listTerminalSessions: async () => [],
+  listTerminalInventory: async () => [],
+  layoutGetCurrent: async () => null,
   spawnTerminalSplitOperation: async (request: import("./lib/types").SplitOperationRequest): Promise<import("./lib/types").SplitOperationResponse> => {
     await Promise.resolve();
     if (request.action === "prepare") return { action: "prepare", prepared: {
@@ -102,6 +104,11 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
   onNotificationSettingsChanged: async () => () => undefined,
   getNotificationSettings: async () => ({}),
   setNotificationSettings: async (s: unknown) => s,
+}));
+// No case here has terminals of another desktop; no paired machine answers for its shared layout.
+vi.mock("./lib/unusedSession", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./lib/unusedSession")>(),
+  readSharedLayout: async () => null,
 }));
 vi.mock("./lib/remoteDirectories", () => ({
   listRemoteDirectories: vi.fn(async (_host: string, path: string | null) => ({
@@ -177,7 +184,7 @@ vi.mock("./components/TerminalSplitView", () => ({ TerminalSplitView: (props: No
 
 import { App } from "./App";
 import { ACTIVE_PROJECT_STORAGE_KEY, PROJECTS_STORAGE_KEY } from "./lib/storageKeys";
-import { resetWorkspaceRestore } from "./state/workspaceRestore";
+import { getWorkspaceRestoreStatus, resetWorkspaceRestore } from "./state/workspaceRestore";
 import { isMacShortcutPlatform } from "./lib/shortcuts";
 import { chatBindingNotice, chatBindingOf } from "./lib/sessionLifecycle";
 
@@ -245,6 +252,12 @@ describe("App paired desktop shell", () => {
     expect(native.registerRemoteProject).not.toHaveBeenCalled();
     expect(screen.getByRole("main")).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    // The paired machines are still being read: no warning may flash at the start.
+    expect(remoteHostStore.getState().nativeStatus).toBeUndefined();
+    expect(toastMocks.warning).not.toHaveBeenCalled();
+    await act(async () => {
+      remoteHostStore.setState((state) => ({ ...state, nativeStatus: "unavailable", machineFeaturesEnabled: false }));
+    });
     expect(toastMocks.warning).toHaveBeenCalledWith(
       "Paired daemon terminal support is unavailable.",
       expect.objectContaining({ id: "paired-terminals-unavailable", duration: Infinity }),
@@ -288,6 +301,28 @@ describe("App paired desktop shell", () => {
       workspaceId: paired.workspaceId, cwd: secondPairedWorktree.path,
       worktree: { wsId: "remote-project", slug: "second" },
     }));
+  });
+
+  it("saves a new terminal as soon as it has its session", async () => {
+    seed([{ workspaceId: "local", repoRoot: "/local", gitRoot: null }]);
+    native.listWorktrees.mockResolvedValue([{
+      path: "/local", head: "abc123", branch: "refs/heads/main", bare: false, detached: false, locked: null, prunable: null,
+    }]);
+    await mount();
+    await waitFor(() => expect(getWorkspaceRestoreStatus("local")).toBe("restored"));
+    vi.useFakeTimers();
+    try {
+      native.saveSession.mockClear();
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "New Terminal" })); });
+      // Effects run between the two; together they take less than the wait that groups other changes into one save.
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(native.spawnTerminalDetailed).toHaveBeenCalledTimes(1);
+      const saved = native.saveSession.mock.lastCall?.[0] as import("./lib/types").PersistedWorkspaceSession | undefined;
+      expect(Object.values(saved?.workspaces.local?.terminalSessions ?? {}).map((session) => session.backendSessionId)).toEqual(["backend-1"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps local tabs and the palette mounted when inventory selection changes", async () => {

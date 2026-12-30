@@ -6,6 +6,8 @@ import { workspaceReducer, type WorkspaceState } from "../state/workspaceStore";
 import { saveBrowserSettings } from "./browserSettings";
 import { resetSessionLifecycleForTests, restoreSessionRecentScrollback } from "./sessionLifecycle";
 import { buildResumeArgv } from "./agentResume";
+import { LAST_SESSION_ASKED, TERMINAL_UNCONFIRMED } from "./recoveryReasonCopy";
+import { REPLACEMENT_LOOKUP_DEADLINE_MS, resolveReplacedSessions } from "./localPaneRebind";
 import {
   deserializeWorkspaceState,
   migrateLegacyAgentType,
@@ -227,6 +229,39 @@ describe("sessionPersistence v3 serialization and migration", () => {
     const fromLegacy = deserializeWorkspaceState("default", legacy, []);
     expect(fromLegacy?.sessions["sess-1"]).toMatchObject({ backendSessionId: null, lifecycle: "exited" });
     expect(fromLegacy?.sessions["sess-1"].remoteConnectionState).toBeUndefined();
+  });
+
+  it("restores an SSH pane whose terminal never started with its reason and Retry", () => {
+    const state = workspaceState();
+    state.sessions["sess-1"] = { ...state.sessions["sess-1"],
+      backendSessionId: null, lifecycle: "exited", recoveryState: { phase: "startFailed", reason: "The server refused the install." } };
+    const saved = serializeWorkspaceState("ssh:plain", "/workspace/main", state);
+    expect(deserializeWorkspaceState("ssh:plain", saved, [])?.sessions["sess-1"]).toMatchObject({
+      remoteConnectionState: "disconnected",
+      recoveryState: { phase: "startFailed", reason: "The server refused the install." },
+    });
+    delete saved.workspaces["ssh:plain"].terminalSessions["sess-1"].startFailure;
+    expect(deserializeWorkspaceState("ssh:plain", saved, [])?.sessions["sess-1"].recoveryState)
+      .toEqual({ phase: "startFailed", reason: TERMINAL_UNCONFIRMED });
+  });
+
+  it("asks what became of the last terminal of an SSH pane before it says anything about it", () => {
+    const state = workspaceState();
+    state.sessions["sess-1"] = { ...state.sessions["sess-1"],
+      backendSessionId: null, lastBackendSessionId: "daemon-session:last", lifecycle: "exited" };
+    const saved = serializeWorkspaceState("ssh:plain", "/workspace/main", state);
+    const restored = deserializeWorkspaceState("ssh:plain", saved, [])!;
+    expect(restored.sessions["sess-1"]).toMatchObject({
+      lastBackendSessionId: "daemon-session:last", recoveryState: { phase: "recovering", reason: LAST_SESSION_ASKED },
+    });
+    const answered = (answer: "ended" | "expired" | "unknown", lastBackendSessionId = "daemon-session:last") => workspaceReducer(
+      { ...workspaceState(), sessions: restored.sessions },
+      { type: "LAST_SESSION_ANSWERED", sessionId: "sess-1", lastBackendSessionId, answer },
+    ).sessions["sess-1"];
+    expect(answered("ended").recoveryState).toEqual({ phase: "exited", reason: "remote_session_gone" });
+    expect(answered("expired").remoteConnectionState).toBe("expired");
+    expect(answered("unknown").recoveryState).toEqual({ phase: "startFailed", reason: TERMINAL_UNCONFIRMED });
+    expect(answered("ended", "daemon-session:other")).toBe(restored.sessions["sess-1"]);
   });
 
   it("round trips all seven durable native binding fields", () => {
@@ -647,10 +682,8 @@ describe("sessionPersistence v3 serialization and migration", () => {
     expect(restored.layout.layoutsByTabId["tab-1"].sessionIdsByLeafId["tab-1"]).toBeUndefined();
   });
 
-  it("round-trips multi-worktree workspace state with active and parked worktree layouts without session leakage", () => {
-    saveBrowserSettings({ restoreTabsOnLaunch: true });
-
-    const state: WorkspaceState = {
+  const stateWithParkedWorktree = (): WorkspaceState => {
+    return {
       worktrees: [
         {
           path: "/workspace/main",
@@ -759,8 +792,12 @@ describe("sessionPersistence v3 serialization and migration", () => {
         },
       },
     };
+  };
 
-    const serialized = serializeWorkspaceState("default", "/workspace/main", state);
+  it("round-trips multi-worktree workspace state with active and parked worktree layouts without session leakage", () => {
+    saveBrowserSettings({ restoreTabsOnLaunch: true });
+
+    const serialized = serializeWorkspaceState("default", "/workspace/main", stateWithParkedWorktree());
 
     expect(serialized.workspaces.default.worktreeLayouts).toBeDefined();
     expect(serialized.workspaces.default.worktreeLayouts?.["/workspace/feature"]).toBeDefined();
@@ -840,6 +877,22 @@ describe("sessionPersistence v3 serialization and migration", () => {
       lifecycle: "working",
       worktree: { wsId: "default", slug: "feature-x" },
     });
+  });
+
+  it("brings back a parked pane together with its worktree when the worktree list lacks it, but no worktree without a pane", () => {
+    saveBrowserSettings({ restoreTabsOnLaunch: true });
+
+    const serialized = serializeWorkspaceState("default", "/workspace/main", stateWithParkedWorktree());
+    const saved = serialized.workspaces.default;
+    const unlisted = { ...saved, worktrees: saved.worktrees.filter((row) => row.path !== "/workspace/feature"),
+      worktreeLayouts: { ...saved.worktreeLayouts, "/workspace/empty": saved.layout } };
+    const reopened = deserializeWorkspaceState("default", { ...serialized, workspaces: { default: unlisted } },
+      new Set(["backend-main", "backend-feature"]));
+    expect(unlisted.worktrees.length).toBeLessThan(saved.worktrees.length);
+    expect(reopened?.worktrees.map((row) => row.path)).toEqual([...unlisted.worktrees.map((row) => row.path), "/workspace/feature"]);
+    expect(reopened?.worktreeLayouts?.["/workspace/feature"].tabs.map((tab) => tab.id)).toEqual(["tab-feat-term", "tab-feat-browser"]);
+    expect(reopened?.worktreeLayouts?.["/workspace/empty"]).toBeUndefined();
+    expect(reopened?.sessions["sess-feature"]?.backendSessionId).toBe("backend-feature");
   });
 
   it("deserializes existing v2 terminal sessionIdsByLeafId into terminal PaneContent for every leaf", () => {
@@ -2254,5 +2307,70 @@ describe("host boot time as exit evidence for local sessions", () => {
     const restored = deserializeWorkspaceState(workspaceId, saved, [], { hostBootMs: BOOT_MS });
     expectRetained(restored, PRE_BOOT);
     expect(restored).toEqual(deserializeWorkspaceState(workspaceId, saved, []));
+  });
+});
+
+describe("a saved pane the daemon replaced", () => {
+  const persisted = {
+    version: 2, timestamp: 1, activeWorkspaceId: "ws",
+    workspaces: { ws: {
+      workspaceId: "ws", repoRoot: "/repo", worktrees: [], activeWorktreePath: "/repo",
+      layout: { splitMode: "none", primaryTabId: "tab", secondaryTabId: null, activeTabId: "tab",
+        tabs: [{ id: "tab", sessionId: "pane", label: "shell", kind: "terminal" }] },
+      terminalSessions: { pane: { localSessionId: "pane", backendSessionId: "old-id", worktreePath: "/repo",
+        cwd: "/repo", createdAt: 1, daemonEpoch: "100", incarnation: "inc-old" } },
+    } },
+  } as unknown as Parameters<typeof deserializeWorkspaceState>[1];
+
+  it("restores a desktop started after the recovery onto the current session, across a reboot", () => {
+    const restored = deserializeWorkspaceState("ws", persisted, [{ sessionId: "new-id", daemonEpoch: "900",
+      incarnation: "inc-new", running: true, continuity: { state: "interrupted", owned: true, recoveredFrom: "old-id" } }],
+    { hostBootMs: 500 });
+
+    expect(restored?.sessions.pane).toMatchObject({ backendSessionId: "new-id", daemonEpoch: "900",
+      incarnation: "inc-new", lifecycle: "working", continuity: { owned: true } });
+  });
+
+  it("restores without waiting for a daemon that does not answer about a saved id", async () => {
+    vi.useFakeTimers();
+    try {
+      const listed = [{ sessionId: "another-pane", running: true }];
+      const resolved = resolveReplacedSessions("ws", persisted, listed, () => new Promise(() => {}));
+
+      await vi.advanceTimersByTimeAsync(REPLACEMENT_LOOKUP_DEADLINE_MS);
+
+      expect(await resolved).toEqual(listed);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("asks the daemon once for a replacement that is not listed yet", async () => {
+    const describeSaved = vi.fn(async () => {
+      throw { code: "SESSION_NOT_FOUND", message: "replaced", details: { replacementSessionId: "planned-id" } };
+    });
+
+    const inventory = await resolveReplacedSessions("ws", persisted, [{ sessionId: "another-pane", running: true }], describeSaved);
+    const restored = deserializeWorkspaceState("ws", persisted, inventory, { hostBootMs: 500 });
+
+    expect(describeSaved).toHaveBeenCalledOnce();
+    expect(restored?.sessions.pane).toMatchObject({ backendSessionId: "planned-id",
+      remoteConnectionState: "reconnecting", continuity: { state: "restoring", owned: true } });
+  });
+});
+
+describe("paired owner session id", () => {
+  it("survives persist and restore", () => {
+    const workspaceId = `daemon:${"d".repeat(64)}`;
+    const base = workspaceState();
+    const state: WorkspaceState = { ...base, workspaceId, sessions: { ...base.sessions,
+      "sess-1": { ...base.sessions["sess-1"]!, workspaceId, ownerSessionId: "owner-1" } } };
+
+    const saved = serializeWorkspaceState(workspaceId, "/workspace/main", state, null, {
+      target: { kind: "pairedDaemon", hostId: "host-a" }, remoteWorkspaceId: "remote-project",
+    });
+    const restored = deserializeWorkspaceState(workspaceId, saved, []);
+
+    expect(restored?.sessions["sess-1"]?.ownerSessionId).toBe("owner-1");
   });
 });

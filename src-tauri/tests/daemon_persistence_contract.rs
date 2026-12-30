@@ -447,6 +447,7 @@ impl TestDaemonClient {
             .send_request(&DaemonRequest::Close {
                 session_id: session_id.to_string(),
                 purpose: Default::default(),
+                remove_panes: false,
             })
             .await?;
         match resp {

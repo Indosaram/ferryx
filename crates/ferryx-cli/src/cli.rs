@@ -4062,6 +4062,9 @@ pub struct ServiceReport {
     pub backend: &'static str,
     pub installed: bool,
     pub linger: Option<bool>,
+    /// Whether the daemon starts by itself after a restart; absent for `rollback`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boot: Option<crate::daemon::supervisor::BootStart>,
     pub pid: Option<u32>,
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4403,71 +4406,10 @@ pub fn native_service_backend() -> &'static str {
     }
 }
 
-fn supervisor_unavailable_reason() -> String {
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(reason) = crate::daemon::supervisor_linux::availability().clone() {
-            return reason;
-        }
-    }
-    "no daemon supervisor is supported in this runtime".to_string()
-}
-
 /// Pid of the daemon answering on this machine's canonical endpoint. Read-only; on targets
 /// without a handshake probe ([`crate::daemon::endpoint_owner_pid`]) it is always `None`.
 fn answering_daemon_pid(runtime: &tokio::runtime::Runtime) -> Option<u32> {
     runtime.block_on(crate::daemon::endpoint_owner_pid())
-}
-
-#[cfg(target_os = "linux")]
-fn login_user() -> Option<String> {
-    std::env::var("USER")
-        .ok()
-        .or_else(|| std::env::var("LOGNAME").ok())
-        .filter(|user| !user.is_empty())
-}
-
-/// Linux: `loginctl enable-linger $USER` so the user manager (and a supervised daemon) outlives
-/// the SSH session. `None` on other targets.
-#[cfg(target_os = "linux")]
-fn enable_linger() -> Option<bool> {
-    let Some(user) = login_user() else {
-        return Some(false);
-    };
-    Some(
-        std::process::Command::new("loginctl")
-            .args(["enable-linger", &user])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success()),
-    )
-}
-
-#[cfg(not(target_os = "linux"))]
-fn enable_linger() -> Option<bool> {
-    None
-}
-
-#[cfg(target_os = "linux")]
-fn linger_status() -> Option<bool> {
-    let user = login_user()?;
-    let output = std::process::Command::new("loginctl")
-        .args(["show-user", &user, "-p", "Linger", "--value"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim() == "yes")
-}
-
-#[cfg(not(target_os = "linux"))]
-fn linger_status() -> Option<bool> {
-    None
 }
 
 /// `<data dir>/daemon.log` for the detached fallback daemon's stdout and stderr.
@@ -4693,6 +4635,7 @@ fn detached_fallback(
     linger: Option<bool>,
     reason: String,
 ) -> ServiceReport {
+    let boot = Some(crate::daemon::supervisor::boot_start());
     // A daemon already answers: never start a second one and never touch the running one.
     if let Some(pid) = answering_daemon_pid(runtime) {
         return ServiceReport {
@@ -4700,6 +4643,7 @@ fn detached_fallback(
             backend: "detached",
             installed: true,
             linger,
+            boot,
             pid: Some(pid),
             reason: Some(reason),
             tcc_identity: None,
@@ -4711,6 +4655,7 @@ fn detached_fallback(
             backend: "detached",
             installed: true,
             linger,
+            boot,
             pid: wait_for_answering_daemon(runtime, std::time::Duration::from_secs(10))
                 .or(Some(child_pid)),
             reason: Some(reason),
@@ -4721,6 +4666,7 @@ fn detached_fallback(
             backend: "detached",
             installed: false,
             linger,
+            boot,
             pid: None,
             reason: Some(format!("{reason}; detached start failed: {error}")),
             tcc_identity: None,
@@ -4732,7 +4678,7 @@ fn detached_fallback(
 /// absent owner, under owner admission), else a detached `--daemon`. Never stops or replaces a
 /// running daemon.
 pub fn install_service(runtime: &tokio::runtime::Runtime) -> ServiceReport {
-    let linger = enable_linger();
+    crate::daemon::supervisor::enable_linger();
     let reason = if crate::daemon::supervisor::supported() {
         // `ensure_if_absent` is `ensure()` behind owner admission: it starts the supervised job
         // only when no daemon owns the endpoint and registers it for login.
@@ -4753,7 +4699,8 @@ pub fn install_service(runtime: &tokio::runtime::Runtime) -> ServiceReport {
                     supervised: true,
                     backend: native_service_backend(),
                     installed: true,
-                    linger,
+                    linger: crate::daemon::supervisor::linger_status(),
+                    boot: Some(crate::daemon::supervisor::boot_start()),
                     pid,
                     reason: tcc_warning,
                     tcc_identity,
@@ -4763,9 +4710,9 @@ pub fn install_service(runtime: &tokio::runtime::Runtime) -> ServiceReport {
             Err(error) => format!("supervisor install failed: {error}"),
         }
     } else {
-        supervisor_unavailable_reason()
+        crate::daemon::supervisor::unsupported_reason()
     };
-    detached_fallback(runtime, linger, reason)
+    detached_fallback(runtime, crate::daemon::supervisor::linger_status(), reason)
 }
 
 /// `service status`: read-only.
@@ -4791,10 +4738,11 @@ fn service_status_with_pid(runtime: &tokio::runtime::Runtime, pid: Option<u32>) 
             "none"
         },
         installed: unit || pid.is_some(),
-        linger: linger_status(),
+        linger: crate::daemon::supervisor::linger_status(),
+        boot: Some(crate::daemon::supervisor::boot_start()),
         pid,
         reason: (!supported)
-            .then(supervisor_unavailable_reason)
+            .then(crate::daemon::supervisor::unsupported_reason)
             .or(tcc_warning),
         tcc_identity,
     }
@@ -4808,7 +4756,7 @@ pub fn uninstall_service(runtime: &tokio::runtime::Runtime) -> Result<ServiceRep
         let mut report = service_status(runtime);
         report.reason = Some(format!(
             "{}; nothing to uninstall, and a running daemon is left running",
-            supervisor_unavailable_reason()
+            crate::daemon::supervisor::unsupported_reason()
         ));
         return Ok(report);
     }
@@ -4833,6 +4781,15 @@ pub fn render_service_report(report: &ServiceReport) -> String {
     );
     if let Some(linger) = report.linger {
         text.push_str(&format!(" linger={linger}"));
+    }
+    if let Some(boot) = &report.boot {
+        text.push_str(&format!(" boot=\"{}\"", boot.summary));
+        if let Some(reason) = &boot.reason {
+            text.push_str(&format!(" bootReason=\"{reason}\""));
+        }
+        if let Some(fix) = &boot.fix {
+            text.push_str(&format!(" bootFix=\"{fix}\""));
+        }
     }
     if let Some(pid) = report.pid {
         text.push_str(&format!(" pid={pid}"));
@@ -4861,6 +4818,7 @@ fn rollback_service(version: &str) -> Result<ServiceReport, UpCliError> {
             backend: native_service_backend(),
             installed: true,
             linger: None,
+            boot: None,
             pid: None,
             reason: Some(format!(
                 "rolled the daemon back to {} (keeper sessions: {}); {}; the next daemon start\x20
@@ -6057,7 +6015,7 @@ async fn execute_session_cli(
         }
         SessionCliCommand::Close { id, json } => {
             client
-                .close_terminal(id)
+                .close_terminal_everywhere(id)
                 .await
                 .map_err(session_error_from_ipc)?;
             if *json {
@@ -7759,6 +7717,24 @@ fn daemon_runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
+/// The first console or session-end notification that is about to end this daemon.
+#[cfg(windows)]
+pub async fn next_session_end_event() -> Option<&'static str> {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_logoff, ctrl_shutdown};
+    let mut interrupt = ctrl_c().ok()?;
+    let mut break_key = ctrl_break().ok()?;
+    let mut close = ctrl_close().ok()?;
+    let mut logoff = ctrl_logoff().ok()?;
+    let mut shutdown = ctrl_shutdown().ok()?;
+    tokio::select! {
+        _ = interrupt.recv() => Some("console interrupt"),
+        _ = break_key.recv() => Some("console break"),
+        _ = close.recv() => Some("console close"),
+        _ = logoff.recv() => Some("session logoff"),
+        _ = shutdown.recv() => Some("system shutdown"),
+    }
+}
+
 pub fn run_daemon_headless(
     handover_from: Option<std::path::PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -7867,6 +7843,38 @@ pub fn run_daemon_headless(
                         &crate::daemon::logging::signal_record(signal),
                     );
                     signal_server.shutdown_gracefully("termination signal").await;
+                    std::process::exit(0);
+                });
+            }
+
+            // Logoff, shutdown and console close end the PTY children too: the shutdown marker
+            // has to be set before their exits are seen.
+            #[cfg(windows)]
+            {
+                let handler = crate::daemon::session_end::shutdown_handler(
+                    Arc::clone(&server),
+                    tokio::runtime::Handle::current(),
+                );
+                let window_handler: crate::daemon::session_end::SessionEndHandler = {
+                    let handler = Arc::clone(&handler);
+                    Arc::new(move |event| {
+                        handler(event);
+                        std::process::exit(0);
+                    })
+                };
+                if let Err(error) =
+                    crate::daemon::session_end::start_session_end_window(window_handler)
+                {
+                    tracing::warn!(%error, "Could not watch for the end of the session");
+                }
+                ferryx_foundation::task::spawn(async move {
+                    let Some(event) = next_session_end_event().await else {
+                        return;
+                    };
+                    let shutdown = ferryx_foundation::task::spawn_blocking(move || handler(event));
+                    if let Err(error) = shutdown.await {
+                        tracing::error!(%error, "Session-end shutdown failed");
+                    }
                     std::process::exit(0);
                 });
             }
@@ -8443,6 +8451,7 @@ mod tests {
             backend: "detached",
             installed: true,
             linger: None,
+            boot: None,
             pid: Some(42),
             reason: Some("systemd is not the init system".into()),
             tcc_identity: None,
@@ -8511,6 +8520,7 @@ mod tests {
             backend: "launchd",
             installed: true,
             linger: None,
+            boot: None,
             pid: Some(101),
             reason: None,
             tcc_identity: Some("bundle:com.ferryx.app.daemon".into()),
@@ -8523,6 +8533,7 @@ mod tests {
             backend: "launchd",
             installed: true,
             linger: None,
+            boot: None,
             pid: Some(102),
             reason: Some(
                 "staged as a bare executable without Ferryx Daemon.app; macOS TCC identity is path-based and will reset on upgrades".into(),
@@ -8686,6 +8697,7 @@ mod tests {
                 supervisor_pid: None,
                 supervisor_start_time: None,
                 audit_session_id: None,
+                continuity: false,
             },
         )
         .expect("write owner.json");
@@ -14857,6 +14869,7 @@ mod act_postcondition_cli_tests {
                 backend: "systemd-user",
                 installed: true,
                 linger: Some(true),
+                boot: None,
                 pid: Some(1234),
                 reason: None,
                 tcc_identity: None,

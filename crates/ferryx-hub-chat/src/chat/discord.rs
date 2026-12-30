@@ -690,9 +690,37 @@ async fn apply_frame(
             keep_taken(pool, inbound).await;
         }
         DiscordDispatch::Approval(click) => {
-            let op =
-                super::approval::answer_op(click, &format!("discord-approval-{}", click.prompt_id));
-            control.execute(None, op).await?;
+            let data = frame.get("d").unwrap_or(&Value::Null);
+            match approval_click_from(data, owner_id) {
+                ClickFrom::Stranger => {
+                    tracing::warn!(
+                        "ignoring a discord approval click from someone other than the owner"
+                    );
+                    return Ok(DiscordDispatch::Ignore);
+                }
+                // An approval is answered only in the app or the owner's DM: the channel is told
+                // so and the approval stays open.
+                ClickFrom::SharedChannel => {
+                    if let Some(channel) = crate::discord_surface::interaction_channel(data) {
+                        let session =
+                            SessionKey::new(PLATFORM, None::<String>, channel, None::<String>, "");
+                        super::intake::answer(
+                            pool,
+                            &session,
+                            &crate::chat::notice::answer_in_app_or_dm(),
+                        )
+                        .await;
+                    }
+                    return Ok(DiscordDispatch::Ignore);
+                }
+                ClickFrom::OwnerDm => {
+                    let op = super::approval::answer_op(
+                        click,
+                        &format!("discord-approval-{}", click.prompt_id),
+                    );
+                    control.execute(None, op).await?;
+                }
+            }
         }
         DiscordDispatch::Command { name, data } => {
             let owner = owner_id.trim();
@@ -720,6 +748,28 @@ async fn apply_frame(
         DiscordDispatch::Ignore => {}
     }
     Ok(parsed)
+}
+
+/// Who an approval click came from, and so what it may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClickFrom {
+    OwnerDm,
+    SharedChannel,
+    Stranger,
+}
+
+/// The owner's click in his DM answers; his click in a guild channel is refused there; anyone
+/// else's click does nothing.
+fn approval_click_from(data: &Value, owner_id: &str) -> ClickFrom {
+    let owner = owner_id.trim();
+    let caller = crate::discord_surface::interaction_user(data);
+    if owner.is_empty() || caller.is_none_or(|id| id.to_string() != owner) {
+        ClickFrom::Stranger
+    } else if crate::discord_surface::interaction_guild(data).is_some() {
+        ClickFrom::SharedChannel
+    } else {
+        ClickFrom::OwnerDm
+    }
 }
 
 /// A parsed message in the neutral inbound form.
@@ -2025,6 +2075,52 @@ mod tests {
             }
             other => panic!("expected approval, got {other:?}"),
         }
+    }
+
+    /// An approval is answered only by the owner in his DM: his click in a guild channel is
+    /// refused there and a stranger's click does nothing.
+    #[tokio::test]
+    async fn an_approval_click_answers_only_for_the_owner_in_his_dm() {
+        let pool = crate::storage::memory().await.unwrap();
+        let control = crate::agent_control::RecordingControl::default();
+        let profiles = crate::chat::router::ProfileRouter::new(vec![]);
+        let click = |guild: Option<&str>, user: &str| {
+            let mut data = json!({
+                "type": 3,
+                "channel_id": "777",
+                "data": {"custom_id": "ferryx:approval:pane-1:prompt-9:rev-1:0:once"}
+            });
+            match guild {
+                Some(guild) => {
+                    data["guild_id"] = json!(guild);
+                    data["member"] = json!({"user": {"id": user}});
+                }
+                None => data["user"] = json!({"id": user}),
+            }
+            json!({"op": 0, "t": "INTERACTION_CREATE", "d": data})
+        };
+        for frame in [click(Some("555"), "42"), click(None, "43")] {
+            apply_frame(&pool, &frame, "meta", "42", &profiles, &control)
+                .await
+                .unwrap();
+        }
+        assert!(control.ops().is_empty(), "{:?}", control.ops());
+        let told: Vec<(String,)> = sqlx::query_as("SELECT session_key FROM chat_outbox")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(told.len(), 1, "only the owner's channel click is answered");
+        assert_eq!(
+            SessionKey::from_storage_key(&told[0].0).unwrap().channel_id,
+            "777"
+        );
+        apply_frame(&pool, &click(None, "42"), "meta", "42", &profiles, &control)
+            .await
+            .unwrap();
+        assert!(matches!(
+            control.ops().as_slice(),
+            [(_, crate::agent_control::AgentOp::Answer { .. })]
+        ));
     }
 
     #[tokio::test]

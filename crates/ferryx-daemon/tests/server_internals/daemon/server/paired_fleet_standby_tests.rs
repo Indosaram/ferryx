@@ -231,6 +231,7 @@ impl Machines {
                             cwd_relative: None,
                             startup: m::Startup::Shell,
                             shell: None,
+                            opener: None,
                         },
                     },
                 },

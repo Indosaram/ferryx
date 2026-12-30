@@ -1,12 +1,16 @@
 // One machine's sidebar as its desktop draws it: the model the desktop published, or, when the
 // desktop has not published one (or predates the route), the same model rebuilt with the shared
 // builder from the machine's project inventory.
-import { buildSidebarModel, type SidebarModel } from "../components/sidebar/sidebarModel";
+import { buildSidebarModel, worktreeActivityKey, type SidebarModel, type SidebarProjectNode } from "../components/sidebar/sidebarModel";
+import { applyOwnerOrder } from "../components/sidebar/ownerOrder";
 import { isLaneLifecycleModel } from "../lib/sidebarPersistence";
 import type { RegisteredProject } from "../lib/tauri";
 import type { AgentState, Worktree } from "../lib/types";
-import { AGENT_STATES, PUBLISHED_ATTENTION_ROWS_CAP } from "../components/sidebar/sidebarSessionSignals";
+import { decodeWorkspaceView, type PaneMarkRead, type WorkspaceView } from "../lib/workspaceView";
+import { wireWorktreeKey } from "../state/layoutSync";
+import { AGENT_STATES, PUBLISHED_ATTENTION_ROWS_CAP, sidebarSessionSignals } from "../components/sidebar/sidebarSessionSignals";
 import { isSidebarSyncStatus } from "../components/sidebar/sidebarSyncStatus";
+import type { RemoteSidebarSelection } from "./remoteSidebarLive";
 import type { SupervisorFetch, SupervisorHttpResponse } from "./remoteSupervisor";
 import { applyLaneLifecycleModel } from "./supervisorPanel/panelModel";
 
@@ -45,10 +49,10 @@ function decode(body: SupervisorHttpResponse["body"]): unknown {
   }
 }
 
-async function request(fetchLike: SidebarFetch, path: string): Promise<Answer> {
+async function request(fetchLike: SidebarFetch, path: string, init?: Parameters<SidebarFetch>[1]): Promise<Answer> {
   let res: SupervisorHttpResponse;
   try {
-    res = await fetchLike(path);
+    res = await (init ? fetchLike(path, init) : fetchLike(path));
   } catch (err) {
     throw new SidebarRequestError(SIDEBAR_OFFLINE, err instanceof Error ? err.message : String(err));
   }
@@ -203,9 +207,21 @@ function sshProjectsOf(state: unknown, known: ReadonlySet<string>): RegisteredPr
 
 const sidebarAutoScopeUnsupportedFetch = new WeakSet<object>();
 
-async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
+/** What the owner daemon itself holds: its projects, their worktrees, and its order and unread marks. */
+/** `removed` is given for the registry read: the projects whose rows outlived their removal. */
+async function readOwner(fetchLike: SidebarFetch, removed?: ReadonlySet<string>) {
+  const registry = removed !== undefined;
   let catalog: UnknownRecord;
-  if (sidebarAutoScopeUnsupportedFetch.has(fetchLike)) {
+  // Projects the last window listed but the registry lacks (an unreadable folder) still exist.
+  let windowOnly: unknown[] = [];
+  if (registry) {
+    // `scope=auto` answers the last window's saved list; the registry is what the daemon has now.
+    catalog = await requireOk(fetchLike, "/api/v1/workspace/projects");
+    if (catalog.desktopLocalSnapshotExists === true) {
+      const listedByWindow = await requireOk(fetchLike, "/api/v1/workspace/projects?scope=desktopLocal");
+      windowOnly = Array.isArray(listedByWindow.projects) ? listedByWindow.projects : [];
+    }
+  } else if (sidebarAutoScopeUnsupportedFetch.has(fetchLike)) {
     catalog = await requireOk(fetchLike, "/api/v1/workspace/projects");
     if (catalog.desktopLocalSnapshotExists === true) {
       catalog = await requireOk(fetchLike, "/api/v1/workspace/projects?scope=desktopLocal");
@@ -228,11 +244,22 @@ async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
       throw new SidebarRequestError("HTTP_ERROR", `Sidebar inventory request failed (${auto.status})`);
     }
   }
-  const parsed = (Array.isArray(catalog.projects) ? catalog.projects : []).flatMap((raw) => projectOf(raw) ?? []);
+  const parsed = (Array.isArray(catalog.projects) ? catalog.projects : []).flatMap((raw) => projectOf(raw) ?? [])
+    // The daemon's own placeholder workspace is never a sidebar project.
+    .filter((entry) => !registry
+      || (entry.project.workspaceId !== "default" && !removed.has(entry.project.workspaceId)));
+  const known = new Set([
+    ...parsed.map((entry) => entry.project.workspaceId),
+    ...windowOnly.flatMap((raw) => projectOf(raw)?.project.workspaceId ?? []),
+  ]);
   const listingFailures: Record<string, string> = {};
   for (const { project, ready } of parsed) if (!ready) listingFailures[project.workspaceId] = "Project unavailable";
   const ready = parsed.filter((entry) => entry.ready).map((entry) => entry.project);
   const rows: Record<string, Worktree[]> = {};
+  // Workspaces whose whole listing was read; only these may drop a saved row.
+  const listed = new Set<string>();
+  const ownerOrders: Record<string, readonly string[]> = {};
+  const unreadKeys: Record<string, boolean> = {};
   const stateRequest = request(fetchLike, "/api/v1/workspace/state").catch(() => null);
   // At most four listings are in flight, like discovery; one project's failure marks only it.
   let next = 0;
@@ -241,7 +268,22 @@ async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
       const { workspaceId } = ready[next++];
       try {
         const data = await requireOk(fetchLike, `/api/v1/workspace/worktrees?workspaceId=${encodeURIComponent(workspaceId)}`);
-        rows[workspaceId] = (Array.isArray(data.worktrees) ? data.worktrees : []).flatMap((raw) => worktreeOf(raw) ?? []);
+        const answered = Array.isArray(data.worktrees) ? data.worktrees : [];
+        rows[workspaceId] = answered.flatMap((raw) => worktreeOf(raw) ?? []);
+        if (Array.isArray(data.worktrees) && rows[workspaceId].length === answered.length) listed.add(workspaceId);
+        // Optional: a machine without `workspaceViewV1` keeps its own listing order, as does one
+        // whose view read fails.
+        const decoded = await readRemoteView(fetchLike, workspaceId);
+        if (decoded?.worktreeOrder.length) ownerOrders[workspaceId] = decoded.worktreeOrder;
+        const unreadLeaves = new Set(decoded?.marks.filter((mark) => mark.readAt === undefined).map((mark) => mark.leafId));
+        if (unreadLeaves.size > 0) {
+          const repoRoot = ready.find((project) => project.workspaceId === workspaceId)?.repoRoot;
+          for (const row of rows[workspaceId]) {
+            if (await showsLeaf(fetchLike, workspaceId, wireWorktreeKey(row, repoRoot), unreadLeaves)) {
+              unreadKeys[worktreeActivityKey(workspaceId, row.path)] = true;
+            }
+          }
+        }
       } catch (err) {
         if (!(err instanceof SidebarRequestError)) throw err;
         if (err.code === SIDEBAR_OFFLINE) throw err;
@@ -250,7 +292,12 @@ async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
     }
   };
   await Promise.all(Array.from({ length: Math.min(4, ready.length) }, worker));
-  const stateAnswer = await stateRequest;
+  return { parsed, known, rows, listed, ownerOrders, unreadKeys, listingFailures, stateAnswer: await stateRequest };
+}
+
+/** The sidebar as the owner daemon alone would draw it, grouped by the desktop's own rules. */
+function ownerModel(owner: Awaited<ReturnType<typeof readOwner>>): SidebarModel {
+  const { parsed, rows, ownerOrders, listingFailures, stateAnswer } = owner;
   const projects = parsed.map((entry) => entry.project);
   const ssh = stateAnswer && ok(stateAnswer) ? sshProjectsOf(stateAnswer.data, new Set(projects.map((p) => p.workspaceId))) : [];
   return buildSidebarModel({
@@ -264,6 +311,7 @@ async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
     remoteState: { hosts: {}, activeHostId: null, discovering: false },
     reachability: () => ({ supported: false, entry: null }),
     worktreeOrder: {},
+    ownerOrders,
     collapsedGroupIds: new Set(),
     // No desktop published its preference, so nothing asks to hide the Supervisor entry: an
     // account-mode remote shows it, as the phone tab bar always does.
@@ -272,8 +320,195 @@ async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
   });
 }
 
+async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
+  const owner = await readOwner(fetchLike);
+  const model = ownerModel(owner);
+  return Object.keys(owner.unreadKeys).length === 0
+    ? model
+    : { ...model, signals: sidebarSessionSignals(model, { unreadWorktreeKeys: owner.unreadKeys }) };
+}
+
+/**
+ * The saved projects with the worktrees the owner has now. A row both know keeps the saved node;
+ * a workspace the owner did not list completely (a paired host's included) keeps its saved rows.
+ */
+function currentProjects(
+  savedProjects: readonly SidebarProjectNode[],
+  fresh: SidebarModel,
+  listed: ReadonlySet<string>,
+  exists: ReadonlySet<string>,
+): SidebarProjectNode[] {
+  // Only this machine's own projects can be told deleted; SSH and paired ones live elsewhere.
+  const saved = savedProjects.flatMap((project) => {
+    const deleted = new Set(project.members
+      .filter((member) => member.kind === "local" && !exists.has(member.workspaceId))
+      .map((member) => member.workspaceId));
+    if (deleted.size === 0) return [project];
+    const members = project.members.filter((member) => !deleted.has(member.workspaceId));
+    if (members.length === 0) return [];
+    return [{
+      ...project,
+      members,
+      primaryWorkspaceId: deleted.has(project.primaryWorkspaceId) ? members[0].workspaceId : project.primaryWorkspaceId,
+      worktrees: project.worktrees.filter((node) => !deleted.has(node.workspaceId)),
+    }];
+  });
+  const membersOf = (project: SidebarProjectNode) => [
+    project.primaryWorkspaceId,
+    ...project.members.map((member) => member.workspaceId),
+  ];
+  const known = new Set(saved.flatMap(membersOf));
+  const freshRows = fresh.projects.flatMap((project) => project.worktrees).filter((node) => listed.has(node.workspaceId));
+  const updated = saved.map((project) => {
+    const savedMembers = new Set(membersOf(project));
+    // A project created since may group with this one (the same repository): it joins here.
+    const joined = fresh.projects
+      .filter((candidate) => membersOf(candidate).some((id) => savedMembers.has(id)))
+      .flatMap((candidate) => candidate.members)
+      .filter((member) => !known.has(member.workspaceId));
+    const members = new Set([...savedMembers, ...joined.map((member) => member.workspaceId)]);
+    const current = freshRows.filter((node) => members.has(node.workspaceId));
+    const savedKeys = new Set(project.worktrees.map((node) => worktreeActivityKey(node.workspaceId, node.path)));
+    const currentKeys = new Set(current.map((node) => worktreeActivityKey(node.workspaceId, node.path)));
+    return {
+      ...project,
+      members: [...project.members, ...joined],
+      worktrees: [
+        ...project.worktrees.filter((node) =>
+          !listed.has(node.workspaceId) || currentKeys.has(worktreeActivityKey(node.workspaceId, node.path))),
+        ...current.filter((node) => !savedKeys.has(worktreeActivityKey(node.workspaceId, node.path))),
+      ],
+    };
+  });
+  return [...updated, ...fresh.projects.filter((project) => !membersOf(project).some((id) => known.has(id)))];
+}
+
+/** One workspace's order and marks; null when the owner has no such document or the read fails. */
+export async function readRemoteView(fetchLike: SidebarFetch, workspaceId: string): Promise<WorkspaceView | null> {
+  const answer = await request(fetchLike, `/api/v1/workspace/view?workspaceId=${encodeURIComponent(workspaceId)}`).catch(() => null);
+  return answer && ok(answer) ? decodeWorkspaceView(objectOf(answer.data)?.view) : null;
+}
+
+/** Marks episodes read against `baseRevision`; a stale base answers the current document. */
+export async function writeRemoteViewReads(
+  fetchLike: SidebarFetch,
+  workspaceId: string,
+  baseRevision: number,
+  read: readonly PaneMarkRead[],
+): Promise<{ view: WorkspaceView; conflict: boolean }> {
+  const answer = await request(fetchLike, "/api/v1/workspace/view", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ workspaceId, baseRevision, read }),
+  });
+  const data = objectOf(answer.data);
+  const conflict = answer.status === 409 && data?.conflict === true;
+  const view = ok(answer) || conflict ? decodeWorkspaceView(data?.view) : null;
+  if (!view) {
+    const code = objectOf(data?.error)?.code;
+    throw new SidebarRequestError(typeof code === "string" ? code : "HTTP_ERROR", `Workspace view write failed (${answer.status})`);
+  }
+  return { view, conflict };
+}
+
+/** The leaves of one worktree's shared layout; null when it could not be read. */
+async function layoutLeaves(
+  fetchLike: SidebarFetch,
+  workspaceId: string,
+  worktreeKey: string | undefined,
+): Promise<UnknownRecord[] | null> {
+  if (!worktreeKey) return [];
+  const answer = await request(
+    fetchLike,
+    `/api/v1/workspace/layout?workspaceId=${encodeURIComponent(workspaceId)}&worktreeKey=${encodeURIComponent(worktreeKey)}`,
+  ).catch(() => null);
+  if (!answer || !ok(answer)) return null;
+  const leavesOf = (pane: unknown): UnknownRecord[] => {
+    const node = objectOf(pane);
+    if (!node) return [];
+    return node.type === "leaf" ? [node] : [...leavesOf(node.first), ...leavesOf(node.second)];
+  };
+  const tabs = objectOf(objectOf(answer.data)?.layout)?.tabs;
+  return Array.isArray(tabs) ? tabs.flatMap((tab) => leavesOf(objectOf(tab)?.paneTree)) : [];
+}
+
+/** Whether a worktree's shared layout shows one of `leafIds`. */
+async function showsLeaf(
+  fetchLike: SidebarFetch,
+  workspaceId: string,
+  worktreeKey: string | undefined,
+  leafIds: ReadonlySet<string>,
+): Promise<boolean> {
+  return (await layoutLeaves(fetchLike, workspaceId, worktreeKey))?.some((leaf) => leafIds.has(String(leaf.leafId))) ?? false;
+}
+
+/**
+ * The leaves that show `sessionId` in the selected worktree's shared layout, else in the main
+ * checkout's: a session row's folder follows `cd`, so a pane of the main checkout can name another worktree.
+ * Null when no layout names it and one of them could not be read.
+ */
+export async function sessionLeafIds(
+  fetchLike: SidebarFetch,
+  { workspaceId, worktreeSlug, worktreePath }: RemoteSidebarSelection,
+  sessionId: string,
+): Promise<ReadonlySet<string> | null> {
+  // Without a slug the selection is the main checkout or an external worktree.
+  const keys = worktreeSlug
+    ? [wireWorktreeKey({ identity: { wsId: workspaceId, slug: worktreeSlug }, path: worktreePath ?? "" }), "main"]
+    : ["main", worktreePath ? wireWorktreeKey({ identity: null, path: worktreePath }) : undefined];
+  let unread = false;
+  for (const key of keys) {
+    const leaves = await layoutLeaves(fetchLike, workspaceId, key);
+    unread ||= leaves === null;
+    const shown = (leaves ?? []).filter((leaf) => leaf.backendSessionId === sessionId);
+    if (shown.length > 0) return new Set(shown.map((leaf) => String(leaf.leafId)));
+  }
+  return unread ? null : new Set();
+}
+
+/**
+ * The saved desktop model once no desktop is connected. It keeps every row only the desktop knows
+ * (paired hosts, labels, groups) and takes the owner's current order and unread marks over it.
+ */
+async function savedModel(fetchLike: SidebarFetch, saved: SidebarModel, removed: ReadonlySet<string>): Promise<SidebarModel> {
+  const model: SidebarModel = { ...saved, live: false };
+  let owner: Awaited<ReturnType<typeof readOwner>>;
+  try {
+    owner = await readOwner(fetchLike, removed);
+  } catch (error) {
+    // The saved rows stay on screen; the next change event reads the owner again.
+    if (error instanceof SidebarRequestError) return model;
+    throw error;
+  }
+  const { parsed, known, rows, listed, ownerOrders, unreadKeys } = owner;
+  const projects = parsed.map((entry) => entry.project);
+  const current = currentProjects(model.projects, ownerModel(owner), listed, known);
+  const ordered: SidebarModel = {
+    ...model,
+    emptyState: current.length === 0 ? model.emptyState : null,
+    projects: current.map((project) => {
+      const nodes = new Map(project.worktrees.map((node) => {
+        const listed = rows[node.workspaceId]?.find((row) => row.path === node.path);
+        const row: Worktree = {
+          ...(listed ?? { path: node.path, head: "", branch: null, bare: false, detached: false, locked: null, prunable: null }),
+          workspaceId: node.workspaceId,
+        };
+        return [row, node] as const;
+      }));
+      const worktrees = applyOwnerOrder([...nodes.keys()], project.groupId, projects, ownerOrders)
+        .map((row) => nodes.get(row)!);
+      return { ...project, worktrees };
+    }),
+  };
+  return { ...ordered, signals: sidebarSessionSignals(ordered, { unreadWorktreeKeys: unreadKeys }) };
+}
+
 /** GET /api/v1/workspace/sidebar; `{model:null}`, a 404 or an unknown schema fall back to the inventory. */
-export async function loadRemoteSidebar(fetchLike: SidebarFetch): Promise<RemoteSidebarResult> {
+export async function loadRemoteSidebar(
+  fetchLike: SidebarFetch,
+  /** Told the saved rows while the owner's current state is still being read. */
+  onSaved?: (model: SidebarModel) => void,
+): Promise<RemoteSidebarResult> {
   try {
     const answer = await request(fetchLike, "/api/v1/workspace/sidebar");
     if (answer.status !== 404 && !ok(answer)) {
@@ -281,8 +516,19 @@ export async function loadRemoteSidebar(fetchLike: SidebarFetch): Promise<Remote
     }
     const data = ok(answer) ? objectOf(answer.data) : null;
     const published = data?.model;
-    const model = isSidebarModel(published) ? published : await inventoryModel(fetchLike);
-    return { kind: "ok", model: isLaneLifecycleModel(data?.lifecycle) ? applyLaneLifecycleModel(model, data.lifecycle) : model };
+    const withLifecycle = (model: SidebarModel) =>
+      isLaneLifecycleModel(data?.lifecycle) ? applyLaneLifecycleModel(model, data.lifecycle) : model;
+    let model: SidebarModel;
+    if (!isSidebarModel(published)) {
+      model = await inventoryModel(fetchLike);
+    } else if (data?.live === false) {
+      onSaved?.(withLifecycle({ ...published, live: false }));
+      const removed = isStringList(data.removedProjects) ? data.removedProjects : [];
+      model = await savedModel(fetchLike, published, new Set(removed as string[]));
+    } else {
+      model = published;
+    }
+    return { kind: "ok", model: withLifecycle(model) };
   } catch (err) {
     if (err instanceof SidebarRequestError) return { kind: "error", code: err.code, message: err.message };
     throw err;

@@ -121,6 +121,11 @@ async fn negotiated_conflict_returns_json_with_a_display_only_holder() {
     assert_eq!(envelope["code"], CODE_LINE);
     assert_eq!(envelope["details"]["holder"], requested);
     assert_eq!(envelope["details"]["takeover"], true);
+    assert_eq!(
+        envelope["details"].get("takenGeneration"),
+        Some(&serde_json::json!(0)),
+        "this holder attached by itself"
+    );
 }
 
 #[tokio::test]

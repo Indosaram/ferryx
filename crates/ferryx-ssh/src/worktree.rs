@@ -252,7 +252,7 @@ pub fn worktree_list_script(platform: RemotePlatform, repo_root: &str, marker: &
         RemotePlatform::Posix => {
             let quoted_root = direct::quote_posix(repo_root);
             format!(
-                "_n=0; while :; do out=$(git -C {quoted_root} worktree list --porcelain 2>&1); rc=$?; if [ \"$rc\" -eq 0 ]; then break; fi; case \"$out\" in *\"Unable to read current working directory\"*|*\"Interrupted system call\"*) _n=$((_n+1)); if [ \"$_n\" -lt 4 ]; then sleep 0.2; continue; fi ;; esac; [ \"$rc\" -ne 0 ] || rc=1; printf '%s\\n' \"$out\" >&2; exit $rc; done; printf '{marker}\\000%s\\000' \"$out\""
+                "_n=0; while :; do out=$(LC_ALL=C git -C {quoted_root} worktree list --porcelain 2>&1); rc=$?; if [ \"$rc\" -eq 0 ]; then break; fi; case \"$out\" in *\"Unable to read current working directory\"*|*\"Interrupted system call\"*) _n=$((_n+1)); if [ \"$_n\" -lt 4 ]; then sleep 0.2; continue; fi ;; esac; [ \"$rc\" -ne 0 ] || rc=1; printf '%s\\n' \"$out\" >&2; exit $rc; done; printf '{marker}\\000%s\\000' \"$out\""
             )
         }
         RemotePlatform::Windows => {
@@ -314,6 +314,29 @@ pub const WORKTREE_DONE_MARKER: &str = "FERRYX_WT_DONE";
 /// so an exit-0 SSH server still surfaces the real git diagnostic (including dirty-worktree text).
 const WORKTREE_ERR_MARKER: &str = "FERRYX_WT_ERR";
 
+/// Marks a refusal by the target's own lock, and which Ferryx session holds it: only that lock goes
+/// away when the session ends. Of several holders git's reason names one.
+fn mark_locked(error: &mut IpcError) {
+    let Some(details) = error.details.as_mut().and_then(|d| d.as_object_mut()) else {
+        return;
+    };
+    let Some(reason) = details
+        .get("stderr")
+        .and_then(|stderr| stderr.as_str())
+        .and_then(|stderr| stderr.split_once("cannot remove a locked working tree"))
+        .map(|(_, rest)| rest.lines().next().unwrap_or_default())
+    else {
+        return;
+    };
+    let holder = reason
+        .strip_prefix(", lock reason: ")
+        .and_then(|reason| ferryx_worktree::naming::parse_lock_holder(reason.trim_end()))
+        .map(str::to_owned);
+    details.insert("sessionHeld".into(), holder.is_some().into());
+    details.insert("lockHolder".into(), holder.into());
+    error.code = IpcErrorCode::WorktreeLocked;
+}
+
 fn is_dirty_worktree_message(msg: &str) -> bool {
     msg.contains("modified or untracked files") || msg.contains("--force")
 }
@@ -336,13 +359,12 @@ fn require_done(output: &[u8], stage: &'static str) -> Result<(), IpcError> {
         Some(detail) => format!("SSH git {stage} failed: {detail}"),
         None => "The remote git worktree command did not confirm success".to_string(),
     };
-    Err(tag_error(
-        IpcError::new(code, message).with_details(serde_json::json!({
-            "stage": "execution",
-            "stderr": diagnostic,
-        })),
-        stage,
-    ))
+    let mut error = IpcError::new(code, message).with_details(serde_json::json!({
+        "stage": "execution",
+        "stderr": diagnostic,
+    }));
+    mark_locked(&mut error);
+    Err(tag_error(error, stage))
 }
 
 /// Printed on stdout by the create script when the best-effort `info/exclude` update fails.
@@ -379,6 +401,7 @@ fn windows_exclude_script() -> String {
         .replace("__MARKER__", EXCLUDE_FAILED_MARKER)
 }
 
+/// The caller reads git's refusal (dirty, locked), so git must not translate it.
 pub fn worktree_remove_script(
     platform: RemotePlatform,
     repo_root: &str,
@@ -391,7 +414,7 @@ pub fn worktree_remove_script(
             let quoted_root = direct::quote_posix(repo_root);
             let quoted_path = direct::quote_posix(path);
             format!(
-                "out=$(git -C {quoted_root} worktree remove{force_arg} {quoted_path} 2>&1) || {{ rc=$?; [ \"$rc\" -ne 0 ] || rc=1; printf '{WORKTREE_ERR_MARKER}\\n%s\\n' \"$out\"; printf '%s\\n' \"$out\" >&2; exit $rc; }}; printf '{WORKTREE_DONE_MARKER}\\n'"
+                "out=$(LC_ALL=C git -C {quoted_root} worktree remove{force_arg} {quoted_path} 2>&1) || {{ rc=$?; [ \"$rc\" -ne 0 ] || rc=1; printf '{WORKTREE_ERR_MARKER}\\n%s\\n' \"$out\"; printf '%s\\n' \"$out\" >&2; exit $rc; }}; printf '{WORKTREE_DONE_MARKER}\\n'"
             )
         }
         RemotePlatform::Windows => {
@@ -400,7 +423,7 @@ pub fn worktree_remove_script(
             let force_code = if force { " $args += '--force';" } else { "" };
             format!(
                 "{POWERSHELL_GIT}\n$p={p}; $wt={wt}; \
-                 $args = @('-C',$p,'worktree','remove');{force_code} $args += $wt; \
+                 $env:LC_ALL='C'; $args = @('-C',$p,'worktree','remove');{force_code} $args += $wt; \
                  $g=Invoke-FerryxGit $args; \
                  if ($g.Code -ne 0) {{ $err = if ($g.Error) {{ $g.Error }} elseif ($g.Output) {{ $g.Output }} else {{ 'git worktree remove failed' }}; [Console]::Out.WriteLine('{WORKTREE_ERR_MARKER}'); [Console]::Out.WriteLine($err); throw $err }}; \
                  [Console]::Out.WriteLine('{WORKTREE_DONE_MARKER}')"
@@ -609,8 +632,11 @@ pub async fn preview_remote_delete(
     parse_delete_preview_output(&output, &marker)
 }
 
+/// Names the operation that failed. A machine that never answered keeps its `transport` stage,
+/// which is how callers tell it from one whose Git refused.
 fn tag_error(mut err: IpcError, stage: &'static str) -> IpcError {
     match err.details.as_mut() {
+        Some(details) if details["stage"] == "transport" => {}
         Some(details) => {
             details["stage"] = stage.into();
         }
@@ -722,6 +748,7 @@ pub async fn remove_remote(
             if is_dirty {
                 err.code = IpcErrorCode::DirtyWorktree;
             }
+            mark_locked(&mut err);
             Err(tag_error(err, "worktree-remove"))
         }
     }
@@ -731,6 +758,52 @@ pub async fn remove_remote(
 mod tests {
     use super::*;
     use ferryx_worktree::manager::WorktreeManager;
+
+    #[test]
+    fn scripts_whose_git_text_is_read_fix_its_language() {
+        let list = worktree_list_script(RemotePlatform::Posix, "/r", "MARKER");
+        assert!(
+            list.contains("$(LC_ALL=C git -C '/r' worktree list"),
+            "{list}"
+        );
+        let posix = worktree_remove_script(RemotePlatform::Posix, "/r", "/r/wt", false);
+        assert!(
+            posix.contains("$(LC_ALL=C git -C '/r' worktree remove"),
+            "{posix}"
+        );
+        let windows = worktree_remove_script(RemotePlatform::Windows, r"C:\r", r"C:\r\wt", false);
+        let locale = windows.find("$env:LC_ALL='C';").expect("a fixed language");
+        assert!(locale < windows.find("$g=Invoke-FerryxGit $args").unwrap());
+    }
+
+    /// Some SSH servers report every command as exit 0.
+    #[test]
+    fn a_lock_refusal_is_recognised_without_an_exit_status() {
+        let output = format!(
+            "{WORKTREE_ERR_MARKER}\nfatal: cannot remove a locked working tree, lock reason: ferryx:7fe93a3d\n"
+        );
+        let error = require_done(output.as_bytes(), "worktree-remove").unwrap_err();
+        assert_eq!(error.code, IpcErrorCode::WorktreeLocked);
+        assert_eq!(error.details.unwrap()["sessionHeld"], true);
+    }
+
+    #[test]
+    fn only_a_ferryx_lock_is_marked_as_held_by_a_session() {
+        for (reason, holder) in [
+            (", lock reason: ferryx:7fe93a3d", Some("7fe93a3d")),
+            (", lock reason: mine", None),
+            (";", None),
+        ] {
+            let stderr = format!("fatal: cannot remove a locked working tree{reason}\nuse it");
+            let mut error = IpcError::new(IpcErrorCode::GitError, "refused")
+                .with_details(serde_json::json!({ "stderr": stderr }));
+            mark_locked(&mut error);
+            assert_eq!(error.code, IpcErrorCode::WorktreeLocked);
+            let details = error.details.unwrap();
+            assert_eq!(details["sessionHeld"], holder.is_some());
+            assert_eq!(details["lockHolder"].as_str(), holder);
+        }
+    }
 
     #[cfg(unix)]
     fn preview_fixture() -> (tempfile::TempDir, String, String) {
@@ -1016,6 +1089,23 @@ mod tests {
             .unwrap_err();
         // Then: it fails validation without attempting any SSH connection.
         assert_eq!(error.code, IpcErrorCode::InvalidPath);
+    }
+
+    #[test]
+    fn a_listing_that_got_no_answer_keeps_its_transport_stage() {
+        let failure = |stage: &str| {
+            IpcError::new(IpcErrorCode::IoError, "SSH operation timed out")
+                .with_details(serde_json::json!({ "stage": stage }))
+        };
+        let stage = |err: IpcError| err.details.expect("details")["stage"].clone();
+        assert_eq!(
+            stage(tag_error(failure("transport"), "worktree-list")),
+            "transport"
+        );
+        assert_eq!(
+            stage(tag_error(failure("execution"), "worktree-list")),
+            "worktree-list"
+        );
     }
 
     #[cfg(unix)]

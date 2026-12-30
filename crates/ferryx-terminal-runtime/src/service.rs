@@ -401,6 +401,9 @@ pub struct TerminalService {
     keeper: Arc<parking_lot::RwLock<Option<Arc<dyn KeeperBridge>>>>,
     /// Optional daemon-installed route cleaner invoked when a keeper pane ends.
     legacy_route_cleaner: Arc<parking_lot::RwLock<Option<Arc<dyn LegacyRouteCleaner>>>>,
+    /// Output-ended signals of adopted sessions that nobody watches yet.
+    #[cfg(unix)]
+    adopted_ends: Arc<Mutex<Vec<(String, watch::Receiver<()>)>>>,
 }
 
 /// How long `cancel_paste` waits for the chunk in flight to stop at its next await point.
@@ -588,6 +591,8 @@ impl TerminalService {
             #[cfg(unix)]
             keeper: Arc::new(parking_lot::RwLock::new(None)),
             legacy_route_cleaner: Arc::new(parking_lot::RwLock::new(None)),
+            #[cfg(unix)]
+            adopted_ends: Arc::default(),
         }
     }
 
@@ -866,6 +871,10 @@ impl TerminalService {
     }
 
     /// Generation-aware admission. The returned future must be awaited for delivery status.
+    ///
+    /// Input to a local pane may start or end a program without printing, so this and the other
+    /// input methods touch the pane's activity for whoever follows it, whichever route the
+    /// input took.
     pub fn write_input_operation(
         &self,
         id: &str,
@@ -897,6 +906,7 @@ impl TerminalService {
         // still fails at call time with `SessionNotFound` exactly like the direct arm below.
         #[cfg(unix)]
         if let Some(keeper) = self.keeper_bridge().filter(|_| self.keeper_owns(id)) {
+            self.output_hub.touch_activity(id);
             let id = id.to_string();
             return Ok(Box::pin(async move {
                 ferryx_foundation::blocking::run_blocking(move || {
@@ -913,6 +923,7 @@ impl TerminalService {
             .pty_manager
             .get_session(id)
             .ok_or_else(|| PtyError::SessionNotFound(id.to_string()))?;
+        self.output_hub.touch_activity(id);
 
         // Perform the write asynchronously off the Tokio worker thread to avoid blocking
         // the reactor when the PTY input queue is full.
@@ -993,6 +1004,7 @@ impl TerminalService {
                         PasteChunkError::Failed(PtyError::SessionNotFound(id.to_string()))
                     }
                 })?;
+                self.output_hub.touch_activity(id);
                 return self
                     .write_local_paste_chunk(&session, id, paste_id, &data, final_chunk)
                     .await;
@@ -1217,6 +1229,7 @@ impl TerminalService {
         workspace_id: Option<String>,
         vault_env: Option<ferryx_terminal::pty::VaultSessionEnv>,
         pane_env: super::spawn_env::PaneEnvInputs,
+        preamble: Option<&str>,
     ) -> Result<(String, watch::Receiver<()>), PtyError> {
         let (session_id, pty_rx) = self.pty_manager.spawn_in_worktree_resolved_with_pane_env(
             session_id,
@@ -1228,7 +1241,7 @@ impl TerminalService {
             vault_env,
             pane_env,
         )?;
-        Ok(self.register_output(session_id, pty_rx, cols, rows))
+        Ok(self.register_output_after(session_id, pty_rx, cols, rows, preamble))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1321,9 +1334,22 @@ impl TerminalService {
     fn register_output(
         &self,
         session_id: String,
+        pty_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        cols: u16,
+        rows: u16,
+    ) -> (String, watch::Receiver<()>) {
+        self.register_output_after(session_id, pty_rx, cols, rows, None)
+    }
+
+    /// [`Self::register_output`] for a session whose history starts with `preamble`, a text of
+    /// the daemon's own that the program never receives.
+    fn register_output_after(
+        &self,
+        session_id: String,
         mut pty_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
         cols: u16,
         rows: u16,
+        preamble: Option<&str>,
     ) -> (String, watch::Receiver<()>) {
         self.lifecycle.lock().mark_running(session_id.clone());
         drop(self.output_hub.register_session(&session_id));
@@ -1331,6 +1357,11 @@ impl TerminalService {
         // A local PTY: this daemon owns OSC 7501 and unattached VT query replies.
         self.output_hub.enable_program_status(&session_id);
         self.output_hub.enable_daemon_query_replies(&session_id);
+        // Published before the pump starts, so it precedes everything the program writes.
+        if let Some(preamble) = preamble {
+            self.output_hub
+                .publish(&session_id, preamble.as_bytes().to_vec());
+        }
 
         let (lifecycle_tx, lifecycle_rx) = watch::channel(());
         // Spawn output pump task from PTY reader to OutputHub
@@ -1374,7 +1405,6 @@ impl TerminalService {
         session_id: String,
         mut pty_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     ) -> watch::Receiver<()> {
-        let (lifecycle_tx, lifecycle_rx) = watch::channel(());
         // The imported mirror was seeded muted; from here on it answers like a fresh session.
         self.output_hub.enable_program_status(&session_id);
         self.output_hub.enable_daemon_query_replies(&session_id);
@@ -1382,8 +1412,12 @@ impl TerminalService {
         let reply_service = self.clone();
         let lifecycle = Arc::clone(&self.lifecycle);
         let publish_ack = self.pty_manager.take_publish_ack(&session_id);
+        let (ended_tx, ended_rx) = watch::channel(());
+        self.adopted_ends
+            .lock()
+            .push((session_id.clone(), ended_rx.clone()));
         ferryx_foundation::task::spawn(async move {
-            let _lifecycle_tx = lifecycle_tx;
+            let _ended_tx = ended_tx;
             pump_output(
                 &reply_service,
                 &session_id,
@@ -1398,7 +1432,19 @@ impl TerminalService {
                 registry.remove(&session_id);
             }
         });
-        lifecycle_rx
+        ended_rx
+    }
+
+    /// Each receiver closes when that adopted session's output ends.
+    #[cfg(unix)]
+    pub fn take_adopted_ends(&self) -> Vec<(String, watch::Receiver<()>)> {
+        std::mem::take(&mut *self.adopted_ends.lock())
+    }
+
+    /// For an adoption that was undone: its output ending is not an exit.
+    #[cfg(unix)]
+    pub fn forget_adopted_end(&self, session_id: &str) {
+        self.adopted_ends.lock().retain(|(id, _)| id != session_id);
     }
 
     /// Records that a recovered session's history begins **mid-stream**, so a later attach is told
@@ -1554,6 +1600,7 @@ impl TerminalService {
                 "Remote input requires write_input_operation and a generation".into(),
             ));
         }
+        self.output_hub.touch_activity(session_id);
         #[cfg(unix)]
         if let Some(keeper) = self
             .keeper_bridge()
@@ -2306,11 +2353,14 @@ mod paste_cancel_tests {
     }
 
     /// Drives `paste` only on its own wakeups until it is parked on a master the kernel reports
-    /// unwritable (the tty input queue is full): `Ok(None)`, or until it finishes: `Ok(Some(out))`.
+    /// unwritable (the tty input queue is full) or `full` says so: `Ok(None)`, or until it
+    /// finishes: `Ok(Some(out))`. The kernel may move bytes on right after it refused a write, so
+    /// the master polls writable again, but wakes the writer only once the program reads.
     #[cfg(target_os = "linux")]
     async fn drive_until_parked<F>(
         paste: &mut std::pin::Pin<Box<F>>,
         master_fd: i32,
+        full: impl Fn() -> bool,
     ) -> Result<Option<F::Output>, ()>
     where
         F: std::future::Future,
@@ -2329,7 +2379,7 @@ mod paste_cancel_tests {
             std::time::Duration::from_secs(30),
             std::future::poll_fn(|cx| match paste.as_mut().poll(cx) {
                 Poll::Ready(out) => Poll::Ready(Some(out)),
-                Poll::Pending if !writable() => Poll::Ready(None),
+                Poll::Pending if !writable() || full() => Poll::Ready(None),
                 Poll::Pending => Poll::Pending,
             }),
         )
@@ -2368,7 +2418,11 @@ mod paste_cancel_tests {
                 .await
         });
         let parked = if ready {
-            drive_until_parked(&mut paste, master_fd).await
+            // More than the 4096 bytes the line discipline holds for a program that reads nothing.
+            let key = (id.clone(), registered.clone());
+            let accepted = Arc::clone(&service.pastes.records.lock()[&key].accepted);
+            let full = || accepted.load(std::sync::atomic::Ordering::Acquire) > 4096;
+            drive_until_parked(&mut paste, master_fd, full).await
         } else {
             Err(())
         };
@@ -2471,7 +2525,7 @@ mod paste_cancel_tests {
                 .await
         });
         let parked = if ready {
-            drive_until_parked(&mut paste, master_fd).await
+            drive_until_parked(&mut paste, master_fd, || false).await
         } else {
             Err(())
         };

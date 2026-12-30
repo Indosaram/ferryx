@@ -7,6 +7,10 @@ use sqlx::SqlitePool;
 /// The one pending notice the owner replied to: `channel` + `message_id` is where the notice
 /// was posted, so the answer can name the pane and report back in the same place.
 ///
+/// A reply in a conversation other people read (`private` false) never answers a notice that
+/// carries an approval: it is told to answer in the app or the DM, and the prompt stays open.
+/// A notice without one, an ordinary question, is answered where it was asked.
+///
 /// Returns whether the message was a notice reply, in which case no agent turn runs.
 pub async fn deliver_watch_reply(
     control: &dyn crate::agent_control::AgentControl,
@@ -15,6 +19,7 @@ pub async fn deliver_watch_reply(
     channel: &str,
     message_id: &str,
     text: &str,
+    private: bool,
 ) -> bool {
     let binding =
         match crate::report_feedback::binding_for_thread(pool, platform, channel, message_id).await
@@ -29,6 +34,11 @@ pub async fn deliver_watch_reply(
     let text = text.trim();
     if text.is_empty() {
         return false;
+    }
+    if !private && binding.prompt_id.is_some() {
+        let reply = crate::chat::notice::answer_in_app_or_dm();
+        post_reply(platform, channel, message_id, &reply).await;
+        return true;
     }
     let (Some(machine), Some(session_id)) = (binding.machine.clone(), binding.session_id.clone())
     else {

@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { supervisorWorkBlocksDelete, WORKTREE_SUPERVISOR_WORK } from "../lib/rolePanes";
+import { inUseElsewhereCopy } from "../lib/recoveryReasonCopy";
 import { MobileSheet } from "./chat/MobileSheet";
 import { userFacingError } from "./userFacingError";
 
@@ -32,8 +33,10 @@ export type WorktreeSend = (
 type Preview = {
   readonly revision: unknown;
   readonly dirtyCount: number | null;
-  readonly liveSessions: number;
-  /** The supervisor's work runs there too (its panes are not counted in `liveSessions`). */
+  readonly liveSessionIds: readonly string[];
+  /** Those of them another device controls, as far as that computer knows; an older one never says. */
+  readonly elsewhereCount: number;
+  /** The supervisor's work runs there too (its panes are not in `liveSessionIds`). */
   readonly supervisorWork: boolean;
   readonly branchMerged: boolean | null;
 };
@@ -58,6 +61,15 @@ const REFUSAL_COPY: Record<string, string> = {
   STALE_REVISION: "The worktree list changed on your computer. Try again.",
 };
 
+const SSH_REFUSAL_COPY: Record<string, string> = {
+  WORKTREE_BUSY: "A terminal of another computer or window still uses this worktree. Close it there, then try again.",
+  WORKTREE_LOCKED: "This worktree is locked on the SSH host. Unlock it there, then try again.",
+  WORKTREE_PANES_UNKNOWN: "Your computer can't tell where one of this project's terminals runs, so nothing was closed or deleted. Check that the SSH host is reachable, or close that terminal, then try again.",
+  WORKTREE_PANES_CHANGED: "The terminals in this worktree changed since you opened this sheet, so it wasn't deleted. Open it again to see them.",
+  WORKTREE_PANES_CLOSING: "The SSH host hasn't confirmed yet that this worktree's terminals are closed, so it wasn't deleted. Try again in a moment.",
+  WORKTREE_PANE_CLOSE_FAILED: "Some terminals in this worktree couldn't be closed, so it wasn't deleted. Check that the SSH host is reachable, then try again.",
+};
+
 function errorCode(body: string): string | null {
   try {
     const parsed = JSON.parse(body) as { error?: { code?: unknown } } | null;
@@ -77,7 +89,9 @@ function parsePreview(body: string): Preview | null {
     return {
       revision: value.revision ?? null,
       dirtyCount: typeof value.dirtyCount === "number" ? value.dirtyCount : null,
-      liveSessions: Array.isArray(value.liveSessionIds) ? value.liveSessionIds.length : 0,
+      liveSessionIds: Array.isArray(value.liveSessionIds)
+        ? value.liveSessionIds.filter((id): id is string => typeof id === "string") : [],
+      elsewhereCount: Array.isArray(value.elsewhereSessionIds) ? value.elsewhereSessionIds.length : 0,
       supervisorWork: value.supervisorWork === true,
       branchMerged: typeof branch?.merged === "boolean" ? branch.merged : null,
     };
@@ -157,6 +171,11 @@ export function RemoteWorktreeDeleteSheet({
         if (!alive) return;
         const parsed = response && response.status === 200 ? parsePreview(response.body) : null;
         setPreview(parsed ? { kind: "ready", preview: parsed } : { kind: "unavailable" });
+        // An SSH delete stays blocked without this answer, so the reason is shown.
+        const code = parsed || !response || !target.workspaceId.startsWith("ssh:") ? null : errorCode(response.body);
+        if (code) {
+          setError(SSH_REFUSAL_COPY[code] ?? REFUSAL_COPY[code] ?? userFacingError({ status: response?.status, code }, { action: "check the worktree" }));
+        }
       })
       .catch((reason: unknown) => {
         console.warn("Worktree status read failed", reason);
@@ -169,7 +188,8 @@ export function RemoteWorktreeDeleteSheet({
 
   const ready = preview.kind === "ready" ? preview.preview : null;
   const dirty = ready?.dirtyCount ?? 0;
-  const live = ready?.liveSessions ?? 0;
+  const live = ready?.liveSessionIds.length ?? 0;
+  const elsewhere = inUseElsewhereCopy(live, ready?.elsewhereCount ?? 0);
   const branchUnmerged = ready?.branchMerged === false;
   const ssh = target?.workspaceId.startsWith("ssh:") ?? false;
   const needsArchive = ssh ? dirty > 0 : retireCapable && (dirty > 0 || (deleteBranch && branchUnmerged));
@@ -194,6 +214,7 @@ export function RemoteWorktreeDeleteSheet({
           wsId: target.wsId,
           slug: target.slug,
           destructive: archiveConfirm,
+          sessionIds: ready?.liveSessionIds ?? [],
         } : {
           requestId: crypto.randomUUID(),
           workspaceId: target.workspaceId,
@@ -226,7 +247,7 @@ export function RemoteWorktreeDeleteSheet({
       console.warn("Worktree delete refused", response.status, code);
       if (code === "WORKTREE_NOT_FOUND" || code === "STALE_REVISION") onListStale?.(target);
       setError((code === WORKTREE_SUPERVISOR_WORK ? supervisorWorkBlocksDelete() : null)
-        ?? (code && REFUSAL_COPY[code]) ?? userFacingError({ status: response.status, ...(code ? { code } : {}) }, { action: "delete the worktree" }));
+        ?? (code && ((ssh && SSH_REFUSAL_COPY[code]) || REFUSAL_COPY[code])) ?? userFacingError({ status: response.status, ...(code ? { code } : {}) }, { action: "delete the worktree" }));
     } catch (reason) {
       console.warn("Worktree delete failed", reason);
       setError(userFacingError(reason, { action: "delete the worktree" }));
@@ -273,7 +294,7 @@ export function RemoteWorktreeDeleteSheet({
           </p>
         ) : live > 0 ? (
           <p data-testid="delete-worktree-live" className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground">
-            {plural(live, "terminal is", "terminals are")} still open in this worktree. Close them before deleting it.
+            {plural(live, "terminal is", "terminals are")} still open in this worktree. {ssh ? "Deleting it ends them." : "Close them before deleting it."}{elsewhere ? ` ${elsewhere}` : null}
           </p>
         ) : null}
         {ssh ? null : <label className="flex min-h-11 items-center gap-3 text-sm text-chat-foreground">

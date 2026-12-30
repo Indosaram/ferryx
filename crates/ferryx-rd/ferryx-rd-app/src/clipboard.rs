@@ -14,6 +14,17 @@ pub const CONCEALED_CLIPBOARD_TYPES: [&str; 2] = [
     "org.nspasteboard.TransientType",
 ];
 
+/// macOS Universal Clipboard (Handoff) marker placed on lazy cross-device pasteboard
+/// promises. Reading payload bytes on these entries forces macOS to show its modal
+/// "Pasting from <Device>..." download sheet and duplicates cross-host sync.
+pub const UNIVERSAL_CLIPBOARD_TYPE: &str = "com.apple.is-remote-clipboard";
+
+/// Returns `true` when `ty` marks a pasteboard entry that automatic clipboard sync
+/// must skip before materializing its payload.
+pub fn is_non_syncable_clipboard_type(ty: &str) -> bool {
+    CONCEALED_CLIPBOARD_TYPES.contains(&ty) || ty == UNIVERSAL_CLIPBOARD_TYPE
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardDecision {
     Unchanged,
@@ -90,6 +101,21 @@ impl ClipboardSynchronizer {
         )
     }
 
+    /// Fast-path check using only the OS pasteboard sequence number before reading
+    /// clipboard contents. Returns `Some(SuppressEcho | Unchanged)` when the caller
+    /// can skip reading pasteboard payload bytes altogether.
+    pub fn check_change_count(&mut self, change_count: u64) -> Option<ClipboardDecision> {
+        if self.last_written_change_count == Some(change_count) {
+            self.last_written_change_count = None;
+            self.last_change_count = change_count;
+            return Some(ClipboardDecision::SuppressEcho);
+        }
+        if change_count == self.last_change_count {
+            return Some(ClipboardDecision::Unchanged);
+        }
+        None
+    }
+
     fn poll_inner(
         &mut self,
         change_count: u64,
@@ -97,19 +123,11 @@ impl ClipboardSynchronizer {
         types: &[&str],
         oversized: bool,
     ) -> ClipboardDecision {
-        if self.last_written_change_count == Some(change_count) {
-            self.last_written_change_count = None;
-            self.last_change_count = change_count;
-            return ClipboardDecision::SuppressEcho;
-        }
-        if change_count == self.last_change_count {
-            return ClipboardDecision::Unchanged;
+        if let Some(decision) = self.check_change_count(change_count) {
+            return decision;
         }
         self.last_change_count = change_count;
-        if types
-            .iter()
-            .any(|ty| CONCEALED_CLIPBOARD_TYPES.contains(ty))
-        {
+        if types.iter().any(|ty| is_non_syncable_clipboard_type(ty)) {
             return ClipboardDecision::Concealed;
         }
         if oversized {
@@ -152,6 +170,12 @@ pub enum ClipboardError {
 }
 
 pub trait PlatformClipboard: Send + Sync + 'static {
+    /// Returns the OS pasteboard sequence number without reading payload bytes when
+    /// the platform exposes one (macOS `changeCount`, Windows `GetClipboardSequenceNumber`).
+    /// Returning `None` falls back to reading a full [`Self::snapshot`].
+    fn change_count(&self) -> Option<u64> {
+        None
+    }
     fn snapshot(&self) -> Result<ClipboardSnapshot, ClipboardError>;
     fn set_text(&self, text: &str) -> Result<u64, ClipboardError>;
 }
@@ -167,7 +191,10 @@ pub struct ClipboardMonitor<C: PlatformClipboard> {
 impl<C: PlatformClipboard> ClipboardMonitor<C> {
     pub fn new(clipboard: C) -> Result<Self, ClipboardError> {
         let clipboard = Arc::new(clipboard);
-        let initial_count = clipboard.snapshot()?.change_count;
+        let initial_count = match clipboard.change_count() {
+            Some(count) => count,
+            None => clipboard.snapshot()?.change_count,
+        };
         Ok(Self {
             clipboard,
             synchronizer: Arc::new(Mutex::new(ClipboardSynchronizer::new(initial_count))),
@@ -202,6 +229,11 @@ impl<C: PlatformClipboard> ClipboardMonitor<C> {
             .synchronizer
             .lock()
             .map_err(|_| ClipboardError::Unavailable("clipboard state lock poisoned".to_owned()))?;
+        if let Some(change_count) = self.clipboard.change_count() {
+            if let Some(decision) = state.check_change_count(change_count) {
+                return Ok(decision);
+            }
+        }
         let snapshot = self.clipboard.snapshot()?;
         Ok(state.poll_snapshot(&snapshot))
     }
@@ -224,6 +256,11 @@ impl<C: PlatformClipboard> ClipboardMonitor<C> {
             // Snapshot and classify under one lock acquisition, then release it
             // before the callback so apply_remote cannot interleave between them.
             let decision = synchronizer.lock().ok().and_then(|mut state| {
+                if let Some(change_count) = clipboard.change_count() {
+                    if let Some(decision) = state.check_change_count(change_count) {
+                        return Some(decision);
+                    }
+                }
                 let snapshot = clipboard.snapshot().ok()?;
                 Some(state.poll_snapshot(&snapshot))
             });
@@ -279,10 +316,12 @@ impl PlatformClipboard for MemoryClipboard {
 pub mod platform {
     use std::ffi::c_void;
 
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+    use objc2_app_kit::{NSPasteboard, NSPasteboardContentsOptions, NSPasteboardTypeString};
     use objc2_foundation::NSString;
 
-    use super::{ClipboardError, ClipboardSnapshot, PlatformClipboard};
+    use super::{
+        is_non_syncable_clipboard_type, ClipboardError, ClipboardSnapshot, PlatformClipboard,
+    };
 
     #[link(name = "objc")]
     extern "C" {
@@ -335,12 +374,19 @@ pub mod platform {
     pub struct SystemClipboard;
 
     impl PlatformClipboard for SystemClipboard {
+        fn change_count(&self) -> Option<u64> {
+            autoreleasepool(|| {
+                // SAFETY: called inside `autoreleasepool`; `pasteboard` is only borrowed here.
+                unsafe { general_pasteboard().ok().map(|pb| pb.changeCount() as u64) }
+            })
+        }
+
         fn snapshot(&self) -> Result<ClipboardSnapshot, ClipboardError> {
             autoreleasepool(|| {
                 // SAFETY: called inside `autoreleasepool`; `pasteboard` is only borrowed here.
                 let pasteboard = unsafe { general_pasteboard()? };
                 let change_count = pasteboard.changeCount() as u64;
-                let types = pasteboard
+                let types: Vec<String> = pasteboard
                     .types()
                     .map(|types| {
                         types
@@ -350,6 +396,14 @@ pub mod platform {
                             .collect()
                     })
                     .unwrap_or_default();
+                if types.iter().any(|ty| is_non_syncable_clipboard_type(ty)) {
+                    return Ok(ClipboardSnapshot {
+                        change_count,
+                        text: None,
+                        types,
+                        oversized: false,
+                    });
+                }
                 let text = unsafe { pasteboard.stringForType(NSPasteboardTypeString) }
                     .map(|text| text.to_string());
                 Ok(ClipboardSnapshot {
@@ -366,8 +420,11 @@ pub mod platform {
                 // SAFETY: called inside `autoreleasepool`; `pasteboard` is only borrowed here.
                 let pasteboard = unsafe { general_pasteboard()? };
                 let text = NSString::from_str(text);
+                // Keep synced remote writes local to this Mac so macOS Universal Clipboard
+                // does not bounce them back to the peer.
+                pasteboard
+                    .prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
                 unsafe {
-                    pasteboard.clearContents();
                     if !pasteboard.setString_forType(&text, NSPasteboardTypeString) {
                         return Err(ClipboardError::Unavailable(
                             "AppKit rejected the string write".to_owned(),

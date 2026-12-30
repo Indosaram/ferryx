@@ -201,6 +201,7 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
   loadSession: native.loadSession,
   clearSession: native.clearSession,
   listTerminalSessions: native.listTerminalSessions,
+  listTerminalInventory: native.listTerminalSessions,
   getHostBootTimeMs: vi.fn(async () => null),
   spawnTerminal: native.spawnTerminal,
   closeTerminal: vi.fn(),
@@ -253,7 +254,6 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
     activeExecutable: "/Applications/Ferryx.app/Contents/MacOS/ferryx",
     isSupported: true,
   })),
-  // The real error mapping: a rejected call reaches App as the structured error it really gets.
   observeAttention: native.observeAttention,
   dispatchAttentionAction: native.dispatchAttentionAction,
   getAttentionSnapshot: native.getAttentionSnapshot,

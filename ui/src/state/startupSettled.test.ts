@@ -9,7 +9,10 @@ vi.mock("../lib/tauri", () => tauri);
 import {
   getStartupSettledSnapshot,
   markStartupSettled,
+  requirePairedHosts,
   resetStartupSettledForTests,
+  scheduleStartupBootstraps,
+  STARTUP_SETTLE_DEADLINE_MS,
   subscribeStartupSettled,
   useStartupSettled,
 } from "./startupSettled";
@@ -151,6 +154,44 @@ describe("startupSettled", () => {
     frames.flush();
     await Promise.resolve();
     expect(tauri.revealWindow).not.toHaveBeenCalled();
+  });
+
+  describe("startup bootstraps", () => {
+    function schedule() {
+      vi.useFakeTimers();
+      onTestFinished(() => { vi.useRealTimers(); });
+      resetStartupSettledForTests({ reveal: async () => undefined, scheduleFrame: () => undefined });
+      const run = { pairedHosts: vi.fn(), secondary: vi.fn() };
+      onTestFinished(scheduleStartupBootstraps(run));
+      return run;
+    }
+
+    it("waits for startup to settle, then runs each part once", () => {
+      const run = schedule();
+      expect(run.pairedHosts).not.toHaveBeenCalled();
+      markStartupSettled("first-meaningful-paint");
+      requirePairedHosts();
+      expect(run.pairedHosts).toHaveBeenCalledTimes(1);
+      expect(run.secondary).toHaveBeenCalledTimes(1);
+    });
+
+    it("starts only the paired part for a project on a paired machine", () => {
+      const run = schedule();
+      requirePairedHosts();
+      expect(run.pairedHosts).toHaveBeenCalledTimes(1);
+      expect(run.secondary).not.toHaveBeenCalled();
+      markStartupSettled("first-meaningful-paint");
+      expect(run.pairedHosts).toHaveBeenCalledTimes(1);
+      expect(run.secondary).toHaveBeenCalledTimes(1);
+    });
+
+    it("settles at the deadline when nothing else does", () => {
+      const run = schedule();
+      vi.advanceTimersByTime(STARTUP_SETTLE_DEADLINE_MS);
+      expect(getStartupSettledSnapshot().reason).toBe("deadline");
+      expect(run.pairedHosts).toHaveBeenCalledTimes(1);
+      expect(run.secondary).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("can be reset for the next test", () => {

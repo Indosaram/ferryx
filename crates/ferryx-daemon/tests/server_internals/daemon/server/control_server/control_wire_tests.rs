@@ -958,6 +958,7 @@ async fn control_close_parked_after_session_removal_defers_exit_until_its_guard_
     let mut json = serde_json::to_string(&DaemonRequest::Close {
         session_id,
         purpose: Default::default(),
+        remove_panes: false,
     })
     .unwrap();
     json.push('\n');
@@ -1060,6 +1061,7 @@ async fn control_retire_when_idle_with_live_session_exits_after_it_closes() {
         DaemonRequest::Close {
             session_id,
             purpose: Default::default(),
+            remove_panes: false,
         },
     )
     .await;
@@ -1093,6 +1095,7 @@ async fn control_retire_when_idle_parked_spawn_session_keeps_daemon_alive_until_
         DaemonRequest::Close {
             session_id,
             purpose: Default::default(),
+            remove_panes: false,
         },
     )
     .await;
@@ -1892,6 +1895,7 @@ fn record_windows_pane(server: &Arc<DaemonServer>, pane_id: &str, cwd: &std::pat
                 startup: None,
                 requested_session_id: None,
             },
+            continuity_not_saved: false,
         },
     );
 }

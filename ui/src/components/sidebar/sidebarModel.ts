@@ -22,6 +22,8 @@ import {
   worktreeRowHost,
 } from "./sidebarLabels";
 import { deduplicateSidebarProjects, resolveSshHostToPairedHost } from "./sidebarDedup";
+import { MACHINE_STATE_LABELS } from "../../lib/machineStatus";
+import { accountMachines, applyOwnerOrder, ownerRowKey, placeByMachine, type AccountKeyOf, type OwnerOrders } from "./ownerOrder";
 import { applyWorktreeOrder, groupWorktreesByProject, worktreeSortableId, type SidebarRowsInput } from "./sidebarRows";
 import {
   pairedSlotStatus,
@@ -112,6 +114,8 @@ export type SidebarModel = {
    * clients ignore it; snapshots from older desktops lack it and render as synced.
    */
   syncStatus?: SidebarSyncStatus;
+  /** `false` on a saved desktop model served while no desktop is connected. */
+  live?: boolean;
   /** Set only on a published snapshot: the desktop's live-only signals at publish time. */
   signals?: SidebarSessionSignals;
 };
@@ -126,10 +130,15 @@ export type SidebarModelInput = SidebarRowsInput & {
    * Ignored for any workspace the server model already orders.
    */
   readonly worktreeOrder: WorktreeOrder;
+  /** The owner daemons' orders by workspace id; they win over `worktreeOrder`. */
+  readonly ownerOrders?: OwnerOrders;
+  /** Present while the account document is the project list; its order places a group's machines. */
+  readonly accountKeyOf?: AccountKeyOf;
   /**
    * The server-owned order (`workspaceId -> lifecycle keys`). This is the authority: a workspace
    * present here is ordered by it and `worktreeOrder` is never consulted for that workspace, so
    * the two cannot fight. An absent map (a build with no hub) falls back to `worktreeOrder`.
+   * Within one machine's rows `ownerOrders` wins over it (`orderRowsByHolder`).
    */
   readonly laneOrder?: Readonly<Record<string, readonly string[]>>;
   /** Each row's server state and folded pin set, keyed by lifecycle key. */
@@ -226,6 +235,7 @@ function projectNode(group: ProjectGroup, rows: readonly Worktree[], input: Side
         ...pairedSlotStatus(target.hostId, input.remoteState, input.reachability(target.hostId), input.route?.(target.hostId)),
       }
     : null;
+  const isSshOffline = target?.kind === "ssh" && input.sshOffline?.(target.hostId) === true;
   const standalone = isStandaloneRemoteGroup(group);
   const root = rows.find((row) => row.path === project.repoRoot && (row.workspaceId ?? project.workspaceId) === project.workspaceId)
     ?? projectRootWorktree(project, hostLabel ?? undefined);
@@ -250,7 +260,10 @@ function projectNode(group: ProjectGroup, rows: readonly Worktree[], input: Side
       machineId: member.target?.kind === "pairedDaemon" ? (input.remoteState.hosts[member.target.hostId]?.machineId ?? null) : null,
     })),
     primaryWorkspaceId: project.workspaceId,
-    status: statusNode(projectStatus({ listingFailure: input.listingFailures[project.workspaceId], paired })),
+    // An unreachable SSH machine reads like an unreachable paired one, not like a broken listing.
+    status: statusNode(isSshOffline
+      ? projectStatus({ listingFailure: undefined, paired: { label: MACHINE_STATE_LABELS.offline, connected: false, checking: false, reason: null } })
+      : projectStatus({ listingFailure: input.listingFailures[project.workspaceId], paired })),
     filterLabels: projectFilterLabels(group, input),
     worktrees,
     worktreesEmptyHint: worktrees.length === 0 ? SIDEBAR_EMPTY_TEXT.noWorktrees : null,
@@ -359,6 +372,66 @@ export function orderSidebarRows(
   return applyLaneOrder(local, workspaceId, order.laneOrder, order.scope);
 }
 
+/** Whether this desktop shows the row before its unpinned ones. */
+export function isPinnedLane(lifecycle: SidebarLaneLifecycle | undefined): boolean {
+  return lifecycle?.state === "pinned" || (lifecycle?.state === "active" && (lifecycle.pinnedTabs?.length ?? 0) > 0);
+}
+
+/**
+ * The orders this desktop's hub holds from earlier builds, as owner keys per member workspace, for
+ * owners that store none yet. The hub gives a pinned, settled or snoozed row the next free position
+ * and records no drag, so only rows without such a state count as ordered by one.
+ */
+export function hubOrdersByOwner(
+  rowsByGroup: ReadonlyMap<string, Worktree[]>,
+  projects: readonly RegisteredProject[],
+  laneOrder: Readonly<Record<string, readonly string[]>> | undefined,
+  scopes: ReadonlyMap<string, LaneOrderScope>,
+  laneLifecycles?: Readonly<Record<string, SidebarLaneLifecycle>>,
+): Record<string, string[]> {
+  const orders: Record<string, string[]> = {};
+  if (!laneOrder) return orders;
+  for (const [groupId, rows] of rowsByGroup) {
+    const scope = scopes.get(groupId) ?? { section: groupId, fallbackSections: [] };
+    const ranked = new Set([scope.section, ...scope.fallbackSections].flatMap((section) => laneOrder[section] ?? []));
+    const placed = applyLaneOrder(rows, groupId, laneOrder, scope);
+    for (const memberId of new Set(rows.map((row) => row.workspaceId ?? groupId))) {
+      const members = placed.filter((row) => (row.workspaceId ?? groupId) === memberId);
+      const dragged = members.filter((row) => {
+        const key = worktreeLifecycleKey(row, groupId, scope.ownerOf);
+        const lifecycle = laneLifecycles?.[key];
+        return ranked.has(key) && (lifecycle?.state ?? "active") === "active" && !isPinnedLane(lifecycle);
+      });
+      if (dragged.length < 2) continue;
+      const repoRoot = projects.find((project) => project.workspaceId === memberId)?.repoRoot;
+      orders[memberId] = members.map((row) => ownerRowKey(row, repoRoot));
+    }
+  }
+  return orders;
+}
+
+/**
+ * One project's rows in the order of whoever holds it. Within one machine's rows its owner's
+ * document decides. The account document places a group's machines; without it (signed out, or a
+ * machine outside it) the hub's order places their rows among each other.
+ */
+export function orderRowsByHolder(
+  rows: Worktree[],
+  workspaceId: string,
+  projects: readonly RegisteredProject[],
+  ownerOrders: OwnerOrders | undefined,
+  laneOrder: Readonly<Record<string, readonly string[]>> | undefined,
+  scope?: LaneOrderScope,
+  laneLifecycles?: Readonly<Record<string, SidebarLaneLifecycle>>,
+  accountKeyOf?: AccountKeyOf,
+): Worktree[] {
+  const isPinned = (row: Worktree) => isPinnedLane(laneLifecycles?.[worktreeLifecycleKey(row, workspaceId, scope?.ownerOf)]);
+  const placed = applyLaneOrder(rows, workspaceId, laneOrder, scope);
+  const owned = ownerOrders ? applyOwnerOrder(placed, workspaceId, projects, ownerOrders, isPinned) : placed;
+  const machines = accountMachines(rows, workspaceId, projects, accountKeyOf);
+  return machines ? placeByMachine(owned, workspaceId, machines, isPinned) : owned;
+}
+
 export type SidebarModelWithRows = {
   readonly model: SidebarModel;
   readonly worktreeByKey: Map<string, Worktree>;
@@ -376,7 +449,8 @@ export function buildSidebarModelWithRows(input: SidebarModelInput): SidebarMode
   const worktreeByKey = new Map<string, Worktree>();
   const projects = groups.map((group) => {
     const workspaceId = group.primaryProject.workspaceId;
-    const orderedRows = applyLaneOrder(rowsByProject.get(workspaceId) ?? [], workspaceId, input.laneOrder, laneOrderScope(group, ownerOf));
+    const orderedRows = orderRowsByHolder(rowsByProject.get(workspaceId) ?? [], workspaceId, dedupedProjects,
+      input.ownerOrders, input.laneOrder, laneOrderScope(group, ownerOf), input.laneLifecycles, input.accountKeyOf);
     const node = projectNode(group, orderedRows, input, ownerOf);
     if (isStandaloneRemoteGroup(group)) {
       const standaloneNode = node.worktrees[0];

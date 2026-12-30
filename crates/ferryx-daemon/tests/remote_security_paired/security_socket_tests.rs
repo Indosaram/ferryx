@@ -425,14 +425,14 @@ async fn ssh_machine_exit_status_does_not_infer_exit_from_connection_state() {
         {
             details.state = state;
             details.failure = match state {
-                RemoteConnectionState::Disconnected => Some(RemoteFailure {
-                    kind: RemoteFailureKind::Authentication,
-                    message: "Authentication refused while the remote process may remain alive".into(),
-                }),
-                RemoteConnectionState::Expired => Some(RemoteFailure {
-                    kind: RemoteFailureKind::Expired,
-                    message: "Helper no longer owns the target".into(),
-                }),
+                RemoteConnectionState::Disconnected => Some(RemoteFailure::new(
+                    RemoteFailureKind::Authentication,
+                    "Authentication refused while the remote process may remain alive",
+                )),
+                RemoteConnectionState::Expired => Some(RemoteFailure::new(
+                    RemoteFailureKind::Expired,
+                    "Helper no longer owns the target",
+                )),
                 _ => None,
             };
             terminal.remote().record_settled(id, details.clone());
@@ -546,6 +546,11 @@ fn a11_takeover_displaces_a_connected_foreign_holder_exactly_once() {
     assert!(*old_cancelled.borrow());
     assert_eq!(taken.generation, holder.generation + 1);
     assert_eq!(controllers["one"].device, "b");
+    assert_eq!(
+        controllers["one"].taken_generation,
+        Some(taken.generation),
+        "a refusal says that B's user took the pane"
+    );
     assert!(Arc::ptr_eq(
         &geometry_fence,
         &controllers["one"].geometry_fence
@@ -572,6 +577,11 @@ fn a11_takeover_displaces_a_connected_foreign_holder_exactly_once() {
     let again =
         DaemonSessionService::acquire_machine_controller(&mut controllers, "one", "b").unwrap();
     assert_eq!(again.generation, taken.generation + 1);
+    assert_eq!(
+        controllers["one"].taken_generation,
+        Some(taken.generation),
+        "a reconnect is not a new press"
+    );
     assert!(Arc::ptr_eq(
         &geometry_fence,
         &controllers["one"].geometry_fence

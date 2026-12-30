@@ -28,7 +28,7 @@ pub mod session_metadata_provider;
 #[cfg(unix)]
 mod launch_profile_tests;
 mod layout_store_tests;
-mod machine_tests;
+pub(crate) mod machine_tests;
 mod pane_custody_tests;
 #[cfg(unix)]
 mod pane_tool_gate_tests;

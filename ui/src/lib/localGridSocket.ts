@@ -1,5 +1,6 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 
+import { terminalInputQueue } from "./nativeTerminalInputQueue";
 import type { WebSocketLike } from "../remote/RemoteTerminal";
 
 const pendingWrites = new Map<string, Promise<void>>();
@@ -10,10 +11,17 @@ const pendingWrites = new Map<string, Promise<void>>();
  * unavailable. Grid frames arrive on a Tauri channel; input and resize map to local commands.
  * Closing stops only this subscriber; the PTY session keeps running.
  */
-export function createLocalGridSocket(sessionId: string): WebSocketLike {
+export function createLocalGridSocket(sessionId: string, onInputLost?: (isLost: boolean) => void): WebSocketLike {
   let streamId: string | null = null;
   let closed = false;
   function write(data: string): void {
+    // The native pane this one replaced may have lost the beginning of the line being typed.
+    if (terminalInputQueue.isTailOfLostLine(sessionId, data)) {
+      console.warn("Compatibility renderer input not sent: the beginning of the line was lost");
+      onInputLost?.(true);
+      return;
+    }
+    onInputLost?.(false);
     const pending = (pendingWrites.get(sessionId) ?? Promise.resolve())
       .then(() => invoke<void>("cmd_terminal_write", { sessionId, data }))
       .catch((error: unknown) => {

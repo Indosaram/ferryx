@@ -3,7 +3,15 @@ use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+/// The program tests run instead of `ssh`, for the life of the process.
+#[cfg(feature = "test-support")]
+pub static SSH_PROGRAM_FOR_TEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 pub fn resolve_ssh_program() -> Result<String, IpcError> {
+    #[cfg(feature = "test-support")]
+    if let Some(program) = SSH_PROGRAM_FOR_TEST.get() {
+        return Ok(program.clone());
+    }
     resolve_ssh_program_platform(
         cfg!(windows),
         std::env::var_os("PATH"),

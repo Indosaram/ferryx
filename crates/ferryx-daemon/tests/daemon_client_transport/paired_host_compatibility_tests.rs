@@ -4,6 +4,7 @@ use ferryx_daemon::daemon::protocol::{
     HANDSHAKE_FULL_CAPABILITIES_V1, LIST_SESSION_SUMMARIES_CAPABILITY,
     LOCAL_SPLIT_LIFECYCLE_CAPABILITY,
 };
+use ferryx_daemon::remote::machine_protocol::Completeness;
 use ferryx_foundation::ipc_error::IpcErrorCode;
 use serde_json::json;
 use std::sync::atomic::Ordering;
@@ -25,6 +26,7 @@ async fn session_summaries_use_one_request_and_follow_connection_capabilities() 
             daemon_epoch: Some("9007199254740993".into()),
             incarnation: Some("inc-1".into()),
             target_epoch: Some("41".into()),
+            continuity: None,
         },
         SessionSummaryEntry {
             session_id: "legacy".into(),
@@ -33,6 +35,7 @@ async fn session_summaries_use_one_request_and_follow_connection_capabilities() 
             daemon_epoch: None,
             incarnation: None,
             target_epoch: None,
+            continuity: None,
         },
     ];
     for capable in [true, false, true] {
@@ -62,6 +65,7 @@ async fn session_summaries_use_one_request_and_follow_connection_capabilities() 
                 assert!(matches!(request, DaemonRequest::ListSessionSummaries));
                 DaemonResponse::ListSessionSummariesOk {
                     epoch: 41,
+                    completeness: Completeness::Partial,
                     sessions: expected.clone(),
                 }
             } else {
@@ -83,7 +87,9 @@ async fn session_summaries_use_one_request_and_follow_connection_capabilities() 
         let action = async {
             let summaries = client.list_session_summaries().await.unwrap();
             if capable {
-                assert_eq!(summaries.as_ref(), Some(&expected));
+                let summaries = summaries.expect("summaries");
+                assert_eq!(summaries.completeness, Completeness::Partial);
+                assert_eq!(summaries.sessions, expected);
                 assert_eq!(*client.epoch.read(), Some(41));
             } else {
                 assert_eq!(summaries, None);
@@ -612,6 +618,7 @@ async fn session_summaries_reconnects_once_on_stale_cached_connection() {
         daemon_epoch: Some("55".into()),
         incarnation: Some("inc-2".into()),
         target_epoch: None,
+        continuity: None,
     }];
 
     for new_daemon_capable in [true, false] {
@@ -686,6 +693,7 @@ async fn session_summaries_reconnects_once_on_stale_cached_connection() {
                 assert!(matches!(req, DaemonRequest::ListSessionSummaries));
                 DaemonResponse::ListSessionSummariesOk {
                     epoch: 55,
+                    completeness: Completeness::Partial,
                     sessions: expected.clone(),
                 }
             } else {
@@ -712,7 +720,9 @@ async fn session_summaries_reconnects_once_on_stale_cached_connection() {
 
             let summaries = client.list_session_summaries().await.unwrap();
             if new_daemon_capable {
-                assert_eq!(summaries.as_ref(), Some(&expected));
+                let summaries = summaries.expect("summaries");
+                assert_eq!(summaries.completeness, Completeness::Partial);
+                assert_eq!(summaries.sessions, expected);
                 assert_eq!(*client.epoch.read(), Some(55));
             } else {
                 assert_eq!(summaries, None);

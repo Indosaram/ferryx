@@ -12,6 +12,7 @@ fn owner_record(workspace_id: &str, worktree: Option<WorktreeIdentity>) -> Store
         created_at_unix_ms: None,
         lineage: None,
         spawned_agent: None,
+        continuity_not_saved: false,
         machine_session: None,
         client_request_id: format!("req-{workspace_id}"),
         workspace_id: workspace_id.to_owned(),

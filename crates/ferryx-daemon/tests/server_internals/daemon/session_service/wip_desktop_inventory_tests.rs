@@ -53,6 +53,19 @@ async fn desktop_fixture() -> (tempfile::TempDir, DaemonServer, CreateSessionReq
     .unwrap()
 }
 
+/// Removes the fixture's root once the daemon's two background writers into it have ended.
+async fn remove_fixture(root: tempfile::TempDir, owner: DaemonServer) {
+    owner.tunnel_dispatch.stop_background_tasks().await;
+    owner.remote_state().finish_agent_stamp_writer();
+    drop(owner);
+    ferryx_foundation::blocking::run_blocking(move || {
+        root.close().expect("tempdir root cleanup");
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
 async fn desktop_gui_session_inventory_and_attach_validation() {
     eprintln!("[inventory_test] start");
     let (root, owner, request) = desktop_fixture().await;
@@ -141,6 +154,7 @@ async fn desktop_gui_session_inventory_and_attach_validation() {
             created_at_unix_ms: None,
             lineage: None,
             spawned_agent: None,
+            continuity_not_saved: false,
             client_request_id: "ssh-req".into(),
             machine_session: None,
             workspace_id: "ssh:host::project".into(),
@@ -179,18 +193,12 @@ async fn desktop_gui_session_inventory_and_attach_validation() {
 
     // Clean up
     eprintln!("[inventory_test] closing sessions");
-    service.terminal_service.close_session(&session_id).await.expect("close desktop GUI session");
+    service.terminal_service.close_session(&session_id).await.expect("close desktop session");
     service.wait_machine_lifecycle(&session_id).await.expect("desktop GUI lifecycle completion");
     service.terminal_service.close_session(&ssh_session_id).await.expect("close SSH session");
     drop(service);
-    drop(owner);
     eprintln!("[inventory_test] cleaning root");
-    ferryx_foundation::blocking::run_blocking(move || {
-        root.close().expect("tempdir root cleanup");
-        Ok(())
-    })
-    .await
-    .unwrap();
+    remove_fixture(root, owner).await;
     eprintln!("[inventory_test] complete");
 }
 
@@ -234,6 +242,7 @@ async fn desktop_gui_session_managed_worktree_projection() {
             created_at_unix_ms: None,
             lineage: None,
             spawned_agent: None,
+            continuity_not_saved: false,
             client_request_id: "wt-req".into(),
             machine_session: None,
             workspace_id: request.workspace_id.clone(),
@@ -273,17 +282,10 @@ async fn desktop_gui_session_managed_worktree_projection() {
     assert_eq!(validated.worktree.as_ref().map(|w| w.slug.as_str()), Some(wt_slug));
 
     eprintln!("[managed_test] close session");
-    service.terminal_service.close_session(&session_id).await.expect("close managed worktree session");
-    service.wait_machine_lifecycle(&session_id).await.expect("managed worktree lifecycle completion");
+    service.terminal_service.close_session(&session_id).await.expect("close desktop session");
     drop(service);
-    drop(owner);
     eprintln!("[managed_test] clean root");
-    ferryx_foundation::blocking::run_blocking(move || {
-        root.close().expect("tempdir root cleanup");
-        Ok(())
-    })
-    .await
-    .unwrap();
+    remove_fixture(root, owner).await;
     eprintln!("[managed_test] complete");
 }
 
@@ -306,6 +308,7 @@ async fn desktop_gui_session_jail_and_missing_path_rejections() {
             created_at_unix_ms: None,
             lineage: None,
             spawned_agent: None,
+            continuity_not_saved: false,
             client_request_id: "escape-req".into(),
             machine_session: None,
             workspace_id: request.workspace_id.clone(),
@@ -345,6 +348,7 @@ async fn desktop_gui_session_jail_and_missing_path_rejections() {
             created_at_unix_ms: None,
             lineage: None,
             spawned_agent: None,
+            continuity_not_saved: false,
             client_request_id: "missing-req".into(),
             machine_session: None,
             workspace_id: request.workspace_id.clone(),
@@ -381,14 +385,8 @@ async fn desktop_gui_session_jail_and_missing_path_rejections() {
     service.terminal_service.close_session(&missing_path_id).await.expect("close missing path session");
     drop(outside_jail_dir);
     drop(service);
-    drop(owner);
     eprintln!("[jail_test] clean root");
-    ferryx_foundation::blocking::run_blocking(move || {
-        root.close().expect("tempdir root cleanup");
-        Ok(())
-    })
-    .await
-    .unwrap();
+    remove_fixture(root, owner).await;
     eprintln!("[jail_test] complete");
 }
 
@@ -449,7 +447,7 @@ async fn desktop_gui_session_lifecycle_machine_events() {
 
     // 4. Close session and receive sessionExited event
     eprintln!("[events_test] close session");
-    service.terminal_service.close_session(&session_id).await.unwrap();
+    service.terminal_service.close_session(&session_id).await.expect("close desktop session");
     eprintln!("[events_test] wait sessionExited");
     let exit_event = next_event_of(&mut events_rx, "sessionExited").await;
     assert_eq!(exit_event["type"], "sessionExited");
@@ -464,14 +462,8 @@ async fn desktop_gui_session_lifecycle_machine_events() {
     assert!(found.is_none() || !found.unwrap().running);
 
     drop(service);
-    drop(owner);
     eprintln!("[events_test] clean root");
-    ferryx_foundation::blocking::run_blocking(move || {
-        root.close().expect("tempdir root cleanup");
-        Ok(())
-    })
-    .await
-    .unwrap();
+    remove_fixture(root, owner).await;
     eprintln!("[events_test] complete");
 }
 

@@ -126,7 +126,7 @@ where
     let manager = registry
         .manager(&request.workspace_id)
         .map_err(IpcError::from)?;
-    if !manager.is_git_backed() {
+    if !manager.git_backing().map_err(IpcError::from)? {
         return Err(IpcError::new(
             IpcErrorCode::NotAGitRepository,
             "Reading a GitHub issue needs a local Git-backed project.",

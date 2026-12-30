@@ -1,3 +1,4 @@
+pub use ferryx_daemon::daemon::supervisor::{BootStart, BootStartState};
 pub use ferryx_daemon::daemon::supervisor_linux::*;
 
 use std::ffi::{OsStr, OsString};

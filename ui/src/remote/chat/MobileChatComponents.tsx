@@ -297,8 +297,8 @@ export const WorkRow: React.FC<WorkRowProps> = ({
 };
 
 /** A running tool's live clock, or a settled call's duration, as a quiet tabular figure. */
-const WorkRowDuration: React.FC<{ durationMs?: number; running: boolean }> = ({ durationMs, running }) => {
-  const [startedAt] = useState(() => (running ? Date.now() - (durationMs ?? 0) : null));
+const WorkRowDuration: React.FC<{ durationMs?: number; since?: number; running: boolean }> = ({ durationMs, since, running }) => {
+  const [startedAt] = useState(() => (running ? since ?? Date.now() - (durationMs ?? 0) : null));
   const live = useLiveStopwatch(startedAt, running);
   const ms = running ? live : durationMs;
   if (ms == null) return null;
@@ -652,6 +652,8 @@ export type ReferenceTaskResultsPart = Extract<ReferencePart, { kind: "taskResul
  * them, and this component never guesses a URL or a path of its own.
  */
 export interface ReferencePartRenderContext {
+  /** Epoch ms a call still running in this turn began, so its clock survives reopening the chat. */
+  runningSince?: number;
   /** The owning host's URL for an opaque image ref; `null` renders a labelled chip. */
   resolveImageUrl?: (image: ReferenceImageRef, original?: boolean) => string | null;
   /** Ask for a cut tool output's whole text (the page carries only its head). */
@@ -1276,7 +1278,7 @@ export const ReferenceToolPartCard: React.FC<{
       trailing={
         running || status != null ? (
           <span className="inline-flex shrink-0 items-center gap-2">
-            {running && <WorkRowDuration running />}
+            {running && <WorkRowDuration running since={context?.runningSince} />}
             {status != null && <ReferenceStatusBadge status={status} />}
           </span>
         ) : undefined

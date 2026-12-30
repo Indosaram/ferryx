@@ -159,7 +159,7 @@ describe("mixed split tabs: closing a browser tab that hosts a terminal pane", (
     });
 
     expect(browserTauri.closeBrowser).toHaveBeenCalledWith("browser-1");
-    expect(workspaceServices.closeTerminal).toHaveBeenCalledWith("backend-session-terminal");
+    expect(workspaceServices.closeTerminal).toHaveBeenCalledWith("backend-session-terminal", { removePanes: true });
     expect(result.current.state.layout.tabs).toHaveLength(0);
     expect(result.current.state.sessions["session-terminal"]).toBeUndefined();
   });
@@ -308,7 +308,7 @@ describe("mixed split tabs: closing a pane inside a browser tab", () => {
     expect(tabLayout.root).toEqual({ type: "leaf", leafId: "leaf-browser" });
     expect(tabLayout.sessionIdsByLeafId).toEqual({ "leaf-browser": "" });
     // The PTY is disposed and no pane or tab keeps pointing at the removed session.
-    expect(workspaceServices.closeTerminal).toHaveBeenCalledWith("backend-session-terminal");
+    expect(workspaceServices.closeTerminal).toHaveBeenCalledWith("backend-session-terminal", { removePanes: true });
     expect(result.current.state.sessions["session-terminal"]).toBeUndefined();
     const tab = result.current.state.layout.tabs[0];
     expect(tab.kind).toBe("browser");

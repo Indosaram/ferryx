@@ -1342,6 +1342,9 @@ pub async fn start(server: impl IntoHubDaemonHost) -> Result<(), String> {
     }
     // This daemon owns the hub from here; a later handover commit ends it again.
     server.on_handover_commit(retire_for_handover);
+    // Held until the boot decision is made: a background reader of the lane order waits here
+    // instead of taking a hub that is about to open for a parked one.
+    let transition = HUB_TRANSITION.lock().await;
     let hosted = seed_local_checkpoint_for_boot().await;
     let Some(active_bot) = hosted.bot().cloned() else {
         // Unhosted or unreadable supervisors.json: never open `default`'s database or preempt
@@ -1431,7 +1434,8 @@ pub async fn start(server: impl IntoHubDaemonHost) -> Result<(), String> {
             .is_some_and(|takeover| takeover.owes_running()),
         None => false,
     };
-    boot(
+    boot_under(
+        transition,
         HubInputs { server, config },
         persisted_stop && !staged && !owed,
         boot_lease_facts,
@@ -1465,7 +1469,24 @@ where
     O: FnOnce(Arc<dyn HubDaemonHost>, HubConfig) -> OF,
     OF: std::future::Future<Output = Result<(), String>>,
 {
-    let _transition = HUB_TRANSITION.lock().await;
+    let transition = HUB_TRANSITION.lock().await;
+    boot_under(transition, inputs, stopped, facts, open).await
+}
+
+/// [`boot`] for a caller already holding [`HUB_TRANSITION`].
+async fn boot_under<FF, FFut, O, OF>(
+    _transition: tokio::sync::MutexGuard<'static, ()>,
+    inputs: HubInputs,
+    stopped: bool,
+    facts: FF,
+    open: O,
+) -> Result<(), String>
+where
+    FF: FnOnce() -> FFut,
+    FFut: std::future::Future<Output = BootLeaseFacts>,
+    O: FnOnce(Arc<dyn HubDaemonHost>, HubConfig) -> OF,
+    OF: std::future::Future<Output = Result<(), String>>,
+{
     slot_set(&HUB_INPUTS, Some(inputs.clone()));
     let forced_on = std::env::var("FERRYX_HUB").ok().as_deref() == Some("on");
     if !forced_on && stopped && !follows_holder(&facts().await) {

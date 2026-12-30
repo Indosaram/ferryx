@@ -1,5 +1,5 @@
 import type { HostEndpoint } from "../state/remoteHostStore";
-import type { SessionCreateStartup } from "../lib/chatLaunchTypes";
+import { phoneOpener, type SessionCreateStartup } from "../lib/chatLaunchTypes";
 import { hostRouteKind } from "../lib/homeRelay";
 
 export {
@@ -18,6 +18,7 @@ export interface RemoteSessionCreateRequest {
   readonly inheritFromSessionId: string | null;
   readonly cwdRelative: string | null;
   readonly startup: SessionCreateStartup;
+  readonly opener?: "viewer";
 }
 
 /** Rows of a session started for a chat. */
@@ -31,6 +32,8 @@ export function buildRemoteSessionCreateRequest(args: {
   readonly cols?: number;
   readonly rows?: number;
   readonly startup?: SessionCreateStartup;
+  /** What the host said it supports. */
+  readonly capabilities?: readonly string[];
 }): RemoteSessionCreateRequest {
   const worktree = args.worktreeSlug
     ? { wsId: args.workspaceId, slug: args.worktreeSlug }
@@ -47,6 +50,7 @@ export function buildRemoteSessionCreateRequest(args: {
     inheritFromSessionId: null,
     cwdRelative: null,
     startup: args.startup ?? { kind: "shell" },
+    ...phoneOpener(args.capabilities),
   };
 }
 
@@ -156,6 +160,12 @@ function boundedBody(
   if (!source) {
     release();
     return response;
+  }
+  // Chrome gives a 204 an empty body, but refuses to construct such an answer with any body.
+  if (response.status === 204 || response.status === 205 || response.status === 304) {
+    release();
+    source.cancel().catch(() => {});
+    return new Response(null, { status: response.status, statusText: response.statusText, headers: response.headers });
   }
   const reader = source.getReader();
   let ended = false;

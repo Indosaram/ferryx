@@ -38,7 +38,11 @@ impl RemoteSessionBackend for crate::daemon::session_service::DaemonSessionServi
         self.router().resize_generation(id, generation, cols, rows)
     }
     fn list_sessions(&self) -> BoxFuture<'_, Vec<String>> {
-        RemoteSessionBackend::list_sessions(self.router())
+        Box::pin(async move {
+            let mut sessions = RemoteSessionBackend::list_sessions(self.router()).await;
+            self.hide_closing_sessions(&mut sessions).await;
+            sessions
+        })
     }
     fn grid_hub(
         &self,

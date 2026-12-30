@@ -1,5 +1,5 @@
 import type { CSSProperties } from "react";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { ChevronDown, ChevronLeft, ChevronUp, ClipboardCopy, EllipsisVertical, Keyboard, Search, SendHorizontal, Sun, Type, X } from "lucide-react";
 
@@ -53,6 +53,7 @@ import {
   type TwoFingerIntent,
   type TwoFingerPair,
 } from "./touchGestureClassifier";
+import { TerminalLineDrafts } from "./terminalLineDrafts";
 import { openHttpUrl } from "../lib/externalLinks";
 import {
   charRangeAtCells,
@@ -107,6 +108,12 @@ type RemoteTerminalProps = {
    * Without it the dial falls back to `onTransportFailure`.
    */
   readonly onEpochUnknown?: (sessionId: string) => void;
+  /** The host restores its own panes, so one "session gone" answer is not yet a loss. */
+  readonly ownerRestoresPanes?: boolean;
+  /** The host is still restoring this session: keep redialling instead of reporting it gone. */
+  readonly restoring?: boolean;
+  /** A dial found the session gone; the caller re-reads which session replaced it. */
+  readonly onOwnerLost?: (sessionId: string) => void;
   readonly onBack?: () => void;
   /** Opens a file path tapped in the terminal in the read-only viewer, read under this session's root. */
   readonly onOpenFile?: (path: string, line?: number, col?: number) => void;
@@ -157,6 +164,8 @@ type RemoteTerminalProps = {
    * alone when omitted. Read at each dial, so a refreshed list never tears down a live socket.
    */
   readonly attachRoutes?: readonly AttachRoute[];
+  /** Unsent lines held by the caller, so one can follow its pane to a replacement session. */
+  readonly lineDrafts?: TerminalLineDrafts;
   /** Number of open PendingInput / DockedDecisionShelf questions waiting for an answer. */
   readonly pendingQuestionCount?: number;
   /** Jumps directly to the stacked agent question card without leaving mobile workflow context. */
@@ -796,6 +805,8 @@ const REFUSAL_REASONS = new Set([
  */
 const RE_ADMIT_REASONS = new Set([
   "STALE_GENERATION",
+  // The computer cannot say yet what became of the session, as while it stops or has just started.
+  "MACHINE_SERVICE_UNAVAILABLE",
 ]);
 
 /** Plain sentence for a terminal outcome banner; wire states and reasons never reach the screen. */
@@ -970,6 +981,9 @@ export function RemoteTerminal({
   transportUrl = window.location.origin,
   onTransportFailure,
   onEpochUnknown,
+  ownerRestoresPanes = false,
+  restoring = false,
+  onOwnerLost,
   onBack,
   onOpenFile,
   embedded = false,
@@ -996,6 +1010,7 @@ export function RemoteTerminal({
   onOptionsClose,
   hostId,
   attachRoutes,
+  lineDrafts,
   pendingQuestionCount = 0,
   onJumpToPendingQuestions,
   uploadPastedImage,
@@ -1018,6 +1033,8 @@ export function RemoteTerminal({
   // Read at dial time, so a caller's new callback identity never redials the socket on its own.
   const onEpochUnknownRef = useRef(onEpochUnknown);
   onEpochUnknownRef.current = onEpochUnknown;
+  const ownerContinuityRef = useRef({ ownerRestoresPanes, restoring, onOwnerLost });
+  ownerContinuityRef.current = { ownerRestoresPanes, restoring, onOwnerLost };
   // Displacement is one dial's worth of authority, never a standing preference. Armed by the
   // prop reaching true and spent by the one attempt it arms: a later automatic reconnect goes
   // through ordinary admission and is refused again while the other device still holds the pane.
@@ -1082,7 +1099,10 @@ export function RemoteTerminal({
     setDockModifiersState(next);
   }, []);
   const [inputMode, setInputModeState] = useState<TerminalInputMode>(readStoredInputMode);
-  const [lineDraft, setLineDraft] = useState("");
+  const [ownLineDrafts] = useState(() => new TerminalLineDrafts(""));
+  const heldLines = lineDrafts ?? ownLineDrafts;
+  const lineDraft = useSyncExternalStore(heldLines.subscribe, () => heldLines.read(sessionId));
+  const setLineDraft = (line: string) => heldLines.set(sessionId, line);
   const lineInputRef = useRef<HTMLTextAreaElement | null>(null);
   const setInputMode = useCallback((next: TerminalInputMode) => {
     setInputModeState(next);
@@ -1351,6 +1371,8 @@ export function RemoteTerminal({
 
   /// Machine sockets fence every control with the attached generation.
   const sendSearchControl = (control: Record<string, unknown>) => {
+    // Never held for a reconnect: the new attach starts at the live bottom with a new generation.
+    if (socketRef.current?.readyState !== WebSocket.OPEN) return;
     if (!machineTransport) {
       sendPayload(JSON.stringify(control));
       return;
@@ -1538,7 +1560,6 @@ export function RemoteTerminal({
     setInputOverflow(false);
     setDroppedInputBytes(0);
     setHeldDroppedInput("");
-    setLineDraft("");
     setDockModifiers(NO_DOCK_MODIFIERS);
   }, [sessionId, activeTabId, stopMomentumScroll]);
 
@@ -1744,6 +1765,7 @@ export function RemoteTerminal({
     let handshakeTimer: ReturnType<typeof setTimeout> | null = null;
     let backoffAttempt = 0;
     let reconnectAttempts = 0;
+    let goneAnsweredAtPresentation: number | null = null;
     // Where the host said its output ended. A redial asks only for what follows it: the screen is
     // sent whole either way, and replaying a long history leaves hosts without
     // `without_history` no room for the first screen, which closed every attempt.
@@ -1961,6 +1983,14 @@ export function RemoteTerminal({
       // by the owner, so re-admission can be neither a duplicate write nor a repeated takeover.
       // The reconnect budget, not a refusal banner, bounds how long it may continue.
       if (refusal !== null && RE_ADMIT_REASONS.has(refusal)) {
+        if (!disposed && attemptSeq === dialSequence) scheduleRedial();
+        return;
+      }
+      const owner = ownerContinuityRef.current;
+      if (owner.ownerRestoresPanes && (refusal === "SESSION_EXPIRED" || refusal === "STALE_EPOCH") &&
+          (owner.restoring || goneAnsweredAtPresentation !== presentationSequence)) {
+        goneAnsweredAtPresentation = presentationSequence;
+        owner.onOwnerLost?.(socketRequest.sessionId);
         if (!disposed && attemptSeq === dialSequence) scheduleRedial();
         return;
       }

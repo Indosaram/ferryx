@@ -14,7 +14,9 @@
 //!   open is closed as unknown when the next one starts, and reopened only on evidence that the
 //!   message still runs ([`OpenTurn::resumes`]).
 //! - **Grants.** Decided at each call from the requester ([`PaneTools::authorize`]): the owner gets
-//!   every tool; another person admitted now gets [`MEMBER_TOOLS`] for the work of this session;
+//!   every tool in his own sessions; in a shared channel everybody, the owner included, gets the
+//!   channel's [`MEMBER_TOOLS`]; another person admitted now gets [`MEMBER_TOOLS`] for the work of
+//!   this session;
 //!   webhook text gets none; a person no longer admitted gets a refusal. The supervisor never
 //!   approves for itself ([`PaneWorkTools`]).
 //!
@@ -196,7 +198,7 @@ struct Live {
     request_id: String,
     scope: ConversationScope,
     requester: Requester,
-    /// Never the owner's rights, even for his own work: an internal event in a shared channel.
+    /// Never the owner's rights, even for his own message: a turn of a shared channel.
     member_only: bool,
     /// A turn answering hub events ([`OpenTurn::hub_event`]).
     hub_event: bool,
@@ -369,7 +371,8 @@ impl PaneTools {
     }
 
     /// [`Self::open_turn`] for a turn whose requester gets at most an admitted member's tools,
-    /// the owner included: the owner's actions there need a live message of his or his approval.
+    /// the owner included, and whose message points at none of the owner's questions: a turn of a
+    /// shared channel, whose rights are the channel's whoever speaks.
     pub async fn open_member_turn(&self, turn: OpenTurn<'_>) -> Result<u64, WorkToolRejection> {
         self.begin(turn, true).await
     }
@@ -414,14 +417,15 @@ impl PaneTools {
             }
         } else {
             let inserted = sqlx::query(
-                "INSERT INTO supervisor_pane_turns (request_id, session, requester_kind, requester, hub_event)
-                 VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO supervisor_pane_turns (request_id, session, requester_kind, requester, hub_event, pane)
+                 VALUES (?, ?, ?, ?, ?, (SELECT pane FROM supervisor_pane_sessions WHERE session = ?))",
             )
             .bind(turn.request_id)
             .bind(turn.session)
             .bind(kind)
             .bind(principal)
             .bind(turn.hub_event)
+            .bind(turn.session)
             .execute(&self.pool)
             .await;
             match inserted {
@@ -440,7 +444,11 @@ impl PaneTools {
             adapter: turn.adapter,
             owner_authored: matches!(turn.requester, Requester::Person(_)) && !turn.hub_event,
         };
-        let reference = self.reference(&turn).await;
+        let reference = if member_only {
+            None
+        } else {
+            self.reference(&turn).await
+        };
         let guard = AppTurnGuard::begin_requested(
             self.runtime.turns(),
             channel,
@@ -956,7 +964,7 @@ impl PaneWorkTools {
 fn owners_own() -> WorkToolRejection {
     WorkToolRejection::new(
         PANE_NOT_THIS_SESSION,
-        "that is the owner's own: ask for it in his private conversation",
+        "that is the owner's own: he asks for it in the Ferryx app or his direct message",
     )
 }
 
@@ -971,7 +979,7 @@ impl WorkToolHandler for PaneWorkTools {
         // A shared channel, another person or a webhook never reaches the owner's panes or
         // another session's: only the workers of the work it ordered itself (E2E-13).
         // Neither is anything the owner keeps for himself read or changed there, even in his own
-        // turn (Grants::All): the reply is visible to others.
+        // turn: the reply is visible to others.
         if !self.is_owner_session(session).await? {
             match &request.call {
                 WorkToolCall::BacklogList { .. }
