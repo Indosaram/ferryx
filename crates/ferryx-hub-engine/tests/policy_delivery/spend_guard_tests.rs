@@ -998,7 +998,7 @@ async fn a_later_check_that_succeeds_lifts_the_quota_block_of_its_lane() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let goal = pinned_goal(&pool, "provider/large").await;
     set_pinned_model(&pool, "ledger", None).await.unwrap();
-    let (core, _, _data) = ferryx_hub_engine::supervisor::fake_core_host::core(&pool).await;
+    let (core, _, _data) = ferryx_hub_engine::supervisor::fake_one_shot::core(&pool).await;
     let check = async |cause: CallCause, prompt: &str| {
         let asked = core.decide(prompt, std::time::Duration::from_secs(30));
         ferryx_hub_engine::usage::with_cause(cause, asked)

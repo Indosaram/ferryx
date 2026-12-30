@@ -108,8 +108,8 @@ pub fn pane_agent(harness: &str) -> String {
         .unwrap_or_else(|| harness.to_owned())
 }
 
-/// The harness id the earlier agent host (which still runs one-shot judgment and the model
-/// catalog) knows the pane agent `agent` by: the inverse of [`pane_agent`] where they differ.
+/// The harness id the earlier agent host knew the pane agent `agent` by, which the owner's saved
+/// programs and scripted jobs still use: the inverse of [`pane_agent`] where they differ.
 pub fn host_harness(agent: &str) -> String {
     let agent = agent.trim();
     TABLE

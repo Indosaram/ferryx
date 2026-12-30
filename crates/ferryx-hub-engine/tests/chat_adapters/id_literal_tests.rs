@@ -69,7 +69,7 @@ fn exempt(path: &str) -> bool {
     path.ends_with("tests.rs")
         || path.ends_with("_regressions.rs")
         || path.contains("/tests/")
-        || path == "supervisor/fake_core_host.rs"
+        || path == "supervisor/fake_one_shot.rs"
         || path == "chat/test_messengers.rs"
         || messengers().any(|id| path.starts_with(&format!("chat/{id}")))
 }

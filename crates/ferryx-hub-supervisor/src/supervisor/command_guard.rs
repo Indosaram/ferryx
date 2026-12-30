@@ -1,6 +1,6 @@
 //! The owner's autonomy rules for commands an agent runs in its own shell without asking.
 //!
-//! [`super::fap_host`] puts a directory of shims first on the `PATH` of each run it starts and
+//! Each agent pane ([`super::pane_host`]) gets a directory of shims first on its `PATH` and
 //! hands the run a random token ([`GUARD_RUN_ENV`]). A shim runs the daemon's own executable
 //! ([`run`]), which execs the real program at once unless [`autonomy_rules::is_governed`] says
 //! the command takes a governed action. Then the hub decides over `control.sock` ([`reply`]):
@@ -362,8 +362,7 @@ pub fn register(pool: SqlitePool, run_id: &str, cwd: &str) -> RunGuard {
 }
 
 fn mint(pool: SqlitePool, run_id: &str, cwd: &str, prefix: &str) -> RunGuard {
-    // Unguessable, yet the same when a start is retried: fap refuses a repeated start that hands
-    // another value.
+    // Unguessable, yet the same when a start is retried, so a retried launch hands the same value.
     let digest = super::sha256_hex(format!("{}:{run_id}", *SECRET));
     let token = format!("{prefix}{digest}");
     let run_id = run_id.to_owned();

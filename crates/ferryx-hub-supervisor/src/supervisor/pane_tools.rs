@@ -61,14 +61,16 @@ pub const MEMBER_TOOLS: &[&str] = &[
 ];
 
 /// What a turn answering hub events (lane events, worker and job results, wakes, notices) may
-/// call: reads and status, and a submit that admission holds for the owner (origin/main's
-/// `hub_event_tool`). Its text is never the owner's words, whoever ordered the work.
+/// call: reads and status, a submit that admission holds for the owner (origin/main's
+/// `hub_event_tool`) and the goal verdict Ferryx asked of that turn. Its text is never the owner's
+/// words, whoever ordered the work.
 pub const HUB_EVENT_TOOLS: &[&str] = &[
     "supervisor_submit",
     "supervisor_submit_plan",
     "supervisor_status",
     "supervisor_list_sessions",
     "supervisor_read_session",
+    "supervisor_goal_verdict",
 ];
 
 /// A call between turns, or of a turn that is not this session's.

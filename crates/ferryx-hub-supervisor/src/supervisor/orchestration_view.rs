@@ -235,10 +235,6 @@ pub async fn apply(
                     if !info.available {
                         return Err(HubError::config(format!("harness {id} is not available")));
                     }
-                    // A core that could judge only with the means to change things is refused
-                    // here, once, rather than at each judgment.
-                    core_agent::judge_confinement(&id, &info.permissions)
-                        .map_err(HubError::config)?;
                 }
                 let model = model
                     .map(|model| model.trim().to_owned())
@@ -750,7 +746,7 @@ pub async fn view(
         "limits": limits.into_iter().map(|(harness, account, max)| json!({
             "harnessId": pane_agent(&harness), "accountId": account, "maxRunning": max,
         })).collect::<Vec<_>>(),
-        "bins": super::harness_bins::load_bins(pool).await?.into_iter().map(|(harness, path)| json!({
+        "bins": core_agent::owner_bins(pool).await?.into_iter().map(|(harness, path)| json!({
             "harnessId": pane_agent(&harness), "path": path,
         })).collect::<Vec<_>>(),
         "projects": project_entries,

@@ -15,7 +15,7 @@ use tokio::time::timeout;
 use ferryx_hub::inbox_prefilter::PrefilterRules;
 use ferryx_hub::lanes::kibitzer::ModelTurn;
 use ferryx_hub::owner_alert::{self, sweep_with, KAKAO_HOLD_MINUTES};
-use ferryx_hub::supervisor::fake_core_host;
+use ferryx_hub::supervisor::fake_one_shot;
 use ferryx_hub::supervisor::system_work::tests::{dm, owner_pool, queue_event};
 use ferryx_hub::supervisor::system_work::SystemTurns;
 use ferryx_hub::supervisor::RunState;
@@ -1012,7 +1012,7 @@ async fn s18_telegram_hands_the_owner_to_the_supervisor_and_ignores_anyone_else(
     use ferryx_hub::chat::telegram::{with_test_api, Handled, Telegram};
     let pool = owner_pool().await;
     let (base, calls) = serve_stub(Vec::new()).await;
-    let (_core, host, _data) = fake_core_host::core(&pool).await;
+    let (_core, host, _data) = fake_one_shot::core(&pool).await;
     let telegram = Telegram::new(
         pool.clone(),
         Arc::new(ferryx_hub::agent_control::RecordingControl::default()),
@@ -1034,7 +1034,7 @@ async fn s18_telegram_hands_the_owner_to_the_supervisor_and_ignores_anyone_else(
     // never takes his words.
     assert_eq!(owner, Handled::Refused);
     assert_eq!(stranger, Handled::Ignored);
-    assert!(host.messages().is_empty(), "{:?}", host.messages());
+    assert!(host.prompts().is_empty(), "{:?}", host.prompts());
     let sent = calls_of(&calls, "sendMessage");
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0]["chat_id"], OWNER_ID.to_string());

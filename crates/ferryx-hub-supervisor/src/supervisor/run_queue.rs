@@ -1787,8 +1787,7 @@ impl RunQueue {
                     .await?;
                 continue;
             }
-            self.cut_off_left(&run_id, &goal_id, &thread, &request_id)
-                .await?;
+            self.cut_off_left(&run_id, &goal_id, &request_id).await?;
         }
         self.adopt_kept().await?;
         // No run of an earlier process takes an answer any more.
@@ -1899,9 +1898,10 @@ impl RunQueue {
         Ok(())
     }
 
-    /// Settles run `run_id`, which an earlier version started on harness thread `thread` and the
-    /// update cut off mid-step. It may be partly done, so it is never started again by itself: the
-    /// thread is stopped where this hub's harness host reaches it, the run recorded cut off
+    /// Settles run `run_id`, which an earlier version started on a harness thread of its own and
+    /// the update cut off mid-step. It may be partly done, so it is never started again by itself.
+    /// This version has no harness host to stop that thread, so the owner is told to check that it
+    /// no longer runs; the run is recorded cut off
     /// ([`RUN_CUT_OFF`]) and its claim released, and the goal held for the owner
     /// ([`RUN_UNCONFIRMED`]), who is told once what was cut off and how to go on. His approval runs
     /// the step once more, and its worker is told that it may be partly done.
@@ -1909,10 +1909,8 @@ impl RunQueue {
         &self,
         run_id: &str,
         goal_id: &str,
-        thread: &str,
         request_id: &str,
     ) -> Result<(), SupervisorError> {
-        let stopped = self.stop_thread(thread).await;
         let asked: Option<String> = sqlx::query_scalar(
             "SELECT instruction FROM supervisor_dispatches WHERE request_id = ?",
         )
@@ -1953,7 +1951,6 @@ impl RunQueue {
                 goal_id,
                 run_id,
                 asked.as_deref(),
-                stopped,
             )
             .await
             {
@@ -1989,17 +1986,6 @@ impl RunQueue {
             .await;
         }
         Ok(())
-    }
-
-    /// Stops the thread of a run an earlier version started on a harness. True once stopped.
-    async fn stop_thread(&self, thread: &str) -> bool {
-        match super::owner_commands::stop_harness_thread(thread).await {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::warn!(%error, thread, "a run was not stopped");
-                false
-            }
-        }
     }
 
     /// Takes over the guards of the panes failed runs kept for the owner; one gone meanwhile is
@@ -2129,7 +2115,7 @@ fn why_none(harnesses: &[HarnessInfo], failed: &[(String, bool)]) -> String {
 }
 
 /// A listing's unavailable reason in the owner's words. It reads `code` or `code: next action`
-/// (fap-drivers' codes) per surface, joined by `; `; one that is already a sentence stays as it is.
+/// (the pane host's codes) per surface, joined by `; `; one that is already a sentence stays as it is.
 fn plain_reason(reason: &str) -> String {
     let code = reason.split(':').next().unwrap_or(reason).trim();
     if code.contains(char::is_whitespace) {

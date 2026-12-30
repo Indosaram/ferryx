@@ -134,7 +134,7 @@ impl Generation {
         }
         // No pane session credential or turn outlives the generation that issued it.
         ferryx_hub::supervisor::pane_tools::end_generation(self.supervisor.id()).await;
-        ferryx_hub::supervisor::core_agent::stop(self.supervisor.id()).await;
+        ferryx_hub::supervisor::core_agent::stop(self.supervisor.id());
     }
 }
 
@@ -691,24 +691,15 @@ pub async fn spawn_generation(
         }
         conversion_done.send_replace(true);
     })));
-    // The harness host and the core conversation on it, for one-shot judgment and the model
-    // catalog; delegated work, reviews and jobs run in panes without it. A hub that cannot start
-    // it still runs, and the core watchdog tells the owner.
+    // The core for one-line judgments, which run the installed harness's one-shot mode with
+    // every tool off; conversations, delegated work, reviews and jobs run in panes. A hub that
+    // cannot start it still runs, and the core watchdog tells the owner.
     let data_dir = ferryx_hub::supervisor_home::supervisor_home_in(&home_dir(), &bot);
-    match ferryx_hub::supervisor::core_agent::start(
-        &launch.hub.pool,
-        &data_dir,
-        Arc::clone(&supervisor),
-        Some(Arc::new(super::orchestration::StoredAccounts)),
-    )
-    .await
+    if let Err(error) =
+        ferryx_hub::supervisor::core_agent::start(&launch.hub.pool, &data_dir, Arc::clone(&supervisor))
+            .await
     {
-        Ok(host) => {
-            super::install_orchestration_host(host);
-        }
-        Err(error) => {
-            tracing::error!(%error, "the supervisor core did not start");
-        }
+        tracing::error!(%error, "the supervisor core did not start");
     }
     tasks.push(spawn_supervisor_dispatcher(
         launch,

@@ -199,6 +199,15 @@ pub static TOOLS: &[CoreTool] = &[
          "reason": text()},
         "Update a backlog item: change priority (0..3), cancel it, or answer a question to \
          re-queue it."),
+    tool!("supervisor_goal_verdict", "goal_verdict", true, ["goalId", "attempt", "verdict", "reason"],
+        {"goalId": text(), "attempt": text(),
+         "verdict": json!({"type": "string", "enum": ["complete", "rework"]}),
+         "reason": text(),
+         "operations": json!({"type": "array", "items": {"type": "string",
+             "enum": ["edit", "test", "commit", "push", "publish", "spend", "destructive"]}})},
+        "Give the verdict Ferryx asked for on a goal's run, once: complete closes the goal (only \
+         when every check Ferryx ran passed); rework sends it back with reason as the worker's \
+         instruction and operations as what that needs."),
 ];
 
 /// Which tools a turn may call.

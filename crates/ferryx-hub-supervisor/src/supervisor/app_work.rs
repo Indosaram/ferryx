@@ -72,9 +72,10 @@ pub const SUPERVISOR_TOOL_NOT_ALLOWED: &str = "SUPERVISOR_TOOL_NOT_ALLOWED";
 pub const HUB_EVENT_NEEDS_OWNER: &str =
     "OWNER_APPROVAL_REQUIRED: work proposed for a hub event waits for the owner";
 
-/// Whether a turn the owner did not write (a hub event) may make `call`: reads, status, and a
-/// submit that admission holds for the owner. Every other tool, and any tool added later, is
-/// refused.
+/// Whether a turn the owner did not write (a hub event) may make `call`: reads, status, a
+/// submit that admission holds for the owner, and the goal verdict Ferryx asked of that very turn
+/// ([`super::goal_verdict::record`] refuses it from any other). Every other tool, and any tool
+/// added later, is refused.
 fn hub_event_tool(call: &WorkToolCall) -> bool {
     matches!(
         call,
@@ -83,6 +84,7 @@ fn hub_event_tool(call: &WorkToolCall) -> bool {
             | WorkToolCall::Status { .. }
             | WorkToolCall::ListSessions
             | WorkToolCall::ReadSession { .. }
+            | WorkToolCall::GoalVerdict { .. }
     )
 }
 
@@ -1185,6 +1187,32 @@ impl AppWorkTools {
                     "updated": updated,
                     "itemId": item_id,
                 }))
+            }
+            WorkToolCall::GoalVerdict {
+                goal_id,
+                attempt,
+                verdict,
+                reason,
+                operations,
+            } => {
+                let leader = turn.and_then(|token| {
+                    turns
+                        .lock()
+                        .live
+                        .get(&token)
+                        .map(|live| live.request_id.clone())
+                });
+                super::goal_verdict::record(
+                    &self.pool,
+                    &self.runtime,
+                    leader.as_deref(),
+                    &goal_id,
+                    &attempt,
+                    verdict,
+                    &reason,
+                    &operations,
+                )
+                .await
             }
             call => {
                 if !turn_current(turns, &self.channel, turn) {
