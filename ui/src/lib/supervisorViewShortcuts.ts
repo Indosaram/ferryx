@@ -2,7 +2,7 @@
 // menu item may act on that tab or its panes. This is the one rule for that, whatever delivers the
 // action: a key press, the native menu or the macOS key monitor. Terminal keys are not app actions
 // and reach the shown pane as usual.
-import type { ShortcutActionId, ShortcutHandlers } from "./shortcuts";
+import { SHORTCUTS, type ShortcutActionId, type ShortcutHandlers } from "./shortcuts";
 
 /** Actions that concern the window or the app, never a tab, pane or worktree behind the view. */
 const APP_WIDE: ReadonlySet<ShortcutActionId> = new Set<ShortcutActionId>([
@@ -40,12 +40,11 @@ export function supervisorViewTakes(action: ShortcutActionId, closeView: (() => 
  */
 export function supervisorViewHandlers(handlers: ShortcutHandlers, closeView: (() => void) | null): ShortcutHandlers {
   if (!closeView) return handlers;
-  const ids = new Set<ShortcutActionId>(["tab.close"]);
-  for (const [id, handler] of Object.entries(handlers)) {
-    if (handler) ids.add(id as ShortcutActionId);
+  const taken: ShortcutHandlers = {};
+  for (const { id } of SHORTCUTS) {
+    const handler = handlers[id];
+    if (!handler && id !== "tab.close") continue;
+    taken[id] = APP_WIDE.has(id) ? handler : () => void supervisorViewTakes(id, closeView);
   }
-  return Object.fromEntries(Array.from(ids, (id) => [
-    id,
-    APP_WIDE.has(id) ? handlers[id] : () => void supervisorViewTakes(id, closeView),
-  ]));
+  return taken;
 }
