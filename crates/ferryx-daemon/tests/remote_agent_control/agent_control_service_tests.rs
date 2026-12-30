@@ -1996,6 +1996,7 @@ fn golden_screens() -> Vec<(&'static str, &'static str, Option<&'static str>)> {
             golden!("omp/question-single", None),
             golden!("omp/working-2", None),
             golden!("omp/working", None),
+            golden!("omo/session-takeover", None),
             golden!("opencode/approval", None),
             golden!("opencode/done", None),
             golden!("opencode/idle", None),
