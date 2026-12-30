@@ -594,11 +594,13 @@ impl HistoryIndex {
                       ORDER BY modified_ms ASC, source_id ASC
                       LIMIT 500",
                 )?;
-                stmt.query_map(
-                    params![self.status.scan_complete, self.status.scan_epoch],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?
-                .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?
+                let rows = stmt
+                    .query_map(
+                        params![self.status.scan_complete, self.status.scan_epoch],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?
+                    .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?;
+                rows
             };
             if candidates.is_empty() {
                 break;

@@ -577,7 +577,7 @@ mod tests {
 
     fn seed_opencode_db(dir: &Path, count: usize) -> PathBuf {
         let path = dir.join("opencode.db");
-        let conn = Connection::open(&path).unwrap();
+        let mut conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, version TEXT);
              CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
