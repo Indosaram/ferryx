@@ -7915,8 +7915,30 @@ fn video_expired(frame: &VideoFrame, now: Instant) -> bool {
     !frame.is_key_frame && now >= frame.encode_completed_at + VIDEO_SEND_DEADLINE
 }
 
+enum PendingFrameData {
+    Owned(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
+}
+
+impl PendingFrameData {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes.as_slice(),
+            Self::Shared(bytes) => bytes.as_slice(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
 struct PendingVideo {
-    frame: VideoFrame,
+    data: PendingFrameData,
+    is_key_frame: bool,
+    capture_at: Instant,
+    encode_started_at: Instant,
+    encode_completed_at: Instant,
     index: usize,
     chunk_size: usize,
     parity: VecDeque<ferryx_rd_proto::FrameParity>,
@@ -7980,10 +8002,17 @@ impl UdpSender {
         let mut resent = 0;
         for _ in 0..self.burst_packets() {
             // Recheck at each actual send, not just at NACK admission.
-            let Some(payload) = self.recovery.next(Instant::now().max(now)) else {
+            let mut payload = std::mem::take(&mut self.payload);
+            let has_next = self
+                .recovery
+                .next_into(Instant::now().max(now), &mut payload);
+            if !has_next {
+                self.payload = payload;
                 break;
-            };
-            self.send_packet(socket, peer, cipher, PacketType::FrameChunk, &payload)?;
+            }
+            let result = self.send_packet(socket, peer, cipher, PacketType::FrameChunk, &payload);
+            self.payload = payload;
+            result?;
             resent += 1;
         }
         if resent > 0 {
@@ -8154,9 +8183,24 @@ impl UdpSender {
         } else {
             VecDeque::new()
         };
-        self.recovery.begin(frame_id, frame.encode_completed_at);
+        let frame_data = if self.recovery.enabled {
+            let shared = Arc::new(frame.data);
+            self.recovery.retain_frame(
+                frame_id,
+                frame.encode_completed_at,
+                Arc::clone(&shared),
+                chunk_size,
+            );
+            PendingFrameData::Shared(shared)
+        } else {
+            PendingFrameData::Owned(frame.data)
+        };
         self.pending = Some(PendingVideo {
-            frame,
+            data: frame_data,
+            is_key_frame: frame.is_key_frame,
+            capture_at: frame.capture_at,
+            encode_started_at: frame.encode_started_at,
+            encode_completed_at: frame.encode_completed_at,
             index: 0,
             chunk_size,
             parity,
@@ -8185,7 +8229,7 @@ impl UdpSender {
         // Expiry is decided once, at admission. Once the header is on the wire the client
         // holds part of this frame: abandoning it breaks the reference chain and corrupts
         // the picture until the next IDR, which costs far more than finishing late.
-        let chunks = pending.frame.data.len().div_ceil(pending.chunk_size);
+        let chunks = pending.data.len().div_ceil(pending.chunk_size);
         let end = (pending.index + self.burst_packets()).min(chunks);
         #[cfg(target_os = "linux")]
         let mut batch = std::mem::take(&mut self.batch);
@@ -8200,8 +8244,9 @@ impl UdpSender {
         #[cfg(target_os = "macos")]
         self.send_mac_audio(socket, peer, cipher)?;
         for index in pending.index..end {
-            let bytes = &pending.frame.data[index * pending.chunk_size
-                ..((index + 1) * pending.chunk_size).min(pending.frame.data.len())];
+            let data = pending.data.as_slice();
+            let bytes = &data
+                [index * pending.chunk_size..((index + 1) * pending.chunk_size).min(data.len())];
             let mut payload = std::mem::take(&mut self.payload);
             payload.clear();
             payload.extend_from_slice(&pending.frame_id.to_le_bytes());
@@ -8220,7 +8265,6 @@ impl UdpSender {
             };
             #[cfg(not(target_os = "linux"))]
             let sent = self.send_packet(socket, peer, cipher, PacketType::FrameChunk, &payload);
-            self.recovery.retain(index as u16, &payload);
             self.payload = payload;
             #[cfg(target_os = "linux")]
             if let Err(error) = sent {
@@ -8250,7 +8294,7 @@ impl UdpSender {
             pending.next_at = paced_next(
                 pending.next_at,
                 Instant::now(),
-                self.burst_interval(sent_bytes, pending.frame.data.len()),
+                self.burst_interval(sent_bytes, pending.data.len()),
             );
             self.pending = Some(pending);
             return Ok(());
@@ -8273,7 +8317,7 @@ impl UdpSender {
                 Instant::now(),
                 self.burst_interval(
                     self.burst_packets() * self.budget.max_udp_payload_bytes,
-                    pending.frame.data.len(),
+                    pending.data.len(),
                 ),
             );
             self.pending = Some(pending);
@@ -8281,15 +8325,15 @@ impl UdpSender {
         }
         let stats = TimestampStats {
             frame_id: pending.frame_id,
-            capture_us: monotonic_us(pending.session_origin, pending.frame.capture_at),
-            encode_start_us: monotonic_us(pending.session_origin, pending.frame.encode_started_at),
-            encode_end_us: monotonic_us(pending.session_origin, pending.frame.encode_completed_at),
+            capture_us: monotonic_us(pending.session_origin, pending.capture_at),
+            encode_start_us: monotonic_us(pending.session_origin, pending.encode_started_at),
+            encode_end_us: monotonic_us(pending.session_origin, pending.encode_completed_at),
             send_us: monotonic_us(pending.session_origin, Instant::now()),
         };
         if let Some(applied) = &self.input_echo {
             let echo = applied.lock().expect("input echo poisoned").for_frame(
                 pending.frame_id,
-                pending.frame.capture_at,
+                pending.capture_at,
                 pending.session_origin,
             );
             if let Some(echo) = echo {
@@ -8297,7 +8341,7 @@ impl UdpSender {
             }
         }
         self.send_packet(socket, peer, cipher, PacketType::Ping, &stats.encode())?;
-        if pending.frame.is_key_frame {
+        if pending.is_key_frame {
             self.needs_keyframe = false;
             self.last_idr_request = None;
             self.idr_limiter.keyframe_sent();
@@ -8364,7 +8408,7 @@ impl UdpSender {
             && !self
                 .pending
                 .as_ref()
-                .is_some_and(|pending| pending.frame.is_key_frame)
+                .is_some_and(|pending| pending.is_key_frame)
         {
             match request_forced_idr(&self.idr_limiter, pipeline, now) {
                 // Only a granted request starts the retry clock; a rejected one is
@@ -10462,13 +10506,11 @@ mod tests {
         // A recovery IDR can still fail at the socket. Losing that IDR must
         // not latch recovery permanently: another request follows the limiter.
         sender.pending = Some(PendingVideo {
-            frame: VideoFrame {
-                data: vec![1],
-                is_key_frame: true,
-                capture_at: old,
-                encode_started_at: old,
-                encode_completed_at: old,
-            },
+            data: PendingFrameData::Owned(vec![1]),
+            is_key_frame: true,
+            capture_at: old,
+            encode_started_at: old,
+            encode_completed_at: old,
             index: 0,
             chunk_size: SENDER_MAX_VIDEO_CHUNK_BYTES,
             parity: VecDeque::new(),
@@ -10661,7 +10703,7 @@ mod tests {
             .unwrap();
         // The relay stalled pacing past the deadline while the frame was in flight.
         let pending = sender.pending.as_mut().unwrap();
-        pending.frame.encode_completed_at = now - VIDEO_SEND_DEADLINE * 2;
+        pending.encode_completed_at = now - VIDEO_SEND_DEADLINE * 2;
         while sender.pending.is_some() {
             sender.send_video_burst(&tx, peer, &mut cipher).unwrap();
         }

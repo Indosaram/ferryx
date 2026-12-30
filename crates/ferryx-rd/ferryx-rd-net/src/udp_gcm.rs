@@ -1,7 +1,5 @@
 //! AES-256-GCM protection for v3 UDP datagrams.
 
-use std::collections::HashMap;
-
 use aes_gcm::{
     aead::{Aead, AeadInPlace, KeyInit, Payload},
     Aes256Gcm, Nonce,
@@ -340,58 +338,77 @@ pub enum DatagramError {
     InvalidHeader(#[from] ferryx_rd_proto::CodecError),
 }
 
-#[derive(Debug, Default)]
+/// Fixed ring bitset width in 64-bit words. Must be a power of two strictly
+/// greater than `REPLAY_WINDOW_SIZE / 64 + 1` (65) so the oldest and newest
+/// blocks of a 4096-counter window never alias the same ring slot.
+const REPLAY_WINDOW_WORDS: usize = 128;
+
+#[derive(Debug)]
 struct ReplayWindow {
     highest_received: u64,
     received_any: bool,
-    blocks: HashMap<u64, u64>,
+    words: [u64; REPLAY_WINDOW_WORDS],
     #[cfg(test)]
     prune_visits: usize,
 }
 
+impl Default for ReplayWindow {
+    fn default() -> Self {
+        Self {
+            highest_received: 0,
+            received_any: false,
+            words: [0; REPLAY_WINDOW_WORDS],
+            #[cfg(test)]
+            prune_visits: 0,
+        }
+    }
+}
+
 impl ReplayWindow {
+    #[inline]
     fn can_accept(&self, counter: u64) -> bool {
-        if self.received_any
-            && counter < self.highest_received
-            && self.highest_received - counter >= REPLAY_WINDOW_SIZE
-        {
+        if !self.received_any || counter > self.highest_received {
+            return true;
+        }
+        if self.highest_received - counter >= REPLAY_WINDOW_SIZE {
             return false;
         }
-
-        let block = counter / 64;
-        let mask = 1_u64 << (counter % 64);
-        self.blocks
-            .get(&block)
-            .map_or(true, |seen| seen & mask == 0)
+        let block = counter >> 6;
+        let mask = 1_u64 << (counter & 63);
+        self.words[(block as usize) & (REPLAY_WINDOW_WORDS - 1)] & mask == 0
     }
 
+    #[inline]
     fn record(&mut self, counter: u64) {
-        let block = counter / 64;
-        let mask = 1_u64 << (counter % 64);
-        *self.blocks.entry(block).or_default() |= mask;
-
-        let previous_oldest_block = self
-            .highest_received
-            .saturating_sub(REPLAY_WINDOW_SIZE.saturating_sub(1))
-            / 64;
-        if !self.received_any || counter > self.highest_received {
+        let block = counter >> 6;
+        let mask = 1_u64 << (counter & 63);
+        if !self.received_any {
             self.highest_received = counter;
             self.received_any = true;
+            self.words[(block as usize) & (REPLAY_WINDOW_WORDS - 1)] = mask;
+            return;
         }
-
-        let oldest_counter = self
-            .highest_received
-            .saturating_sub(REPLAY_WINDOW_SIZE.saturating_sub(1));
-        let oldest_block = oldest_counter / 64;
-        if oldest_block > previous_oldest_block {
-            self.blocks.retain(|block, _| {
+        if counter > self.highest_received {
+            let old_block = self.highest_received >> 6;
+            let diff = block - old_block;
+            if diff >= REPLAY_WINDOW_WORDS as u64 {
+                self.words.fill(0);
                 #[cfg(test)]
                 {
-                    self.prune_visits += 1;
+                    self.prune_visits += REPLAY_WINDOW_WORDS;
                 }
-                *block >= oldest_block
-            });
+            } else if diff > 0 {
+                for b in (old_block + 1)..=block {
+                    self.words[(b as usize) & (REPLAY_WINDOW_WORDS - 1)] = 0;
+                    #[cfg(test)]
+                    {
+                        self.prune_visits += 1;
+                    }
+                }
+            }
+            self.highest_received = counter;
         }
+        self.words[(block as usize) & (REPLAY_WINDOW_WORDS - 1)] |= mask;
     }
 }
 
@@ -1096,8 +1113,66 @@ pub(crate) mod tests {
             window.prune_visits <= maximum_visits,
             "replay pruning rescans blocks without an eviction boundary"
         );
-        assert!(window.blocks.len() <= 65);
         assert!(!window.can_accept(0));
+    }
+
+    #[test]
+    fn replay_bitset_handles_out_of_order_duplicates_and_huge_jumps() {
+        let mut window = ReplayWindow::default();
+        // Record 0, jump by exact REPLAY_WINDOW_SIZE (4096) -> 0 is stale, 1 is edge.
+        assert!(window.can_accept(0));
+        window.record(0);
+        assert!(!window.can_accept(0));
+        assert!(window.can_accept(REPLAY_WINDOW_SIZE));
+        window.record(REPLAY_WINDOW_SIZE);
+        assert!(!window.can_accept(0));
+        assert!(window.can_accept(1));
+        window.record(1);
+        assert!(!window.can_accept(1));
+        assert!(!window.can_accept(REPLAY_WINDOW_SIZE));
+
+        // Huge jump past full 128-word ring resets old slots cleanly.
+        let far = 1_000_000_u64;
+        assert!(window.can_accept(far));
+        window.record(far);
+        assert!(!window.can_accept(far));
+        assert!(!window.can_accept(far - REPLAY_WINDOW_SIZE));
+        assert!(window.can_accept(far - REPLAY_WINDOW_SIZE + 1));
+        window.record(far - REPLAY_WINDOW_SIZE + 1);
+        assert!(!window.can_accept(far - REPLAY_WINDOW_SIZE + 1));
+
+        // Near u64::MAX without overflow.
+        let near_max = u64::MAX - 2;
+        assert!(window.can_accept(near_max));
+        window.record(near_max);
+        assert!(window.can_accept(u64::MAX));
+        window.record(u64::MAX);
+        assert!(!window.can_accept(near_max));
+        assert!(window.can_accept(u64::MAX - 1));
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_replay_window_2m_packets() {
+        let mut window = ReplayWindow::default();
+        let start = std::time::Instant::now();
+        let mut accepted = 0u64;
+        for i in 0..2_000_000u64 {
+            // Mix in-order, 5% out-of-order, and 2% duplicate counters.
+            let seq = if i % 50 == 0 && i > 10 {
+                i - 10
+            } else if i % 20 == 0 && i > 3 {
+                i - 3
+            } else {
+                i
+            };
+            if window.can_accept(seq) {
+                window.record(seq);
+                accepted += 1;
+            }
+        }
+        let elapsed_us = start.elapsed().as_micros();
+        println!("10WH_BENCH replay_window pkts=2000000 accepted={accepted} total_us={elapsed_us}");
     }
 
     #[test]
