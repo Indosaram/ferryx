@@ -217,7 +217,7 @@ export function useMachineEventSockets({ enabled, machines, linkFor, skip, open,
   onPlanLimitRef.current = onPlanLimit;
   const targets = enabled && pageActive
     ? machines.flatMap((machine) => {
-        if (machine.machineId === skip) return [];
+        if (machine.online === false || machine.machineId === skip) return [];
         const link = linkFor(machine.machineId);
         return link ? [{ machine, deviceToken: link.deviceToken }] : [];
       })
