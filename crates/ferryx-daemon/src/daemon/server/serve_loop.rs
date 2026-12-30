@@ -441,17 +441,7 @@ impl DaemonServer {
                 };
 
                 let transfer_id = uuid::Uuid::new_v4().to_string();
-                let mut expected_owners = HashMap::new();
-                for session_id in &listed {
-                    let response = legacy_peer
-                        .send_request(&DaemonRequest::DescribeSession {
-                            session_id: session_id.clone(),
-                        })
-                        .await?;
-                    if let DaemonResponse::DescribeSessionOk { session, .. } = response {
-                        expected_owners.insert(session_id.clone(), session);
-                    }
-                }
+                let expected_owners = legacy_peer.describe_sessions_for_handover(&listed).await?;
                 described = described_conversations(&legacy_peer, &listed).await;
                 let mut adopted_sessions = Vec::new();
                 #[cfg(feature = "local-split-qa")]

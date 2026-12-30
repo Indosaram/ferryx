@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { DesktopChatPane } from "../components/DesktopChatPane";
 import { ChatDensityProvider } from "../remote/chat/ChatDensityContext";
 import { desktopChatTransportFrom } from "../lib/desktopChat";
+import { DESKTOP_CHAT_FILE_CAPABILITY, type DesktopChatFileStaging } from "../lib/desktopChatLane";
 import type { ReferenceComposerCapabilities, ReferenceTurn } from "../remote/chat/referenceTypes";
 import type { TerminalSession } from "../lib/types";
 import "../index.css";
@@ -31,7 +32,8 @@ const composer: ReferenceComposerCapabilities = {
     choices: ["alibaba-token-plan/glm-5.2", "alibaba-token-plan/glm-5.3", "mahoquot/claude-opus-5-6", "mahoquot/claude-sonnet-5-6", "mahoquot/gpt-6-luna"].map((id) => ({ id, label: id, efforts: [] })),
     apply: "command",
   },
-  options: [{ id: "effort", label: "Thinking", values: ["off", "low", "medium", "high"], current: "low", apply: "command" }],
+  options: [{ id: "effort", label: "Thinking", values: ["off", "low", "medium", "high"], current: "low", apply: "command" },
+    { id: "permission", label: "Permission", values: ["supervised", "auto-accept-edits", "auto", "full-access"], current: "full-access", apply: "command" }],
   slashCommands: [],
   followUp: { queue: false, steer: false },
 };
@@ -55,17 +57,27 @@ const transport = desktopChatTransportFrom({
   resolvePrompt: async () => ({ ok: false, code: "REQUEST_CONFLICT", message: "This fixture shows no prompt to dismiss." }),
 });
 
+const fileStaging: DesktopChatFileStaging = {
+  capabilities: [DESKTOP_CHAT_FILE_CAPABILITY],
+  transport: {
+    stage: async () => { throw new Error("This fixture stages no files."); },
+    cancel: async () => true,
+    remove: async () => true,
+  },
+};
+const params = new URLSearchParams(window.location.search);
+
 function Harness() {
   const [chat, setChat] = useState(true);
   return <main className="h-screen bg-background text-foreground">
-    {chat ? <DesktopChatPane session={session} visible identity={{ hostId: "qa-host" }}
-      transport={transport} onViewTerminal={() => setChat(false)} pollMs={0}
+    {chat ? <DesktopChatPane session={session} visible identity={{ hostId: "qa-host" }} activityState={params.has("running") ? "working" : null}
+      transport={transport} fileStaging={fileStaging} onViewTerminal={() => setChat(false)} pollMs={0}
       harnessChoices={{ others: [{ id: "claude", label: "Claude" }, { id: "codex", label: "Codex" }], onOpen: () => undefined }} />
       : <section className="p-6"><p>Terminal view fixture (no live PTY).</p>
         <button onClick={() => setChat(true)}>Return to chat</button></section>}
   </main>;
 }
 
-const density = new URLSearchParams(window.location.search).get("density") === "mobile" ? "mobile" : "desktop";
+const density = params.get("density") === "mobile" ? "mobile" : "desktop";
 const root = document.getElementById("root");
 if (root) createRoot(root).render(<StrictMode><ChatDensityProvider value={density}><Harness /></ChatDensityProvider></StrictMode>);

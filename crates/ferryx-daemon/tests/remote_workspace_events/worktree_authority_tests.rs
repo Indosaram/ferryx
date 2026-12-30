@@ -369,6 +369,13 @@ async fn followthrough_delete_publication_blocks_spawn() {
     )
     .await;
     assert_eq!(preview.status().as_u16(), 200);
+    let preview_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(preview.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let preview_revision = preview_body["revision"].clone();
     let (published, mut publication_rx) = tokio::sync::mpsc::unbounded_channel();
     let (release, released) = std::sync::mpsc::channel();
     let released = std::sync::Mutex::new(released);
@@ -383,7 +390,7 @@ async fn followthrough_delete_publication_blocks_spawn() {
         }
     }));
     let request = uuid::Uuid::new_v4().to_string();
-    let body = Bytes::from(serde_json::json!({"requestId":request,"workspaceId":"barrier","worktree":{"wsId":"barrier","slug":"target"},"deleteBranch":false,"expectedRevision":service.catalog().unwrap().revision}).to_string());
+    let body = Bytes::from(serde_json::json!({"requestId":request,"workspaceId":"barrier","worktree":{"wsId":"barrier","slug":"target"},"deleteBranch":false,"expectedRevision":preview_revision}).to_string());
     let delete = tokio::spawn(mutate_worktree(state.clone(), headers, body, true));
     let reached = tokio::time::timeout(Duration::from_secs(10), async {
         while publication_rx.recv().await.as_deref() != Some("worktreePublication") {}

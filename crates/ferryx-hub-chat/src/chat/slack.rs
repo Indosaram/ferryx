@@ -51,6 +51,25 @@ pub(super) fn is_loopback_api(value: &str) -> bool {
     !host.contains('@') && matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
+/// Shared pooled HTTP client for Slack & Discord adapters. Uses a dedicated `no_proxy()` pool
+/// for loopback test endpoints so proxy env vars never hijack local mock servers, while reusing
+/// TCP/TLS connections across requests (timeouts are applied per request).
+#[cfg(any(feature = "hub-slack", feature = "hub-discord"))]
+pub(super) fn http_client(url: &str) -> &'static reqwest::Client {
+    static LOOPBACK: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    static DEFAULT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if is_loopback_api(url) {
+        LOOPBACK.get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+    } else {
+        DEFAULT.get_or_init(reqwest::Client::new)
+    }
+}
+
 /// Every Slack, Discord and Telegram transport, and the thread-context reply fetch that hub-voice
 /// also builds, checks its URL here before it sends. Under `cfg(test)` a live platform host (or a
 /// subdomain of one) is refused with `live endpoint in test`, so no test can post with a token the
@@ -955,15 +974,9 @@ pub async fn upload_external(
             .unwrap_or_default()
             .to_owned();
         refuse_live_endpoint(upload_url)?;
-        let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60));
-        if is_loopback_api(upload_url) {
-            builder = builder.no_proxy();
-        }
-        let client = builder
-            .build()
-            .map_err(|error| HubError::message(error.to_string()))?;
-        let uploaded = client
+        let uploaded = http_client(upload_url)
             .post(upload_url)
+            .timeout(std::time::Duration::from_secs(60))
             .body(bytes)
             .send()
             .await
@@ -1175,19 +1188,13 @@ async fn slack_form(method: &str, fields: &[(&str, &str)]) -> Result<Value> {
     };
     let base = api_base();
     refuse_live_endpoint(&base)?;
-    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15));
-    if is_loopback_api(&base) {
-        builder = builder.no_proxy();
-    }
-    let client = builder
-        .build()
-        .map_err(|error| HubError::message(error.to_string()))?;
     let mut form = std::collections::HashMap::new();
     for (key, value) in fields {
         form.insert(*key, *value);
     }
-    let response = client
+    let response = http_client(&base)
         .post(format!("{base}/{method}"))
+        .timeout(std::time::Duration::from_secs(15))
         .bearer_auth(token)
         .form(&form)
         .send()
@@ -1303,15 +1310,9 @@ async fn slack_call_checked(
     }
     let base = api_base();
     refuse_live_endpoint(&base).map_err(CallFailure::Definite)?;
-    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15));
-    if is_loopback_api(&base) {
-        builder = builder.no_proxy();
-    }
-    let client = builder
-        .build()
-        .map_err(|error| CallFailure::Definite(HubError::message(error.to_string())))?;
-    let response = client
+    let response = http_client(&base)
         .post(format!("{base}/{method}"))
+        .timeout(std::time::Duration::from_secs(15))
         .bearer_auth(token)
         .json(&body)
         .send()
@@ -1980,20 +1981,12 @@ async fn connect_once(
 #[cfg(feature = "hub-slack")]
 async fn open_socket_url(credentials: &SocketCredentials, timeout: Duration) -> Result<String> {
     refuse_live_endpoint(&credentials.api_base)?;
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(timeout)
-        .timeout(timeout);
-    if is_loopback_api(&credentials.api_base) {
-        builder = builder.no_proxy();
-    }
-    let client = builder
-        .build()
-        .map_err(|error| HubError::message(error.to_string()))?;
-    let opened = client
+    let opened = http_client(&credentials.api_base)
         .post(format!(
             "{}/apps.connections.open",
             credentials.api_base.trim_end_matches('/')
         ))
+        .timeout(timeout)
         .bearer_auth(&credentials.app_token)
         .send()
         .await
@@ -3412,5 +3405,47 @@ mod tests {
         ] {
             assert!(refuse_live_endpoint(stand_in).is_ok(), "{stand_in}");
         }
+    }
+
+    #[cfg(any(feature = "hub-slack", feature = "hub-discord"))]
+    #[test]
+    fn shared_http_client_reuses_loopback_and_default_pools_distinctly() {
+        let lb1 = http_client("http://127.0.0.1:4100/api");
+        let lb2 = http_client("http://localhost:9999/api");
+        let ext1 = http_client("https://slack.com/api");
+        let ext2 = http_client("https://discord.com/api/v10");
+        assert!(std::ptr::eq(lb1, lb2));
+        assert!(std::ptr::eq(ext1, ext2));
+        assert!(!std::ptr::eq(lb1, ext1));
+    }
+
+    #[cfg(any(feature = "hub-slack", feature = "hub-discord"))]
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_shared_http_client_vs_per_call_build() {
+        let iters = 200usize;
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .no_proxy()
+                .build()
+                .expect("client build");
+            std::hint::black_box(&client);
+        }
+        let per_call_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            let client = http_client("http://127.0.0.1:4100/api");
+            std::hint::black_box(client);
+        }
+        let shared_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "10WH_BENCH shared_http_client iters={iters} per_call_ms={per_call_ms:.2} shared_ms={shared_ms:.4} speedup={:.1}x",
+            per_call_ms / shared_ms.max(0.0001)
+        );
     }
 }

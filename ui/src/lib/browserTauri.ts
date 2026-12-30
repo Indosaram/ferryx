@@ -315,12 +315,15 @@ async function resolveCreateProfileId(requested: string | null | undefined, sett
 
 /**
  * A create request with the profile and zoom a new session gets: the request's own, else the
- * store tab's, its Space's, then the settings default.
+ * store tab's, its Space's, then the settings default. Callers looping over many tabs can pass
+ * preloaded `settings` and `state` via `context` to avoid repeating `localStorage` reads.
  */
-export async function resolveCreateRequest<T extends CreateBrowserRequest>(request: T): Promise<T & { profile: string; zoomFactor: number }> {
-  const settings = loadBrowserSettings();
-  const { browserStore } = await import("../state/browserStore");
-  const state = browserStore.getState();
+export async function resolveCreateRequest<T extends CreateBrowserRequest>(
+  request: T,
+  context?: { settings?: BrowserSettingsState; state?: { tabs: Record<string, { profileId?: string; spaceId: string }>; spaces: Record<string, { profileId?: string }>; activeSpaceId: string } },
+): Promise<T & { profile: string; zoomFactor: number }> {
+  const settings = context?.settings ?? loadBrowserSettings();
+  const state = context?.state ?? (await import("../state/browserStore")).browserStore.getState();
   const tab = request.browserId ? state.tabs[request.browserId] : undefined;
   const profile = await resolveCreateProfileId(request.profile ?? tab?.profileId ?? state.spaces[tab?.spaceId ?? state.activeSpaceId]?.profileId ?? settings.defaultProfileId, settings);
   const zoomFactor = request.zoomFactor ?? settings.defaultZoom / 100;

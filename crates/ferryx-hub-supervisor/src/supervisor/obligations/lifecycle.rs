@@ -531,14 +531,31 @@ pub(in crate::supervisor) async fn started_line(
     source_message_id: &str,
     language: &str,
 ) -> sqlx::Result<Option<String>> {
-    let goals: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT goal_id FROM supervisor_requests
-          WHERE source_adapter || ':' || source_message_id = ?1
-             OR substr(source_adapter || ':' || source_message_id, 1, length(?1) + 1) = ?1 || '#'",
-    )
-    .bind(questions::request_source(adapter, source_message_id))
-    .fetch_all(conn)
-    .await?;
+    let source = questions::request_source(adapter, source_message_id);
+    let goals: Vec<String> = match source.split_once(':') {
+        Some((src_adapter, src_message_id)) => {
+            sqlx::query_scalar(
+                "SELECT DISTINCT goal_id FROM supervisor_requests
+                  WHERE source_adapter = ?1
+                    AND (source_message_id = ?2
+                         OR (source_message_id >= ?2 || '#' AND source_message_id < ?2 || '$'))",
+            )
+            .bind(src_adapter)
+            .bind(src_message_id)
+            .fetch_all(conn)
+            .await?
+        }
+        None => {
+            sqlx::query_scalar(
+                "SELECT DISTINCT goal_id FROM supervisor_requests
+                  WHERE source_adapter || ':' || source_message_id = ?1
+                     OR substr(source_adapter || ':' || source_message_id, 1, length(?1) + 1) = ?1 || '#'",
+            )
+            .bind(source)
+            .fetch_all(conn)
+            .await?
+        }
+    };
     if goals.is_empty() {
         return Ok(None);
     }

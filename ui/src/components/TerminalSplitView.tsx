@@ -70,10 +70,13 @@ import {
 import { BrowserPane } from "./BrowserPane";
 import type { BrowserPaneDragHandleProps } from "./BrowserToolbar";
 import { FilePreviewPane } from "./FilePreviewPane";
-import { RemoteBrowserPane } from "./RemoteBrowserPane";
 import { RemoteDesktopPane } from "./RemoteDesktopPane";
 import { MailPane } from "./MailPane";
 import { DagGraphView } from "./dag/DagGraphView";
+
+const RemoteBrowserPane = React.lazy(() =>
+  import("./RemoteBrowserPane").then((m) => ({ default: m.RemoteBrowserPane })),
+);
 import { TabBar } from "./TabBar";
 import type { TabConnectionState } from "./tab-dnd/SortableTab";
 import { useAdvancedFeatures } from "../lib/advancedFeatures";
@@ -2972,11 +2975,13 @@ const PaneLeafView = React.memo(function PaneLeafView({
               );
             case "remoteBrowser":
               return (
-                <RemoteBrowserPane
-                  hostId={content.hostId}
-                  browserId={content.browserId}
-                  visible={tabVisible && !hiddenByZoom}
-                />
+                <React.Suspense fallback={null}>
+                  <RemoteBrowserPane
+                    hostId={content.hostId}
+                    browserId={content.browserId}
+                    visible={tabVisible && !hiddenByZoom}
+                  />
+                </React.Suspense>
               );
             case "dag": {
               return <DagGraphView runId={content.runId ?? undefined} />;

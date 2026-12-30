@@ -15,6 +15,27 @@ pub struct CatalogRow {
     pub availability: Availability,
 }
 
+/// Parses a persisted `worktree_observations` entry.
+/// - Encoded format: `"<u64>:<digest>"` -> `(Some(Epoch(rev)), digest)`
+/// - Legacy format (v1 / older v2): `"<digest>"` -> `(None, digest)`
+pub fn parse_worktree_observation(raw: &str) -> (Option<Epoch>, &str) {
+    if let Some((rev_str, digest)) = raw.split_once(':') {
+        if !rev_str.is_empty()
+            && rev_str.bytes().all(|b| b.is_ascii_digit())
+            && !digest.is_empty()
+        {
+            if let Ok(rev) = rev_str.parse::<u64>() {
+                return (Some(Epoch(rev)), digest);
+            }
+        }
+    }
+    (None, raw)
+}
+
+pub fn encode_worktree_observation(revision: Epoch, digest: &str) -> String {
+    format!("{}:{digest}", revision.0)
+}
+
 impl Catalog {
     pub fn projects(&self) -> Vec<CatalogProject> {
         self.workspaces
@@ -25,6 +46,46 @@ impl Catalog {
                 repo_root: row.repo_root.clone(),
             })
             .collect()
+    }
+
+    /// Returns the workspace's persisted worktree revision, falling back to
+    /// `self.revision` for legacy bare-digest entries.
+    pub fn worktree_revision(&self, workspace: &str) -> Option<Epoch> {
+        self.worktree_observations
+            .get(workspace)
+            .map(|raw| parse_worktree_observation(raw).0.unwrap_or(self.revision))
+    }
+
+    /// Pins legacy bare-digest entries in memory to the loaded `self.revision` so
+    /// unchanged reads need no disk I/O and unrelated catalog bumps cannot shift
+    /// legacy workspaces before their first read.
+    pub fn pin_legacy_worktree_observations(&mut self) {
+        let baseline = self.revision;
+        for raw in self.worktree_observations.values_mut() {
+            if parse_worktree_observation(raw).0.is_none() {
+                *raw = encode_worktree_observation(baseline, raw);
+            }
+        }
+    }
+
+    /// Computes the next strictly-monotonic per-workspace worktree revision after
+    /// an explicit worktree mutation has already incremented `self.revision`.
+    pub fn next_worktree_revision_after_mutation(&self, workspace: &str) -> Result<Epoch, String> {
+        // Inspect only an explicitly persisted per-workspace revision: a legacy bare-digest
+        // entry had baseline `self.revision - 1` before this mutation incremented `self.revision`,
+        // so `self.revision` is already strictly greater without double-bumping.
+        let explicit_prev = self
+            .worktree_observations
+            .get(workspace)
+            .and_then(|raw| parse_worktree_observation(raw).0);
+        match explicit_prev {
+            Some(prev) if prev.0 >= self.revision.0 => prev
+                .0
+                .checked_add(1)
+                .map(Epoch)
+                .ok_or_else(|| "CAPACITY_EXCEEDED".into()),
+            _ => Ok(self.revision),
+        }
     }
 }
 
@@ -218,5 +279,68 @@ mod tests {
             root.close().unwrap();
             Ok(())
         }).await.unwrap();
+    }
+
+    #[test]
+    fn worktree_observation_encoding_roundtrips_and_parses_legacy_bare_digests() {
+        use crate::scoped_contracts::Epoch;
+
+        assert_eq!(super::parse_worktree_observation("digest"), (None, "digest"));
+        assert_eq!(
+            super::parse_worktree_observation("deadbeef0123"),
+            (None, "deadbeef0123")
+        );
+        assert_eq!(
+            super::parse_worktree_observation("+42:deadbeef"),
+            (None, "+42:deadbeef")
+        );
+        assert_eq!(super::parse_worktree_observation("42:"), (None, "42:"));
+        let encoded = super::encode_worktree_observation(Epoch(42), "deadbeef0123");
+        assert_eq!(encoded, "42:deadbeef0123");
+        assert_eq!(
+            super::parse_worktree_observation(&encoded),
+            (Some(Epoch(42)), "deadbeef0123")
+        );
+
+        let mut catalog = super::Catalog::default();
+        catalog.revision = Epoch(5);
+        catalog
+            .worktree_observations
+            .insert("legacy".into(), "abcdef".into());
+        catalog.worktree_observations.insert(
+            "modern".into(),
+            super::encode_worktree_observation(Epoch(10), "abcdef"),
+        );
+        assert_eq!(catalog.worktree_revision("missing"), None);
+        assert_eq!(catalog.worktree_revision("legacy"), Some(Epoch(5)));
+        assert_eq!(catalog.worktree_revision("modern"), Some(Epoch(10)));
+
+        catalog.revision = Epoch(6);
+        assert_eq!(
+            catalog.next_worktree_revision_after_mutation("missing").unwrap(),
+            Epoch(6)
+        );
+        assert_eq!(
+            catalog.next_worktree_revision_after_mutation("legacy").unwrap(),
+            Epoch(6)
+        );
+        assert_eq!(
+            catalog.next_worktree_revision_after_mutation("modern").unwrap(),
+            Epoch(11)
+        );
+
+        catalog.worktree_observations.insert(
+            "maxed".into(),
+            super::encode_worktree_observation(Epoch(u64::MAX), "abcdef"),
+        );
+        assert_eq!(
+            catalog.next_worktree_revision_after_mutation("maxed"),
+            Err("CAPACITY_EXCEEDED".into())
+        );
+
+        catalog.revision = Epoch(7);
+        catalog.pin_legacy_worktree_observations();
+        assert_eq!(catalog.worktree_observations["legacy"], "7:abcdef");
+        assert_eq!(catalog.worktree_observations["modern"], "10:abcdef");
     }
 }
