@@ -52,9 +52,6 @@ pub const RUN_FAILED: &str = "RUN_FAILED";
 pub const RUN_NEEDS_ANSWER: &str = "RUN_NEEDS_ANSWER";
 /// A run left by an earlier process could not be confirmed stopped.
 pub const RUN_UNCONFIRMED: &str = "RUN_UNCONFIRMED";
-/// Ends the record of a run an earlier version started on a harness thread and the update cut off
-/// mid-step: it may be partly done, so the next attempt is told so.
-pub const RUN_CUT_OFF: &str = "RUN_CUT_OFF";
 /// Marks the failure that used up a goal's retries; counting starts again after it.
 const EXHAUSTED: &str = "EXHAUSTED: ";
 
@@ -654,8 +651,6 @@ impl RunQueue {
                 let unusable = failure.as_deref().is_some_and(cannot_work);
                 history.failed.push((harness, unusable));
                 history.cause = failure;
-            } else if failure.as_deref().is_some_and(|f| f.starts_with(RUN_CUT_OFF)) {
-                history.cause = failure;
             }
         }
         Ok(history)
@@ -874,13 +869,9 @@ impl RunQueue {
         let mut prompt = super::admission::for_hub_run(&instruction);
         prompt.push_str(&self.merge_parts(&run.goal, &cwd).await?);
         if let Some(cause) = &run.cause {
-            prompt.push_str(&if cause.starts_with(RUN_CUT_OFF) {
-                "\n\nAn update cut the previous attempt at this work off while it ran, so it may be partly done. Check first what is already done and keep it; do not repeat a step whose effect is already there.".to_owned()
-            } else {
-                format!(
-                    "\n\nThe previous attempt at this work failed: {cause}\nDeal with that cause; keep what is already done."
-                )
-            });
+            prompt.push_str(&format!(
+                "\n\nThe previous attempt at this work failed: {cause}\nDeal with that cause; keep what is already done."
+            ));
         }
         // The owner's pin on the lane first, then the hub-wide lane model.
         let model = match crate::spend_guard::pinned_model(&self.pool, &run.goal.lane_key)
@@ -1730,9 +1721,7 @@ impl RunQueue {
     ///   as for a run that ended here. One still running is stopped (interrupt, then the pane's
     ///   exit) before its goal is queued again. One whose result or stop is not known holds the
     ///   goal for the owner ([`RUN_UNCONFIRMED`]).
-    /// - A run on a harness thread with no pane was started by an earlier version: this one records
-    ///   a pane with every run it starts ([`Self::opened`]). The update cut it off mid-step, so it
-    ///   is never started again by itself ([`Self::cut_off_left`]).
+    /// - The thread of a run an earlier build started is stopped as before.
     /// - Every kept pane's guard is taken over by this hub; a pane gone meanwhile is recorded.
     pub async fn recover(&self) -> Result<(), SupervisorError> {
         type Left = (
@@ -1784,7 +1773,17 @@ impl RunQueue {
                     .await?;
                 continue;
             }
-            self.cut_off_left(&run_id, &goal_id, &thread, &request_id).await?;
+            if !self.stop_thread(&thread).await {
+                self.unconfirmed_left(&run_id, &goal_id).await?;
+                continue;
+            }
+            self.interrupt(
+                &run_id,
+                &goal_id,
+                &request_id,
+                "the hub restarted during the run",
+            )
+            .await?;
         }
         self.adopt_kept().await?;
         // No run of an earlier process takes an answer any more.
@@ -1895,69 +1894,6 @@ impl RunQueue {
         Ok(())
     }
 
-    /// Settles run `run_id`, which an earlier version started on harness thread `thread` and the
-    /// update cut off mid-step. It may be partly done, so it is never started again by itself: the
-    /// thread is stopped where this hub's harness host reaches it, the run recorded cut off
-    /// ([`RUN_CUT_OFF`]) and its claim released, and the goal held for the owner
-    /// ([`RUN_UNCONFIRMED`]), who is told once what was cut off and how to go on. His approval runs
-    /// the step once more, and its worker is told that it may be partly done.
-    async fn cut_off_left(
-        &self,
-        run_id: &str,
-        goal_id: &str,
-        thread: &str,
-        request_id: &str,
-    ) -> Result<(), SupervisorError> {
-        let stopped = self.stop_thread(thread).await;
-        let asked: Option<String> =
-            sqlx::query_scalar("SELECT instruction FROM supervisor_dispatches WHERE request_id = ?")
-                .bind(request_id)
-                .fetch_optional(&self.pool)
-                .await?;
-        let mut tx = self.pool.begin_write().await?;
-        end_run(
-            &mut tx,
-            run_id,
-            "stopped",
-            Some(&format!(
-                "{RUN_CUT_OFF}: the update to this version ended the run while it worked"
-            )),
-        )
-        .await?;
-        release_dispatch(&mut tx, goal_id, request_id).await?;
-        let goal = require_goal(&mut tx, goal_id).await?;
-        let hold = !goal.run_state.is_owner_hold() && !goal.run_state.is_terminal();
-        if hold {
-            transition_goal_in(
-                &mut tx,
-                &self.runtime,
-                goal_id,
-                goal.revision,
-                goal.run_state,
-                RunState::AwaitingOwner,
-                Some(&format!(
-                    "{RUN_UNCONFIRMED}: run {run_id} was cut off by the update and may be partly done"
-                )),
-            )
-            .await?;
-        }
-        tx.commit().await?;
-        if hold {
-            if let Err(error) = crate::spend_guard::tell_run_cut_off(
-                &self.pool,
-                goal_id,
-                run_id,
-                asked.as_deref(),
-                stopped,
-            )
-            .await
-            {
-                tracing::warn!(%error, run_id, "a run the update cut off was not told to the owner");
-            }
-        }
-        Ok(())
-    }
-
     /// Holds the goal of a run an earlier process left, which may still be live.
     async fn unconfirmed_left(&self, run_id: &str, goal_id: &str) -> Result<(), SupervisorError> {
         let goal = goal_of(&self.pool, goal_id).await?;
@@ -1986,7 +1922,7 @@ impl RunQueue {
         Ok(())
     }
 
-    /// Stops the thread of a run an earlier version started on a harness. True once stopped.
+    /// Stops the thread of a run an earlier build started on a harness. True once stopped.
     async fn stop_thread(&self, thread: &str) -> bool {
         match super::owner_commands::stop_harness_thread(thread).await {
             Ok(()) => true,
