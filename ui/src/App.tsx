@@ -278,7 +278,7 @@ import {
 } from "./lib/tauri";
 import * as tauriApi from "./lib/tauri";
 import { dagRemoteWatchTargets, useDagWatchLifecycle } from "./lib/useDagWatchLifecycle";
-import { getCachedSshHosts, useSshHosts } from "./lib/sshHosts";
+import { extractIpcErrorMessage, getCachedSshHosts, useSshHosts } from "./lib/sshHosts";
 import { useTailscaleTargetsByHost } from "./lib/tailscaleDiscovery";
 import { createPairedDaemonProjectAdapter } from "./lib/pairedDaemonProject";
 import { isUnadoptedPane, retryUnadoptedPane, settleExitedPairedPane, settleLostPairedPane } from "./lib/pairedPaneRebind";
@@ -601,7 +601,7 @@ function formatIpcErrorSummary(error: { code: string; message: string }): string
 // the failure is shown with its reason and a retry instead of only reaching the console.
 export function reportLocalRegistrationFailure(project: RegisteredProject, error: unknown): void {
   const name = project.repoRoot.split(/[\\/]/).filter(Boolean).pop() ?? project.workspaceId;
-  const reason = error instanceof Error ? error.message : String(error);
+  const reason = extractIpcErrorMessage(error, "UNKNOWN");
   toast.error(`Couldn't open project "${name}"`, {
     id: `local-registration:${project.workspaceId}`,
     description: `New terminals in this project will fail until it registers. ${reason}`,
