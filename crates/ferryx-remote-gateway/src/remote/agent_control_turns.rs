@@ -469,9 +469,10 @@ pub(crate) async fn rederive_busy(
                 return Rederived::Held;
             }
         }
-        // No transcript to read: the screen decides. One that changed since the last look is a
-        // running turn; one that stayed the same for a whole bound with no prompt or dialog on
-        // it is an idle agent; one that cannot be read leaves nothing to judge by.
+        // No transcript to read: the screen decides. One that changed since the last look or
+        // reads busy is a running turn; only one that reads idle, stayed the same for a whole
+        // bound and has no prompt or dialog on it is an idle agent; anything else leaves nothing
+        // to judge by.
         None => match screen_quiet(state, session_id, registry).await {
             ScreenSeen::Changing => return Rederived::Held,
             ScreenSeen::Unknown => {
@@ -514,8 +515,10 @@ static SCREEN_LOOKS: std::sync::LazyLock<
     parking_lot::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
 > = std::sync::LazyLock::new(Default::default);
 
-/// Whether `session_id`'s screen stayed the same for [`REDERIVE_BOUND`] with no prompt or dialog
-/// on it. Re-derivations come once per bound, so a screen seen the same twice was quiet that long.
+/// Whether `session_id`'s screen reads idle, stayed the same for [`REDERIVE_BOUND`] and holds no
+/// prompt or dialog. Quiet alone is not idle: a static tool line or a long silent command reads
+/// busy and holds. Re-derivations come once per bound, so a screen seen the same twice was quiet
+/// that long.
 ///
 /// [`REDERIVE_BOUND`]: ferryx_agent_control::delivery::REDERIVE_BOUND
 async fn screen_quiet(
@@ -528,6 +531,20 @@ async fn screen_quiet(
         Ok(snapshot) if snapshot.is_answerable() => snapshot,
         _ => return ScreenSeen::Unknown,
     };
+    let activity = crate::agent_detect::default_engine()
+        .detect(
+            &crate::agent_detect::ScreenInput {
+                rows: snapshot.text.lines().map(str::to_string).collect(),
+                title: snapshot.title.clone(),
+            },
+            None,
+        )
+        .map(|found| found.state);
+    match activity {
+        Some(crate::agent_detect::AgentActivity::Idle) => {}
+        Some(_) => return ScreenSeen::Changing,
+        None => return ScreenSeen::Unknown,
+    }
     let now = std::time::Instant::now();
     let since = {
         let mut looks = SCREEN_LOOKS.lock();

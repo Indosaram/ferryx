@@ -477,7 +477,11 @@ impl Plan {
                         },
                     )
                 {
-                    let text = reply_text(MessageState::Uncertain, None, Some(&upgraded_note()));
+                    let text = reply_text(
+                        MessageState::Uncertain,
+                        None,
+                        Some(&cut_off_note(&request.request_text)),
+                    );
                     self.notices.push((key, text));
                 }
                 self.carried_obligations.push(request.id);
@@ -512,7 +516,7 @@ impl Plan {
                 && !running.contains(&request.source_message_id)
                 && admitted > cutoff;
             let (state, detail) = if !never_started {
-                (MessageState::Uncertain, Some(upgraded_note()))
+                (MessageState::Uncertain, Some(cut_off_note(&text)))
             } else if cut || text.trim().is_empty() {
                 (
                     MessageState::Failed,
@@ -796,7 +800,7 @@ impl Plan {
                     message: error,
                 }),
             ),
-            None => (MessageState::Uncertain, Some(upgraded_note()), None),
+            None => (MessageState::Uncertain, Some(cut_off_note(&text)), None),
         };
         self.push(Planned {
             request_id,
@@ -813,11 +817,25 @@ impl Plan {
     }
 }
 
-/// Why a carried message is not run.
-fn upgraded_note() -> String {
+/// Characters of the request a cut-off note quotes.
+const NOTE_REQUEST_CHARS: usize = 200;
+
+/// Why a carried message is not run: the update cut it off, what it asked, and that the owner can
+/// send it again.
+fn cut_off_note(asked: &str) -> String {
+    let asked = asked.trim();
+    let mut quoted: String = asked.chars().take(NOTE_REQUEST_CHARS).collect();
+    if quoted.len() < asked.len() {
+        quoted.push('…');
+    }
+    let asked = quoted;
     crate::locale::text(
-        "수퍼바이저가 업그레이드되는 동안 처리 중이던 메시지입니다",
-        "it was being handled while the supervisor was upgraded",
+        &format!(
+            "업데이트로 이 요청이 처리 도중 끊겼습니다. 요청: \"{asked}\". 일부만 처리됐을 수 있습니다. 필요하면 다시 보내 주세요"
+        ),
+        &format!(
+            "the update cut this request off while it was handled. It asked: \"{asked}\". It may be partly done; send it again if it is still needed"
+        ),
     )
 }
 

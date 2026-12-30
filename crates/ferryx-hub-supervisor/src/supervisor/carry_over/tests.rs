@@ -441,3 +441,124 @@ async fn a_core_agent_no_pane_runs_leaves_the_default_choice_with_the_reason() {
     );
     assert!(report.choice_note.is_some());
 }
+
+/// What origin/main's headless conversation leaves when an update comes while the owner's app
+/// turns run (LiveC d7): a turn it finished before it handed over, one it had started and one it
+/// had not. The new build's default session starts its first conversation knowing all of it, from
+/// its instructions: nothing earlier is typed into the pane as a turn, so no earlier request runs
+/// again. The started one is marked cut off there, and the owner is told what it asked and that he
+/// can send it again; the one that never started is carried to run once.
+#[tokio::test]
+async fn an_update_never_types_a_turn_origin_main_started_into_the_new_session() {
+    use crate::supervisor::pane_session::{tests::rig_on, Demand};
+
+    let dir = TempDir::new("carry-over-started");
+    let db = dir.0.join("hub.db");
+    let main = open_at(&db, ORIGIN_MAIN_LAST).await;
+    let now = Utc::now().to_rfc3339();
+    let now = now.as_str();
+    exec(
+        &main,
+        "INSERT INTO supervisor_identity (supervisor_id, owner_principal, created_at) VALUES (?, ?, ?)",
+        &[SUPERVISOR, OWNER, now],
+    )
+    .await;
+    exec(
+        &main,
+        "INSERT INTO supervisor_app_transcript (role, text, request_id, created_at)
+         VALUES ('owner', 'append a line to started.txt', 'app-started', 1),
+                ('owner', 'tell me the weather', 'app-queued', 2),
+                ('owner', 'echo run >> d7-run.txt', 'd7-run', 3),
+                ('supervisor', 'D7-DONE', 'd7-run:reply', 4)",
+        &[],
+    )
+    .await;
+    exec(
+        &main,
+        "INSERT INTO owner_answer_obligations
+            (adapter, conversation_id, source_message_id, turn_status, admitted_at, request_text,
+             attempts, answered_at)
+         VALUES ('desktop', 'app', 'd7-run', 'answered', ?, 'echo run >> d7-run.txt', 0, ?),
+                ('desktop', 'app', 'app-started', 'running', ?, 'append a line to started.txt', 0, NULL),
+                ('desktop', 'app', 'app-queued', 'queued', ?, 'tell me the weather', 0, NULL)",
+        &[now, now, now, now],
+    )
+    .await;
+    main.close().await;
+    let pool = crate::storage::connect(&db).await.expect("upgrade");
+    let host = FakeHost::default();
+    run(&pool, &host, &defaults())
+        .await
+        .expect("carry over")
+        .expect("the first start carries");
+    let rig = rig_on(pool.clone()).await;
+    let demand = Demand {
+        idle: true,
+        fresh_process: false,
+        start: false,
+        stop: false,
+    };
+
+    rig.sessions
+        .ensure("default", demand)
+        .await
+        .expect("the default session starts");
+
+    let launches = rig.host.state().launches.clone();
+    assert_eq!(launches.len(), 1);
+    // Nothing is typed into the new conversation: an earlier request typed there is new work.
+    assert!(launches[0].prompt.is_none(), "{:?}", launches[0].prompt);
+    let file = launches[0]
+        .instructions_file
+        .as_ref()
+        .expect("the session's instructions");
+    let known = std::fs::read_to_string(file).expect("read the instructions");
+    assert!(known.contains("echo run >> d7-run.txt"), "{known}");
+    assert!(known.contains("[supervisor] D7-DONE"), "{known}");
+    let started = known
+        .find("append a line to started.txt")
+        .expect("the started request is known");
+    assert!(
+        known[started..].contains("[note] An update or restart cut this message off"),
+        "{known}"
+    );
+    assert!(!known.contains("tell me the weather"), "{known}");
+    // The started request is not run again, and the owner hears what it asked.
+    let (state, detail): (String, Option<String>) = sqlx::query_as(
+        "SELECT state, detail FROM supervisor_messages WHERE request_id = 'app-started'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "uncertain");
+    let told = reply_text(MessageState::Uncertain, None, detail.as_deref());
+    assert!(told.contains("append a line to started.txt"), "{told}");
+    // The one that never started runs once, as a message of its own.
+    let queued = message(&pool, "app-queued").await.expect("carried");
+    assert_eq!(queued.2, "accepted");
+    for source in ["app-started", "app-queued"] {
+        assert_eq!(
+            obligation_status(&pool, source).await,
+            "carried",
+            "{source}"
+        );
+    }
+
+    // A second start carries nothing, and a later new conversation types nothing either.
+    let carried = messages(&pool).await;
+    assert!(run(&pool, &host, &defaults())
+        .await
+        .expect("second start")
+        .is_none());
+    assert_eq!(messages(&pool).await, carried);
+    let live = rig.sessions.ensure("default", demand).await.unwrap();
+    rig.host
+        .close(&live.pane, crate::supervisor::pane_host::PaneClose::Done)
+        .await
+        .unwrap();
+    rig.host.state().failing_resumes = true;
+    rig.sessions.ensure("default", demand).await.unwrap();
+    let launches = rig.host.state().launches.clone();
+    assert!(launches.len() >= 2, "{launches:?}");
+    assert!(launches.iter().all(|launch| launch.prompt.is_none()));
+}
