@@ -1687,6 +1687,38 @@ impl SendQueueWorker {
 
     /// The reason the row still waits, or `None` when it is due now. An interrupt row that has
     /// not issued its interrupt is due: the interrupt is what makes the pane ready.
+    /// Fails `row` with `code` before anything is typed, and reports it.
+    async fn refuse(
+        &self,
+        row: &QueuedSend,
+        code: &str,
+        message: String,
+        now: u64,
+    ) -> std::result::Result<(), SendQueueError> {
+        let id = row.request_id.clone();
+        if self
+            .blocking(move |queue| queue.begin_dispatch(&id, now))
+            .await?
+            .is_none()
+        {
+            return Ok(());
+        }
+        let id = row.request_id.clone();
+        let outcome = DispatchOutcome::Refused {
+            code: code.to_string(),
+            message,
+        };
+        if let Some(finished) = self
+            .blocking(move |queue| queue.finish(&id, outcome, now))
+            .await?
+        {
+            if matches!(finished.status, SendStatus::Failed { .. }) {
+                self.report_failed(&finished);
+            }
+        }
+        Ok(())
+    }
+
     fn hold_reason(&self, row: &QueuedSend, now: u64) -> Option<QueueReason> {
         if row.deliver_after_ms.is_some_and(|at| now < at) {
             return Some(QueueReason::ScheduledTime);
@@ -1838,7 +1870,18 @@ impl SendQueueWorker {
             held = match self.dispatcher.rederive_busy(session_id.to_string()).await {
                 delivery::Rederived::Held => held,
                 delivery::Rederived::Ready => self.hold_reason(row, now),
-                delivery::Rederived::Unreadable => Some(QueueReason::ScreenUnrecognized),
+                // Nothing to judge by: the row fails with the reason, having typed nothing,
+                // instead of waiting for evidence that may never come.
+                delivery::Rederived::Unreadable => {
+                    self.refuse(
+                        row,
+                        delivery::SCREEN_UNRECOGNIZED,
+                        "the agent's state could not be read from its transcript or screen; nothing was typed, send it again".into(),
+                        now,
+                    )
+                    .await?;
+                    return Ok(());
+                }
             };
         }
         // A ready reading is checked against the transcript before waiting text goes in: a
@@ -1873,26 +1916,8 @@ impl SendQueueWorker {
                         .await?;
                     return Ok(());
                 }
-                let id = row.request_id.clone();
-                if self
-                    .blocking(move |queue| queue.begin_dispatch(&id, now))
-                    .await?
-                    .is_some()
-                {
-                    let id = row.request_id.clone();
-                    let outcome = DispatchOutcome::Refused {
-                        code: guard_err.code().to_string(),
-                        message: guard_err.message(),
-                    };
-                    if let Some(finished) = self
-                        .blocking(move |queue| queue.finish(&id, outcome, now))
-                        .await?
-                    {
-                        if matches!(finished.status, SendStatus::Failed { .. }) {
-                            self.report_failed(&finished);
-                        }
-                    }
-                }
+                self.refuse(row, guard_err.code(), guard_err.message(), now)
+                    .await?;
                 return Ok(());
             }
         }
