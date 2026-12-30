@@ -8,20 +8,24 @@ mod matching;
 
 use super::error::NativeTerminalError;
 use super::queries::query_cols;
-use super::selection::{screen_ref, screen_row_wraps};
+use super::selection::screen_row_wraps;
 use super::snapshot::CellWide;
+use super::sys::constants::GHOSTTY_FORMATTER_FORMAT_PLAIN;
 use super::sys::ffi::{
-    ghostty_cell_get, ghostty_grid_ref_cell, ghostty_grid_ref_graphemes, ghostty_terminal_grid_ref,
-    ghostty_terminal_point_from_grid_ref,
+    ghostty_cell_get, ghostty_formatter_format_alloc, ghostty_formatter_free,
+    ghostty_formatter_terminal_new, ghostty_free, ghostty_grid_ref_cell,
+    ghostty_grid_ref_graphemes, ghostty_terminal_grid_ref, ghostty_terminal_point_from_grid_ref,
 };
 use super::sys::search::{
     ghostty_search_free, ghostty_search_get, ghostty_search_new, ghostty_search_run,
     ghostty_search_set, GhosttySearch, GhosttySearchImpl, GhosttySelectionBuffer,
 };
 use super::sys::types::{
-    GhosttyCell, GhosttyGridRef, GhosttyPoint, GhosttyPointCoordinate, GhosttyPointValue,
-    GhosttySelection, GhosttyString, GhosttyTerminalImpl, GHOSTTY_CELL_DATA_WIDE,
-    GHOSTTY_POINT_TAG_SCREEN, GHOSTTY_SEARCH_DATA_MATCHES, GHOSTTY_SEARCH_OPT_NEEDLE,
+    GhosttyCell, GhosttyFormatter, GhosttyFormatterScreenExtra, GhosttyFormatterTerminalExtra,
+    GhosttyFormatterTerminalOptions, GhosttyGridRef, GhosttyPoint, GhosttyPointCoordinate,
+    GhosttyPointValue, GhosttySelection, GhosttyString, GhosttyTerminalImpl,
+    GHOSTTY_CELL_DATA_WIDE, GHOSTTY_POINT_TAG_SCREEN, GHOSTTY_SEARCH_DATA_MATCHES,
+    GHOSTTY_SEARCH_OPT_NEEDLE,
 };
 
 /// Whether a cell holds a narrow or wide glyph, or is one of the cells a wide glyph leaves
@@ -112,40 +116,240 @@ pub fn screen_cell_text(
         .collect()
 }
 
-/// Find every match as `(screen row, first column, last column)`, both columns inclusive and
-/// covering both cells of a wide glyph.
-///
-/// Rows joined by a soft wrap are searched as one line. A match that continues on the next row
-/// is reported on the row it starts on and ends at the last glyph of that row.
-pub fn search_grid(
+/// Format the terminal screen as plain UTF-8 text in a single bulk FFI call.
+fn format_plain_text(
     handle: NonNull<GhosttyTerminalImpl>,
-    cols: u16,
-    total_rows: usize,
-    query: &str,
-    case_sensitive: bool,
-) -> Result<Vec<(u16, u16, u16)>, NativeTerminalError> {
-    if query.is_empty() {
+    unwrap: bool,
+) -> Result<Vec<u8>, NativeTerminalError> {
+    let options = GhosttyFormatterTerminalOptions {
+        size: std::mem::size_of::<GhosttyFormatterTerminalOptions>(),
+        emit: GHOSTTY_FORMATTER_FORMAT_PLAIN,
+        unwrap,
+        trim: false,
+        extra: GhosttyFormatterTerminalExtra {
+            size: std::mem::size_of::<GhosttyFormatterTerminalExtra>(),
+            palette: false,
+            modes: false,
+            scrolling_region: false,
+            tabstops: false,
+            pwd: false,
+            keyboard: false,
+            screen: GhosttyFormatterScreenExtra {
+                size: std::mem::size_of::<GhosttyFormatterScreenExtra>(),
+                cursor: false,
+                style: false,
+                hyperlink: false,
+                protection: false,
+                kitty_keyboard: false,
+                charsets: false,
+            },
+        },
+        selection: std::ptr::null(),
+    };
+    let mut formatter: GhosttyFormatter = std::ptr::null_mut();
+    // SAFETY: Category: Foreign Handle Allocation.
+    // Invariant: handle is a live terminal that outlives the formatter freed below; options is
+    // fully initialized with matching struct sizes; out pointer is valid stack storage.
+    let result = unsafe {
+        ghostty_formatter_terminal_new(std::ptr::null(), &mut formatter, handle.as_ptr(), options)
+    };
+    NativeTerminalError::from_c_result(result, "ghostty_formatter_terminal_new(Search)")?;
+    struct Guard(GhosttyFormatter);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // SAFETY: formatter was allocated by ghostty_formatter_terminal_new and is freed once.
+            unsafe { ghostty_formatter_free(self.0) };
+        }
+    }
+    let formatter = Guard(formatter);
+
+    let mut ptr = std::ptr::null_mut();
+    let mut len = 0usize;
+    // SAFETY: Category: Foreign Allocated Buffer Extraction.
+    // Invariant: formatter is live; null allocator selects default; outputs are stack storage.
+    let result = unsafe {
+        ghostty_formatter_format_alloc(formatter.0, std::ptr::null(), &mut ptr, &mut len)
+    };
+    NativeTerminalError::from_c_result(result, "ghostty_formatter_format_alloc(Search)")?;
+    if len == 0 {
         return Ok(Vec::new());
     }
+    if ptr.is_null() {
+        return Err(NativeTerminalError::InvalidValue(
+            "formatter returned null pointer with non-zero length".to_string(),
+        ));
+    }
+    // SAFETY: Category: Foreign Buffer Extraction. ptr is valid for len bytes until freed below.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+    // SAFETY: Category: Foreign Resource Deallocation. Exact allocation from the default allocator.
+    unsafe { ghostty_free(std::ptr::null(), ptr, len) };
+    Ok(bytes)
+}
 
-    let normalized_query = if case_sensitive {
-        query.to_owned()
-    } else {
-        query.to_lowercase()
+fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if haystack.len() < n {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let last_start = haystack.len() - n;
+    let mut i = 0;
+    while i <= last_start {
+        let b = haystack[i];
+        if (b == first || b == first_upper) && haystack[i..i + n].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Sound superset prefilter for bulk plain-text lines. Returning `false` guarantees
+/// no cell-aligned match can exist in `line`; returning `true` routes the logical line
+/// to exact cell-by-cell matching.
+struct LinePrefilter {
+    core: String,
+    case_sensitive: bool,
+    core_is_ascii: bool,
+    fold_final_sigma: bool,
+}
+
+impl LinePrefilter {
+    fn new(normalized_query: &str, case_sensitive: bool) -> Option<Self> {
+        let trimmed = normalized_query.trim_matches(' ');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let fold_final_sigma = !case_sensitive && trimmed.contains('ς');
+        let core = if fold_final_sigma {
+            trimmed.replace('ς', "σ")
+        } else {
+            trimmed.to_owned()
+        };
+        let core_is_ascii = core.is_ascii();
+        Some(Self {
+            core,
+            case_sensitive,
+            core_is_ascii,
+            fold_final_sigma,
+        })
+    }
+
+    fn could_match(&self, line: &str) -> bool {
+        if line.is_empty() {
+            return false;
+        }
+        if self.case_sensitive {
+            return line.contains(self.core.as_str());
+        }
+        if self.core_is_ascii {
+            if line.is_ascii() {
+                return contains_ascii_case_insensitive(line.as_bytes(), self.core.as_bytes());
+            }
+            return line.to_lowercase().contains(self.core.as_str());
+        }
+        if line.is_ascii() {
+            // ASCII characters never lowercase to non-ASCII characters.
+            return false;
+        }
+        let lowered = line.to_lowercase();
+        if self.fold_final_sigma {
+            lowered.replace('ς', "σ").contains(self.core.as_str())
+        } else {
+            lowered.contains(self.core.as_str())
+        }
+    }
+}
+
+/// Extract a cell's text and spacer kind in one grid-ref lookup, reusing a stack buffer
+/// for the common case (`<= 16` codepoints per grapheme).
+fn screen_cell_text_fast(
+    handle: NonNull<GhosttyTerminalImpl>,
+    col: u16,
+    row: u32,
+) -> Result<(String, bool), NativeTerminalError> {
+    let point = GhosttyPoint {
+        tag: GHOSTTY_POINT_TAG_SCREEN,
+        value: GhosttyPointValue {
+            coordinate: GhosttyPointCoordinate { x: col, y: row },
+        },
     };
+    let mut grid_ref = GhosttyGridRef::default();
+    // SAFETY: Category: Foreign Grid Reference Extraction.
+    // Invariant: handle is live; screen point is caller-bounded; output is writable stack storage.
+    let result = unsafe { ghostty_terminal_grid_ref(handle.as_ptr(), point, &mut grid_ref) };
+    NativeTerminalError::from_c_result(result, "ghostty_terminal_grid_ref(Search)")?;
 
-    let row_count = total_rows.min(usize::from(u16::MAX) + 1);
-    let mut matches = Vec::new();
+    let mut stack_buf = [0u32; 16];
+    let mut written = 0usize;
+    // SAFETY: Category: Foreign Buffer Extraction.
+    // Invariant: grid_ref is fresh; stack_buf is writable for 16 u32 elements.
+    let query = unsafe {
+        ghostty_grid_ref_graphemes(
+            &grid_ref,
+            stack_buf.as_mut_ptr(),
+            stack_buf.len(),
+            &mut written,
+        )
+    };
+    match NativeTerminalError::from_c_result(query, "ghostty_grid_ref_graphemes(fast)") {
+        Ok(()) => {
+            if written == 0 {
+                let wide = cell_wide(&grid_ref)?;
+                return match wide {
+                    CellWide::SpacerTail => Ok((String::new(), true)),
+                    CellWide::SpacerHead => Ok((String::new(), false)),
+                    CellWide::Narrow | CellWide::Wide => Ok((" ".to_string(), false)),
+                };
+            }
+            let mut text = String::with_capacity(written);
+            for &codepoint in &stack_buf[..written] {
+                let ch = char::from_u32(codepoint).ok_or_else(|| {
+                    NativeTerminalError::InvalidValue(format!(
+                        "invalid Unicode scalar returned for grid cell: {codepoint:#x}"
+                    ))
+                })?;
+                text.push(ch);
+            }
+            Ok((text, false))
+        }
+        Err(NativeTerminalError::OutOfSpace) => {
+            let text = screen_cell_text(handle, col, row)?;
+            let is_tail = if text.is_empty() {
+                cell_wide(&grid_ref)? == CellWide::SpacerTail
+            } else {
+                false
+            };
+            Ok((text, is_tail))
+        }
+        Err(other) => Err(other),
+    }
+}
+
+pub(crate) fn search_grid_range(
+    handle: NonNull<GhosttyTerminalImpl>,
+    cols: u16,
+    start_row: usize,
+    end_row: usize,
+    normalized_query: &str,
+    case_sensitive: bool,
+    matches: &mut Vec<(u16, u16, u16)>,
+) -> Result<(), NativeTerminalError> {
     // Glyphs not yet searched from, and the `(row, first column, last column)` each one covers.
     let mut cells = Vec::with_capacity(cols as usize);
     let mut spans: Vec<(u16, u16, u16)> = Vec::with_capacity(cols as usize);
-    for row in 0..row_count {
+    for row in start_row..end_row {
         for col in 0..cols {
-            let text = screen_cell_text(handle, col, row as u32)?;
+            let (text, is_spacer_tail) = screen_cell_text_fast(handle, col, row as u32)?;
             if text.is_empty() {
                 // A spacer is no glyph of its own: a tail widens the glyph before it, and a
                 // head only fills the row before a wide glyph that wrapped.
-                if cell_wide(&screen_ref(handle, col, row as u32)?)? == CellWide::SpacerTail {
+                if is_spacer_tail {
                     if let Some(span) = spans.last_mut() {
                         span.2 = col;
                     }
@@ -156,7 +360,7 @@ pub fn search_grid(
             spans.push((row as u16, col, col));
         }
 
-        let starts = if row + 1 < row_count && screen_row_wraps(handle, row as u32)? {
+        let starts = if row + 1 < end_row && screen_row_wraps(handle, row as u32)? {
             // Every cell holds at least one byte, so a match never needs more cells than the
             // query has bytes. Starts that may need the next row wait for it.
             (cells.len() + 1).saturating_sub(normalized_query.len())
@@ -171,13 +375,119 @@ pub fn search_grid(
         matching::for_each_match(
             &cells,
             starts,
-            &normalized_query,
+            normalized_query,
             case_sensitive,
             report_match,
         );
         cells.drain(..starts);
         spans.drain(..starts);
     }
+    Ok(())
+}
+
+/// Find every match as `(screen row, first column, last column)`, both columns inclusive and
+/// covering both cells of a wide glyph.
+///
+/// Rows joined by a soft wrap are searched as one line. A match that continues on the next row
+/// is reported on the row it starts on and ends at the last glyph of that row.
+pub fn search_grid(
+    handle: NonNull<GhosttyTerminalImpl>,
+    cols: u16,
+    total_rows: usize,
+    query: &str,
+    case_sensitive: bool,
+) -> Result<Vec<(u16, u16, u16)>, NativeTerminalError> {
+    if query.is_empty() || cols == 0 || total_rows == 0 {
+        return Ok(Vec::new());
+    }
+
+    let normalized_query = if case_sensitive {
+        query.to_owned()
+    } else {
+        query.to_lowercase()
+    };
+
+    let row_count = total_rows.min(usize::from(u16::MAX) + 1);
+    let mut matches = Vec::new();
+
+    if let Some(prefilter) = LinePrefilter::new(&normalized_query, case_sensitive) {
+        if let (Ok(unwrapped_bytes), Ok(wrapped_bytes)) = (
+            format_plain_text(handle, true),
+            format_plain_text(handle, false),
+        ) {
+            if let (Ok(unwrapped_str), Ok(wrapped_str)) = (
+                std::str::from_utf8(&unwrapped_bytes),
+                std::str::from_utf8(&wrapped_bytes),
+            ) {
+                if unwrapped_str.is_empty() || !prefilter.could_match(unwrapped_str) {
+                    return Ok(matches);
+                }
+                let wrapped_lines: Vec<&str> = wrapped_str.split('\n').collect();
+                let unwrapped_lines: Vec<&str> = unwrapped_str.split('\n').collect();
+                if wrapped_lines.len() <= total_rows {
+                    let mut candidate_ranges: Vec<(usize, usize)> = Vec::new();
+                    let mut r = 0usize;
+                    let mut aligned = true;
+                    for logical in &unwrapped_lines {
+                        if r >= wrapped_lines.len() {
+                            aligned = false;
+                            break;
+                        }
+                        let start_r = r;
+                        let mut rest = *logical;
+                        loop {
+                            let row_text = wrapped_lines[r];
+                            if let Some(after) = rest.strip_prefix(row_text) {
+                                rest = after;
+                                r += 1;
+                                if rest.is_empty() {
+                                    break;
+                                }
+                                if r >= wrapped_lines.len() {
+                                    aligned = false;
+                                    break;
+                                }
+                            } else {
+                                aligned = false;
+                                break;
+                            }
+                        }
+                        if !aligned {
+                            break;
+                        }
+                        let end_r = r;
+                        if start_r < row_count && prefilter.could_match(logical) {
+                            candidate_ranges.push((start_r, end_r.min(row_count)));
+                        }
+                    }
+                    if aligned && r == wrapped_lines.len() {
+                        for (start_r, end_r) in candidate_ranges {
+                            search_grid_range(
+                                handle,
+                                cols,
+                                start_r,
+                                end_r,
+                                &normalized_query,
+                                case_sensitive,
+                                &mut matches,
+                            )?;
+                        }
+                        return Ok(matches);
+                    }
+                }
+            }
+        }
+    }
+
+    search_grid_range(
+        handle,
+        cols,
+        0,
+        row_count,
+        &normalized_query,
+        case_sensitive,
+        &mut matches,
+    )?;
     Ok(matches)
 }
 
@@ -363,4 +673,37 @@ pub fn search_with_ghostty(
     }
     matches.sort_unstable();
     Ok(matches)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_prefilter_handles_ascii_unicode_sigma_kelvin_cjk_and_whitespace() {
+        // Whitespace-only query disables prefilter so blank rows are never skipped.
+        assert!(LinePrefilter::new("   ", true).is_none());
+        assert!(LinePrefilter::new("   ", false).is_none());
+
+        // Case-sensitive ASCII.
+        let cs = LinePrefilter::new("Error", true).unwrap();
+        assert!(cs.could_match("fatal Error on line 4"));
+        assert!(!cs.could_match("fatal error on line 4"));
+
+        // Case-insensitive 'k' matches Kelvin sign U+212A.
+        let ci_k = LinePrefilter::new("k", false).unwrap();
+        assert!(ci_k.could_match("temp 300K"));
+        assert!(ci_k.could_match("OK"));
+        assert!(!ci_k.could_match("hello world"));
+
+        // Greek final sigma: "ος" must match "ΟΣΑ" (where lowercase is "οσα").
+        let sigma = LinePrefilter::new("ος", false).unwrap();
+        assert!(sigma.could_match("ΟΣΑ"));
+        assert!(!sigma.could_match("ASCII only line"));
+
+        // CJK skips ASCII lines immediately and matches CJK lines.
+        let cjk = LinePrefilter::new("東京", false).unwrap();
+        assert!(!cjk.could_match("pure ascii log output 12345"));
+        assert!(cjk.could_match("flight to 東京 tomorrow"));
+    }
 }

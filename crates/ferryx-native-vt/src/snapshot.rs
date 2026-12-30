@@ -5,6 +5,7 @@ use std::ffi::c_int;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
+use std::sync::Arc;
 
 use super::color::ColorRgb;
 use super::cursor::CursorSnapshot;
@@ -323,13 +324,46 @@ impl Default for CellSnapshot {
     }
 }
 
+mod arc_grid_serde {
+    use std::sync::Arc;
+
+    use serde::ser::SerializeSeq;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::CellSnapshot;
+
+    pub fn serialize<S>(grid: &[Arc<Vec<CellSnapshot>>], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut seq = serializer.serialize_seq(Some(grid.len()))?;
+        for row in grid {
+            seq.serialize_element(row.as_slice())?;
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<Arc<Vec<CellSnapshot>>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let rows = Vec::<Vec<CellSnapshot>>::deserialize(deserializer)?;
+        Ok(rows.into_iter().map(Arc::new).collect())
+    }
+}
+
 /// Fully-owned, independent render snapshot of terminal screen and state.
+///
+/// Each row is wrapped in an `Arc` so unchanged rows captured across consecutive
+/// frames share their backing allocation with O(1) identity checks in the GPU
+/// row cache. The wire/serde format remains a plain 2D array of `CellSnapshot`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RenderSnapshot {
     pub cols: u16,
     pub rows: u16,
     pub cursor: CursorSnapshot,
-    pub grid: Vec<Vec<CellSnapshot>>,
+    #[serde(with = "arc_grid_serde")]
+    pub grid: Vec<Arc<Vec<CellSnapshot>>>,
     /// Native-only image placements. The remote text snapshot wire stays unchanged.
     #[serde(skip)]
     pub images: Vec<super::images::ImagePlacementSnapshot>,
@@ -348,7 +382,7 @@ impl RenderSnapshot {
         };
 
         let mut line = String::with_capacity(cells.len());
-        for cell in cells {
+        for cell in cells.iter() {
             match cell.wide {
                 CellWide::SpacerTail | CellWide::SpacerHead => {}
                 CellWide::Narrow | CellWide::Wide => {
@@ -498,5 +532,37 @@ mod tests {
         let json = serde_json::to_string(&cell).expect("serialize CellSnapshot");
         let decoded: CellSnapshot = serde_json::from_str(&json).expect("deserialize CellSnapshot");
         assert_eq!(decoded, cell);
+    }
+
+    #[test]
+    fn render_snapshot_arc_grid_serde_round_trip_and_cow() {
+        let mut row0 = vec![CellSnapshot::default(); 3];
+        row0[0].text = CellText::from("A");
+        row0[1].text = CellText::from("界");
+        row0[1].wide = CellWide::Wide;
+        let row1 = vec![CellSnapshot::default(); 3];
+        let snap = RenderSnapshot {
+            cols: 3,
+            rows: 2,
+            cursor: CursorSnapshot::default(),
+            images: Vec::new(),
+            grid: vec![Arc::new(row0), Arc::new(row1)],
+        };
+
+        // Cloned snapshot shares Arc row buffers until mutated via Arc::make_mut.
+        let mut cloned = snap.clone();
+        assert!(Arc::ptr_eq(&snap.grid[0], &cloned.grid[0]));
+        assert!(Arc::ptr_eq(&snap.grid[1], &cloned.grid[1]));
+        Arc::make_mut(&mut cloned.grid[0])[0].text = CellText::from("Z");
+        assert!(!Arc::ptr_eq(&snap.grid[0], &cloned.grid[0]));
+        assert!(Arc::ptr_eq(&snap.grid[1], &cloned.grid[1]));
+        assert_eq!(snap.grid[0][0].text, "A");
+        assert_eq!(cloned.grid[0][0].text, "Z");
+
+        // Wire format remains a standard 2D JSON array of CellSnapshot.
+        let json = serde_json::to_string(&snap).expect("serialize RenderSnapshot");
+        let decoded: RenderSnapshot =
+            serde_json::from_str(&json).expect("deserialize RenderSnapshot");
+        assert_eq!(decoded, snap);
     }
 }

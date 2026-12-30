@@ -25,6 +25,12 @@ pub struct RenderStateImpl {
 }
 pub type RenderState = *mut RenderStateImpl;
 
+#[repr(C)]
+pub struct RowIteratorImpl {
+    _p: [u8; 0],
+}
+pub type RowIterator = *mut RowIteratorImpl;
+
 pub type Cell = u64;
 pub type Row = u64;
 
@@ -283,7 +289,10 @@ pub const DATA_COLOR_PALETTE_DEFAULT: c_int = 25;
 pub const DATA_KITTY_IMAGE_STORAGE_LIMIT: c_int = 26;
 pub const DATA_MODE: c_int = 37;
 
+pub const RS_DIRTY: c_int = 3;
+pub const RS_ROW_ITERATOR: c_int = 4;
 pub const RS_CURSOR_VISUAL_STYLE: c_int = 10;
+pub const RS_ROW_DIRTY: c_int = 1;
 
 pub const COMPRESSION_MODE_INCREMENTAL: c_int = 0;
 pub const COMPRESSION_RESULT_UNSUPPORTED: c_int = 0;
@@ -369,9 +378,21 @@ extern "C" {
         out: *mut RenderState,
     ) -> GhosttyResult;
     pub fn ghostty_render_state_free(state: RenderState);
+    pub fn ghostty_render_state_clean(state: RenderState) -> GhosttyResult;
     pub fn ghostty_render_state_update(state: RenderState, terminal: Terminal) -> GhosttyResult;
     pub fn ghostty_render_state_get(
         state: RenderState,
+        data: c_int,
+        out: *mut c_void,
+    ) -> GhosttyResult;
+    pub fn ghostty_render_state_row_iterator_new(
+        allocator: *const c_void,
+        out: *mut RowIterator,
+    ) -> GhosttyResult;
+    pub fn ghostty_render_state_row_iterator_free(iterator: RowIterator);
+    pub fn ghostty_render_state_row_iterator_next(iterator: RowIterator) -> u8;
+    pub fn ghostty_render_state_row_get(
+        iterator: RowIterator,
         data: c_int,
         out: *mut c_void,
     ) -> GhosttyResult;

@@ -14,7 +14,7 @@ use super::pass::{
     encode_terminal_passes_with_surface_options, FrameVertexBuffers, TerminalPassOptions,
     TerminalPassResources, TerminalPassTarget,
 };
-use super::pipeline::{RectInstance, RenderPipelines, ScreenUniform};
+use super::pipeline::{GlyphInstance, RectInstance, RenderPipelines, ScreenUniform};
 use super::render_target::{RenderTarget, TARGET_FORMAT};
 use super::row_cache::RowCacheManager;
 use super::types::{GlyphAtlasStats, OffscreenFrame, RendererConfig, SelectionSnapshot};
@@ -59,11 +59,18 @@ pub struct NativeTerminalRenderer {
     image_textures: ImageTextures,
     vertex_buffers: FrameVertexBuffers,
     viewport_bg_scratch: Vec<RectInstance>,
+    viewport_glyph_scratch: Vec<GlyphInstance>,
+    last_bg_key: Option<(u64, Option<(PhysicalBounds, [u32; 4])>)>,
+    last_glyph_key: Option<(u64, u32, u32)>,
+    bg_upload_version: u64,
+    glyph_upload_version: u64,
     overlay_scratch: Vec<RectInstance>,
     #[cfg(test)]
     preparation_attempts: usize,
     #[cfg(test)]
     fail_rebuild_after: Option<usize>,
+    #[cfg(test)]
+    live_glyph_record_count: usize,
     // Keep the instance owner alive until all renderer GPU resources have dropped.
     gpu: GpuContext,
 }
@@ -121,11 +128,18 @@ impl NativeTerminalRenderer {
             image_textures: ImageTextures::default(),
             vertex_buffers: FrameVertexBuffers::default(),
             viewport_bg_scratch: Vec::new(),
+            viewport_glyph_scratch: Vec::new(),
+            last_bg_key: None,
+            last_glyph_key: None,
+            bg_upload_version: 0,
+            glyph_upload_version: 0,
             overlay_scratch: Vec::new(),
             #[cfg(test)]
             preparation_attempts: 0,
             #[cfg(test)]
             fail_rebuild_after: None,
+            #[cfg(test)]
+            live_glyph_record_count: 0,
         })
     }
 
@@ -150,6 +164,8 @@ impl NativeTerminalRenderer {
         {
             self.preparation_attempts = 1;
         }
+        let entries_before = atlas.atlas.entry_count();
+        let generation_before = atlas.atlas.generation;
         atlas.atlas.begin_frame();
         match self.row_cache.update_and_flatten(
             snapshot,
@@ -160,12 +176,26 @@ impl NativeTerminalRenderer {
             None,
         ) {
             Ok((rebuilt, reused)) => {
-                // Unchanged rows show unchanged glyphs, so only a changed frame updates the
-                // record a shared atlas is sized by.
-                if atlas_is_shared && rebuilt > 0 {
+                // Steady-state dirty frames that only reuse already-resident glyphs do not
+                // change atlas pressure; skip the full-grid scan + sort under the shared
+                // atlas mutex unless glyphs were inserted/evicted, this holder has no record
+                // yet, the atlas is already grown (so shrink-on-release stays accurate), or
+                // the atlas is approaching capacity.
+                if atlas_is_shared
+                    && rebuilt > 0
+                    && (atlas.atlas.entry_count() != entries_before
+                        || atlas.atlas.generation != generation_before
+                        || !atlas.has_live_glyphs(self.atlas_holder)
+                        || atlas.is_grown()
+                        || atlas.is_near_capacity(&self.config))
+                {
                     atlas.record_live_glyphs(self.atlas_holder, |atlas, live| {
                         live.extend(resident_visible_glyph_hashes(snapshot, atlas));
                     });
+                    #[cfg(test)]
+                    {
+                        self.live_glyph_record_count += 1;
+                    }
                 }
                 return Ok((rebuilt, reused));
             }
@@ -302,6 +332,18 @@ impl NativeTerminalRenderer {
             a: self.config.theme.background[3] as f64,
         };
 
+        let cache_version = self.row_cache.version();
+        let bg_key = (cache_version, None);
+        if self.last_bg_key != Some(bg_key) {
+            self.bg_upload_version = self.bg_upload_version.wrapping_add(1);
+            self.last_bg_key = Some(bg_key);
+        }
+        let glyph_key = (cache_version, 0, 0);
+        if self.last_glyph_key != Some(glyph_key) {
+            self.glyph_upload_version = self.glyph_upload_version.wrapping_add(1);
+            self.last_glyph_key = Some(glyph_key);
+        }
+
         encode_terminal_passes_with_surface_options(
             TerminalPassResources {
                 device: &self.gpu.device,
@@ -327,6 +369,8 @@ impl NativeTerminalRenderer {
                 overlay: &[],
                 images: &images,
                 image_occluders: &occluders,
+                bg_version: Some(self.bg_upload_version),
+                glyph_version: Some(self.glyph_upload_version),
             },
         );
         target.copy_to_staging(&mut encoder);
@@ -388,6 +432,18 @@ impl NativeTerminalRenderer {
             a: self.config.theme.background[3] as f64,
         };
 
+        let cache_version = self.row_cache.version();
+        let bg_key = (cache_version, None);
+        if self.last_bg_key != Some(bg_key) {
+            self.bg_upload_version = self.bg_upload_version.wrapping_add(1);
+            self.last_bg_key = Some(bg_key);
+        }
+        let glyph_key = (cache_version, 0, 0);
+        if self.last_glyph_key != Some(glyph_key) {
+            self.glyph_upload_version = self.glyph_upload_version.wrapping_add(1);
+            self.last_glyph_key = Some(glyph_key);
+        }
+
         encode_terminal_passes_with_surface_options(
             TerminalPassResources {
                 device: &self.gpu.device,
@@ -413,6 +469,8 @@ impl NativeTerminalRenderer {
                 overlay: &[],
                 images: &images,
                 image_occluders: &occluders,
+                bg_version: Some(self.bg_upload_version),
+                glyph_version: Some(self.glyph_upload_version),
             },
         );
         self.gpu.queue.submit(Some(encoder.finish()));
@@ -492,27 +550,55 @@ impl NativeTerminalRenderer {
         }
 
         let default_bg_color = self.config.theme.background;
-        let bg_src = self.row_cache.bg_instances();
-        self.viewport_bg_scratch.clear();
-        self.viewport_bg_scratch.reserve(bg_src.len() + 1);
-        // Base viewport rectangle ensuring 100% native child view coverage including any residual gutter
-        self.viewport_bg_scratch.push(RectInstance {
-            rect: [vx, vy, viewport.width as f32, viewport.height as f32],
-            color: default_bg_color,
-        });
-        self.viewport_bg_scratch
-            .extend(bg_src.iter().map(|instance| {
-                let mut shifted = *instance;
-                shifted.rect[0] += vx;
-                shifted.rect[1] += vy;
-                shifted
-            }));
-        if viewport.x != 0 || viewport.y != 0 {
-            for instance in self.row_cache.glyph_instances_mut() {
-                instance.rect[0] += vx;
-                instance.rect[1] += vy;
-            }
+        let cache_version = self.row_cache.version();
+        let bg_key = (
+            cache_version,
+            Some((viewport, default_bg_color.map(f32::to_bits))),
+        );
+        if self.last_bg_key != Some(bg_key) {
+            let bg_src = self.row_cache.bg_instances();
+            self.viewport_bg_scratch.clear();
+            self.viewport_bg_scratch.reserve(bg_src.len() + 1);
+            // Base viewport rectangle ensuring 100% native child view coverage including any residual gutter
+            self.viewport_bg_scratch.push(RectInstance {
+                rect: [vx, vy, viewport.width as f32, viewport.height as f32],
+                color: default_bg_color,
+            });
+            self.viewport_bg_scratch
+                .extend(bg_src.iter().map(|instance| {
+                    let mut shifted = *instance;
+                    shifted.rect[0] += vx;
+                    shifted.rect[1] += vy;
+                    shifted
+                }));
+            self.bg_upload_version = self.bg_upload_version.wrapping_add(1);
+            self.last_bg_key = Some(bg_key);
         }
+
+        let glyph_key = (cache_version, viewport.x, viewport.y);
+        let glyph_slice: &[GlyphInstance] = if viewport.x != 0 || viewport.y != 0 {
+            if self.last_glyph_key != Some(glyph_key) {
+                let glyph_src = self.row_cache.glyph_instances();
+                self.viewport_glyph_scratch.clear();
+                self.viewport_glyph_scratch.reserve(glyph_src.len());
+                self.viewport_glyph_scratch
+                    .extend(glyph_src.iter().map(|instance| {
+                        let mut shifted = *instance;
+                        shifted.rect[0] += vx;
+                        shifted.rect[1] += vy;
+                        shifted
+                    }));
+                self.glyph_upload_version = self.glyph_upload_version.wrapping_add(1);
+                self.last_glyph_key = Some(glyph_key);
+            }
+            &self.viewport_glyph_scratch
+        } else {
+            if self.last_glyph_key != Some(glyph_key) {
+                self.glyph_upload_version = self.glyph_upload_version.wrapping_add(1);
+                self.last_glyph_key = Some(glyph_key);
+            }
+            self.row_cache.glyph_instances()
+        };
 
         self.overlay_scratch.clear();
         if let Some(overlay) = scrollbar_overlay {
@@ -562,7 +648,7 @@ impl NativeTerminalRenderer {
                 height: surface_height_px,
             },
             &self.viewport_bg_scratch,
-            self.row_cache.glyph_instances(),
+            glyph_slice,
             &mut self.vertex_buffers,
             TerminalPassOptions {
                 clear_color: wgpu::Color {
@@ -575,6 +661,8 @@ impl NativeTerminalRenderer {
                 overlay: &self.overlay_scratch,
                 images: &images,
                 image_occluders: &occluders,
+                bg_version: Some(self.bg_upload_version),
+                glyph_version: Some(self.glyph_upload_version),
             },
         );
         self.gpu.queue.submit(Some(encoder.finish()));
@@ -1138,7 +1226,7 @@ mod tests {
             cols,
             images: Vec::new(),
             rows,
-            grid,
+            grid: grid.into_iter().map(Arc::new).collect(),
             cursor: CursorSnapshot {
                 x: 0,
                 y: 0,
@@ -1345,7 +1433,7 @@ mod tests {
                 raster.buffer().iter().all(|&b| b == 0),
                 "fixture must be empty"
             );
-            snapshot.grid[i / 40][(i % 40) * 2].text = text.into();
+            Arc::make_mut(&mut snapshot.grid[i / 40])[(i % 40) * 2].text = text.into();
         }
         // When: the last new covered key forces recovery with the empty classifications.
         let frame = renderer.render_snapshot(&snapshot, None).unwrap();
@@ -1715,5 +1803,94 @@ mod tests {
         save_frame("history-reference", &reference);
         // Then: the complete glyph-cell readback equals the independent fresh frame.
         assert_eq!(final_frame.pixels, reference.pixels);
+    }
+
+    #[test]
+    fn row_cache_arc_fast_path_skips_rehash_flatten_and_gpu_uploads_and_handles_make_mut() {
+        let config = dense_config();
+        let mut renderer = NativeTerminalRenderer::new(config).expect("real GPU");
+        let mut snapshot = dense_snapshot(40, 12, 0, 80);
+
+        // Frame 1: builds all 12 rows, flattens once, uploads bg+glyph once.
+        let frame1 = renderer.render_snapshot(&snapshot, None).unwrap();
+        assert_eq!((frame1.rebuilt_row_count, frame1.reused_row_count), (12, 0));
+        let flatten_after_1 = renderer.row_cache.flatten_count;
+        let uploads_after_1 = renderer.vertex_buffers.upload_counts();
+
+        // Frame 2: identical Arc rows -> 12 O(1) pointer fast-path hits, 0 flattens, 0 buffer uploads.
+        let ptr_before = renderer.row_cache.ptr_fast_path_hits;
+        let frame2 = renderer.render_snapshot(&snapshot, None).unwrap();
+        assert_eq!((frame2.rebuilt_row_count, frame2.reused_row_count), (0, 12));
+        assert_eq!(renderer.row_cache.ptr_fast_path_hits - ptr_before, 12);
+        assert_eq!(renderer.row_cache.flatten_count, flatten_after_1);
+        assert_eq!(renderer.vertex_buffers.upload_counts(), uploads_after_1);
+        assert_eq!(frame2.pixels, frame1.pixels);
+
+        // Frame 3: mutate a single row via Arc::make_mut -> 11 O(1) hits, 1 row rebuilt, pixels differ.
+        Arc::make_mut(&mut snapshot.grid[5])[0].text = CellText::from("Z");
+        let ptr_before = renderer.row_cache.ptr_fast_path_hits;
+        let frame3 = renderer.render_snapshot(&snapshot, None).unwrap();
+        assert_eq!((frame3.rebuilt_row_count, frame3.reused_row_count), (1, 11));
+        assert_eq!(renderer.row_cache.ptr_fast_path_hits - ptr_before, 11);
+        assert_eq!(renderer.row_cache.flatten_count, flatten_after_1 + 1);
+        assert_ne!(frame3.pixels, frame1.pixels);
+    }
+
+    #[test]
+    fn shared_atlas_skips_live_glyph_scan_on_steady_state_dirty_frames() {
+        let config = RendererConfig {
+            cell_width_px: 16,
+            cell_height_px: 28,
+            ..dense_config()
+        };
+        let mut pane_a = shared_surface_renderer(config);
+        let mut pane_b = shared_surface_renderer(config);
+        let mut snapshot = dense_snapshot(40, 10, 0, 40);
+
+        pane_a.render_snapshot(&snapshot, None).unwrap();
+        pane_b.render_snapshot(&snapshot, None).unwrap();
+        let records_after_warmup = pane_a.live_glyph_record_count;
+        assert!(
+            records_after_warmup >= 1,
+            "initial shared-atlas population must record live glyphs"
+        );
+
+        // Mutate a row using glyphs already resident in the shared atlas.
+        for i in 0..5 {
+            let ch = if i % 2 == 0 { hangul(0) } else { hangul(1) };
+            Arc::make_mut(&mut snapshot.grid[0])[0].text = CellText::from(ch.as_str());
+            pane_a.render_snapshot(&snapshot, None).unwrap();
+        }
+        assert_eq!(
+            pane_a.live_glyph_record_count, records_after_warmup,
+            "steady-state dirty frames with already-cached glyphs must not rescan live glyphs under the shared mutex"
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_row_cache_and_shared_atlas_dirty_frame() {
+        let config = dense_config();
+        let mut pane_a = shared_surface_renderer(config);
+        let _pane_b = shared_surface_renderer(config);
+        let mut snapshot = dense_snapshot(240, 80, 0, 64);
+        pane_a.render_snapshot(&snapshot, None).unwrap();
+
+        let iters = 100usize;
+        let t0 = std::time::Instant::now();
+        for i in 0..iters {
+            let glyph = hangul((i % 32) as u32);
+            Arc::make_mut(&mut snapshot.grid[0])[0].text = CellText::from(glyph.as_str());
+            pane_a.prepare_frame_instances(&snapshot, None).unwrap();
+        }
+        let elapsed = t0.elapsed();
+        println!(
+            "10WH_BENCH row_cache_shared_dirty_frame grid=240x80 iters={} total_ms={:.2} per_iter_us={:.1} ptr_hits={} live_records={}",
+            iters,
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1_000_000.0 / iters as f64,
+            pane_a.row_cache.ptr_fast_path_hits,
+            pane_a.live_glyph_record_count
+        );
     }
 }

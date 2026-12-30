@@ -5,6 +5,7 @@ pub mod macos {
     use std::ffi::c_void;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, OnceLock};
 
     use objc2_core_foundation::{
         kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFDictionary, CFRetained,
@@ -26,6 +27,15 @@ pub mod macos {
         _private: [u8; 0],
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct RasterRect {
+        x: CGFloat,
+        y: CGFloat,
+        width: CGFloat,
+        height: CGFloat,
+    }
+
     extern "C" {
         fn CGBitmapContextCreate(
             data: *mut c_void,
@@ -36,6 +46,7 @@ pub mod macos {
             space: *const CGColorSpace,
             bitmap_info: u32,
         ) -> *mut CGContext;
+        fn CGContextClearRect(context: *mut CGContext, rect: RasterRect);
         fn CGContextSetAllowsFontSmoothing(context: *mut CGContext, flag: bool);
         fn CGContextSetShouldSmoothFonts(context: *mut CGContext, flag: bool);
         fn CGContextSetAllowsFontSubpixelPositioning(context: *mut CGContext, flag: bool);
@@ -73,6 +84,96 @@ pub mod macos {
     const K_CG_BITMAP_BYTE_ORDER_32_BIG: u32 = 4 << 12; // 0x4000
     const BITMAP_INFO_RGBA: u32 =
         K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST | K_CG_BITMAP_BYTE_ORDER_32_BIG;
+
+    struct SendColorSpace(CFRetained<CGColorSpace>);
+    // SAFETY: CGColorSpace is immutable and thread-safe in CoreGraphics.
+    unsafe impl Send for SendColorSpace {}
+    unsafe impl Sync for SendColorSpace {}
+
+    fn cached_rgb_color_space() -> Option<&'static CGColorSpace> {
+        static COLOR_SPACE: OnceLock<Option<SendColorSpace>> = OnceLock::new();
+        COLOR_SPACE
+            .get_or_init(|| CGColorSpace::new_device_rgb().map(SendColorSpace))
+            .as_ref()
+            .map(|cs| &*cs.0)
+    }
+
+    struct ScratchBitmapContext {
+        context: *mut CGContext,
+        // Backing pixel storage pinned in place for the lifetime of `context`.
+        // `Drop` releases `context` before `buffer` is freed.
+        buffer: Box<[u8]>,
+        width: u32,
+        height: u32,
+    }
+
+    // SAFETY: Accessed exclusively through the `SCRATCH_CONTEXT` mutex.
+    unsafe impl Send for ScratchBitmapContext {}
+
+    impl Drop for ScratchBitmapContext {
+        fn drop(&mut self) {
+            if !self.context.is_null() {
+                unsafe { CGContextRelease(self.context) };
+                self.context = ptr::null_mut();
+            }
+        }
+    }
+
+    impl ScratchBitmapContext {
+        fn new(width: u32, height: u32) -> Option<Self> {
+            let color_space = cached_rgb_color_space()?;
+            let bytes_per_row = (width as usize).checked_mul(4)?;
+            let total_bytes = bytes_per_row.checked_mul(height as usize)?;
+            let mut buffer = vec![0u8; total_bytes].into_boxed_slice();
+            let context = unsafe {
+                CGBitmapContextCreate(
+                    buffer.as_mut_ptr() as *mut c_void,
+                    width as usize,
+                    height as usize,
+                    8,
+                    bytes_per_row,
+                    color_space as *const CGColorSpace,
+                    BITMAP_INFO_RGBA,
+                )
+            };
+            if context.is_null() {
+                return None;
+            }
+            unsafe {
+                CGContextSetAllowsFontSmoothing(context, true);
+                CGContextSetShouldSmoothFonts(context, false);
+                CGContextSetAllowsFontSubpixelPositioning(context, true);
+                CGContextSetShouldSubpixelPositionFonts(context, true);
+                CGContextSetAllowsFontSubpixelQuantization(context, false);
+                CGContextSetShouldSubpixelQuantizeFonts(context, false);
+                CGContextSetAllowsAntialiasing(context, true);
+                CGContextSetShouldAntialias(context, true);
+                CGContextSetRGBFillColor(context, 1.0, 1.0, 1.0, 1.0);
+            }
+            Some(Self {
+                context,
+                buffer,
+                width,
+                height,
+            })
+        }
+
+        fn clear(&mut self) {
+            unsafe {
+                CGContextClearRect(
+                    self.context,
+                    RasterRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: self.width as CGFloat,
+                        height: self.height as CGFloat,
+                    },
+                );
+            }
+        }
+    }
+
+    static SCRATCH_CONTEXT: Mutex<Option<ScratchBitmapContext>> = Mutex::new(None);
 
     /// Rasterizes a text cluster/character using `font` into an 8-bit alpha mask buffer (`width * height`),
     /// top-left origin.
@@ -200,43 +301,28 @@ pub mod macos {
                 0.0
             };
 
-            let color_space = CGColorSpace::new_device_rgb()?;
-            let bytes_per_row = (width as usize) * 4;
-            let total_bytes = bytes_per_row * (height as usize);
-            let mut rgba_buffer = vec![0u8; total_bytes];
-
-            let context_raw = unsafe {
-                CGBitmapContextCreate(
-                    rgba_buffer.as_mut_ptr() as *mut c_void,
-                    width as usize,
-                    height as usize,
-                    8,
-                    bytes_per_row,
-                    CFRetained::as_ptr(&color_space).as_ptr(),
-                    BITMAP_INFO_RGBA,
-                )
+            let mut guard = match SCRATCH_CONTEXT.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
             };
-
-            if context_raw.is_null() {
+            let needs_recreate = guard
+                .as_ref()
+                .is_none_or(|ctx| ctx.width != width || ctx.height != height);
+            if needs_recreate {
+                *guard = ScratchBitmapContext::new(width, height);
+            }
+            let Some(scratch) = guard.as_mut() else {
                 unsafe { CFRelease(attr_str) };
                 return None;
-            }
+            };
 
+            scratch.clear();
             unsafe {
-                CGContextSetAllowsFontSmoothing(context_raw, true);
-                CGContextSetShouldSmoothFonts(context_raw, false);
-                CGContextSetAllowsFontSubpixelPositioning(context_raw, true);
-                CGContextSetShouldSubpixelPositionFonts(context_raw, true);
-                CGContextSetAllowsFontSubpixelQuantization(context_raw, false);
-                CGContextSetShouldSubpixelQuantizeFonts(context_raw, false);
-                CGContextSetAllowsAntialiasing(context_raw, true);
-                CGContextSetShouldAntialias(context_raw, true);
-                CGContextSetRGBFillColor(context_raw, 1.0, 1.0, 1.0, 1.0);
-                CGContextSetTextPosition(context_raw, pos_x, baseline_y);
-                CTLineDraw(&line, context_raw);
-                CGContextRelease(context_raw);
+                CGContextSetTextPosition(scratch.context, pos_x, baseline_y);
+                CTLineDraw(&line, scratch.context);
                 CFRelease(attr_str);
             }
+            let rgba_buffer = &scratch.buffer;
 
             let mut any_ink = false;
             let w = width as usize;

@@ -1,6 +1,7 @@
 //! Terminal grid instance batch generator for background and glyph passes.
 
 use std::hash::{Hash, Hasher};
+use std::sync::Weak;
 
 use super::atlas::{glyph_key_hash, GlyphAtlas, GlyphKey, PreparedGlyphs};
 use super::pipeline::{GlyphInstance, RectInstance};
@@ -110,8 +111,65 @@ pub fn resident_visible_glyph_hashes<'a>(
 #[derive(Clone, Debug, Default)]
 pub struct RowCacheEntry {
     pub hash: u64,
+    /// Weak pointer to the `Arc<Vec<CellSnapshot>>` row backing this entry.
+    /// Keeping a weak reference prevents ABA pointer reuse and forces
+    /// `Arc::make_mut` to clone-on-write if any caller mutates the row,
+    /// without pinning the row's heap allocation after all strong refs drop.
+    pub row_arc: Option<Weak<Vec<CellSnapshot>>>,
+    /// O(1) hash of all non-cell row metadata (config, cols, under-bg image,
+    /// cursor state on this row, and selection intersection with this row).
+    pub row_meta_hash: u64,
+    /// Bitmask of atlas layers referenced by `glyph_instances` (layers 0..64).
+    pub atlas_layer_mask: u64,
+    /// Set if any glyph in this row lives on an atlas layer >= 64.
+    pub atlas_layer_overflow: bool,
     pub bg_instances: Vec<RectInstance>,
     pub glyph_instances: Vec<GlyphInstance>,
+}
+
+/// Computes an O(1) hash of all non-cell inputs that affect row `row`.
+///
+/// When a row's `Arc<Vec<CellSnapshot>>` identity is unchanged and this metadata
+/// hash matches the cached entry, `RowCacheManager` can skip `compute_row_hash`
+/// completely without scanning a single cell.
+pub fn compute_row_meta_hash(
+    row: u16,
+    snapshot: &RenderSnapshot,
+    selection: Option<&SelectionSnapshot>,
+    config: &RendererConfig,
+) -> u64 {
+    let mut hasher = Fnv1aHasher::new();
+    row.hash(&mut hasher);
+    config.cell_width_px.hash(&mut hasher);
+    config.cell_height_px.hash(&mut hasher);
+    config.theme.hash(&mut hasher);
+    snapshot.cols.hash(&mut hasher);
+    has_under_background_image(snapshot).hash(&mut hasher);
+
+    let is_cursor_row = snapshot.cursor.visible && snapshot.cursor.y == row;
+    is_cursor_row.hash(&mut hasher);
+    if is_cursor_row {
+        snapshot.cursor.x.hash(&mut hasher);
+        (snapshot.cursor.visual_style as u8).hash(&mut hasher);
+    }
+
+    if let Some(sel) = selection {
+        let min_row = sel.start_row.min(sel.end_row);
+        let max_row = sel.start_row.max(sel.end_row);
+        if row >= min_row && row <= max_row {
+            true.hash(&mut hasher);
+            sel.start_col.hash(&mut hasher);
+            sel.start_row.hash(&mut hasher);
+            sel.end_col.hash(&mut hasher);
+            sel.end_row.hash(&mut hasher);
+        } else {
+            false.hash(&mut hasher);
+        }
+    } else {
+        false.hash(&mut hasher);
+    }
+
+    hasher.finish()
 }
 
 pub fn compute_row_hash(
@@ -129,7 +187,7 @@ pub fn compute_row_hash(
     has_under_background_image(snapshot).hash(&mut hasher);
 
     if let Some(cells) = snapshot.grid.get(row as usize) {
-        for cell in cells {
+        for cell in cells.iter() {
             cell.text.hash(&mut hasher);
             (cell.wide as u8).hash(&mut hasher);
             cell.fg.map(|c| (c.r, c.g, c.b)).hash(&mut hasher);
@@ -767,7 +825,7 @@ mod tests {
                 wide_tail: false,
                 visual_style: CursorVisualStyle::Underline,
             },
-            grid: vec![row],
+            grid: vec![std::sync::Arc::new(row)],
             images: Vec::new(),
         };
 
