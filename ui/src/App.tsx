@@ -11,7 +11,6 @@ import { deriveContinuitySelection } from "./lib/continuitySelection";
 import { BootSplash } from "./components/BootSplash";
 import { DemoModeBanner } from "./components/DemoModeBanner";
 import { createDemoWorkspaceFixture, isDemoModeSearch } from "./lib/demoMode";
-import { DesktopCommandPalette } from "./components/DesktopCommandPalette";
 import { ACTIVITY_BAR_MODES, DesktopActivityBar, MAC_TRAFFIC_LIGHT_OVERHANG } from "./components/activity/DesktopActivityBar";
 import { BrowserAgentApprovalCard } from "./components/BrowserAgentApprovalCard";
 import { VaultApprovalCard } from "./components/VaultApprovalCard";
@@ -26,11 +25,11 @@ import { ShortcutHints } from "./components/ShortcutHints";
 import { TerminalSplitView, type RenderChatPane } from "./components/TerminalSplitView";
 import { LocalChatPane } from "./components/LocalChatPane";
 import { MailPane } from "./components/MailPane";
+import { DesktopCommandPalette } from "./components/DesktopCommandPalette";
 import { RemoteBrowserPickerDialog } from "./components/RemoteBrowserPickerDialog";
 import { RestartPaneDialog } from "./components/RestartPaneDialog";
 import { agentDisplayNameForType } from "./lib/agentTitle";
 import { TERMINAL_COPY_MODE_EVENT, type TerminalCopyModeEventDetail } from "./components/TerminalCopyMode";
-import { RemoteHostConnection } from "./remote/RemoteApp";
 import { RemoteBrowserSharingIndicator } from "./components/RemoteBrowserSharingIndicator";
 import { remoteHostStore, selectActiveHost, selectHostList } from "./state/remoteHostStore";
 import { pairedHostInventory } from "./lib/pairedHostInventory";
@@ -41,8 +40,6 @@ import { effectiveCollapsedGroupIds, seedCollapsedProjects } from "./components/
 import { liveAccountCollapse, useAccountCollapse } from "./components/sidebar/useAccountCollapse";
 import { getAccountSidebarView } from "./lib/accountSidebarView";
 import { WorkspaceContextChip } from "./components/sidebar/WorkspaceContextChip";
-import { WorktreeDiskDialog } from "./components/WorktreeDiskDialog";
-import { AgentHistoryDialog } from "./components/AgentHistoryDialog";
 import { agentHistoryProviderLabel, type AgentHistoryEntry } from "./lib/agentHistory";
 import { ConfirmCloseTabDialog } from "./components/ConfirmCloseTabDialog";
 import { TerminalLinkActions } from "./components/TerminalLinkActions";
@@ -426,6 +423,21 @@ const WelcomeWizard = lazy(() =>
 const WhatsNewDialog = lazy(() =>
   import("./components/onboarding/WhatsNewDialog").then((m) => ({
     default: m.WhatsNewDialog,
+  }))
+);
+const RemoteHostConnection = lazy(() =>
+  import("./remote/RemoteApp").then((m) => ({
+    default: m.RemoteHostConnection,
+  }))
+);
+const WorktreeDiskDialog = lazy(() =>
+  import("./components/WorktreeDiskDialog").then((m) => ({
+    default: m.WorktreeDiskDialog,
+  }))
+);
+const AgentHistoryDialog = lazy(() =>
+  import("./components/AgentHistoryDialog").then((m) => ({
+    default: m.AgentHistoryDialog,
   }))
 );
 let settingsDialogPreloaded = false;
@@ -8904,12 +8916,14 @@ function WorkspaceApp({
         {!activeRemoteHost ? <DesktopSupervisorSetupBanner projects={setupProjects} className="mx-3 mt-2" /> : null}
         {activeRemoteHost ? (
           <div className="flex-1 flex flex-col min-h-0 bg-background overflow-hidden">
-            <RemoteHostConnection
-              key={activeRemoteHost.hostId}
-              hostId={activeRemoteHost.hostId}
-              relayUrl={activeRemoteHost.relayOrigin || activeRemoteHost.address}
-              readUrlHints={false}
-            />
+            <Suspense fallback={null}>
+              <RemoteHostConnection
+                key={activeRemoteHost.hostId}
+                hostId={activeRemoteHost.hostId}
+                relayUrl={activeRemoteHost.relayOrigin || activeRemoteHost.address}
+                readUrlHints={false}
+              />
+            </Suspense>
           </div>
         ) : projects.length === 0 ? (
           <GettingStartedChecklist
@@ -9406,16 +9420,19 @@ function WorkspaceApp({
         />
       ) : null}
       {diskManageProject ? (
-        <WorktreeDiskDialog
-          workspaceId={diskManageProject.workspaceId}
-          projectName={diskManageProject.workspaceId}
-          repoRoot={diskManageProject.repoRoot}
-          onClose={() => setDiskManageProject(null)}
-          onWorktreeDeleted={(path) => markWorktreeDeleted(path, diskManageProject.workspaceId)}
-        />
+        <Suspense fallback={null}>
+          <WorktreeDiskDialog
+            workspaceId={diskManageProject.workspaceId}
+            projectName={diskManageProject.workspaceId}
+            repoRoot={diskManageProject.repoRoot}
+            onClose={() => setDiskManageProject(null)}
+            onWorktreeDeleted={(path) => markWorktreeDeleted(path, diskManageProject.workspaceId)}
+          />
+        </Suspense>
       ) : null}
       {historyProject ? (
-        <AgentHistoryDialog
+        <Suspense fallback={null}>
+          <AgentHistoryDialog
           workspaceId={historyProject.workspaceId}
           projectName={historyProject.workspaceId}
           cwd={historyProject.repoRoot || null}
@@ -9497,7 +9514,8 @@ function WorkspaceApp({
               void attempt?.finish();
             }
           }}
-        />
+          />
+        </Suspense>
       ) : null}
       {/* Browser mode's overlay surfaces (Command Bar, Ctrl+Tab switcher). They render nothing
           while closed, and their `role="dialog"` is what occludes the native page underneath. */}

@@ -1477,15 +1477,26 @@ type PaneRendererProps = {
   onCloseBrowserSession?: (browserId: string) => void;
 } & PaneChatProps & PaneChatHarnessProps;
 
-function shallowEqualProps<T extends object>(prev: T, next: T, ignored?: keyof T): boolean {
+function shallowEqualProps<T extends object>(prev: T, next: T, ignored?: keyof T, ignored2?: keyof T): boolean {
   const prevKeys = Object.keys(prev) as Array<keyof T>;
   const nextKeys = Object.keys(next) as Array<keyof T>;
   if (prevKeys.length !== nextKeys.length) return false;
   for (const key of prevKeys) {
-    if (key === ignored) continue;
+    if (key === ignored || key === ignored2) continue;
     if (!Object.is(prev[key], next[key])) return false;
   }
   return true;
+}
+
+function branchContainsBrowserLeaf(node: PaneNode, tab: WorkspaceTab, tabLayout: TabPaneLayout): boolean {
+  if (node.type === "leaf") {
+    const content = tabLayout.contentsByLeafId?.[node.leafId];
+    return content ? content.kind === "browser" : tab.kind === "browser";
+  }
+  return (
+    branchContainsBrowserLeaf(node.first, tab, tabLayout) ||
+    branchContainsBrowserLeaf(node.second, tab, tabLayout)
+  );
 }
 
 function leafSessionsAndActivityEqual(
@@ -1580,10 +1591,13 @@ function paneContentEqual(a: PaneContent, b: PaneContent): boolean {
 function arePaneRendererPropsEqual(prev: PaneRendererProps, next: PaneRendererProps): boolean {
   if (prev.expandedLeafId !== next.expandedLeafId) return false;
   if (prev.tabVisible || next.tabVisible) {
-    // The activity map is rebuilt on every report for ANY pane of the workspace; a visible branch
-    // compares only its own leaves' entries below, so one pane's title or status re-renders that
-    // pane and leaves its siblings alone.
-    if (!shallowEqualProps(prev, next, "activityBySessionId")) return false;
+    // Both `activityBySessionId` and `sessions` are rebuilt when ANY pane in the workspace updates;
+    // compare only this branch's own leaves below unless this branch holds a browser pane (which
+    // reads the full `sessions` map for design-feedback targets).
+    const ignoreSessions = !branchContainsBrowserLeaf(next.node, next.tab, next.tabLayout);
+    if (!shallowEqualProps(prev, next, "activityBySessionId", ignoreSessions ? "sessions" : undefined)) {
+      return false;
+    }
   } else if (
     prev.node !== next.node ||
     prev.tab !== next.tab ||
@@ -1814,7 +1828,7 @@ const CHAT_BINDING_TIMEOUT_MS = 30_000;
 
 function arePaneLeafPropsEqual(prev: PaneLeafViewProps, next: PaneLeafViewProps): boolean {
   if (prev.tabVisible || next.tabVisible) {
-    return shallowEqualProps(prev, next);
+    return shallowEqualProps(prev, next, next.content.kind === "browser" ? undefined : "sessions");
   }
   return (
     prev.leafId === next.leafId &&

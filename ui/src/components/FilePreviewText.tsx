@@ -20,7 +20,7 @@ import {
   type PreviewRejectionReason,
 } from "../lib/previewMarkdown";
 import { desktopAssetReader } from "../lib/previewAssetsDesktop";
-import { highlightLines, languageForPath } from "../lib/previewHighlight";
+import { highlightLines, highlightLineWindow, languageForPath } from "../lib/previewHighlight";
 import { DocumentImage, keepDocumentUrl, useAssetLoader } from "./preview/documentAssets";
 import { extractMarkdownHeadingIndex, type MarkdownHeadingIndex } from "../lib/markdownToc";
 import { useLineWindow } from "../lib/useLineWindow";
@@ -89,11 +89,6 @@ export function FilePreviewText({
     return languageForPath(payload.displayName);
   }, [payload.kind, payload.displayName]);
 
-  const highlightedLines = useMemo(() => {
-    if (!highlightLanguage) return null;
-    return highlightLines(text, highlightLanguage);
-  }, [text, highlightLanguage]);
-
   const [query, setQuery] = useState("");
   const [requestedMatch, setRequestedMatch] = useState(0);
   const matches = useMemo(() => findPreviewMatches(lines, query), [lines, query]);
@@ -160,6 +155,16 @@ export function FilePreviewText({
     return `calc(${longest}ch + 3.25rem)`;
   }, [lines, windowed, wordWrap]);
   const { scrollRef: setWindowScroller, scrollToIndex, start: windowStart, end: windowEnd } = lineWindow;
+  const highlightChunkStart = windowed ? Math.floor(windowStart / 64) * 64 : 0;
+  const highlightChunkEnd = windowed ? Math.ceil(windowEnd / 64) * 64 : 0;
+  const highlightedWindow = useMemo(() => {
+    if (!highlightLanguage || !windowed) return null;
+    return highlightLineWindow(lines, highlightChunkStart, highlightChunkEnd, highlightLanguage);
+  }, [lines, highlightChunkStart, highlightChunkEnd, highlightLanguage, windowed]);
+  const highlightedLines = useMemo(() => {
+    if (!highlightLanguage || windowed) return null;
+    return highlightLines(text, highlightLanguage);
+  }, [text, highlightLanguage, windowed]);
   const setSourceElement = useCallback(
     (element: HTMLDivElement | null) => {
       sourceRef.current = element;
@@ -430,11 +435,14 @@ export function FilePreviewText({
               const matchOffset = firstIndexByLine.get(index) ?? -1;
               const ownsActiveMatch =
                 matchOffset >= 0 && activeMatch >= matchOffset && activeMatch < matchOffset + lineMatches.length;
+              const highlightedHtml = highlightedWindow
+                ? highlightedWindow.lines[index - highlightedWindow.start]
+                : highlightedLines?.[index];
               return (
                 <SourceLine
                   key={index}
                   line={line}
-                  highlightedHtml={highlightedLines?.[index]}
+                  highlightedHtml={highlightedHtml}
                   number={index + 1}
                   caret={caret && caret.line === index + 1 ? caret : null}
                   matches={lineMatches}
