@@ -24,6 +24,9 @@ use std::time::SystemTime;
 
 const TUNNEL_ARGV_CACHE_MAX_ENTRIES: usize = 64;
 
+#[cfg(unix)]
+type FileFingerprint = Option<(Option<SystemTime>, u64, u64)>;
+#[cfg(not(unix))]
 type FileFingerprint = Option<(Option<SystemTime>, u64)>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -62,7 +65,15 @@ struct CachedTunnelPrefix {
 
 fn stat_fingerprint(path: &Path) -> FileFingerprint {
     let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok(), meta.len()))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.modified().ok(), meta.len(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Some((meta.modified().ok(), meta.len()))
+    }
 }
 
 fn fingerprints_match(watched: &[(PathBuf, FileFingerprint)]) -> bool {
@@ -2353,13 +2364,13 @@ mod tests {
         let v4_spec = spec();
         assert_eq!(
             format_forward_arg(&v4_spec, 18080),
-            "-L127.0.0.1:18080:127.0.0.1:8080"
+            format!("-L127.0.0.1:18080:127.0.0.1:{}", v4_spec.remote_port)
         );
         let mut v6_spec = v4_spec;
         v6_spec.remote_host = "::1".into();
         assert_eq!(
             format_forward_arg(&v6_spec, 18080),
-            "-L127.0.0.1:18080:[::1]:8080"
+            format!("-L127.0.0.1:18080:[::1]:{}", v6_spec.remote_port)
         );
     }
 
