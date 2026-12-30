@@ -1909,7 +1909,8 @@ export function SupervisorChatSurface({
             modelId,
             modelName: modelText,
             logo: composerHarness.logo,
-            label: `${composerHarness.label} model`,
+            // "omo-compatible (omo, senpi or pi in RPC mode)" is too long to head a phone sheet.
+            label: `${composerHarness.label.replace(/\s*\(.*\)$/, "")} model`,
             placeholder: composerHarness.label,
             onSelect: (harnessId, id) => setPickByThread((current) => ({ ...current, [threadKey]: { harnessId, modelId: id } })),
             effort: composerEffort,

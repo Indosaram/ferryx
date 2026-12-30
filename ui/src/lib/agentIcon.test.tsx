@@ -40,6 +40,12 @@ describe("agent icon mapping and resolution contract", () => {
     }
   });
 
+  it("gives a hub harness the mark of the agent it runs", () => {
+    expect(resolveAgentLogo("claude-acp")).toBe(SUPPORTED_AGENT_LOGOS.claude);
+    expect(resolveAgentLogo("agy-acp")).toBe(SUPPORTED_AGENT_LOGOS.antigravity);
+    expect(resolveAgentLogo("omo-compatible")).toBe(SUPPORTED_AGENT_LOGOS.omo);
+  });
+
   it("normalizes whitespace and casing for supported agent types", () => {
     expect(resolveAgentLogo("  CLAUDE  ")).toBe(resolveAgentLogo("claude"));
     expect(resolveAgentLogo("OpEnCoDe")).toBe(resolveAgentLogo("opencode"));

@@ -2,7 +2,7 @@
 // models, then one logo per harness), a search field over every harness, the open harness's models
 // under their provider, and a vertical effort slider on the right. Choosing keeps the panel open.
 import * as SliderPrimitive from "@radix-ui/react-slider";
-import { Check, Search, Star, TerminalSquare } from "lucide-react";
+import { Check, Search, Star } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../../lib/agentIcon";
@@ -90,7 +90,14 @@ export function modelLabel(model: HarnessModelView): string {
 
 export function HarnessLogo({ logo, className }: { readonly logo: string; readonly className?: string }) {
   const src = resolveAgentLogo(logo);
-  if (!src) return <TerminalSquare aria-hidden className={className} />;
+  if (!src) {
+    // A brand without a mark here still has to be told apart from its neighbours.
+    return (
+      <span aria-hidden className={cn("inline-flex items-center justify-center rounded bg-chat-surface-hover text-[10px] font-semibold uppercase leading-none", className)}>
+        {logo.slice(0, 2)}
+      </span>
+    );
+  }
   return <img src={src} alt="" aria-hidden className={cn("object-contain", isMonochromeAgentLogo(logo) && "agent-tab-logo--monochrome", className)} />;
 }
 
