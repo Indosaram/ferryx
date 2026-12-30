@@ -1748,6 +1748,7 @@ function mapReferenceTurns(page: ReferenceHistoryPage): MobileChatMessageProps[]
       role: turn.role,
       content: text,
       timestamp: turn.startedAt ?? undefined,
+      lastActivityAt: turn.endedAt ?? undefined,
       referenceParts: parts,
       referenceSource: turn.source ?? null,
       referenceAbandoned: turn.abandoned ?? null,
