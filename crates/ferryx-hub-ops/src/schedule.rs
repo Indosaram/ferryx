@@ -1574,6 +1574,7 @@ async fn settle_abandoned_runs(pool: &SqlitePool, run_ids: &[String]) -> Result<
     let now = Utc::now();
     let mut settled = Vec::new();
     let mut interrupted_jobs = Vec::new();
+    let mut seen_interrupted_jobs = HashSet::new();
     for run_id in run_ids {
         let row: Option<(String, Option<i64>, Option<String>)> = sqlx::query_as(
             "SELECT job_id, owner_pid, unstarted_occurrence FROM cron_runs WHERE id = ? AND status = 'running'",
@@ -1593,13 +1594,13 @@ async fn settle_abandoned_runs(pool: &SqlitePool, run_ids: &[String]) -> Result<
             settled.push(run_id.clone());
             // Only notify the owner for jobs that had actually started running; an unstarted
             // claim is rolled back and due again immediately (restore_unstarted_claims).
-            if unstarted_occurrence.is_none() {
+            if unstarted_occurrence.is_none() && seen_interrupted_jobs.insert(job_id.clone()) {
                 interrupted_jobs.push(job_id);
             }
         }
     }
     tx.commit().await?;
-    stop_recovered_panes(pool, &settled).await?;
+    let stop_result = stop_recovered_panes(pool, &settled).await;
     for job_id in interrupted_jobs {
         if let Err(error) =
             escalate_incident(pool, &job_id, "interrupted", INTERRUPTED_ERROR, now).await
@@ -1609,7 +1610,7 @@ async fn settle_abandoned_runs(pool: &SqlitePool, run_ids: &[String]) -> Result<
     }
     // The scheduler may be asleep until these rows' leases end.
     poke_scheduler();
-    Ok(())
+    stop_result
 }
 
 /// Gives back every claim of this process that has not started, for a scheduler that begins: a

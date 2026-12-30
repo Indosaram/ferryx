@@ -437,8 +437,10 @@ async fn check_identity(target_hub_dir: &Path, incoming: Option<&str>) -> Result
 /// the OS file handle before callers rename or delete the file (Windows `Os { code: 32 }`).
 async fn close_single_connection_pool(pool: &SqlitePool) {
     use sqlx::Connection as _;
-    if let Ok(conn) = pool.acquire().await {
-        let _ = conn.detach().close().await;
+    if pool.size() > 0 {
+        if let Ok(conn) = pool.acquire().await {
+            let _ = conn.detach().close().await;
+        }
     }
     crate::storage::close_fully(pool).await;
 }

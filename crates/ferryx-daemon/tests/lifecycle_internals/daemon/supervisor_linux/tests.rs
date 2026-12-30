@@ -882,6 +882,14 @@ fn retire_older_generations_removes_idle_units_and_keeps_active_and_unverifiable
 
     let calls = systemctl.calls();
     assert!(
+        calls.contains(&call(&["reset-failed", &format!("{failed_old}.service")])),
+        "failed retired units must be reset-failed so systemd drops them from memory: {calls:?}"
+    );
+    assert!(
+        !calls.contains(&call(&["reset-failed", &format!("{idle_old}.service")])),
+        "inactive units need no reset-failed: {calls:?}"
+    );
+    assert!(
         calls.contains(&call(&["daemon-reload"])),
         "systemd must be reloaded after removing retired unit files: {calls:?}"
     );

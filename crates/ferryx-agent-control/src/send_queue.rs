@@ -1594,19 +1594,37 @@ impl SendQueueWorker {
         let after_to_ms =
             |d: Duration| now.saturating_add(u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         let scheduled = rows.iter().filter_map(|row| timer_of(row, now)).min();
+        let boot_window_ms =
+            i64::try_from((delivery::UNVERIFIED_BOOT_QUIET + BOOT_QUIET_MARGIN).as_millis())
+                .unwrap_or(i64::MAX);
+        let bus_now = self.bus.lease_deadline(0);
         let booting = rows
             .iter()
-            .any(|row| {
+            .filter(|row| {
                 row.status
                     == SendStatus::Queued {
                         reason: QueueReason::AgentBooting,
                     }
-                    && self
-                        .bus
-                        .unreported_agent_noted_ms(&row.session_id)
-                        .is_some()
             })
-            .then(|| after_to_ms(delivery::UNVERIFIED_BOOT_QUIET + BOOT_QUIET_MARGIN));
+            .filter_map(|row| {
+                let noted = self.bus.unreported_agent_noted_ms(&row.session_id)?;
+                let reading = self.bus.latest(&row.session_id)?;
+                if reading.state != AgentControlState::Idle || reading.prompt_id.is_some() {
+                    return None;
+                }
+                let changed = reading
+                    .screen_changed_at_ms
+                    .or(reading.state_since_ms)
+                    .map_or(noted, |changed| changed.max(noted));
+                let left = changed
+                    .saturating_add(boot_window_ms)
+                    .saturating_sub(bus_now);
+                u64::try_from(left)
+                    .ok()
+                    .filter(|&ms| ms > 0)
+                    .map(|ms| now.saturating_add(ms))
+            })
+            .min();
         // A screen that reads as nothing known publishes no further reading either: the row is
         // judged again when it reaches the bound, so the owner is told.
         let unrecognized = rows

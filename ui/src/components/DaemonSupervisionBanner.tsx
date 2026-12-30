@@ -1,8 +1,11 @@
 import { AlertTriangle, Clock } from "lucide-react";
 import { useEffect, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 import { isDesktopShell } from "../lib/clientRuntime";
+
+const DEFERRED_UPDATE_CHANGED_EVENT = "daemon-deferred-update-changed";
 
 /**
  * The crash supervisor's refusal, shown while it stands: the daemon died and was not restarted,
@@ -22,6 +25,9 @@ export function DaemonSupervisionBanner({ refreshKey }: DaemonSupervisionBannerP
     if (!isDesktopShell(isTauri())) return;
     let cancelled = false;
     let latestRequest = 0;
+    let unlisten: (() => void) | null = null;
+    const normalize = (value: unknown): string | null =>
+      typeof value === "string" && value.trim() !== "" ? value : null;
     const refresh = () => {
       const requestId = ++latestRequest;
       invoke<{ banner?: string | null; deferredUpdateBanner?: string | null } | undefined>(
@@ -29,20 +35,31 @@ export function DaemonSupervisionBanner({ refreshKey }: DaemonSupervisionBannerP
       )
         .then((status) => {
           if (cancelled || requestId !== latestRequest) return;
-          setBanner(typeof status?.banner === "string" && status.banner.trim() !== "" ? status.banner : null);
-          setDeferredUpdateBanner(
-            typeof status?.deferredUpdateBanner === "string" && status.deferredUpdateBanner.trim() !== ""
-              ? status.deferredUpdateBanner
-              : null,
-          );
+          setBanner(normalize(status?.banner));
+          setDeferredUpdateBanner(normalize(status?.deferredUpdateBanner));
         })
         .catch(() => undefined);
     };
-    refresh();
     window.addEventListener("focus", refresh);
+    void listen<{ banner?: string | null }>(DEFERRED_UPDATE_CHANGED_EVENT, (event) => {
+      if (cancelled) return;
+      ++latestRequest;
+      setDeferredUpdateBanner(normalize(event.payload?.banner));
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else {
+          unlisten = fn;
+          refresh();
+        }
+      })
+      .catch(() => {
+        if (!cancelled) refresh();
+      });
     return () => {
       cancelled = true;
       window.removeEventListener("focus", refresh);
+      unlisten?.();
     };
   }, [refreshKey]);
   if (banner !== null) {

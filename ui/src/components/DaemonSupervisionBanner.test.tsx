@@ -1,15 +1,29 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
-const { invokeMock, isTauriMock, isDesktopShellMock } = vi.hoisted(() => ({
+type EventHandler = (event: { payload?: { banner?: string | null } }) => void;
+
+const { invokeMock, isTauriMock, isDesktopShellMock, listenMock, eventHandlers } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
   isTauriMock: vi.fn(() => true),
   isDesktopShellMock: vi.fn((tauri: boolean) => tauri),
+  listenMock: vi.fn(),
+  eventHandlers: new Map<string, EventHandler>(),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => invokeMock(...args),
   isTauri: () => isTauriMock(),
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: (event: string, handler: EventHandler) => {
+    listenMock(event, handler);
+    eventHandlers.set(event, handler);
+    return Promise.resolve(() => {
+      eventHandlers.delete(event);
+    });
+  },
 }));
 
 vi.mock("../lib/clientRuntime", () => ({
@@ -22,6 +36,8 @@ describe("DaemonSupervisionBanner", () => {
   afterEach(() => {
     cleanup();
     invokeMock.mockReset();
+    listenMock.mockReset();
+    eventHandlers.clear();
     isTauriMock.mockReset().mockReturnValue(true);
     isDesktopShellMock.mockReset().mockImplementation((tauri: boolean) => tauri);
   });
@@ -93,5 +109,23 @@ describe("DaemonSupervisionBanner", () => {
     const alert = await screen.findByTestId("daemon-supervision-banner");
     expect(alert.textContent).toContain("Restart budget exhausted.");
     expect(screen.queryByTestId("daemon-deferred-update-banner")).toBeNull();
+  });
+
+  it("updates and clears the deferred update notice immediately on live Tauri events while focused", async () => {
+    invokeMock.mockResolvedValueOnce({ banner: null, deferredUpdateBanner: null });
+    render(<DaemonSupervisionBanner />);
+    await waitFor(() => expect(eventHandlers.has("daemon-deferred-update-changed")).toBe(true));
+    expect(screen.queryByTestId("daemon-deferred-update-banner")).toBeNull();
+
+    const handler = eventHandlers.get("daemon-deferred-update-changed")!;
+    act(() => handler({ payload: { banner: "Update waiting: busy." } }));
+    expect((await screen.findByTestId("daemon-deferred-update-banner")).textContent).toContain(
+      "Update waiting: busy.",
+    );
+
+    act(() => handler({ payload: { banner: null } }));
+    await waitFor(() => {
+      expect(screen.queryByTestId("daemon-deferred-update-banner")).toBeNull();
+    });
   });
 });

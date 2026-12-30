@@ -610,13 +610,24 @@ impl Systemctl for UserSystemctl {
     }
 }
 
+/// Returns `Ok(Some("inactive" | "failed"))` when the unit is strictly idle, `Ok(None)` when
+/// busy (active, activating, reloading, deactivating, or any state systemd adds later), and `Err`
+/// when systemd could not be queried.
+fn unit_idle_state(systemctl: &dyn Systemctl, name: &str) -> Result<Option<&'static str>, String> {
+    let unit = format!("{name}.service");
+    let state = systemctl.run(&["show", "-p", "ActiveState", "--value", &unit])?;
+    Ok(match state.trim() {
+        "inactive" => Some("inactive"),
+        "failed" => Some("failed"),
+        _ => None,
+    })
+}
+
 /// Whether the unit is anything but idle. Only `inactive` and `failed` count as idle: an active,
 /// activating, reloading or deactivating unit, or any state systemd adds later, is left alone. A
 /// failed query is an error, never "idle".
 fn unit_is_busy(systemctl: &dyn Systemctl, name: &str) -> Result<bool, String> {
-    let unit = format!("{name}.service");
-    let state = systemctl.run(&["show", "-p", "ActiveState", "--value", &unit])?;
-    Ok(!matches!(state.trim(), "inactive" | "failed"))
+    Ok(unit_idle_state(systemctl, name)?.is_none())
 }
 
 /// Whether systemd has unit `name` loaded. Only `LoadState=not-found` is unloaded; a failed query
@@ -696,9 +707,14 @@ pub fn retire_older_generations_with(
         if older == newest {
             continue;
         }
-        match unit_is_busy(systemctl, &older) {
-            Ok(false) => match fs::remove_file(&older_path) {
-                Ok(()) => removed.push(older),
+        match unit_idle_state(systemctl, &older) {
+            Ok(Some(idle_state)) => match fs::remove_file(&older_path) {
+                Ok(()) => {
+                    if idle_state == "failed" {
+                        let _ = systemctl.run(&["reset-failed", &format!("{older}.service")]);
+                    }
+                    removed.push(older);
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     tracing::warn!(
@@ -709,7 +725,7 @@ pub fn retire_older_generations_with(
                     );
                 }
             },
-            Ok(true) => {}
+            Ok(None) => {}
             Err(error) => {
                 tracing::warn!(
                     %error,

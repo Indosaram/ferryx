@@ -273,8 +273,10 @@ async fn local_supervisor_ids(hub_dir: &Path, db: PathBuf) -> Result<Vec<String>
 
 async fn close_single_connection_pool(pool: &SqlitePool) {
     use sqlx::Connection as _;
-    if let Ok(conn) = pool.acquire().await {
-        let _ = conn.detach().close().await;
+    if pool.size() > 0 {
+        if let Ok(conn) = pool.acquire().await {
+            let _ = conn.detach().close().await;
+        }
     }
     crate::storage::close_fully(pool).await;
 }

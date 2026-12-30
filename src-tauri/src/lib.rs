@@ -2662,6 +2662,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                 app.handle(),
                 app.state::<Arc<browser::BrowserManager>>().inner(),
             );
+            crate::ipc::daemon_update::install_deferred_update_emitter(app.handle());
             crate::browser::site_permissions::init(
                 app.handle(),
                 Arc::clone(app.state::<Arc<browser::BrowserManager>>().inner()),

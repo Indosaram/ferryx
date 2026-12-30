@@ -572,13 +572,11 @@ async fn a_commit_refused_handover_busy_is_requested_again() {
             expected_requests == 2,
             "{first_code}"
         );
-        if first_code == crate::daemon::handover::HANDOVER_BUSY {
-            assert_eq!(
-                crate::daemon::client::deferred_upgrade_banner(),
-                None,
-                "deferred banner clears once the handover takes over"
-            );
-        }
+        assert_eq!(
+            crate::daemon::client::deferred_upgrade_banner(),
+            None,
+            "deferred banner must clear on both takeover and non-busy terminal outcomes ({first_code})"
+        );
         server.abort();
     }
 }

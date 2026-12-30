@@ -218,6 +218,21 @@ pub fn upgrade_route(hello: Option<&crate::daemon::control::HelloReply>) -> Upgr
     }
 }
 
+/// Listener notified whenever [`set_deferred_upgrade_banner`] changes the active banner.
+type DeferredUpgradeListener = std::sync::Arc<dyn Fn(Option<String>) + Send + Sync>;
+
+fn deferred_upgrade_listener_slot() -> &'static parking_lot::Mutex<Option<DeferredUpgradeListener>>
+{
+    static LISTENER: std::sync::OnceLock<parking_lot::Mutex<Option<DeferredUpgradeListener>>> =
+        std::sync::OnceLock::new();
+    LISTENER.get_or_init(|| parking_lot::Mutex::new(None))
+}
+
+/// Registers the process-wide listener called whenever the deferred-upgrade banner changes.
+pub fn register_deferred_upgrade_listener(listener: DeferredUpgradeListener) {
+    *deferred_upgrade_listener_slot().lock() = Some(listener);
+}
+
 /// User-facing notice while a background daemon upgrade is deferred because the running daemon
 /// refused commit (`HANDOVER_BUSY` or `UPGRADE_REFUSED`). Cleared once the upgrade succeeds or
 /// settles on a non-busy outcome.
@@ -234,7 +249,21 @@ pub fn deferred_upgrade_banner() -> Option<String> {
 }
 
 pub(crate) fn set_deferred_upgrade_banner(message: Option<String>) {
-    *deferred_upgrade_slot().lock() = message;
+    let changed = {
+        let mut slot = deferred_upgrade_slot().lock();
+        if *slot == message {
+            false
+        } else {
+            *slot = message.clone();
+            true
+        }
+    };
+    if changed {
+        let listener = deferred_upgrade_listener_slot().lock().clone();
+        if let Some(listener) = listener {
+            listener(message);
+        }
+    }
 }
 
 /// The notice shown while a handover upgrade is deferred because the running daemon is busy.
@@ -1054,7 +1083,7 @@ impl DaemonOwner for DaemonClient {
                     {
                         set_deferred_upgrade_banner(Some(DEFERRED_UPGRADE_BUSY_BANNER.to_string()));
                         target_client.release_upgrade_latch_after_transient_failure();
-                    } else if matches!(&result, HandoverResult::TookOver) {
+                    } else {
                         set_deferred_upgrade_banner(None);
                     }
                 }
@@ -1077,9 +1106,12 @@ impl DaemonOwner for DaemonClient {
                     if code == crate::daemon::control::CODE_UPGRADE_REFUSED {
                         set_deferred_upgrade_banner(Some(DEFERRED_UPGRADE_BUSY_BANNER.to_string()));
                         target_client.release_upgrade_latch_after_transient_failure();
+                    } else {
+                        set_deferred_upgrade_banner(None);
                     }
                 }
                 Err(e) => {
+                    set_deferred_upgrade_banner(None);
                     tracing::warn!("Failed to send daemon upgrade request: {e}");
                     target_client.release_upgrade_latch_after_transient_failure();
                 }
@@ -1126,6 +1158,7 @@ impl DaemonOwner for DaemonClient {
             daemon_mtime_ms,
             own_mtime,
         ) {
+            set_deferred_upgrade_banner(None);
             return;
         }
 

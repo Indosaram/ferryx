@@ -7308,7 +7308,6 @@ export const RemoteHostConnection: React.FC<{
       const bearer = chatTokenRef.current;
       const text = rawText.trim();
       if (!text) return false;
-      if (sessionId) unusedLaunchedChatsRef.current.delete(sessionId);
       if (!target || !sessionId || !bearer) {
         setChatWarnings((prev) => withChatWarning(prev, CHAT_NO_SESSION_WARNING));
         return false;
@@ -7322,6 +7321,7 @@ export const RemoteHostConnection: React.FC<{
         chatHeldSendingRef.current.add(heldId);
         setChatHeldSendingIds([...chatHeldSendingRef.current]);
       }
+      unusedLaunchedChatsRef.current.delete(sessionId);
       const endHeldSend = (): void => {
         if (heldId === undefined || !chatHeldSendingRef.current.delete(heldId)) return;
         setChatHeldSendingIds([...chatHeldSendingRef.current]);

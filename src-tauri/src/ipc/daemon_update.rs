@@ -29,6 +29,29 @@ pub async fn cmd_daemon_update_pending_status(
     })
 }
 
+/// Tauri event emitted whenever the deferred daemon upgrade notice appears or clears.
+pub const DEFERRED_UPDATE_CHANGED_EVENT: &str = "daemon-deferred-update-changed";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeferredUpdateChangedPayload {
+    pub banner: Option<String>,
+}
+
+/// Pushes deferred-upgrade banner changes directly to every desktop webview so the notice
+/// appears and clears even while the window stays focused.
+#[cfg(feature = "desktop")]
+pub fn install_deferred_update_emitter<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) {
+    use tauri::Emitter as _;
+    let handle = app_handle.clone();
+    crate::daemon::client::register_deferred_upgrade_listener(Arc::new(move |banner| {
+        let _ = handle.emit(
+            DEFERRED_UPDATE_CHANGED_EVENT,
+            DeferredUpdateChangedPayload { banner },
+        );
+    }));
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonSupervisionStatus {

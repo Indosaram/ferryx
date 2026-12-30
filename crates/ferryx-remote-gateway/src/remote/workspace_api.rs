@@ -2380,9 +2380,9 @@ async fn mutate(
                         if root.parent().is_none() {
                             return Err("INVALID_PATH".into());
                         }
-                        if let Some((existing, row)) =
-                            c.workspaces.iter().find(|(_, r)| r.repo_root == root)
-                        {
+                        if let Some((existing, row)) = c.workspaces.iter().find(|(id, r)| {
+                            r.repo_root == root && !crate::worktree::is_internal_workspace_id(id)
+                        }) {
                             p.workspace_id = existing.clone();
                             p.repo_root = row.repo_root.to_str().ok_or("INVALID_PATH")?.into();
                             let was_internal = row.internal;
