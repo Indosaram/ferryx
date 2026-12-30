@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  REMOTE_DESKTOP_SIDEBAR_QUERY,
   paneSelectionOption,
   RemoteWorkspaceMirror,
   type RemoteContextOption,
@@ -95,7 +96,7 @@ function sections(): RemoteSidebarSection[] {
 
 function desktopViewport() {
   vi.stubGlobal("matchMedia", (query: string) => ({
-    matches: query === "(min-width: 768px)",
+    matches: query === REMOTE_DESKTOP_SIDEBAR_QUERY,
     media: query,
     onchange: null,
     addEventListener() {},

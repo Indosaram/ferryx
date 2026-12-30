@@ -12,6 +12,7 @@ import * as accountAttachModule from "./accountAttach";
 import type { FetchLikeInit, TunnelResponse, TunnelTransport, TunnelWebSocket } from "./attachTunnel";
 import { resetSelectedBotForTest } from "../lib/supervisorBots";
 import { remoteHostStore } from "../state/remoteHostStore";
+import { REMOTE_DESKTOP_SIDEBAR_QUERY } from "./RemoteSessionList";
 
 vi.mock("./RemoteTerminal", () => ({
   RemoteTerminal: () => <div data-testid="remote-terminal" />,
@@ -234,7 +235,7 @@ describe("supervisor bots of a fresh browser at desktop width", () => {
     resetSelectedBotForTest();
     remoteHostStore.reset();
     vi.stubGlobal("matchMedia", (query: string) => ({
-      matches: query === "(min-width: 768px)", media: query, onchange: null,
+      matches: query === REMOTE_DESKTOP_SIDEBAR_QUERY, media: query, onchange: null,
       addEventListener() {}, removeEventListener() {}, dispatchEvent: () => false,
     }));
   });

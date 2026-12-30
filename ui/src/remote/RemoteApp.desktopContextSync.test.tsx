@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { findSidebarRow, SIDEBAR_PATH, sidebarBody } from "./remoteSidebarTestUtils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RemoteApp, desktopContextSyncDecision } from "./RemoteApp";
-import { normalizeRemoteWorkspaceState } from "./RemoteSessionList";
+import { REMOTE_DESKTOP_SIDEBAR_QUERY, normalizeRemoteWorkspaceState } from "./RemoteSessionList";
 import { clearStoredAccountSessionToken, storeAccountSessionToken } from "./accountSession";
 import * as accountSessionModule from "./accountSession";
 import * as attachTunnelModule from "./attachTunnel";
@@ -274,7 +274,7 @@ beforeEach(() => {
   socketsFactory = () => new MockSocket("ws://stub");
   vi.stubGlobal("WebSocket", socketsFactory as unknown as typeof WebSocket);
   vi.stubGlobal("matchMedia", (query: string) => ({
-    matches: query === "(min-width: 768px)",
+    matches: query === REMOTE_DESKTOP_SIDEBAR_QUERY,
     media: query,
     onchange: null,
     addEventListener() {},

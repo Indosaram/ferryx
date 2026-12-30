@@ -22,6 +22,7 @@ import { referenceDrafts } from "./chat/referenceDraft";
 import { referenceQueues } from "./chat/referenceQueue";
 import { referenceFollowUps } from "./chat/referenceFollowUp";
 import { referenceChatRoute } from "./chat/referenceTypes";
+import { REMOTE_DESKTOP_SIDEBAR_QUERY } from "./RemoteSessionList";
 
 const MACHINE_ID = "mach-parity-1";
 const OTHER_MACHINE_ID = "mach-other-9";
@@ -727,9 +728,9 @@ describe("RemoteApp machine inventory selection", () => {
       let wide = false;
       const matchMedia = vi.fn((query: string) => ({
         media: query,
-        get matches() { return wide && query === "(min-width: 768px)"; },
+        get matches() { return wide && query === REMOTE_DESKTOP_SIDEBAR_QUERY; },
         addEventListener: (_: string, listener: (event: MediaQueryListEvent) => void) => {
-          if (query === "(min-width: 768px)") listeners.add(listener);
+          if (query === REMOTE_DESKTOP_SIDEBAR_QUERY) listeners.add(listener);
         },
         removeEventListener: (_: string, listener: (event: MediaQueryListEvent) => void) => { listeners.delete(listener); },
         addListener: () => {},

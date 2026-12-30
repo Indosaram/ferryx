@@ -113,7 +113,12 @@ export type RemoteSessionAttention = {
 
 type UnknownRecord = Record<string, unknown>;
 
-const REMOTE_DESKTOP_SIDEBAR_QUERY = "(min-width: 768px)";
+/**
+ * Wide enough now, on a device that is not a phone: a phone held sideways passes the width alone
+ * and would leave a chat a line or two tall. Device sizes ignore the soft keyboard.
+ */
+export const REMOTE_DESKTOP_SIDEBAR_QUERY =
+  "(min-width: 768px) and (min-device-width: 600px) and (min-device-height: 600px)";
 
 /**
  * The remote shell follows the desktop layout: a persistent sidebar where there is room for

@@ -29,6 +29,7 @@ import { CHAT_ALLOW_RESEND_LABEL } from "../lib/desktopChat";
 import { referenceQueues } from "./chat/referenceQueue";
 import type { ReferenceTargetRef } from "./chat/referenceTypes";
 import { bindReferencePayloadRoute } from "./chat/referencePayload";
+import { REMOTE_DESKTOP_SIDEBAR_QUERY } from "./RemoteSessionList";
 
 vi.mock("./RemoteTerminal", () => ({
   RemoteTerminal: ({
@@ -626,7 +627,7 @@ describe("reference chat lane (task 12)", () => {
   it("D4c: wide web plain shell refuses raw PTY submit without sessionAgentLaunchV1 and keeps the no-agent banner", async () => {
     setWidth(1280);
     vi.stubGlobal("matchMedia", (query: string) => ({
-      matches: query === "(min-width: 768px)",
+      matches: query === REMOTE_DESKTOP_SIDEBAR_QUERY,
       media: query,
       onchange: null,
       addListener: vi.fn(),
@@ -666,7 +667,7 @@ describe("reference chat lane (task 12)", () => {
   it("a FORBIDDEN send on a scrollback chat pane names the View role, not the missing agent", async () => {
     setWidth(1280);
     vi.stubGlobal("matchMedia", (query: string) => ({
-      matches: query === "(min-width: 768px)",
+      matches: query === REMOTE_DESKTOP_SIDEBAR_QUERY,
       media: query,
       onchange: null,
       addListener: vi.fn(),
@@ -6709,7 +6710,7 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
   it("guards Wide Web plain-shell sends by launching an agent when sessionAgentLaunchV1 is supported", async () => {
     setWidth(1280);
     vi.stubGlobal("matchMedia", (query: string) => ({
-      matches: query === "(min-width: 768px)",
+      matches: query === REMOTE_DESKTOP_SIDEBAR_QUERY,
       media: query,
       onchange: null,
       addListener: vi.fn(),
