@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, Loader2 } from "lucide-react";
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { handleContextMenuKeyDown, openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../../lib/contextMenu";
@@ -53,6 +53,8 @@ export interface MobileChatMessageProps {
   role: "user" | "assistant" | "system";
   content: string;
   timestamp?: string | number;
+  /** When the turn last recorded something, which for a call still running is when it started. */
+  lastActivityAt?: string;
   avatarUrl?: string;
   senderName?: string;
   attachments?: ChatAttachment[];
@@ -168,6 +170,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
   role,
   content,
   timestamp,
+  lastActivityAt,
   attachments = [],
   toolCalls = [],
   activityState,
@@ -179,7 +182,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
   referenceParts,
   referenceAbandoned,
   referenceSource,
-  referenceContext,
+  referenceContext: hostContext,
   referenceMeta,
   toolCallVisibility = "all",
   isTurnFinalReply: isTurnFinalReplyProp = false,
@@ -201,6 +204,10 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
   const hasDuration = durationStartedAt !== undefined || Boolean(settledDurationLabel);
   // A native turn's start is an ISO instant; it prints as a local time like every other turn.
   const formattedTime = formatReferenceTimestamp(timestamp);
+  const referenceContext = useMemo<ReferencePartRenderContext | undefined>(() => {
+    const runningSince = lastActivityAt === undefined ? NaN : Date.parse(lastActivityAt);
+    return Number.isNaN(runningSince) ? hostContext : { ...hostContext, runningSince };
+  }, [hostContext, lastActivityAt]);
   const menuAbortRef = useRef<AbortController | null>(null);
   useEffect(() => () => menuAbortRef.current?.abort(), []);
   const [workExpanded, setWorkExpanded] = useState(false);

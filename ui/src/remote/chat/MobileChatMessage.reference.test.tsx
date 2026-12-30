@@ -381,6 +381,7 @@ describe("reference tool part", () => {
             id="msg-tool-live"
             role="assistant"
             content=""
+            lastActivityAt={new Date(Date.now() - 600_000).toISOString()}
             referenceContext={{ onLoadPayload, loadingPayloadRef: null, loadedPayloads: {} }}
             referenceParts={[
               {
@@ -397,7 +398,8 @@ describe("reference tool part", () => {
         </ChatDensityProvider>,
       );
 
-      expect(screen.getByTestId("work-row-duration")).toBeInTheDocument();
+      // The clock runs from the call's own start, not from when this screen opened.
+      expect(screen.getByTestId("work-row-duration")).toHaveTextContent(/^1\dm /);
       expect(screen.queryByTestId("reference-tool-output")).not.toBeInTheDocument();
       fireEvent.click(screen.getByTestId("work-row"));
       expect(screen.getByTestId("reference-tool-output").parentElement).toHaveClass(

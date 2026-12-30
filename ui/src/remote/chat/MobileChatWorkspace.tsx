@@ -1256,6 +1256,7 @@ const MobileChatWorkspaceBody: React.FC<
                   role={msg.role}
                   content={msg.content}
                   timestamp={msg.timestamp}
+                  lastActivityAt={msg.lastActivityAt}
                   avatarUrl={msg.avatarUrl}
                   senderName={msg.senderName}
                   attachments={msg.attachments}
