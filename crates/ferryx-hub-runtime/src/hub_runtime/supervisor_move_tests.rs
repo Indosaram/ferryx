@@ -94,11 +94,21 @@ async fn a_lost_lease_stops_the_supervisor_panes_and_its_return_starts_the_hub_a
         .await
         .expect("the panes are stopped at the loss")
         .expect("stop");
+    assert_eq!(
+        *super::super::lifecycle::lease_followed().borrow(),
+        None,
+        "stand-down clears lease_followed so a later move waits for promotion"
+    );
+    let mut followed = super::super::lifecycle::lease_followed().subscribe();
     wanted_tx.send(true).expect("lease back");
     tokio::time::timeout(bounded, promoted.recv())
         .await
         .expect("the hub starts again when the lease returns")
         .expect("promotion");
+    tokio::time::timeout(bounded, followed.wait_for(|done| done.is_some()))
+        .await
+        .expect("lease_followed updates after promotion")
+        .expect("watch open");
     follow.abort();
     set_test_stop(None);
 }

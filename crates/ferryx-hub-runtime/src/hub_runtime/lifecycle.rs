@@ -538,18 +538,18 @@ where
     stopped
 }
 
-/// Whether the hosted bot's hub acted on a lease this machine was given: it imported what the
-/// lease records and started, or stays stopped.
+/// Which lease fence the hosted bot's hub last acted on (`None` before any promotion or after a
+/// stand-down): it imported what that lease records and started, or stays stopped.
 #[cfg(not(any(test, feature = "test-support")))]
-static LEASE_FOLLOWED: std::sync::LazyLock<Arc<tokio::sync::watch::Sender<bool>>> =
-    std::sync::LazyLock::new(|| Arc::new(tokio::sync::watch::channel(false).0));
+static LEASE_FOLLOWED: std::sync::LazyLock<Arc<tokio::sync::watch::Sender<Option<u64>>>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::watch::channel(None).0));
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
-    static LEASE_FOLLOWED: Arc<tokio::sync::watch::Sender<bool>> =
-        Arc::new(tokio::sync::watch::channel(false).0);
+    static LEASE_FOLLOWED: Arc<tokio::sync::watch::Sender<Option<u64>>> =
+        Arc::new(tokio::sync::watch::channel(None).0);
 }
 
-pub fn lease_followed() -> Arc<tokio::sync::watch::Sender<bool>> {
+pub fn lease_followed() -> Arc<tokio::sync::watch::Sender<Option<u64>>> {
     #[cfg(not(any(test, feature = "test-support")))]
     return Arc::clone(&LEASE_FOLLOWED);
     #[cfg(any(test, feature = "test-support"))]
@@ -570,6 +570,7 @@ pub async fn follow_lease<F, Fut>(
     while wanted.changed().await.is_ok() {
         let run = *wanted.borrow_and_update();
         if run {
+            let fence = super::lease_handle().map_or(0, |handle| handle.current_fence());
             // Only the holder's round frees the tokens the bot no longer uses.
             ferryx_hub::chat_gate::gate().wake();
             super::supervisor_move::resume_role_spawns();
@@ -588,8 +589,9 @@ pub async fn follow_lease<F, Fut>(
                     tracing::info!("supervisor lease held; hub generation started");
                 }
             }
-            lease_followed().send_replace(true);
+            lease_followed().send_replace(Some(fence));
         } else {
+            lease_followed().send_replace(None);
             // The holder predicate already refuses this computer's tools and posts; now its
             // supervisor panes stop, and nothing it did past its last checkpoint counts as final.
             let handed = super::supervisor_move::stand_down_handing_on(&running).await;
@@ -1179,7 +1181,7 @@ async fn close_hosted_hub(server: &Arc<dyn HubDaemonHost>) -> Option<String> {
         None => unreadable_takeover(hosted_bot()).await,
     };
     LEASE_CLIENT.abort_all();
-    lease_followed().send_replace(false);
+    lease_followed().send_replace(None);
     crate::supervisor_checkpoint::shared().reset_for_bot();
     bot_runtime_registry().clear();
     // Neither bot is served until the new one is set below.
@@ -1230,7 +1232,7 @@ pub async fn die_for_test() {
     slot_set(&SUPERVISOR_VIEW, None);
     slot_set(&SUPERVISOR_LAUNCH, None);
     HUB_PUBLISHED.send_replace(false);
-    lease_followed().send_replace(false);
+    lease_followed().send_replace(None);
     crate::supervisor_checkpoint::shared().reset_for_bot();
 }
 

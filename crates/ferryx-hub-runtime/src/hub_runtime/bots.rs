@@ -304,8 +304,11 @@ async fn lease_settled() {
         let mut answered = handle.state().subscribe_first_answer();
         let _ = answered.wait_for(|answered| *answered).await;
         if handle.current_fence() != 0 && handle.is_holder_now() {
+            let target = handle.current_fence();
             let mut followed = super::lease_followed().subscribe();
-            let _ = followed.wait_for(|followed| *followed).await;
+            let _ = followed
+                .wait_for(|done| done.is_some_and(|fence| fence >= target))
+                .await;
         }
     };
     let _ = tokio::time::timeout(LEASE_SETTLE_WAIT, settled).await;
@@ -314,14 +317,21 @@ async fn lease_settled() {
 /// Whether the lease follower still works on a lease this machine holds: the hub runs only after it
 /// imported the recorded state.
 fn hub_starting() -> bool {
-    let holds = super::lease_handle()
-        .is_some_and(|handle| handle.current_fence() != 0 && handle.is_holder_now());
-    let Some((_, running)) = super::supervisor_view().filter(|_| holds) else {
+    let Some(fence) = super::lease_handle()
+        .filter(|handle| handle.current_fence() != 0 && handle.is_holder_now())
+        .map(|handle| handle.current_fence())
+    else {
+        return false;
+    };
+    let Some((_, running)) = super::supervisor_view() else {
         return false;
     };
     // The slot is locked while a generation starts.
     let started = running.try_lock().is_ok_and(|slot| slot.is_some());
-    !started && !*super::lease_followed().borrow()
+    !started
+        && !super::lease_followed()
+            .borrow()
+            .is_some_and(|done| done >= fence)
 }
 
 /// Reports what this machine hosts and tells how `bot`, which it was just asked to run, stands:

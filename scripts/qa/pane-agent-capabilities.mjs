@@ -220,14 +220,14 @@ class Ferryx {
               seen += 1;
               if (seen === 1) {
                 if (msg.type !== "handshakeOk") {
-                  sock.end();
                   done(rejectDone, new Error(`daemon handshake failed: ${line}`));
+                  sock.end();
                   return;
                 }
                 sock.write(reqLine);
               } else {
-                sock.end();
                 done(resolveDone, msg);
+                sock.end();
                 return;
               }
             }
@@ -271,7 +271,7 @@ class Ferryx {
       10_000,
       "register sps-t1 workspace",
     );
-    if (reg.type !== "ok") throw new Error(`registerWorkspace sps-t1 failed: ${JSON.stringify(reg)}`);
+    if (reg.type !== "registerWorkspaceOk" && reg.type !== "ok") throw new Error(`registerWorkspace sps-t1 failed: ${JSON.stringify(reg)}`);
   }
 
   async stop() {

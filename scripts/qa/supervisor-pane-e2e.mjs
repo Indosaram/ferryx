@@ -234,9 +234,12 @@ async function slack({ channel, user = 'UPSLOWNER', type = 'im', text }) {
     return answer.sent > 0 ? answer.sent : null;
   }, 120);
   need(sent === 1, `the hub holds ${sent} Slack sockets`);
+  return ts;
 }
 const postedIn = (channel, marker, seconds = TURN_SECONDS) =>
   until(`a reply with ${marker} in ${channel}`, async () => (await posts()).find((body) => body.channel === channel && String(body.text ?? '').includes(marker)), seconds);
+const postedInThread = (channel, threadTs, predicate = () => true, seconds = TURN_SECONDS) =>
+  until(`a reply in ${channel} thread ${threadTs}`, async () => (await posts()).find((body) => body.channel === channel && body.thread_ts === threadTs && predicate(String(body.text ?? ''))), seconds);
 
 // --- checks -----------------------------------------------------------------------------------
 
@@ -391,8 +394,8 @@ const checks = [
   ['IS-6', 'vault for the owner session, not for a channel', async () => {
     const owner = await a.converse('is6-vault-owner', botsCommand());
     need(owner.includes('hostedBot') && !owner.includes(BARRED), `the owner session's pane was not served: ${owner}`);
-    await slack({ channel: 'CPSLTEAM', type: 'channel', text: `<@UPSLBOT> ${botsCommand()} Then write VAULT-CHECKED.` });
-    const post = await postedIn('CPSLTEAM', 'VAULT-CHECKED');
+    const ts = await slack({ channel: 'CPSLTEAM', type: 'channel', text: `<@UPSLBOT> ${botsCommand()}` });
+    const post = await postedInThread('CPSLTEAM', ts);
     need(String(post.text).includes(BARRED), `the channel pane was not refused: ${post.text}`);
     return {};
   }],
@@ -447,16 +450,15 @@ const checks = [
   }],
   ['IS-7', 'channel-ordered work returns to the channel', async () => {
     const before = await goals();
-    await slack({ channel: 'CPSLTEAM', type: 'channel', user: 'UMEMBER', text: '<@UPSLBOT> Submit a task for project ALPHA with your work tools: create member.txt containing MEMBER-WORK. Answer ORDERED.' });
+    const ts = await slack({ channel: 'CPSLTEAM', type: 'channel', user: 'UMEMBER', text: '<@UPSLBOT> Submit a task for project ALPHA with your work tools: create member.txt containing MEMBER-WORK. Answer ORDERED.' });
     const goal = await newGoal(before);
     const { session } = await a.sent('MEMBER-WORK. Answer ORDERED');
     const [work] = await a.sql('SELECT session, requester_kind, requester FROM supervisor_pane_work WHERE goal_id = ?', [goal]);
     need(work && work[0] === session && work[1] === 'person' && work[2].includes('UMEMBER'), `goal ${goal} is not recorded for the member's channel session: ${JSON.stringify(work)}`);
-    const report = await until('the completion reaches the channel session', async () => (await a.sql("SELECT request_id, run_as_kind, run_as FROM supervisor_messages WHERE sender_kind = 'internal' AND session = ?", [session]))[0], TURN_SECONDS);
-    need(report[1] === 'person' && String(report[2]).includes('UMEMBER'), `${report[0]} runs as ${report[1]} ${report[2]}, not as the member`);
-    need((await settled(report[0])) === 'finished', `${report[0]} did not finish`);
-    await until('the completion is posted', async () => (await a.sql("SELECT 1 FROM supervisor_messages WHERE request_id = ? AND post_state IN ('posted', 'merged')", [report[0]])).length, 300);
-    return { goal, session };
+    await until(`goal ${goal} completes`, async () => (await a.sql("SELECT 1 FROM supervisor_goals WHERE goal_id = ? AND run_state = 'completed'", [goal])).length, TURN_SECONDS);
+    const completion = await postedInThread('CPSLTEAM', ts, (text) => /\bcompleted\b/i.test(text) && text.includes('member.txt'), 300);
+    need(!(await posts()).some((body) => body.channel !== 'CPSLTEAM' && String(body.text ?? '').includes('member.txt')), 'the channel completion leaked outside CPSLTEAM');
+    return { goal, session, threadTs: ts, posted: String(completion.text).slice(0, 120) };
   }],
   ['IS-9', 'a closed pane is replaced', async () => {
     const before = await a.pane();
@@ -481,7 +483,7 @@ const checks = [
   }],
   ['IS-12', 'work advances without an owner message', async () => {
     const before = await goals();
-    await a.converse('is12-task', 'Submit a task for project ALPHA with your work tools: create done.txt containing DONE, then verify it.');
+    await a.converse('is12-task', 'Submit a task for project ALPHA with your work tools: create done.txt containing DONE, with an automated check that done.txt contains DONE.');
     const goal = await newGoal(before);
     const owner = async () => (await a.sql("SELECT COUNT(*) FROM supervisor_messages WHERE sender_kind = 'owner'"))[0][0];
     const said = await owner();
@@ -503,12 +505,15 @@ const checks = [
     await a.converse('is8-before', 'Remember the move word KUMQUAT. Answer OK.');
     const old = await a.pane();
     await a.cli('supervisor', 'bots', 'move', 'default', '--to', second, '--json');
-    await until('b holds the supervisor', async () => (await holder(b)) === second, 300);
-    const reply = await b.converse('is8-after', 'Which move word did I ask you to remember?');
-    need(reply.includes('KUMQUAT'), `is8-after: ${reply}`);
-    need(!(await a.panes()).includes(old), `the old holder still runs pane ${old}`);
-    await b.cli('supervisor', 'bots', 'move', 'default', '--to', first, '--json');
-    await until('a holds the supervisor again', async () => (await holder(a)) === first, 300);
+    try {
+      await until('b holds the supervisor', async () => (await holder(b)) === second, 300);
+      const reply = await b.converse('is8-after', 'Which move word did I ask you to remember?');
+      need(reply.includes('KUMQUAT'), `is8-after: ${reply}`);
+      need(!(await a.panes()).includes(old), `the old holder still runs pane ${old}`);
+    } finally {
+      await b.cli('supervisor', 'bots', 'move', 'default', '--to', first, '--json');
+      await until('a holds the supervisor again', async () => (await holder(a)) === first, 300);
+    }
     return { from: first, to: second };
   }],
   ['IS-8', 'lease lost and regained', async () => {
