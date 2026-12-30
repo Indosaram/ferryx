@@ -171,3 +171,47 @@ export function sanitizeEmailDocumentHtml(html: string): string {
     sanitizeDepth--;
   }
 }
+
+/**
+ * Single-pass variant of `sanitizeEmailDocumentHtml` that returns the sanitized
+ * DOM `Document` directly (`RETURN_DOM: true`), allowing downstream passes
+ * (tracker blocking, link safety, email linkification, CSP injection) to mutate
+ * the same DOM tree in place before a single final serialization.
+ */
+export function sanitizeEmailDocumentToDom(html: string): Document {
+  if (!html) {
+    return new DOMParser().parseFromString(
+      "<!DOCTYPE html><html><head></head><body></body></html>",
+      "text/html",
+    );
+  }
+  sanitizeDepth++;
+  try {
+    const rootEl = DOMPurify.sanitize(html, {
+      WHOLE_DOCUMENT: true,
+      FORBID_TAGS: EMAIL_DOCUMENT_FORBID_TAGS,
+      FORBID_ATTR: ["formaction", "action", "srcdoc", "ping"],
+      ADD_DATA_URI_TAGS: ["img"],
+      SANITIZE_DOM: true,
+      RETURN_DOM: true,
+      RETURN_DOM_FRAGMENT: false,
+    }) as unknown as HTMLElement | null;
+    const ownerDoc = rootEl?.ownerDocument;
+    if (ownerDoc && ownerDoc.documentElement) {
+      return ownerDoc;
+    }
+    const fallback = new DOMParser().parseFromString(
+      "<!DOCTYPE html><html><head></head><body></body></html>",
+      "text/html",
+    );
+    if (rootEl) {
+      fallback.replaceChild(
+        fallback.importNode(rootEl, true),
+        fallback.documentElement,
+      );
+    }
+    return fallback;
+  } finally {
+    sanitizeDepth--;
+  }
+}

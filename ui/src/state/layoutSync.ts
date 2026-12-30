@@ -1193,6 +1193,15 @@ export type PersistedLayoutSource = {
   } | undefined>;
 };
 
+export type PublishPersistedLayoutsOptions = {
+  /**
+   * Workspace ids already confirmed to hold a daemon layout at revision > 0 (or seeded).
+   * Entries here skip the fresh-socket `LayoutGet` check on subsequent saves; workspaces that
+   * disappear from the iterable are pruned so re-added workspaces are checked again.
+   */
+  confirmedPublished?: Set<string>;
+};
+
 /**
  * Seeds the daemon with the layout of every local workspace the window is not showing. Only a
  * workspace the daemon holds at revision 0 is written: a newer document may have come from a
@@ -1204,18 +1213,32 @@ export async function publishPersistedLayouts(
   workspaces: Iterable<PersistedLayoutSource>,
   transportFor: (workspaceId: string) => LayoutSyncTransport,
   skipWorkspaceId: string | null,
+  options?: PublishPersistedLayoutsOptions,
 ): Promise<string[]> {
+  const workspaceList = Array.from(workspaces);
+  const confirmedPublished = options?.confirmedPublished;
+  if (confirmedPublished && confirmedPublished.size > 0) {
+    const presentIds = new Set(workspaceList.map((workspace) => workspace.workspaceId));
+    for (const id of confirmedPublished) {
+      if (!presentIds.has(id)) confirmedPublished.delete(id);
+    }
+  }
   // Each workspace is its own document, so the reads and seeds run side by side, a few at a time:
   // each read opens its own daemon connection, so the fan-out stays bounded.
   const outcomes = await mapLimit(
-    Array.from(workspaces),
+    workspaceList,
     PUBLISH_LAYOUT_CONCURRENCY,
     async (workspace): Promise<string | null> => {
       if (workspace.workspaceId === skipWorkspaceId) return null;
       if (workspace.target?.kind === "pairedDaemon") return null;
+      if (confirmedPublished?.has(workspace.workspaceId)) return null;
       const transport = transportFor(workspace.workspaceId);
       const current = await transport.get(null);
-      if (!current || current.revision !== 0) return null;
+      if (!current) return null;
+      if (current.revision !== 0) {
+        confirmedPublished?.add(workspace.workspaceId);
+        return null;
+      }
       const sessions: Record<string, LayoutSyncSession> = {};
       for (const [id, session] of Object.entries(workspace.terminalSessions)) {
         sessions[id] = {
@@ -1257,6 +1280,9 @@ export async function publishPersistedLayouts(
       const { tabs } = mergeLayouts({ base: [], seen: [], mine, theirs: [] });
       if (tabs.length === 0) return null;
       const result = await transport.put(0, tabs);
+      if (!result.conflict || result.layout.revision > 0) {
+        confirmedPublished?.add(workspace.workspaceId);
+      }
       return result.conflict ? null : workspace.workspaceId;
     },
   );

@@ -51,6 +51,11 @@ import {
   sameEntitlements,
 } from "../macos-daemon-helper.mjs";
 import {
+  DEFAULT_DMG_BACKGROUND_TIFF,
+  DEFAULT_DMG_VOLUME_ICON,
+  buildStyledMacosDmg,
+} from "./macos-dmg.mjs";
+import {
   parseReceipt,
   parsePlan,
   validateToolchains,
@@ -1689,30 +1694,25 @@ export function submitForNotarization({ path, notaryProfile, exec = macExec }) {
 /**
  * Rebuilds the disk image from a specific .app bundle, replacing any image the
  * Tauri bundler produced before the app was re-signed, notarized, and stapled.
+ * Applies the Horizon Dusk Retina background, custom volume icon, and Finder
+ * window/icon layout headlessly (no Finder GUI / AppleScript required).
  */
-export function recreateDmgFromApp({ appPath, dmgPath, stagingDir, exec = macExec }) {
-  const appName = "Ferryx.app";
-  const volumeName = "Ferryx";
-  exec("rm", ["-rf", stagingDir]);
-  exec("mkdir", ["-p", stagingDir]);
-  exec("ditto", [appPath, join(stagingDir, appName)]);
-  exec("ln", ["-s", "/Applications", join(stagingDir, "Applications")]);
-  exec("rm", ["-f", dmgPath]);
-  exec("hdiutil", [
-    "create",
-    "-volname",
-    volumeName,
-    "-srcfolder",
-    stagingDir,
-    "-fs",
-    "HFS+",
-    "-format",
-    "UDZO",
-    "-ov",
+export function recreateDmgFromApp({
+  appPath,
+  dmgPath,
+  stagingDir,
+  backgroundPath = DEFAULT_DMG_BACKGROUND_TIFF,
+  volumeIconPath = DEFAULT_DMG_VOLUME_ICON,
+  exec = macExec,
+}) {
+  return buildStyledMacosDmg({
+    appPath,
     dmgPath,
-  ]);
-  exec("rm", ["-rf", stagingDir]);
-  return { dmgPath, volumeName };
+    stagingDir,
+    backgroundPath,
+    volumeIconPath,
+    exec,
+  });
 }
 
 /**

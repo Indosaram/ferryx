@@ -659,6 +659,51 @@ export function parseRdFrameMessage(frame: ArrayBuffer | Uint8Array | number[]):
 export type FramePoint = { x: number; y: number };
 export type RdFitMode = "fit" | "actual" | "stretch";
 
+function rdDisplaysEqual(a: RdDisplayInfo[], b: RdDisplayInfo[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const ai = a[i];
+    const bi = b[i];
+    if (
+      ai !== bi &&
+      (ai.index !== bi.index ||
+        ai.name !== bi.name ||
+        ai.width !== bi.width ||
+        ai.height !== bi.height ||
+        ai.primary !== bi.primary)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function rdDisplayModeListsEqual(a: RdDisplayModes[], b: RdDisplayModes[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const ai = a[i];
+    const bi = b[i];
+    if (ai === bi) continue;
+    if (
+      ai.displayIndex !== bi.displayIndex ||
+      ai.customAllowed !== bi.customAllowed ||
+      ai.changed !== bi.changed ||
+      !rdDisplayModesEqual(ai.current, bi.current) ||
+      ai.modes.length !== bi.modes.length
+    ) {
+      return false;
+    }
+    if (ai.modes !== bi.modes) {
+      for (let j = 0; j < ai.modes.length; j += 1) {
+        if (!rdDisplayModesEqual(ai.modes[j], bi.modes[j])) return false;
+      }
+    }
+  }
+  return true;
+}
+
 /**
  * True when `next` would render the pane exactly as `prev` does, so the periodic meta refresh can
  * skip a re-render. RTT is shown rounded and the loss ratio is not shown, so jitter in either is
@@ -666,9 +711,33 @@ export type RdFitMode = "fit" | "actual" | "stretch";
  */
 export function rdMetaRendersSame(prev: RdSessionMeta | null, next: RdSessionMeta): boolean {
   if (!prev) return false;
-  const view = (meta: RdSessionMeta) =>
-    JSON.stringify({ ...meta, rttMs: meta.rttMs === null ? null : Math.round(meta.rttMs), packetLossRatio: null });
-  return view(prev) === view(next);
+  if (prev === next) return true;
+  const prevRtt = prev.rttMs === null ? null : Math.round(prev.rttMs);
+  const nextRtt = next.rttMs === null ? null : Math.round(next.rttMs);
+  return (
+    prev.route === next.route &&
+    prev.hostName === next.hostName &&
+    prev.hostOs === next.hostOs &&
+    prev.activeDisplay === next.activeDisplay &&
+    prev.supportsStreamOptions === next.supportsStreamOptions &&
+    prev.width === next.width &&
+    prev.height === next.height &&
+    prev.codec === next.codec &&
+    prev.targetFps === next.targetFps &&
+    prev.scalePermille === next.scalePermille &&
+    prev.jpegQuality === next.jpegQuality &&
+    prev.maxPresentFps === next.maxPresentFps &&
+    prev.fps === next.fps &&
+    prevRtt === nextRtt &&
+    prev.clipboardAllowed === next.clipboardAllowed &&
+    prev.inputAllowed === next.inputAllowed &&
+    prev.inputUnavailable === next.inputUnavailable &&
+    prev.audioAvailable === next.audioAvailable &&
+    prev.audioMuted === next.audioMuted &&
+    prev.displayModeError === next.displayModeError &&
+    rdDisplaysEqual(prev.displays, next.displays) &&
+    rdDisplayModeListsEqual(prev.displayModes, next.displayModes)
+  );
 }
 
 /**

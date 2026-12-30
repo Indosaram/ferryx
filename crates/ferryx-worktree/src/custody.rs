@@ -1,5 +1,5 @@
 //! Synchronous custody transactions. Callers on Tokio must use `ipc::run_blocking`.
-use super::{git, naming, WorktreeError, WorktreeIdentity};
+use super::{git, naming, Worktree, WorktreeError, WorktreeIdentity};
 use ferryx_remote_core::companion_state::{CompanionStateStore, CustodyRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,19 +30,26 @@ pub fn common_dir(repo: &Path) -> Result<PathBuf, WorktreeError> {
 
 /// Serializes acquire/release/retire across independent manager instances and processes.
 pub fn transaction(repo: &Path) -> Result<std::fs::File, WorktreeError> {
+    transaction_in(&common_dir(repo)?)
+}
+
+pub(crate) fn transaction_in(common_dir: &Path) -> Result<std::fs::File, WorktreeError> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(common_dir(repo)?.join("ferryx-custody.lock"))?;
+        .open(common_dir.join("ferryx-custody.lock"))?;
     file.lock()?;
     Ok(file)
 }
 
 pub fn store(repo: &Path) -> Result<CompanionStateStore, WorktreeError> {
-    CompanionStateStore::open(common_dir(repo)?.join("ferryx-companion-state.json"))
-        .map_err(state_error)
+    store_in(&common_dir(repo)?)
+}
+
+pub(crate) fn store_in(common_dir: &Path) -> Result<CompanionStateStore, WorktreeError> {
+    CompanionStateStore::open(common_dir.join("ferryx-companion-state.json")).map_err(state_error)
 }
 
 fn key(path: &Path) -> String {
@@ -89,25 +96,43 @@ fn managed(repo: &Path, path: &Path, identity: &WorktreeIdentity) -> Result<bool
 }
 
 pub fn refuse_locked(repo: &Path, path: &Path) -> Result<(), WorktreeError> {
-    let active = holders(&store(repo)?, path)?;
+    let common = common_dir(repo)?;
+    let locked = git::git_worktree_list(repo)?
+        .into_iter()
+        .find(|row| row.path == path)
+        .and_then(|row| row.locked);
+    refuse_locked_parts(&common, path, locked.as_deref())
+}
+
+/// Same lock guard as [`refuse_locked`], reusing an already-resolved `common_dir` and `Worktree`
+/// record from `git worktree list --porcelain` to avoid redundant git subprocess spawns.
+pub(crate) fn refuse_locked_with_record(
+    common_dir: &Path,
+    record: &Worktree,
+) -> Result<(), WorktreeError> {
+    refuse_locked_parts(common_dir, &record.path, record.locked.as_deref())
+}
+
+fn refuse_locked_parts(
+    common_dir: &Path,
+    path: &Path,
+    locked_reason: Option<&str>,
+) -> Result<(), WorktreeError> {
+    let active = holders(&store_in(common_dir)?, path)?;
     if !active.is_empty() {
         return Err(WorktreeError::LockedByActiveSessions {
             session_ids: active.into_iter().collect(),
         });
     }
-    if let Some(reason) = git::git_worktree_list(repo)?
-        .into_iter()
-        .find(|row| row.path == path)
-        .and_then(|row| row.locked)
-    {
-        if let Some(holder) = naming::parse_lock_holder(&reason) {
+    if let Some(reason) = locked_reason {
+        if let Some(holder) = naming::parse_lock_holder(reason) {
             return Err(WorktreeError::LockedByActiveSessions {
                 session_ids: vec![holder.to_owned()],
             });
         }
         return Err(WorktreeError::WorktreeLocked {
             path: path.to_owned(),
-            reason,
+            reason: reason.to_owned(),
         });
     }
     Ok(())

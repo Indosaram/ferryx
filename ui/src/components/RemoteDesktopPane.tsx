@@ -1674,6 +1674,8 @@ export function RemoteDesktopPane({
       observer?.disconnect();
       window.removeEventListener("resize", invalidate);
       window.removeEventListener("scroll", invalidate, true);
+      canvasRectRef.current = null;
+      containerRectRef.current = null;
     };
   }, [fitMode, visible, frameSize, nativePresented]);
 

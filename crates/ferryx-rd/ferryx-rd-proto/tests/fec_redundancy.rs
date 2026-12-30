@@ -10,15 +10,25 @@ fn disabled_and_nonfinite_redundancy_never_add_parity() {
 }
 
 #[test]
-fn adaptive_parity_never_exceeds_twenty_percent_for_valid_frames() {
+fn adaptive_parity_protects_small_frames_and_bounds_overhead() {
     for chunks in 1..=usize::from(MAX_CHUNKS_PER_FRAME) {
-        for redundancy in [0.0, 0.01, 0.05, 0.1, 0.15, 0.2] {
+        for redundancy in [0.0, 0.01, 0.04, 0.05, 0.1, 0.15, 0.2] {
             let parity = usize::from(parity_count_for(chunks, redundancy));
-            assert!(parity * 5 <= chunks, "{parity} parity for {chunks} chunks");
-            assert!(parity as f64 <= chunks as f64 * redundancy);
+            assert!(parity <= chunks, "{parity} parity for {chunks} chunks");
+            if chunks >= 2 && redundancy >= 0.02 {
+                assert!(
+                    parity >= 1,
+                    "small multi-chunk frame ({chunks}) must get >= 1 parity at {redundancy}"
+                );
+                let upper = ((chunks as f64 * redundancy) - 1e-9).ceil().max(1.0) as usize;
+                assert_eq!(parity, upper.min(chunks));
+            } else {
+                assert!(parity as f64 <= chunks as f64 * redundancy);
+            }
         }
     }
     assert_eq!(parity_count_for(1, 0.2), 0);
+    assert_eq!(parity_count_for(4, 0.04), 1);
     assert_eq!(parity_count_for(5, 0.2), 1);
     assert_eq!(parity_count_for(usize::MAX, 1.0), MAX_CHUNKS_PER_FRAME);
 }

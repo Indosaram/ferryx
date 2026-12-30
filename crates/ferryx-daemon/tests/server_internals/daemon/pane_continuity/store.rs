@@ -410,3 +410,88 @@ async fn the_daemon_keeps_the_store_beside_remote_sessions() {
         .with_file_name(PANE_RECORDS_FILE_NAME)
         .is_file());
 }
+
+#[tokio::test]
+async fn reload_skips_reparse_when_files_unchanged_and_reloads_when_modified() {
+    let directory = tempfile::tempdir().expect("store directory");
+    let writer = PaneContinuityStore::load(directory.path());
+    writer
+        .update_records(|file| {
+            file.records.insert("pane-1".into(), record("pane-1"));
+            Ok::<_, Infallible>(())
+        })
+        .await
+        .expect("records written")
+        .expect("accepted");
+
+    let cold = PaneContinuityStore::load(directory.path());
+    let before_records = cold.records();
+    let before_layouts = cold.layouts();
+    let before_views = cold.views();
+
+    // Cold boot reload immediately after load with unchanged files must skip re-parsing.
+    cold.reload().await.expect("unchanged reload");
+    assert!(
+        std::sync::Arc::ptr_eq(&before_records, &cold.records()),
+        "unchanged records file should not be re-parsed on reload"
+    );
+    assert!(
+        std::sync::Arc::ptr_eq(&before_layouts, &cold.layouts()),
+        "unchanged layouts file should not be re-parsed on reload"
+    );
+    assert!(
+        std::sync::Arc::ptr_eq(&before_views, &cold.views()),
+        "unchanged views file should not be re-parsed on reload"
+    );
+
+    // Once another writer mutates disk, reload must detect the change and load the new state.
+    writer
+        .update_records(|file| {
+            file.records.insert("pane-2".into(), record("pane-2"));
+            Ok::<_, Infallible>(())
+        })
+        .await
+        .expect("second write")
+        .expect("accepted");
+
+    cold.reload().await.expect("changed reload");
+    assert!(
+        !std::sync::Arc::ptr_eq(&before_records, &cold.records()),
+        "modified records file must be re-parsed on reload"
+    );
+    assert!(cold.records().records.contains_key("pane-2"));
+}
+
+#[tokio::test]
+#[ignore = "10WH benchmark"]
+async fn bench_10wh_pane_continuity_2000_pane_cold_load_and_reload() {
+    let directory = tempfile::tempdir().expect("store directory");
+    let seed = PaneContinuityStore::load(directory.path());
+    seed.update_records(|file| {
+        for i in 0..2000 {
+            let id = format!("pane-{i:04}");
+            file.records.insert(id.clone(), record(&id));
+        }
+        Ok::<_, Infallible>(())
+    })
+    .await
+    .expect("seed 2000 panes")
+    .expect("accepted");
+
+    let t_load = std::time::Instant::now();
+    let store = PaneContinuityStore::load(directory.path());
+    let load_elapsed = t_load.elapsed();
+    let before = store.records();
+    assert_eq!(before.records.len(), 2000);
+
+    let t_reload = std::time::Instant::now();
+    store.reload().await.expect("cold reload");
+    let reload_elapsed = t_reload.elapsed();
+    assert!(std::sync::Arc::ptr_eq(&before, &store.records()));
+
+    println!(
+        "10WH_BENCH pane_continuity_cold_reload panes=2000 load_ms={:.3} reload_ms={:.3}",
+        load_elapsed.as_secs_f64() * 1000.0,
+        reload_elapsed.as_secs_f64() * 1000.0
+    );
+}
